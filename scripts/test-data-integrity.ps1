@@ -2064,7 +2064,11 @@ try {
         "doc_io::xlinks::tests::cross_book_unsaved_binding_and_parked_collab_structural_propagation",
         "structural_ops::tests::insert_sheet_after_inserts_immediately_after_target_with_undo_and_guards",
         "edit_regression_tests::insert_sheet_after_tab_ribbon_shortcut_undo_protection_and_xlsx_roundtrip",
-        "data_reorder::cell_shift_room_tests::collab_insert_sheet_after_middle_tab_preserves_peer_views_undo_cas_and_roundtrip")
+        "data_reorder::cell_shift_room_tests::collab_insert_sheet_after_middle_tab_preserves_peer_views_undo_cas_and_roundtrip",
+        "grid::headers::tests::selection_drag_hud_formatting_covers_bilingual_hidden_deselect_and_fill",
+        "grid::headers::tests::axis_visible_count_handles_hidden_spans_default_zero_and_large_axes",
+        "interaction_contract_tests::drag_selection_live_count_hud_and_name_box_cells_hidden_merges_and_reverse",
+        "interaction_contract_tests::drag_selection_live_count_hud_headers_fill_handle_and_formula_pick")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

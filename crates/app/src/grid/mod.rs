@@ -10,7 +10,7 @@ pub(crate) use text_layout::{CellTextInsets, cell_display_font};
 pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
 mod headers;
-pub(crate) use headers::OutlineMetrics;
+pub(crate) use headers::{OutlineMetrics, format_name_box_drag_dim};
 #[cfg(test)]
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
@@ -3190,22 +3190,84 @@ impl SheetApp {
                         let cc = view.x.index_at(cp.x);
                         let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
                         self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
-                        let preview = if vertical && rr > sr2 {
-                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.end_position(rr))), false))
+                        let (preview, fill_hud) = if vertical && rr > sr2 {
+                            let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, sr1, rr, "sel_hud_vis_r");
+                            let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, sc1, sc2, "sel_hud_vis_c");
+                            (
+                                Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.end_position(rr))), false)),
+                                Some(headers::SelectionDragHudKind::FillExpand {
+                                    vertical: true,
+                                    total_rows: rr - sr1 + 1,
+                                    total_cols: sc2 - sc1 + 1,
+                                    added: rr - sr2,
+                                    visible_rows: vis_r,
+                                    visible_cols: vis_c,
+                                }),
+                            )
                         } else if vertical && rr < sr1 {
-                            Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr)), egui::pos2(sx + sw, sy + sh)), false))
+                            let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, rr, sr2, "sel_hud_vis_r");
+                            let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, sc1, sc2, "sel_hud_vis_c");
+                            (
+                                Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr)), egui::pos2(sx + sw, sy + sh)), false)),
+                                Some(headers::SelectionDragHudKind::FillExpand {
+                                    vertical: true,
+                                    total_rows: sr2 - rr + 1,
+                                    total_cols: sc2 - sc1 + 1,
+                                    added: sr1 - rr,
+                                    visible_rows: vis_r,
+                                    visible_cols: vis_c,
+                                }),
+                            )
                         } else if vertical && rr >= sr1 && rr < sr2 {
                             // 拖回选区内部：高亮待清除尾部行
-                            Some((Rect::from_min_max(egui::pos2(sx, view.y.end_position(rr)), egui::pos2(sx + sw, sy + sh)), true))
+                            (
+                                Some((Rect::from_min_max(egui::pos2(sx, view.y.end_position(rr)), egui::pos2(sx + sw, sy + sh)), true)),
+                                Some(headers::SelectionDragHudKind::FillClear {
+                                    vertical: true,
+                                    cleared: sr2 - rr,
+                                    remaining: rr - sr1 + 1,
+                                }),
+                            )
                         } else if !vertical && cc > sc2 {
-                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(view.x.end_position(cc), sy + sh)), false))
+                            let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, sr1, sr2, "sel_hud_vis_r");
+                            let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, sc1, cc, "sel_hud_vis_c");
+                            (
+                                Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(view.x.end_position(cc), sy + sh)), false)),
+                                Some(headers::SelectionDragHudKind::FillExpand {
+                                    vertical: false,
+                                    total_rows: sr2 - sr1 + 1,
+                                    total_cols: cc - sc1 + 1,
+                                    added: cc - sc2,
+                                    visible_rows: vis_r,
+                                    visible_cols: vis_c,
+                                }),
+                            )
                         } else if !vertical && cc < sc1 {
-                            Some((Rect::from_min_max(egui::pos2(view.x.position(cc), sy), egui::pos2(sx + sw, sy + sh)), false))
+                            let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, sr1, sr2, "sel_hud_vis_r");
+                            let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, cc, sc2, "sel_hud_vis_c");
+                            (
+                                Some((Rect::from_min_max(egui::pos2(view.x.position(cc), sy), egui::pos2(sx + sw, sy + sh)), false)),
+                                Some(headers::SelectionDragHudKind::FillExpand {
+                                    vertical: false,
+                                    total_rows: sr2 - sr1 + 1,
+                                    total_cols: sc2 - cc + 1,
+                                    added: sc1 - cc,
+                                    visible_rows: vis_r,
+                                    visible_cols: vis_c,
+                                }),
+                            )
                         } else if !vertical && cc >= sc1 && cc < sc2 {
                             // 拖回选区内部：高亮待清除尾部列
-                            Some((Rect::from_min_max(egui::pos2(view.x.end_position(cc), sy), egui::pos2(sx + sw, sy + sh)), true))
+                            (
+                                Some((Rect::from_min_max(egui::pos2(view.x.end_position(cc), sy), egui::pos2(sx + sw, sy + sh)), true)),
+                                Some(headers::SelectionDragHudKind::FillClear {
+                                    vertical: false,
+                                    cleared: sc2 - cc,
+                                    remaining: cc - sc1 + 1,
+                                }),
+                            )
                         } else {
-                            None
+                            (None, None)
                         };
                         if let Some((pv, is_clear)) = preview {
                             let pv_canvas_pal = grid_pal.canvas_ui_palette();
@@ -3222,6 +3284,9 @@ impl SheetApp {
                                 Stroke::new(1.5_f32, if is_clear { pv_canvas_pal.text_muted } else { pv_canvas_pal.accent }),
                                 egui::StrokeKind::Inside,
                             );
+                        }
+                        if let Some(hud_kind) = fill_hud {
+                            headers::paint_selection_drag_hud(ctx, p, hud_kind);
                         }
                         if dumping {
                             dump.push(format!("fill drag to ({rr},{cc})"));
@@ -3704,12 +3769,48 @@ impl SheetApp {
                         resizing_reference = true;
                         if drag.should_update(p) {
                             let eff_p = drag.effective_pos(p);
-                            let caret = drag.update(
-                                &mut ed.buf,
-                                (view.y.index_at(eff_p.y), view.x.index_at(eff_p.x)),
-                            );
+                            let target_cell = (view.y.index_at(eff_p.y), view.x.index_at(eff_p.x));
+                            let caret = drag.update(&mut ed.buf, target_cell);
                             ed.caret = caret;
                             ed.caret_override = Some(caret);
+                            if ctx.input(|i| i.pointer.primary_down())
+                                && let Some((rr1, rc1, rr2, rc2)) = drag.resize_rect(target_cell)
+                            {
+                                let hud_kind = if rc1 == 0 && rc2 >= sheetcore::sync::MAX_COLS - 1 {
+                                    Some(headers::SelectionDragHudKind::WholeRows {
+                                        rows: rr2 - rr1 + 1,
+                                        visible_rows: headers::cached_axis_visible_count(
+                                            ctx, view.y.axis, rr1, rr2, "sel_hud_vis_r",
+                                        ),
+                                        deselect: false,
+                                    })
+                                } else if rr1 == 0 && rr2 >= sheetcore::sync::MAX_ROWS - 1 {
+                                    Some(headers::SelectionDragHudKind::WholeCols {
+                                        cols: rc2 - rc1 + 1,
+                                        visible_cols: headers::cached_axis_visible_count(
+                                            ctx, view.x.axis, rc1, rc2, "sel_hud_vis_c",
+                                        ),
+                                        deselect: false,
+                                    })
+                                } else if rr2 > rr1 || rc2 > rc1 {
+                                    Some(headers::SelectionDragHudKind::Cells {
+                                        rows: rr2 - rr1 + 1,
+                                        cols: rc2 - rc1 + 1,
+                                        visible_rows: headers::cached_axis_visible_count(
+                                            ctx, view.y.axis, rr1, rr2, "sel_hud_vis_r",
+                                        ),
+                                        visible_cols: headers::cached_axis_visible_count(
+                                            ctx, view.x.axis, rc1, rc2, "sel_hud_vis_c",
+                                        ),
+                                        deselect: false,
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(kind) = hud_kind {
+                                    headers::paint_selection_drag_hud(ctx, p, kind);
+                                }
+                            }
                             ctx.request_repaint();
                         }
                         ctx.set_cursor_icon(if drag.is_move() {

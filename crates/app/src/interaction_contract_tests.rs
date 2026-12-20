@@ -4516,3 +4516,642 @@ fn filter_arrow_guards_multisel_drag_dblclick_hyperlink_editing_painter_and_form
         "格式刷点击 A1 后应将加粗样式应用到 A1"
     );
 }
+
+#[test]
+fn drag_selection_live_count_hud_and_name_box_cells_hidden_merges_and_reverse() {
+    let mut fx = DirtyFinanceSheetFixture::new("drag-selection-count-hud", 1.0);
+    let r0 = fx.ordinary_cell.0 + 2; // blank area below pivot table
+
+    // 1) Plain click and 2px micro-jitter on an empty cell or a single merged cell must NOT show a drag count HUD.
+    let p_blank = fx.cell_center(r0, 0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_blank)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_blank),
+            egui::Event::PointerButton {
+                pos: p_blank,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_jitter = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_blank + egui::vec2(1.5, 1.5))],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_jitter.shapes, "行 × ", false).is_none(),
+        "2px micro-jitter inside single cell must not flash drag count HUD"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_blank + egui::vec2(1.5, 1.5),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.editor.name_buf, cell_name(r0, 0));
+
+    // Clicking & jittering inside merged cell A3:A5 (rows 2..=4, col 0) also must not flash HUD.
+    let p_merge = fx.cell_center(2, 0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_merge)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_merge),
+            egui::Event::PointerButton {
+                pos: p_merge,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_merge_inside = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_merge + egui::vec2(4.0, 4.0))],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_merge_inside.shapes, "行 × ", false).is_none(),
+        "dragging slightly inside a single merged cell must not show count HUD"
+    );
+    // Extending out of A3:A5 into A6:A8 (row 5) expands merge closure to 6 rows (A3:A8).
+    let p_merge2 = fx.cell_center(5, 0);
+    let out_merge_drag = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_merge2)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_merge_drag.shapes, "6 行 × 1 列", true).is_some(),
+        "dragging across vertical merges A3:A5 -> A6:A8 must report 6 行 × 1 列"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_merge2,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+
+    // 2) Downward drag across 11 empty rows (exact workflow: counting empty rows before inserting):
+    //    must show HUD next to cursor, stay visible when pointer is stationary, update Name Box,
+    //    and disappear cleanly on release.
+    let p_start = fx.cell_center(r0, 0);
+    let p_end = fx.cell_center(r0 + 10, 0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_start),
+            egui::Event::PointerButton {
+                pos: p_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_drag = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_end)],
+        Modifiers::NONE,
+    );
+    let hud_rect = find_text_rect(&out_drag.shapes, "11 行 × 1 列", true)
+        .expect("downward drag over 11 blank rows must render 11 行 × 1 列 HUD");
+    assert!(
+        fx.screen.contains_rect(hud_rect),
+        "HUD rect {hud_rect:?} must stay inside screen {:?}",
+        fx.screen
+    );
+    assert!(
+        hud_rect.left() >= p_end.x,
+        "HUD near column A should sit cleanly to the right of cursor ({p_end:?}), got {hud_rect:?}"
+    );
+    // Stationary frame while still holding button: HUD remains painted and Name Box displays compact dimensions.
+    let out_hold = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(
+        find_text_rect(&out_hold.shapes, "11 行 × 1 列", true).is_some(),
+        "HUD must stay visible while user holds mouse still to read row count"
+    );
+    assert_eq!(fx.app.editor.name_buf, "11行 × 1列");
+    // Release mouse button: HUD disappears and Name Box reverts immediately.
+    let out_release = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_release.shapes, "11 行 × 1 列", true).is_none(),
+        "HUD must vanish on mouse release"
+    );
+    assert_eq!(
+        fx.app.editor.name_buf,
+        format!("{}:{}", cell_name(r0, 0), cell_name(r0 + 10, 0))
+    );
+
+    // 3) Reverse upward-left multi-column drag (5 rows × 3 cols).
+    let p_rev_start = fx.cell_center(r0 + 8, 3);
+    let p_rev_end = fx.cell_center(r0 + 4, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_rev_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_rev_start),
+            egui::Event::PointerButton {
+                pos: p_rev_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_rev = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_rev_end)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_rev.shapes, "5 行 × 3 列", true).is_some(),
+        "reverse multi-column drag must show 5 行 × 3 列"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_rev_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+
+    // 4) Hidden rows inside dragged range: show both total and visible row counts.
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        for hr in (r0 + 2)..=(r0 + 4) {
+            sh.hidden_rows_user.insert(hr);
+        }
+        sh.layout_dirty = true;
+    }
+    let _ = fx.settle(1);
+    let p_h_start = fx.cell_center(r0, 0);
+    let p_h_end = fx.cell_center(r0 + 10, 0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_h_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_h_start),
+            egui::Event::PointerButton {
+                pos: p_h_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_hidden = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_h_end)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_hidden.shapes, "11 行 × 1 列 · 可见 8 行", true).is_some(),
+        "drag crossing 3 hidden rows must show visible row count suffix"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_h_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        for hr in (r0 + 2)..=(r0 + 4) {
+            sh.hidden_rows_user.remove(&hr);
+        }
+        sh.layout_dirty = true;
+    }
+    let _ = fx.settle(1);
+
+    // 5) Ctrl+drag add & Ctrl+drag deselect, plus Esc cancellation while primary button is held.
+    let p_add_start = fx.cell_center(r0, 1);
+    let p_add_end = fx.cell_center(r0 + 3, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_add_start)], Modifiers::CTRL);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_add_start),
+            egui::Event::PointerButton {
+                pos: p_add_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::CTRL,
+            },
+        ],
+        Modifiers::CTRL,
+    );
+    let out_add = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_add_end)],
+        Modifiers::CTRL,
+    );
+    assert!(
+        find_text_rect(&out_add.shapes, "4 行 × 1 列", true).is_some(),
+        "Ctrl+drag add must report added block dimensions"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_add_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::CTRL,
+        }],
+        Modifiers::CTRL,
+    );
+
+    let p_desel_start = fx.cell_center(r0, 0);
+    let p_desel_end = fx.cell_center(r0 + 2, 0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_desel_start)], Modifiers::CTRL);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_desel_start),
+            egui::Event::PointerButton {
+                pos: p_desel_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::CTRL,
+            },
+        ],
+        Modifiers::CTRL,
+    );
+    let out_desel = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_desel_end)],
+        Modifiers::CTRL,
+    );
+    assert!(
+        find_text_rect(&out_desel.shapes, "取消 3 行 × 1 列", true).is_some(),
+        "Ctrl+drag deselect must show 取消 prefix with dimensions"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_desel_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::CTRL,
+        }],
+        Modifiers::CTRL,
+    );
+
+    // Dragging back to the 1x1 anchor hides the HUD cleanly while held, then extending again restores it.
+    let p_back_start = fx.cell_center(r0, 2);
+    let p_back_end = fx.cell_center(r0 + 5, 2);
+    let p_back_mid = fx.cell_center(r0 + 2, 2);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(p_back_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(p_back_start),
+            egui::Event::PointerButton {
+                pos: p_back_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_ext = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_back_end)],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_ext.shapes, "6 行 × 1 列", true).is_some());
+    let out_home = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_back_start)],
+        Modifiers::NONE,
+    );
+    assert_eq!(
+        fx.app.sel_rect(),
+        (r0, 2, r0, 2),
+        "dragging back onto the anchor cell must shrink selection back to 1x1"
+    );
+    assert!(
+        find_text_rect(&out_home.shapes, " 行 × ", false).is_none(),
+        "dragging back onto the 1x1 anchor must hide the floating count HUD"
+    );
+    let out_home_sync = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(
+        find_text_rect(&out_home_sync.shapes, "行 × ", false).is_none(),
+        "after 1 frame sync neither floating HUD nor Name Box should display dimensions at 1x1"
+    );
+    assert_eq!(fx.app.editor.name_buf, cell_name(r0, 2));
+    let out_re_ext = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(p_back_mid)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_re_ext.shapes, "3 行 × 1 列", true).is_some(),
+        "re-extending selection must restore live count HUD"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: p_back_mid,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+}
+
+#[test]
+fn drag_selection_live_count_hud_headers_fill_handle_and_formula_pick() {
+    let mut fx = DirtyFinanceSheetFixture::new("drag-count-headers-fill-formula", 1.25);
+    let r0 = fx.ordinary_cell.0 + 2;
+
+    // 1) Row header drag crossing 2 hidden rows at 125% zoom.
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        sh.hidden_rows_user.insert(r0 + 2);
+        sh.hidden_rows_user.insert(r0 + 3);
+        sh.layout_dirty = true;
+    }
+    let _ = fx.settle(1);
+    let rh_start = fx.row_header_center(r0);
+    let rh_end = fx.row_header_center(r0 + 9);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(rh_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(rh_start),
+            egui::Event::PointerButton {
+                pos: rh_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    // Intermediate move so egui's drag_started triggers cleanly.
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fx.row_header_center(r0 + 4))],
+        Modifiers::NONE,
+    );
+    let out_rh = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(rh_end)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_rh.shapes, "10 行 · 可见 8 行", true).is_some(),
+        "row header drag across 10 rows with 2 hidden must show 10 行 · 可见 8 行"
+    );
+    let out_rh_hold = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(find_text_rect(&out_rh_hold.shapes, "10 行 · 可见 8 行", true).is_some());
+    assert_eq!(fx.app.editor.name_buf, "10行");
+    let out_rh_rel = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: rh_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_rh_rel.shapes, "10 行 · 可见 8 行", true).is_none());
+
+    // Unhide for subsequent checks.
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        sh.hidden_rows_user.remove(&(r0 + 2));
+        sh.hidden_rows_user.remove(&(r0 + 3));
+        sh.layout_dirty = true;
+    }
+    let _ = fx.settle(1);
+
+    // 2) Column header drag across 4 columns (B..E).
+    let ch_start = fx.col_header_center(1);
+    let ch_end = fx.col_header_center(4);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(ch_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(ch_start),
+            egui::Event::PointerButton {
+                pos: ch_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fx.col_header_center(2))],
+        Modifiers::NONE,
+    );
+    let out_ch = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(ch_end)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_ch.shapes, "4 列", true).is_some(),
+        "column header drag across B..E must show 4 列"
+    );
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert_eq!(fx.app.editor.name_buf, "4列");
+    let out_ch_rel = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: ch_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_ch_rel.shapes, "4 列", true).is_none());
+
+    // 3) Fill handle drag: expand down 5 rows (+5 行) and shrink back up to clear 3 rows.
+    fx.app.wb.sheet_mut(0).set(r0, 1, cell_num(10.0));
+    fx.app.sel = (r0, 1);
+    fx.app.sel_end = (r0, 1);
+    let _ = fx.settle(2);
+    let fill_handle_pos = |fx: &DirtyFinanceSheetFixture, r_bot: u32, c_right: u32| {
+        let (_, _, cell_origin) = fx.grid_hit_origin();
+        let (cols, rows) = fx.app.view_axes();
+        let (fr, fc) = fx.app.wb.sheet(fx.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll = fx.app.doc.view.scroll;
+        let x = cell_origin.x + cols.pos(c_right) + cols.size(c_right)
+            - if c_right >= fc { scroll.x } else { 0.0 };
+        let y = cell_origin.y + rows.pos(r_bot) + rows.size(r_bot)
+            - if r_bot >= fr { scroll.y } else { 0.0 };
+        egui::pos2(x, y)
+    };
+    let fh1 = fill_handle_pos(&fx, r0, 1);
+    let fh_dst = fx.cell_center(r0 + 5, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(fh1)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(fh1),
+            egui::Event::PointerButton {
+                pos: fh1,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fx.cell_center(r0 + 2, 1))],
+        Modifiers::NONE,
+    );
+    let out_fill = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fh_dst)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_fill.shapes, "6 行 × 1 列 · +5 行", true).is_some(),
+        "fill handle drag downward 5 rows must show 6 行 × 1 列 · +5 行"
+    );
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert_eq!(fx.app.editor.name_buf, "6行 × 1列");
+    let out_fill_rel = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: fh_dst,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_fill_rel.shapes, "6 行 × 1 列 · +5 行", true).is_none());
+    assert_eq!(fx.app.sel_rect(), (r0, 1, r0 + 5, 1));
+
+    // Drag fill handle back up inside B26:B31 to B28 -> clears bottom 3 rows, leaves 3 rows.
+    let _ = fx.settle(1);
+    let fh2 = fill_handle_pos(&fx, r0 + 5, 1);
+    let fh_clear_dst = fx.cell_center(r0 + 2, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(fh2)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(fh2),
+            egui::Event::PointerButton {
+                pos: fh2,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fx.cell_center(r0 + 4, 1))],
+        Modifiers::NONE,
+    );
+    let out_clear = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fh_clear_dst)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_clear.shapes, "清除 3 行 · 剩余 3 行", true).is_some(),
+        "fill handle drag back up must show 清除 3 行 · 剩余 3 行"
+    );
+    let out_clear_rel = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: fh_clear_dst,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_clear_rel.shapes, "清除 3 行 · 剩余 3 行", true).is_none());
+
+    // Pressing Escape while dragging the fill handle cancels the fill and immediately dismisses the HUD.
+    let _ = fx.settle(1);
+    let fh3 = fill_handle_pos(&fx, r0 + 2, 1);
+    let fh_esc_dst = fx.cell_center(r0 + 6, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(fh3)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(fh3),
+            egui::Event::PointerButton {
+                pos: fh3,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fx.cell_center(r0 + 4, 1))],
+        Modifiers::NONE,
+    );
+    let out_fill_pre_esc = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fh_esc_dst)],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_fill_pre_esc.shapes, "7 行 × 1 列 · +4 行", true).is_some());
+    let out_fill_esc = fx.run_full_frame(
+        vec![key_ev(Key::Escape, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_fill_esc.shapes, "7 行 × 1 列 · +4 行", true).is_none(),
+        "Escape during fill handle drag must cancel drag and dismiss count HUD immediately"
+    );
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: fh_esc_dst,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+
+    // 4) Formula reference drag (`=SUM(` then dragging across 5 rows × 1 col).
+    let _ = fx.click_pos(fx.cell_center(r0, 4), Modifiers::NONE);
+    let _ = fx.run_full_frame(vec![egui::Event::Text("=SUM(".into())], Modifiers::NONE);
+    assert!(fx.app.editing.as_ref().is_some_and(|e| e.buf == "=SUM("));
+    let fp_start = fx.cell_center(r0, 1);
+    let fp_end = fx.cell_center(r0 + 4, 1);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(fp_start)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::PointerMoved(fp_start),
+            egui::Event::PointerButton {
+                pos: fp_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let out_fp = fx.run_full_frame(
+        vec![egui::Event::PointerMoved(fp_end)],
+        Modifiers::NONE,
+    );
+    assert!(
+        find_text_rect(&out_fp.shapes, "5 行 × 1 列", true).is_some(),
+        "formula range drag across 5 rows must show 5 行 × 1 列 HUD"
+    );
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert_eq!(fx.app.editor.name_buf, "5行 × 1列");
+    let out_fp_rel = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: fp_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(find_text_rect(&out_fp_rel.shapes, "5 行 × 1 列", true).is_none());
+}

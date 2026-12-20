@@ -170,6 +170,30 @@ impl SheetApp {
                             self.editor.pick_rect = Some(new_rect);
                             self.status = format!("已插入引用 {label}");
                         }
+                        let past_deadzone = ui
+                            .ctx()
+                            .input(|i| i.pointer.press_origin())
+                            .is_none_or(|op| op.distance(p) >= GRID_DRAG_SELECT_DEADZONE_PX);
+                        if lo != hi || past_deadzone {
+                            let hud_kind = if is_col {
+                                headers::SelectionDragHudKind::WholeCols {
+                                    cols: hi - lo + 1,
+                                    visible_cols: headers::cached_axis_visible_count(
+                                        ctx, view.x.axis, lo, hi, "sel_hud_vis_c",
+                                    ),
+                                    deselect: false,
+                                }
+                            } else {
+                                headers::SelectionDragHudKind::WholeRows {
+                                    rows: hi - lo + 1,
+                                    visible_rows: headers::cached_axis_visible_count(
+                                        ctx, view.y.axis, lo, hi, "sel_hud_vis_r",
+                                    ),
+                                    deselect: false,
+                                }
+                            };
+                            headers::paint_selection_drag_hud(ctx, p, hud_kind);
+                        }
                     }
                 }
             }
@@ -214,6 +238,20 @@ impl SheetApp {
                             }
                             self.editor.pick_rect = Some(new_rect);
                             self.status = format!("已插入引用 {label}");
+                        }
+                        if new_rect.2 > new_rect.0 || new_rect.3 > new_rect.1 {
+                            let hud_kind = headers::SelectionDragHudKind::Cells {
+                                rows: new_rect.2 - new_rect.0 + 1,
+                                cols: new_rect.3 - new_rect.1 + 1,
+                                visible_rows: headers::cached_axis_visible_count(
+                                    ctx, view.y.axis, new_rect.0, new_rect.2, "sel_hud_vis_r",
+                                ),
+                                visible_cols: headers::cached_axis_visible_count(
+                                    ctx, view.x.axis, new_rect.1, new_rect.3, "sel_hud_vis_c",
+                                ),
+                                deselect: false,
+                            };
+                            headers::paint_selection_drag_hud(ctx, p, hud_kind);
                         }
                     }
                 }
@@ -491,6 +529,7 @@ impl SheetApp {
                     let r = view.y.index_at(cp.y);
                     let press_mode = std::mem::replace(&mut self.interaction.grid_press_mode, GridPressMode::None);
                     let mut press_mode = press_mode;
+                    let mut hud_rect_info: Option<(CellRect, bool)> = None;
                     match &mut press_mode {
                         GridPressMode::CtrlDeselect {
                             anchor,
@@ -514,6 +553,10 @@ impl SheetApp {
                                 );
                                 ctx.request_repaint();
                             }
+                            let anchor_rect = self.expand_single_merge_rect((anchor.0, anchor.1, anchor.0, anchor.1));
+                            if cut != anchor_rect {
+                                hud_rect_info = Some((cut, true));
+                            }
                         }
                         GridPressMode::ShiftExtend { anchor } => {
                             let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
@@ -522,16 +565,36 @@ impl SheetApp {
                             {
                                 ctx.request_repaint();
                             }
+                            let rect = self.expand_single_merge_rect(self.sel_rect());
+                            if rect.2 > rect.0 || rect.3 > rect.1 {
+                                hud_rect_info = Some((rect, false));
+                            }
                         }
                         GridPressMode::Replace { anchor }
-                        | GridPressMode::CtrlAdd { anchor }
-                        | GridPressMode::CtrlShiftExtend { anchor } => {
+                        | GridPressMode::CtrlAdd { anchor } => {
                             // 拖选按完整合并闭包检查：既防中间禁选格，又保证跨合并单元格时自动包住最后一块完整合并区域
                             let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
                             if self.apply_selection_span(*anchor, (r, c), false)
                                 && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
                             {
                                 ctx.request_repaint();
+                            }
+                            let rect = self.expand_single_merge_rect(self.sel_rect());
+                            let anchor_rect = self.expand_single_merge_rect((anchor.0, anchor.1, anchor.0, anchor.1));
+                            if rect != anchor_rect && (rect.2 > rect.0 || rect.3 > rect.1) {
+                                hud_rect_info = Some((rect, false));
+                            }
+                        }
+                        GridPressMode::CtrlShiftExtend { anchor } => {
+                            let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
+                            if self.apply_selection_span(*anchor, (r, c), false)
+                                && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
+                            {
+                                ctx.request_repaint();
+                            }
+                            let rect = self.expand_single_merge_rect(self.sel_rect());
+                            if rect.2 > rect.0 || rect.3 > rect.1 {
+                                hud_rect_info = Some((rect, false));
                             }
                         }
                         GridPressMode::None => {
@@ -542,10 +605,30 @@ impl SheetApp {
                             {
                                 ctx.request_repaint();
                             }
+                            let rect = self.expand_single_merge_rect(self.sel_rect());
+                            if rect.2 > rect.0 || rect.3 > rect.1 {
+                                hud_rect_info = Some((rect, false));
+                            }
                         }
                         GridPressMode::Hyperlink { .. } | GridPressMode::FilterArrow => {}
                     }
                     self.interaction.grid_press_mode = press_mode;
+                    if ui.input(|i| i.pointer.primary_down())
+                        && let Some(((hr1, hc1, hr2, hc2), deselect)) = hud_rect_info
+                    {
+                        let hud_kind = headers::SelectionDragHudKind::Cells {
+                            rows: hr2 - hr1 + 1,
+                            cols: hc2 - hc1 + 1,
+                            visible_rows: headers::cached_axis_visible_count(
+                                ctx, view.y.axis, hr1, hr2, "sel_hud_vis_r",
+                            ),
+                            visible_cols: headers::cached_axis_visible_count(
+                                ctx, view.x.axis, hc1, hc2, "sel_hud_vis_c",
+                            ),
+                            deselect,
+                        };
+                        headers::paint_selection_drag_hud(ctx, pos, hud_kind);
+                    }
                 }
             }
         }
@@ -1018,6 +1101,35 @@ impl SheetApp {
                                 }
                             }
                         }
+                        let is_deselect = drag.deselect.is_some();
+                        let hud_kind = if drag.is_row {
+                            let (lo, hi) = if is_deselect {
+                                (anchor.min(cur), anchor.max(cur))
+                            } else {
+                                (self.sel.0.min(self.sel_end.0), self.sel.0.max(self.sel_end.0))
+                            };
+                            headers::SelectionDragHudKind::WholeRows {
+                                rows: hi - lo + 1,
+                                visible_rows: headers::cached_axis_visible_count(
+                                    ctx, view.y.axis, lo, hi, "sel_hud_vis_r",
+                                ),
+                                deselect: is_deselect,
+                            }
+                        } else {
+                            let (lo, hi) = if is_deselect {
+                                (anchor.min(cur), anchor.max(cur))
+                            } else {
+                                (self.sel.1.min(self.sel_end.1), self.sel.1.max(self.sel_end.1))
+                            };
+                            headers::SelectionDragHudKind::WholeCols {
+                                cols: hi - lo + 1,
+                                visible_cols: headers::cached_axis_visible_count(
+                                    ctx, view.x.axis, lo, hi, "sel_hud_vis_c",
+                                ),
+                                deselect: is_deselect,
+                            }
+                        };
+                        headers::paint_selection_drag_hud(ctx, p, hud_kind);
                     }
                 } else {
                     self.interaction.header_sel_drag = None;
