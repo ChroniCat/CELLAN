@@ -9262,6 +9262,10 @@ fn restored_charts(
         if chart.source_range != desired.source_range {
             chart.source_range.clone_from(&desired.source_range);
         }
+        if chart.hidden_categories != desired.hidden_categories {
+            chart.hidden_categories.clone_from(&desired.hidden_categories);
+            chart.content_dirty = true;
+        }
         for (series, dest) in chart.series.iter_mut().zip(&desired.series) {
             for (from, to) in [
                 (&mut series.name_ref, &dest.name_ref),

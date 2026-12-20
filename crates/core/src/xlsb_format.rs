@@ -459,10 +459,26 @@ pub(super) fn load_sheet_from_stream(
     let mut merges = Vec::new();
     let mut raw_links = Vec::new();
     let mut has_formulas = false;
+    let mut default_row_twips = 300u16; // OOXML/XLSB standard 15pt default
+    let mut default_row_px: Option<f32> = None;
+    let mut auto_row_heights = Vec::new();
     records(data, |id, b| match id {
         0x0093 if b.len() >= 11 => {
             // BrtWsProp: 3 bytes flags followed by 8-byte BrtColor (`brtcolorTab`).
             sh.tab_color = color(&b[3..11], palette);
+        }
+        0x01e5 if b.len() >= 10 => {
+            // BrtWsFmtInfo: miyDefRwHeight(u16 at 6), flags(u16 at 8; bit 1 = fDyZero)
+            let miy_def = word(b, 6);
+            let zero_height = word(b, 8) & 0x0002 != 0;
+            if !zero_height && miy_def > 0 {
+                default_row_twips = miy_def;
+                let px = crate::layout::pt_to_px(f32::from(miy_def) / 20.);
+                default_row_px = Some(px);
+                if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                    sh.rows.set_default(px);
+                }
+            }
         }
         0 if b.len() >= 4 => {
             let next_row = dword(b, 0);
@@ -472,9 +488,19 @@ pub(super) fn load_sheet_from_stream(
                     if b[11] & 0x10 != 0 {
                         sh.hidden_rows_user.insert(row);
                     }
-                    if b[11] & 0x20 != 0 {
-                        sh.rows
-                            .set(row, crate::layout::pt_to_px(f32::from(word(b, 8)) / 20.));
+                    let twips = word(b, 8);
+                    let f_unsynced = b[11] & 0x20 != 0;
+                    if twips > 0 {
+                        let px = crate::layout::pt_to_px(f32::from(twips) / 20.);
+                        if f_unsynced {
+                            sh.rows.set(row, px);
+                        } else {
+                            let def_px = default_row_px.unwrap_or(crate::layout::DEFAULT_ROW_H);
+                            if twips != default_row_twips && (px - def_px).abs() > 0.5 {
+                                sh.rows.set(row, px);
+                                auto_row_heights.push(row);
+                            }
+                        }
                     }
                     if b[11] & 0x40 != 0
                         && let Some(&sid) = ids.get(dword(b, 4) as usize)
@@ -538,6 +564,11 @@ pub(super) fn load_sheet_from_stream(
         }
         _ => {}
     })?;
+    if !auto_row_heights.is_empty() {
+        sh.auto_row_heights = crate::layout::HiddenIndices::from_intervals(
+            auto_row_heights.into_iter().map(|r| (r, r)),
+        );
+    }
     sh.merges = merges.into();
     Ok((has_formulas, raw_links))
 }
@@ -898,5 +929,94 @@ mod tests {
             assert_eq!(wb.sheets[0].tab_color, want, "BrtColor={brt_color:02X?}");
             assert!(!wb.sheets[0].tab_color_dirty);
         }
+    }
+
+    #[test]
+    fn xlsb_brt_row_hdr_reads_funsynced_zero_non_default_height_as_auto_row_height() {
+        fn push_biff12_rec(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+            if id < 128 {
+                out.push(id as u8);
+            } else {
+                out.push(((id & 127) as u8) | 0x80);
+                out.push((id >> 7) as u8);
+            }
+            let mut len = body.len();
+            loop {
+                let mut byte = (len & 127) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+        }
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("auto_rows.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+        let base_sheet = crate::fixups::read_part_file(&fixture, "xl/worksheets/sheet1.bin").unwrap();
+
+        // Rebuild sheet1.bin: replace/inject BrtWsFmtInfo (0x01E5, default=300 twips=20px)
+        // and append three BrtRowHdr (0) records right before BrtEndSheetData (0x0092).
+        let mut rebuilt = Vec::with_capacity(base_sheet.len() + 128);
+        let mut injected_fmt = false;
+        let mut injected_rows = false;
+        let make_row_hdr = |r: u32, miy_rw: u16, flags: u8| -> Vec<u8> {
+            let mut b = vec![0u8; 17];
+            b[0..4].copy_from_slice(&r.to_le_bytes());
+            b[8..10].copy_from_slice(&miy_rw.to_le_bytes());
+            b[11] = flags;
+            b
+        };
+        let mut ws_fmt = vec![0u8; 12];
+        ws_fmt[6..8].copy_from_slice(&300u16.to_le_bytes()); // 15pt = 20px
+        ws_fmt[8..10].copy_from_slice(&0u16.to_le_bytes());
+
+        super::records(std::io::Cursor::new(&base_sheet), |id, b| {
+            if id == 0x01E5 {
+                push_biff12_rec(&mut rebuilt, 0x01E5, &ws_fmt);
+                injected_fmt = true;
+                return;
+            }
+            if id == 0x0091 && !injected_fmt {
+                push_biff12_rec(&mut rebuilt, 0x01E5, &ws_fmt);
+                injected_fmt = true;
+            }
+            if id == 0x0092 && !injected_rows {
+                // Row 100: 900 twips = 45pt = 60px, fUnsynced=0 -> auto row height (not clipped to 18px!)
+                push_biff12_rec(&mut rebuilt, 0, &make_row_hdr(100, 900, 0x00));
+                // Row 101: 750 twips = 37.5pt = 50px, fUnsynced=1 (0x20) -> manual row height
+                push_biff12_rec(&mut rebuilt, 0, &make_row_hdr(101, 750, 0x20));
+                // Row 102: 300 twips = 15pt = 20px (matches default), fUnsynced=0 -> default, not auto
+                push_biff12_rec(&mut rebuilt, 0, &make_row_hdr(102, 300, 0x00));
+                injected_rows = true;
+            }
+            push_biff12_rec(&mut rebuilt, id, b);
+        })
+        .unwrap();
+        assert!(injected_fmt && injected_rows, "real.xlsb sheet1.bin must contain sheetData");
+
+        crate::patch::append_entry(&path, "xl/worksheets/sheet1.bin", &rebuilt).unwrap();
+        let (wb, _) = super::super::load_xlsb(&path, false, None).unwrap();
+        let sh = &wb.sheets[0];
+        assert!((sh.rows.default_size() - 20.0).abs() < 0.2, "BrtWsFmtInfo default={}", sh.rows.default_size());
+        assert!((sh.rows.size(100) - 60.0).abs() < 0.5, "row 100 auto height={}", sh.rows.size(100));
+        assert!(
+            sh.auto_row_heights.contains(&100),
+            "row 100 (fUnsynced=0 non-default) must be marked in auto_row_heights"
+        );
+        assert!((sh.rows.size(101) - 50.0).abs() < 0.5, "row 101 manual height={}", sh.rows.size(101));
+        assert!(
+            !sh.auto_row_heights.contains(&101),
+            "row 101 (fUnsynced=1) must remain manual"
+        );
+        assert!((sh.rows.size(102) - 20.0).abs() < 0.2);
+        assert!(!sh.auto_row_heights.contains(&102));
     }
 }

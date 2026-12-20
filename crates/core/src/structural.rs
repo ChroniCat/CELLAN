@@ -4404,6 +4404,9 @@ pub fn delete_row_intervals_wb(
                 ..Default::default()
             };
             for ch in sheet.charts.iter_mut() {
+                let old_cat = (!ch.hidden_categories.is_empty())
+                    .then(|| ch.primary_category_ref())
+                    .flatten();
                 let steps = del_map.coalesced_steps_for_texts(
                     std::iter::once(ch.source_range.as_str()).chain(ch.series.iter().flat_map(|s| {
                         [
@@ -4421,9 +4424,19 @@ pub fn delete_row_intervals_wb(
                         shift: &sh,
                         insertions: &[],
                     };
-                    if ch.rewrite_mapped_refs(&ms) {
+                    if ch.rewrite_refs_with(|r| crate::refs::rewrite_mapped(r, &ms)) {
                         sheet.charts_dirty = true;
                     }
+                }
+                if old_cat.is_some()
+                    && ch.remap_hidden_categories_with(
+                        old_cat.as_ref(),
+                        &target_name,
+                        &own_name,
+                        |r, c| del_map.map(r).map(|nr| (nr, c)),
+                    )
+                {
+                    sheet.charts_dirty = true;
                 }
             }
         }

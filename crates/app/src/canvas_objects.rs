@@ -527,6 +527,11 @@ impl SheetApp {
                     pop.chart_idx = ni;
                     if let Some(ch) = self.wb.sheet(si).charts.get(ni) {
                         pop.chart_uid = ch.uid.raw();
+                        if let crate::chart_ui::ChartPopoverBody::Filter(draft) = &mut pop.body {
+                            let tab = draft.tab;
+                            *draft = crate::chart_ui::ChartFilterDraft::from_chart(ch);
+                            draft.tab = tab;
+                        }
                     }
                 }
             } else {

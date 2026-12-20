@@ -101,6 +101,8 @@ pub(crate) struct CellPatch {
 pub(crate) struct RowLayoutPatch {
     /// `Some(Some(px))` sets explicit height in pixels; `Some(None)` resets to default height.
     pub(crate) height_px: Option<Option<f32>>,
+    /// `Some(true)` clears `fUnsynced` (`auto_row_heights`); `Some(false)` sets `fUnsynced`.
+    pub(crate) auto_height: Option<bool>,
     /// `Some(true)` hides the row (`fDyZero`); `Some(false)` unhides it.
     pub(crate) hidden: Option<bool>,
 }
@@ -2036,7 +2038,11 @@ fn rewrite_worksheet_patch_inner(
                     Some(px) => {
                         let tw = px_to_row_twips(px);
                         entry.body[6..8].copy_from_slice(&tw.to_le_bytes());
-                        grbit |= 0x0040; // fUnsynced
+                        if rp.auto_height == Some(true) {
+                            grbit &= !0x0040; // auto-sized row keeps fUnsynced = 0
+                        } else {
+                            grbit |= 0x0040; // manual row height sets fUnsynced = 1
+                        }
                     }
                     None => {
                         let reset_tw = if (crate::layout::pt_to_px(default_row_height as f32 / 20.0)
@@ -2051,6 +2057,12 @@ fn rewrite_worksheet_patch_inner(
                         entry.body[6..8].copy_from_slice(&reset_tw.to_le_bytes());
                         grbit &= !0x0040;
                     }
+                }
+            } else if let Some(is_auto) = rp.auto_height {
+                if is_auto {
+                    grbit &= !0x0040;
+                } else {
+                    grbit |= 0x0040;
                 }
             }
             if let Some(hidden) = rp.hidden {
@@ -4201,6 +4213,7 @@ mod tests {
             RowLayoutPatch {
                 height_px: Some(Some(36.0)),
                 hidden: Some(true),
+                auto_height: None,
             },
         );
         patch.cols.insert(

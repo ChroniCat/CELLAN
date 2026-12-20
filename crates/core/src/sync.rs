@@ -1876,6 +1876,12 @@ pub const AXIS_STRUCTURAL_VERSION: u16 = 1;
 pub const PROTOCOL_GEN_ROW_HEIGHT_AUTO: u16 = 10;
 pub const ROW_HEIGHT_WIRE_VERSION: u16 = 1;
 
+/// Gen 10 peers explicitly negotiate chart-filter sync (`hidden_categories`, `series_name_mode`,
+/// `cat_name_mode` on `PortableChart` and `ChartRefsSnapshot`). Missing version (0) means an older
+/// peer that would silently drop chart filter fields on wire.
+pub const PROTOCOL_GEN_CHART_FILTER: u16 = 10;
+pub const CHART_FILTER_WIRE_VERSION: u16 = 1;
+
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 { AXIS_STRUCTURAL_VERSION } else { 0 }
 }
@@ -1883,6 +1889,14 @@ const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
 const fn negotiated_row_height_wire_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_ROW_HEIGHT_AUTO && version >= 1 {
         ROW_HEIGHT_WIRE_VERSION
+    } else {
+        0
+    }
+}
+
+const fn negotiated_chart_filter_version(generation: u16, version: u16) -> u16 {
+    if generation >= PROTOCOL_GEN_CHART_FILTER && version >= 1 {
+        CHART_FILTER_WIRE_VERSION
     } else {
         0
     }
@@ -2238,6 +2252,7 @@ pub struct ProtocolCapabilities {
     pub style_wire_version: u16,
     pub axis_structural_version: u16,
     pub row_height_wire_version: u16,
+    pub chart_filter_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2268,6 +2283,7 @@ impl ProtocolCapabilities {
             style_wire_version: STYLE_WIRE_VERSION,
             axis_structural_version: AXIS_STRUCTURAL_VERSION,
             row_height_wire_version: ROW_HEIGHT_WIRE_VERSION,
+            chart_filter_version: CHART_FILTER_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2294,6 +2310,7 @@ impl ProtocolCapabilities {
         style_wire_version: u16,
         axis_structural_version: u16,
         row_height_wire_version: u16,
+        chart_filter_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2320,6 +2337,7 @@ impl ProtocolCapabilities {
                     eff_gen,
                     row_height_wire_version,
                 ),
+                chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2331,6 +2349,7 @@ impl ProtocolCapabilities {
                     eff_gen,
                     row_height_wire_version,
                 ),
+                chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2358,6 +2377,7 @@ impl ProtocolCapabilities {
         style_wire_version: u16,
         axis_structural_version: u16,
         row_height_wire_version: u16,
+        chart_filter_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2386,6 +2406,7 @@ impl ProtocolCapabilities {
                     eff_gen,
                     row_height_wire_version,
                 ),
+                chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2397,6 +2418,7 @@ impl ProtocolCapabilities {
                     eff_gen,
                     row_height_wire_version,
                 ),
+                chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2506,6 +2528,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_auto_row_heights(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_ROW_HEIGHT_AUTO && self.row_height_wire_version >= 1
+    }
+
+    #[inline]
+    pub const fn supports_chart_filter_sync(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_CHART_FILTER && self.chart_filter_version >= 1
     }
 
     pub const fn supports_axis_spans(&self) -> bool {
@@ -2703,6 +2730,8 @@ pub enum Msg {
         axis_structural_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         row_height_wire_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        chart_filter_version: u16,
         // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
@@ -2762,6 +2791,8 @@ pub enum Msg {
         axis_structural_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         row_height_wire_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        chart_filter_version: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -3477,6 +3508,7 @@ impl Msg {
                 style_wire_version,
                 axis_structural_version,
                 row_height_wire_version,
+                chart_filter_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3497,6 +3529,7 @@ impl Msg {
                 style_wire_version,
                 axis_structural_version,
                 row_height_wire_version,
+                chart_filter_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3517,6 +3550,7 @@ impl Msg {
                 style_wire_version,
                 axis_structural_version,
                 row_height_wire_version,
+                chart_filter_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3539,6 +3573,7 @@ impl Msg {
                 style_wire_version,
                 axis_structural_version,
                 row_height_wire_version,
+                chart_filter_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -10515,6 +10550,42 @@ mod tests {
         // Invalid height / out-of-range row rejected by valid().
         assert!(!SheetMetaKind::RowHeightsAuto(vec![(0, f32::NAN, true)]).valid(0));
         assert!(!SheetMetaKind::RowHeightsAuto(vec![(MAX_ROWS, 24.0, true)]).valid(0));
+    }
+
+    #[test]
+    fn chart_filter_version_requires_explicit_gen10_offer_on_both_handshake_messages() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, supported) in [
+                (9, Some(1), false),
+                (10, None, false),
+                (10, Some(0), false),
+                (10, Some(1), true),
+                (10, Some(3), true),
+            ] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "sheet", "name": "peer", "proof": "proof",
+                    "peers": [], "protocol_gen": generation, "style_wire_version": 1,
+                });
+                if let Some(version) = offered {
+                    wire["chart_filter_version"] = version.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(
+                    caps.supports_chart_filter_sync(),
+                    supported,
+                    "{kind} gen={generation} offered={offered:?}"
+                );
+                assert_eq!(caps.chart_filter_version, u16::from(supported));
+                assert_eq!(
+                    serde_json::to_value(&msg)
+                        .unwrap()
+                        .get("chart_filter_version")
+                        .is_some(),
+                    offered.is_some_and(|v| v > 0)
+                );
+            }
+        }
     }
 
     #[test]

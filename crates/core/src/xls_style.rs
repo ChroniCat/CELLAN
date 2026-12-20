@@ -166,15 +166,51 @@ struct RawXfRec {
     hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RawExtColor {
+    Rgb([u8; 3], i16),
+    Indexed(usize, i16),
+    Theme(u8, i16),
+}
+
+impl RawExtColor {
+    fn resolve(self, palette: &[[u8; 3]; 64], theme_palette: &[[u8; 3]]) -> Option<[u8; 3]> {
+        let apply_tint = |rgb: [u8; 3], tint: i16| -> [u8; 3] {
+            if tint == 0 {
+                rgb
+            } else {
+                crate::style_theme::tint_rgb(
+                    rgb,
+                    tint as f32 / if tint < 0 { 32768.0 } else { 32767.0 },
+                )
+            }
+        };
+        match self {
+            Self::Rgb(rgb, tint) => Some(apply_tint(rgb, tint)),
+            Self::Indexed(idx, tint) => palette.get(idx).map(|&base| apply_tint(base, tint)),
+            Self::Theme(idx, tint) => {
+                let pal = if theme_palette.is_empty() {
+                    &crate::style_theme::DEFAULT_THEME_PALETTE[..]
+                } else {
+                    theme_palette
+                };
+                pal.get(crate::style_theme::scheme_index(idx))
+                    .map(|&base| apply_tint(base, tint))
+            }
+        }
+    }
+}
+
 /// 单遍 Workbook Globals 样式构建器：在 Globals 扫描过程中同步收集
-/// `PALETTE` / `FONT` / `FORMAT` / `XF` / `XFExt`，结束时再统一解析调色板，
-/// 无论 `PALETTE` 出现在 `FONT`/`XF` 之前还是之后都只需扫描 Globals 一次。
+/// `PALETTE` / `THEME` / `FONT` / `FORMAT` / `XF` / `XFExt`，结束时再统一解析调色板与主题色，
+/// 无论 `PALETTE` / `THEME` 出现在 `FONT`/`XF`/`XFExt` 之前还是之后都只需扫描 Globals 一次。
 pub(crate) struct BiffStyleBuilder {
     palette: [[u8; 3]; 64],
+    theme_palette: Vec<[u8; 3]>,
     fonts: Vec<RawFontRec>,
     formats: HashMap<u16, String>,
     xfs: Vec<RawXfRec>,
-    ext_colors: HashMap<usize, Vec<(u16, [u8; 3])>>,
+    ext_colors: HashMap<usize, Vec<(u16, RawExtColor)>>,
 }
 
 impl Default for BiffStyleBuilder {
@@ -187,11 +223,16 @@ impl BiffStyleBuilder {
     pub(crate) fn new() -> Self {
         Self {
             palette: DEFAULT_PALETTE,
+            theme_palette: Vec::new(),
             fonts: Vec::new(),
             formats: HashMap::new(),
             xfs: Vec::new(),
             ext_colors: HashMap::new(),
         }
+    }
+
+    pub(crate) fn set_theme_palette(&mut self, palette: Vec<[u8; 3]>) {
+        self.theme_palette = palette;
     }
 
     pub(crate) fn feed_record(&mut self, typ: u16, body: &[u8]) {
@@ -227,7 +268,7 @@ impl BiffStyleBuilder {
                 self.formats.insert(id, s);
             }
             0x087D if body.len() >= 20 => {
-                // XFExt FullColorExt supplies exact colors beyond the BIFF8 palette.
+                // XFExt FullColorExt supplies exact RGB, indexed+tint, and theme+tint colors.
                 let index = usize::from(u16le(body, 14).unwrap());
                 let mut at = 20;
                 for _ in 0..u16le(body, 18).unwrap() {
@@ -238,14 +279,26 @@ impl BiffStyleBuilder {
                     if size < 4 || end > body.len() {
                         break;
                     }
-                    if size == 20 && u16le(body, at + 4) == Some(2) {
-                        let rgb = [body[at + 8], body[at + 9], body[at + 10]];
-                        let tint = u16le(body, at + 6).unwrap() as i16;
-                        let rgb = crate::style_theme::tint_rgb(
-                            rgb,
-                            tint as f32 / if tint < 0 { 32768.0 } else { 32767.0 },
-                        );
-                        self.ext_colors.entry(index).or_default().push((kind, rgb));
+                    if size == 20 {
+                        let xclr_type = u16le(body, at + 4).unwrap_or(0);
+                        let tint = u16le(body, at + 6).unwrap_or(0) as i16;
+                        let raw_color = match xclr_type {
+                            1 => u32le(body, at + 8)
+                                .map(|v| v as usize)
+                                .filter(|&idx| idx < 64)
+                                .map(|idx| RawExtColor::Indexed(idx, tint)),
+                            2 => Some(RawExtColor::Rgb(
+                                [body[at + 8], body[at + 9], body[at + 10]],
+                                tint,
+                            )),
+                            3 => u32le(body, at + 8)
+                                .and_then(|v| u8::try_from(v).ok())
+                                .map(|idx| RawExtColor::Theme(idx, tint)),
+                            _ => None,
+                        };
+                        if let Some(c) = raw_color {
+                            self.ext_colors.entry(index).or_default().push((kind, c));
+                        }
                     }
                     at = end;
                 }
@@ -406,7 +459,10 @@ impl BiffStyleBuilder {
                     .or_else(|| builtin_format(xf.format).map(|s| s.to_string()))
                     .unwrap_or_default();
                 if let Some(colors) = self.ext_colors.get(&index) {
-                    for &(kind, rgb) in colors {
+                    for &(kind, raw_color) in colors {
+                        let Some(rgb) = raw_color.resolve(&palette, &self.theme_palette) else {
+                            continue;
+                        };
                         match kind {
                             4 => {
                                 if let Some(pattern) = &mut st.fill_pattern {
@@ -544,6 +600,12 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
                 eprintln!("[sheet] off={off} {name:?}");
             }
         } else {
+            if typ == crate::xls_layout::THEME
+                && let Some(pal) =
+                    crate::xls_layout::parse_biff_theme_palette(stream, i + 4, len)
+            {
+                builder.set_theme_palette(pal);
+            }
             builder.feed_record(typ, body);
         }
         let next = (i + 4 + len).min(stream.len());
@@ -1083,5 +1145,114 @@ mod tests {
         assert_eq!((*r, *c), (2, 3));
         assert_eq!(st.color, [240, 90, 40]);
         assert_eq!(st.fill, Some([210, 245, 220]));
+    }
+
+    #[test]
+    fn biff8_xfext_resolves_theme_tint_after_xfext_and_indexed_tint() {
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        // Helper for a 20-byte XFExt FullColorExt property: kind(2) size=20(2) xclrType(2) tint(2) value(4) reserved(8)
+        let make_xfext = |ixfe: u16, props: &[(u16, u16, i16, u32)]| -> Vec<u8> {
+            let mut b = vec![0u8; 20];
+            b[0..2].copy_from_slice(&0x087Du16.to_le_bytes());
+            b[14..16].copy_from_slice(&ixfe.to_le_bytes());
+            b[18..20].copy_from_slice(&(props.len() as u16).to_le_bytes());
+            for &(kind, xclr_type, tint, val) in props {
+                b.extend_from_slice(&kind.to_le_bytes());
+                b.extend_from_slice(&20u16.to_le_bytes());
+                b.extend_from_slice(&xclr_type.to_le_bytes());
+                b.extend_from_slice(&tint.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
+                b.extend_from_slice(&[0u8; 8]);
+            }
+            rec(0x087D, &b)
+        };
+
+        // Custom THEME (0x0896) zip with distinct accent1=#112233, accent2=#AABBCC
+        let theme_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Custom">
+  <a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+  <a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F3F4F6"/></a:lt2>
+  <a:accent1><a:srgbClr val="112233"/></a:accent1><a:accent2><a:srgbClr val="AABBCC"/></a:accent2>
+  <a:accent3><a:srgbClr val="334455"/></a:accent3><a:accent4><a:srgbClr val="445566"/></a:accent4>
+  <a:accent5><a:srgbClr val="556677"/></a:accent5><a:accent6><a:srgbClr val="667788"/></a:accent6>
+  <a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+</a:clrScheme></a:themeElements></a:theme>"#;
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("theme/theme/theme1.xml", opts).unwrap();
+            std::io::Write::write_all(&mut zw, theme_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut theme_body = vec![0u8; 16];
+        theme_body[0..2].copy_from_slice(&0x0896u16.to_le_bytes());
+        theme_body[12..16].copy_from_slice(&166925u32.to_le_bytes());
+        theme_body.extend_from_slice(&zip_buf);
+
+        let mut s = Vec::new();
+        s.extend(rec(0x0809, &bof_g));
+        s.extend(font(220, 0, 400, "Calibri"));
+        // XF 0 (default), XF 1 (solid fill + font), XF 2 (solid fill)
+        s.extend(rec(0x00E0, &[0u8; 20]));
+        let mut xf_solid = vec![0u8; 20];
+        xf_solid[17] = 1 << 2; // fls = 1 (solid)
+        xf_solid[18] = 64;
+        s.extend(rec(0x00E0, &xf_solid)); // XF 1
+        s.extend(rec(0x00E0, &xf_solid)); // XF 2
+
+        // Place XFExt BEFORE THEME to prove deferred finish() resolves THEME regardless of order.
+        let tint_pos40: i16 = 13107; // +0.4
+        let tint_neg25: i16 = -8192; // -0.25
+        let tint_pos50: i16 = 16384; // +0.5
+        // XF 1: kind 4 (fill fg) = theme 4 (accent1) +0.4; kind 13 (font) = theme 5 (accent2) -0.25
+        s.extend(make_xfext(1, &[(4, 3, tint_pos40, 4), (13, 3, tint_neg25, 5)]));
+        // XF 2: kind 4 (fill fg) = indexed icv 10 (Red [255,0,0]) +0.5
+        s.extend(make_xfext(2, &[(4, 1, tint_pos50, 10)]));
+        // THEME record comes AFTER XFExt
+        s.extend(rec(0x0896, &theme_body));
+
+        let bs_patch = s.len() + 4;
+        s.extend(boundsheet(0, "ThemeXF"));
+        s.extend(rec(0x000A, &[]));
+
+        let off = s.len() as u32;
+        s[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        s.extend(rec(0x0809, &bof_s));
+        for (c, ixfe) in [(0u16, 1u16), (1u16, 2u16)] {
+            let mut cell = Vec::new();
+            cell.extend_from_slice(&0u16.to_le_bytes());
+            cell.extend_from_slice(&c.to_le_bytes());
+            cell.extend_from_slice(&ixfe.to_le_bytes());
+            s.extend(rec(BLANK, &cell));
+        }
+        s.extend(rec(0x000A, &[]));
+
+        let want_fill1 = crate::style_theme::tint_rgb([0x11, 0x22, 0x33], f32::from(tint_pos40) / 32767.0);
+        let want_font1 = crate::style_theme::tint_rgb([0xAA, 0xBB, 0xCC], f32::from(tint_neg25) / 32767.0);
+        let want_fill2 = crate::style_theme::tint_rgb([255, 0, 0], f32::from(tint_pos50) / 32767.0);
+
+        let parsed = parse(&s);
+        assert_eq!(parsed.sheets[0].cells.len(), 2);
+        assert_eq!(parsed.sheets[0].cells[0].2.fill, Some(want_fill1));
+        assert_eq!(parsed.sheets[0].cells[0].2.color, want_font1);
+        assert_eq!(parsed.sheets[0].cells[1].2.fill, Some(want_fill2));
+
+        let biff = crate::xls_read::try_load_biff8(std::path::Path::new("theme_xf.xls"), &s, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        let sh = &biff.workbook.sheets[0];
+        let st1 = biff.workbook.styles.get(sh.style_of(0, 0));
+        let st2 = biff.workbook.styles.get(sh.style_of(0, 1));
+        assert_eq!(st1.fill, Some(want_fill1), "xls_read XFExt theme+tint fill");
+        assert_eq!(st1.color, want_font1, "xls_read XFExt theme+tint font");
+        assert_eq!(st2.fill, Some(want_fill2), "xls_read XFExt indexed+tint fill");
     }
 }

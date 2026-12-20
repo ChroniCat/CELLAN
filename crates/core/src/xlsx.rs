@@ -45,7 +45,17 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
                 sheet.cols.set_default(*w);
             }
         }
+        if let Some(def_h) = sz.default_row_height
+            && (def_h - crate::layout::DEFAULT_ROW_H).abs() > 0.5
+        {
+            sheet.rows.set_default(def_h);
+        }
         sheet.rows.set_many(sz.rows.iter().map(|(r, h)| (*r, *h)));
+        if !sz.auto_row_heights.is_empty() {
+            sheet.auto_row_heights = crate::layout::HiddenIndices::from_intervals(
+                sz.auto_row_heights.iter().map(|&r| (r, r)),
+            );
+        }
         sheet.hidden_cols = crate::layout::HiddenIndices::from_intervals(sz.hidden_cols.iter().copied());
         sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(sz.hidden_rows.iter().map(|&r| (r, r)));
         sheet.freeze=sz.freeze;
@@ -58,6 +68,9 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         sheet.page = sz.page.clone();
         for (address,link) in &sz.links {sheet.hyperlinks.insert(*address, link.clone());}
         sheet.protection = sz.protection.clone().filter(|p|p.sheet || p.objects || p.scenarios);
+        if !sz.protected_ranges.is_empty() {
+            sheet.protected_ranges = sz.protected_ranges.clone();
+        }
         sheet.hidden = sz.visibility != crate::model::SheetVisibility::Visible;
         sheet.very_hidden = sz.visibility == crate::model::SheetVisibility::VeryHidden;
     }
@@ -977,7 +990,7 @@ fn load_document_contents(
                             && wb.sheets.iter().any(|s| s.has_formulas())
                         {
                             diag.open_formula_cache.offline_biff_inputs =
-                                biff_reference_cache::covered_reference_inputs(&mut wb, &pf.wb_stream);
+                                biff_reference_cache::covered_biff_reference_inputs(&mut wb, &pf.wb_stream);
                         }
                     }
                     Err(e) => {
@@ -1431,10 +1444,13 @@ fn load_rust_inner_opts<'a>(
     // F24：回退路径同样优先单遍解析 `xl/styles.xml`（只解压一次、只解析一次），
     // 仅在样式表 XML 畸形无法通过严格流式解析时回退至容错旧解析并复用已解压文本。
     let (fallback_parsed, theme_book, ext_book, ooxml_styles, fallback_dxfs, fallback_dxf_ext) =
-        if header.is_some() {
+        if let Some(h) = header.as_ref() {
             (
                 None,
-                crate::style_theme::ThemeBook::default(),
+                crate::style_theme::ThemeBook {
+                    palette: h.parsed_styles.theme_palette.clone(),
+                    ..Default::default()
+                },
                 crate::style_ext::StyleExt::default(),
                 Vec::new(),
                 Vec::new(),
@@ -2030,6 +2046,7 @@ fn load_rust_inner_opts<'a>(
                 let cache_ref = &drawing_cache;
                 let sheets_ref = &wb.sheets;
                 let styles_ref = &wb.styles;
+                let theme_ref = &theme_book;
                 let ds = wb.date_system;
                 s.spawn(move || match charts_zip {
                     Some(mut zip) => crate::charts::load_charts_all_from_zip(
@@ -2038,6 +2055,7 @@ fn load_rust_inner_opts<'a>(
                         Some(cache_ref),
                         sheets_ref,
                         Some(styles_ref),
+                        Some(theme_ref),
                         ds,
                     ),
                     None => crate::charts::load_charts_all_in(path, sheets_ref, Some(styles_ref), ds),
@@ -7323,12 +7341,17 @@ fn try_load_ooxml_from_memory(
         }
     }
     if zip_has_charts || zip_has_drawing {
+        let chart_theme = crate::style_theme::ThemeBook {
+            palette: header.parsed_styles.theme_palette.clone(),
+            ..Default::default()
+        };
         match crate::charts::load_charts_all_from_zip(
             &mut shared_zip,
             &targets,
             Some(&drawing_cache),
             &wb.sheets,
             Some(&wb.styles),
+            Some(&chart_theme),
             wb.date_system,
         ) {
             Ok(all) => {

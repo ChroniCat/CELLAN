@@ -1192,8 +1192,13 @@ fn diff_sheet_incremental_with_equiv(
         let a_map: BTreeMap<u32, f32> = after.rows.entries().map(|(&r, &h)| (r, h)).collect();
         for (&r, &h) in &a_map {
             ensure!(r <= u32::from(u16::MAX), "自定义行高行号 {} 超出 BIFF8 65536 行上限", r + 1);
-            if b_map.get(&r).copied() != Some(h) {
-                diff.rows.entry(r).or_default().height_px = Some(Some(h));
+            let b_h = b_map.get(&r).copied();
+            let a_auto = after.auto_row_heights.contains(&r);
+            let b_auto = before.auto_row_heights.contains(&r);
+            if b_h != Some(h) || b_auto != a_auto {
+                let rp = diff.rows.entry(r).or_default();
+                rp.height_px = Some(Some(h));
+                rp.auto_height = Some(a_auto);
             }
         }
         for (&r, &h) in &b_map {
@@ -1201,7 +1206,9 @@ fn diff_sheet_incremental_with_equiv(
                 && default_row_px.is_none_or(|def_px| (h - def_px).abs() >= 0.01)
             {
                 ensure!(r <= u32::from(u16::MAX), "行号 {} 超出 BIFF8 65536 行上限", r + 1);
-                diff.rows.entry(r).or_default().height_px = Some(None);
+                let rp = diff.rows.entry(r).or_default();
+                rp.height_px = Some(None);
+                rp.auto_height = Some(false);
             }
         }
     }
@@ -1695,25 +1702,39 @@ fn same_biff8_row_heights(before: &Sheet, after: &Sheet, default_row_px: Option<
     let b: std::collections::BTreeMap<_, _> = before.rows.entries().collect();
     let a: std::collections::BTreeMap<_, _> = after.rows.entries().collect();
     if a == b {
-        return true;
+        return before.auto_row_heights == after.auto_row_heights;
     }
     let Some(def_px) = default_row_px else {
         return false;
     };
-    a.iter().all(|(r, &h)| b.get(r).copied() == Some(h))
+    let same_auto = |r: &u32| before.auto_row_heights.contains(r) == after.auto_row_heights.contains(r);
+    let heights_ok = a.iter().all(|(r, &h)| b.get(r).copied() == Some(h) && same_auto(r))
         && b.iter().all(|(r, &h)| {
-            a.get(r).copied() == Some(h) || (!a.contains_key(r) && (h - def_px).abs() < 0.01)
+            (a.get(r).copied() == Some(h) && same_auto(r))
+                || (!a.contains_key(r)
+                    && (h - def_px).abs() < 0.01
+                    && !after.auto_row_heights.contains(r))
+        });
+    if !heights_ok {
+        return false;
+    }
+    before
+        .auto_row_heights
+        .symmetric_difference_intervals(&after.auto_row_heights)
+        .into_iter()
+        .all(|(lo, hi)| {
+            (lo..=hi).all(|r| {
+                !a.contains_key(&r)
+                    && b.get(&r).is_some_and(|&&h| (h - def_px).abs() < 0.01)
+            })
         })
 }
 
 fn worksheet_default_row_px(data: &[u8], start: usize) -> Option<f32> {
     let mut def_px = None;
     let _ = worksheet_records(data, start, |id, r| {
-        if id == 0x0225 && r.len() >= 4 {
-            let twips = word(data, r.start + 2)?;
-            if twips != 0 && twips != 0x00FF {
-                def_px = Some(crate::layout::pt_to_px(twips as f32 / 20.0));
-            }
+        if id == crate::xls_layout::DEFAULTROWHEIGHT && r.len() >= 4 {
+            def_px = crate::xls_layout::decode_default_row_height_px(&data[r.clone()]);
         }
         Ok(())
     });

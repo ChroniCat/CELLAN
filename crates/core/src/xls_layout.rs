@@ -15,6 +15,7 @@ pub struct SheetSizes {
     pub name: String,
     pub visibility: crate::model::SheetVisibility,
     pub protection: Option<crate::protection::SheetProtection>,
+    pub protected_ranges: Vec<crate::protection::ProtectedRange>,
     pub hidden_cols: Vec<(u32, u32)>,
     pub hidden_rows: Vec<u32>,
     pub freeze: Option<(u32,u32)>,
@@ -26,6 +27,10 @@ pub struct SheetSizes {
     pub cols: Vec<(u32, u32, f32)>,
     /// (行, 像素高)
     pub rows: Vec<(u32, f32)>,
+    /// 工作表 `DEFAULTROWHEIGHT (0x0225)` 像素高（非默认 0x00FF 且非零高时）
+    pub default_row_height: Option<f32>,
+    /// `fUnsynced == 0` 的非默认自适应行高行号集合
+    pub auto_row_heights: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,9 +44,12 @@ const BOUNDSHEET: u16 = 0x0085;
 const PALETTE: u16 = 0x0092;
 const COLINFO: u16 = 0x007D;
 const ROW: u16 = 0x0208;
+pub(crate) const DEFAULTROWHEIGHT: u16 = 0x0225;
 pub(crate) const WINDOW2: u16 = 0x023E;
 pub(crate) const SCL: u16 = 0x00A0;
 pub(crate) const SHEETEXT: u16 = 0x0862;
+pub(crate) const SHEETPROTECTION: u16 = 0x0867;
+pub(crate) const RANGEPROTECTION: u16 = 0x0868;
 pub(crate) const THEME: u16 = 0x0896;
 const CONTINUE: u16 = 0x003C;
 const CONTINUEFRT: u16 = 0x0812;
@@ -98,6 +106,281 @@ fn decode_xl_unicode_str(body: &[u8]) -> Option<String> {
             .collect();
         Some(String::from_utf16_lossy(&units))
     }
+}
+
+fn decode_xl_unicode_str_with_len(body: &[u8]) -> Option<(String, usize)> {
+    if body.len() < 3 {
+        return None;
+    }
+    let cch = usize::from(u16le(body, 0)?);
+    let flags = *body.get(2)?;
+    let mut off = 3usize;
+    let c_run = if (flags & 0x08) != 0 {
+        let n = usize::from(u16le(body, off)?);
+        off += 2;
+        n
+    } else {
+        0
+    };
+    let cb_ext = if (flags & 0x04) != 0 {
+        let n = u32le(body, off)? as usize;
+        off += 4;
+        n
+    } else {
+        0
+    };
+    let wide = (flags & 0x01) != 0;
+    let byte_len = cch.checked_mul(if wide { 2 } else { 1 })?;
+    let chars_end = off.checked_add(byte_len)?;
+    let raw = body.get(off..chars_end)?;
+    let text = if !wide {
+        raw.iter().map(|&b| char::from(b)).collect()
+    } else {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    let tail = c_run.checked_mul(4)?.checked_add(cb_ext)?;
+    let total = chars_end.checked_add(tail)?;
+    if total > body.len() {
+        return None;
+    }
+    Some((text, total))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BiffSheetProtection {
+    /// Non-protection `FeatHdr` (e.g., `ISFFEC2 = 3` ignored formula errors, `ISFFACTOID = 4`).
+    IgnoredOtherFeature,
+    Modeled(crate::protection::ProtPerms),
+    Unmodeled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BiffRangeProtection {
+    /// Non-protection `Feat` (e.g., `ISFFEC2 = 3` ignored formula errors).
+    IgnoredOtherFeature,
+    Modeled(crate::protection::ProtectedRange),
+    /// Malformed or contains unmodeled binary Windows security descriptor (`fSD != 0`).
+    Unmodeled(Option<crate::protection::ProtectedRange>),
+}
+
+/// MS-XLS §2.4.111 `FeatHdr (0x0867)` + §2.5.107 `EnhancedProtection` (`isf == 0x0002`).
+pub(crate) fn parse_sheet_protection(body: &[u8]) -> BiffSheetProtection {
+    let Some(isf) = u16le(body, 12) else {
+        return BiffSheetProtection::Unmodeled;
+    };
+    if isf != 0x0002 {
+        return BiffSheetProtection::IgnoredOtherFeature;
+    }
+    if body.len() != 23 || u16le(body, 0) != Some(SHEETPROTECTION) {
+        return BiffSheetProtection::Unmodeled;
+    }
+    let cb_hdr_data = u32le(body, 15).unwrap_or(0);
+    if cb_hdr_data != 0xFFFF_FFFF && cb_hdr_data != 4 {
+        return BiffSheetProtection::Unmodeled;
+    }
+    let bits = u32le(body, 19).unwrap_or(0);
+    if (bits & !0x7FFF) != 0 {
+        return BiffSheetProtection::Unmodeled;
+    }
+    BiffSheetProtection::Modeled(crate::protection::ProtPerms {
+        edit_objects: bits & 0x0001 != 0,
+        edit_scenarios: bits & 0x0002 != 0,
+        format_cells: bits & 0x0004 != 0,
+        format_columns: bits & 0x0008 != 0,
+        format_rows: bits & 0x0010 != 0,
+        insert_columns: bits & 0x0020 != 0,
+        insert_rows: bits & 0x0040 != 0,
+        insert_links: bits & 0x0080 != 0,
+        delete_columns: bits & 0x0100 != 0,
+        delete_rows: bits & 0x0200 != 0,
+        select_locked: bits & 0x0400 != 0,
+        sort: bits & 0x0800 != 0,
+        auto_filter: bits & 0x1000 != 0,
+        pivot_tables: bits & 0x2000 != 0,
+        select_unlocked: bits & 0x4000 != 0,
+    })
+}
+
+/// Encode MS-XLS §2.4.111 `FeatHdr (0x0867)` (`ISFPROTECTION`) with §2.5.107 `EnhancedProtection`.
+pub(crate) fn encode_sheet_protection(perms: &crate::protection::ProtPerms) -> [u8; 23] {
+    let mut out = [0u8; 23];
+    out[0..2].copy_from_slice(&SHEETPROTECTION.to_le_bytes());
+    out[12..14].copy_from_slice(&0x0002u16.to_le_bytes()); // ISFPROTECTION
+    out[15..19].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let mut bits = 0u32;
+    if perms.edit_objects { bits |= 0x0001; }
+    if perms.edit_scenarios { bits |= 0x0002; }
+    if perms.format_cells { bits |= 0x0004; }
+    if perms.format_columns { bits |= 0x0008; }
+    if perms.format_rows { bits |= 0x0010; }
+    if perms.insert_columns { bits |= 0x0020; }
+    if perms.insert_rows { bits |= 0x0040; }
+    if perms.insert_links { bits |= 0x0080; }
+    if perms.delete_columns { bits |= 0x0100; }
+    if perms.delete_rows { bits |= 0x0200; }
+    if perms.select_locked { bits |= 0x0400; }
+    if perms.sort { bits |= 0x0800; }
+    if perms.auto_filter { bits |= 0x1000; }
+    if perms.pivot_tables { bits |= 0x2000; }
+    if perms.select_unlocked { bits |= 0x4000; }
+    out[19..23].copy_from_slice(&bits.to_le_bytes());
+    out
+}
+
+/// MS-XLS §2.4.110 `Feat (0x0868)` + §2.5.118 `FeatProtection` (`isf == 0x0002`).
+pub(crate) fn parse_range_protection(body: &[u8]) -> BiffRangeProtection {
+    let Some(isf) = u16le(body, 12) else {
+        return BiffRangeProtection::Unmodeled(None);
+    };
+    if isf != 0x0002 {
+        return BiffRangeProtection::IgnoredOtherFeature;
+    }
+    if body.len() < 27 || u16le(body, 0) != Some(RANGEPROTECTION) {
+        return BiffRangeProtection::Unmodeled(None);
+    }
+    let cref = usize::from(u16le(body, 19).unwrap_or(0));
+    let Some(refs_end) = cref.checked_mul(8).and_then(|n| 27usize.checked_add(n)) else {
+        return BiffRangeProtection::Unmodeled(None);
+    };
+    if refs_end + 8 > body.len() {
+        return BiffRangeProtection::Unmodeled(None);
+    }
+    let mut sqref = Vec::with_capacity(cref);
+    let mut valid_refs = cref > 0;
+    for k in 0..cref {
+        let at = 27 + k * 8;
+        let r1 = u16le(body, at).unwrap();
+        let r2 = u16le(body, at + 2).unwrap();
+        let c1 = u16le(body, at + 4).unwrap();
+        let c2 = u16le(body, at + 6).unwrap();
+        if r1 > r2 || c1 > c2 || c2 > 255 {
+            valid_refs = false;
+        } else {
+            sqref.push((u32::from(r1), u32::from(c1), u32::from(r2), u32::from(c2)));
+        }
+    }
+    let f_sd = u32le(body, refs_end).unwrap();
+    let w_password = u32le(body, refs_end + 4).unwrap();
+    let Some((title, title_len)) = decode_xl_unicode_str_with_len(&body[refs_end + 8..]) else {
+        return BiffRangeProtection::Unmodeled(None);
+    };
+    let title_end = refs_end + 8 + title_len;
+    let legacy = (w_password != 0 && w_password <= u32::from(u16::MAX)).then_some(w_password as u16);
+    let range = crate::protection::ProtectedRange {
+        title,
+        security_descriptor: String::new(),
+        sqref,
+        algorithm: String::new(),
+        hash: String::new(),
+        salt: String::new(),
+        spin: 0,
+        legacy,
+    };
+    let modeled = valid_refs
+        && f_sd == 0
+        && w_password <= u32::from(u16::MAX)
+        && title_end == body.len();
+    if modeled {
+        BiffRangeProtection::Modeled(range)
+    } else {
+        BiffRangeProtection::Unmodeled((!range.sqref.is_empty()).then_some(range))
+    }
+}
+
+/// Encode a modeled `ProtectedRange` into MS-XLS §2.4.110 `Feat (0x0868)` + §2.5.118 `FeatProtection`.
+/// Returns `None` if the range uses SHA-512 password hashing, a Windows security descriptor,
+/// empty/overflowing coordinates, or exceeds the 8224-byte BIFF8 record body cap.
+pub(crate) fn encode_range_protection(range: &crate::protection::ProtectedRange) -> Option<Vec<u8>> {
+    if !range.security_descriptor.is_empty()
+        || !range.algorithm.is_empty()
+        || !range.hash.is_empty()
+        || !range.salt.is_empty()
+        || range.sqref.is_empty()
+        || range.sqref.len() > u16::MAX as usize
+    {
+        return None;
+    }
+    for &(r1, c1, r2, c2) in &range.sqref {
+        if r1 > r2 || c1 > c2 || r2 > u32::from(u16::MAX) || c2 > u32::from(u8::MAX) {
+            return None;
+        }
+    }
+    let units: Vec<u16> = range.title.encode_utf16().collect();
+    let cch = u16::try_from(units.len()).ok()?;
+    let wide = !range.title.is_ascii();
+    let title_bytes = 3 + if wide { units.len() * 2 } else { range.title.len() };
+    let total = 27 + range.sqref.len() * 8 + 8 + title_bytes;
+    if total > 8224 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&RANGEPROTECTION.to_le_bytes());
+    out.extend_from_slice(&[0u8; 10]); // grbitFrt(2) + reserved(8)
+    out.extend_from_slice(&0x0002u16.to_le_bytes()); // ISFPROTECTION
+    out.push(0); // reserved1
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    out.extend_from_slice(&(range.sqref.len() as u16).to_le_bytes()); // cref
+    out.extend_from_slice(&0u32.to_le_bytes()); // cbFeatData = 0 per MS-XLS §2.4.110
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved3
+    for &(r1, c1, r2, c2) in &range.sqref {
+        out.extend_from_slice(&(r1 as u16).to_le_bytes());
+        out.extend_from_slice(&(r2 as u16).to_le_bytes());
+        out.extend_from_slice(&(c1 as u16).to_le_bytes());
+        out.extend_from_slice(&(c2 as u16).to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // fSD = 0
+    out.extend_from_slice(&range.legacy.map(u32::from).unwrap_or(0).to_le_bytes()); // wPassword
+    out.extend_from_slice(&cch.to_le_bytes());
+    if wide {
+        out.push(1);
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    } else {
+        out.push(0);
+        out.extend_from_slice(range.title.as_bytes());
+    }
+    Some(out)
+}
+
+/// Nearest BIFF8 standard palette index (`8..=63`) for an RGB color, used for legacy
+/// `SheetExt.icvPlain` fallback alongside the exact 24-bit `CFColor` RGB value.
+pub(crate) fn nearest_default_palette_icv(rgb: [u8; 3]) -> u16 {
+    let mut best_idx = 8usize;
+    let mut best_dist = u32::MAX;
+    for (i, &[r, g, b]) in crate::xls_style::DEFAULT_PALETTE.iter().enumerate().skip(8) {
+        let dr = i32::from(rgb[0]) - i32::from(r);
+        let dg = i32::from(rgb[1]) - i32::from(g);
+        let db = i32::from(rgb[2]) - i32::from(b);
+        let d = (dr * dr + dg * dg + db * db) as u32;
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    best_idx as u16
+}
+
+/// Encode MS-XLS §2.4.259 `SheetExt (0x0862)` 40-byte record carrying both nearest legacy
+/// `icvPlain` and exact 24-bit `CFColor` RGB (`xclrType = 2`).
+pub(crate) fn encode_sheetext_tab_color(rgb: [u8; 3]) -> [u8; 40] {
+    let icv = u32::from(nearest_default_palette_icv(rgb) & 0x007F);
+    let mut out = [0u8; 40];
+    out[0..2].copy_from_slice(&SHEETEXT.to_le_bytes());
+    out[12..16].copy_from_slice(&40u32.to_le_bytes()); // cb
+    out[16..20].copy_from_slice(&icv.to_le_bytes()); // icvPlain
+    out[20..24].copy_from_slice(&icv.to_le_bytes()); // icvPlain12
+    out[24..28].copy_from_slice(&2u32.to_le_bytes()); // XCLRRGB
+    out[28..32].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0xFF]);
+    // bytes 32..40 = 0.0f64 numTint
+    out
 }
 
 /// MS-XLS §2.4.140 HeaderFooter (0x089C): Excel 2007+ always writes a 38-byte
@@ -512,6 +795,25 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         _ => { p.scenarios=n!=0; p.perms.edit_scenarios=n==0; }
                     }
                 }
+                SHEETPROTECTION => {
+                    if let BiffSheetProtection::Modeled(perms) = parse_sheet_protection(body) {
+                        let p = out.sheets[si].protection.get_or_insert_with(|| {
+                            crate::protection::SheetProtection {
+                                sheet: false,
+                                objects: false,
+                                scenarios: false,
+                                ..Default::default()
+                            }
+                        });
+                        p.perms = perms;
+                    }
+                }
+                RANGEPROTECTION => match parse_range_protection(body) {
+                    BiffRangeProtection::Modeled(r) | BiffRangeProtection::Unmodeled(Some(r)) => {
+                        out.sheets[si].protected_ranges.push(r);
+                    }
+                    _ => {}
+                },
                 WINDOW2 if body.len() >= 2 => {
                     windows_seen += 1;
                     frozen = u16le(body, 0).unwrap() & 8 != 0;
@@ -549,18 +851,25 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         }
                     }
                 }
+                DEFAULTROWHEIGHT if body.len() >= 4 => {
+                    out.sheets[si].default_row_height = decode_default_row_height_px(body);
+                }
                 ROW if body.len() >= 8 => {
-                    // ROW: rw(0) colMic(2) colMac(4) miyRw(6) ... 行高在偏移 6
+                    // ROW: rw(0) colMic(2) colMac(4) miyRw(6) ... grbit(12)
                     let r = u16le(body, 0).unwrap() as u32;
-                    if u16le(body, 12).is_some_and(|bits| bits & 0x20 != 0) {
+                    let grbit = u16le(body, 12).unwrap_or(0);
+                    if grbit & 0x20 != 0 {
                         out.sheets[si].hidden_rows.push(r);
                     }
-                    let twips = u16le(body, 6).unwrap();
-                    // 255 twips 是 Excel 的默认行高（12.75pt），不必记
-                    if twips != 0 && twips != 0x00FF {
-                        let px = crate::layout::pt_to_px(twips as f32 / 20.0);
-                        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
-                            out.sheets[si].rows.push((r, px));
+                    let raw_miy_rw = u16le(body, 6).unwrap();
+                    if let Some((px, is_auto)) = decode_biff_row_height(
+                        raw_miy_rw,
+                        grbit,
+                        out.sheets[si].default_row_height,
+                    ) {
+                        out.sheets[si].rows.push((r, px));
+                        if is_auto {
+                            out.sheets[si].auto_row_heights.push(r);
                         }
                     }
                 }
@@ -576,6 +885,64 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         i = next;
     }
     out
+}
+
+/// Decode BIFF8 `DEFAULTROWHEIGHT (0x0225)` default height in pixels when non-zero
+/// and not Excel's legacy `0x00FF` (12.75pt) fallback sentinel.
+pub(crate) fn decode_default_row_height_px(body: &[u8]) -> Option<f32> {
+    let grbit = u16le(body, 0)?;
+    if (grbit & 0x0002) != 0 {
+        return None; // fDyZero: default rows hidden
+    }
+    let twips = u16le(body, 2)? & 0x7FFF;
+    if twips == 0 || twips == 0x00FF {
+        return None;
+    }
+    Some(crate::layout::pt_to_px(twips as f32 / 20.0))
+}
+
+/// Decode BIFF8 `ROW (0x0208)` height (`miyRw` + `grbit`) relative to the worksheet's
+/// `DEFAULTROWHEIGHT`.
+///
+/// Returns `Some((px, is_auto))` where `is_auto == true` when `ROW.grbit & 0x0040 == 0`
+/// (`fUnsynced == 0`: Excel auto-computed height, recorded in `Sheet::auto_row_heights`)
+/// and `is_auto == false` when `fUnsynced == 1` (explicit manual height).
+/// Returns `None` when `miyRw` has bit 15 (`0x8000` `fDefault`) set, `twips == 0`,
+/// or the row matches default height.
+pub(crate) fn decode_biff_row_height(
+    raw_miy_rw: u16,
+    grbit: u16,
+    default_row_px: Option<f32>,
+) -> Option<(f32, bool)> {
+    // MS-XLS §2.4.218: bit 15 (`0x8000`) is `fDefault` — row uses sheet default height.
+    if (raw_miy_rw & 0x8000) != 0 {
+        return None;
+    }
+    let twips = raw_miy_rw & 0x7FFF;
+    if twips == 0 {
+        return None;
+    }
+    let f_unsynced = (grbit & 0x0040) != 0;
+    let px = crate::layout::pt_to_px(twips as f32 / 20.0);
+    let def_px = default_row_px.unwrap_or(crate::layout::DEFAULT_ROW_H);
+    if f_unsynced {
+        if (px - def_px).abs() > 0.5 || (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+            Some((px, false))
+        } else {
+            None
+        }
+    } else {
+        // `fUnsynced == 0`: 0x00FF (255 twips = 12.75pt) is Excel's standard BIFF8 default
+        // when the sheet does not specify a custom DEFAULTROWHEIGHT.
+        if twips == 0x00FF && default_row_px.is_none() {
+            return None;
+        }
+        if (px - def_px).abs() > 0.5 {
+            Some((px, true))
+        } else {
+            None
+        }
+    }
 }
 
 /// 读一个 .xls 文件的行列尺寸；不是 CFB（也就是新格式）就返回 None
@@ -793,5 +1160,82 @@ mod tests {
         assert!(sheetext_has_tab_color(&sheet_defs[1].1[4..]));
         assert!(!sheetext_has_tab_color(&sheet_defs[3].1[4..]));
         assert!(sheetext_has_tab_color(&sheet_defs[5].1[4..]));
+    }
+
+    #[test]
+    fn biff8_row_height_respects_fdefault_defaultrowheight_and_funsynced() {
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        let mut globals = Vec::new();
+        globals.extend(rec(BOF, &bof_g));
+        let bs_patch = globals.len() + 4;
+        globals.extend(boundsheet(0, "Rows"));
+        globals.extend(rec(0x000A, &[]));
+
+        let mut stream = globals;
+        let off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        stream.extend(rec(BOF, &bof_s));
+
+        // DEFAULTROWHEIGHT (0x0225): grbit = 0x0001 (fUnsynced), miyRw = 285 twips = 14.25pt = 19.0px
+        let mut drh = [0u8; 4];
+        drh[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+        drh[2..4].copy_from_slice(&285u16.to_le_bytes());
+        stream.extend(rec(DEFAULTROWHEIGHT, &drh));
+
+        let make_row = |rw: u16, miy_rw: u16, grbit: u16| -> Vec<u8> {
+            let mut b = [0u8; 16];
+            b[0..2].copy_from_slice(&rw.to_le_bytes());
+            b[6..8].copy_from_slice(&miy_rw.to_le_bytes());
+            b[12..14].copy_from_slice(&grbit.to_le_bytes());
+            rec(ROW, &b)
+        };
+        // Row 0: bit 15 fDefault=1 with low bits set -> must NOT read as ~2200px; uses sheet default.
+        stream.extend(make_row(0, 0x8000 | 600, 0x0000));
+        // Row 1: non-default height 600 twips (30pt = 40px), fUnsynced=0 -> auto row height.
+        stream.extend(make_row(1, 600, 0x0000));
+        // Row 2: non-default height 720 twips (36pt = 48px), fUnsynced=1 -> manual row height.
+        stream.extend(make_row(2, 720, 0x0040));
+        // Row 3: matches sheet DEFAULTROWHEIGHT (285 twips = 19px), fUnsynced=0 -> omitted.
+        stream.extend(make_row(3, 285, 0x0000));
+        // Row 4: fDefault=1 hidden row -> hidden, default height (not custom/auto, not ~2200px).
+        stream.extend(make_row(4, 0x8000 | 285, 0x0020));
+        stream.extend(rec(0x000A, &[]));
+
+        let parsed = parse(&stream);
+        let s0 = &parsed.sheets[0];
+        assert!(
+            (s0.default_row_height.expect("DEFAULTROWHEIGHT") - 19.0).abs() < 0.2,
+            "default_row_height={:?}",
+            s0.default_row_height
+        );
+        assert_eq!(s0.rows.len(), 2, "only rows 1 and 2 have non-default heights: {:?}", s0.rows);
+        assert_eq!(s0.rows[0].0, 1);
+        assert!((s0.rows[0].1 - 40.0).abs() < 0.5);
+        assert_eq!(s0.rows[1].0, 2);
+        assert!((s0.rows[1].1 - 48.0).abs() < 0.5);
+        assert_eq!(s0.auto_row_heights, vec![1], "fUnsynced=0 non-default row must be auto");
+        assert_eq!(s0.hidden_rows, vec![4]);
+
+        let biff = crate::xls_read::try_load_biff8(Path::new("rows.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        let sh = &biff.workbook.sheets[0];
+        assert!((sh.rows.default_size() - 19.0).abs() < 0.2, "sheet default={}", sh.rows.default_size());
+        assert!((sh.rows.size(0) - 19.0).abs() < 0.2, "fDefault row 0 must not decode bit 15");
+        assert!((sh.rows.size(1) - 40.0).abs() < 0.5);
+        assert!((sh.rows.size(2) - 48.0).abs() < 0.5);
+        assert!((sh.rows.size(3) - 19.0).abs() < 0.2);
+        assert!((sh.rows.size(4) - 19.0).abs() < 0.2);
+        assert!(sh.auto_row_heights.contains(&1), "row 1 must be auto_row_heights");
+        assert!(!sh.auto_row_heights.contains(&2), "row 2 (fUnsynced=1) must stay manual");
+        assert!(!sh.auto_row_heights.contains(&0));
+        assert!(!sh.auto_row_heights.contains(&3));
+        assert!(sh.hidden_rows_user.contains(&4));
     }
 }

@@ -5221,6 +5221,8 @@ impl SheetApp {
 
     /// 按草稿提交图表筛选（系列显隐、隐藏类别下标、名称模式），无变化时严格空操作。
     pub(crate) fn apply_chart_filter_draft(&mut self, ci: usize, draft: &ChartFilterDraft) -> bool {
+        let collab_async = self.net.is_some() && !self.doc.collab.room_lost;
+        let gen_before = self.doc_gen;
         let ok = self.mutate_chart_at(ci, "筛选图表数据", |ch| {
             if !draft.differs_from(ch) {
                 return false;
@@ -5243,13 +5245,19 @@ impl SheetApp {
             true
         });
         if ok {
-            self.status = pick("已应用图表筛选（Ctrl+Z 可撤销）", "Chart filter applied (Ctrl+Z to undo)").into();
+            if !collab_async && self.doc_gen != gen_before {
+                self.status = pick("已应用图表筛选（Ctrl+Z 可撤销）", "Chart filter applied (Ctrl+Z to undo)").into();
+            } else {
+                self.status = pick("正在同步图表筛选…", "Syncing chart filter...").into();
+            }
         }
         ok
     }
 
     /// 一键清除指定图表的全部筛选（恢复所有系列、类别与自动名称模式），无筛选时严格空操作。
     pub(crate) fn clear_chart_filter_at(&mut self, ci: usize) -> bool {
+        let collab_async = self.net.is_some() && !self.doc.collab.room_lost;
+        let gen_before = self.doc_gen;
         let ok = self.mutate_chart_at(ci, "清除图表筛选", |ch| {
             if !ch.has_any_filter() {
                 return false;
@@ -5263,16 +5271,22 @@ impl SheetApp {
             true
         });
         if ok {
-            if let Some(pop) = self.chart_studio.active_popover.as_mut()
-                && pop.chart_idx == ci
-                && let ChartPopoverBody::Filter(draft) = &mut pop.body
-                && let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci)
-            {
-                let tab = draft.tab;
-                *draft = ChartFilterDraft::from_chart(ch);
-                draft.tab = tab;
+            if !collab_async && self.doc_gen != gen_before {
+                if let Some(pop) = self.chart_studio.active_popover.as_mut()
+                    && pop.chart_idx == ci
+                    && let ChartPopoverBody::Filter(draft) = &mut pop.body
+                    && let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci)
+                {
+                    let tab = draft.tab;
+                    *draft = ChartFilterDraft::from_chart(ch);
+                    draft.tab = tab;
+                }
+                self.status = pick("已清除图表筛选", "Chart filter cleared").into();
+            } else {
+                // Keep popover draft untouched until Host confirms the CanvasObjects transaction
+                // (reconcile_canvas_ui_after_remote_mutation rebuilds draft from confirmed chart).
+                self.status = pick("正在同步清除图表筛选…", "Syncing chart filter clear...").into();
             }
-            self.status = pick("已清除图表筛选", "Chart filter cleared").into();
         }
         ok
     }

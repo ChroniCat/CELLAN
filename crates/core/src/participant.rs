@@ -98,6 +98,7 @@ pub(crate) fn chart_refs_match(
             a.part == b.part
                 && (!check_anchor || a.anchor == b.anchor)
                 && a.source_range == b.source_range
+                && a.hidden_categories == b.hidden_categories
                 && a.series.len() == b.series.len()
                 && a.series.iter().zip(&b.series).all(|(s, t)| {
                     s.name_ref == t.name_ref

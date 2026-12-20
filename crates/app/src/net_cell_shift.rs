@@ -105,6 +105,7 @@ pub(super) struct ShiftJournal {
     used_full_overlay_tx: bool,
     used_sheet_tab_tx: bool,
     used_canvas_object_tx: bool,
+    used_chart_filter_sync: bool,
     used_sheet_filter_sync: bool,
     used_peer_eq_meta_sync: bool,
     used_table_tx: bool,
@@ -325,6 +326,7 @@ impl PendingMediaIndex {
 pub(super) struct PreparedOverlayIntro {
     pub(super) key: OverlayCacheKey,
     pub(super) has_cell_images: bool,
+    pub(super) has_chart_filters: bool,
     pub(super) legacy_v190_err: Option<&'static str>,
     pending_media_index: Option<Arc<PendingMediaIndex>>,
     body: Mutex<PreparedOverlayBody>,
@@ -345,10 +347,12 @@ impl PreparedOverlayIntro {
         pending_media_index: Option<Arc<PendingMediaIndex>>,
     ) -> Self {
         let has_cell_images = overlay.has_cell_images();
+        let has_chart_filters = overlay.has_chart_filters();
         let legacy_v190_err = overlay.check_legacy_v190_compatibility().err();
         Self {
             key,
             has_cell_images,
+            has_chart_filters,
             legacy_v190_err,
             pending_media_index,
             body: Mutex::new(PreparedOverlayBody::Pending(Box::new(overlay))),
@@ -2133,6 +2137,11 @@ impl CellShiftHost {
                 "房间中有旧版本客户端，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
+        if patch.needs_chart_filter_sync() && !roster.all_peers_have_cap(|c| c.supports_chart_filter_sync()) {
+            return Err(
+                "房间中有旧版本客户端，请所有成员升级客户端后再使用或修改图表筛选".into(),
+            );
+        }
         if patch.needs_table_image_sync() && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
         }
@@ -3274,6 +3283,7 @@ impl CellShiftHost {
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
+        journal.used_chart_filter_sync |= canonical.needs_chart_filter_sync();
         journal.used_table_tx |= matches!(*canonical, RoomTxPatch::Table(_));
         journal.used_delete_row_intervals_tx |=
             matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
@@ -4502,6 +4512,9 @@ impl CellShiftHost {
                 if j.used_canvas_object_tx && !caps.supports_canvas_object_tx() {
                     return Err("该房间已编辑形状、图表或图片，请升级客户端后加入".into());
                 }
+                if j.used_chart_filter_sync && !caps.supports_chart_filter_sync() {
+                    return Err("该房间已使用图表筛选同步，请升级客户端后加入".into());
+                }
                 if j.used_sheet_filter_sync && !caps.supports_sheet_filter_sync() {
                     return Err("该房间已使用工作表筛选同步，请升级客户端后加入".into());
                 }
@@ -4572,6 +4585,9 @@ impl CellShiftHost {
             let check_prepared = |prepared: &PreparedOverlayIntro| -> Result<(), String> {
                 if !caps.table_image_sync && prepared.has_cell_images {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                }
+                if !caps.supports_chart_filter_sync() && prepared.has_chart_filters {
+                    return Err("此工作簿含图表筛选配置，请升级客户端后加入".into());
                 }
                 if !supports_current_overlay
                     && let Some(err) = prepared.legacy_v190_err
@@ -5046,6 +5062,11 @@ impl Net {
         if matches!(*patch, RoomTxPatch::CanvasObjects(_)) && !self.supports_canvas_object_tx() {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
+            );
+        }
+        if patch.needs_chart_filter_sync() && !self.supports_chart_filter_sync() {
+            return Err(
+                "协作宿主或房间成员版本较旧，请所有成员升级客户端后再使用图表筛选".into(),
             );
         }
         if patch.needs_inserted_border_sync() && !self.supports_inserted_borders() {
