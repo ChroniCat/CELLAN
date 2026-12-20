@@ -746,14 +746,13 @@ pub fn load_defined_names(
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
         return std::collections::HashMap::new();
     };
-    let mut xml = String::new();
-    {
-        use std::io::Read;
-        let Ok(mut f) = zip.by_name("xl/workbook.xml") else {
-            return std::collections::HashMap::new();
-        };
-        let _ = f.read_to_string(&mut xml);
-    }
+    let Some(xml) = crate::fixups::read_zip_part_string_limited(
+        &mut zip,
+        "xl/workbook.xml",
+        crate::fixups::MAX_META_PART_BYTES,
+    ) else {
+        return std::collections::HashMap::new();
+    };
     parse_all_defined_names(&xml)
 }
 

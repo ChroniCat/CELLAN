@@ -82,11 +82,7 @@ fn read_zip_str<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<String> {
-    use std::io::Read;
-    let mut f = zip.by_name(name).ok()?;
-    let mut s = String::new();
-    f.read_to_string(&mut s).ok()?;
-    Some(s)
+    crate::fixups::read_zip_part_string_limited(zip, name, crate::fixups::open_part_cap(name))
 }
 
 /// 解析 xl/styles.xml + xl/theme/*.xml，并读取每张表的 `s=` 序号

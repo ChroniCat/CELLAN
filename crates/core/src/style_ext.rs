@@ -147,14 +147,15 @@ pub struct StyleExt {
 
 /// 解析 styles.xml 的 fills 与 borders（只取图案与对角线这两类未建模属性）
 pub fn load(path: &Path) -> StyleExt {
-    use std::io::Read;
     let Ok(file) = std::fs::File::open(path) else { return StyleExt::default() };
     let Ok(mut zip) = zip::ZipArchive::new(file) else { return StyleExt::default() };
-    let Ok(mut f) = zip.by_name("xl/styles.xml") else { return StyleExt::default() };
-    let mut xml = String::new();
-    if f.read_to_string(&mut xml).is_err() {
+    let Some(xml) = crate::fixups::read_zip_part_string_limited(
+        &mut zip,
+        "xl/styles.xml",
+        crate::fixups::MAX_META_PART_BYTES,
+    ) else {
         return StyleExt::default();
-    }
+    };
     parse(&xml)
 }
 

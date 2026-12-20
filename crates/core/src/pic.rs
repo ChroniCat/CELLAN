@@ -317,10 +317,7 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
 pub fn read_part(path: &Path, part: &str) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
-    let mut f = zip.by_name(part).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    crate::fixups::read_zip_part_limited(&mut zip, part, crate::fixups::MAX_META_PART_BYTES)
 }
 
 /// Content-addressed SHA-256 digest and exact uncompressed byte length of a media asset.

@@ -2193,7 +2193,6 @@ fn pivot_definitions_with_zip<R: std::io::Read + std::io::Seek>(
     shared_zip: Option<&mut zip::ZipArchive<R>>,
     path: &Path,
 ) -> Vec<(String, Vec<u8>)> {
-    use std::io::Read;
     if let Some(zip) = shared_zip {
         let names: Vec<String> = zip
             .file_names()
@@ -2202,11 +2201,13 @@ fn pivot_definitions_with_zip<R: std::io::Read + std::io::Seek>(
             .collect();
         let mut out = Vec::with_capacity(names.len());
         for name in names {
-            if let Ok(mut entry) = zip.by_name(&name) {
-                let mut body = Vec::new();
-                if entry.read_to_end(&mut body).is_ok() {
-                    out.push((name, body));
-                }
+            // F04：超过解压上限的缓存定义直接跳过（与 fixups::read_part_file 一致），不裸读
+            if let Some(body) = crate::fixups::read_zip_part_limited(
+                zip,
+                &name,
+                crate::fixups::MAX_SHEET_PART_BYTES,
+            ) {
+                out.push((name, body));
             }
         }
         return out;

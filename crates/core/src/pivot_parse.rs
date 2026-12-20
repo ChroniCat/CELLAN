@@ -61,10 +61,7 @@ fn resolve_target(owner: &str, target: &str) -> String {
 }
 
 fn read_zip_part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
-    let mut entry = zip.by_name(name).ok()?;
-    let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))
 }
 
 fn parse_rels(xml: &[u8], owner: &str) -> Vec<(String, String, String)> {

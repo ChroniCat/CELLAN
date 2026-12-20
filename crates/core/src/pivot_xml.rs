@@ -13,7 +13,7 @@ pub(crate) mod number_formats;
 
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, XmlVersion, events::{BytesStart, Event}};
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{collections::HashSet, path::Path};
 
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -294,14 +294,15 @@ impl AttachmentPlan {
                 crate::patch::stage_read_part(path, part)
                     .with_context(|| format!("缺少部件 {part}"))
             } else {
-                let mut bytes = Vec::new();
-                disk_zip
+                let mut entry = disk_zip
                     .as_mut()
                     .unwrap()
                     .by_name(part)
-                    .with_context(|| format!("缺少部件 {part}"))?
-                    .read_to_end(&mut bytes)?;
-                Ok(bytes)
+                    .with_context(|| format!("缺少部件 {part}"))?;
+                Ok(crate::fixups::read_zip_entry_limited(
+                    &mut entry,
+                    crate::fixups::open_part_cap(part),
+                )?)
             }
         }
         let workbook = read_part(path, staged, &mut disk_zip, "xl/workbook.xml")?;
@@ -554,7 +555,6 @@ fn read_selected_parts(
     path: &Path,
     select: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
-    use std::io::Read;
     if crate::patch::stage_active_for(path) {
         let mut parts = Vec::new();
         for name in crate::patch::stage_entries(path) {
@@ -571,8 +571,11 @@ fn read_selected_parts(
     let names: Vec<_> = zip.file_names().filter(|name| select(name)).map(str::to_owned).collect();
     let mut parts = Vec::new();
     for name in names {
-        let mut body = Vec::new();
-        zip.by_name(&name)?.read_to_end(&mut body)?;
+        let mut entry = zip.by_name(&name)?;
+        let body = crate::fixups::read_zip_entry_limited(
+            &mut entry,
+            crate::fixups::open_part_cap(&name),
+        )?;
         parts.push((name, body));
     }
     Ok(parts)

@@ -4824,6 +4824,12 @@ impl AuditLog {
     }
 
     pub fn decode_base64(b64: &str) -> Result<Self> {
+        // F04：载荷解压后上限 16 MiB，压缩体不会超过其两倍；先按 Base64 长度拒绝超限载荷再分配
+        const MAX_AUDIT_BASE64_BYTES: usize = 48 * 1024 * 1024;
+        anyhow::ensure!(
+            b64.len() <= MAX_AUDIT_BASE64_BYTES,
+            "审计 Base64 载荷超出安全上限"
+        );
         let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let raw = base64::engine::general_purpose::STANDARD
             .decode(cleaned.as_bytes())
@@ -4917,13 +4923,14 @@ pub fn read_from_zip<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> WorkbookAu
         {
             continue;
         }
-        let Ok(mut f) = zip.by_name(name) else {
+        // F04：超过 64 MiB 解压上限的 customXml 项（不可能是 CELLAN 审计部件）安全跳过
+        let Some(xml) = crate::fixups::read_zip_part_string_limited(
+            zip,
+            name,
+            crate::fixups::MAX_META_PART_BYTES,
+        ) else {
             continue;
         };
-        let mut xml = String::new();
-        if f.read_to_string(&mut xml).is_err() {
-            continue;
-        }
         if !xml.contains(AUDIT_XML_NS) || !xml.contains("cellanAudit") {
             continue;
         }
@@ -4941,12 +4948,13 @@ pub fn read_from_zip<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> WorkbookAu
 
     // 2. 检查 docProps/custom.xml 中的轻量防剥离标记 `_sc_audit_meta`
     if out.log.is_none() && out.parse_error.is_none() {
-        if let Ok(mut f) = zip.by_name("docProps/custom.xml") {
-            let mut xml = String::new();
-            if f.read_to_string(&mut xml).is_ok() {
-                if let Some(marker) = extract_custom_prop(&xml, AUDIT_CUSTOM_PROP_NAME) {
-                    out.stripped_marker = Some(marker);
-                }
+        if let Some(xml) = crate::fixups::read_zip_part_string_limited(
+            zip,
+            "docProps/custom.xml",
+            crate::fixups::MAX_META_PART_BYTES,
+        ) {
+            if let Some(marker) = extract_custom_prop(&xml, AUDIT_CUSTOM_PROP_NAME) {
+                out.stripped_marker = Some(marker);
             }
         }
     }

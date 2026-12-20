@@ -5,7 +5,6 @@
 //! 结构化引用（`Table1[金额]`）在求值前展开成 A1 区域。
 
 use std::collections::{HashMap, BTreeMap};
-use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -314,19 +313,23 @@ pub(crate) fn load_with_filter_xml_from_zip<R: std::io::Read + std::io::Seek>(
     for (sheet_name, part) in targets.iter() {
         let rels = crate::hyperlinks::rels_part(part);
         let Some(rels_idx) = zip.index_for_name(&rels) else { continue };
-        let mut xml = String::new();
-        {
+        let xml = {
             let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            if f.read_to_string(&mut xml).is_err() {
-                continue;
+            match crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES) {
+                Ok(text) => text,
+                Err(_) => continue,
             }
-        }
+        };
         let Ok(parts) = related_parts(&rels, &xml) else { continue };
         for target in parts {
-            let Ok(mut file) = zip.by_name(&target) else { continue };
-            let mut definition = String::new();
-            if file.read_to_string(&mut definition).is_ok()
-                && let Some((table, filter)) = parse_table_with_filter(&definition)
+            let Some(definition) = crate::fixups::read_zip_part_string_limited(
+                zip,
+                &target,
+                crate::fixups::MAX_META_PART_BYTES,
+            ) else {
+                continue;
+            };
+            if let Some((table, filter)) = parse_table_with_filter(&definition)
             {
                 out.entry(sheet_name.clone()).or_default().push((table, filter.map(str::to_owned)));
             }

@@ -1194,7 +1194,6 @@ mod tests {
 /// 工作簿里是否有单元格真的引用了共享字符串（`t="s"`）。
 /// 没有 SST 部件且没人引用时不算问题；有人引用才是数据丢失。
 pub fn any_sheet_uses_shared_strings(path: &Path) -> bool {
-    use std::io::Read;
     let Ok(file) = std::fs::File::open(path) else { return false };
     let Ok(mut zip) = zip::ZipArchive::new(file) else { return false };
     let names: Vec<String> = (0..zip.len())
@@ -1202,11 +1201,13 @@ pub fn any_sheet_uses_shared_strings(path: &Path) -> bool {
         .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
         .collect();
     for n in names {
-        let Ok(mut f) = zip.by_name(&n) else { continue };
-        let mut xml = String::new();
-        if f.read_to_string(&mut xml).is_err() {
+        let Some(xml) = crate::fixups::read_zip_part_string_limited(
+            &mut zip,
+            &n,
+            crate::fixups::MAX_SHEET_PART_BYTES,
+        ) else {
             continue;
-        }
+        };
         if xml.contains("t=\"s\"") || xml.contains("t='s'") {
             return true;
         }

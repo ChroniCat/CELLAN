@@ -222,12 +222,13 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
         .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
     for pname in person_names {
-        if let Ok(mut f) = zip.by_name(&pname) {
-            let mut px = String::new();
-            if f.read_to_string(&mut px).is_ok() {
-                for (id, disp) in parse_persons(&px) {
-                    persons.insert(id, disp);
-                }
+        if let Some(px) = crate::fixups::read_zip_part_string_limited(
+            zip,
+            &pname,
+            crate::fixups::MAX_META_PART_BYTES,
+        ) {
+            for (id, disp) in parse_persons(&px) {
+                persons.insert(id, disp);
             }
         }
     }
@@ -244,7 +245,12 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
         let mut xml = String::new();
         {
             let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            let _ = f.read_to_string(&mut xml);
+            if let Ok(text) = crate::fixups::read_zip_entry_string_limited(
+                &mut f,
+                crate::fixups::MAX_META_PART_BYTES,
+            ) {
+                xml = text;
+            }
         }
         let (_, threaded_targets) = find_comment_targets(&xml);
         if threaded_targets.is_empty() {
@@ -253,11 +259,12 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
         let mut list = Vec::new();
         for target in threaded_targets {
             let entry = resolve_comment_part(dir, &target);
-            let mut tx = String::new();
-            if let Ok(mut f) = zip.by_name(&entry) {
-                if f.read_to_string(&mut tx).is_ok() {
-                    list.extend(parse_threaded_comments_structured(&tx, &persons));
-                }
+            if let Some(tx) = crate::fixups::read_zip_part_string_limited(
+                zip,
+                &entry,
+                crate::fixups::open_part_cap(&entry),
+            ) {
+                list.extend(parse_threaded_comments_structured(&tx, &persons));
             }
         }
         if !list.is_empty() {
@@ -674,12 +681,13 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
         .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
     for pname in person_names {
-        if let Ok(mut f) = zip.by_name(&pname) {
-            let mut px = String::new();
-            if f.read_to_string(&mut px).is_ok() {
-                for (id, disp) in parse_persons(&px) {
-                    persons.insert(id, disp);
-                }
+        if let Some(px) = crate::fixups::read_zip_part_string_limited(
+            zip,
+            &pname,
+            crate::fixups::MAX_META_PART_BYTES,
+        ) {
+            for (id, disp) in parse_persons(&px) {
+                persons.insert(id, disp);
             }
         }
     }
@@ -697,7 +705,12 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
         let mut xml = String::new();
         {
             let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            let _ = f.read_to_string(&mut xml);
+            if let Ok(text) = crate::fixups::read_zip_entry_string_limited(
+                &mut f,
+                crate::fixups::MAX_META_PART_BYTES,
+            ) {
+                xml = text;
+            }
         }
         let (legacy_targets, threaded_targets) = find_comment_targets(&xml);
         if legacy_targets.is_empty() && threaded_targets.is_empty() {
@@ -708,16 +721,17 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
 
         for target in legacy_targets {
             let entry = resolve_comment_part(dir, &target);
-            let mut cx = String::new();
-            if let Ok(mut f) = zip.by_name(&entry) {
-                if f.read_to_string(&mut cx).is_ok() {
-                    for n in parse_comments(&cx) {
-                        let key = (n.r, n.c);
-                        if !by_cell.contains_key(&key) {
-                            order.push(key);
-                        }
-                        by_cell.insert(key, n);
+            if let Some(cx) = crate::fixups::read_zip_part_string_limited(
+                zip,
+                &entry,
+                crate::fixups::open_part_cap(&entry),
+            ) {
+                for n in parse_comments(&cx) {
+                    let key = (n.r, n.c);
+                    if !by_cell.contains_key(&key) {
+                        order.push(key);
                     }
+                    by_cell.insert(key, n);
                 }
             }
         }
@@ -726,16 +740,17 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
         // 用真实线程批注覆盖同坐标的旧占位提示。
         for target in threaded_targets {
             let entry = resolve_comment_part(dir, &target);
-            let mut tx = String::new();
-            if let Ok(mut f) = zip.by_name(&entry) {
-                if f.read_to_string(&mut tx).is_ok() {
-                    for n in parse_threaded_comments(&tx, &persons) {
-                        let key = (n.r, n.c);
-                        if !by_cell.contains_key(&key) {
-                            order.push(key);
-                        }
-                        by_cell.insert(key, n);
+            if let Some(tx) = crate::fixups::read_zip_part_string_limited(
+                zip,
+                &entry,
+                crate::fixups::open_part_cap(&entry),
+            ) {
+                for n in parse_threaded_comments(&tx, &persons) {
+                    let key = (n.r, n.c);
+                    if !by_cell.contains_key(&key) {
+                        order.push(key);
                     }
+                    by_cell.insert(key, n);
                 }
             }
         }

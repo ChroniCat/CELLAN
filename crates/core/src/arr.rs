@@ -5,7 +5,6 @@
 //! 否则 Excel 会把它当成普通公式，只显示左上角一个值。
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,13 +136,14 @@ pub fn scan(path: &Path) -> HashMap<String, Vec<ArrayFml>> {
         return out;
     };
     for (name, part) in targets.iter() {
-        if let Ok(mut f) = zip.by_name(part) {
-            let mut xml = String::new();
-            if f.read_to_string(&mut xml).is_ok() {
-                let list = scan_xml(&xml);
-                if !list.is_empty() {
-                    out.insert(name.clone(), list);
-                }
+        if let Some(xml) = crate::fixups::read_zip_part_string_limited(
+            &mut zip,
+            part,
+            crate::fixups::MAX_SHEET_PART_BYTES,
+        ) {
+            let list = scan_xml(&xml);
+            if !list.is_empty() {
+                out.insert(name.clone(), list);
             }
         }
     }

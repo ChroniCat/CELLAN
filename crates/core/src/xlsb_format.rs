@@ -345,11 +345,7 @@ fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<Vec
 /// or calling `zip.by_index(i)`.
 pub(super) fn theme_palette<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<[u8; 3]> {
     let read_str = |z: &mut zip::ZipArchive<R>, name: &str| -> Option<String> {
-        let mut s = String::new();
-        BufReader::with_capacity(STREAM_BUF_CAP, z.by_name(name).ok()?)
-            .read_to_string(&mut s)
-            .ok()?;
-        Some(s)
+        crate::fixups::read_zip_part_string_limited(z, name, crate::fixups::MAX_META_PART_BYTES)
     };
     let theme_xml = read_str(zip, "xl/theme/theme1.xml").or_else(|| {
         let alt = zip
@@ -508,9 +504,10 @@ pub(super) fn load_sheet_from_stream(
 fn read_rels<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<(HashMap<String, String>, Option<String>, Option<String>)> {
-    let mut rels = String::new();
-    BufReader::with_capacity(STREAM_BUF_CAP, zip.by_name("xl/_rels/workbook.bin.rels")?)
-        .read_to_string(&mut rels)?;
+    let rels = crate::fixups::read_zip_entry_string_limited(
+        &mut zip.by_name("xl/_rels/workbook.bin.rels")?,
+        crate::fixups::MAX_META_PART_BYTES,
+    )?;
     let doc = roxmltree::Document::parse(&rels)?;
     let mut targets = HashMap::new();
     let mut style_part = None;
