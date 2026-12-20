@@ -47,6 +47,8 @@ pub fn clear_compiled_caches() {
 }
 #[cfg(test)]
 mod performance_tests;
+#[cfg(test)]
+mod calc_pipeline_tests;
 pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
@@ -1382,6 +1384,37 @@ thread_local! {
 /// 取走并清空本轮记录的循环引用格子
 pub fn take_cycle_cells() -> HashSet<(usize, u32, u32)> {
     CYCLE_CELLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+thread_local! {
+    /// Monotonic count of cycle back-edges hit on this thread; lets a pass tell whether it met a cycle.
+    static CYCLE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ITER_DIRTY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ITER_FULL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ITER_FULL_SERIAL_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SPILL_TAIL_SET_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SPILL_TAIL_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn record_cycle_cell(key: (usize, u32, u32)) {
+    CYCLE_CELLS.with(|cells| {
+        cells.borrow_mut().insert(key);
+    });
+    CYCLE_HITS.with(|hits| hits.set(hits.get().wrapping_add(1)));
+}
+
+fn cycle_hit_count() -> u64 {
+    CYCLE_HITS.with(std::cell::Cell::get)
+}
+
+/// The thread-local cycle set carries no workbook identity: reset it at every recalc entry
+/// so stale keys from another (larger) workbook can never leak or index past `wb.sheets`.
+fn reset_cycle_cells() {
+    CYCLE_CELLS.with(|cells| cells.borrow_mut().clear());
 }
 
 fn normalize_excel_path_str(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
@@ -3682,6 +3715,10 @@ pub struct Calc<'a> {
     pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub(super) deadline: Option<std::time::Instant>,
     pub(super) aborted: bool,
+    /// Per-cell abort checks while a deadline is active; throttles `Instant::now()` reads.
+    abort_tick: u32,
+    #[cfg(test)]
+    deadline_clock_checks: usize,
     pub(super) deps_watch: Option<self::deps::DynamicWatchTarget<'a>>,
     /// 区域物化实际读取的单元格数（测试/诊断用）
     pub range_reads: usize,
@@ -4230,6 +4267,9 @@ impl<'a> Calc<'a> {
             cancel: None,
             deadline: None,
             aborted: false,
+            abort_tick: 0,
+            #[cfg(test)]
+            deadline_clock_checks: 0,
             deps_watch: None,
             scheduling: false,
             requested: None,
@@ -4286,6 +4326,38 @@ impl<'a> Calc<'a> {
         {
             self.aborted = true;
             return true;
+        }
+        false
+    }
+
+    /// Per-cell variant of [`Self::check_abort`] for hot evaluation loops: the `cancel` flag is
+    /// read every call, while the `deadline` clock is checked on tick 0 (`tick & 255 == 0`) and
+    /// every 256th call thereafter.
+    #[inline]
+    pub(super) fn check_abort_throttled(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if self
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.aborted = true;
+            return true;
+        }
+        if let Some(d) = self.deadline {
+            let tick = self.abort_tick;
+            self.abort_tick = tick.wrapping_add(1);
+            if tick & 255 == 0 {
+                #[cfg(test)]
+                {
+                    self.deadline_clock_checks += 1;
+                }
+                if std::time::Instant::now() >= d {
+                    self.aborted = true;
+                    return true;
+                }
+            }
         }
         false
     }
@@ -4972,7 +5044,7 @@ impl<'a> Calc<'a> {
 
     pub(super) fn cell_value_inner(&mut self, si: usize, r: u32, c: u32, evaluate: bool) -> FValue {
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
-        if self.check_abort() { return FValue::Error(ErrKind::Value); }
+        if self.check_abort_throttled() { return FValue::Error(ErrKind::Value); }
         let key = (si, r, c);
         if (!self.memo.is_empty() || !self.memo_overflow.is_empty())
             && let Some(v) = self.get_memo(key)
@@ -5011,9 +5083,7 @@ impl<'a> Calc<'a> {
             return to_fvalue(cached_val);
         }
         if !self.insert_visiting(key) {
-            CYCLE_CELLS.with(|cells| {
-                cells.borrow_mut().insert(key);
-            });
+            record_cycle_cell(key);
             if self.wb.calc_iterate {
                 let prev = to_fvalue(cached_val);
                 return match prev {
@@ -23138,7 +23208,7 @@ fn array_blocked(
     a: &value::Array,
     ignore_old_spills: bool,
 ) -> bool {
-    array_blocked_with_index(wb, si, r, c, a, ignore_old_spills, None)
+    array_blocked_with_index(wb, si, r, c, a, ignore_old_spills, None, None)
 }
 
 fn array_blocked_with_index(
@@ -23149,6 +23219,9 @@ fn array_blocked_with_index(
     a: &value::Array,
     ignore_old_spills: bool,
     spill_index: Option<&SpillColIndex>,
+    // Previous-pass spill tails still holding values during an in-place rewrite
+    // (`write_back_spills_in_place`); they count as already cleared for blocking checks.
+    stale_tails: Option<&crate::model::CellSet<CellRef>>,
 ) -> bool {
     if a.rows == 0 || a.cols == 0 {
         return false;
@@ -23203,7 +23276,9 @@ fn array_blocked_with_index(
                     }
                 }
                 if let Some(cv) = sheet.get_view(rr, cc)
-                    && (cv.has_formula() || !cv.value().as_ref().is_empty())
+                    && (cv.has_formula()
+                        || (!cv.value().as_ref().is_empty()
+                            && !stale_tails.is_some_and(|old| old.contains(&key))))
                 {
                     return true;
                 }
@@ -23243,7 +23318,9 @@ fn array_blocked_with_index(
         if check_spilled_in_views && sheet.spilled.contains(&key) {
             return false;
         }
-        cv.has_formula() || !cv.value().as_ref().is_empty()
+        cv.has_formula()
+            || (!cv.value().as_ref().is_empty()
+                && !stale_tails.is_some_and(|old| old.contains(&key)))
     })
 }
 
@@ -23303,24 +23380,242 @@ fn set_spill_tail_if_changed_ret(
         let val = store_formula_fvalue(fv);
         sheet.set(key.row, key.col, Cell { value: val, formula: None });
         sheet.spilled.insert(key);
+        #[cfg(test)]
+        TEST_SPILL_TAIL_SET_CALLS.with(|n| n.set(n.get() + 1));
         true
     } else {
+        #[cfg(test)]
+        TEST_SPILL_TAIL_REUSES.with(|n| n.set(n.get() + 1));
         false
     }
 }
 
+/// Like [`set_spill_tail_if_changed_ret`], but a previous-pass tail in `stale_tails` that already
+/// stores the bit-identical value is re-adopted into `sheet.spilled` without a `Sheet::set` round trip.
+/// Returns `true` if the tail was newly written or changed value.
 #[inline]
-fn set_spill_tail_if_changed(
+fn set_spill_tail_reusing(
     sheet: &mut crate::model::Sheet,
     key: CellRef,
     fv: &FValue,
-) {
-    let _ = set_spill_tail_if_changed_ret(sheet, key, fv);
+    stale_tails: Option<&crate::model::CellSet<CellRef>>,
+) -> bool {
+    if stale_tails.is_some_and(|old| old.contains(&key))
+        && !sheet.cleared.contains(&key)
+        && (sheet.rich.is_empty() || !sheet.rich.contains_key(&(key.row, key.col)))
+        && sheet.get_view(key.row, key.col).is_some_and(|cv| {
+            !cv.has_formula() && fvalue_bit_identical_to_stored(fv, cv.value().as_ref())
+        })
+    {
+        #[cfg(test)]
+        TEST_SPILL_TAIL_REUSES.with(|n| n.set(n.get() + 1));
+        sheet.spilled.insert(key);
+        return false;
+    }
+    set_spill_tail_if_changed_ret(sheet, key, fv)
+}
+
+/// Full-recalc writeback equivalent to `clear_spills` followed by `write_back`, but diffing
+/// spill tails in place by anchor ownership:
+/// - Fast path (matching `apply_dirty_results_local`): when every anchor keeps its exact existing
+///   shape and tail ownership is intact with zero orphan spills, updates values in place without
+///   tearing down `spill_shapes`/`spilled` or issuing `Sheet::set` on unchanged tails.
+/// - General path: moves old `sheet.spilled` into `stale`, re-adopts bit-identical tails in place,
+///   clears unclaimed shrunk/vanished tails via `Sheet::set(..., Cell::default())` (maintaining
+///   `sheet.cleared`), and defers `probe_blocked_spill_shape` until stale tails are cleared.
+/// Returns all spill-tail keys whose membership in `sheet.spilled` or stored value changed.
+fn write_back_spills_in_place(
+    wb: &mut Workbook,
+    selected: Option<&[bool]>,
+    results: Vec<(usize, u32, u32, FValue)>,
+) -> Vec<deps::CellKey> {
+    let mut changed_spills: Vec<deps::CellKey> = Vec::new();
+    let mut matched_anchors = vec![0usize; wb.sheets.len()];
+    let mut matched_tails = vec![0usize; wb.sheets.len()];
+    let mut all_shapes_stable = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected.is_none_or(|s| s[*i]))
+        .all(|(_, sh)| sh.arrays.is_empty());
+    if all_shapes_stable {
+        for (si, r, c, v) in &results {
+            let sh = &wb.sheets[*si];
+            let anchor = CellRef::new(*r, *c);
+            let old = sh.spill_shapes.get(&anchor).copied();
+            match v {
+                FValue::Array(a) => {
+                    if a.rows == 0
+                        || a.cols == 0
+                        || old != Some((a.rows as u32, a.cols as u32))
+                    {
+                        all_shapes_stable = false;
+                        break;
+                    }
+                    matched_anchors[*si] += 1;
+                    if a.rows == 1 && a.cols == 1 {
+                        continue;
+                    }
+                    if *r as u64 + a.rows as u64 > 1_048_576
+                        || *c as u64 + a.cols as u64 > 16_384
+                    {
+                        all_shapes_stable = false;
+                        break;
+                    }
+                    let r2 = *r + a.rows as u32 - 1;
+                    let c2 = *c + a.cols as u32 - 1;
+                    if sh.merges.any_overlapping_rect(*r, *c, r2, c2)
+                        || sh.tables.iter().any(|t| {
+                            *r <= t.range.2
+                                && t.range.0 <= r2
+                                && *c <= t.range.3
+                                && t.range.1 <= c2
+                        })
+                    {
+                        all_shapes_stable = false;
+                        break;
+                    }
+                    let mut intact = true;
+                    'tails: for dy in 0..a.rows as u32 {
+                        for dx in 0..a.cols as u32 {
+                            if dy == 0 && dx == 0 {
+                                continue;
+                            }
+                            let tail = CellRef::new(*r + dy, *c + dx);
+                            if !sh.spilled.contains(&tail)
+                                || sh
+                                    .get_view(tail.row, tail.col)
+                                    .is_some_and(|cv| cv.has_formula())
+                            {
+                                intact = false;
+                                break 'tails;
+                            }
+                        }
+                    }
+                    if !intact {
+                        all_shapes_stable = false;
+                        break;
+                    }
+                    matched_tails[*si] += a.rows * a.cols - 1;
+                }
+                other => {
+                    if old.is_some() || matches!(other, FValue::Error(ErrKind::Spill)) {
+                        all_shapes_stable = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if all_shapes_stable {
+        for (i, sh) in wb.sheets.iter().enumerate() {
+            if selected.is_none_or(|s| s[i])
+                && (matched_anchors[i] != sh.spill_shapes.len()
+                    || matched_tails[i] != sh.spilled.len())
+            {
+                all_shapes_stable = false;
+                break;
+            }
+        }
+    }
+    if all_shapes_stable {
+        for (si, r, c, v) in results {
+            let sh = &mut wb.sheets[si];
+            match v {
+                FValue::Array(a) => {
+                    for i in 0..a.rows {
+                        for j in 0..a.cols {
+                            let elem = a.get(i, j);
+                            if i == 0 && j == 0 {
+                                set_formula_cache_if_changed(sh, r, c, &elem);
+                            } else {
+                                let key = CellRef::new(r + i as u32, c + j as u32);
+                                if set_spill_tail_if_changed_ret(sh, key, &elem) {
+                                    changed_spills.push((si, key.row, key.col));
+                                }
+                            }
+                        }
+                    }
+                }
+                other => {
+                    set_formula_cache_if_changed(sh, r, c, &other);
+                }
+            }
+        }
+        return changed_spills;
+    }
+
+    let stale: Vec<crate::model::CellSet<CellRef>> = wb
+        .sheets
+        .iter_mut()
+        .enumerate()
+        .map(|(i, sheet)| {
+            if selected.is_none_or(|s| s[i]) {
+                sheet.spill_shapes.clear();
+                std::mem::take(&mut sheet.spilled)
+            } else {
+                crate::model::CellSet::default()
+            }
+        })
+        .collect();
+    let any_stale = stale.iter().any(|s| !s.is_empty());
+    let mut deferred_spill_probes: Vec<deps::CellKey> = Vec::new();
+    write_back_impl(
+        wb,
+        results,
+        any_stale.then_some(stale.as_slice()),
+        Some(&mut changed_spills),
+        any_stale.then_some(&mut deferred_spill_probes),
+    );
+    if any_stale {
+        for (si, (sheet, old)) in wb.sheets.iter_mut().zip(stale).enumerate() {
+            if old.is_empty() {
+                continue;
+            }
+            for key in old {
+                if !sheet.spilled.contains(&key) {
+                    if sheet
+                        .get_view(key.row, key.col)
+                        .is_none_or(|cv| !cv.has_formula())
+                    {
+                        sheet.set(key.row, key.col, Cell::default());
+                        #[cfg(test)]
+                        TEST_SPILL_TAIL_SET_CALLS.with(|n| n.set(n.get() + 1));
+                    }
+                    changed_spills.push((si, key.row, key.col));
+                }
+            }
+        }
+    }
+    for (si, r, c) in deferred_spill_probes {
+        let anchor = CellRef::new(r, c);
+        if !matches!(
+            probe_blocked_spill_shape(wb, (si, r, c)),
+            SpillProbe::NotSpillAnchor
+        ) {
+            if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
+                wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+            }
+        } else if !wb.sheets[si].spill_shapes.is_empty() {
+            wb.sheets[si].spill_shapes.remove(&anchor);
+        }
+    }
+    changed_spills
 }
 
 /// 把求值结果写回工作表（处理旧式 CSE 固定数组区域、动态数组溢出、`Empty -> 0` 落盘与 `#SPILL!`）
 /// 调用方在写入数组前清空旧溢出区域，已被本批次写入的格子也属于冲突。
 pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
+    write_back_impl(wb, results, None, None, None);
+}
+
+fn write_back_impl(
+    wb: &mut Workbook,
+    results: Vec<(usize, u32, u32, FValue)>,
+    stale_tails: Option<&[crate::model::CellSet<CellRef>]>,
+    mut changed_spills: Option<&mut Vec<deps::CellKey>>,
+    mut deferred_spill_probes: Option<&mut Vec<deps::CellKey>>,
+) {
     // P2-1: build O(1) CSE lookup map per sheet when `arrays.len() > 8` to prevent O(F*A) scan.
     let cse_maps: Vec<Option<FxHashMap<CellRef, (u32, u32, u32, u32)>>> = wb
         .sheets
@@ -23386,15 +23681,27 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                                 let elem = broadcast_get(&a.data, a.rows, a.cols, i, j);
                                 if i == 0 && j == 0 {
                                     set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, &elem);
-                                } else {
-                                    set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
+                                } else if set_spill_tail_reusing(
+                                    &mut wb.sheets[si],
+                                    key,
+                                    &elem,
+                                    stale_tails.map(|st| &st[si]),
+                                ) && let Some(out) = changed_spills.as_deref_mut()
+                                {
+                                    out.push((si, key.row, key.col));
                                 }
                             }
                             other => {
                                 if i == 0 && j == 0 {
                                     set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, other);
-                                } else {
-                                    set_spill_tail_if_changed(&mut wb.sheets[si], key, other);
+                                } else if set_spill_tail_reusing(
+                                    &mut wb.sheets[si],
+                                    key,
+                                    other,
+                                    stale_tails.map(|st| &st[si]),
+                                ) && let Some(out) = changed_spills.as_deref_mut()
+                                {
+                                    out.push((si, key.row, key.col));
                                 }
                             }
                         }
@@ -23421,7 +23728,16 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                     }
                 }
                 // 检查溢出区域是否被别的数据/合并格/表格占着
-                if array_blocked_with_index(wb, si, r, c, &a, false, spill_indices[si].as_ref()) {
+                if array_blocked_with_index(
+                    wb,
+                    si,
+                    r,
+                    c,
+                    &a,
+                    false,
+                    spill_indices[si].as_ref(),
+                    stale_tails.map(|st| &st[si]),
+                ) {
                     // Track the blocked anchor even when no tail cells exist.
                     // A later edit may clear the obstruction anywhere in its footprint.
                     if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
@@ -23445,8 +23761,14 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                         let elem = a.get(i, j);
                         if i == 0 && j == 0 {
                             set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, &elem);
-                        } else {
-                            set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
+                        } else if set_spill_tail_reusing(
+                            &mut wb.sheets[si],
+                            key,
+                            &elem,
+                            stale_tails.map(|st| &st[si]),
+                        ) && let Some(out) = changed_spills.as_deref_mut()
+                        {
+                            out.push((si, key.row, key.col));
                         }
                     }
                 }
@@ -23462,14 +23784,18 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                 }
             }
             other => {
-                if matches!(other, FValue::Error(ErrKind::Spill))
-                    && !matches!(
+                if matches!(other, FValue::Error(ErrKind::Spill)) {
+                    if let Some(deferred) = deferred_spill_probes.as_deref_mut() {
+                        deferred.push((si, r, c));
+                    } else if !matches!(
                         probe_blocked_spill_shape(wb, (si, r, c)),
                         SpillProbe::NotSpillAnchor
-                    )
-                {
-                    if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
-                        wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                    ) {
+                        if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
+                            wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                        }
+                    } else if !wb.sheets[si].spill_shapes.is_empty() {
+                        wb.sheets[si].spill_shapes.remove(&anchor);
                     }
                 } else if !wb.sheets[si].spill_shapes.is_empty() {
                     wb.sheets[si].spill_shapes.remove(&anchor);
@@ -23971,6 +24297,7 @@ fn recalc_dirty_impl(
     if seeds.is_empty() {
         return Some(0);
     }
+    reset_cycle_cells();
     for &(si, r, c) in seeds {
         if let Some(sheet) = wb.sheets.get_mut(si)
             && !sheet.spilled.is_empty()
@@ -24086,67 +24413,94 @@ fn recalc_dirty_impl(
     let mut dirty: HashSet<deps::CellKey> = order.iter().copied().collect();
 
     if wb.calc_iterate {
-        let passes = wb.calc_max_iterations.max(1) as usize;
-        // 迭代重算前先清理上一轮残留的错误值并记录初始基线，防止上次循环引用 #REF! 污染收敛
-        let mut prev_nums: HashMap<deps::CellKey, f64> = HashMap::with_capacity(order.len());
+        // Match the pass budget and convergence rule of `recalc_selected` (at least two passes
+        // once a cycle is met; stop when cycle cells move by at most `calc_max_change`), so an
+        // incremental edit converges to the same values as F9.
+        let passes = wb.calc_max_iterations.max(2) as usize;
+        #[cfg(test)]
+        TEST_ITER_DIRTY_PASSES.with(|n| n.set(0));
+        // 迭代重算前先清理上一轮残留的错误值，防止上次循环引用 #REF! 污染收敛
         for &key in &order {
-            let v = wb.sheets[key.0]
+            let is_error = wb.sheets[key.0]
                 .get(key.1, key.2)
-                .map(|c| c.value.clone())
-                .unwrap_or(crate::model::Value::Empty);
-            match v {
-                crate::model::Value::Number(n) => {
-                    prev_nums.insert(key, n);
-                }
-                crate::model::Value::Error(_) => {
-                    wb.sheets[key.0].set_formula_cache(key.1, key.2, crate::model::Value::Number(0.0));
-                    prev_nums.insert(key, 0.0);
-                }
-                _ => {
-                    prev_nums.insert(key, 0.0);
-                }
+                .is_some_and(|c| matches!(c.value, crate::model::Value::Error(_)));
+            if is_error {
+                wb.sheets[key.0].set_formula_cache(key.1, key.2, crate::model::Value::Number(0.0));
             }
         }
+        let mut prev_nums: HashMap<deps::CellKey, f64> = HashMap::new();
+        // Lookup/criteria caches over columns outside the dirty closure stay valid across passes;
+        // only ranges touching closure columns are invalidated between passes.
+        let shared_caches = SharedCalcCaches::default();
+        let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
+        let mut volatile_values: FxHashMap<VolatileKey, FValue> = FxHashMap::default();
         let mut last_count = 0usize;
         for pass in 0..passes {
             if cancelled() {
                 functions::set_now_snapshot(prev_now);
                 return None;
             }
+            if pass > 0 {
+                shared_caches.invalidate_cells(&order);
+            }
+            #[cfg(test)]
+            TEST_ITER_DIRTY_PASSES.with(|n| n.set(n.get() + 1));
+            let cycle_hits_before = cycle_hit_count();
             let results = {
                 let mut calc = Calc::new(wb);
                 calc.scope = Some(&dirty);
+                calc.fast_scope = fast_scope.as_ref();
+                calc.cancel = cancel;
+                calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
+                calc.shared = Some(&shared_caches);
+                calc.volatile_values = std::mem::take(&mut volatile_values);
                 let mut results = Vec::with_capacity(order.len());
                 for &(si, r, c) in &order {
-                    if cancelled() {
+                    if cancelled() || calc.aborted {
                         drop(calc);
                         functions::set_now_snapshot(prev_now);
                         return None;
                     }
-                    results.push((si, r, c, calc.cell_value(si, r, c)));
+                    let v = calc.cell_value(si, r, c);
+                    if calc.aborted {
+                        drop(calc);
+                        functions::set_now_snapshot(prev_now);
+                        return None;
+                    }
+                    results.push((si, r, c, v));
                 }
+                volatile_values = std::mem::take(&mut calc.volatile_values);
                 results
             };
+            let pass_hit_cycle = cycle_hit_count() != cycle_hits_before;
             if !write_dirty_results(wb, results) {
                 functions::set_now_snapshot(prev_now);
                 let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
                 return recalc_all_force_impl(wb, cancel, None).then_some(count);
             }
             last_count = order.len();
+            // An acyclic closure is exact after a single dependency-evaluated pass.
+            if !pass_hit_cycle {
+                break;
+            }
             let mut max_delta = 0.0f64;
-            for key in &order {
-                let cur = wb.sheets[key.0]
-                    .get(key.1, key.2)
+            let cycle_now: Vec<deps::CellKey> =
+                CYCLE_CELLS.with(|cells| cells.borrow().iter().copied().collect());
+            for key in cycle_now {
+                let cur = wb
+                    .sheets
+                    .get(key.0)
+                    .and_then(|sh| sh.get(key.1, key.2))
                     .map(|c| match c.value {
                         crate::model::Value::Number(n) => n,
                         _ => 0.0,
                     })
                     .unwrap_or(0.0);
-                let prev = prev_nums.get(key).copied().unwrap_or(0.0);
+                let prev = prev_nums.get(&key).copied().unwrap_or(0.0);
                 max_delta = max_delta.max((cur - prev).abs());
-                prev_nums.insert(*key, cur);
+                prev_nums.insert(key, cur);
             }
-            if pass > 0 && max_delta < wb.calc_max_change {
+            if pass > 0 && max_delta <= wb.calc_max_change {
                 break;
             }
         }
@@ -24989,8 +25343,13 @@ fn recalc_interactive_plan_inner(
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
-    let can_bg_dirty =
-        deps_ready && !deps.requires_full_recalc() && spill_seeds.is_some() && !wb.calc_iterate;
+    let can_bg_dirty = deps_ready && !deps.requires_full_recalc() && spill_seeds.is_some();
+    // Iterative calculation converges the dirty closure over repeated passes in
+    // `recalc_dirty_impl`. The synchronous seed / <=96-cell / viewport paths below evaluate each
+    // cell once and would report `Complete` before a cycle converges.
+    if wb.calc_iterate {
+        return if can_bg_dirty { BackgroundDirty } else { BackgroundFull };
+    }
     if can_bg_dirty && matches!(spill_seeds, Some(std::borrow::Cow::Owned(_))) { return BackgroundDirty; }
     if seeds_already_evaluated {
         if std::time::Instant::now() >= deadline {
@@ -25206,14 +25565,10 @@ fn clear_spills(wb: &mut Workbook, selected: Option<&[bool]>) {
         for key in old {
             // set(empty) 同时记录 cleared，保存时才能删除缩小后的旧尾部。
             sheet.set(key.row, key.col, Cell::default());
+            #[cfg(test)]
+            TEST_SPILL_TAIL_SET_CALLS.with(|n| n.set(n.get() + 1));
         }
     }
-}
-
-fn spill_values(wb: &Workbook, selected: Option<&[bool]>) -> HashMap<deps::CellKey, crate::Value> {
-    wb.sheets.iter().enumerate().filter(|(i,_)| selected.is_none_or(|s| s[*i])).flat_map(|(si, sheet)| {
-        sheet.spilled.iter().map(move |key| ((si, key.row, key.col), sheet.value(key.row, key.col)))
-    }).collect()
 }
 
 fn spill_shapes_snapshot(
@@ -25335,6 +25690,14 @@ fn recalc_selected(
     };
     wb.calc_pending = false;
     wb.calc_pending_sheets.clear();
+    reset_cycle_cells();
+    #[cfg(test)]
+    {
+        TEST_ITER_FULL_PASSES.with(|n| n.set(0));
+        TEST_ITER_FULL_SERIAL_EVALS.with(|n| n.set(0));
+        TEST_SPILL_TAIL_SET_CALLS.with(|n| n.set(0));
+        TEST_SPILL_TAIL_REUSES.with(|n| n.set(0));
+    }
     let phase = std::env::var("SC_PHASE").is_ok();
     let t_all = std::time::Instant::now();
     let mut t_phase = std::time::Instant::now();
@@ -25359,8 +25722,6 @@ fn recalc_selected(
         }
         sheet.spilled.extend(mark_spilled);
     }
-    // 先清掉上一轮的溢出单元格
-    clear_spills(wb,selected);
 
     mark!("清溢出");
     // Recalculation changes values and spill tails, not formula text. Preserve row-major
@@ -25405,25 +25766,45 @@ fn recalc_selected(
     let mut pass_done = 0usize;
     // 迭代模式：记录环上格子每遍的数值，用来判收敛
     let mut prev_nums: HashMap<deps::CellKey, f64> = HashMap::new();
+    // 迭代模式 Pass 0 并行算完上游无环 DAG 后，若无溢出，后续遍次仅串行迭代剩余环/下游子集
+    let mut iter_subset: Option<(Vec<deps::CellKey>, HashSet<deps::CellKey>, FastScope)> = None;
+    let mut prev_iter_spill_cols: Vec<deps::CellKey> = Vec::new();
     let shared_caches = SharedCalcCaches::default();
     let watch_recorder = deps::DynamicWatchRecorder::default();
     for _pass in 0..passes {
         if _pass > 0 {
-            shared_caches.clear_all();
+            if let Some((ref iter_keys, _, _)) = iter_subset {
+                shared_caches.invalidate_cells(iter_keys);
+            } else if wb.calc_iterate {
+                shared_caches.invalidate_cells(&formulas);
+                if !prev_iter_spill_cols.is_empty() {
+                    shared_caches.invalidate_cells(&prev_iter_spill_cols);
+                }
+            } else {
+                shared_caches.clear_all();
+            }
         }
+        #[cfg(test)]
+        TEST_ITER_FULL_PASSES.with(|n| n.set(n.get() + 1));
         watch_recorder.clear();
         shared_caches
             .respect_earlier_spills
             .store(_pass > 0, Ordering::Relaxed);
         pass_done += 1;
-        let before_spills = spill_values(wb,selected);
+        let cycle_hits_before = cycle_hit_count();
         let before_shapes = spill_shapes_snapshot(wb, selected);
         mark!("收集公式");
         if let Some((done, total)) = progress {
             total.store(formulas.len(), Ordering::Relaxed);
-            done.store(0, Ordering::Relaxed);
+            if iter_subset.is_none() {
+                done.store(0, Ordering::Relaxed);
+            }
         }
-        let parallel = if !wb.precision_as_displayed && !wb.calc_iterate && !profile_enabled() {
+        let run_parallel = !wb.precision_as_displayed
+            && !profile_enabled()
+            && (!wb.calc_iterate || _pass == 0)
+            && iter_subset.is_none();
+        let parallel = if run_parallel {
             let done = progress.map(|p| p.0);
             let independent = scalar_batch::evaluate_in(
                 wb,
@@ -25448,15 +25829,19 @@ fn recalc_selected(
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return mark_cancelled(wb);
         }
+        let active_keys: &[deps::CellKey] = match &iter_subset {
+            Some((keys, _, _)) => keys.as_slice(),
+            None => formulas.as_slice(),
+        };
         let (mut results, pending) = match parallel {
             Some(batch) => {
                 #[cfg(test)]
                 record_test_parallel_arrays(&batch.values, &batch.pending);
                 (batch.values, Some(batch.pending))
             }
-            None => (Vec::with_capacity(formulas.len()), None),
+            None => (Vec::with_capacity(active_keys.len()), None),
         };
-        let remaining = pending.as_ref().map_or(formulas.len(), Vec::len);
+        let remaining = pending.as_ref().map_or(active_keys.len(), Vec::len);
         if remaining > 0 {
             let mut pending_updates: Vec<(usize, FValue)> = if pending.is_some() {
                 Vec::with_capacity(remaining)
@@ -25464,13 +25849,18 @@ fn recalc_selected(
                 Vec::new()
             };
             let mut seq_results: Vec<(usize, u32, u32, FValue)> = if pending.is_none() {
-                Vec::with_capacity(formulas.len())
+                Vec::with_capacity(active_keys.len())
             } else {
                 Vec::new()
             };
             {
                 let mut calc = Calc::new(wb);
-                calc.scope = scope.as_ref();
+                if let Some((_, ref iter_scope, ref iter_fast)) = iter_subset {
+                    calc.scope = Some(iter_scope);
+                    calc.fast_scope = Some(iter_fast);
+                } else {
+                    calc.scope = scope.as_ref();
+                }
                 calc.cancel = cancel;
                 calc.shared = Some(&shared_caches);
                 if selected.is_none() {
@@ -25490,7 +25880,7 @@ fn recalc_selected(
                 let mut slow: Vec<(f64, usize, u32, u32, String)> = Vec::new();
                 for i in 0..remaining {
                     let slot = pending.as_ref().map_or(i, |indices| indices[i]);
-                    let (si, r, c) = formulas[slot];
+                    let (si, r, c) = active_keys[slot];
                     if let Some(flag) = cancel {
                         // 每 256 个公式查一次，取消时立刻放弃本轮（尚未写回）
                         if i % 256 == 0 && flag.load(Ordering::Relaxed) {
@@ -25499,8 +25889,10 @@ fn recalc_selected(
                         }
                     }
                     if let Some((done, _)) = progress {
-                        done.store(formulas.len() - remaining + i, Ordering::Relaxed);
+                        done.store(formulas.len().saturating_sub(remaining) + i, Ordering::Relaxed);
                     }
+                    #[cfg(test)]
+                    TEST_ITER_FULL_SERIAL_EVALS.with(|n| n.set(n.get() + 1));
                     let t0 = profile.then(std::time::Instant::now);
                     let v = calc.cell_value(si, r, c);
                     if calc.aborted {
@@ -25571,13 +25963,12 @@ fn recalc_selected(
         let arrays: HashMap<deps::CellKey, FValue> = results.iter()
             .filter(|(_, _, _, v)| matches!(v, FValue::Array(_)))
             .map(|(si, r, c, v)| ((*si, *r, *c), v.clone())).collect();
-        let final_results = (_pass + 1 == passes).then(|| results.clone());
+        let final_results = (!wb.calc_iterate && _pass + 1 == passes).then(|| results.clone());
         // A cancellation can arrive while worker results are collected into source order.
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return mark_cancelled(wb);
         }
-        clear_spills(wb,selected);
-        write_back(wb, results);
+        let changed_spills = write_back_spills_in_place(wb, selected, results);
         mark!("写回");
         if std::env::var("SC_CHECKSUM").is_ok() {
             let mut sum = 0.0f64;
@@ -25592,7 +25983,6 @@ fn recalc_selected(
             }
             eprintln!("[checksum] pass {} 数值格 {} 合计 {:.6}", _pass + 1, cnt, sum);
         }
-        let after_spills = spill_values(wb,selected);
         let after_shapes = spill_shapes_snapshot(wb, selected);
         let any_newly_blocked_array = arrays.keys().any(|&(si, r, c)| {
             wb.sheets[si]
@@ -25600,12 +25990,22 @@ fn recalc_selected(
                 .get(&CellRef::new(r, c))
                 == Some(&(0, 0))
         });
-        // 普通模式：溢出块、溢出形状及动态阻断状态均稳定即停。迭代模式不能在这里停——环上格子没有溢出，
-        // 一停就只跑一遍，永远到不了不动点。
-        if !wb.calc_iterate
-            && !any_newly_blocked_array
-            && before_spills == after_spills
-            && before_shapes == after_shapes
+        let spills_stable = !any_newly_blocked_array
+            && changed_spills.is_empty()
+            && before_shapes == after_shapes;
+        // If a narrowed iterative pass unexpectedly produced a spill, widen back to all formulas
+        // on the next pass so downstream readers outside `iter_subset` observe the new tails.
+        let mut widened_from_iter_subset = false;
+        if iter_subset.is_some() && (!arrays.is_empty() || !spills_stable) {
+            iter_subset = None;
+            widened_from_iter_subset = true;
+        }
+        // 普通模式：溢出块、溢出形状及动态阻断状态均稳定即停。迭代模式不能在命中环时停——环上格子
+        // 没有溢出，一停就只跑一遍，永远到不了不动点；本遍未命中任何环时可同样判停。
+        let pass_hit_cycle = cycle_hit_count() != cycle_hits_before;
+        if (!wb.calc_iterate || !pass_hit_cycle)
+            && !widened_from_iter_subset
+            && spills_stable
             && (!force_two || _pass > 0)
         {
             shared_caches.commit_vertical_lookups(wb, selected);
@@ -25614,12 +26014,7 @@ fn recalc_selected(
         // Pass-0 溢出单遍局部收敛优化：若工作簿存在动态数组溢出但没有任何公式（或仅有极少数纯标量公式）
         // 引用了新物化的溢出尾格，直接跳过全簿 Pass 1 重算，避免 10 万条无关公式翻倍执行！
         if !wb.calc_iterate && !force_two && _pass == 0 && final_results.is_none() {
-            let mut changed_after_wb: Vec<deps::CellKey> = before_spills
-                .keys()
-                .chain(after_spills.keys())
-                .filter(|k| before_spills.get(*k) != after_spills.get(*k))
-                .copied()
-                .collect();
+            let mut changed_after_wb: Vec<deps::CellKey> = changed_spills.clone();
             for &akey in arrays.keys() {
                 if wb.sheets[akey.0]
                     .spill_shapes
@@ -25872,8 +26267,7 @@ fn recalc_selected(
             }
         }
         if let Some(mut final_results) = final_results {
-            let mut unstable: HashSet<deps::CellKey> = before_spills.keys().chain(after_spills.keys())
-                .filter(|key| before_spills.get(key) != after_spills.get(key)).copied().collect();
+            let mut unstable: HashSet<deps::CellKey> = changed_spills.iter().copied().collect();
             let changing_arrays: HashSet<deps::CellKey> = previous_arrays.keys().chain(arrays.keys())
                 .filter(|key| previous_arrays.get(key) != arrays.get(key)).copied().collect();
             unstable.extend(changing_arrays.iter().copied());
@@ -25896,19 +26290,53 @@ fn recalc_selected(
                 // 这里只清理溢出/动态引用牵连的格子，否则收敛值会被改回 #REF!
                 if affected.contains(&key) && !wb.calc_iterate {
                     *value = FValue::Error(ErrKind::Circular);
-                    CYCLE_CELLS.with(|cells| { cells.borrow_mut().insert(key); });
+                    record_cycle_cell(key);
                 }
             }
             write_back(wb, final_results);
         }
         previous_arrays = arrays;
         if wb.calc_iterate {
+            if _pass == 0
+                && pass_hit_cycle
+                && spills_stable
+                && previous_arrays.is_empty()
+                && wb.sheets.iter().all(|s| s.spill_shapes.is_empty() && s.spilled.is_empty())
+                && let Some(ref pend_vec) = pending
+                && pend_vec.len() < formulas.len()
+            {
+                let iter_keys: Vec<deps::CellKey> =
+                    pend_vec.iter().map(|&slot| formulas[slot]).collect();
+                let iter_scope: HashSet<deps::CellKey> = iter_keys.iter().copied().collect();
+                let iter_fast = FastScope::from_std(&iter_scope);
+                iter_subset = Some((iter_keys, iter_scope, iter_fast));
+            }
+            if iter_subset.is_none() {
+                prev_iter_spill_cols.clear();
+                let mut seen_cols: FxHashSet<(usize, u32)> = FxHashSet::default();
+                for &(si, r, c) in &changed_spills {
+                    if seen_cols.insert((si, c)) {
+                        prev_iter_spill_cols.push((si, r, c));
+                    }
+                }
+                for (si, sh) in wb.sheets.iter().enumerate() {
+                    if selected.is_none_or(|s| s[si]) && !sh.spilled.is_empty() {
+                        for cr in sh.spilled.iter() {
+                            if seen_cols.insert((si, cr.col)) {
+                                prev_iter_spill_cols.push((si, cr.row, cr.col));
+                            }
+                        }
+                    }
+                }
+            }
             let mut max_delta = 0.0f64;
             let cycle_now: Vec<deps::CellKey> =
                 CYCLE_CELLS.with(|cells| cells.borrow().iter().copied().collect());
             for key in cycle_now {
-                let cur = wb.sheets[key.0]
-                    .get(key.1, key.2)
+                let cur = wb
+                    .sheets
+                    .get(key.0)
+                    .and_then(|sh| sh.get(key.1, key.2))
                     .map(|c| match c.value {
                         crate::model::Value::Number(n) => n,
                         _ => 0.0,
@@ -25918,7 +26346,11 @@ fn recalc_selected(
                 max_delta = max_delta.max((cur - prev).abs());
                 prev_nums.insert(key, cur);
             }
-            if _pass > 0 && max_delta < wb.calc_max_change {
+            if _pass > 0
+                && !widened_from_iter_subset
+                && spills_stable
+                && max_delta <= wb.calc_max_change
+            {
                 break;
             }
         }
