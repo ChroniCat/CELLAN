@@ -313,6 +313,16 @@ impl MergeCache {
         self.max_col
     }
 
+    /// 分页桶判定矩形是否与任一合并块相交（`O(pages_hit · log M_page + |tall|)`），
+    /// 供行跨度极大的探测（如整列合并的溢出判定）避免按 `sorted_by_top` 线性扫描。
+    #[inline]
+    pub fn any_overlap_paged(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.sorted_by_top.is_empty() {
+            return false;
+        }
+        self.index.any_overlapping_rect(r1, c1, r2, c2)
+    }
+
     /// O(log M + k) 判定矩形 `[r1..=r2, c1..=c2]` 是否与任一合并块相交。
     pub fn has_overlap(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
         if self.sorted_by_top.is_empty() {
@@ -1232,12 +1242,30 @@ impl RetainedGridCache {
         if row_dirty_rev.is_empty() {
             return true;
         }
+        // `row_dirty_rev` 上限 256 项：行跨度更大（整列合并）时改为遍历脏行表，避免逐行哈希查找。
+        let span = u64::from(r2.saturating_sub(r1)) + 1;
+        if span > row_dirty_rev.len() as u64 {
+            return !row_dirty_rev
+                .iter()
+                .any(|(&rr, &dirty_rev)| rr >= r1 && rr <= r2 && verified_rev < dirty_rev);
+        }
         for rr in r1..=r2 {
             if row_dirty_rev.get(&rr).is_some_and(|&dirty_rev| verified_rev < dirty_rev) {
                 return false;
             }
         }
         true
+    }
+
+    /// 行占用缓存在淘汰/清空后回收多余容量（hashbrown 不会自动缩容）。
+    #[inline]
+    fn shrink_row_occupied_cols(&mut self) {
+        const ROW_OCC_KEEP: usize = 1_024;
+        let len = self.row_occupied_cols.len();
+        if self.row_occupied_cols.capacity() > ROW_OCC_KEEP.max(len.saturating_mul(4)) {
+            self.row_occupied_cols
+                .shrink_to(ROW_OCC_KEEP.max(len.saturating_mul(2)));
+        }
     }
 
     pub fn spark_index(&mut self, sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
@@ -1263,6 +1291,7 @@ impl RetainedGridCache {
                 let cur_rev = self.content_rev;
                 if overflow {
                     self.row_occupied_cols.clear();
+                    self.shrink_row_occupied_cols();
                     self.row_dirty_rev.clear();
                     self.row_neighbors_dirty_rev = cur_rev;
                 } else {
@@ -1340,6 +1369,7 @@ impl RetainedGridCache {
                 }
             } else {
                 self.row_occupied_cols.clear();
+                self.shrink_row_occupied_cols();
                 self.row_dirty_rev.clear();
                 self.row_neighbors_dirty_rev = cur_rev;
             }
@@ -1352,6 +1382,7 @@ impl RetainedGridCache {
             self.cells.clear();
             self.rich_fps.clear();
             self.row_occupied_cols.clear();
+            self.shrink_row_occupied_cols();
             self.row_dirty_rev.clear();
             self.row_neighbors_dirty_rev = cur_rev;
             self.row_styles_dirty_rev = cur_rev;
@@ -1388,6 +1419,7 @@ impl RetainedGridCache {
             self.row_dirty_rev
                 .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
         }
+        self.shrink_row_occupied_cols();
     }
 
     /// 拆分窗格多象限联合行带淘汰：保留所有可见象限（±128 行及冻结行）的并集，防止相差 >128 行的象限每帧互相驱逐。
@@ -1416,6 +1448,7 @@ impl RetainedGridCache {
             self.row_occupied_cols.retain(|&r, _| in_exact(r));
             self.row_dirty_rev.retain(|&r, _| in_exact(r));
         }
+        self.shrink_row_occupied_cols();
     }
 
     #[inline]
@@ -2054,6 +2087,7 @@ impl Rules {
         // to a small viewport. Release oversized grids once, when switching sheets.
         if old_grid.cells.len() > SHEET_STASH_MAX_CELLS
             || old_grid.cells.capacity() > SHEET_STASH_MAX_CELLS * 2
+            || old_grid.row_occupied_cols.capacity() > SHEET_STASH_MAX_CELLS * 2
         {
             crate::recalc_sched::dispose_large_value(std::mem::take(&mut old_grid));
         }
@@ -3491,6 +3525,12 @@ pub(crate) fn error_marks_fingerprint(marks: &std::collections::HashSet<(u32, u3
 mod workbook_cycle_tests;
 
 #[cfg(test)]
+thread_local! {
+    /// 测试专用：`spill_column_blocked` 列探测次数（F03 工作量回归）。
+    pub(crate) static SPILL_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{egui, office_clipboard, Clip, SheetApp};
@@ -4832,6 +4872,251 @@ mod tests {
             app.caches.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
             sid,
             "re-styled cell must rebuild with new style_id"
+        );
+    }
+
+    /// F03 旧实现（逐行 `merges.at` + `row_has_cell`）的参照版本，仅用于等价性回归。
+    fn reference_spill_lr(
+        sh: &Sheet,
+        caches: &mut Rules,
+        r: u32,
+        c: u32,
+        align: egui::Align2,
+        zoom_scale: f32,
+    ) -> (f32, f32) {
+        let (mr1, mc1, mr2, mc2) = caches.merges.at(r, c).unwrap_or((r, c, r, c));
+        let blocked = |caches: &mut Rules, cc: u32| {
+            for rr in mr1..=mr2 {
+                if let Some((_, a, _, b)) = caches.merges.at(rr, cc) {
+                    if !(a == mc1 && b == mc2) {
+                        return true;
+                    }
+                }
+                if caches.grid.row_has_cell(sh, rr, cc) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut right = 0.0f32;
+        if align != egui::Align2::RIGHT_CENTER {
+            let max_col = mc2.saturating_add(64).min(16_383);
+            let mut cc = mc2 + 1;
+            while cc <= max_col && !sh.hidden_cols.contains(&cc) && !blocked(caches, cc) {
+                right += sh.cols.size(cc) * zoom_scale;
+                cc += 1;
+            }
+        }
+        let mut left = 0.0f32;
+        if align == egui::Align2::RIGHT_CENTER || align == egui::Align2::CENTER_CENTER {
+            let min_col = mc1.saturating_sub(64);
+            let mut cc = mc1;
+            while cc > min_col {
+                let prev = cc - 1;
+                if sh.hidden_cols.contains(&prev) || blocked(caches, prev) {
+                    break;
+                }
+                cc = prev;
+                left += sh.cols.size(cc) * zoom_scale;
+            }
+        }
+        (left, right)
+    }
+
+    #[test]
+    fn spill_sparse_probe_matches_row_scan_reference_on_mixed_merges_and_cells() {
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(m)) as u32
+        };
+        for round in 0..24 {
+            let mut sh = Sheet::new("spill");
+            // 若干单行与多行合并（含整列级大跨度），以及稀疏非空单元格。
+            let tall = 600 + next(3_000);
+            sh.merges.merge_range(2, 4, 2 + tall, 5);
+            for _ in 0..6 {
+                let r = next(400);
+                let c = 6 + next(40);
+                let h = next(3);
+                let w = next(2);
+                sh.merges.merge_range(r, c, r + h, c + w);
+            }
+            for _ in 0..(10 + round) {
+                let r = next(4_000);
+                let c = next(80);
+                if sh.merges.at(r, c).is_none() {
+                    sh.set(r, c, text("x"));
+                }
+            }
+            if round % 3 == 0 {
+                sh.hidden_cols.insert(30);
+            }
+            sh.set(2, 4, text("merged anchor long text"));
+            let mut fast = Rules::default();
+            fast.merges.ensure(&sh, 0, 0);
+            let mut slow = Rules::default();
+            slow.merges.ensure(&sh, 0, 0);
+            let anchors = [(2u32, 4u32), (0, 0), (5, 10), (100, 20), (300, 45)];
+            for &(r, c) in &anchors {
+                for align in [
+                    egui::Align2::LEFT_CENTER,
+                    egui::Align2::CENTER_CENTER,
+                    egui::Align2::RIGHT_CENTER,
+                ] {
+                    let got = SheetApp::compute_spill_lr(&sh, &mut fast, r, c, align, 1.25);
+                    let want = reference_spill_lr(&sh, &mut slow, r, c, align, 1.25);
+                    assert_eq!(got, want, "round {round} anchor ({r},{c}) align {align:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_column_merge_spill_probes_scale_with_columns_not_merged_rows() {
+        let _env = crate::test_env::TestEnv::new("f03-whole-column-merge-spill");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.merge_range(0, 0, 1_048_575, 0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Text("整列合并单元格中的一段很长很长会向右溢出的财务说明文字".into()),
+                    formula: None,
+                },
+            );
+            sh.set(4, 6, Cell { value: Value::Number(1.0), formula: None });
+        }
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        SPILL_PROBES.with(|n| n.set(0));
+        run_frame(&mut app);
+        let first_probes = SPILL_PROBES.with(|n| n.get());
+        let a1 = app.caches.cf_inputs.grid.cells.get(&(0, 0)).expect("A1 prepared");
+        let spill = match &a1.text {
+            PreparedText::Single { spill_lr, .. } => *spill_lr,
+            _ => panic!("expected Single galley for merged A1"),
+        };
+        // B..F 为空、G 列第 5 行有值：溢出恰好止于 F 列（与逐行扫描语义一致）。
+        let sh = app.wb.sheet(0);
+        let zoom_scale = app.doc.view.zoom.clamp(0.1, 4.0) * app.interaction.paint_scale;
+        let expect_right: f32 = (1..=5).map(|c| sh.cols.size(c) * zoom_scale).sum::<f32>();
+        assert!(
+            (spill.1 - expect_right).abs() < 1.0,
+            "merged A1 must spill into B..F only, got {:?}, expected {}",
+            spill,
+            expect_right
+        );
+        assert!(first_probes > 0 && first_probes <= 4_096, "probes {first_probes}");
+        assert!(
+            app.caches.cf_inputs.grid.row_occupied_cols.len() <= 4_096,
+            "row occupancy must stay O(visible rows), got {}",
+            app.caches.cf_inputs.grid.row_occupied_cols.len()
+        );
+
+        // 合并行范围内任一编辑都会让 A1 走 RefreshSpill：工作量仍须与合并行数无关。
+        app.wb
+            .sheet_mut(0)
+            .set(700_000, 3, Cell { value: Value::Number(2.0), formula: None });
+        app.caches.cf_inputs.grid.mark_cells_dirty([(700_000, 3)]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        SPILL_PROBES.with(|n| n.set(0));
+        run_frame(&mut app);
+        let edit_probes = SPILL_PROBES.with(|n| n.get());
+        assert!(edit_probes <= 4_096, "edit probes {edit_probes}");
+        assert!(app.caches.cf_inputs.grid.row_occupied_cols.len() <= 4_096);
+        let spill_after = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { spill_lr, .. } => *spill_lr,
+            _ => panic!("expected Single galley for merged A1"),
+        };
+        let expect_after: f32 = (1..=2)
+            .map(|c| app.wb.sheet(0).cols.size(c) * zoom_scale)
+            .sum::<f32>();
+        assert!(
+            (spill_after.1 - expect_after).abs() < 1.0,
+            "D700001 now blocks A1 spill at column D: got {:?}, expected {}",
+            spill_after,
+            expect_after
+        );
+    }
+
+    #[test]
+    fn row_neighbors_clean_handles_huge_merged_row_band_via_dirty_rows() {
+        let mut dirty = HashMap::new();
+        dirty.insert(900_000u32, 5u64);
+        assert!(!RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 0, 1_048_575, false));
+        assert!(RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 5, 0, 1_048_575, false));
+        assert!(RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 0, 899_999, false));
+        assert!(!RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 899_999, 900_001, false));
+    }
+
+    #[test]
+    fn row_occupied_cols_shrinks_after_prune_and_stash_drops_oversized_grid() {
+        let mut grid = RetainedGridCache::default();
+        let dummy_cell = PreparedCell {
+            width_bits: 72.0f32.to_bits(),
+            height_bits: 18.0f32.to_bits(),
+            verified_rev: 1,
+            style_id: 0,
+            cf_overlay: None,
+            cell_snap: None,
+            has_link: false,
+            has_rich: false,
+            depends_on_row_neighbors: false,
+            bg_fill: None,
+            pattern: None,
+            cf_bar: None,
+            diagonal: None,
+            borders: [Border::default(); 4],
+            cf_icon: None,
+            accounting_line: None,
+            spark_idx: None,
+            has_cell_image: false,
+            text: PreparedText::Empty,
+        };
+        for r in 0..40_000u32 {
+            grid.row_occupied_cols.insert(r, Vec::new());
+            grid.cells.insert((r, 0), dummy_cell.clone());
+        }
+        grid.prune_distant_rows(100, 160, 0);
+        assert!(grid.row_occupied_cols.len() <= 400);
+        assert!(
+            grid.row_occupied_cols.capacity() <= 4_096,
+            "capacity must be released after prune, got {}",
+            grid.row_occupied_cols.capacity()
+        );
+
+        // Even when `cells` is empty, an oversized `row_occupied_cols` table must not enter `sheet_lru`.
+        let mut rules = Rules::default();
+        rules.active_sheet_id = Some(42);
+        rules.grid.row_occupied_cols = HashMap::with_capacity(SHEET_STASH_MAX_CELLS * 4);
+        assert!(rules.grid.row_occupied_cols.capacity() > SHEET_STASH_MAX_CELLS * 2);
+        let mut cf_stats = cf::CfStats::default();
+        let mut cf_cache = None;
+        rules.stash_active_sheet(&mut cf_stats, &mut cf_cache, 0);
+        let stashed = rules.sheet_lru.last().expect("sheet stashed");
+        assert_eq!(stashed.sheet_id, 42);
+        assert!(
+            stashed.grid.row_occupied_cols.capacity() <= SHEET_STASH_MAX_CELLS * 2,
+            "oversized row_occupied_cols must be disposed on stash, got {}",
+            stashed.grid.row_occupied_cols.capacity()
         );
     }
 
