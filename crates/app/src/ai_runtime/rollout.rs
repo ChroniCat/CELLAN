@@ -38,6 +38,8 @@ pub const DEFAULT_MAX_SESSIONS_PER_DOC: usize = 20;
 pub const DEFAULT_MAX_TOTAL_BYTES_PER_DOC: u64 = 64 * 1024 * 1024;
 /// Auto-flush buffer threshold inside the writer thread (8 KiB).
 const WRITER_FLUSH_THRESHOLD_BYTES: usize = 8 * 1024;
+/// Bounded capacity for the background rollout writer queue (F47).
+const ROLLOUT_WRITER_QUEUE_CAP: usize = 256;
 
 /// Bounded retention and file-size rotation settings for [`RolloutRecorder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +535,7 @@ pub(crate) fn redact_secrets_in_text(raw: &str) -> String {
     redact_secrets_cow(raw).into_owned()
 }
 
+#[cfg(test)]
 fn sanitize_json_value(val: &mut JsonValue) {
     match val {
         JsonValue::String(s) => {
@@ -560,6 +563,394 @@ fn sanitize_json_value(val: &mut JsonValue) {
     }
 }
 
+/// Zero-allocation serde key probe returning `true` when a serialized map key
+/// matches [`is_secret_key`].
+struct SecretKeyProbe;
+
+#[derive(Debug)]
+struct KeyProbeErr;
+
+impl std::fmt::Display for KeyProbeErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("non-string key")
+    }
+}
+
+impl std::error::Error for KeyProbeErr {}
+
+impl serde::ser::Error for KeyProbeErr {
+    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+        Self
+    }
+}
+
+impl serde::Serializer for SecretKeyProbe {
+    type Ok = bool;
+    type Error = KeyProbeErr;
+    type SerializeSeq = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeTuple = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeMap = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeStruct = serde::ser::Impossible<bool, KeyProbeErr>;
+    type SerializeStructVariant = serde::ser::Impossible<bool, KeyProbeErr>;
+
+    fn serialize_bool(self, _v: bool) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_i8(self, _v: i8) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_i16(self, _v: i16) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_i32(self, _v: i32) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_i64(self, _v: i64) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_u8(self, _v: u8) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_u16(self, _v: u16) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_u32(self, _v: u32) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_u64(self, _v: u64) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_f32(self, _v: f32) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_f64(self, _v: f64) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_char(self, _v: char) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_str(self, v: &str) -> Result<bool, KeyProbeErr> { Ok(is_secret_key(v)) }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_none(self) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<bool, KeyProbeErr> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<bool, KeyProbeErr> { Ok(false) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<bool, KeyProbeErr> {
+        Ok(false)
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<bool, KeyProbeErr> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<bool, KeyProbeErr> {
+        Ok(false)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, KeyProbeErr> { Err(KeyProbeErr) }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, KeyProbeErr> { Err(KeyProbeErr) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, KeyProbeErr> {
+        Err(KeyProbeErr)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, KeyProbeErr> {
+        Err(KeyProbeErr)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, KeyProbeErr> { Err(KeyProbeErr) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, KeyProbeErr> {
+        Err(KeyProbeErr)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, KeyProbeErr> {
+        Err(KeyProbeErr)
+    }
+}
+
+#[inline]
+fn key_matches_secret<K: ?Sized + serde::Serialize>(key: &K) -> bool {
+    key.serialize(SecretKeyProbe).unwrap_or(false)
+}
+
+/// Streaming redacting `serde::Serializer` adapter that writes sanitized JSON
+/// directly to the output buffer without allocating an intermediate `JsonValue`
+/// DOM tree (F47).
+struct RedactingSerializer<S>(S);
+
+struct RedactingWrap<'a, T: ?Sized>(&'a T);
+
+impl<T: ?Sized + serde::Serialize> serde::Serialize for RedactingWrap<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(RedactingSerializer(serializer))
+    }
+}
+
+struct RedactingSeq<S>(S);
+struct RedactingTuple<S>(S);
+struct RedactingTupleStruct<S>(S);
+struct RedactingTupleVariant<S>(S);
+struct RedactingStruct<S>(S);
+struct RedactingStructVariant<S>(S);
+
+struct RedactingMap<S> {
+    inner: S,
+    next_value_is_secret: bool,
+}
+
+impl<S: serde::ser::SerializeSeq> serde::ser::SerializeSeq for RedactingSeq<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_element(&RedactingWrap(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTuple> serde::ser::SerializeTuple for RedactingTuple<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_element(&RedactingWrap(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTupleStruct> serde::ser::SerializeTupleStruct for RedactingTupleStruct<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_field(&RedactingWrap(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTupleVariant> serde::ser::SerializeTupleVariant for RedactingTupleVariant<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_field(&RedactingWrap(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeStruct> serde::ser::SerializeStruct for RedactingStruct<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        if is_secret_key(key) {
+            self.0.serialize_field(key, "[REDACTED]")
+        } else {
+            self.0.serialize_field(key, &RedactingWrap(value))
+        }
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant
+    for RedactingStructVariant<S>
+{
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        if is_secret_key(key) {
+            self.0.serialize_field(key, "[REDACTED]")
+        } else {
+            self.0.serialize_field(key, &RedactingWrap(value))
+        }
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeMap> serde::ser::SerializeMap for RedactingMap<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), S::Error> {
+        self.next_value_is_secret = key_matches_secret(key);
+        self.inner.serialize_key(key)
+    }
+
+    fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), S::Error> {
+        if std::mem::take(&mut self.next_value_is_secret) {
+            self.inner.serialize_value("[REDACTED]")
+        } else {
+            self.inner.serialize_value(&RedactingWrap(value))
+        }
+    }
+
+    fn serialize_entry<K: ?Sized + serde::Serialize, V: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> Result<(), S::Error> {
+        if key_matches_secret(key) {
+            self.inner.serialize_entry(key, "[REDACTED]")
+        } else {
+            self.inner.serialize_entry(key, &RedactingWrap(value))
+        }
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.inner.end()
+    }
+}
+
+impl<S: serde::Serializer> serde::Serializer for RedactingSerializer<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = RedactingSeq<S::SerializeSeq>;
+    type SerializeTuple = RedactingTuple<S::SerializeTuple>;
+    type SerializeTupleStruct = RedactingTupleStruct<S::SerializeTupleStruct>;
+    type SerializeTupleVariant = RedactingTupleVariant<S::SerializeTupleVariant>;
+    type SerializeMap = RedactingMap<S::SerializeMap>;
+    type SerializeStruct = RedactingStruct<S::SerializeStruct>;
+    type SerializeStructVariant = RedactingStructVariant<S::SerializeStructVariant>;
+
+    fn serialize_bool(self, v: bool) -> Result<S::Ok, S::Error> { self.0.serialize_bool(v) }
+    fn serialize_i8(self, v: i8) -> Result<S::Ok, S::Error> { self.0.serialize_i8(v) }
+    fn serialize_i16(self, v: i16) -> Result<S::Ok, S::Error> { self.0.serialize_i16(v) }
+    fn serialize_i32(self, v: i32) -> Result<S::Ok, S::Error> { self.0.serialize_i32(v) }
+    fn serialize_i64(self, v: i64) -> Result<S::Ok, S::Error> { self.0.serialize_i64(v) }
+    fn serialize_i128(self, v: i128) -> Result<S::Ok, S::Error> { self.0.serialize_i128(v) }
+    fn serialize_u8(self, v: u8) -> Result<S::Ok, S::Error> { self.0.serialize_u8(v) }
+    fn serialize_u16(self, v: u16) -> Result<S::Ok, S::Error> { self.0.serialize_u16(v) }
+    fn serialize_u32(self, v: u32) -> Result<S::Ok, S::Error> { self.0.serialize_u32(v) }
+    fn serialize_u64(self, v: u64) -> Result<S::Ok, S::Error> { self.0.serialize_u64(v) }
+    fn serialize_u128(self, v: u128) -> Result<S::Ok, S::Error> { self.0.serialize_u128(v) }
+    fn serialize_f32(self, v: f32) -> Result<S::Ok, S::Error> { self.0.serialize_f32(v) }
+    fn serialize_f64(self, v: f64) -> Result<S::Ok, S::Error> { self.0.serialize_f64(v) }
+    fn serialize_char(self, v: char) -> Result<S::Ok, S::Error> { self.0.serialize_char(v) }
+
+    fn serialize_str(self, v: &str) -> Result<S::Ok, S::Error> {
+        let cleaned = redact_secrets_cow(v);
+        self.0.serialize_str(&cleaned)
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<S::Ok, S::Error> { self.0.serialize_bytes(v) }
+    fn serialize_none(self) -> Result<S::Ok, S::Error> { self.0.serialize_none() }
+
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<S::Ok, S::Error> {
+        self.0.serialize_some(&RedactingWrap(value))
+    }
+
+    fn serialize_unit(self) -> Result<S::Ok, S::Error> { self.0.serialize_unit() }
+    fn serialize_unit_struct(self, name: &'static str) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit_struct(name)
+    }
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+    ) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit_variant(name, variant_index, variant)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        self.0.serialize_newtype_struct(name, &RedactingWrap(value))
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        self.0
+            .serialize_newtype_variant(name, variant_index, variant, &RedactingWrap(value))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
+        self.0.serialize_seq(len).map(RedactingSeq)
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, S::Error> {
+        self.0.serialize_tuple(len).map(RedactingTuple)
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, S::Error> {
+        self.0
+            .serialize_tuple_struct(name, len)
+            .map(RedactingTupleStruct)
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleVariant, S::Error> {
+        self.0
+            .serialize_tuple_variant(name, variant_index, variant, len)
+            .map(RedactingTupleVariant)
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
+        self.0.serialize_map(len).map(|inner| RedactingMap {
+            inner,
+            next_value_is_secret: false,
+        })
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, S::Error> {
+        self.0.serialize_struct(name, len).map(RedactingStruct)
+    }
+
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStructVariant, S::Error> {
+        self.0
+            .serialize_struct_variant(name, variant_index, variant, len)
+            .map(RedactingStructVariant)
+    }
+}
+
 #[derive(serde::Serialize)]
 struct BorrowedItemRecord<'a> {
     schema_version: u32,
@@ -575,37 +966,45 @@ enum BorrowedItemPayload<'a> {
     Item(&'a AgentItem),
 }
 
-fn serialize_sanitized_value_and_line<T: serde::Serialize>(
-    record: &T,
-) -> Result<(JsonValue, String), String> {
-    let mut val =
-        serde_json::to_value(record).map_err(|e| format!("序列化会话日志失败: {e}"))?;
-    sanitize_json_value(&mut val);
-    let line =
-        serde_json::to_string(&val).map_err(|e| format!("编码 JSONL 会话日志失败: {e}"))?;
-    Ok((val, line))
+fn serialize_sanitized_line<T: serde::Serialize>(record: &T) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut ser = serde_json::Serializer::new(&mut buf);
+    record
+        .serialize(RedactingSerializer(&mut ser))
+        .map_err(|e| format!("编码 JSONL 会话日志失败: {e}"))?;
+    String::from_utf8(buf).map_err(|e| format!("编码 JSONL 会话日志 UTF-8 失败: {e}"))
 }
 
-fn shrink_oversized_compaction_json(val: &mut JsonValue) -> Result<Option<String>, String> {
+fn shrink_oversized_compaction_line(line: &str) -> Result<Option<String>, String> {
+    let mut val: JsonValue =
+        serde_json::from_str(line).map_err(|e| format!("解析超长压缩记录失败: {e}"))?;
     let Some(payload) = val.get_mut("payload").and_then(JsonValue::as_object_mut) else {
         return Ok(None);
     };
     if payload.get("kind").and_then(JsonValue::as_str) != Some("item") {
         return Ok(None);
     }
-    let Some(item) = payload.get_mut("item").and_then(JsonValue::as_object_mut) else {
+    let target = if payload
+        .get("item")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|it| it.get("type").and_then(JsonValue::as_str) == Some("compaction_summary"))
+    {
+        payload.get_mut("item").and_then(JsonValue::as_object_mut)
+    } else if payload.get("type").and_then(JsonValue::as_str) == Some("compaction_summary") {
+        Some(payload)
+    } else {
+        None
+    };
+    let Some(item) = target else {
         return Ok(None);
     };
-    if item.get("type").and_then(JsonValue::as_str) != Some("compaction_summary") {
-        return Ok(None);
-    }
     item.remove("response_window");
     item.insert(
         "summary_text".to_owned(),
         JsonValue::String("压缩结果过大，历史不完整。继续前请重新读取工作表和相关文件。".to_owned()),
     );
-    let line = serde_json::to_string(val).map_err(|e| format!("编码压缩记录失败: {e}"))?;
-    Ok(Some(line))
+    let shrunk = serde_json::to_string(&val).map_err(|e| format!("编码压缩记录失败: {e}"))?;
+    Ok(Some(shrunk))
 }
 
 // ============================================================================
@@ -799,7 +1198,7 @@ pub struct RolloutRecorder {
     path: PathBuf,
     next_seq: u64,
     policy: RolloutRetentionPolicy,
-    tx: Option<mpsc::Sender<WriterCmd>>,
+    tx: Option<mpsc::SyncSender<WriterCmd>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -840,7 +1239,7 @@ impl RolloutRecorder {
         let mut writer_loop = RolloutWriterLoop::open(path.clone(), policy)?;
         let retention_path = path.clone();
 
-        let (tx, rx) = mpsc::channel::<WriterCmd>();
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(ROLLOUT_WRITER_QUEUE_CAP);
         let worker = thread::Builder::new()
             .name(format!("cellan-rollout-{}", sanitize_path_segment(&session_id)))
             .spawn(move || {
@@ -930,14 +1329,14 @@ impl RolloutRecorder {
     fn prepare_record_line<T: serde::Serialize>(
         record: &T,
         is_compaction_summary: bool,
-    ) -> Result<(JsonValue, String), String> {
-        let (mut val, mut line) = serialize_sanitized_value_and_line(record)?;
+    ) -> Result<String, String> {
+        let mut line = serialize_sanitized_line(record)?;
         if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
             // A skipped compaction would shift the prefix consumed by every
             // subsequent compaction. Keep its boundary even if its window
             // cannot fit after JSON escaping and credential redaction.
             if is_compaction_summary
-                && let Some(shrunk) = shrink_oversized_compaction_json(&mut val)?
+                && let Some(shrunk) = shrink_oversized_compaction_line(&line)?
             {
                 line = shrunk;
             }
@@ -945,10 +1344,10 @@ impl RolloutRecorder {
                 return Err("会话记录超过单条上限，已保留此前的历史。恢复后请重新核对数据。".into());
             }
         }
-        Ok((val, line))
+        Ok(line)
     }
 
-    fn record_inner(&mut self, payload: RolloutPayload) -> Result<JsonValue, String> {
+    fn record_inner(&mut self, payload: RolloutPayload) -> Result<String, String> {
         if self.tx.is_none() {
             return Err("会话日志记录器已关闭".to_owned());
         }
@@ -968,9 +1367,9 @@ impl RolloutRecorder {
         let seq = self.next_seq;
         let raw_record =
             RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
-        let (val, line) = Self::prepare_record_line(&raw_record, is_compaction_summary)?;
-        self.enqueue_serialized_line(line, is_compaction_summary, flush_now)?;
-        Ok(val)
+        let line = Self::prepare_record_line(&raw_record, is_compaction_summary)?;
+        self.enqueue_serialized_line(line.clone(), is_compaction_summary, flush_now)?;
+        Ok(line)
     }
 
     /// Appends one borrowed [`AgentItem`] without cloning it into a [`RolloutPayload`].
@@ -980,7 +1379,7 @@ impl RolloutRecorder {
         }
         let is_compaction_summary = matches!(item, AgentItem::CompactionSummary { .. });
         let seq = self.next_seq;
-        let (_, line) = {
+        let line = {
             let raw_record = BorrowedItemRecord {
                 schema_version: super::protocol::ROLLOUT_SCHEMA_VERSION,
                 seq,
@@ -993,16 +1392,36 @@ impl RolloutRecorder {
         self.enqueue_serialized_line(line, is_compaction_summary, is_compaction_summary)
     }
 
-    /// Appends one [`RolloutPayload`] entry without paying a wasted `serde_json::from_value`
+    /// Appends one [`RolloutPayload`] entry without paying a wasted `serde_json::from_str`
     /// round-trip when the caller does not inspect the sanitized [`RolloutRecord`].
     pub fn record_entry(&mut self, payload: RolloutPayload) -> Result<(), String> {
-        self.record_inner(payload).map(|_| ())
+        if self.tx.is_none() {
+            return Err("会话日志记录器已关闭".to_owned());
+        }
+        let is_compaction_summary = matches!(
+            &payload,
+            RolloutPayload::Item(AgentItem::CompactionSummary { .. })
+        );
+        let flush_now = is_compaction_summary
+            || matches!(
+                payload,
+                RolloutPayload::SessionMeta { .. }
+                    | RolloutPayload::Approval { .. }
+                    | RolloutPayload::PatchCommitted { .. }
+                    | RolloutPayload::Compaction { .. }
+                    | RolloutPayload::TurnFinished { .. }
+            );
+        let seq = self.next_seq;
+        let raw_record =
+            RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
+        let line = Self::prepare_record_line(&raw_record, is_compaction_summary)?;
+        self.enqueue_serialized_line(line, is_compaction_summary, flush_now)
     }
 
     /// Appends one [`RolloutPayload`] entry as a single sanitized JSONL line.
     pub fn record(&mut self, payload: RolloutPayload) -> Result<RolloutRecord, String> {
-        let val = self.record_inner(payload)?;
-        serde_json::from_value(val).map_err(|e| format!("校验脱敏会话日志失败: {e}"))
+        let line = self.record_inner(payload)?;
+        serde_json::from_str(&line).map_err(|e| format!("校验脱敏会话日志失败: {e}"))
     }
 
     /// Flushes all queued JSONL records synchronously to disk.
@@ -1747,5 +2166,85 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].seq, 1);
         assert_eq!(records[1].seq, 2);
+    }
+
+    /// F47: streaming redacting serializer matches DOM sanitization semantics
+    /// and bounded `sync_channel(256)` handles burst appends cleanly while
+    /// preserving synchronous `MAX_ROLLOUT_LINE_BYTES`/`next_seq` enforcement.
+    #[test]
+    fn streaming_redacting_serializer_matches_dom_and_bounded_queue_preserves_order() {
+        use serde_json::json;
+
+        let env = TestEnv::new("ai-rollout-f47");
+        let rec = RolloutRecord::new(
+            7,
+            1_700_000_000_000,
+            "sess-f47",
+            RolloutPayload::Item(AgentItem::ToolOutput {
+                id: 3,
+                call_id: "c1".into(),
+                tool_name: "http_probe".into(),
+                ok: true,
+                output: json!({
+                    "api_key": "raw-key-123",
+                    "nested": {
+                        "authorization": {"scheme": "Bearer", "val": "abc"},
+                        "token_count": 42,
+                        "input_tokens": 99,
+                        "note": "Authorization: Bearer secret_token_1234567890 and https://u:p@host.local/x",
+                        "arr": ["sk-proj-abcdefghijklmnop", "ghp_1234567890abcdef1234", {"password": 12345}]
+                    }
+                }),
+                summary: "x-api-key: topsecretvalue1234".into(),
+                is_denied: false,
+                duration_ms: 12,
+                undo_ids: vec![1, 2],
+                exported_files: Vec::new(),
+            }),
+        );
+
+        let streamed_line = serialize_sanitized_line(&rec).unwrap();
+        let streamed_val: JsonValue = serde_json::from_str(&streamed_line).unwrap();
+        let mut dom_val = serde_json::to_value(&rec).unwrap();
+        sanitize_json_value(&mut dom_val);
+        assert_eq!(streamed_val, dom_val);
+        assert!(!streamed_line.contains("raw-key-123"));
+        assert!(!streamed_line.contains("secret_token_1234567890"));
+        assert!(!streamed_line.contains("topsecretvalue1234"));
+        assert!(!streamed_line.contains("12345"));
+
+        // Burst > ROLLOUT_WRITER_QUEUE_CAP (256) entries through bounded sync_channel.
+        let path = env.path("rollouts/burst.jsonl");
+        let burst = ROLLOUT_WRITER_QUEUE_CAP + 44;
+        let mut recorder = RolloutRecorder::open("sess-burst", path.clone()).unwrap();
+        for i in 1..=burst {
+            let item = AgentItem::UserMessage {
+                id: i as u64,
+                text: format!("msg {i}"),
+                attachments: Vec::new(),
+                steered: false,
+            };
+            recorder.record_item_entry(&item).unwrap();
+        }
+        // Oversized line still rejected synchronously without advancing next_seq.
+        let oversized = AgentItem::UserMessage {
+            id: 999_999,
+            text: "x".repeat(MAX_ROLLOUT_LINE_BYTES + 16),
+            attachments: Vec::new(),
+            steered: false,
+        };
+        assert!(recorder.record_item_entry(&oversized).is_err());
+        let after = AgentItem::UserMessage {
+            id: (burst + 1) as u64,
+            text: "after-reject".into(),
+            attachments: Vec::new(),
+            steered: false,
+        };
+        recorder.record_item_entry(&after).unwrap();
+        recorder.close().unwrap();
+
+        let loaded = RolloutRecorder::load_session(&path).unwrap();
+        assert_eq!(loaded.len(), burst + 1);
+        assert_eq!(loaded.last().unwrap().seq, (burst + 1) as u64);
     }
 }
