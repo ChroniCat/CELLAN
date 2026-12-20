@@ -4,7 +4,10 @@ use super::{ErrKind, FValue, Node, RefExpr, bin_scalar, parse, parse_a1, parse_n
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, LazyLock, RwLock, Weak},
+    sync::{
+        Arc, LazyLock, RwLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Parsed = Result<Arc<Node>, ErrKind>;
@@ -71,8 +74,12 @@ struct Cache {
 #[repr(align(128))]
 struct AlignedShard(RwLock<Cache>);
 
-static CACHE: LazyLock<[AlignedShard; SHARDS]> =
-    LazyLock::new(|| std::array::from_fn(|_| AlignedShard(RwLock::new(Cache::default()))));
+static CACHE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+static CACHE: LazyLock<[AlignedShard; SHARDS]> = LazyLock::new(|| {
+    CACHE_INITIALIZED.store(true, Ordering::Release);
+    std::array::from_fn(|_| AlignedShard(RwLock::new(Cache::default())))
+});
 
 #[inline]
 fn shard_by_hash(hash: u64) -> &'static RwLock<Cache> {
@@ -201,6 +208,133 @@ fn evict_exact_if_full(cache: &mut Cache) {
                 true
             }
         });
+    }
+}
+
+/// Clear all entries in a single global shard and release backing map capacity.
+fn clear_cache_shard(cache: &mut Cache) {
+    cache.exact.clear();
+    cache.exact.shrink_to_fit();
+    cache.relative.clear();
+    cache.relative.shrink_to_fit();
+}
+
+/// Trim unreferenced (`strong_count == 1`) entries in a shard above a small hot floor.
+fn trim_cache_shard_cold(cache: &mut Cache, exact_keep: usize, relative_keep: usize) {
+    if cache.exact.len() > exact_keep {
+        let mut to_drop = cache.exact.len() - exact_keep;
+        cache.exact.retain(|_, entry| {
+            if to_drop == 0 {
+                return true;
+            }
+            let cold = match entry {
+                ExactEntry::Ok(p) => Arc::strong_count(p) == 1,
+                ExactEntry::Tpl(t) => Arc::strong_count(t) <= 2,
+                ExactEntry::Err(_) => true,
+            };
+            if cold {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        if cache.exact.capacity() > cache.exact.len().saturating_mul(4).max(exact_keep * 2) {
+            cache.exact.shrink_to(cache.exact.len().max(exact_keep));
+        }
+    }
+    if cache.relative.len() > relative_keep {
+        let mut to_drop = cache.relative.len() - relative_keep;
+        cache.relative.retain(|_, tpl| {
+            if to_drop > 0 && Arc::strong_count(tpl) == 1 {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        if cache.relative.capacity() > cache.relative.len().saturating_mul(4).max(relative_keep * 2)
+        {
+            cache.relative.shrink_to(cache.relative.len().max(relative_keep));
+        }
+    }
+}
+
+/// Clear all thread-local formula compilation caches on the calling thread, releasing
+/// cached `Arc<Template>` / `Arc<ExactPayload>` / `Weak<str>` handles and `SHIFTED` ASTs.
+pub(crate) fn clear_tls() {
+    let _ = RECENT.try_with(|cell| {
+        if let Ok(mut recent) = cell.try_borrow_mut() {
+            for bucket in recent.buckets.iter_mut() {
+                for way in &mut bucket.ways {
+                    way.hash = 0;
+                    way.key = Vec::new();
+                    way.tpl = None;
+                }
+            }
+            recent.seen_hashes.fill(0);
+            recent.scratch.clear();
+            recent.scratch.shrink_to(256);
+        }
+    });
+    let _ = PTR_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            for slot in cache.slots.iter_mut() {
+                *slot = None;
+            }
+        }
+    });
+    let _ = SHARED_TPL_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            for slot in cache.slots.iter_mut() {
+                *slot = None;
+            }
+        }
+    });
+    let _ = SHARED_RENDER_BUF.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.shrink_to(128);
+        }
+    });
+    let _ = EVAL_HANDOFF.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+    let _ = SHIFTED.try_with(|cell| {
+        if let Ok(mut slots) = cell.try_borrow_mut() {
+            slots.clear();
+            slots.shrink_to_fit();
+        }
+    });
+}
+
+/// Drop all entries from the global 128-shard compiled cache and release backing capacity.
+/// Intended for all-workbooks-closed or explicit idle cleanup.
+pub(crate) fn clear_global_cache() {
+    if !CACHE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    for shard in CACHE.iter() {
+        if let Ok(mut cache) = shard.0.write() {
+            clear_cache_shard(&mut cache);
+        }
+    }
+}
+
+/// Trim cold unreferenced entries from bloated global shards during heap collection
+/// (e.g. after workbook close or large store disposal) without evicting actively-pinned templates.
+pub(crate) fn trim_global_cache_cold() {
+    if !CACHE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    const EXACT_KEEP: usize = 32;
+    const RELATIVE_KEEP: usize = 64;
+    for shard in CACHE.iter() {
+        if let Ok(mut cache) = shard.0.write() {
+            trim_cache_shard_cold(&mut cache, EXACT_KEEP, RELATIVE_KEEP);
+        }
     }
 }
 
@@ -2763,5 +2897,89 @@ mod tests {
             cache.relative.contains_key(pinned_key.as_ref()),
             "TLS-pinned hot template must survive bounded partial eviction"
         );
+    }
+
+    /// F17: `clear_tls()` releases all thread-local compilation caches (including `Weak<str>`
+    /// slots in `PTR_CACHE` / `SHARED_TPL_CACHE`, `RECENT`, `EVAL_HANDOFF`, and `SHIFTED`),
+    /// and global cache trim/clear reclaims cold shards without dropping active templates.
+    #[test]
+    fn clear_tls_and_global_cache_cleanup_release_weak_refs_and_cold_shards() {
+        std::thread::spawn(|| {
+            let shared_a: Arc<str> = Arc::from("=IF(C1>0,C1+9182,0)");
+            let _shared_b = Arc::clone(&shared_a);
+            with_eval_arc(&shared_a, 1, 2, |_, _, _, _| ()).unwrap();
+            assert!(
+                Arc::weak_count(&shared_a) > 0,
+                "PTR_CACHE must hold a Weak<str> before clear_tls"
+            );
+
+            // Populate SHARED_TPL_CACHE via FormulaRef::Shared.
+            let shared_tpl = Arc::new(
+                crate::refs::SharedFormulaTemplate::compile("SUM(A1:A5)"),
+            );
+            let master = Arc::clone(shared_tpl.master_arc());
+            let fref = crate::store::FormulaRef::Shared {
+                template: &shared_tpl,
+                dr: 2,
+                dc: 0,
+            };
+            with_shifted_ref(fref, 2, 0, |_, _, _| ()).unwrap();
+            assert!(
+                Arc::weak_count(&master) > 0,
+                "SHARED_TPL_CACHE must hold a Weak<str> before clear_tls"
+            );
+
+            // Populate SHIFTED via `with_node` at a shifted coordinate.
+            with_node("A1+9182", 1, 0, |_| ()).unwrap();
+            with_node("A2+9182", 2, 0, |_| ()).unwrap();
+            assert!(SHIFTED.with_borrow(|s| !s.is_empty()));
+
+            // Populate RECENT via two sightings of a relative template.
+            let rel1: Arc<str> = Arc::from("=D1+9182");
+            let rel2: Arc<str> = Arc::from("=D2+9182");
+            with_eval_arc(&rel1, 1, 3, |_, _, _, _| ()).unwrap();
+            with_eval_arc(&rel2, 2, 3, |_, _, _, _| ()).unwrap();
+
+            clear_tls();
+
+            assert_eq!(Arc::weak_count(&shared_a), 0, "PTR_CACHE weak ref must be released");
+            assert_eq!(Arc::weak_count(&master), 0, "SHARED_TPL_CACHE weak ref must be released");
+            assert!(SHIFTED.with_borrow(|s| s.is_empty()), "SHIFTED must be empty");
+            assert!(EVAL_HANDOFF.with_borrow(|s| s.is_none()), "EVAL_HANDOFF must be empty");
+            let recent_non_empty = RECENT.with_borrow(|r| {
+                r.buckets
+                    .iter()
+                    .flat_map(|b| b.ways.iter())
+                    .filter(|w| w.tpl.is_some())
+                    .count()
+            });
+            assert_eq!(recent_non_empty, 0, "RECENT must be empty after clear_tls");
+        })
+        .join()
+        .unwrap();
+
+        // Verify shard trim keeps pinned templates while reclaiming cold entries, and clear empties all.
+        let mut shard = Cache::default();
+        let node = Arc::new(parse("A1+1").unwrap());
+        let pinned_tpl = Arc::new(Template::from_node(Arc::clone(&node), 0, 0));
+        let _pin = Arc::clone(&pinned_tpl);
+        shard.relative.insert(b"pinned".to_vec().into_boxed_slice(), pinned_tpl);
+        for i in 0..120usize {
+            let k: Box<[u8]> = format!("cold-rel-{i}").into_bytes().into_boxed_slice();
+            shard
+                .relative
+                .insert(k, Arc::new(Template::from_node(Arc::clone(&node), i as u32, 0)));
+            shard.exact.insert(
+                Arc::from(format!("exact-{i}")),
+                ExactEntry::Err(ErrKind::Value),
+            );
+        }
+        trim_cache_shard_cold(&mut shard, 32, 64);
+        assert!(shard.exact.len() <= 32);
+        assert!(shard.relative.len() <= 64);
+        assert!(shard.relative.contains_key(b"pinned".as_slice()));
+        clear_cache_shard(&mut shard);
+        assert!(shard.exact.is_empty());
+        assert!(shard.relative.is_empty());
     }
 }

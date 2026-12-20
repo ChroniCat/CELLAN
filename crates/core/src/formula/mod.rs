@@ -37,6 +37,14 @@ pub fn set_worker_idle_hook(hook: fn()) {
 pub fn request_worker_heap_collect() {
     pool::request_worker_heap_collect();
 }
+
+/// Clear all compiled formula caches (calling-thread TLS, global 128-shard AST cache,
+/// and nudge persistent worker threads to clear their TLS caches).
+pub fn clear_compiled_caches() {
+    compiled::clear_tls();
+    compiled::clear_global_cache();
+    pool::request_worker_heap_collect();
+}
 #[cfg(test)]
 mod performance_tests;
 pub(crate) use compiled::compile_at;
