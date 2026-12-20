@@ -446,7 +446,7 @@ impl SheetApp {
         &mut self,
         recalc: &RecalcScope,
         invalidate_deps: bool,
-        invalidate_render_caches: impl Into<crate::grid_render_cache::RenderCacheInvalidation>,
+        invalidate_render_caches: bool,
         clear_transient_pivot_ui: bool,
         structural_recalc: Option<StructuralRecalc>,
     ) {
@@ -455,11 +455,8 @@ impl SheetApp {
         self.tasks.last_edit = Some(std::time::Instant::now());
 
         let epoch_changed = self.sync_coord_epoch_side_effects();
-        if !epoch_changed {
-            let mask = invalidate_render_caches.into();
-            if !mask.is_empty() {
-                self.invalidate_render_caches_with(mask);
-            }
+        if !epoch_changed && invalidate_render_caches {
+            self.invalidate_render_and_layout_caches();
         }
 
         if let Some(updates) = structural_recalc {
