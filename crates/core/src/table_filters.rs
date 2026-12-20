@@ -657,12 +657,55 @@ impl crate::Workbook {
         Some(vis_changed)
     }
 
+    /// Compute the effective ordinary AutoFilter range on `sheet`, expanding downward across
+    /// contiguous non-empty rows while avoiding tables, pivots, and trailing `SUBTOTAL`/`AGGREGATE` rows.
+    pub fn expanded_ordinary_autofilter_range(&self, sheet: usize, range: Rect) -> Rect {
+        let Some(sh) = self.sheets.get(sheet) else {
+            return range;
+        };
+        let mut pivot_rects: Vec<Rect> = self
+            .pivots
+            .iter()
+            .filter(|p| p.target_sheet == sheet)
+            .map(|p| p.rect)
+            .collect();
+        for ep in &self.external_pivots {
+            if ep.sheet_id == sh.identity {
+                pivot_rects.push(ep.rect);
+            }
+        }
+        crate::sort_filter::expanded_ordinary_autofilter_range(sh, range, &pivot_rects)
+    }
+
     /// Re-evaluate all active worksheet/table filters against current cell values/styles.
-    /// Returns `Some((hidden_row_count, visibility_changed))`, or `None` if no filter exists.
-    /// Leaves `filter_dirty` untouched when visibility is unchanged (clean no-op).
+    /// Returns `Some((hidden_row_count, changed))`, or `None` if no filter exists.
+    /// Leaves `filter_dirty` untouched when neither the ordinary filter range nor visibility changes.
     pub fn reapply_sheet_filters(&mut self, sheet: usize) -> Option<(usize, bool)> {
         if self.sheets.get(sheet)?.filters().next().is_none() {
             return None;
+        }
+        let expanded_ord = self
+            .sheets
+            .get(sheet)
+            .and_then(|sh| sh.ordinary_filter())
+            .filter(|f| f.has_any_active())
+            .map(|f| {
+                let expanded = self.expanded_ordinary_autofilter_range(sheet, f.range);
+                (f.range, expanded)
+            });
+        let mut filter_changed = false;
+        if let Some((old_range, expanded)) = expanded_ord
+            && expanded != old_range
+        {
+            let sh = self.sheets.get_mut(sheet)?;
+            if let Some(f) = sh.filter.as_mut()
+                && f.range == old_range
+            {
+                f.range = expanded;
+                sh.filter_dirty = true;
+                sh.bump_display_style_revision();
+                filter_changed = true;
+            }
         }
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
@@ -673,7 +716,7 @@ impl crate::Workbook {
             sh.filter_dirty = true;
             sh.bump_display_style_revision();
         }
-        Some((sh.hidden_rows.len(), vis_changed))
+        Some((sh.hidden_rows.len(), vis_changed || filter_changed))
     }
 
     /// Enable an ordinary worksheet AutoFilter on `range`. Rejects overlaps with tables.
@@ -889,7 +932,19 @@ impl crate::Workbook {
             let before_hidden = sh.hidden_rows.clone();
             let needs_new = before_filter.as_ref().is_none_or(|f| f.range != range);
             if needs_new {
-                let f = Filter::new(range.0, range.1, range.2, range.3);
+                let f = match (table_name, before_filter.as_ref()) {
+                    (None, Some(existing))
+                        if existing.range.0 == range.0
+                            && existing.range.1 == range.1
+                            && existing.range.3 == range.3
+                            && range.2 > existing.range.2 =>
+                    {
+                        let mut expanded = existing.clone();
+                        expanded.range = range;
+                        expanded
+                    }
+                    _ => Filter::new(range.0, range.1, range.2, range.3),
+                };
                 if let Some(name) = table_name {
                     if !sh.set_table_filter(name, range, Some(f)) {
                         return None;

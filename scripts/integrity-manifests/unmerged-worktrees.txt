@@ -1,0 +1,5 @@
+# Additional required regression tests from integrated unmerged worktrees
+# (codex/filter-dup-repro b0fe20de, codex/chart-free-size 1a71e959)
+core-lib sort_filter::tests::ordinary_autofilter_expansion_and_user_hidden_merge_cover_boundaries_merges_totals_tables_and_pivots
+app-bin filter_choices::tests::autofilter_duplicates_expands_contiguous_rows_aligns_user_hidden_and_clears_same_col_color
+app-bin collaboration::sheet_filter_room_tests::collab_sheet_filter_expanded_duplicates_user_hidden_and_color_clear_converge_and_undo

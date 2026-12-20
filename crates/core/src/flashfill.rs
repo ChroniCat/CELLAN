@@ -1038,6 +1038,7 @@ pub struct FlashFillPlan {
 
 mod evidence;
 mod planning;
+pub(crate) use planning::is_summary_label;
 pub use planning::{
     FlashFillOptions, flash_fill_snapshot, plan_auto_flash_fill_in_workbook,
     plan_auto_flash_fill_with_options, plan_flash_fill_in_workbook,

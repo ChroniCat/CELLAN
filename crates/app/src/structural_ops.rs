@@ -4701,18 +4701,34 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
         return false;
     }
     let anchor = capture_filter_viewport_anchor(host, target_range);
-    let (before_filter, before_hidden, before_filter_dirty, n, vis_changed) = {
+    let (before_filter, before_hidden, before_filter_dirty, n, changed, after_range) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let before_filter = sh.ordinary_filter().cloned();
         let before_hidden = sh.hidden_rows.clone();
         let before_filter_dirty = sh.filter_dirty;
-        let Some((n, vis_changed)) = ctx.wb.reapply_sheet_filters(si) else {
+        let Some((n, changed)) = ctx.wb.reapply_sheet_filters(si) else {
             return false;
         };
-        (before_filter, before_hidden, before_filter_dirty, n, vis_changed)
+        let after_range = match target_range {
+            Some(old) if before_filter.as_ref().is_some_and(|f| f.range == old) => ctx
+                .wb
+                .sheet(si)
+                .ordinary_filter()
+                .map(|f| f.range)
+                .or(target_range),
+            other => other,
+        };
+        (
+            before_filter,
+            before_hidden,
+            before_filter_dirty,
+            n,
+            changed,
+            after_range,
+        )
     };
-    if vis_changed {
+    if changed {
         if !record_sheet_filter_undo(
             host,
             "重新应用筛选",
@@ -4723,7 +4739,7 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
         ) {
             return false;
         }
-        if let Some(range) = target_range {
+        if let Some(range) = after_range {
             position_viewport_after_filter_apply(host, anchor, range);
         } else {
             reanchor_viewport_after_filter_change(host, anchor, None, true);

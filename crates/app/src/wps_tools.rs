@@ -716,13 +716,17 @@ impl SheetApp {
                 return None;
             }
             range
-        } else if let Some(filter) = sh.filter_at(r, c) {
-            filter.range
-        } else {
-            if sh.filter.as_ref().is_some_and(|f| !sh.tables.iter().any(|t| t.filter_range() == Some(f.range))) {
+        } else if let Some(ord) = sh.ordinary_filter() {
+            let expanded = self.wb.expanded_ordinary_autofilter_range(si, ord.range);
+            if crate::grid::rect_contains_cell(expanded, (r, c)) {
+                expanded
+            } else {
                 self.status = "当前单元格不在筛选区域内".into();
                 return None;
             }
+        } else if let Some(filter) = sh.filter_at(r, c) {
+            filter.range
+        } else {
             let Some(range) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
                 self.status = format!("数据区域太小，无法{label}");
                 return None;
