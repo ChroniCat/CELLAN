@@ -360,3 +360,186 @@ fn f02_iterate_with_multihop_spill_and_late_spill_widening() {
     assert_eq!(wb2.sheets[0].value(2, 2), Value::Number(3.0));
     assert_eq!(wb2.sheets[0].value(0, 3), Value::Number(5.0));
 }
+
+#[test]
+fn f13_repeat_f9_reuses_unchanged_spills_with_zero_tail_writes() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, f("=SEQUENCE(2000)"));
+    wb.sheets[0].set(0, 1, f("=SUM(A1#)"));
+
+    // First full recalc writes all 1,999 spill tails.
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(1_999, 0), Value::Number(2_000.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(2_001_000.0));
+    assert_eq!(TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get), 1_999);
+
+    // Repeat F9 must reuse all 1,999 spill tails in place with ZERO Sheet::set writes.
+    let rev_before = wb.sheets[0].cell_revision();
+    recalc_all_force(&mut wb);
+    assert_eq!(
+        TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get),
+        0,
+        "repeat F9 on unchanged spill must perform zero spill-tail Sheet::set writes"
+    );
+    assert_eq!(TEST_SPILL_TAIL_REUSES.with(std::cell::Cell::get), 1_999);
+    assert_eq!(wb.sheets[0].cell_revision(), rev_before);
+    assert_eq!(TEST_ITER_FULL_PASSES.with(std::cell::Cell::get), 1);
+    assert_eq!(wb.sheets[0].value(1_999, 0), Value::Number(2_000.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(2_001_000.0));
+
+    // Partial update inside unchanged shape: only the 1 changed tail writes via Sheet::set.
+    let mut wb2 = Workbook::new_blank();
+    wb2.sheets[0].set(0, 25, num_cell(1.0));
+    wb2.sheets[0].set(0, 0, f("=SEQUENCE(500)"));
+    wb2.sheets[0].set(0, 2, f("=IF(A1#=250, Z1, A1#)"));
+    recalc_all_force(&mut wb2);
+    assert_eq!(wb2.sheets[0].value(249, 2), Value::Number(1.0));
+
+    wb2.sheets[0].set(0, 25, num_cell(999.0));
+    recalc_all_force(&mut wb2);
+    assert_eq!(wb2.sheets[0].value(249, 2), Value::Number(999.0));
+    assert_eq!(
+        TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get),
+        1,
+        "changing 1 element inside a 500-row spill must write only that 1 tail cell"
+    );
+}
+
+#[test]
+fn f13_shrink_reuses_surviving_tails_and_clears_removed_tails_in_cleared() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 25, num_cell(1_000.0));
+    wb.sheets[0].set(0, 0, f("=SEQUENCE(Z1)"));
+    wb.sheets[0].set(0, 1, f("=SUM(A1:A1000)"));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(999, 0), Value::Number(1_000.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(500_500.0));
+
+    // Shrink 1,000 -> 200 rows and run F9 full recalc.
+    wb.sheets[0].set(0, 25, num_cell(200.0));
+    wb.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb);
+
+    assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0, 0)), Some(&(200, 1)));
+    assert_eq!(wb.sheets[0].spilled.len(), 199);
+    assert_eq!(wb.sheets[0].value(199, 0), Value::Number(200.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(20_100.0));
+    // Surviving 199 tails reused without Sheet::set across both Pass 0 and 2-pass fallback Pass 1;
+    // only the 800 removed tails call Sheet::set (0 writes on Pass 1).
+    assert_eq!(TEST_SPILL_TAIL_REUSES.with(std::cell::Cell::get), 199 * 2);
+    assert_eq!(TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get), 800);
+    for r in 200..1_000u32 {
+        assert_eq!(wb.sheets[0].value(r, 0), Value::Empty, "shrunk tail row {r} must be empty");
+        assert!(
+            wb.sheets[0].cleared.contains(&CellRef::new(r, 0)),
+            "shrunk tail row {r} must be recorded in sheet.cleared"
+        );
+        assert!(!wb.sheets[0].spilled.contains(&CellRef::new(r, 0)));
+    }
+
+    // With Pass-0 local convergence (`affected * 2 < formulas`), shrink converges in 1 pass with
+    // exact 199 reuses and 800 tail clears.
+    let mut wb_local = Workbook::new_blank();
+    wb_local.sheets[0].set(0, 25, num_cell(1_000.0));
+    wb_local.sheets[0].set(0, 0, f("=SEQUENCE(Z1)"));
+    wb_local.sheets[0].set(0, 1, f("=SUM(A1:A1000)"));
+    for r in 0..10u32 {
+        wb_local.sheets[0].set(r, 5, f("=1+1"));
+    }
+    recalc_all_force(&mut wb_local);
+    wb_local.sheets[0].set(0, 25, num_cell(200.0));
+    wb_local.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb_local);
+    assert_eq!(wb_local.sheets[0].value(0, 1), Value::Number(20_100.0));
+    assert_eq!(TEST_ITER_FULL_PASSES.with(std::cell::Cell::get), 1);
+    assert_eq!(TEST_SPILL_TAIL_REUSES.with(std::cell::Cell::get), 199);
+    assert_eq!(TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get), 800);
+}
+
+#[test]
+fn f13_obstruction_dynamic_collision_and_deleted_anchor_on_f9() {
+    // 1. Static obstruction -> #SPILL! on F9, user value preserved, old tails cleared, then unblock.
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, f("=SEQUENCE(500)"));
+    wb.sheets[0].set(0, 1, f("=SUM(A1#)"));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(499, 0), Value::Number(500.0));
+
+    wb.sheets[0].set(9, 0, num_cell(999.0));
+    wb.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Error(ErrKind::Spill));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Error(ErrKind::Spill));
+    assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0, 0)), Some(&(0, 0)));
+    assert_eq!(wb.sheets[0].value(9, 0), Value::Number(999.0));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Empty);
+    assert_eq!(wb.sheets[0].value(499, 0), Value::Empty);
+    assert!(wb.sheets[0].cleared.contains(&CellRef::new(499, 0)));
+    assert!(wb.sheets[0].spilled.is_empty());
+
+    wb.sheets[0].set(9, 0, Cell::default());
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0, 0)), Some(&(500, 1)));
+    assert_eq!(wb.sheets[0].value(499, 0), Value::Number(500.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(125_250.0));
+
+    // 2. Dynamic-vs-dynamic #SPILL! collision alongside a large unaffected spill:
+    //    repeat F9 preserves #SPILL! on A2/D1/E1 AND performs ZERO tail writes on G1:G1000 & B1:B3.
+    let mut wb_col = Workbook::new_blank();
+    wb_col.sheets[0].set(0, 25, num_cell(3.0));
+    wb_col.sheets[0].set(0, 1, f("=SEQUENCE(Z1,1,100)"));
+    wb_col.sheets[0].set(1, 0, f("=SEQUENCE(1,3,200)"));
+    wb_col.sheets[0].set(0, 3, f("=A2+1"));
+    wb_col.sheets[0].set(0, 4, f("=SUM(A2#)"));
+    wb_col.sheets[0].set(0, 6, f("=SEQUENCE(1000)"));
+    recalc_all_force(&mut wb_col);
+    assert_eq!(wb_col.sheets[0].value(1, 0), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].value(0, 3), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].value(0, 4), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].value(999, 6), Value::Number(1_000.0));
+
+    recalc_all_force(&mut wb_col);
+    assert_eq!(wb_col.sheets[0].value(1, 0), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].value(0, 3), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].value(0, 4), Value::Error(ErrKind::Spill));
+    assert_eq!(wb_col.sheets[0].spill_shapes.get(&CellRef::new(1, 0)), Some(&(0, 0)));
+    assert_eq!(wb_col.sheets[0].value(999, 6), Value::Number(1_000.0));
+    assert_eq!(
+        TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get),
+        0,
+        "repeat F9 with an unrelated #SPILL! collision must still reuse unchanged spill tails in place"
+    );
+
+    // Shrink blocker Z1: 3 -> 1 -> A2 unblocks cleanly on F9, B3 cleared, G2:G1000 reused.
+    wb_col.sheets[0].set(0, 25, num_cell(1.0));
+    wb_col.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb_col);
+    assert_eq!(wb_col.sheets[0].value(0, 1), Value::Number(100.0));
+    assert_eq!(wb_col.sheets[0].value(2, 1), Value::Empty);
+    assert!(wb_col.sheets[0].cleared.contains(&CellRef::new(2, 1)));
+    assert_eq!(wb_col.sheets[0].value(1, 0), Value::Number(200.0));
+    assert_eq!(wb_col.sheets[0].value(1, 1), Value::Number(201.0));
+    assert_eq!(wb_col.sheets[0].value(1, 2), Value::Number(202.0));
+    assert_eq!(wb_col.sheets[0].value(0, 3), Value::Number(201.0));
+    assert_eq!(wb_col.sheets[0].value(0, 4), Value::Number(603.0));
+    assert_eq!(wb_col.sheets[0].value(999, 6), Value::Number(1_000.0));
+    assert!(
+        TEST_SPILL_TAIL_SET_CALLS.with(std::cell::Cell::get) <= 10,
+        "only unblocked/cleared tails should write, not the 999 unchanged tails in G"
+    );
+
+    // 3. Deleted anchor leaves orphan tails -> F9 clears them and records `sheet.cleared`.
+    let mut wb_del = Workbook::new_blank();
+    wb_del.sheets[0].set(0, 0, f("=SEQUENCE(10)"));
+    recalc_all_force(&mut wb_del);
+    assert_eq!(wb_del.sheets[0].spilled.len(), 9);
+    wb_del.sheets[0].remove(0, 0);
+    wb_del.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb_del);
+    assert!(wb_del.sheets[0].spilled.is_empty());
+    assert!(wb_del.sheets[0].spill_shapes.is_empty());
+    for r in 1..10u32 {
+        assert_eq!(wb_del.sheets[0].value(r, 0), Value::Empty);
+        assert!(wb_del.sheets[0].cleared.contains(&CellRef::new(r, 0)));
+    }
+}
