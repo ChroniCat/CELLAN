@@ -27,7 +27,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::sort_filter::{FxHashMap, FxHasher};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::ops::Range;
 
@@ -805,6 +805,63 @@ fn count_labelsst_in_substream(bytes: &[u8], counts: &mut [u32]) -> Result<(usiz
     Ok((total, all_valid))
 }
 
+/// Accumulate per-slot `LABELSST (0x00FD)` reference count deltas for indices `< orig_unique`.
+fn accumulate_labelsst_in_substream(
+    bytes: &[u8],
+    orig_unique: u32,
+    delta_step: i64,
+    deltas: &mut HashMap<u32, i64>,
+) -> Result<()> {
+    let mut p = 0usize;
+    let (_, bof_tag, _) = next_record(bytes, &mut p)?;
+    ensure!(bof_tag == BOF, "子流缺少 BOF 头");
+    let mut nested = 0usize;
+    while p < bytes.len() {
+        let (_, id, body_range) = next_record(bytes, &mut p)?;
+        if id == BOF {
+            nested += 1;
+            continue;
+        }
+        if id == EOF {
+            if nested == 0 {
+                break;
+            }
+            nested -= 1;
+            continue;
+        }
+        if nested > 0 {
+            continue;
+        }
+        if id == LABELSST && body_range.len() == 10 {
+            let isst = dword(bytes, body_range.start + 6)?;
+            if isst < orig_unique {
+                *deltas.entry(isst).or_insert(0) += delta_step;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SST_APPENDER_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SST_ACCOUNTING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sst_appender_counters_for_test() {
+    SST_APPENDER_CONSTRUCTIONS.with(|c| c.set(0));
+    SST_ACCOUNTING_SCANS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn sst_appender_counters_for_test() -> (usize, usize) {
+    (
+        SST_APPENDER_CONSTRUCTIONS.with(|c| c.get()),
+        SST_ACCOUNTING_SCANS.with(|c| c.get()),
+    )
+}
+
 #[derive(Clone, Debug)]
 struct OrigChunk {
     /// Offset of this `SST` or `CONTINUE` record header relative to `sst_range.start`.
@@ -813,25 +870,9 @@ struct OrigChunk {
     body: Vec<u8>,
 }
 
-/// BIFF8 Shared String Table builder with orphan scrubbing and slot reclamation.
-///
-/// Preserves live original SST entries `0..orig_unique` at their exact original indices,
-/// scrubs newly orphaned slots (`orig_ref > 0 && post_ref == 0`) when complete `cstTotal`
-/// accounting holds, and reclaims previously scrubbed empty 0-ref slots before appending.
+/// Lazily computed `LABELSST` reference accounting across all workbook substreams.
 #[derive(Clone, Debug)]
-pub(crate) struct SstAppender {
-    orig_total: u32,
-    orig_unique: u32,
-    orig_chunks: Vec<OrigChunk>,
-    /// `(entry_rel_to_sst, owning_record_rel_to_sst)` for every original entry `0..orig_unique`.
-    orig_starts: Vec<(usize, usize)>,
-    /// Strictly plain (`c_run == 0 && cb_ext == 0`) live text -> SST index (covers original,
-    /// reclaimed, and appended entries; never includes `ExtRst` or free scrubbed slots).
-    plain_map: HashMap<String, u32>,
-    /// Newly appended plain strings (assigned indices `orig_unique..`).
-    appended: Vec<String>,
-    /// Net change to `cstTotal` across all edits.
-    ref_delta: i64,
+struct SstRefAccounting {
     /// Known pre-edit LABELSST references. Even an incomplete inventory can tell us
     /// when an edit would remove the last visible reference to an entry.
     orig_refs: Vec<u32>,
@@ -839,32 +880,78 @@ pub(crate) struct SstAppender {
     /// `isst < orig_unique`.
     accounting_complete: bool,
     /// Original indices that are already empty plain strings (`cch == 0`, `c_run == 0`,
-    /// `cb_ext == 0`) with `orig_refs[idx] == 0` under complete accounting, reclaimable in `intern`.
-    free_slots: VecDeque<u32>,
-    /// Snapshot of initial `free_slots` for trimming unreclaimed empty tail slots.
+    /// `cb_ext == 0`) with `orig_refs[idx] == 0` under complete accounting, in ascending order.
+    orig_free_list: Vec<u32>,
+    /// Snapshot of initial `orig_free_list` for trimming unreclaimed empty tail slots.
     orig_free_slots: HashSet<u32>,
+    /// First empty plain entry that is NOT a 0-ref free slot (i.e. a live `""` string).
+    live_empty_plain: Option<u32>,
+}
+
+/// BIFF8 Shared String Table builder with orphan scrubbing and slot reclamation.
+///
+/// Preserves live original SST entries `0..orig_unique` at their exact original indices,
+/// scrubs newly orphaned slots (`orig_ref > 0 && post_ref == 0`) when complete `cstTotal`
+/// accounting holds, and reclaims previously scrubbed empty 0-ref slots before appending.
+#[derive(Clone, Debug)]
+pub(crate) struct SstAppender<'a> {
+    stream: &'a [u8],
+    substreams: &'a [SheetSubstreamInfo],
+    orig_total: u32,
+    orig_unique: u32,
+    orig_chunks: Vec<OrigChunk>,
+    /// `(entry_rel_to_sst, owning_record_rel_to_sst)` for every original entry `0..orig_unique`.
+    orig_starts: Vec<(usize, usize)>,
+    /// Strictly plain (`c_run == 0 && cb_ext == 0`) live text -> SST index (covers original
+    /// non-empty, reclaimed, and appended entries; never includes `ExtRst` or free scrubbed slots).
+    plain_map: HashMap<String, u32>,
+    /// Ascending indices of empty plain entries (`cch == 0`, `c_run == 0`, `cb_ext == 0`) in the
+    /// original SST; classified lazily into free slots vs live `""` when accounting runs.
+    empty_plain_indices: Vec<u32>,
+    /// Newly appended plain strings (assigned indices `orig_unique..`).
+    appended: Vec<String>,
+    /// Net change to `cstTotal` across all edits.
+    ref_delta: i64,
+    /// Deferred `count_labelsst_in_substream` accounting, initialized only when slot reclamation,
+    /// empty-string lookup, tail-slot trimming, or orphan detection actually needs it.
+    accounting: std::cell::OnceCell<SstRefAccounting>,
+    /// Cursor into `accounting.orig_free_list` for slot reclamation in `intern()`.
+    free_slot_cursor: usize,
     /// Free slots reclaimed by `intern()` during this save (`orig_idx -> new plain string`).
     reclaimed: HashMap<u32, String>,
 }
 
 #[allow(dead_code)]
-impl SstAppender {
+impl<'a> SstAppender<'a> {
     /// Parse existing `SST` + `CONTINUE` records from `data` according to `layout`.
     /// If the workbook has no `SST` record, creates an empty appender (`orig_unique = 0`).
-    pub(crate) fn from_stream(data: &[u8], layout: &WorkbookLayout) -> Result<Self> {
+    /// Defers `count_labelsst_in_substream` scans until slot reclamation or orphan checks need them.
+    pub(crate) fn from_stream(data: &'a [u8], layout: &'a WorkbookLayout) -> Result<Self> {
+        #[cfg(test)]
+        SST_APPENDER_CONSTRUCTIONS.with(|c| c.set(c.get() + 1));
+
         let Some(sst_range) = layout.sst_range.clone() else {
+            let accounting = std::cell::OnceCell::new();
+            let _ = accounting.set(SstRefAccounting {
+                orig_refs: Vec::new(),
+                accounting_complete: true,
+                orig_free_list: Vec::new(),
+                orig_free_slots: HashSet::new(),
+                live_empty_plain: None,
+            });
             return Ok(Self {
+                stream: data,
+                substreams: &layout.substreams,
                 orig_total: 0,
                 orig_unique: 0,
                 orig_chunks: Vec::new(),
                 orig_starts: Vec::new(),
                 plain_map: HashMap::new(),
+                empty_plain_indices: Vec::new(),
                 appended: Vec::new(),
                 ref_delta: 0,
-                orig_refs: Vec::new(),
-                accounting_complete: true,
-                free_slots: VecDeque::new(),
-                orig_free_slots: HashSet::new(),
+                accounting,
+                free_slot_cursor: 0,
                 reclaimed: HashMap::new(),
             });
         };
@@ -944,42 +1031,60 @@ impl SstAppender {
         }
         ensure!(cursor.is_at_end(), "SST 记录末尾含未解析的冗余字节");
 
-        let mut orig_refs = vec![0u32; orig_unique as usize];
-        let mut ref_sum = 0usize;
-        let mut all_valid = true;
-        for sub in &layout.substreams {
-            let (cnt, valid) =
-                count_labelsst_in_substream(&data[sub.range.clone()], &mut orig_refs)?;
-            ref_sum += cnt;
-            all_valid &= valid;
-        }
-        let accounting_complete = all_valid && ref_sum == orig_total as usize;
-
-        let mut free_slots = VecDeque::new();
-        let mut orig_free_slots = HashSet::new();
-        for idx in empty_plain_indices {
-            if accounting_complete && orig_refs[idx as usize] == 0 {
-                free_slots.push_back(idx);
-                orig_free_slots.insert(idx);
-            } else {
-                plain_map.entry(String::new()).or_insert(idx);
-            }
-        }
-
         Ok(Self {
+            stream: data,
+            substreams: &layout.substreams,
             orig_total,
             orig_unique,
             orig_chunks: chunks,
             orig_starts,
             plain_map,
+            empty_plain_indices,
             appended: Vec::new(),
             ref_delta: 0,
-            orig_refs,
-            accounting_complete,
-            free_slots,
-            orig_free_slots,
+            accounting: std::cell::OnceCell::new(),
+            free_slot_cursor: 0,
             reclaimed: HashMap::new(),
         })
+    }
+
+    fn ensure_accounting(&self) -> Result<&SstRefAccounting> {
+        if let Some(acc) = self.accounting.get() {
+            return Ok(acc);
+        }
+        #[cfg(test)]
+        SST_ACCOUNTING_SCANS.with(|c| c.set(c.get() + 1));
+
+        let mut orig_refs = vec![0u32; self.orig_unique as usize];
+        let mut ref_sum = 0usize;
+        let mut all_valid = true;
+        for sub in self.substreams {
+            let (cnt, valid) =
+                count_labelsst_in_substream(&self.stream[sub.range.clone()], &mut orig_refs)?;
+            ref_sum += cnt;
+            all_valid &= valid;
+        }
+        let accounting_complete = all_valid && ref_sum == self.orig_total as usize;
+
+        let mut orig_free_list = Vec::new();
+        let mut orig_free_slots = HashSet::new();
+        let mut live_empty_plain = None;
+        for &idx in &self.empty_plain_indices {
+            if accounting_complete && orig_refs[idx as usize] == 0 {
+                orig_free_list.push(idx);
+                orig_free_slots.insert(idx);
+            } else if live_empty_plain.is_none() {
+                live_empty_plain = Some(idx);
+            }
+        }
+        let _ = self.accounting.set(SstRefAccounting {
+            orig_refs,
+            accounting_complete,
+            orig_free_list,
+            orig_free_slots,
+            live_empty_plain,
+        });
+        Ok(self.accounting.get().expect("accounting initialized"))
     }
 
     pub(crate) fn orig_unique(&self) -> u32 {
@@ -991,7 +1096,8 @@ impl SstAppender {
     }
 
     pub(crate) fn has_complete_accounting(&self) -> bool {
-        self.accounting_complete
+        self.ensure_accounting()
+            .is_ok_and(|acc| acc.accounting_complete)
     }
 
     /// True if any new string was appended, a free slot was reclaimed, or `cstTotal` changed.
@@ -1006,7 +1112,13 @@ impl SstAppender {
 
     /// Look up an existing plain string's SST index without appending.
     pub(crate) fn find_plain(&self, text: &str) -> Option<u32> {
-        self.plain_map.get(text).copied()
+        if let Some(&idx) = self.plain_map.get(text) {
+            return Some(idx);
+        }
+        if text.is_empty() && !self.empty_plain_indices.is_empty() {
+            return self.ensure_accounting().ok().and_then(|acc| acc.live_empty_plain);
+        }
+        None
     }
 
     /// Intern a plain text string: reuses an existing strictly-plain entry if present, otherwise
@@ -1017,16 +1129,27 @@ impl SstAppender {
         if let Some(&idx) = self.plain_map.get(text) {
             return Ok(idx);
         }
-        let owned = text.to_owned();
-        if let Some(slot) = self.free_slots.pop_front() {
-            self.plain_map.insert(owned.clone(), slot);
-            self.reclaimed.insert(slot, owned);
-            return Ok(slot);
+        if !self.empty_plain_indices.is_empty() {
+            let acc = self.ensure_accounting()?;
+            if text.is_empty()
+                && let Some(idx) = acc.live_empty_plain
+            {
+                self.plain_map.insert(String::new(), idx);
+                return Ok(idx);
+            }
+            if let Some(&slot) = acc.orig_free_list.get(self.free_slot_cursor) {
+                self.free_slot_cursor += 1;
+                let owned = text.to_owned();
+                self.plain_map.insert(owned.clone(), slot);
+                self.reclaimed.insert(slot, owned);
+                return Ok(slot);
+            }
         }
         let idx = self
             .orig_unique
             .checked_add(u32::try_from(self.appended.len())?)
             .context("SST 唯一字符串数量溢出")?;
+        let owned = text.to_owned();
         self.plain_map.insert(owned.clone(), idx);
         self.appended.push(owned);
         Ok(idx)
@@ -1065,15 +1188,24 @@ impl SstAppender {
         // Only trim trailing dead original slots when `self.appended` is empty, so indices of
         // newly appended entries (`orig_unique..`) never shift.
         let mut kept_orig_unique = self.orig_unique as usize;
-        if self.appended.is_empty() && self.accounting_complete {
-            while kept_orig_unique > 0 {
-                let last = (kept_orig_unique - 1) as u32;
-                if scrub_slots.contains(&last)
-                    || (self.orig_free_slots.contains(&last) && !self.reclaimed.contains_key(&last))
-                {
-                    kept_orig_unique -= 1;
-                } else {
-                    break;
+        if self.appended.is_empty() && kept_orig_unique > 0 {
+            let last = (kept_orig_unique - 1) as u32;
+            let tail_candidate = scrub_slots.contains(&last)
+                || self.empty_plain_indices.last().copied() == Some(last);
+            if tail_candidate {
+                let acc = self.ensure_accounting()?;
+                if acc.accounting_complete {
+                    while kept_orig_unique > 0 {
+                        let last = (kept_orig_unique - 1) as u32;
+                        if scrub_slots.contains(&last)
+                            || (acc.orig_free_slots.contains(&last)
+                                && !self.reclaimed.contains_key(&last))
+                        {
+                            kept_orig_unique -= 1;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1868,7 +2000,8 @@ impl WorkbookLayout {
     fn compute_post_labelsst_refs(
         &self,
         data: &[u8],
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
+        accounting_complete: bool,
         rewrites: &[SheetRewrite],
     ) -> Result<(Vec<u32>, bool)> {
         let expected_total = i64::from(sst.orig_total)
@@ -1901,24 +2034,71 @@ impl WorkbookLayout {
             post_sum += cnt;
             all_valid &= valid;
         }
-        let complete = sst.accounting_complete && all_valid && post_sum == expected_total as usize;
+        let complete = accounting_complete && all_valid && post_sum == expected_total as usize;
         Ok((post_refs, complete))
     }
 
     fn newly_orphaned_sst_slots(
         &self,
         data: &[u8],
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
         rewrites: &[SheetRewrite],
     ) -> Result<HashSet<u32>> {
         if sst.orig_unique == 0 {
             return Ok(HashSet::new());
         }
-        let (post_refs, complete) = self.compute_post_labelsst_refs(data, sst, rewrites)?;
+        let expected_total = i64::from(sst.orig_total)
+            .checked_add(sst.ref_delta)
+            .context("SST 引用总数溢出")?;
+        ensure!(expected_total >= 0, "SST 引用总数变为负数");
+
+        // Fast delta scan on changed substreams only: a slot `< orig_unique` can become newly
+        // orphaned (`orig_refs > 0 && post_refs == 0`) only if changed substreams strictly
+        // reduced its LABELSST count. When no slot lost references, `scrub` is guaranteed empty,
+        // avoiding full-workbook `orig_refs` / unchanged-substream scans.
+        let mut deltas: HashMap<u32, i64> = HashMap::new();
+        for (info, rewrite) in self.substreams.iter().zip(rewrites) {
+            match rewrite {
+                SheetRewrite::Unchanged => continue,
+                SheetRewrite::InPlacePatches(patches) => {
+                    let mut patched = data[info.range.clone()].to_vec();
+                    for (rel_off, patch_bytes) in patches {
+                        let end = rel_off
+                            .checked_add(patch_bytes.len())
+                            .filter(|&e| e <= patched.len())
+                            .context("工作表原位补丁越界")?;
+                        patched[*rel_off..end].copy_from_slice(patch_bytes);
+                    }
+                    accumulate_labelsst_in_substream(
+                        &data[info.range.clone()],
+                        sst.orig_unique,
+                        -1,
+                        &mut deltas,
+                    )?;
+                    accumulate_labelsst_in_substream(&patched, sst.orig_unique, 1, &mut deltas)?;
+                }
+                SheetRewrite::Replaced(new_bytes) => {
+                    accumulate_labelsst_in_substream(
+                        &data[info.range.clone()],
+                        sst.orig_unique,
+                        -1,
+                        &mut deltas,
+                    )?;
+                    accumulate_labelsst_in_substream(new_bytes, sst.orig_unique, 1, &mut deltas)?;
+                }
+            }
+        }
+        if !deltas.values().any(|&d| d < 0) {
+            return Ok(HashSet::new());
+        }
+
+        let acc = sst.ensure_accounting()?;
+        let (post_refs, complete) =
+            self.compute_post_labelsst_refs(data, sst, acc.accounting_complete, rewrites)?;
         let mut scrub = HashSet::new();
         for idx in 0..sst.orig_unique {
             if !sst.reclaimed.contains_key(&idx)
-                && sst.orig_refs[idx as usize] > 0
+                && acc.orig_refs[idx as usize] > 0
                 && post_refs[idx as usize] == 0
             {
                 scrub.insert(idx);
@@ -1939,7 +2119,7 @@ impl WorkbookLayout {
     pub(crate) fn has_newly_orphaned_sst(
         &self,
         data: &[u8],
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
         rewrites: &[SheetRewrite],
     ) -> Result<bool> {
         if sst.orig_unique == 0
@@ -1957,14 +2137,14 @@ impl WorkbookLayout {
     pub(crate) fn relocate(
         &self,
         data: &[u8],
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
     ) -> Result<Vec<u8>> {
         let res = self.relocate_with_globals_inner(
             data,
             None,
-            sst,
+            Some(sst),
             &GlobalsAppend::default(),
             rewrites,
             opts,
@@ -1979,14 +2159,14 @@ impl WorkbookLayout {
         &self,
         data: &[u8],
         patched_globals: Option<&[u8]>,
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
     ) -> Result<Vec<u8>> {
         let res = self.relocate_with_globals_inner(
             data,
             patched_globals,
-            sst,
+            Some(sst),
             &GlobalsAppend::default(),
             rewrites,
             opts,
@@ -2000,7 +2180,21 @@ impl WorkbookLayout {
     pub(crate) fn relocate_with_globals(
         &self,
         data: &[u8],
-        sst: &SstAppender,
+        sst: &SstAppender<'_>,
+        globals_append: &GlobalsAppend,
+        rewrites: &[SheetRewrite],
+        opts: RelocOptions,
+    ) -> Result<RelocResult> {
+        self.relocate_with_globals_inner(data, None, Some(sst), globals_append, rewrites, opts)
+    }
+
+    /// Like `relocate_with_globals`, allowing `sst == None` when `globals_append` is empty and no
+    /// SST/LABELSST entries were added, modified, or removed (preserving the original `SST`/`EXTSST`
+    /// block verbatim while still running the full closing `Self::parse` + `validate_extsst` check).
+    pub(crate) fn relocate_with_globals_opt(
+        &self,
+        data: &[u8],
+        sst: Option<&SstAppender<'_>>,
         globals_append: &GlobalsAppend,
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
@@ -2012,7 +2206,7 @@ impl WorkbookLayout {
         &self,
         data: &[u8],
         patched_globals: Option<&[u8]>,
-        sst: &SstAppender,
+        sst: Option<&SstAppender<'_>>,
         globals_append: &GlobalsAppend,
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
@@ -2038,10 +2232,19 @@ impl WorkbookLayout {
         );
 
         // 1. Prepare SST + EXTSST payload (scrubbing newly orphaned slots when complete accounting holds).
-        let scrub_slots = self.newly_orphaned_sst_slots(data, sst, rewrites)?;
-        let (sst_bytes, starts) = sst.build_sst_and_starts_with_scrub(&scrub_slots)?;
-        let emit_extsst = self.extsst_range.is_some()
-            || (self.sst_range.is_none() && !sst_bytes.is_empty());
+        let (scrub_slots, sst_payload) = if let Some(sst) = sst {
+            let scrub_slots = self.newly_orphaned_sst_slots(data, sst, rewrites)?;
+            let (sst_bytes, starts) = sst.build_sst_and_starts_with_scrub(&scrub_slots)?;
+            let emit_extsst = self.extsst_range.is_some()
+                || (self.sst_range.is_none() && !sst_bytes.is_empty());
+            (scrub_slots, Some((sst_bytes, starts, emit_extsst)))
+        } else {
+            ensure!(
+                globals_append.is_empty(),
+                "省略 SST 重建仅适用于无全局表新增的重定位"
+            );
+            (HashSet::new(), None)
+        };
         let old_sst_block = self.sst_and_extsst_range();
 
         // 2. Assemble ordered, non-overlapping Globals splices at spec-correct MS-XLS anchors.
@@ -2166,18 +2369,20 @@ impl WorkbookLayout {
             });
         }
 
-        if let Some(old_block) = &old_sst_block {
-            splices.push(GlobalsSplice {
-                old_range: old_block.clone(),
-                priority: 70,
-                kind: SpliceKind::SstBlock,
-            });
-        } else if !sst_bytes.is_empty() {
-            splices.push(GlobalsSplice {
-                old_range: self.globals_eof_pos..self.globals_eof_pos,
-                priority: 70,
-                kind: SpliceKind::SstBlock,
-            });
+        if let Some((sst_bytes, _, _)) = &sst_payload {
+            if let Some(old_block) = &old_sst_block {
+                splices.push(GlobalsSplice {
+                    old_range: old_block.clone(),
+                    priority: 70,
+                    kind: SpliceKind::SstBlock,
+                });
+            } else if !sst_bytes.is_empty() {
+                splices.push(GlobalsSplice {
+                    old_range: self.globals_eof_pos..self.globals_eof_pos,
+                    priority: 70,
+                    kind: SpliceKind::SstBlock,
+                });
+            }
         }
 
         splices.sort_by_key(|s| (s.old_range.start, s.priority));
@@ -2198,9 +2403,11 @@ impl WorkbookLayout {
             match splice.kind {
                 SpliceKind::Bytes(bytes) => out.extend_from_slice(&bytes),
                 SpliceKind::SstBlock => {
-                    out.extend_from_slice(&sst_bytes);
-                    if emit_extsst {
-                        let ext_body = build_extsst_body(new_start, &starts)?;
+                    let (sst_bytes, starts, emit_extsst) =
+                        sst_payload.as_ref().expect("SstBlock splice requires sst_payload");
+                    out.extend_from_slice(sst_bytes);
+                    if *emit_extsst {
+                        let ext_body = build_extsst_body(new_start, starts)?;
                         append_record(&mut out, EXTSST, &ext_body)?;
                     }
                 }
@@ -2346,7 +2553,8 @@ impl WorkbookLayout {
                 .context("重定位后的 ExtSST 指针自检失败")?;
         }
 
-        let sst_slots_mutated = !scrub_slots.is_empty() || sst.has_reclaimed();
+        let sst_slots_mutated =
+            !scrub_slots.is_empty() || sst.is_some_and(SstAppender::has_reclaimed);
         Ok(RelocResult {
             bytes: out,
             old_xf_count,
@@ -4297,5 +4505,83 @@ mod tests {
                 sa.resolve_or_append(st_table.get(id_rich_dup)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn sst_appender_defers_labelsst_ref_scan_until_slot_reclamation_or_orphan_drop() {
+        let mut orig = Vec::new();
+        append_record(&mut orig, BOF, &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let bs_pos_field = orig.len() + 4;
+        let mut bs = vec![0u8; 8];
+        bs.push(6);
+        bs.push(0);
+        bs.extend_from_slice(b"Sheet1");
+        append_record(&mut orig, BOUNDSHEET, &bs).unwrap();
+
+        let sst_start = orig.len();
+        let mut sst_buf = Vec::new();
+        let mut starts = Vec::new();
+        let mut encoded = Vec::new();
+        let mut rec_start = begin_rec(&mut sst_buf, SST);
+        sst_buf.extend_from_slice(&2u32.to_le_bytes()); // cstTotal
+        sst_buf.extend_from_slice(&2u32.to_le_bytes()); // cstUnique
+        write_plain_sst_string(&mut sst_buf, &mut rec_start, &mut starts, "SLOT_ZERO", &mut encoded).unwrap();
+        write_plain_sst_string(&mut sst_buf, &mut rec_start, &mut starts, "SLOT_ONE", &mut encoded).unwrap();
+        end_rec(&mut sst_buf, rec_start).unwrap();
+        orig.extend_from_slice(&sst_buf);
+        let ext_body = build_extsst_body(sst_start, &starts).unwrap();
+        append_record(&mut orig, EXTSST, &ext_body).unwrap();
+        append_record(&mut orig, EOF, &[]).unwrap();
+
+        let sheet_start = orig.len();
+        orig[bs_pos_field..bs_pos_field + 4].copy_from_slice(&(sheet_start as u32).to_le_bytes());
+        append_record(&mut orig, BOF, &[0x00, 0x06, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let a1_isst_rel = orig.len() - sheet_start + 4 + 6;
+        append_record(&mut orig, LABELSST, &[0, 0, 0, 0, 15, 0, 0, 0, 0, 0]).unwrap();
+        append_record(&mut orig, LABELSST, &[1, 0, 0, 0, 15, 0, 1, 0, 0, 0]).unwrap();
+        append_record(&mut orig, EOF, &[]).unwrap();
+
+        let layout0 = WorkbookLayout::parse(&orig).unwrap();
+        reset_sst_appender_counters_for_test();
+        let mut sst0 = SstAppender::from_stream(&orig, &layout0).unwrap();
+        assert_eq!(sst_appender_counters_for_test(), (1, 0), "from_stream must defer ref scan");
+        assert_eq!(sst0.find_plain("SLOT_ONE"), Some(1));
+        assert_eq!(sst_appender_counters_for_test(), (1, 0), "find_plain must not trigger ref scan");
+        let idx_new = sst0.intern("APPENDED_TWO").unwrap();
+        assert_eq!(idx_new, 2);
+        assert_eq!(
+            sst_appender_counters_for_test(),
+            (1, 0),
+            "intern without empty plain slots must not trigger ref scan"
+        );
+        // Relocating with no dropped LABELSST still skips full ref scan.
+        let _unchanged = layout0
+            .relocate(&orig, &sst0, &[SheetRewrite::Unchanged], RelocOptions::default())
+            .unwrap();
+        assert_eq!(sst_appender_counters_for_test(), (1, 0));
+
+        // Replacing A1 (slot 0 -> slot 2) drops slot 0 -> triggers deferred accounting once and scrubs slot 0.
+        let stream1 = layout0
+            .relocate(
+                &orig,
+                &sst0,
+                &[SheetRewrite::InPlacePatches(vec![(a1_isst_rel, idx_new.to_le_bytes().to_vec())])],
+                RelocOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(sst_appender_counters_for_test(), (1, 1));
+        assert!(!stream1.windows(b"SLOT_ZERO".len()).any(|w| w == b"SLOT_ZERO"));
+
+        // Stream1 now has scrubbed empty slot 0: from_stream & live lookup still defer ref scan,
+        // and only interning a new string triggers accounting to reclaim slot 0!
+        let layout1 = WorkbookLayout::parse(&stream1).unwrap();
+        reset_sst_appender_counters_for_test();
+        let mut sst1 = SstAppender::from_stream(&stream1, &layout1).unwrap();
+        assert_eq!(sst_appender_counters_for_test(), (1, 0));
+        assert_eq!(sst1.find_plain("SLOT_ONE"), Some(1));
+        assert_eq!(sst_appender_counters_for_test(), (1, 0));
+        let reclaimed = sst1.intern("RECLAIMED_ZERO").unwrap();
+        assert_eq!(reclaimed, 0, "must reclaim scrubbed slot 0 once accounting runs");
+        assert_eq!(sst_appender_counters_for_test(), (1, 1));
     }
 }

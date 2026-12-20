@@ -300,6 +300,42 @@ struct SharedText {
     simple: bool,
 }
 
+struct LazySstAppender<'a> {
+    data: &'a [u8],
+    layout: &'a WorkbookLayout,
+    loaded: Option<Option<SstAppender<'a>>>,
+}
+
+impl<'a> LazySstAppender<'a> {
+    fn new(data: &'a [u8], layout: &'a WorkbookLayout) -> Self {
+        Self {
+            data,
+            layout,
+            loaded: None,
+        }
+    }
+
+    fn get(&mut self) -> Option<&SstAppender<'a>> {
+        self.loaded
+            .get_or_insert_with(|| SstAppender::from_stream(self.data, self.layout).ok())
+            .as_ref()
+    }
+
+    fn get_mut(&mut self) -> Option<&mut SstAppender<'a>> {
+        self.loaded
+            .get_or_insert_with(|| SstAppender::from_stream(self.data, self.layout).ok())
+            .as_mut()
+    }
+
+    fn get_loaded(&self) -> Option<&SstAppender<'a>> {
+        self.loaded.as_ref().and_then(Option::as_ref)
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.get_loaded().is_some_and(SstAppender::is_dirty)
+    }
+}
+
 struct LazyLegacySst<'a> {
     data: &'a [u8],
     sst_body_range: Option<Range<usize>>,
@@ -3887,7 +3923,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         }
     };
 
-    let mut sst_appender = SstAppender::from_stream(&data, &layout).ok();
+    let mut sst_appender = LazySstAppender::new(&data, &layout);
     let legacy_layout = LazyLegacySst::new(&data, &layout);
     let mut sheet_rewrites: Vec<SheetRewrite> = vec![SheetRewrite::Unchanged; layout.substreams.len()];
     let mut has_formulas = false;
@@ -4012,12 +4048,12 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                 (0xfd, Value::Text(s)) if b.len() == 10 => {
                     let old = dword(b, 6)?;
                     if let Some(target) = sst_appender
-                        .as_ref()
+                        .get()
                         .and_then(|sst| sst.find_plain(s.as_ref()))
                     {
                         tentative_legacy_reused.push(target);
                         tentative_patches.push((r.start - start + 6, target.to_le_bytes().to_vec()));
-                    } else if ensure_can_relocate().is_ok() && sst_appender.is_some() {
+                    } else if ensure_can_relocate().is_ok() && sst_appender.get().is_some() {
                         tentative_sst_interns.push((r.start - start + 6, s.as_ref().to_owned()));
                     } else {
                         let (strings, indices) = legacy_layout.get()?;
@@ -4057,14 +4093,19 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     inplace_err.unwrap_or_else(|| anyhow::anyhow!("找不到可写的原单元格记录"))
                 );
             }
-            let sst = sst_appender.as_mut().context("无法构建共享字符串表")?;
             let rewritten = super::biff8_rowblock::rewrite_worksheet(
                 &data[info.range.clone()],
                 changed,
                 Some(&layout.xf_locked),
-                &mut |s| sst.intern(s),
+                &mut |s| {
+                    let sst = sst_appender.get_mut().context("无法构建共享字符串表")?;
+                    sst.intern(s)
+                },
             )?;
-            sst.adjust_total_refs(rewritten.sst_ref_delta);
+            if rewritten.sst_ref_delta != 0 {
+                let sst = sst_appender.get_mut().context("无法构建共享字符串表")?;
+                sst.adjust_total_refs(rewritten.sst_ref_delta);
+            }
             sheet_rewrites[sub_idx] = SheetRewrite::Replaced(rewritten.bytes);
             any_replaced = true;
             any_edit = true;
@@ -4080,7 +4121,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                 }
             }
             if !tentative_sst_interns.is_empty() {
-                let sst = sst_appender.as_mut().context("无法构建共享字符串表")?;
+                let sst = sst_appender.get_mut().context("无法构建共享字符串表")?;
                 for (rel_off, text) in tentative_sst_interns {
                     let target = sst.intern(&text)?;
                     tentative_patches.push((rel_off, target.to_le_bytes().to_vec()));
@@ -4117,7 +4158,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
 
     let has_orphaned_sst = if !legacy_reused.is_empty() && !any_replaced {
         let sst = sst_appender
-            .as_ref()
+            .get()
             .context("无法核实共享文本引用，不能安全清除原文本，请另存副本")?;
         !sst.is_dirty() && layout.has_newly_orphaned_sst(&data, sst, &sheet_rewrites)?
     } else {
@@ -4126,8 +4167,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
     if has_orphaned_sst {
         ensure_can_relocate().context("无法安全清除失去引用的共享文本，请另存副本")?;
     }
-    let needs_reloc =
-        any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty()) || has_orphaned_sst;
+    let needs_reloc = any_replaced || sst_appender.is_dirty() || has_orphaned_sst;
     let mut can_filter_unchanged = legacy_sst_edits.is_empty() && !has_orphaned_sst;
     let (expected, committed) = if needs_reloc {
         ensure_can_relocate()?;
@@ -4135,10 +4175,14 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
             legacy_sst_edits.is_empty(),
             "重定位与旧原位 SST 补丁不可混用"
         );
-        let sst = sst_appender.as_ref().context("无法构建共享字符串表")?;
-        let reloc = layout.relocate_with_globals(
+        let sst_opt = if sst_appender.is_dirty() || has_orphaned_sst {
+            Some(sst_appender.get().context("无法构建共享字符串表")?)
+        } else {
+            sst_appender.get_loaded()
+        };
+        let reloc = layout.relocate_with_globals_opt(
             &data,
-            sst,
+            sst_opt,
             &GlobalsAppend::default(),
             &sheet_rewrites,
             RelocOptions {
@@ -4576,5 +4620,98 @@ mod structural_metadata_parity_tests {
         assert_eq!(re_warm.sheets[0].value(edit_r, edit_c), Value::Number(123.25));
         assert_eq!(re_warm.sheets[0].value(edit_r, edit_c), re_cold.sheets[0].value(edit_r, edit_c));
         assert_eq!(re_warm.sheets.len(), re_cold.sheets.len());
+    }
+
+    #[test]
+    fn pure_numeric_biff8_edits_skip_sst_appender_while_text_edits_roundtrip_and_scrub() {
+        use crate::biff8_reloc::{
+            reset_sst_appender_counters_for_test, sst_appender_counters_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let path = dir.path().join("f27-lazy-sst.xls");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        let (mut wb, diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(known_diagnostics(&diag), "unexpected fatal diag: {:?}", diag.problems);
+        assert!(wb.biff8_source.is_some());
+
+        // 1) Pure numeric in-place edit -> must construct 0 SstAppenders and run 0 ref scans.
+        let (num_r, num_c) = wb.sheets[0]
+            .iter()
+            .find(|(_, c)| c.formula.is_none() && matches!(c.value, Value::Number(_)))
+            .map(|(k, _)| (k.row, k.col))
+            .expect("numeric cell in fixture");
+        wb.sheets[0].set(num_r, num_c, crate::model::Cell { value: Value::Number(77.5), formula: None });
+        reset_sst_appender_counters_for_test();
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        assert_eq!(
+            sst_appender_counters_for_test(),
+            (0, 0),
+            "in-place numeric BIFF8 edit must not construct SstAppender or scan LABELSST refs"
+        );
+
+        // 2) Pure numeric rowblock edit (insert into an empty cell) -> still 0 SstAppenders.
+        let empty_r = 200u32;
+        let empty_c = 10u32;
+        assert_eq!(wb.sheets[0].value(empty_r, empty_c), Value::Empty);
+        wb.sheets[0].set(
+            empty_r,
+            empty_c,
+            crate::model::Cell { value: Value::Number(12345.6789), formula: None },
+        );
+        reset_sst_appender_counters_for_test();
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+        assert_eq!(
+            sst_appender_counters_for_test(),
+            (0, 0),
+            "rowblock pure numeric BIFF8 edit must not construct SstAppender"
+        );
+
+        // 3) Pure text append into an empty cell -> lazily constructs SstAppender once,
+        //    still defers full-workbook count_labelsst_in_substream when no empty slot / orphan exists.
+        let text_r = 201u32;
+        let text_c = 10u32;
+        assert_eq!(wb.sheets[0].value(text_r, text_c), Value::Empty);
+        wb.sheets[0].set(
+            text_r,
+            text_c,
+            crate::model::Cell { value: Value::Text("F27-LAZY-TEXT-ALPHA".into()), formula: None },
+        );
+        reset_sst_appender_counters_for_test();
+        let r3 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r3.adopt_document(&mut wb, &path, true);
+        let (constructions, scans) = sst_appender_counters_for_test();
+        assert_eq!(constructions, 1, "text edit must lazily construct SstAppender once");
+        assert_eq!(scans, 0, "append without empty slots or removed LABELSST defers ref scan");
+
+        // 4) Overwrite the newly added text cell -> must scrub orphaned text & roundtrip cleanly.
+        wb.sheets[0].set(
+            text_r,
+            text_c,
+            crate::model::Cell { value: Value::Text("F27-LAZY-TEXT-BETA".into()), formula: None },
+        );
+        let r4 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r4.adopt_document(&mut wb, &path, true);
+
+        let (reopened, diag_re) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(known_diagnostics(&diag_re));
+        assert_eq!(reopened.sheets[0].value(num_r, num_c), Value::Number(77.5));
+        assert_eq!(reopened.sheets[0].value(empty_r, empty_c), Value::Number(12345.6789));
+        assert_eq!(
+            reopened.sheets[0].value(text_r, text_c),
+            Value::Text("F27-LAZY-TEXT-BETA".into())
+        );
+        let mut cf = cfb::open(&path).unwrap();
+        let mut raw_wb = Vec::new();
+        cf.open_stream("/Workbook").unwrap().read_to_end(&mut raw_wb).unwrap();
+        assert!(
+            !raw_wb.windows(b"F27-LAZY-TEXT-ALPHA".len()).any(|w| w == b"F27-LAZY-TEXT-ALPHA"),
+            "overwritten text must still be scrubbed from /Workbook"
+        );
     }
 }

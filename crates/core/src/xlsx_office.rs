@@ -965,7 +965,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
             .as_ref()
             .context("缺少原格式工作簿的来源")?;
         let norm_path = source.normalized_path().context("缺少原格式工作簿的来源")?;
-        let (baseline, diag) = load_rust(norm_path, None)?;
+        let (baseline, diag) = load_rust_unretained(norm_path)?;
         anyhow::ensure!(!diag.has_fatal(), "无法验证原工作簿保护");
         if let Some(protection) = &baseline.protection {
             anyhow::ensure!(
@@ -1056,7 +1056,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
             "VBA 工程所绑定的工作簿或工作表 CodeName 发生变化"
         );
     }
-    let (expected, diag) = load_rust(&normalized, None)?;
+    let (expected, diag) = load_rust_unretained(&normalized)?;
     anyhow::ensure!(!diag.has_fatal(), "暂存模型含读取错误");
     let password = wb
         .encryption
@@ -1085,7 +1085,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         let plain = crate::crypto::decrypt(&echo, password).context("解密原生复开验证副本失败")?;
         std::fs::write(&echo, plain)?;
     }
-    let (actual, diag) = load_rust(&echo, None)?;
+    let (actual, diag) = load_rust_unretained(&echo)?;
     anyhow::ensure!(!diag.has_fatal(), "原生复开模型无法完整读取");
     verify_cells(&expected, &actual, format == 56)?;
     let biff_password = matches!(format, 56 | 65521 | 65522);

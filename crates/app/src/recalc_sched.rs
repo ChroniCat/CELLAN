@@ -298,6 +298,8 @@ pub(crate) static DISPOSED_LARGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static DISPOSED_BASE_PACKAGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
+pub(crate) static DISPOSED_PENDING_RETAIN_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 pub(crate) static DISPOSED_LARGE_DEPS: AtomicUsize = AtomicUsize::new(0);
 
 // Cached formula results can replace a large audit snapshot during first paint.
@@ -352,7 +354,9 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
     let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
     let has_base_package = wb.base_package.is_some();
-    if is_large || has_base_package {
+    // A still-running retain write makes `BasePackage::drop` wait for it.
+    let retain_pending = wb.has_pending_package_retain();
+    if is_large || has_base_package || retain_pending {
         #[cfg(test)]
         {
             if is_large {
@@ -360,6 +364,9 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
             }
             if has_base_package {
                 DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if retain_pending {
+                DISPOSED_PENDING_RETAIN_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         dispose_large(Box::new(wb));
@@ -371,7 +378,9 @@ pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
     let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
     let has_base_package = wb.base_package.is_some();
-    if is_large || has_base_package {
+    // A still-running retain write makes `BasePackage::drop` wait for it.
+    let retain_pending = wb.has_pending_package_retain();
+    if is_large || has_base_package || retain_pending {
         #[cfg(test)]
         {
             if is_large {
@@ -379,6 +388,9 @@ pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
             }
             if has_base_package {
                 DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if retain_pending {
+                DISPOSED_PENDING_RETAIN_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         dispose_large(wb);
@@ -3697,6 +3709,70 @@ mod tests {
         assert_eq!(weak2.strong_count(), 0);
         assert!(!dir1.exists(), "background disposal must clean temp base_package dir");
         assert!(!dir2.exists(), "background disposal must clean boxed base_package dir");
+    }
+
+    #[test]
+    fn small_workbook_with_pending_package_retain_is_offloaded_and_waits_before_cleanup() {
+        let env = crate::test_env::TestEnv::new("pending-retain-bg-dispose");
+        let make_small_with_pending_retain = |tag: &str| {
+            let dir = env.path(&format!("cellan-workbook-pending-{tag}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("base.xlsx");
+            std::fs::write(&file, b"PK\x03\x04pending").unwrap();
+            let src = env.path(&format!("source-{tag}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(42.0),
+                    formula: None,
+                },
+            );
+            let gate = wb.attach_blocked_package_retain_for_test(src, file);
+            assert!(wb.base_package.is_none());
+            assert!(wb.has_pending_package_retain());
+            (wb, gate, dir)
+        };
+
+        let (wb1, gate1, dir1) = make_small_with_pending_retain("owned");
+        let (wb2, gate2, dir2) = make_small_with_pending_retain("boxed");
+        let pending_before = DISPOSED_PENDING_RETAIN_WORKBOOKS.load(Ordering::Relaxed);
+
+        // Both calls must return without blocking even while `gate1` and `gate2` remain unfinished.
+        drop_large_workbook_and_collect(wb1);
+        drop_large_boxed_workbook_and_collect(Box::new(wb2));
+
+        let pending_after = DISPOSED_PENDING_RETAIN_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(
+            pending_after >= pending_before + 2,
+            "small workbooks with pending package retain must be offloaded to background disposal"
+        );
+
+        // The disposal worker runs `BasePackage::drop` which cancels `gate1` and waits for
+        // `wait_ready()` BEFORE deleting the temp directory.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate1.is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gate1.is_cancelled(), "disposal worker must signal cancel on pending retain");
+        assert!(dir1.exists(), "BasePackage::drop must wait_ready() before removing temp dir");
+
+        gate1.finish(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate2.is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gate2.is_cancelled(), "disposal worker must cancel boxed workbook pending retain");
+        assert!(dir2.exists(), "boxed BasePackage::drop must wait_ready() before removing temp dir");
+
+        gate2.finish(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (dir1.exists() || dir2.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dir1.exists(), "background disposal must remove temp dir once retain finishes");
+        assert!(!dir2.exists(), "background disposal must remove boxed temp dir once retain finishes");
     }
 
     #[test]
