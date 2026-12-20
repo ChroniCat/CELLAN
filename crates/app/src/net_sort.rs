@@ -242,6 +242,7 @@ pub(crate) struct SortBatch {
     pub ops: Vec<Arc<Op>>,
     pub styles: SortStyles,
     checksum: std::sync::OnceLock<[u8; 32]>,
+    estimated_wire_bytes: std::sync::OnceLock<usize>,
     wire_cache: SortWireCache,
 }
 
@@ -252,8 +253,37 @@ impl SortBatch {
             ops,
             styles: styles.into(),
             checksum: Default::default(),
+            estimated_wire_bytes: Default::default(),
             wire_cache: Default::default(),
         }
+    }
+
+    /// Cached estimate of the actual encoded/wire + retained payload bytes of this sort batch
+    /// without materializing `self.styles` (F31).
+    pub(crate) fn estimated_wire_bytes(&self) -> usize {
+        *self.estimated_wire_bytes.get_or_init(|| {
+            let plan_bytes = self.plan.order.len().saturating_mul(8).saturating_add(256);
+            let ops_bytes: usize = self
+                .ops
+                .iter()
+                .map(|o| {
+                    o.value
+                        .text_payload_len()
+                        .saturating_add(o.formula.as_deref().map_or(0, str::len))
+                        .saturating_add(96)
+                })
+                .sum();
+            let styles_bytes = self
+                .styles
+                .palette()
+                .len()
+                .saturating_mul(128)
+                .saturating_add(self.styles.entries().len().saturating_mul(16));
+            plan_bytes
+                .saturating_add(ops_bytes)
+                .saturating_add(styles_bytes)
+                .max(256)
+        })
     }
 
     pub fn offer(&self) -> SortPermutation {
@@ -479,6 +509,7 @@ impl SortBatch {
             ops,
             styles,
             checksum: plan.digest.into(),
+            estimated_wire_bytes: Default::default(),
             wire_cache: Default::default(),
         })
     }
@@ -1085,6 +1116,7 @@ pub(crate) fn from_sheet(
         ops,
         styles,
         checksum: plan.digest.into(),
+        estimated_wire_bytes: Default::default(),
         wire_cache: Default::default(),
     })
 }

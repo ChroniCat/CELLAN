@@ -18,6 +18,73 @@ use sheetcore::sync::{LIVE_OP_BATCH, Op, STYLE_PALETTE_CHUNK_ITEMS, SheetMetaKin
 /// 单帧协作发件箱最大发送预算（16 × `LIVE_OP_BATCH` = 8,192 条操作，供 M5.5 阈值边界回归直接引用）。
 pub(crate) const COLLAB_OUTBOX_FRAME_BUDGET: usize = 16 * LIVE_OP_BATCH;
 
+/// Per-frame wall-clock slice for the frame-loop outbox drain (F06). Commit-time drains
+/// in the same window are charged against it; the first chunk is always sent.
+pub(crate) const COLLAB_OUTBOX_FRAME_TIME_BUDGET: Duration = Duration::from_millis(3);
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_TIME_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The frame drain time slice. Unit tests keep the count-only budget (wall-clock limits
+/// are not deterministic in debug builds) unless they opt in with
+/// [`set_frame_time_budget_for_test`].
+pub(crate) fn outbox_frame_time_budget() -> Option<Duration> {
+    #[cfg(test)]
+    {
+        FRAME_TIME_BUDGET_OVERRIDE.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        Some(COLLAB_OUTBOX_FRAME_TIME_BUDGET)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_frame_time_budget_for_test(budget: Option<Duration>) {
+    FRAME_TIME_BUDGET_OVERRIDE.with(|c| c.set(budget));
+}
+
+/// Soft pending-op threshold at which `CollabOutbox` and offline rejoin queues
+/// run coordinate-preserving in-order coalescing (F32).
+pub(crate) const COLLAB_OUTBOX_COMPACT_OPS: usize = 250_000;
+/// Hard pending-op cap after coalescing. Exceeding this cap NEVER silently drops
+/// chunks; instead the document transitions explicitly to offline local mode (F32).
+pub(crate) const COLLAB_OUTBOX_MAX_OPS: usize = 2_000_000;
+
+#[cfg(test)]
+thread_local! {
+    static OUTBOX_CAPACITY_LIMITS_OVERRIDE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn outbox_capacity_limits() -> (usize, usize) {
+    #[cfg(test)]
+    {
+        OUTBOX_CAPACITY_LIMITS_OVERRIDE
+            .with(|c| c.get())
+            .unwrap_or((COLLAB_OUTBOX_COMPACT_OPS, COLLAB_OUTBOX_MAX_OPS))
+    }
+    #[cfg(not(test))]
+    {
+        (COLLAB_OUTBOX_COMPACT_OPS, COLLAB_OUTBOX_MAX_OPS)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_outbox_capacity_limits_for_test(limits: Option<(usize, usize)>) {
+    OUTBOX_CAPACITY_LIMITS_OVERRIDE.with(|c| c.set(limits));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutboxCapacityOutcome {
+    Ok,
+    Compacted { removed_ops: usize },
+    Overflowed { pending_ops: usize, max_ops: usize },
+}
+
 /// 五类主动退出路径共用的每会话有界排空超时上限（网络发送队列 + 访客等待宿主确认）。
 pub(crate) const DEFAULT_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -267,6 +334,9 @@ pub(crate) struct DrainStepReport {
     pub(crate) dropped_mismatched_ops: usize,
     pub(crate) remaining_ops: usize,
     pub(crate) stopped_by_transport: bool,
+    /// The per-frame time slice ran out. Unlike `stopped_by_transport` the transport is
+    /// healthy and the untouched tail simply waits for the next frame.
+    pub(crate) stopped_by_deadline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +357,13 @@ pub(crate) struct CollabOutbox {
     /// Multi-frame delegated coverage waiting for queued chunks of `(doc_uid, session_id)` to drain.
     pending_delegated_coverage: Option<PendingDelegatedCoverage>,
     deny_baseline: Option<u64>,
+    /// O(1) mirror of `chunks.iter().map(op_count).sum()` (F32).
+    pending_ops: usize,
+    /// Active UI frame's pre-phase2 drain allowance `(ops_used, time_used)` (F06).
+    /// Set by `begin_frame_window()` at the start of `run_frame` and consumed by
+    /// `drain_collab_outbox_frame()`, so commits in phase 1 or pre-drain phase 2
+    /// share the single per-frame op & time budget instead of double-draining.
+    frame_window_budget: Option<(usize, Duration)>,
     guest_session: Option<String>,
     rejoin_meta: Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)>,
     #[cfg(test)]
@@ -425,9 +502,213 @@ impl CollabOutbox {
         self.chunks.len()
     }
 
-    /// 队列中尚未发往传输层的全部逻辑操作总数。
+    /// 队列中尚未发往传输层的全部逻辑操作总数（O(1) 增量计数，F32）。
     pub(crate) fn pending_ops(&self) -> usize {
-        self.chunks.iter().map(|c| c.payload.op_count()).sum()
+        debug_assert_eq!(
+            self.pending_ops,
+            self.chunks.iter().map(|c| c.payload.op_count()).sum::<usize>(),
+            "CollabOutbox::pending_ops counter drifted from its chunks"
+        );
+        self.pending_ops
+    }
+
+    /// Recount after bulk rewrites that may drop or shrink chunks (already O(chunks)).
+    fn recount_pending_ops(&mut self) {
+        self.pending_ops = self.chunks.iter().map(|c| c.payload.op_count()).sum();
+    }
+
+    /// Coalesces repeated edits to the same coordinates inside contiguous runs of the
+    /// same `(doc_uid, session_id)` and payload family without ever crossing a `SheetMeta`
+    /// or `Merge` barrier or reordering surviving ops (F32).
+    ///
+    /// - Contiguous `Cells` runs keep only the latest `Op` per `(sheet, row, col)` at its
+    ///   original latest position, preserving strict monotonic Lamport `ts`, `commit_seq`
+    ///   order, and CRDT LWW convergence.
+    /// - Contiguous `Styles` runs on the same sheet keep the earliest pre-edit baseline
+    ///   (`before_styles`) paired with the latest style at its latest position so rejoin
+    ///   CAS checks stay exact.
+    /// - Strictly consecutive `Merge` chunks for the identical `(sheet, rect)` keep the
+    ///   latest `on` state.
+    pub(crate) fn compact_in_order(&mut self) -> usize {
+        use std::collections::HashMap;
+        if self.chunks.len() <= 1 && self.pending_ops <= 1 {
+            return 0;
+        }
+        let before_ops = self.pending_ops;
+        let len = self.chunks.len();
+        let mut i = 0usize;
+        while i < len {
+            let doc_uid = self.chunks[i].doc_uid;
+            let session_id = self.chunks[i].session_id.clone();
+            match &self.chunks[i].payload {
+                OutboxPayload::Cells(_) => {
+                    let mut j = i + 1;
+                    while j < len
+                        && self.chunks[j].doc_uid == doc_uid
+                        && self.chunks[j].session_id == session_id
+                        && matches!(self.chunks[j].payload, OutboxPayload::Cells(_))
+                    {
+                        j += 1;
+                    }
+                    let mut last_pos: HashMap<(usize, u32, u32), (usize, usize)> = HashMap::new();
+                    let mut total = 0usize;
+                    for ci in i..j {
+                        if let OutboxPayload::Cells(ops) = &self.chunks[ci].payload {
+                            total += ops.len();
+                            for (oi, op) in ops.iter().enumerate() {
+                                last_pos.insert((op.sheet, op.row, op.col), (ci, oi));
+                            }
+                        }
+                    }
+                    if last_pos.len() < total {
+                        for ci in i..j {
+                            if let OutboxPayload::Cells(ops) = &mut self.chunks[ci].payload {
+                                let mut oi = 0usize;
+                                ops.retain(|op| {
+                                    let keep =
+                                        last_pos.get(&(op.sheet, op.row, op.col)) == Some(&(ci, oi));
+                                    oi += 1;
+                                    keep
+                                });
+                            }
+                        }
+                    }
+                    i = j;
+                }
+                OutboxPayload::Styles { sheet, .. } => {
+                    let sheet = *sheet;
+                    let mut j = i + 1;
+                    while j < len
+                        && self.chunks[j].doc_uid == doc_uid
+                        && self.chunks[j].session_id == session_id
+                        && matches!(self.chunks[j].payload, OutboxPayload::Styles { sheet: s, .. } if s == sheet)
+                    {
+                        j += 1;
+                    }
+                    let mut latest: HashMap<(u32, u32), (Option<CellStyle>, (usize, usize))> =
+                        HashMap::new();
+                    let mut total = 0usize;
+                    for ci in i..j {
+                        if let OutboxPayload::Styles { items, .. } = &self.chunks[ci].payload {
+                            let befores = &self.chunks[ci].before_styles;
+                            total += items.len();
+                            for (ii, &(r, c, _)) in items.iter().enumerate() {
+                                let before = befores.get(ii).cloned().flatten();
+                                latest
+                                    .entry((r, c))
+                                    .and_modify(|e| e.1 = (ci, ii))
+                                    .or_insert((before, (ci, ii)));
+                            }
+                        }
+                    }
+                    if latest.len() < total {
+                        for ci in i..j {
+                            let chunk = &mut self.chunks[ci];
+                            if let OutboxPayload::Styles { items, .. } = &mut chunk.payload {
+                                let old_items = std::mem::take(items);
+                                let old_before = std::mem::take(&mut chunk.before_styles);
+                                let mut old_before_iter = old_before.into_iter();
+                                let mut next_items = Vec::with_capacity(old_items.len());
+                                let mut next_before = Vec::with_capacity(old_items.len());
+                                for (ii, (r, c, after)) in old_items.into_iter().enumerate() {
+                                    let _ = old_before_iter.next();
+                                    if let Some((first_before, pos)) = latest.get_mut(&(r, c))
+                                        && *pos == (ci, ii)
+                                    {
+                                        next_items.push((r, c, after));
+                                        next_before.push(first_before.take());
+                                    }
+                                }
+                                *items = next_items;
+                                chunk.before_styles = next_before;
+                            }
+                        }
+                    }
+                    i = j;
+                }
+                OutboxPayload::Merge { .. } | OutboxPayload::SheetMeta { .. } => {
+                    i += 1;
+                }
+            }
+        }
+        // Coalesce strictly consecutive identical-rect Merge chunks for the same session.
+        let mut compacted: VecDeque<OutboxChunk> = VecDeque::with_capacity(self.chunks.len());
+        for chunk in std::mem::take(&mut self.chunks) {
+            let empty = match &chunk.payload {
+                OutboxPayload::Cells(ops) => ops.is_empty(),
+                OutboxPayload::Styles { items, .. } => items.is_empty(),
+                OutboxPayload::Merge { .. } | OutboxPayload::SheetMeta { .. } => false,
+            };
+            if empty {
+                continue;
+            }
+            if let OutboxPayload::Merge { sheet, rect, .. } = chunk.payload
+                && let Some(prev) = compacted.back()
+                && prev.doc_uid == chunk.doc_uid
+                && prev.session_id == chunk.session_id
+                && matches!(
+                    prev.payload,
+                    OutboxPayload::Merge { sheet: ps, rect: pr, .. } if ps == sheet && pr == rect
+                )
+            {
+                compacted.pop_back();
+            }
+            compacted.push_back(chunk);
+        }
+        self.chunks = compacted;
+        self.recount_pending_ops();
+        before_ops.saturating_sub(self.pending_ops)
+    }
+
+    /// Checks pending-op count against `(compact_threshold, max_ops)` in O(1) on the
+    /// common path, runs coordinate-preserving compaction when needed, and reports
+    /// `Overflowed` (never silently dropping chunks) if still over `max_ops` (F32).
+    pub(crate) fn enforce_capacity(
+        &mut self,
+        compact_threshold: usize,
+        max_ops: usize,
+    ) -> OutboxCapacityOutcome {
+        if self.pending_ops <= compact_threshold {
+            return OutboxCapacityOutcome::Ok;
+        }
+        let removed_ops = self.compact_in_order();
+        if self.pending_ops > max_ops {
+            OutboxCapacityOutcome::Overflowed {
+                pending_ops: self.pending_ops,
+                max_ops,
+            }
+        } else {
+            OutboxCapacityOutcome::Compacted { removed_ops }
+        }
+    }
+
+    fn push_back_chunk(&mut self, chunk: OutboxChunk) {
+        self.pending_ops += chunk.payload.op_count();
+        self.chunks.push_back(chunk);
+    }
+
+    /// Starts a UI frame budget window so commits during phase 1 / early phase 2
+    /// share one op + time allowance with the phase-2 `drain_collab_outbox_frame` (F06).
+    pub(crate) fn begin_frame_window(&mut self) {
+        self.frame_window_budget = Some((0, Duration::ZERO));
+    }
+
+    /// Peeks `(ops_used, time_used)` within the active pre-drain frame window, if any.
+    pub(crate) fn peek_frame_window(&self) -> Option<(usize, Duration)> {
+        self.frame_window_budget
+    }
+
+    /// Consumes and closes the active pre-drain frame window at the phase-2 frame drain.
+    pub(crate) fn take_frame_window(&mut self) -> Option<(usize, Duration)> {
+        self.frame_window_budget.take()
+    }
+
+    /// Records ops & time spent by a commit-time drain in the active pre-drain frame window (F06).
+    pub(crate) fn note_immediate_drain(&mut self, ops: usize, spent: Duration) {
+        if let Some((used_ops, used_time)) = self.frame_window_budget.as_mut() {
+            *used_ops = used_ops.saturating_add(ops);
+            *used_time = used_time.saturating_add(spent);
+        }
     }
 
     /// 队列中尚未发往传输层的单元格操作总数。
@@ -469,7 +750,7 @@ impl CollabOutbox {
             if batch.is_empty() {
                 break;
             }
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -500,7 +781,7 @@ impl CollabOutbox {
                 break;
             }
             let before_styles = vec![None; batch.len()];
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -537,7 +818,7 @@ impl CollabOutbox {
             if batch.is_empty() {
                 break;
             }
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -560,7 +841,7 @@ impl CollabOutbox {
         kind: SheetMetaKind,
     ) -> u64 {
         let commit_seq = self.alloc_commit_seq();
-        self.chunks.push_back(OutboxChunk {
+        self.push_back_chunk(OutboxChunk {
             doc_uid,
             session_id: session_id.to_owned(),
             commit_seq,
@@ -580,7 +861,7 @@ impl CollabOutbox {
         on: bool,
     ) -> u64 {
         let commit_seq = self.alloc_commit_seq();
-        self.chunks.push_back(OutboxChunk {
+        self.push_back_chunk(OutboxChunk {
             doc_uid,
             session_id: session_id.to_owned(),
             commit_seq,
@@ -600,6 +881,21 @@ impl CollabOutbox {
         doc_uid: u64,
         session_id: &str,
         budget: Option<usize>,
+        send: impl FnMut(OutboxPayload) -> Result<(), OutboxPayload>,
+    ) -> DrainStepReport {
+        self.drain_matching_until(doc_uid, session_id, budget, None, send)
+    }
+
+    /// [`Self::drain_matching`] with a soft per-frame time slice (F06). The first
+    /// matching chunk is always offered so every frame makes progress; once
+    /// `soft_deadline` passes, the rest stays queued in FIFO order and the report sets
+    /// `stopped_by_deadline` (never `stopped_by_transport`).
+    pub(crate) fn drain_matching_until(
+        &mut self,
+        doc_uid: u64,
+        session_id: &str,
+        budget: Option<usize>,
+        soft_deadline: Option<std::time::Instant>,
         mut send: impl FnMut(OutboxPayload) -> Result<(), OutboxPayload>,
     ) -> DrainStepReport {
         let mut report = DrainStepReport::default();
@@ -607,9 +903,16 @@ impl CollabOutbox {
         while let Some(front) = self.chunks.front() {
             if front.doc_uid != doc_uid || front.session_id != session_id {
                 let dropped = self.chunks.pop_front().unwrap();
+                self.pending_ops -= dropped.payload.op_count();
                 report.dropped_mismatched_chunks += 1;
                 report.dropped_mismatched_ops += dropped.payload.op_count();
                 continue;
+            }
+            if report.dispatched_chunks > 0
+                && soft_deadline.is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                report.stopped_by_deadline = true;
+                break;
             }
 
             if let Some(limit) = budget {
@@ -639,6 +942,7 @@ impl CollabOutbox {
                         }
                         match send(OutboxPayload::Cells(head_ops)) {
                             Ok(()) => {
+                                self.pending_ops -= head_len;
                                 report.dispatched_chunks += 1;
                                 report.dispatched_ops += head_len;
                                 break;
@@ -666,6 +970,7 @@ impl CollabOutbox {
 
             let chunk = self.chunks.pop_front().unwrap();
             let count = chunk.payload.op_count();
+            self.pending_ops -= count;
             let commit_seq = chunk.commit_seq;
             #[cfg(test)]
             let log_len_before = self.dispatched_cell_log.len();
@@ -685,6 +990,7 @@ impl CollabOutbox {
                 Err(unsent) => {
                     #[cfg(test)]
                     self.dispatched_cell_log.truncate(log_len_before);
+                    self.pending_ops += unsent.op_count();
                     self.chunks.push_front(OutboxChunk {
                         doc_uid: chunk.doc_uid,
                         session_id: chunk.session_id,
@@ -994,6 +1300,7 @@ impl CollabOutbox {
                 }
             }
         }
+        self.recount_pending_ops();
     }
 
     fn rebase_coordinates_for_source(
@@ -1103,6 +1410,7 @@ impl CollabOutbox {
                 _ => true,
             }
         });
+        self.recount_pending_ops();
     }
 
     pub(crate) fn intersects_shift(
@@ -1182,6 +1490,7 @@ impl CollabOutbox {
                 _ => true,
             }
         });
+        self.recount_pending_ops();
         if !conflicts.is_empty() {
             self.pending_delegated_coverage = None;
         }
@@ -1215,12 +1524,13 @@ impl CollabOutbox {
         if let Some(old) = self.guest_session.replace(session_id.to_owned())
             && old != session_id
         {
+            self.pending_ops = 0;
             for chunk in std::mem::take(&mut self.chunks) {
                 if chunk.doc_uid != doc_uid {
                     continue;
                 }
                 if chunk.session_id == session_id {
-                    self.chunks.push_back(chunk);
+                    self.push_back_chunk(chunk);
                 } else if chunk.session_id == old && !coord.room_id.is_empty() {
                     match chunk.payload {
                         OutboxPayload::Cells(_) => {}
@@ -1257,6 +1567,7 @@ impl CollabOutbox {
             }
             keep
         });
+        self.pending_ops -= dropped;
         if dropped > 0 {
             self.pending_delegated_coverage = None;
         }
@@ -1270,6 +1581,8 @@ impl CollabOutbox {
     pub(crate) fn clear(&mut self) -> usize {
         let dropped = self.pending_ops();
         self.chunks.clear();
+        self.pending_ops = 0;
+        self.frame_window_budget = None;
         self.guest_session = None;
         self.required_batch_ack = 0;
         self.pending_delegated_coverage = None;
@@ -1505,5 +1818,147 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].row, valid_op.row);
         assert_eq!(delivered[0].ts, valid_op.ts);
+    }
+
+    #[test]
+    fn f06_soft_deadline_defers_tail_in_fifo_without_transport_error() {
+        let mut peer = Peer::new(1);
+        let mut outbox = CollabOutbox::new();
+        let ops: Vec<_> = (0..(LIVE_OP_BATCH * 4) as u32)
+            .map(|r| peer.local_set_shared(0, r, 0, &text_cell(&format!("v{r}"))))
+            .collect();
+        outbox.enqueue_cells(9, "host:1:f06", ops);
+        assert_eq!(outbox.pending_ops(), LIVE_OP_BATCH * 4);
+
+        // An already-expired soft_deadline still dispatches the first matching chunk so
+        // every frame makes progress, marks `stopped_by_deadline` (NOT `stopped_by_transport`),
+        // and keeps the remaining chunks in strict FIFO order.
+        let mut sent = Vec::new();
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        let r1 = outbox.drain_matching_until(
+            9,
+            "host:1:f06",
+            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            Some(past),
+            |p| {
+                if let OutboxPayload::Cells(batch) = p {
+                    sent.extend(batch);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r1.dispatched_chunks, 1);
+        assert_eq!(r1.dispatched_ops, LIVE_OP_BATCH);
+        assert!(r1.stopped_by_deadline);
+        assert!(!r1.stopped_by_transport);
+        assert_eq!(r1.remaining_ops, LIVE_OP_BATCH * 3);
+        assert_eq!(outbox.pending_ops(), LIVE_OP_BATCH * 3);
+
+        // Next frame without expiry drains the rest in strict monotonic Lamport order.
+        let r2 = outbox.drain_matching_until(
+            9,
+            "host:1:f06",
+            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            None,
+            |p| {
+                if let OutboxPayload::Cells(batch) = p {
+                    sent.extend(batch);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r2.dispatched_ops, LIVE_OP_BATCH * 3);
+        assert!(!r2.stopped_by_deadline);
+        assert!(!r2.stopped_by_transport);
+        assert!(outbox.is_empty());
+        assert_eq!(sent.len(), LIVE_OP_BATCH * 4);
+        assert!(sent.windows(2).all(|w| w[0].ts < w[1].ts));
+    }
+
+    #[test]
+    fn f32_compact_in_order_coalesces_duplicate_cells_and_styles_preserving_fifo_ts_and_baselines() {
+        let mut peer = Peer::new(1);
+        let mut outbox = CollabOutbox::new();
+        // Repeated edits to (0,0) and (1,0) across multiple commits, separated from a later
+        // commit by a SheetMeta barrier that compaction MUST NOT cross.
+        let op_a1 = peer.local_set_shared(0, 0, 0, &text_cell("a1"));
+        let op_b1 = peer.local_set_shared(0, 1, 0, &text_cell("b1"));
+        let op_a2 = peer.local_set_shared(0, 0, 0, &text_cell("a2"));
+        let op_a3 = peer.local_set_shared(0, 0, 0, &text_cell("a3"));
+        outbox.enqueue_cells(5, "s1", vec![op_a1, op_b1.clone()]);
+        outbox.enqueue_cells(5, "s1", vec![op_a2]);
+        outbox.enqueue_cells(5, "s1", vec![op_a3.clone()]);
+
+        // Styles with pre-edit baselines: s0 -> s1 -> s2 must keep earliest baseline s0 and latest s2!
+        let s0 = CellStyle::default();
+        let mut s1 = CellStyle::default();
+        s1.bold = true;
+        let mut s2 = CellStyle::default();
+        s2.italic = true;
+        outbox.enqueue_styles_with_before(5, "s1", 0, vec![(0, 0, s0.clone(), s1.clone())]);
+        outbox.enqueue_styles_with_before(5, "s1", 0, vec![(0, 0, s1.clone(), s2.clone())]);
+
+        // Consecutive identical-rect merges coalesce; SheetMeta barrier separates later cells.
+        outbox.enqueue_merge(5, "s1", 0, (0, 0, 1, 1), true);
+        outbox.enqueue_merge(5, "s1", 0, (0, 0, 1, 1), false);
+        outbox.enqueue_sheet_meta(5, "s1", 0, SheetMetaKind::AutoFilter { range: None });
+        let op_after_barrier = peer.local_set_shared(0, 0, 0, &text_cell("post-barrier"));
+        outbox.enqueue_cells(5, "s1", vec![op_after_barrier.clone()]);
+
+        assert_eq!(outbox.pending_ops(), 10);
+        let outcome = outbox.enforce_capacity(4, 10);
+        assert_eq!(outcome, OutboxCapacityOutcome::Compacted { removed_ops: 4 });
+        assert_eq!(outbox.pending_ops(), 6);
+
+        // Verify style chunk preserved earliest baseline s0 and latest style s2.
+        let style_chunk = outbox
+            .chunks()
+            .iter()
+            .find(|c| matches!(c.payload, OutboxPayload::Styles { .. }))
+            .expect("coalesced style chunk");
+        assert_eq!(style_chunk.before_styles, vec![Some(s0)]);
+        if let OutboxPayload::Styles { items, .. } = &style_chunk.payload {
+            assert_eq!(items, &vec![(0, 0, s2)]);
+        }
+
+        // Drain all and verify strict FIFO order and monotonic ts (op_b1 < op_a3 < op_after_barrier).
+        let mut drained_cells = Vec::new();
+        let mut drained_merges = Vec::new();
+        let mut saw_meta = false;
+        outbox.drain_matching(5, "s1", None, |p| {
+            match p {
+                OutboxPayload::Cells(ops) => drained_cells.extend(ops),
+                OutboxPayload::Merge { on, .. } => drained_merges.push(on),
+                OutboxPayload::SheetMeta { .. } => saw_meta = true,
+                OutboxPayload::Styles { .. } => {}
+            }
+            Ok(())
+        });
+        assert!(saw_meta);
+        assert_eq!(drained_merges, vec![false]);
+        assert_eq!(drained_cells.len(), 3);
+        assert_eq!(drained_cells[0].ts, op_b1.ts);
+        assert_eq!(drained_cells[1].ts, op_a3.ts);
+        assert_eq!(drained_cells[2].ts, op_after_barrier.ts);
+        assert!(drained_cells.windows(2).all(|w| w[0].ts < w[1].ts));
+    }
+
+    #[test]
+    fn f32_enforce_capacity_reports_overflow_without_silently_dropping_distinct_ops() {
+        let mut peer = Peer::new(1);
+        let mut outbox = CollabOutbox::new();
+        let ops: Vec<_> = (0..12u32)
+            .map(|r| peer.local_set_shared(0, r, 0, &text_cell(&format!("u{r}"))))
+            .collect();
+        outbox.enqueue_cells(3, "s3", ops);
+        assert_eq!(
+            outbox.enforce_capacity(8, 10),
+            OutboxCapacityOutcome::Overflowed {
+                pending_ops: 12,
+                max_ops: 10
+            }
+        );
+        // Distinct ops MUST NOT be silently dropped!
+        assert_eq!(outbox.pending_ops(), 12);
     }
 }

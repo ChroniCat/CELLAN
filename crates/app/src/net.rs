@@ -8,7 +8,7 @@ use sheetcore::sync::{AxisStylePatch, AxisStyleSpanPatch, BaselineBook, Cursor, 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -556,36 +556,36 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         if slice.is_empty() {
             return;
         }
-        let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
-        let any_v7_compact = peers
-            .iter()
-            .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+        // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 guarantees every compact_v3 peer
+        // supports Gen 8 compact + LZ4 (`uses_compact_v8() == is_compact_v3()`);
+        // dead `v7_compact` encoding branch removed.
+        let any_compact = peers.iter().any(LiveSender::is_compact_v3);
         let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
         let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
 
         let refs_opt: Option<Vec<&Op>> =
             (slice.len() > 1).then(|| slice.iter().map(Arc::as_ref).collect());
 
-        let build_compact = |allow_utf16: bool, codec: sheetcore::wire::WireCompression| {
+        let compact_frames = any_compact.then(|| {
             let raw_frames = if slice.len() == 1 {
-                sheetcore::sync::encode_arc_ops_compact_frames(slice, allow_utf16)
+                sheetcore::sync::encode_arc_ops_compact_frames(slice, true)
             } else {
                 sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(
                     refs_opt.as_deref().unwrap_or(&[]),
                     false,
-                    allow_utf16,
+                    true,
                 )
             };
             raw_frames
                 .into_iter()
-                .map(|raw| sheetcore::wire::prepare_compact_payload_with_codec(raw, codec))
+                .map(|raw| {
+                    sheetcore::wire::prepare_compact_payload_with_codec(
+                        raw,
+                        sheetcore::wire::WireCompression::Lz4,
+                    )
+                })
                 .collect::<Vec<_>>()
-        };
-
-        let v8_compact_frames = any_v8_compact
-            .then(|| build_compact(true, sheetcore::wire::WireCompression::Lz4));
-        let v7_compact_frames = any_v7_compact
-            .then(|| build_compact(false, sheetcore::wire::WireCompression::Deflate));
+        });
 
         let legacy_line = (any_json_lz4 || any_json_deflate).then(|| {
             if slice.len() == 1 {
@@ -613,14 +613,8 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         });
 
         for peer in peers {
-            if peer.uses_compact_v8() {
-                if let Some(ref frames) = v8_compact_frames {
-                    for f in frames {
-                        let _ = peer.send_prepared(Arc::clone(f));
-                    }
-                }
-            } else if peer.is_compact_v3() {
-                if let Some(ref frames) = v7_compact_frames {
+            if peer.is_compact_v3() {
+                if let Some(ref frames) = compact_frames {
                     for f in frames {
                         let _ = peer.send_prepared(Arc::clone(f));
                     }
@@ -701,7 +695,16 @@ const LIVE_FRAME_CHANNEL_CAP: usize = 2048;
 const LIVE_FRAME_HARD_CAP: usize = 32_768;
 const LIVE_FRAME_HARD_BYTES: usize = 64 * 1024 * 1024;
 const LIVE_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum sustained drain rate (bytes/sec) required once a live peer spills past `soft_cap` (F31).
+/// Catches trickle peers that send 1 tiny frame every 19s to reset `last_write_progress`.
+const LIVE_MIN_DRAIN_BYTES_PER_SEC: usize = 4 * 1024;
+/// Room-wide unique-payload outbound memory budget across all peers (F31).
+/// Shared `Arc` payloads are counted once regardless of how many peers hold a reference.
+const GLOBAL_OUTBOUND_HARD_BYTES: usize = 256 * 1024 * 1024;
 const WRITE_DENY_OP_CHUNK: usize = 2_048;
+const HOST_DISPATCH_BACKPRESSURE_HIGH_BYTES: usize = 32 * 1024 * 1024;
+const HOST_DISPATCH_BACKPRESSURE_LOW_BYTES: usize = 16 * 1024 * 1024;
+const HOST_DISPATCH_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(250);
 
 /// Large `Msg::StylePaletteOp` batches above this size skip per-cell `CellStyle::clone()`
 /// expansion and flow directly into `NetEvent::StylePalette` / `ConfirmedStylePalette`
@@ -714,24 +717,283 @@ fn live_frame_estimated_bytes(frame: &LiveFrame) -> usize {
         LiveFrame::Line(s) => s.len().saturating_add(64),
         LiveFrame::Compact(raw) => raw.len().saturating_add(64),
         LiveFrame::Prepared(p) => p.payload_len().saturating_add(64),
-        LiveFrame::Sort(_) | LiveFrame::Correction(_) => 4_096,
+        LiveFrame::Sort(batch) => batch.estimated_wire_bytes().saturating_add(64),
+        LiveFrame::Correction(corr) => corr.estimated_wire_bytes().saturating_add(64),
         LiveFrame::Flush(_) | LiveFrame::PumpCursors | LiveFrame::PumpUpdate => 64,
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OutboundPayloadKey {
+    Prepared(usize),
+    Sort(usize),
+    Correction(usize),
+}
+
+#[inline]
+fn live_frame_payload_key(frame: &LiveFrame) -> Option<OutboundPayloadKey> {
+    match frame {
+        LiveFrame::Prepared(p) => Some(OutboundPayloadKey::Prepared(Arc::as_ptr(p) as usize)),
+        LiveFrame::Sort(b) => Some(OutboundPayloadKey::Sort(Arc::as_ptr(b) as usize)),
+        LiveFrame::Correction(c) => Some(OutboundPayloadKey::Correction(Arc::as_ptr(c) as usize)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct GlobalOutboundLedger {
+    /// Active shared `Arc` payloads across all peer queues: key -> (refcount, unique_bytes).
+    shared: HashMap<OutboundPayloadKey, (usize, usize)>,
+    /// Unique outbound bytes across all peers (shared `Arc` counted once + owned frames).
+    total_unique_bytes: usize,
+}
+
+#[derive(Clone)]
+struct EvictablePeer {
+    queue: PeerLiveQueue,
+    overflowed: Arc<AtomicBool>,
+    peer_stream: Option<std::sync::Weak<TcpStream>>,
+    cursor_mailbox: net_cursor::PeerCursorMailbox,
+    low_prio_update: LowPrioUpdateQueue,
+}
+
+impl EvictablePeer {
+    fn from_sender(sender: &LiveSender) -> Self {
+        Self {
+            queue: sender.queue.clone(),
+            overflowed: sender.overflowed.clone(),
+            peer_stream: sender.peer_stream.as_ref().map(Arc::downgrade),
+            cursor_mailbox: sender.cursor_mailbox.clone(),
+            low_prio_update: sender.low_prio_update.clone(),
+        }
+    }
+
+    fn force_overflow_disconnect(&self) {
+        if !self.overflowed.swap(true, Ordering::AcqRel) {
+            self.queue.abort();
+            if let Some(stream) = self.peer_stream.as_ref().and_then(|w| w.upgrade()) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            self.cursor_mailbox.close();
+            let (lock, cvar) = &*self.low_prio_update;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            g.0.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Room-wide outbound memory ledger accounting by unique payload bytes (F31).
+///
+/// Lock order: `PeerLiveQueue.state` -> `GlobalOutboundBudget.ledger` (leaf lock).
+/// `GlobalOutboundBudget.peers` is an independent leaf lock never acquired under `state`/`ledger`.
+#[derive(Clone)]
+struct GlobalOutboundBudget {
+    hard_bytes: usize,
+    ledger: Arc<Mutex<GlobalOutboundLedger>>,
+    total_bytes: Arc<AtomicUsize>,
+    peers: Arc<Mutex<Vec<(u64, EvictablePeer)>>>,
+    next_peer_id: Arc<AtomicU64>,
+}
+
+struct GlobalPeerGuard {
+    budget: GlobalOutboundBudget,
+    peer_id: u64,
+}
+
+impl Drop for GlobalPeerGuard {
+    fn drop(&mut self) {
+        self.budget.unregister_peer(self.peer_id);
+    }
+}
+
+impl GlobalOutboundBudget {
+    fn new(hard_bytes: usize) -> Self {
+        Self {
+            hard_bytes: hard_bytes.max(1024),
+            ledger: Arc::new(Mutex::new(GlobalOutboundLedger::default())),
+            total_bytes: Arc::new(AtomicUsize::new(0)),
+            peers: Arc::new(Mutex::new(Vec::new())),
+            next_peer_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    #[inline]
+    fn total_unique_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    fn record_enqueue(&self, key: Option<OutboundPayloadKey>, bytes: usize) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => {
+                let is_first = {
+                    let entry = g.shared.entry(k).or_insert((0, bytes));
+                    let first = entry.0 == 0;
+                    if first {
+                        entry.1 = bytes;
+                    }
+                    entry.0 = entry.0.saturating_add(1);
+                    first
+                };
+                if is_first {
+                    g.total_unique_bytes = g.total_unique_bytes.saturating_add(bytes);
+                }
+            }
+            None => {
+                g.total_unique_bytes = g.total_unique_bytes.saturating_add(bytes);
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn record_release(&self, key: Option<OutboundPayloadKey>, bytes: usize) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => {
+                if let Some((refs, stored_bytes)) = g.shared.get_mut(&k) {
+                    if *refs <= 1 {
+                        let b = *stored_bytes;
+                        g.shared.remove(&k);
+                        g.total_unique_bytes = g.total_unique_bytes.saturating_sub(b);
+                    } else {
+                        *refs -= 1;
+                    }
+                }
+            }
+            None => {
+                g.total_unique_bytes = g.total_unique_bytes.saturating_sub(bytes);
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn record_release_batch(
+        &self,
+        items: impl IntoIterator<Item = (Option<OutboundPayloadKey>, usize)>,
+    ) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, bytes) in items {
+            match key {
+                Some(k) => {
+                    if let Some((refs, stored_bytes)) = g.shared.get_mut(&k) {
+                        if *refs <= 1 {
+                            let b = *stored_bytes;
+                            g.shared.remove(&k);
+                            g.total_unique_bytes = g.total_unique_bytes.saturating_sub(b);
+                        } else {
+                            *refs -= 1;
+                        }
+                    }
+                }
+                None => {
+                    g.total_unique_bytes = g.total_unique_bytes.saturating_sub(bytes);
+                }
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn register_peer(&self, sender: &LiveSender) -> GlobalPeerGuard {
+        let id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+        let entry = EvictablePeer::from_sender(sender);
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.retain(|(_, p)| !p.queue.is_closed());
+        peers.push((id, entry));
+        GlobalPeerGuard {
+            budget: self.clone(),
+            peer_id: id,
+        }
+    }
+
+    fn unregister_peer(&self, peer_id: u64) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.retain(|(id, _)| *id != peer_id);
+    }
+
+    fn evict_slowest_until_under_budget(&self) {
+        if self.total_unique_bytes() <= self.hard_bytes {
+            return;
+        }
+        let mut candidates: Vec<EvictablePeer> = {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers.retain(|(_, p)| !p.queue.is_closed());
+            peers.iter().map(|(_, p)| p.clone()).collect()
+        };
+        while self.total_unique_bytes() > self.hard_bytes {
+            let mut victim_idx: Option<usize> = None;
+            let mut best_score: Option<(usize, Duration, Duration)> = None;
+            for (idx, peer) in candidates.iter().enumerate() {
+                let Some(score) = peer.queue.eviction_score() else {
+                    continue;
+                };
+                if best_score.map_or(true, |best| score > best) {
+                    best_score = Some(score);
+                    victim_idx = Some(idx);
+                }
+            }
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let victim = candidates.swap_remove(idx);
+            victim.force_overflow_disconnect();
+        }
+    }
+}
+
 struct PeerLiveQueueInner {
-    queue: std::collections::VecDeque<(LiveFrame, usize)>,
+    /// Priority control lane (F05): pure lock / rejection control frames preempt queued
+    /// bulk frames on the peer socket while preserving strict FIFO within each lane.
+    /// Causal data frames (`Watermark`, `Flush`, `SortCommitted`, `WriteDeny`, cells/styles)
+    /// ALWAYS stay in `queue`.
+    priority: std::collections::VecDeque<(LiveFrame, usize)>,
+    queue: std::collections::VecDeque<(LiveFrame, usize, std::time::Instant)>,
     queued_bytes: usize,
     closed: bool,
     in_intro: bool,
+    intro_finished_at: std::time::Instant,
     last_write_progress: std::time::Instant,
+    drain_window_start: std::time::Instant,
+    drain_window_bytes: usize,
     cursor_wake_pending: bool,
     update_wake_pending: bool,
+    budget: Option<GlobalOutboundBudget>,
+}
+
+impl PeerLiveQueueInner {
+    fn release_all_budget_entries(&self) {
+        if let Some(budget) = &self.budget {
+            if !self.priority.is_empty() || !self.queue.is_empty() {
+                budget.record_release_batch(
+                    self.priority
+                        .iter()
+                        .map(|(f, est)| (live_frame_payload_key(f), *est))
+                        .chain(
+                            self.queue
+                                .iter()
+                                .map(|(f, est, _)| (live_frame_payload_key(f), *est)),
+                        ),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PeerLiveQueueInner {
+    fn drop(&mut self) {
+        self.release_all_budget_entries();
+    }
 }
 
 #[derive(Clone)]
 struct PeerLiveQueue {
     state: Arc<(Mutex<PeerLiveQueueInner>, std::sync::Condvar)>,
+    closed_flag: Arc<AtomicBool>,
+    budget: Option<GlobalOutboundBudget>,
     soft_cap: usize,
     hard_cap: usize,
     hard_bytes: usize,
@@ -751,21 +1013,40 @@ impl PeerLiveQueue {
         stall_timeout: Duration,
         in_intro: bool,
     ) -> Self {
+        Self::new_with_budget(soft_cap, hard_cap, hard_bytes, stall_timeout, in_intro, None)
+    }
+
+    fn new_with_budget(
+        soft_cap: usize,
+        hard_cap: usize,
+        hard_bytes: usize,
+        stall_timeout: Duration,
+        in_intro: bool,
+        budget: Option<GlobalOutboundBudget>,
+    ) -> Self {
         let soft_cap = soft_cap.max(1);
         let hard_cap = hard_cap.max(soft_cap);
+        let now = std::time::Instant::now();
         Self {
             state: Arc::new((
                 Mutex::new(PeerLiveQueueInner {
+                    priority: std::collections::VecDeque::new(),
                     queue: std::collections::VecDeque::with_capacity(soft_cap.min(256)),
                     queued_bytes: 0,
                     closed: false,
                     in_intro,
-                    last_write_progress: std::time::Instant::now(),
+                    intro_finished_at: now,
+                    last_write_progress: now,
+                    drain_window_start: now,
+                    drain_window_bytes: 0,
                     cursor_wake_pending: false,
                     update_wake_pending: false,
+                    budget: budget.clone(),
                 }),
                 std::sync::Condvar::new(),
             )),
+            closed_flag: Arc::new(AtomicBool::new(false)),
+            budget,
             soft_cap,
             hard_cap,
             hard_bytes: hard_bytes.max(1024),
@@ -773,24 +1054,106 @@ impl PeerLiveQueue {
         }
     }
 
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn min_drain_bytes_for(&self, elapsed: Duration) -> usize {
+        if self.stall_timeout.is_zero() || elapsed.is_zero() {
+            return 0;
+        }
+        let ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let required = (ms.saturating_mul(LIVE_MIN_DRAIN_BYTES_PER_SEC as u64) / 1000) as usize;
+        required.max(1)
+    }
+
+    fn eviction_score(&self) -> Option<(usize, Duration, Duration)> {
+        let (lock, _) = &*self.state;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.queued_bytes == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let oldest_age = g
+            .queue
+            .front()
+            .map(|(_, _, enq)| now.saturating_duration_since((*enq).max(g.intro_finished_at)))
+            .unwrap_or_default();
+        let idle_write = now.saturating_duration_since(g.last_write_progress);
+        Some((g.queued_bytes, oldest_age, idle_write))
+    }
+
     fn try_push(&self, frame: LiveFrame) -> Result<(), PeerPushError> {
         let est = live_frame_estimated_bytes(&frame);
+        let payload_key = live_frame_payload_key(&frame);
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
             return Err(PeerPushError::Closed);
         }
-        if g.queue.len() >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
+        let total_len = g.priority.len().saturating_add(g.queue.len());
+        let allow_single_large_sort =
+            g.queued_bytes == 0 && matches!(frame, LiveFrame::Sort(_) | LiveFrame::Correction(_));
+        if total_len >= self.hard_cap
+            || (!allow_single_large_sort && g.queued_bytes.saturating_add(est) > self.hard_bytes)
+        {
             return Err(PeerPushError::Overflow);
         }
+        let now = std::time::Instant::now();
         if g.queue.len() >= self.soft_cap && !g.in_intro {
-            let stalled = g.last_write_progress.elapsed() >= self.stall_timeout;
-            if stalled {
+            let no_progress =
+                now.saturating_duration_since(g.last_write_progress) >= self.stall_timeout;
+            let oldest_age = g
+                .queue
+                .front()
+                .map(|(_, _, enq)| now.saturating_duration_since((*enq).max(g.intro_finished_at)))
+                .unwrap_or_default();
+            let head_too_old = oldest_age >= self.stall_timeout.saturating_mul(2);
+            let window_elapsed = now.saturating_duration_since(g.drain_window_start);
+            let low_drain_rate = window_elapsed >= self.stall_timeout
+                && g.drain_window_bytes < self.min_drain_bytes_for(window_elapsed);
+            if no_progress || head_too_old || low_drain_rate {
                 return Err(PeerPushError::Overflow);
             }
         }
+        if g.queue.is_empty() {
+            g.last_write_progress = now;
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        } else if g.queue.len() + 1 == self.soft_cap {
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(payload_key, est);
+        }
         g.queued_bytes = g.queued_bytes.saturating_add(est);
-        g.queue.push_back((frame, est));
+        g.queue.push_back((frame, est, now));
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Enqueues a pure control frame (`LockOk`/`LockDeny`/`LockRelease`/*Rejected) into the
+    /// peer's priority lane so it preempts backlogged bulk frames without waiting behind them (F05).
+    fn try_push_priority(&self, frame: LiveFrame) -> Result<(), PeerPushError> {
+        let est = live_frame_estimated_bytes(&frame);
+        let payload_key = live_frame_payload_key(&frame);
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err(PeerPushError::Closed);
+        }
+        let total_len = g.priority.len().saturating_add(g.queue.len());
+        if total_len >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
+            return Err(PeerPushError::Overflow);
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(payload_key, est);
+        }
+        g.queued_bytes = g.queued_bytes.saturating_add(est);
+        g.priority.push_back((frame, est));
         cvar.notify_one();
         Ok(())
     }
@@ -821,8 +1184,12 @@ impl PeerLiveQueue {
         } else {
             LiveFrame::PumpUpdate
         };
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(None, 64);
+        }
+        let now = std::time::Instant::now();
         g.queued_bytes = g.queued_bytes.saturating_add(64);
-        g.queue.push_back((frame, 64));
+        g.queue.push_back((frame, 64, now));
         cvar.notify_one();
         true
     }
@@ -830,11 +1197,21 @@ impl PeerLiveQueue {
     fn recv(&self) -> Option<LiveFrame> {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while g.queue.is_empty() && !g.closed {
+        while g.priority.is_empty() && g.queue.is_empty() && !g.closed {
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        let (frame, est) = g.queue.pop_front()?;
+        let (frame, est) = g
+            .priority
+            .pop_front()
+            .or_else(|| g.queue.pop_front().map(|(f, e, _)| (f, e)))?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
+        if g.queue.len() < self.soft_cap {
+            g.drain_window_start = std::time::Instant::now();
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_release(live_frame_payload_key(&frame), est);
+        }
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
             LiveFrame::PumpUpdate => g.update_wake_pending = false,
@@ -846,8 +1223,18 @@ impl PeerLiveQueue {
     fn try_recv(&self) -> Option<LiveFrame> {
         let (lock, _) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (frame, est) = g.queue.pop_front()?;
+        let (frame, est) = g
+            .priority
+            .pop_front()
+            .or_else(|| g.queue.pop_front().map(|(f, e, _)| (f, e)))?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
+        if g.queue.len() < self.soft_cap {
+            g.drain_window_start = std::time::Instant::now();
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_release(live_frame_payload_key(&frame), est);
+        }
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
             LiveFrame::PumpUpdate => g.update_wake_pending = false,
@@ -856,23 +1243,42 @@ impl PeerLiveQueue {
         Some(frame)
     }
 
-    fn note_write_progress(&self) {
+    fn note_write_progress_bytes(&self, bytes: usize) {
         let (lock, _) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).last_write_progress =
-            std::time::Instant::now();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        g.last_write_progress = now;
+        if !g.in_intro && g.queue.len() >= self.soft_cap {
+            g.drain_window_bytes = g.drain_window_bytes.saturating_add(bytes);
+            let elapsed = now.saturating_duration_since(g.drain_window_start);
+            if elapsed >= self.stall_timeout
+                && g.drain_window_bytes >= self.min_drain_bytes_for(elapsed)
+            {
+                g.drain_window_start = now;
+                g.drain_window_bytes = 0;
+            }
+        } else {
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        }
     }
 
     fn finish_intro(&self) {
         let (lock, _) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
         g.in_intro = false;
-        g.last_write_progress = std::time::Instant::now();
+        g.intro_finished_at = now;
+        g.last_write_progress = now;
+        g.drain_window_start = now;
+        g.drain_window_bytes = 0;
     }
 
     fn close_graceful(&self) {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
         cvar.notify_all();
     }
 
@@ -880,6 +1286,9 @@ impl PeerLiveQueue {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
+        g.release_all_budget_entries();
+        g.priority.clear();
         g.queue.clear();
         g.queued_bytes = 0;
         g.cursor_wake_pending = false;
@@ -970,21 +1379,43 @@ impl LiveSender {
     }
 
     fn try_push(&self, frame: LiveFrame) -> Result<(), ()> {
-        match self.queue.try_push(frame) {
-            Ok(()) => Ok(()),
-            Err(PeerPushError::Overflow) => {
-                if !self.overflowed.swap(true, Ordering::AcqRel) {
-                    self.queue.abort();
-                    if let Some(stream) = &self.peer_stream {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+        self.handle_push_result(self.queue.try_push(frame))
+    }
+
+    fn try_push_priority(&self, frame: LiveFrame) -> Result<(), ()> {
+        self.handle_push_result(self.queue.try_push_priority(frame))
+    }
+
+    fn force_overflow_disconnect(&self) {
+        if !self.overflowed.swap(true, Ordering::AcqRel) {
+            self.queue.abort();
+            if let Some(stream) = &self.peer_stream {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            self.cursor_mailbox.close();
+            let (lock, cvar) = &*self.low_prio_update;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            g.0.clear();
+            cvar.notify_all();
+        }
+    }
+
+    fn handle_push_result(&self, res: Result<(), PeerPushError>) -> Result<(), ()> {
+        match res {
+            Ok(()) => {
+                if let Some(budget) = &self.queue.budget {
+                    if budget.total_unique_bytes() > budget.hard_bytes {
+                        budget.evict_slowest_until_under_budget();
+                        if self.overflowed.load(Ordering::Acquire) {
+                            return Err(());
+                        }
                     }
-                    self.cursor_mailbox.close();
-                    let (lock, cvar) = &*self.low_prio_update;
-                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    g.1 = true;
-                    g.0.clear();
-                    cvar.notify_all();
                 }
+                Ok(())
+            }
+            Err(PeerPushError::Overflow) => {
+                self.force_overflow_disconnect();
                 Err(())
             }
             Err(PeerPushError::Closed) => Err(()),
@@ -995,12 +1426,20 @@ impl LiveSender {
         self.try_push(LiveFrame::Line(line))
     }
 
+    fn send_priority(&self, line: String) -> Result<(), ()> {
+        self.try_push_priority(LiveFrame::Line(line))
+    }
+
     fn send_compact(&self, raw: Vec<u8>) -> Result<(), ()> {
         self.try_push(LiveFrame::Compact(raw))
     }
 
     fn send_prepared(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
         self.try_push(LiveFrame::Prepared(payload))
+    }
+
+    fn send_priority_prepared(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
+        self.try_push_priority(LiveFrame::Prepared(payload))
     }
 
     fn send_frame(&self, frame: LiveFrame) -> Result<(), ()> {
@@ -1322,10 +1761,23 @@ fn build_host_media_entries(
 
 /// 分发同一明文帧给多个在线 peer：按活跃压缩编码最多预压缩 2 份（LZ4 / Deflate）并通过 `Arc<PreparedPayload>` 共享。
 fn fanout_line_to(peers: &[LiveSender], line: String) {
+    fanout_line_to_lane(peers, line, false);
+}
+
+/// 分发高优纯控制明文帧至各 peer 的 `PeerLiveQueue.priority` 优先槽（F05）。
+fn fanout_priority_line_to(peers: &[LiveSender], line: String) {
+    fanout_line_to_lane(peers, line, true);
+}
+
+fn fanout_line_to_lane(peers: &[LiveSender], line: String, priority: bool) {
     match peers.len() {
         0 => {}
         1 => {
-            let _ = peers[0].send(line);
+            if priority {
+                let _ = peers[0].send_priority(line);
+            } else {
+                let _ = peers[0].send(line);
+            }
         }
         _ => {
             let any_lz4 = peers.iter().any(LiveSender::uses_lz4);
@@ -1349,7 +1801,11 @@ fn fanout_line_to(peers: &[LiveSender], line: String) {
                     deflate_prep.as_ref()
                 };
                 if let Some(p) = prep {
-                    let _ = peer.send_prepared(Arc::clone(p));
+                    if priority {
+                        let _ = peer.send_priority_prepared(Arc::clone(p));
+                    } else {
+                        let _ = peer.send_prepared(Arc::clone(p));
+                    }
                 }
             }
         }
@@ -1370,23 +1826,16 @@ fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
         }
         return;
     }
-    let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
-    let any_v7_compact = peers
-        .iter()
-        .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+    // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 ensures compact_v3 peers always use
+    // Gen 8 compact + LZ4; dead `v7_compact` encoding branch removed.
+    let any_compact = peers.iter().any(LiveSender::is_compact_v3);
     let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
     let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
 
-    let v8_compact_prep = any_v8_compact.then(|| {
+    let compact_prep = any_compact.then(|| {
         sheetcore::wire::prepare_compact_payload_with_codec(
             sheetcore::sync::encode_msg_compact_for_gen(msg, true),
             sheetcore::wire::WireCompression::Lz4,
-        )
-    });
-    let v7_compact_prep = any_v7_compact.then(|| {
-        sheetcore::wire::prepare_compact_payload_with_codec(
-            sheetcore::sync::encode_msg_compact_for_gen(msg, false),
-            sheetcore::wire::WireCompression::Deflate,
         )
     });
     let json_line = if any_json_lz4 || any_json_deflate {
@@ -1413,12 +1862,8 @@ fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
     };
 
     for peer in peers {
-        if peer.uses_compact_v8() {
-            if let Some(ref p) = v8_compact_prep {
-                let _ = peer.send_prepared(Arc::clone(p));
-            }
-        } else if peer.is_compact_v3() {
-            if let Some(ref p) = v7_compact_prep {
+        if peer.is_compact_v3() {
+            if let Some(ref p) = compact_prep {
                 let _ = peer.send_prepared(Arc::clone(p));
             }
         } else if peer.uses_lz4() {
@@ -1505,6 +1950,104 @@ fn is_priority_host_cmd(cmd: &Cmd) -> bool {
     )
 }
 
+/// Pure lock/rejection control messages safe to enter `PeerLiveQueue.priority` ahead of
+/// backlogged bulk frames on each peer's TCP writer (F05).
+///
+/// Causal state-bearing frames (`Watermark`, `Flush`, `SortCommitted`, `WriteDeny`,
+/// `StructureRevision`, `AxisStyleSpanSnapshot`, cells/styles) MUST remain in the bulk lane.
+fn is_peer_priority_control_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::LockOk { .. }
+            | Msg::LockDeny { .. }
+            | Msg::LockRelease { .. }
+            | Msg::RangeUnlockResult { .. }
+            | Msg::StructuralRejected { .. }
+            | Msg::CellShiftRejected { .. }
+            | Msg::RoomTxRejected { .. }
+            | Msg::PivotSyncRejected { .. }
+            | Msg::SaveRejected { .. }
+            | Msg::AuditModeRejected { .. }
+    )
+}
+
+/// Inbound bulk-write message types subject to pre-`room_order` reader backpressure
+/// when `HostDispatchQueue` bulk bytes cross the high-water threshold (F05).
+fn is_bulk_write_inbound_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::Op(_)
+            | Msg::Ops { .. }
+            | Msg::StyleOp { .. }
+            | Msg::StylePaletteOp { .. }
+            | Msg::AxisStyleOp { .. }
+            | Msg::AxisStyleSpanOp { .. }
+            | Msg::SortData { .. }
+            | Msg::CellShiftRequest { .. }
+            | Msg::RoomTxRequest { .. }
+            | Msg::PivotSyncRequest { .. }
+    )
+}
+
+/// Estimated queued byte weight of a host `Cmd` for dispatch queue metrics and
+/// pre-`room_order` backpressure (F05).
+fn cmd_estimated_bytes(cmd: &Cmd) -> usize {
+    let ops_bytes = |ops: &[Op]| -> usize {
+        ops.iter()
+            .map(|o| o.value.text_payload_len() + o.formula.as_deref().map_or(0, str::len) + 96)
+            .sum::<usize>()
+            .saturating_add(64)
+    };
+    let shared_ops_bytes = |ops: &[Arc<Op>]| -> usize {
+        ops.iter()
+            .map(|o| o.value.text_payload_len() + o.formula.as_deref().map_or(0, str::len) + 96)
+            .sum::<usize>()
+            .saturating_add(64)
+    };
+    match cmd {
+        Cmd::Broadcast(s) | Cmd::SendTo(_, s) => s.len().saturating_add(64),
+        Cmd::SendPrepared(_, p) => p.payload_len().saturating_add(64),
+        Cmd::Cells(ops) => ops_bytes(ops),
+        Cmd::SharedCells(ops) => shared_ops_bytes(ops),
+        Cmd::Deliver(_, change) => match change {
+            RoomChange::Cells(ops) => ops_bytes(ops),
+            RoomChange::SharedCells(ops) => shared_ops_bytes(ops),
+            RoomChange::PreEncodedLine(s) => s.len().saturating_add(64),
+            RoomChange::RoomTxCommittedPreEncoded { patch_json, .. } => {
+                patch_json.len().saturating_add(128)
+            }
+            RoomChange::HostPivotSync { .. } => 16_384,
+            RoomChange::Sort(batch) => batch.estimated_wire_bytes().saturating_add(64),
+            RoomChange::Correction(corr) => corr.estimated_wire_bytes().saturating_add(64),
+            RoomChange::AxisStyleSpans { patch, .. } => patch
+                .total_indices()
+                .min(65_536)
+                .saturating_mul(16)
+                .saturating_add(256),
+            RoomChange::Message(msg) => match msg {
+                Msg::StylePaletteOp { palette, items, .. } => palette
+                    .len()
+                    .saturating_mul(128)
+                    .saturating_add(items.len().saturating_mul(12))
+                    .saturating_add(128),
+                Msg::StyleOp { items, .. } => items.len().saturating_mul(128).saturating_add(128),
+                Msg::WriteDeny {
+                    revert_ops,
+                    revert_styles,
+                    ..
+                } => revert_ops
+                    .len()
+                    .saturating_mul(128)
+                    .saturating_add(revert_styles.len().saturating_mul(128))
+                    .saturating_add(256),
+                Msg::AuditSync { payload_b64, .. } => payload_b64.len().saturating_add(128),
+                _ => 256,
+            },
+        },
+        _ => 128,
+    }
+}
+
 fn ordinary_sort_frames(batch: &SortBatch, to_host: bool, batched: bool, mut send: impl FnMut(String) -> bool) -> bool {
     let mut ok = true;
     cell_frames(batch.ops.iter().map(|o| (**o).clone()), to_host, batched, |line| { if ok { ok = send(line); } });
@@ -1543,6 +2086,13 @@ pub(crate) struct SortCorrection {
 }
 
 impl SortCorrection {
+    pub(crate) fn estimated_wire_bytes(&self) -> usize {
+        self.batch
+            .estimated_wire_bytes()
+            .saturating_add(self.edits.len().saturating_mul(64))
+            .saturating_add(256)
+    }
+
     fn capture(
         batch: Arc<SortBatch>,
         baseline: &SharedBaseline,
@@ -2985,6 +3535,64 @@ impl SeqLog {
     }
 }
 
+/// Records `keys` at `seq` in `map` and appends each distinct key once to `log`.
+///
+/// Large batches are sorted and de-duplicated, then written with one `insert_many`
+/// (F06/F12): the result equals the per-key `insert_cow` loop, whose `op_log`
+/// de-duplication relied on `insert_cow` returning `Some(seq)` for repeats.
+fn record_seq_keys(
+    map: &mut SeqMap,
+    log: &mut SeqLog,
+    seq: u64,
+    mut keys: impl Iterator<Item = SeqKey>,
+) -> usize {
+    #[cfg(test)]
+    RECORD_SEQ_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+    let mut small = [(0usize, 0u32, 0u32); 65];
+    let mut small_len = 0usize;
+    if keys.size_hint().0 <= 64 {
+        while small_len < 65 {
+            match keys.next() {
+                Some(k) => {
+                    small[small_len] = k;
+                    small_len += 1;
+                }
+                None => break,
+            }
+        }
+        if small_len <= 64 {
+            let mut fresh = 0usize;
+            for &key in &small[..small_len] {
+                if map.insert_cow(key, seq) != Some(seq) {
+                    log.push(seq, key);
+                    fresh += 1;
+                }
+            }
+            return fresh;
+        }
+    }
+    let mut batch: Vec<SeqKey> = Vec::with_capacity(small_len + keys.size_hint().0);
+    batch.extend_from_slice(&small[..small_len]);
+    batch.extend(keys);
+    if !batch.windows(2).all(|w| w[0] < w[1]) {
+        batch.sort_unstable();
+        batch.dedup();
+    }
+    for &key in &batch {
+        log.push(seq, key);
+    }
+    #[cfg(test)]
+    RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(c.get() + 1));
+    *map = map.insert_many(batch.iter().map(|&k| (k, seq)));
+    batch.len()
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_SEQ_BATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECORD_SEQ_BATCH_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn shift_seq_map_batch(
     map: &mut SeqMap,
     sheet: usize,
@@ -3561,12 +4169,12 @@ impl HostWatermark {
             self.clean_since_seed_or_save = false;
             self.bump_overlay_rev();
         }
-        for op in ops {
-            let key = (op.sheet, op.row, op.col);
-            if self.op_seqs.insert_cow(key, seq) != Some(seq) {
-                self.op_log.push(seq, key);
-            }
-        }
+        record_seq_keys(
+            &mut self.op_seqs,
+            &mut self.op_log,
+            seq,
+            ops.into_iter().map(|op| (op.sheet, op.row, op.col)),
+        );
         if let Some(floor) = self.op_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
         }
@@ -3588,11 +4196,39 @@ impl HostWatermark {
     ) -> u64 {
         let seq = self.bump_seq_only();
         self.styles_rev = self.styles_rev.saturating_add(1);
-        for (r, c) in coords {
-            let key = (sheet, r, c);
-            if self.style_seqs.insert_cow(key, seq) != Some(seq) {
+        record_seq_keys(
+            &mut self.style_seqs,
+            &mut self.style_log,
+            seq,
+            coords.into_iter().map(|(r, c)| (sheet, r, c)),
+        );
+        if let Some(floor) = self.style_log.enforce_hard_cap() {
+            self.log_floor_seq = self.log_floor_seq.max(floor);
+        }
+        seq
+    }
+
+    fn record_style_entries_presorted(&mut self, entries: &[(SeqKey, usize)]) -> u64 {
+        let seq = self.bump_seq_only();
+        self.styles_rev = self.styles_rev.saturating_add(1);
+        debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+        #[cfg(test)]
+        RECORD_SEQ_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+        if entries.len() <= 64 {
+            for &(key, _) in entries {
+                if self.style_seqs.insert_cow(key, seq) != Some(seq) {
+                    self.style_log.push(seq, key);
+                }
+            }
+        } else {
+            for &(key, _) in entries {
                 self.style_log.push(seq, key);
             }
+            #[cfg(test)]
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(c.get() + 1));
+            self.style_seqs = self
+                .style_seqs
+                .insert_many(entries.iter().map(|&(k, _)| (k, seq)));
         }
         if let Some(floor) = self.style_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
@@ -3602,18 +4238,19 @@ impl HostWatermark {
 
     fn record_sort(&mut self, batch: &SortBatch) -> u64 {
         let seq = self.bump();
-        for op in &batch.ops {
-            let key = (op.sheet, op.row, op.col);
-            if self.op_seqs.insert_cow(key, seq) != Some(seq) {
-                self.op_log.push(seq, key);
-            }
-        }
-        for &(r, c, _) in batch.styles.entries() {
-            let key = (batch.plan.sheet, r, c);
-            if self.style_seqs.insert_cow(key, seq) != Some(seq) {
-                self.style_log.push(seq, key);
-            }
-        }
+        record_seq_keys(
+            &mut self.op_seqs,
+            &mut self.op_log,
+            seq,
+            batch.ops.iter().map(|op| (op.sheet, op.row, op.col)),
+        );
+        let sheet = batch.plan.sheet;
+        record_seq_keys(
+            &mut self.style_seqs,
+            &mut self.style_log,
+            seq,
+            batch.styles.entries().iter().map(|&(r, c, _)| (sheet, r, c)),
+        );
         if let Some(floor) = self.op_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
         }
@@ -4637,6 +5274,7 @@ pub struct Net {
     host_watermark: Option<Arc<Mutex<HostWatermark>>>,
     host_snapshot_cache: Option<net_snapshot_cache::HostSnapshotCache>,
     host_relay_queue: Option<UpdateRelayQueue>,
+    host_decode_semaphore: Option<DecodeByteSemaphore>,
     host_max_clock: Option<Arc<AtomicU64>>,
     host_wake_addr: Option<std::net::SocketAddr>,
     state: Option<SharedGrid<Op>>,
@@ -5464,18 +6102,152 @@ enum IntroFrame {
     Compact(Vec<u8>),
 }
 
+#[inline]
+fn try_send_intro_prepared(
+    tx: &std::sync::mpsc::SyncSender<IntroFrame>,
+    chunk: Arc<sheetcore::wire::PreparedPayload>,
+) -> net_snapshot_cache::TryEmitOutcome {
+    match tx.try_send(IntroFrame::Prepared(chunk)) {
+        Ok(()) => net_snapshot_cache::TryEmitOutcome::Sent,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => net_snapshot_cache::TryEmitOutcome::Full,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            net_snapshot_cache::TryEmitOutcome::Disconnected
+        }
+    }
+}
+
 enum WireFrame {
     Text(String),
     Binary(Vec<u8>),
 }
 
+/// Cross-reader byte semaphore bounding concurrent large-frame decompression and
+/// JSON/compact decoding memory across all host reader threads (F33).
+const HOST_DECODE_SEMAPHORE_BYTES: usize = 128 * 1024 * 1024;
+const HOST_DECODE_SEMAPHORE_MIN_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct DecodeSemState {
+    in_use: usize,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct DecodeByteSemaphore {
+    max_bytes: usize,
+    min_bytes: usize,
+    state: Arc<(Mutex<DecodeSemState>, std::sync::Condvar)>,
+}
+
+struct DecodeBytePermit {
+    sem: Option<DecodeByteSemaphore>,
+    bytes: usize,
+}
+
+impl Drop for DecodeBytePermit {
+    fn drop(&mut self) {
+        if let Some(sem) = self.sem.take() {
+            let (lock, cvar) = &*sem.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.in_use = g.in_use.saturating_sub(self.bytes);
+            cvar.notify_all();
+        }
+    }
+}
+
+impl DecodeByteSemaphore {
+    fn new(max_bytes: usize, min_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1024),
+            min_bytes,
+            state: Arc::new((
+                Mutex::new(DecodeSemState::default()),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn in_use_bytes(&self) -> usize {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_use
+    }
+
+    fn acquire(&self, est_bytes: usize, alive: &AtomicBool) -> Option<DecodeBytePermit> {
+        if est_bytes < self.min_bytes {
+            return Some(DecodeBytePermit {
+                sem: None,
+                bytes: 0,
+            });
+        }
+        let need = est_bytes.min(self.max_bytes);
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.closed
+            && alive.load(Ordering::Acquire)
+            && g.in_use.saturating_add(need) > self.max_bytes
+        {
+            let (next_g, _) = cvar
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+        if g.closed || !alive.load(Ordering::Acquire) {
+            return None;
+        }
+        g.in_use = g.in_use.saturating_add(need);
+        Some(DecodeBytePermit {
+            sem: Some(self.clone()),
+            bytes: need,
+        })
+    }
+}
+
+fn wire_frame_decode_budget_bytes(frame: &WireFrame) -> usize {
+    match frame {
+        WireFrame::Text(line) => line.len().saturating_mul(4).min(HOST_DECODE_SEMAPHORE_BYTES),
+        WireFrame::Binary(body) => {
+            let compressed = body.first().is_some_and(|&f| {
+                (f & (sheetcore::wire::V3_FLAG_COMPRESSED | sheetcore::wire::V3_FLAG_LZ4)) != 0
+            });
+            let mult = if compressed { 8 } else { 2 };
+            body.len().saturating_mul(mult).min(HOST_DECODE_SEMAPHORE_BYTES)
+        }
+    }
+}
+
+#[inline]
+fn reserve_capped(buf: &mut Vec<u8>, additional: usize, max: usize) {
+    let needed = buf.len().saturating_add(additional);
+    if needed > buf.capacity() {
+        let target = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .max(256)
+            .min(max);
+        buf.reserve_exact(target.saturating_sub(buf.len()));
+    }
+}
+
 /// 首字节自识别读取一帧：
 /// - 首字节为 `BINARY_V3_MAGIC (0x02)` 且 `allow_binary == true` 时，按 `[0x02][4B LE len][body]` 读入 v3 二进制帧；
-/// - 否则按原有 v2 行分隔文本帧读取（`\n` 结束）。
-/// 读取端无需依赖切换时序即可同时支持 v2 与 v3，彻底消除协议切换边界竞态。
-fn read_wire_frame<R: BufRead>(
+/// - 否则在 `allow_text == true` 时按原有 v2 行分隔文本帧读取（`\n` 结束）；若已协商 v3 二进制模式（`allow_text == false`），
+///   首字节即拒绝 v2 文本帧，避免额外分配与 base64/JSON 放大（F33）。
+fn read_wire_frame_with_mode<R: BufRead>(
     r: &mut R,
     max: usize,
+    allow_text: bool,
     allow_binary: bool,
 ) -> std::io::Result<Option<WireFrame>> {
     let first = loop {
@@ -5504,17 +6276,44 @@ fn read_wire_frame<R: BufRead>(
             ));
         }
         let mut body = Vec::with_capacity(body_len.min(256 * 1024));
-        let mut limited = std::io::Read::take(&mut *r, body_len as u64);
-        let n = std::io::Read::read_to_end(&mut limited, &mut body)?;
-        if n != body_len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "二进制报文截断",
-            ));
+        let mut remaining = body_len;
+        let mut chunk = [0u8; 32 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            match std::io::Read::read(r, &mut chunk[..want]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "二进制报文截断",
+                    ));
+                }
+                Ok(n) => {
+                    reserve_capped(&mut body, n, body_len);
+                    body.extend_from_slice(&chunk[..n]);
+                    remaining -= n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
         return Ok(Some(WireFrame::Binary(body)));
     }
+    if !allow_text {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "协商二进制协议后不允许 v2 文本帧",
+        ));
+    }
     read_line_bounded(r, max).map(|opt| opt.map(WireFrame::Text))
+}
+
+#[cfg(test)]
+fn read_wire_frame<R: BufRead>(
+    r: &mut R,
+    max: usize,
+    allow_binary: bool,
+) -> std::io::Result<Option<WireFrame>> {
+    read_wire_frame_with_mode(r, max, true, allow_binary)
 }
 
 struct HostOutput {
@@ -5812,6 +6611,7 @@ fn read_line_bounded<R: BufRead>(r: &mut R, max: usize) -> std::io::Result<Optio
             if buf.len() + i > max {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "报文过长"));
             }
+            reserve_capped(&mut buf, i, max);
             buf.extend_from_slice(&avail[..i]);
             r.consume(i + 1);
             break;
@@ -5820,6 +6620,7 @@ fn read_line_bounded<R: BufRead>(r: &mut R, max: usize) -> std::io::Result<Optio
         if buf.len() + n > max {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "报文过长"));
         }
+        reserve_capped(&mut buf, n, max);
         buf.extend_from_slice(avail);
         r.consume(n);
     }
@@ -6355,6 +7156,34 @@ fn update_host_palette_cells_styles(
     count
 }
 
+/// Valid palette entries sorted by cell key, keeping the last occurrence of each key.
+fn sorted_last_wins_palette_entries(
+    sheet: usize,
+    items: &[(u32, u32, u16)],
+    palette_len: usize,
+) -> Vec<((usize, u32, u32), usize)> {
+    let mut entries: Vec<((usize, u32, u32), usize)> = items
+        .iter()
+        .filter(|&&(_, _, idx)| (idx as usize) < palette_len)
+        .map(|&(r, c, idx)| ((sheet, r, c), idx as usize))
+        .collect();
+    if !entries.windows(2).all(|w| w[0].0 < w[1].0) {
+        // Stable sort keeps arrival order inside equal keys; deduplicate in-place keeping last.
+        entries.sort_by_key(|e| e.0);
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if write > 0 && entries[write - 1].0 == entries[read].0 {
+                entries[write - 1] = entries[read];
+            } else {
+                entries[write] = entries[read];
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+    }
+    entries
+}
+
 /// 按调色板索引直接写入宿主共享样式表（仅分配 `palette.len()` 个 `Arc<CellStyle>`，零逐格哈希与深拷贝）。
 fn update_host_palette_styles(
     state: &SharedStyles,
@@ -6362,6 +7191,20 @@ fn update_host_palette_styles(
     sheet: usize,
     palette: &[sheetcore::style::CellStyle],
     items: &[(u32, u32, u16)],
+) {
+    update_host_palette_styles_presorted(state, delta, sheet, palette, items, None);
+}
+
+/// `presorted` is `sorted_last_wins_palette_entries(sheet, items, palette.len())`,
+/// computed by callers before they take `room_order`.
+#[allow(clippy::type_complexity)]
+fn update_host_palette_styles_presorted(
+    state: &SharedStyles,
+    delta: &SharedStyles,
+    sheet: usize,
+    palette: &[sheetcore::style::CellStyle],
+    items: &[(u32, u32, u16)],
+    presorted: Option<&[((usize, u32, u32), usize)]>,
 ) {
     let shared_palette: Vec<Arc<sheetcore::style::CellStyle>> =
         palette.iter().cloned().map(Arc::new).collect();
@@ -6371,18 +7214,42 @@ fn update_host_palette_styles(
     if shared_tree {
         *delta = Default::default();
     }
-    let state_map = Arc::make_mut(&mut state);
-    let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
-    for &(row, col, idx) in items {
-        if let Some(shared) = shared_palette.get(idx as usize) {
-            let key = (sheet, row, col);
-            state_map.insert_cow(key, Arc::clone(shared));
-            if let Some(dmap) = delta_map.as_deref_mut() {
-                dmap.insert_cow(key, Arc::clone(shared));
+    if items.len() > 64 {
+        // F06/F12: one sorted `insert_many` per tree instead of up to two `insert_cow`
+        // per item while the caller holds `room_order`. Later duplicates win, exactly
+        // like the per-item loop below.
+        let owned_entries;
+        let entries = match presorted {
+            Some(pre) => pre,
+            None => {
+                owned_entries =
+                    sorted_last_wins_palette_entries(sheet, items, shared_palette.len());
+                &owned_entries
+            }
+        };
+        let next_state = state.insert_many(
+            entries.iter().map(|&(k, i)| (k, Arc::clone(&shared_palette[i]))),
+        );
+        *state = Arc::new(next_state);
+        if !shared_tree {
+            let next_delta = delta.insert_many(
+                entries.iter().map(|&(k, i)| (k, Arc::clone(&shared_palette[i]))),
+            );
+            *delta = Arc::new(next_delta);
+        }
+    } else {
+        let state_map = Arc::make_mut(&mut state);
+        let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
+        for &(row, col, idx) in items {
+            if let Some(shared) = shared_palette.get(idx as usize) {
+                let key = (sheet, row, col);
+                state_map.insert_cow(key, Arc::clone(shared));
+                if let Some(dmap) = delta_map.as_deref_mut() {
+                    dmap.insert_cow(key, Arc::clone(shared));
+                }
             }
         }
     }
-    drop(delta_map);
     if shared_tree {
         *delta = Arc::clone(&state);
     }
@@ -8631,6 +9498,13 @@ fn proof_matches(got: &str, expect: &str) -> bool {
 impl Net {
     pub(crate) fn handle_id(&self) -> u64 { self.handle_id }
 
+    /// Live depth, queued byte estimate, high-water mark, and backpressure wait telemetry
+    /// of the host command dispatch queue (F05). Returns `None` on guest sessions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn host_dispatch_stats(&self) -> Option<net_cursor::HostDispatchStats> {
+        self.host_dispatch.as_ref().map(net_cursor::HostDispatchQueue::stats)
+    }
+
     pub fn is_live(&self) -> bool {
         self.hosting || self.connected.load(Ordering::SeqCst)
     }
@@ -10728,12 +11602,41 @@ impl Net {
         true
     }
 
-    /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
+    /// 广播格式变更（自动启用调色板字典编码并按 `STYLE_PALETTE_CHUNK_ITEMS` 分片，
+    /// 避免 rejoin 回放或批量回滚产生单帧超大 `StylePaletteOp` 阻塞 `room_order` — F12）
     pub fn broadcast_style(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if items.is_empty() {
             return;
         }
+        if items.len() > sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS {
+            let mut iter = items.into_iter();
+            loop {
+                let chunk: Vec<_> = iter
+                    .by_ref()
+                    .take(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS)
+                    .collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                self.send_style_batch_chunk(sheet, chunk);
+            }
+            return;
+        }
+        self.send_style_batch_chunk(sheet, items);
+    }
+
+    fn send_style_batch_chunk(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
+        if items.is_empty() {
+            return;
+        }
+        // F06: hash/intern the palette and pre-sort large batches before taking
+        // `room_order`; readers and the host UI frame contend on that lock.
+        let encoded_palette = self.encode_cell_style_palette(&items);
+        let presorted = encoded_palette.as_ref().and_then(|(palette, encoded)| {
+            (encoded.len() > 64)
+                .then(|| sorted_last_wins_palette_entries(sheet, encoded, palette.len()))
+        });
+        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let keys: Vec<(u32, u32)> = items.iter().map(|(r, c, _)| (*r, *c)).collect();
         if let Some((holder, holder_name, row, col)) = self.host_lock_conflict_cells(sheet, &keys) {
             let axis_snap = self
@@ -10775,16 +11678,34 @@ impl Net {
             });
             return;
         }
-        self.send_cell_styles_under_order(sheet, items);
+        self.send_encoded_cell_styles_under_order(sheet, items, encoded_palette, presorted.as_deref());
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn encode_cell_style_palette(
+        &self,
+        items: &[(u32, u32, sheetcore::style::CellStyle)],
+    ) -> Option<(Vec<sheetcore::style::CellStyle>, Vec<(u32, u32, u16)>)> {
+        let use_palette = self.hosting || self.palette_styles_cap.load(Ordering::Acquire);
+        (use_palette && items.len() > 1).then(|| sheetcore::sync::encode_style_palette(items))
     }
 
     fn send_cell_styles_under_order(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        let use_palette = self.hosting || self.palette_styles_cap.load(Ordering::Acquire);
-        let encoded_palette = (use_palette && items.len() > 1)
-            .then(|| sheetcore::sync::encode_style_palette(&items));
+        let encoded_palette = self.encode_cell_style_palette(&items);
+        self.send_encoded_cell_styles_under_order(sheet, items, encoded_palette, None);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn send_encoded_cell_styles_under_order(
+        &self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        encoded_palette: Option<(Vec<sheetcore::style::CellStyle>, Vec<(u32, u32, u16)>)>,
+        presorted: Option<&[((usize, u32, u32), usize)]>,
+    ) {
         if let (Some(state), Some(delta)) = (&self.host_styles, &self.delta_styles) {
             if let Some((ref palette, ref encoded)) = encoded_palette {
-                update_host_palette_styles(state, delta, sheet, palette, encoded);
+                update_host_palette_styles_presorted(state, delta, sheet, palette, encoded, presorted);
             } else {
                 update_host_styles(state, delta, sheet, &items);
             }
@@ -10804,10 +11725,14 @@ impl Net {
             }
         }
         if let Some(roster) = &self.host_roster {
-            let wm_seq = self
-                .host_watermark
-                .as_ref()
-                .map(|wm| wm.lock().unwrap_or_else(|e| e.into_inner()).record_styles(sheet, &items));
+            let wm_seq = self.host_watermark.as_ref().map(|wm| {
+                let mut g = wm.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entries) = presorted {
+                    g.record_style_entries_presorted(entries)
+                } else {
+                    g.record_styles(sheet, &items)
+                }
+            });
             let struct_rev = self
                 .host_structs
                 .as_ref()
@@ -11999,6 +12924,9 @@ impl Net {
         if let Some(ref relay) = self.host_relay_queue {
             relay.stop();
         }
+        if let Some(ref decode_sem) = self.host_decode_semaphore {
+            decode_sem.close();
+        }
         if let Some(ref cache) = self.host_snapshot_cache {
             cache.clear();
         }
@@ -12134,6 +13062,305 @@ pub fn host_on_with_session(
     host_initialized(listener, site, name, doc, password, session_id, started_ms, |_| {})
 }
 
+fn dispatch_host_cmd(
+    cmd: Cmd,
+    roster: &Mutex<RoomRoster>,
+    dispatch_events: &EvtTx,
+    alive: &Arc<AtomicBool>,
+    host_dispatch: &net_cursor::HostDispatchQueue<Cmd>,
+    #[cfg(test)] block_exit_flush_for_dispatcher: &AtomicBool,
+) -> bool {
+    match cmd {
+        Cmd::Cells(ops) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            if !senders.is_empty() {
+                let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
+                shared_cell_frames_to_peers(&shared, &senders);
+            }
+        }
+        Cmd::SharedCells(ops) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            shared_cell_frames_to_peers(&ops, &senders);
+        }
+        Cmd::BroadcastMsg(msg) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            fanout_msg_to(&senders, &msg);
+        }
+        Cmd::GuestStructure(..)
+        | Cmd::GuestStructureLine(..)
+        | Cmd::GuestCellShiftRequest { .. }
+        | Cmd::GuestRoomTxRequest { .. }
+        | Cmd::GuestPivotSyncRequest { .. }
+        | Cmd::Sort(..)
+        | Cmd::MediaGet { .. }
+        | Cmd::MediaCancel { .. }
+        | Cmd::PumpUpdate => {
+            unreachable!("guest command on host")
+        }
+        Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
+        Cmd::Deliver(peers, change) => {
+            let send = |line: String| {
+                fanout_line_to(&peers, line);
+            };
+            match change {
+                RoomChange::Sort(batch) => {
+                    for peer in &peers {
+                        let _ = peer.send_frame(LiveFrame::Sort(batch.clone()));
+                    }
+                }
+                RoomChange::Correction(correction) => {
+                    for peer in &peers {
+                        let _ = peer.send_frame(LiveFrame::Correction(correction.clone()));
+                    }
+                }
+                RoomChange::Cells(ops) => {
+                    let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
+                    shared_cell_frames_to_peers(&shared, &peers);
+                }
+                RoomChange::SharedCells(ops) => {
+                    shared_cell_frames_to_peers(&ops, &peers);
+                }
+                RoomChange::PreEncodedLine(line) => {
+                    send(line);
+                }
+                RoomChange::RoomTxCommittedPreEncoded {
+                    site,
+                    id,
+                    phase,
+                    first_ts,
+                    seq,
+                    patch_json,
+                } => {
+                    send(cell_shift::encode_room_tx_committed_line(
+                        site,
+                        id,
+                        phase,
+                        first_ts,
+                        seq,
+                        &patch_json,
+                    ));
+                }
+                RoomChange::HostPivotSync {
+                    site,
+                    id,
+                    first_ts,
+                    seq,
+                    patch,
+                    #[cfg(test)]
+                    ser_counter,
+                } => match cell_shift::serialize_pivot_sync_bounded(&patch) {
+                    Ok(patch_json) => {
+                        #[cfg(test)]
+                        ser_counter.fetch_add(1, Ordering::AcqRel);
+                        send(cell_shift::encode_pivot_sync_committed_line(
+                            site,
+                            id,
+                            first_ts,
+                            seq,
+                            &patch_json,
+                        ));
+                    }
+                    Err(_) => {
+                        if let Ok(resync) = serde_json::to_string(&Msg::CellShiftResync) {
+                            send(resync);
+                        }
+                        let _ = dispatch_events
+                            .send(NetEvent::Error("透视表同步负载超出上限".into()));
+                    }
+                },
+                RoomChange::AxisStyleSpans {
+                    site,
+                    sheet,
+                    ts,
+                    patch,
+                } => {
+                    let (span_peers, legacy_peers): (Vec<_>, Vec<_>) = peers
+                        .iter()
+                        .cloned()
+                        .partition(LiveSender::supports_axis_spans);
+                    for (targets, axis_spans) in [(&span_peers, true), (&legacy_peers, false)] {
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        if !send_style_message(
+                            Msg::AxisStyleSpanOp {
+                                site,
+                                sheet,
+                                ts,
+                                patch: patch.clone(),
+                            },
+                            axis_spans,
+                            |line| {
+                                fanout_line_to(targets, line);
+                                true
+                            },
+                            || {},
+                        ) {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                    }
+                }
+                RoomChange::Message(msg) => match &msg {
+                    Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
+                        fanout_msg_to(&peers, &msg);
+                    }
+                    _ if is_peer_priority_control_msg(&msg) => {
+                        if let Ok(line) = serde_json::to_string(&msg) {
+                            fanout_priority_line_to(&peers, line);
+                        }
+                    }
+                    Msg::StylePaletteOp {
+                        site,
+                        sheet,
+                        ts,
+                        palette,
+                        items,
+                    } if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS => {
+                        let (palette_peers, plain_peers): (Vec<_>, Vec<_>) = peers
+                            .iter()
+                            .cloned()
+                            .partition(|p| p.palette_styles.load(Ordering::Acquire));
+                        let (compact_peers, legacy_peers): (Vec<_>, Vec<_>) = palette_peers
+                            .into_iter()
+                            .partition(LiveSender::is_compact_v3);
+                        if !plain_peers.is_empty()
+                            && !send_plain_palette_styles(
+                                *site,
+                                *sheet,
+                                *ts,
+                                palette,
+                                items,
+                                MAX_PLAIN_LINE,
+                                |line| {
+                                    fanout_line_to(&plain_peers, line);
+                                    true
+                                },
+                            )
+                        {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                        if !compact_peers.is_empty() {
+                            let mut raw = sheetcore::sync::encode_msg_compact(&msg);
+                            if raw.len() <= MAX_PLAIN_LINE {
+                                let any_lz4 = compact_peers.iter().any(LiveSender::uses_lz4);
+                                let any_deflate = compact_peers.iter().any(|p| !p.uses_lz4());
+                                let lz4_prep = any_lz4.then(|| {
+                                    let bytes = if any_deflate {
+                                        raw.clone()
+                                    } else {
+                                        std::mem::take(&mut raw)
+                                    };
+                                    sheetcore::wire::prepare_compact_payload_with_codec(
+                                        bytes,
+                                        sheetcore::wire::WireCompression::Lz4,
+                                    )
+                                });
+                                let deflate_prep = any_deflate.then(|| {
+                                    sheetcore::wire::prepare_compact_payload_with_codec(
+                                        raw,
+                                        sheetcore::wire::WireCompression::Deflate,
+                                    )
+                                });
+                                for p in &compact_peers {
+                                    let prep = if p.uses_lz4() {
+                                        lz4_prep.as_ref()
+                                    } else {
+                                        deflate_prep.as_ref()
+                                    };
+                                    if let Some(prep) = prep {
+                                        let _ = p.send_prepared(Arc::clone(prep));
+                                    }
+                                }
+                            } else {
+                                let send_c = |line: String| {
+                                    fanout_line_to(&compact_peers, line);
+                                    true
+                                };
+                                if !send_room_message(msg.clone(), MAX_PLAIN_LINE, send_c, || {}) {
+                                    let _ = dispatch_events
+                                        .send(NetEvent::Error("协作修改未能完整发送".into()));
+                                }
+                            }
+                        }
+                        if !legacy_peers.is_empty() {
+                            let send_l = |line: String| {
+                                fanout_line_to(&legacy_peers, line);
+                                true
+                            };
+                            if !send_room_message(msg, MAX_PLAIN_LINE, send_l, || {}) {
+                                let _ = dispatch_events
+                                    .send(NetEvent::Error("协作修改未能完整发送".into()));
+                            }
+                        }
+                    }
+                    _ => {
+                        if !send_room_message(
+                            msg,
+                            MAX_PLAIN_LINE,
+                            |line| {
+                                send(line);
+                                true
+                            },
+                            || {},
+                        ) {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                    }
+                },
+            }
+        }
+        Cmd::Broadcast(s) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            fanout_line_to(&senders, s);
+        }
+        Cmd::SendTo(target_site, s) => {
+            let target = roster
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sender_of(target_site);
+            if let Some(tx) = target {
+                let _ = tx.send(s);
+            }
+        }
+        Cmd::SendPrepared(target_site, prepared) => {
+            let target = roster
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sender_of(target_site);
+            if let Some(tx) = target {
+                let _ = tx.send_prepared(prepared);
+            }
+        }
+        Cmd::Flush(guard) => {
+            #[cfg(test)]
+            if block_exit_flush_for_dispatcher.load(Ordering::Acquire) {
+                let alive_wait = alive.clone();
+                std::thread::spawn(move || {
+                    while alive_wait.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(guard);
+                });
+                return true;
+            }
+            // Wait for any already-queued priority control commands to hand off before
+            // placing the Flush barrier onto per-peer queues (never deadlocks).
+            host_dispatch.wait_priority_idle();
+            // Deliver commands ahead of this marker have already handed
+            // their frames to these FIFO queues. Never wait on the dispatcher.
+            let peers = lock_unpoison(roster).all_senders();
+            for peer in peers {
+                let _ = peer.send_frame(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
+            }
+        }
+        Cmd::Stop => return false,
+    }
+    true
+}
+
 fn host_initialized(
     listener: TcpListener, site: u32, name: String, doc: String, password: String,
     session_id: String, started_ms: u64, initialize: impl FnOnce(&Net),
@@ -12168,10 +13395,16 @@ fn host_initialized(
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let host_dispatch = net_cursor::HostDispatchQueue::<Cmd>::new();
     let host_dispatch_for_self = host_dispatch.clone();
+    let global_outbound_budget = GlobalOutboundBudget::new(GLOBAL_OUTBOUND_HARD_BYTES);
     let host_snapshot_cache = net_snapshot_cache::HostSnapshotCache::new();
     let host_snapshot_cache_for_self = host_snapshot_cache.clone();
     let host_relay_queue = UpdateRelayQueue::new();
     let host_relay_queue_for_self = host_relay_queue.clone();
+    let host_decode_semaphore = DecodeByteSemaphore::new(
+        HOST_DECODE_SEMAPHORE_BYTES,
+        HOST_DECODE_SEMAPHORE_MIN_BYTES,
+    );
+    let host_decode_semaphore_for_self = host_decode_semaphore.clone();
     #[cfg(test)]
     let host_sort_reply_timeout_ms =
         Arc::new(AtomicU64::new(HOST_SORT_REPLY_TIMEOUT.as_millis() as u64));
@@ -12218,7 +13451,7 @@ fn host_initialized(
     #[cfg(test)]
     let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
 
-    // 命令桥接线程：零压缩零 I/O，仅按 FIFO 将 mpsc 批量命令送入 HostDispatchQueue 双通道队列
+    // 命令桥接线程：零压缩零 I/O，仅按 FIFO 将 mpsc 批量命令按估算字节权重送入 HostDispatchQueue 双通道队列
     {
         let bridge_dispatch = host_dispatch.clone();
         spawn_collecting_thread(move || {
@@ -12227,17 +13460,45 @@ fn host_initialized(
                     bridge_dispatch.stop();
                     return;
                 }
+                let weight = cmd_estimated_bytes(&cmd);
                 if is_priority_host_cmd(&cmd) {
-                    let _ = bridge_dispatch.push_priority(cmd);
+                    let _ = bridge_dispatch.push_priority_weighted(cmd, weight);
                 } else {
-                    let _ = bridge_dispatch.push_bulk(cmd);
+                    let _ = bridge_dispatch.push_bulk_weighted(cmd, weight);
                 }
             }
             bridge_dispatch.stop();
         });
     }
 
-    // 广播与定向单播分发（双车道：高优控制帧严格先于大批量压缩帧出队）
+    // F05: 独立高优控制分发线程——即便大批量分发线程正在压缩/序列化巨型批次，
+    // LockOk/LockDeny/LockRelease/拒绝回执仍立即出队并直入目标 peer 的优先控制槽，消除单线程队头阻塞。
+    {
+        let roster = roster.clone();
+        let dispatch_events = evt_tx.clone();
+        let alive = alive.clone();
+        let priority_rx = host_dispatch.clone();
+        #[cfg(test)]
+        let block_exit_flush_for_priority = block_exit_flush_for_test.clone();
+        spawn_collecting_thread(move || {
+            while let Some((cmd, _flight)) = priority_rx.recv_priority() {
+                if !alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                dispatch_host_cmd(
+                    cmd,
+                    &roster,
+                    &dispatch_events,
+                    &alive,
+                    &priority_rx,
+                    #[cfg(test)]
+                    &block_exit_flush_for_priority,
+                );
+            }
+        });
+    }
+
+    // 批量分发线程（严格 FIFO：单元格、样式、Watermark、SortCommitted 与 Flush 屏障）
     {
         let roster = roster.clone();
         let dispatch_events = evt_tx.clone();
@@ -12246,252 +13507,20 @@ fn host_initialized(
         #[cfg(test)]
         let block_exit_flush_for_dispatcher = block_exit_flush_for_test.clone();
         spawn_collecting_thread(move || {
-            while let Some(cmd) = dispatch_rx.recv_next() {
+            while let Some(cmd) = dispatch_rx.recv_bulk() {
                 if !alive.load(Ordering::SeqCst) {
                     break;
                 }
-                match cmd {
-                    Cmd::Cells(ops) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        if !senders.is_empty() {
-                            let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
-                            shared_cell_frames_to_peers(&shared, &senders);
-                        }
-                    }
-                    Cmd::SharedCells(ops) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        shared_cell_frames_to_peers(&ops, &senders);
-                    }
-                    Cmd::BroadcastMsg(msg) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        fanout_msg_to(&senders, &msg);
-                    }
-                    Cmd::GuestStructure(..)
-                    | Cmd::GuestStructureLine(..)
-                    | Cmd::GuestCellShiftRequest { .. }
-                    | Cmd::GuestRoomTxRequest { .. }
-                    | Cmd::GuestPivotSyncRequest { .. }
-                    | Cmd::Sort(..)
-                    | Cmd::MediaGet { .. }
-                    | Cmd::MediaCancel { .. }
-                    | Cmd::PumpUpdate => {
-                        unreachable!("guest command on host")
-                    }
-                    Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
-                    Cmd::Deliver(peers, change) => {
-                        let send = |line: String| {
-                            fanout_line_to(&peers, line);
-                        };
-                        match change {
-                            RoomChange::Sort(batch) => {
-                                for peer in &peers {
-                                    let _ = peer.send_frame(LiveFrame::Sort(batch.clone()));
-                                }
-                            }
-                            RoomChange::Correction(correction) => {
-                                for peer in &peers {
-                                    let _ = peer.send_frame(LiveFrame::Correction(correction.clone()));
-                                }
-                            }
-                            RoomChange::Cells(ops) => {
-                                let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
-                                shared_cell_frames_to_peers(&shared, &peers);
-                            }
-                            RoomChange::SharedCells(ops) => {
-                                shared_cell_frames_to_peers(&ops, &peers);
-                            }
-                            RoomChange::PreEncodedLine(line) => {
-                                send(line);
-                            }
-                            RoomChange::RoomTxCommittedPreEncoded {
-                                site,
-                                id,
-                                phase,
-                                first_ts,
-                                seq,
-                                patch_json,
-                            } => {
-                                send(cell_shift::encode_room_tx_committed_line(
-                                    site,
-                                    id,
-                                    phase,
-                                    first_ts,
-                                    seq,
-                                    &patch_json,
-                                ));
-                            }
-                            RoomChange::HostPivotSync {
-                                site,
-                                id,
-                                first_ts,
-                                seq,
-                                patch,
-                                #[cfg(test)]
-                                ser_counter,
-                            } => match cell_shift::serialize_pivot_sync_bounded(&patch) {
-                                Ok(patch_json) => {
-                                    #[cfg(test)]
-                                    ser_counter.fetch_add(1, Ordering::AcqRel);
-                                    send(cell_shift::encode_pivot_sync_committed_line(
-                                        site,
-                                        id,
-                                        first_ts,
-                                        seq,
-                                        &patch_json,
-                                    ));
-                                }
-                                Err(_) => {
-                                    if let Ok(resync) = serde_json::to_string(&Msg::CellShiftResync)
-                                    {
-                                        send(resync);
-                                    }
-                                    let _ = dispatch_events
-                                        .send(NetEvent::Error("透视表同步负载超出上限".into()));
-                                }
-                            },
-                            RoomChange::AxisStyleSpans {
-                                site,
-                                sheet,
-                                ts,
-                                patch,
-                            } => {
-                                let (span_peers, legacy_peers): (Vec<_>, Vec<_>) = peers
-                                    .iter()
-                                    .cloned()
-                                    .partition(LiveSender::supports_axis_spans);
-                                for (targets, axis_spans) in [(&span_peers, true), (&legacy_peers, false)] {
-                                    if targets.is_empty() {
-                                        continue;
-                                    }
-                                    if !send_style_message(
-                                        Msg::AxisStyleSpanOp { site, sheet, ts, patch: patch.clone() },
-                                        axis_spans,
-                                        |line| {
-                                            fanout_line_to(targets, line);
-                                            true
-                                        },
-                                        || {},
-                                    ) {
-                                        let _ = dispatch_events
-                                            .send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                }
-                            }
-                            RoomChange::Message(msg) => match &msg {
-                                Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
-                                    fanout_msg_to(&peers, &msg);
-                                }
-                                Msg::StylePaletteOp { site, sheet, ts, palette, items }
-                                    if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS =>
-                                {
-                                    let (palette_peers, plain_peers): (Vec<_>, Vec<_>) =
-                                        peers.iter().cloned().partition(|p| p.palette_styles.load(Ordering::Acquire));
-                                    let (compact_peers, legacy_peers): (Vec<_>, Vec<_>) =
-                                        palette_peers.into_iter().partition(LiveSender::is_compact_v3);
-                                    if !plain_peers.is_empty() && !send_plain_palette_styles(
-                                        *site, *sheet, *ts, palette, items, MAX_PLAIN_LINE,
-                                        |line| { fanout_line_to(&plain_peers, line); true },
-                                    ) {
-                                        let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                    if !compact_peers.is_empty() {
-                                        let mut raw = sheetcore::sync::encode_msg_compact(&msg);
-                                        if raw.len() <= MAX_PLAIN_LINE {
-                                            let any_lz4 =
-                                                compact_peers.iter().any(LiveSender::uses_lz4);
-                                            let any_deflate =
-                                                compact_peers.iter().any(|p| !p.uses_lz4());
-                                            let lz4_prep = any_lz4.then(|| {
-                                                let bytes = if any_deflate {
-                                                    raw.clone()
-                                                } else {
-                                                    std::mem::take(&mut raw)
-                                                };
-                                                sheetcore::wire::prepare_compact_payload_with_codec(
-                                                    bytes,
-                                                    sheetcore::wire::WireCompression::Lz4,
-                                                )
-                                            });
-                                            let deflate_prep = any_deflate.then(|| {
-                                                sheetcore::wire::prepare_compact_payload_with_codec(
-                                                    raw,
-                                                    sheetcore::wire::WireCompression::Deflate,
-                                                )
-                                            });
-                                            for p in &compact_peers {
-                                                let prep = if p.uses_lz4() {
-                                                    lz4_prep.as_ref()
-                                                } else {
-                                                    deflate_prep.as_ref()
-                                                };
-                                                if let Some(prep) = prep {
-                                                    let _ = p.send_prepared(Arc::clone(prep));
-                                                }
-                                            }
-                                        } else {
-                                            let send_c = |line: String| {
-                                                fanout_line_to(&compact_peers, line);
-                                                true
-                                            };
-                                            if !send_room_message(msg.clone(), MAX_PLAIN_LINE, send_c, || {}) {
-                                                let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                            }
-                                        }
-                                    }
-                                    if !legacy_peers.is_empty() {
-                                        let send_l = |line: String| {
-                                            fanout_line_to(&legacy_peers, line);
-                                            true
-                                        };
-                                        if !send_room_message(msg, MAX_PLAIN_LINE, send_l, || {}) {
-                                            let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    if !send_room_message(msg, MAX_PLAIN_LINE, |line| { send(line); true }, || {}) {
-                                        let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                }
-                            },
-                        }
-                    }
-                    Cmd::Broadcast(s) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        fanout_line_to(&senders, s);
-                    }
-                    Cmd::SendTo(target_site, s) => {
-                        let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
-                        if let Some(tx) = target {
-                            let _ = tx.send(s);
-                        }
-                    }
-                    Cmd::SendPrepared(target_site, prepared) => {
-                        let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
-                        if let Some(tx) = target {
-                            let _ = tx.send_prepared(prepared);
-                        }
-                    }
-                    Cmd::Flush(guard) => {
-                        #[cfg(test)]
-                        if block_exit_flush_for_dispatcher.load(Ordering::Acquire) {
-                            let alive_wait = alive.clone();
-                            std::thread::spawn(move || {
-                                while alive_wait.load(Ordering::Acquire) {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                                drop(guard);
-                            });
-                            continue;
-                        }
-                        // Deliver commands ahead of this marker have already handed
-                        // their frames to these FIFO queues. Never wait on the dispatcher.
-                        let peers = lock_unpoison(&roster).all_senders();
-                        for peer in peers {
-                            let _ = peer.send_frame(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
-                        }
-                    }
-                    Cmd::Stop => break,
+                if !dispatch_host_cmd(
+                    cmd,
+                    &roster,
+                    &dispatch_events,
+                    &alive,
+                    &dispatch_rx,
+                    #[cfg(test)]
+                    &block_exit_flush_for_dispatcher,
+                ) {
+                    break;
                 }
             }
         });
@@ -12671,8 +13700,10 @@ fn host_initialized(
         let before_sort_commit = before_sort_commit.clone();
         let cmd = cmd_tx.clone();
         let host_dispatch_outer = host_dispatch.clone();
+        let global_outbound_budget_outer = global_outbound_budget.clone();
         let snapshot_cache_outer = host_snapshot_cache.clone();
         let relay_queue_outer = host_relay_queue.clone();
+        let decode_semaphore_outer = host_decode_semaphore.clone();
         #[cfg(test)]
         let host_sort_reply_timeout_outer = host_sort_reply_timeout_ms.clone();
         let roster = roster.clone();
@@ -12770,8 +13801,10 @@ fn host_initialized(
                 let before_sort_commit = before_sort_commit.clone();
                 let cmd = cmd.clone();
                 let host_dispatch = host_dispatch_outer.clone();
+                let global_outbound_budget = global_outbound_budget_outer.clone();
                 let snapshot_cache = snapshot_cache_outer.clone();
                 let relay_queue = relay_queue_outer.clone();
+                let decode_semaphore = decode_semaphore_outer.clone();
                 #[cfg(test)]
                 let host_sort_reply_timeout_ms = host_sort_reply_timeout_outer.clone();
                 let host_baseline = host_baseline_outer.clone();
@@ -12835,12 +13868,13 @@ fn host_initialized(
                     let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
                     let output = Arc::new(Mutex::new(HostOutput::new(write_half, sess.fork_sender())));
                     let reader = BufReader::with_capacity(64 * 1024, &*stream);
-                    let live_queue = PeerLiveQueue::new(
+                    let live_queue = PeerLiveQueue::new_with_budget(
                         LIVE_FRAME_CHANNEL_CAP,
                         LIVE_FRAME_HARD_CAP,
                         LIVE_FRAME_HARD_BYTES,
                         LIVE_WRITE_STALL_TIMEOUT,
                         true,
+                        Some(global_outbound_budget.clone()),
                     );
                     let _live_queue_guard = PeerLiveQueueCloseGuard(live_queue.clone());
                     let rx_queue = live_queue.clone();
@@ -12850,6 +13884,7 @@ fn host_initialized(
                         peer_compact_flag.clone(),
                         Some(Arc::clone(&stream)),
                     );
+                    let _global_budget_peer = global_outbound_budget.register_peer(&tx);
                     let (ack_tx, ack_rx) = channel::<(u64,SortResponse)>();
                     let can_sort = Arc::new(AtomicBool::new(false));
                     let write_sort = can_sort.clone();
@@ -12898,6 +13933,11 @@ fn host_initialized(
                         while let Some(item) = pending_intro.take() {
                             let next = intro_rx.try_recv().ok();
                             let flush_now = next.is_none();
+                            let intro_bytes = match &item {
+                                IntroFrame::Line(s) => s.len().saturating_add(64),
+                                IntroFrame::Prepared(p) => p.payload_len().saturating_add(64),
+                                IntroFrame::Compact(raw) => raw.len().saturating_add(64),
+                            };
                             let ok = match item {
                                 IntroFrame::Line(s) => send_line_opt(s, flush_now),
                                 IntroFrame::Prepared(prepared) => {
@@ -12913,7 +13953,7 @@ fn host_initialized(
                                 intro_ok = false;
                                 break;
                             }
-                            rx_queue.note_write_progress();
+                            rx_queue.note_write_progress_bytes(intro_bytes);
                             pending_intro = next.or_else(|| intro_rx.recv().ok());
                         }
                         rx_queue.finish_intro();
@@ -12928,12 +13968,13 @@ fn host_initialized(
                         let mut cursor_batch: Vec<Arc<sheetcore::wire::PreparedPayload>> = Vec::new();
                         let drain_cursors = |batch: &mut Vec<Arc<sheetcore::wire::PreparedPayload>>,
                                              flush_end: bool|
-                         -> bool {
+                         -> Option<usize> {
                             batch.clear();
                             writer_cursor_mailbox.drain(batch);
                             if batch.is_empty() {
-                                return true;
+                                return Some(0);
                             }
+                            let mut total_bytes = 0usize;
                             let last_idx = batch.len() - 1;
                             let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                             for (idx, payload) in batch.iter().enumerate() {
@@ -12941,10 +13982,11 @@ fn host_initialized(
                                     .write_prepared_opt(payload, flush_end && idx == last_idx)
                                     .is_err()
                                 {
-                                    return false;
+                                    return None;
                                 }
+                                total_bytes = total_bytes.saturating_add(payload.payload_len());
                             }
-                            true
+                            Some(total_bytes)
                         };
 
                         if intro_ok {
@@ -12957,6 +13999,12 @@ fn host_initialized(
                                     let flush_now = peek.is_none()
                                         && writer_cursor_mailbox.is_empty()
                                         && low_prio_q.0.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
+                                    let frame_bytes = match &frame {
+                                        LiveFrame::Flush(_)
+                                        | LiveFrame::PumpCursors
+                                        | LiveFrame::PumpUpdate => 0,
+                                        other => live_frame_estimated_bytes(other),
+                                    };
                                     let ok = match frame {
                                         LiveFrame::Line(line) => send_line_opt(line, flush_now),
                                         LiveFrame::Compact(raw) => {
@@ -13091,7 +14139,7 @@ fn host_initialized(
                                                     .unwrap_or_else(|e| e.into_inner())
                                                     .0
                                                     .is_empty();
-                                            drain_cursors(&mut cursor_batch, flush_cursors)
+                                            drain_cursors(&mut cursor_batch, flush_cursors).is_some()
                                         }
                                         LiveFrame::PumpUpdate => true,
                                     };
@@ -13099,7 +14147,7 @@ fn host_initialized(
                                         batch_ok = false;
                                         break;
                                     }
-                                    rx_queue.note_write_progress();
+                                    rx_queue.note_write_progress_bytes(frame_bytes);
                                     cur = peek;
                                 }
                                 if !batch_ok {
@@ -13112,10 +14160,12 @@ fn host_initialized(
                                         .unwrap_or_else(|e| e.into_inner())
                                         .0
                                         .is_empty();
-                                    if !drain_cursors(&mut cursor_batch, flush_cursors) {
+                                    let Some(cursor_bytes) =
+                                        drain_cursors(&mut cursor_batch, flush_cursors)
+                                    else {
                                         break;
-                                    }
-                                    rx_queue.note_write_progress();
+                                    };
+                                    rx_queue.note_write_progress_bytes(cursor_bytes);
                                 }
                                 // 高优通道已排空：穿插发送低优 P2P 更新分片，每发 1 片立即检查是否有新实时协作帧到达
                                 let mut slice_ok = true;
@@ -13138,6 +14188,7 @@ fn host_initialized(
                                         let _ = write_out.lock().unwrap_or_else(|e| e.into_inner()).writer.flush();
                                         break;
                                     };
+                                    let slice_bytes = slice.payload_len();
                                     let ok = {
                                         let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                                         out.write_prepared_opt(&slice, queue_empty).is_ok()
@@ -13146,7 +14197,7 @@ fn host_initialized(
                                         slice_ok = false;
                                         break;
                                     }
-                                    rx_queue.note_write_progress();
+                                    rx_queue.note_write_progress_bytes(slice_bytes);
                                     if queue_empty {
                                         break;
                                     }
@@ -13216,40 +14267,71 @@ fn host_initialized(
                     };
                     let mut fallback: Option<SortBatch> = None;
                     let mut hello_site: Option<u32> = None;
+                    let mut peer_binary_v3 = false;
                     let mut hello_conn_id: u64 = 0;
                     let mut saw_bye = false;
                     let mut reader = reader;
                     loop {
-                        let allow_binary = hello_site.is_some();
-                        let frame = if allow_binary {
-                            read_wire_frame(&mut reader, MAX_LINE, true)
+                        let frame = if hello_site.is_some() {
+                            read_wire_frame_with_mode(
+                                &mut reader,
+                                MAX_LINE,
+                                !peer_binary_v3,
+                                peer_binary_v3,
+                            )
                         } else {
                             let mut timed = crate::read_deadline::DeadlineReader::new(&mut reader, preauth_deadline);
-                            read_wire_frame(&mut timed, MAX_PREAUTH_LINE, false)
+                            read_wire_frame_with_mode(&mut timed, MAX_PREAUTH_LINE, true, false)
                         };
                         let Ok(Some(frame)) = frame else { break };
+                        let Some(decode_permit) = decode_semaphore
+                            .acquire(wire_frame_decode_budget_bytes(&frame), &alive_conn)
+                        else {
+                            break;
+                        };
                         let mut raw_json_line: Option<String> = None;
                         let decoded_msg: Option<Msg> = match frame {
-                            WireFrame::Text(line) => match sess.open(&line) {
-                                Some(plain) => {
-                                    let parsed = serde_json::from_str::<Msg>(&plain).ok();
-                                    raw_json_line = Some(plain);
-                                    parsed
-                                }
-                                None => {
-                                    if hello_site.is_none() {
-                                        let deny = serde_json::to_string(&Msg::Denied {
-                                            reason: "口令不正确或客户端不支持加密协作".into(),
-                                        }).unwrap();
-                                        let _ = tx.send(format!("{CTRL_RAW_LINE_PREFIX}{deny}"));
+                            WireFrame::Text(line) => {
+                                let opened = sess.open(&line);
+                                drop(line);
+                                match opened {
+                                    Some(plain) => {
+                                        let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                            plain.as_bytes(),
+                                        );
+                                        if matches!(
+                                            parsed,
+                                            Some(Msg::UpdateSlice { ref raw_data, .. })
+                                                if raw_data.is_empty()
+                                        ) {
+                                            raw_json_line = Some(plain);
+                                        }
+                                        parsed
                                     }
-                                    break;
+                                    None => {
+                                        if hello_site.is_none() {
+                                            let deny = serde_json::to_string(&Msg::Denied {
+                                                reason: "口令不正确或客户端不支持加密协作".into(),
+                                            })
+                                            .unwrap();
+                                            let _ = tx.send(format!("{CTRL_RAW_LINE_PREFIX}{deny}"));
+                                        }
+                                        break;
+                                    }
                                 }
-                            },
+                            }
                             WireFrame::Binary(body) => match sess.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    let parsed = serde_json::from_str::<Msg>(&plain).ok();
-                                    raw_json_line = Some(plain);
+                                    let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                        plain.as_bytes(),
+                                    );
+                                    if matches!(
+                                        parsed,
+                                        Some(Msg::UpdateSlice { ref raw_data, .. })
+                                            if raw_data.is_empty()
+                                    ) {
+                                        raw_json_line = Some(plain);
+                                    }
                                     parsed
                                 }
                                 Some(sheetcore::wire::DecodedWireFrame::Compact(bytes)) => {
@@ -13270,6 +14352,7 @@ fn host_initialized(
                                                 false,
                                             );
                                             let relay_target = target_tx.clone();
+                                            drop(decode_permit);
                                             let _ = relay_queue.try_relay_with(
                                                 to_s,
                                                 payload,
@@ -13289,6 +14372,7 @@ fn host_initialized(
                                 None => break,
                             },
                         };
+                        drop(decode_permit);
                         let Some(msg) = decoded_msg else { continue };
                         // 坐标、数量、时间戳越界的报文整条丢弃，不进宿主状态、不转发
                         if !msg.is_within_limits() {
@@ -13306,6 +14390,18 @@ fn host_initialized(
                             let denial = Msg::Denied { reason: reason.into() };
                             let _ = tx.send(serde_json::to_string(&denial).unwrap());
                             break;
+                        }
+                        // F05: pre-`room_order` reader backpressure for bulk writes when the host
+                        // dispatch queue exceeds the high-water byte budget (NEVER held under room_order).
+                        if hello_site.is_some() && is_bulk_write_inbound_msg(&msg) {
+                            let _ = host_dispatch.wait_for_bulk_budget(
+                                HOST_DISPATCH_BACKPRESSURE_HIGH_BYTES,
+                                HOST_DISPATCH_BACKPRESSURE_LOW_BYTES,
+                                HOST_DISPATCH_BACKPRESSURE_MAX_WAIT,
+                            );
+                            if !alive_conn.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
                         match msg {
                             Msg::Hello {
@@ -13387,6 +14483,7 @@ fn host_initialized(
                                     compact_v3,
                                 );
                                 can_sort.store(caps.sort_permutation, Ordering::Release);
+                                peer_binary_v3 = caps.binary_v3;
                                 let use_compact_v3 = caps.uses_compact_v3();
                                 let use_lz4 = caps.supports_lz4_v3();
                                 let use_compact_v8 = caps.supports_compact_perf_v8();
@@ -13711,7 +14808,7 @@ fn host_initialized(
                                                 rev: wm_snapshot.axis_styles_rev,
                                                 profile: snapshot_profile,
                                             };
-                                            if !snapshot_cache.stream_or_build(
+                                            if !snapshot_cache.stream_or_build_with_try_leader(
                                                 axis_key,
                                                 |emit| {
                                                     let sheets =
@@ -13723,6 +14820,7 @@ fn host_initialized(
                                                         emit,
                                                     );
                                                 },
+                                                |chunk| try_send_intro_prepared(&tx, chunk),
                                                 |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                             ) {
                                                 break;
@@ -14015,7 +15113,7 @@ fn host_initialized(
                                         rev: wm_snapshot.styles_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         styles_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_styles_chunks(
@@ -14025,6 +15123,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
@@ -14035,7 +15134,7 @@ fn host_initialized(
                                         rev: wm_snapshot.merges_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         merges_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_merges_chunks(
@@ -14044,6 +15143,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
@@ -14062,7 +15162,7 @@ fn host_initialized(
                                         rev: wm_snapshot.cells_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         cells_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_cells_chunks(
@@ -14073,6 +15173,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
@@ -14706,6 +15807,14 @@ fn host_initialized(
                                 if site != conn_site {
                                     continue;
                                 }
+                                // F12: sort/dedup the batch and copy the large event payload
+                                // before taking `room_order` (a member may send up to
+                                // MAX_BATCH_ITEMS entries).
+                                let presorted = (items.len() > 64).then(|| {
+                                    sorted_last_wins_palette_entries(sheet, &items, palette.len())
+                                });
+                                let mut large_event = (items.len() > STYLE_PALETTE_EVENT_THRESHOLD)
+                                    .then(|| (palette.clone(), items.clone()));
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 expire_and_broadcast();
                                 let conflict = {
@@ -14754,21 +15863,32 @@ fn host_initialized(
                                     continue;
                                 }
                                 // 直接按调色板写入宿主共享样式并原样透传 `StylePaletteOp`，彻底消除 decode -> re-encode 与逐格哈希！
-                                update_host_palette_styles(&styles, &delta_styles, sheet, &palette, &items);
-                                let seq = host_watermark
-                                    .lock()
-                                    .unwrap()
-                                    .record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)));
+                                update_host_palette_styles_presorted(
+                                    &styles,
+                                    &delta_styles,
+                                    sheet,
+                                    &palette,
+                                    &items,
+                                    presorted.as_deref(),
+                                );
+                                let seq = {
+                                    let mut wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref entries) = presorted {
+                                        wm.record_style_entries_presorted(entries)
+                                    } else {
+                                        wm.record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)))
+                                    }
+                                };
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
-                                let net_ev = if items.len() > STYLE_PALETTE_EVENT_THRESHOLD {
+                                let net_ev = if let Some((ev_palette, ev_items)) = large_event.take() {
                                     // Preserve compact palette representation for large batches:
                                     // eliminates 200k per-cell `CellStyle::clone()` under `room_order`.
                                     NetEvent::StylePalette {
                                         site: conn_site,
                                         sheet,
-                                        palette: palette.clone(),
-                                        items: items.clone(),
+                                        palette: ev_palette,
+                                        items: ev_items,
                                         snapshot: false,
                                     }
                                 } else {
@@ -14805,6 +15925,10 @@ fn host_initialized(
                                 // 调色板哈希与去重移出全局 room_order 锁，避免大批量样式重编码阻塞房间仲裁
                                 let pre_encoded_palette = (items.len() > 1)
                                     .then(|| sheetcore::sync::encode_style_palette(&items));
+                                let pre_sorted_palette = pre_encoded_palette.as_ref().and_then(|(pal, enc)| {
+                                    (enc.len() > 64)
+                                        .then(|| sorted_last_wins_palette_entries(sheet, enc, pal.len()))
+                                });
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 expire_and_broadcast();
                                 let conflict = {
@@ -14854,8 +15978,26 @@ fn host_initialized(
                                     let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
                                     continue;
                                 }
-                                update_host_styles(&styles, &delta_styles, sheet, &items);
-                                let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_styles(sheet, &items);
+                                if let Some((ref palette, ref encoded)) = pre_encoded_palette {
+                                    update_host_palette_styles_presorted(
+                                        &styles,
+                                        &delta_styles,
+                                        sheet,
+                                        palette,
+                                        encoded,
+                                        pre_sorted_palette.as_deref(),
+                                    );
+                                } else {
+                                    update_host_styles(&styles, &delta_styles, sheet, &items);
+                                }
+                                let seq = {
+                                    let mut wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref entries) = pre_sorted_palette {
+                                        wm.record_style_entries_presorted(entries)
+                                    } else {
+                                        wm.record_styles(sheet, &items)
+                                    }
+                                };
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
                                 let fwd_msg = if let Some((palette, encoded)) = pre_encoded_palette {
@@ -15777,6 +16919,7 @@ fn host_initialized(
         host_watermark: Some(host_watermark_for_self),
         host_snapshot_cache: Some(host_snapshot_cache_for_self),
         host_relay_queue: Some(host_relay_queue_for_self),
+        host_decode_semaphore: Some(host_decode_semaphore_for_self),
         host_max_clock: Some(host_max_clock_for_self),
         host_wake_addr: Some(host_wake_addr),
         state: Some(state),
@@ -17007,6 +18150,7 @@ fn join_session(
                 let mut denied = false;
                 let mut host_closing: Option<(u32, String)> = None;
                 let mut got_welcome = false;
+                let mut negotiated_binary_v3 = false;
                 let mut axis_spans = false;
                 let mut in_initial_snapshot = false;
                 // 同一笔操作可能拆成多帧。收到实际水位时再按序号差值保护本机待确认的操作。
@@ -17050,15 +18194,23 @@ fn join_session(
                 let mut active_vote: Weak<Mutex<Option<Sender<bool>>>> = Weak::new();
                 let mut reader = reader;
                 loop {
-                    let allow_binary = got_welcome && recv_sess.is_some();
-                    let Ok(Some(frame)) = read_wire_frame(&mut reader, MAX_LINE, allow_binary) else { break };
+                    let allow_binary = got_welcome && recv_sess.is_some() && negotiated_binary_v3;
+                    let allow_text = !negotiated_binary_v3;
+                    let Ok(Some(frame)) = read_wire_frame_with_mode(
+                        &mut reader,
+                        MAX_LINE,
+                        allow_text,
+                        allow_binary,
+                    ) else {
+                        break;
+                    };
                     let mut plaintext_denied = false;
                     let msg: Option<Msg> = match frame {
                         WireFrame::Binary(body) => {
                             let Some(se) = recv_sess.as_mut() else { break };
                             match se.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    serde_json::from_str::<Msg>(&plain).ok()
+                                    sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
                                 }
                                 Some(sheetcore::wire::DecodedWireFrame::Compact(bytes)) => {
                                     sheetcore::sync::decode_msg_compact(&bytes)
@@ -17068,10 +18220,14 @@ fn join_session(
                         }
                         WireFrame::Text(line) => {
                             if let Some(se) = recv_sess.as_mut() {
-                                match se.open(&line) {
-                                    Some(plain) => serde_json::from_str::<Msg>(&plain).ok(),
-                                    None => match serde_json::from_str::<Msg>(&line) {
-                                        Ok(msg @ Msg::Denied { .. }) if !got_welcome => {
+                                let opened = se.open(&line);
+                                match opened {
+                                    Some(plain) => {
+                                        drop(line);
+                                        sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
+                                    }
+                                    None => match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                        Some(msg @ Msg::Denied { .. }) if !got_welcome => {
                                             plaintext_denied = true;
                                             Some(msg)
                                         }
@@ -17079,8 +18235,8 @@ fn join_session(
                                     },
                                 }
                             } else {
-                                match serde_json::from_str::<Msg>(&line) {
-                                    Ok(msg @ (Msg::ChallengeSalt { .. } | Msg::Challenge { .. })) => Some(msg),
+                                match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                    Some(msg @ (Msg::ChallengeSalt { .. } | Msg::Challenge { .. })) => Some(msg),
                                     _ => break,
                                 }
                             }
@@ -17412,6 +18568,7 @@ fn join_session(
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
                                 upgrade_notice.clone();
                             got_welcome = true;
+                            negotiated_binary_v3 = caps.binary_v3;
                             in_initial_snapshot = true;
                             pending_snap_ops.clear();
                             snapshot_pal_styles.clear();
@@ -18371,6 +19528,7 @@ fn join_session(
         host_watermark: None,
         host_snapshot_cache: None,
         host_relay_queue: None,
+        host_decode_semaphore: None,
         host_max_clock: None,
         host_wake_addr: None,
         state: None,
@@ -20264,7 +21422,7 @@ mod integrity_tests {
         assert!(wm.op_seqs.get(&(0, 10, 0)).is_some());
     }
 
-    fn raw_client_handshake(
+    pub(super) fn raw_client_handshake(
         port: u16,
         site: u32,
         name: &str,
@@ -20334,7 +21492,7 @@ mod integrity_tests {
         (w, reader, sess, welcome_msg)
     }
 
-    fn read_decoded_frame(
+    pub(super) fn read_decoded_frame(
         reader: &mut BufReader<TcpStream>,
         sess: &mut sheetcore::wire::Session,
         allow_binary: bool,
@@ -26267,5 +27425,435 @@ mod perf_regression_tests {
         guest_peer.cells.set_baseline(BaselineBook::from_workbook_at(1, &wb, 505));
         assert!(!guest_peer.apply(stale_wire), "reconnected peer must reject stale ts=400 < base_ts=505");
         assert_eq!(guest_peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(100.0));
+    }
+
+    #[test]
+    fn f06_f12_batch_watermark_and_palette_insert_many_dedup_and_last_wins_parity() {
+        // 1. `record_ops_with_overlay` & `record_style_coords` batch insert_many must dedup
+        //    duplicate coordinates in op_log/style_log identically to per-key insert_cow.
+        let mut wm = HostWatermark::default();
+        let mut ops: Vec<Op> = Vec::new();
+        for r in (0..120u32).rev() {
+            ops.push(Op {
+                sheet: 0,
+                row: r % 80, // intentional duplicates + unsorted
+                col: 1,
+                value: ValueWire::Number(f64::from(r)),
+                formula: None,
+                ts: u64::from(r) + 1,
+                site: 1,
+            });
+        }
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let op_seq = wm.record_ops_with_overlay(ops.iter(), false);
+        assert_eq!(
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()),
+            1,
+            "large record_ops_with_overlay batch must take sorted insert_many path"
+        );
+        let logged_ops: Vec<(u64, SeqKey)> = wm.op_log.since(0).collect();
+        assert_eq!(logged_ops.len(), 80, "op_log must contain each distinct coord exactly once");
+        for r in 0..80u32 {
+            assert_eq!(wm.op_seqs.get(&(0, r, 1)), Some(&op_seq));
+        }
+
+        // 2. Non-ExactSizeIterator (`filter`) > 64 entries must also take batch insert_many.
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let style_seq = wm.record_style_coords(
+            0,
+            (0..200u32).filter(|r| r % 2 == 0).map(|r| (r % 140, 2)),
+        );
+        assert_eq!(
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()),
+            1,
+            "filtered >64 style batch must still use sorted insert_many path"
+        );
+        let logged_styles: Vec<(u64, SeqKey)> = wm.style_log.since(0).collect();
+        assert_eq!(logged_styles.len(), 70);
+        assert_eq!(wm.style_seqs.get(&(0, 0, 2)), Some(&style_seq));
+
+        // 3. `update_host_palette_styles_presorted` keeps the LAST style on duplicate coords.
+        let mut s_first = sheetcore::style::CellStyle::default();
+        s_first.bold = true;
+        let mut s_last = sheetcore::style::CellStyle::default();
+        s_last.italic = true;
+        let palette = vec![s_first.clone(), s_last.clone()];
+        let mut items: Vec<(u32, u32, u16)> = (0..100u32).rev().map(|r| (r, 0, 0u16)).collect();
+        // Append later duplicate for row 5 with palette index 1 -> must win!
+        items.push((5, 0, 1u16));
+        let presorted = sorted_last_wins_palette_entries(0, &items, palette.len());
+        assert_eq!(presorted.len(), 100);
+        let state: SharedStyles = Default::default();
+        let delta: SharedStyles = Default::default();
+        update_host_palette_styles_presorted(
+            &state,
+            &delta,
+            0,
+            &palette,
+            &items,
+            Some(&presorted),
+        );
+        let state_g = state.lock().unwrap();
+        let delta_g = delta.lock().unwrap();
+        assert_eq!(state_g.get(&(0, 5, 0)).map(|s| s.as_ref()), Some(&s_last));
+        assert_eq!(delta_g.get(&(0, 5, 0)).map(|s| s.as_ref()), Some(&s_last));
+        assert_eq!(state_g.get(&(0, 6, 0)).map(|s| s.as_ref()), Some(&s_first));
+
+        // 4. `record_style_entries_presorted` uses batch insert_many without re-sorting.
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let pre_seq = wm.record_style_entries_presorted(&presorted);
+        assert_eq!(RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()), 1);
+        assert_eq!(wm.style_seqs.get(&(0, 5, 0)), Some(&pre_seq));
+    }
+
+    #[test]
+    fn f05_peer_live_queue_priority_slot_preempts_queued_bulk_without_moving_watermark() {
+        let q = PeerLiveQueue::new(4, 32, 1024 * 1024, Duration::from_secs(10), false);
+        assert!(q.try_push(LiveFrame::Line("bulk-cells-1".into())).is_ok());
+        assert!(q.try_push(LiveFrame::Line("bulk-watermark-1".into())).is_ok());
+        assert!(q.try_push_priority(LiveFrame::Line("ctrl-lock-ok".into())).is_ok());
+        assert!(q.try_push_priority(LiveFrame::Line("ctrl-lock-deny".into())).is_ok());
+
+        let pop_line = |q: &PeerLiveQueue| -> String {
+            match q.try_recv().expect("queued frame") {
+                LiveFrame::Line(s) => s,
+                _ => panic!("expected LiveFrame::Line"),
+            }
+        };
+        // Control frames drain first in strict FIFO, followed by bulk cells then Watermark in strict FIFO.
+        assert_eq!(pop_line(&q), "ctrl-lock-ok");
+        assert_eq!(pop_line(&q), "ctrl-lock-deny");
+        assert_eq!(pop_line(&q), "bulk-cells-1");
+        assert_eq!(pop_line(&q), "bulk-watermark-1");
+
+        // Verify Watermark / Flush / WriteDeny are NEVER routed to PeerLiveQueue.priority,
+        // while LockOk / LockDeny / LockRelease ARE.
+        assert!(is_peer_priority_control_msg(&Msg::LockOk {
+            site: 2,
+            name: "G".into(),
+            sheet: 0,
+            row: 0,
+            col: 0,
+        }));
+        assert!(is_peer_priority_control_msg(&Msg::LockDeny {
+            site: 2,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            holder: 1,
+            holder_name: "H".into(),
+        }));
+        assert!(!is_peer_priority_control_msg(&Msg::Watermark {
+            seq: 1,
+            structure_revision: 0,
+            ack_site: 0,
+            ack_ts: 0,
+        }));
+        assert!(!is_peer_priority_control_msg(&Msg::SortCommitted { first_ts: 1 }));
+        assert!(!is_priority_host_cmd(&Cmd::Deliver(
+            Vec::new(),
+            RoomChange::Message(Msg::Watermark {
+                seq: 1,
+                structure_revision: 0,
+                ack_site: 0,
+                ack_ts: 0,
+            }),
+        )));
+    }
+
+    #[test]
+    fn f31_global_outbound_budget_counts_shared_arc_once_and_evicts_slowest_peer() {
+        // 1. 20 healthy peers sharing the same Arc<PreparedPayload> count its bytes ONCE,
+        //    never multiplying by peer count and never falsely evicting healthy peers.
+        let shared = sheetcore::wire::prepare_payload(&"x".repeat(12 * 1024), false);
+        let expected_once = shared.payload_len() + 64;
+        let budget = GlobalOutboundBudget::new(expected_once + 4096);
+        let mut peers = Vec::new();
+        let mut guards = Vec::new();
+        for _ in 0..20 {
+            let q = PeerLiveQueue::new_with_budget(
+                4,
+                32,
+                1024 * 1024,
+                Duration::from_secs(10),
+                false,
+                Some(budget.clone()),
+            );
+            let (sender, _lp) = LiveSender::new(q, Arc::new(AtomicBool::new(true)));
+            guards.push(budget.register_peer(&sender));
+            assert!(sender.send_prepared(Arc::clone(&shared)).is_ok());
+            peers.push(sender);
+        }
+        assert_eq!(
+            budget.total_unique_bytes(),
+            expected_once,
+            "shared Arc<PreparedPayload> across 20 peers must be accounted ONCE"
+        );
+        assert!(
+            peers.iter().all(|p| !p.overflowed.load(Ordering::Acquire)),
+            "no healthy peer may be evicted when unique bytes stay within budget"
+        );
+        // Draining 19 peers keeps the unique bytes until the last peer drains it.
+        for p in &peers[..19] {
+            assert!(p.queue.try_recv().is_some());
+        }
+        assert_eq!(budget.total_unique_bytes(), expected_once);
+        assert!(peers[19].queue.try_recv().is_some());
+        assert_eq!(budget.total_unique_bytes(), 0);
+        drop(guards);
+        drop(peers);
+
+        // 2. When distinct stalled windows exceed the global budget, evict ONLY the
+        //    most-backlogged / oldest peer while keeping the fast peer alive.
+        let p_slow_1 = sheetcore::wire::prepare_payload(&"A".repeat(10 * 1024), false);
+        let p_slow_2 = sheetcore::wire::prepare_payload(&"B".repeat(10 * 1024), false);
+        let p_fast = sheetcore::wire::prepare_payload(&"C".repeat(10 * 1024), false);
+        let unit = p_slow_1.payload_len() + 64;
+        let budget2 = GlobalOutboundBudget::new(unit * 2 + 512);
+
+        let q_slow = PeerLiveQueue::new_with_budget(
+            4,
+            32,
+            1024 * 1024,
+            Duration::from_secs(10),
+            false,
+            Some(budget2.clone()),
+        );
+        let (slow_peer, _lp1) = LiveSender::new(q_slow, Arc::new(AtomicBool::new(true)));
+        let _g_slow = budget2.register_peer(&slow_peer);
+
+        let q_fast = PeerLiveQueue::new_with_budget(
+            4,
+            32,
+            1024 * 1024,
+            Duration::from_secs(10),
+            false,
+            Some(budget2.clone()),
+        );
+        let (fast_peer, _lp2) = LiveSender::new(q_fast, Arc::new(AtomicBool::new(true)));
+        let _g_fast = budget2.register_peer(&fast_peer);
+
+        assert!(slow_peer.send_prepared(p_slow_1).is_ok());
+        assert!(slow_peer.send_prepared(p_slow_2).is_ok());
+        std::thread::sleep(Duration::from_millis(15));
+        // Pushing to fast_peer trips the 2-unit global budget; slow_peer (2 units, older)
+        // must be evicted while fast_peer (1 unit, newer) succeeds and stays connected.
+        assert!(
+            fast_peer.send_prepared(p_fast).is_ok(),
+            "healthy fast peer must survive global budget eviction of slow peer"
+        );
+        assert!(
+            slow_peer.overflowed.load(Ordering::Acquire) && slow_peer.queue.is_closed(),
+            "slowest / most-backlogged peer must be evicted first"
+        );
+        assert!(
+            !fast_peer.overflowed.load(Ordering::Acquire) && !fast_peer.queue.is_closed(),
+            "fast peer must remain open"
+        );
+        assert!(budget2.total_unique_bytes() <= budget2.hard_bytes);
+        // Dropping remaining queue without explicit abort must still release all ledger bytes.
+        drop(_g_fast);
+        drop(fast_peer);
+        assert_eq!(budget2.total_unique_bytes(), 0);
+    }
+
+    #[test]
+    fn f31_trickle_stall_caught_by_oldest_frame_age_and_sort_size_is_actual() {
+        // 1. SortBatch / LiveFrame::Sort uses actual payload size (not hardcoded 4,096 B)
+        //    and does NOT materialize lazy SortStyles.
+        let mut ops = Vec::with_capacity(200);
+        let mut styles = crate::net_sort::SortStyles::new();
+        let mut s = sheetcore::style::CellStyle::default();
+        s.bold = true;
+        let pidx = styles.intern_style(s);
+        for row in 0..200u32 {
+            ops.push(Arc::new(Op {
+                sheet: 0,
+                row,
+                col: 0,
+                value: ValueWire::Text("payload-cell-value-0123456789".into()),
+                formula: Some("=SUM(B1:B10)".into()),
+                ts: row as u64 + 1,
+                site: 1,
+            }));
+            styles.push_indexed(row, 0, pidx);
+        }
+        let plan = sheetcore::sync::SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: "Sheet1".into(),
+            region: (0, 0, 199, 0),
+            horizontal: false,
+            order: (0..200u32).rev().collect(),
+            first_ts: 1,
+            site: 1,
+            digest: [0u8; 32],
+        };
+        let batch = Arc::new(SortBatch::new(plan, ops, styles));
+        let est = live_frame_estimated_bytes(&LiveFrame::Sort(Arc::clone(&batch)));
+        assert!(
+            est > 20_000,
+            "SortBatch estimate must reflect real op+style payload size, got {est}"
+        );
+        assert!(
+            !batch.styles.is_materialized(),
+            "estimated_wire_bytes must not materialize lazy SortStyles"
+        );
+
+        // 2. Trickle peer resetting last_write_progress with tiny bytes (< 4 KiB/s) is caught.
+        let q_trickle = PeerLiveQueue::new(2, 32, 1024 * 1024, Duration::from_millis(25), false);
+        for i in 0..4 {
+            assert!(q_trickle.try_push(LiveFrame::Line(format!("t{i}"))).is_ok());
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        // Reset last_write_progress with only 16 bytes (well below 4 KiB/s).
+        q_trickle.note_write_progress_bytes(16);
+        std::thread::sleep(Duration::from_millis(18));
+        // last_write_progress elapsed (~18 ms) < 25 ms, yet 30 ms window had only 16 B.
+        assert!(
+            matches!(
+                q_trickle.try_push(LiveFrame::Line("t-over".into())),
+                Err(PeerPushError::Overflow)
+            ),
+            "trickle peer below min drain rate must be rejected even when last_write_progress resets"
+        );
+
+        // 3. Peer whose head bulk frame never drains past 2 * stall_timeout is caught
+        //    even if non-bulk writes keep last_write_progress and byte rate high.
+        let q_head = PeerLiveQueue::new(2, 32, 1024 * 1024, Duration::from_millis(20), false);
+        for i in 0..4 {
+            assert!(q_head.try_push(LiveFrame::Line(format!("h{i}"))).is_ok());
+        }
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(10));
+            q_head.note_write_progress_bytes(16 * 1024);
+        }
+        assert!(
+            matches!(
+                q_head.try_push(LiveFrame::Line("h-over".into())),
+                Err(PeerPushError::Overflow)
+            ),
+            "stuck head frame older than 2*stall_timeout must overflow"
+        );
+    }
+
+    #[test]
+    fn f33_rejects_post_v3_text_frames_caps_read_buffer_and_bounds_concurrent_decode_semaphore() {
+        // 1. MAX_LINE stays >= 48 MiB (RoomTx compatibility) while post-v3 text frames are rejected immediately.
+        assert!(MAX_LINE >= 48 * 1024 * 1024);
+        let text_payload = b"{\"t\":\"Bye\",\"site\":1}\n";
+        let mut cursor = std::io::Cursor::new(text_payload.as_slice());
+        let Err(err) = read_wire_frame_with_mode(&mut cursor, MAX_LINE, false, true) else {
+            panic!("v2 text frame must be rejected once binary v3 is negotiated");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // Rejects at first byte without consuming the payload.
+        assert_eq!(cursor.position(), 0);
+
+        // 2. Read buffer growth in read_line_bounded and binary read_wire_frame_with_mode never doubles past `max`.
+        let cap = 300 * 1024;
+        let mut line_bytes = vec![b'a'; cap];
+        line_bytes.push(b'\n');
+        let mut line_reader = std::io::BufReader::with_capacity(8 * 1024, std::io::Cursor::new(line_bytes));
+        let line = read_line_bounded(&mut line_reader, cap).unwrap().unwrap();
+        assert_eq!(line.len(), cap);
+        assert!(
+            line.capacity() <= cap,
+            "read_line_bounded must not double buffer past max={cap}, got cap={}",
+            line.capacity()
+        );
+
+        let body_len = 300 * 1024usize;
+        let mut bin_wire = Vec::with_capacity(5 + body_len);
+        bin_wire.push(sheetcore::wire::BINARY_V3_MAGIC);
+        bin_wire.extend_from_slice(&(body_len as u32).to_le_bytes());
+        bin_wire.resize(5 + body_len, b'b');
+        let mut bin_reader = std::io::BufReader::with_capacity(8 * 1024, std::io::Cursor::new(bin_wire));
+        let frame = read_wire_frame_with_mode(&mut bin_reader, body_len, false, true)
+            .unwrap()
+            .unwrap();
+        let WireFrame::Binary(body) = frame else {
+            panic!("expected binary frame");
+        };
+        assert_eq!(body.len(), body_len);
+        assert!(
+            body.capacity() <= body_len,
+            "binary frame reader must not double buffer past body_len={body_len}, got cap={}",
+            body.capacity()
+        );
+
+        // 3. Cross-reader DecodeByteSemaphore bypasses small frames lock-free and bounds concurrent large frames.
+        let alive = Arc::new(AtomicBool::new(true));
+        let sem = DecodeByteSemaphore::new(256 * 1024, 64 * 1024);
+        let small = sem.acquire(16 * 1024, &alive).expect("small frame bypass");
+        assert_eq!(sem.in_use_bytes(), 0);
+        drop(small);
+
+        let p1 = sem.acquire(200 * 1024, &alive).expect("first large permit");
+        assert_eq!(sem.in_use_bytes(), 200 * 1024);
+        let sem2 = sem.clone();
+        let alive2 = alive.clone();
+        let acquired_flag = Arc::new(AtomicBool::new(false));
+        let acquired_flag2 = acquired_flag.clone();
+        let waiter = std::thread::spawn(move || {
+            let p2 = sem2.acquire(200 * 1024, &alive2).expect("second large permit");
+            acquired_flag2.store(true, Ordering::Release);
+            drop(p2);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !acquired_flag.load(Ordering::Acquire),
+            "second large decode must wait while first permit occupies global decode budget"
+        );
+        drop(p1);
+        waiter.join().unwrap();
+        assert!(acquired_flag.load(Ordering::Acquire));
+        assert_eq!(sem.in_use_bytes(), 0);
+
+        // 4. Live TCP loopback: a peer that negotiated binary_v3=true sending a v2 Text frame
+        //    is immediately disconnected by the host without applying the op.
+        let (host, port) = crate::net::host_for_test(1, "HostF33", "doc", "pw-f33");
+        let (mut w, mut r, mut sess, welcome) =
+            super::integrity_tests::raw_client_handshake(port, 7, "RogueV3", "pw-f33", "auth-f33", true);
+        assert!(matches!(welcome, Msg::Welcome { binary_v3: true, .. }));
+        assert!(wait_ev(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(7, _, _))).is_some());
+        // Drain initial snapshot frame(s) so host reader is idle waiting on client frames.
+        let _ = super::integrity_tests::read_decoded_frame(&mut r, &mut sess, true);
+        let rogue_op = Op {
+            sheet: 0,
+            row: 9,
+            col: 9,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 50,
+            site: 7,
+        };
+        let v2_line = sess.seal(&serde_json::to_string(&Msg::Op(rogue_op)).unwrap());
+        write_line(&mut w, &v2_line).unwrap();
+        let mut saw_rogue_op = false;
+        let mut saw_peer_left = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            match host.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(NetEvent::Ops(ops)) if ops.iter().any(|o| o.row == 9 && o.col == 9) => {
+                    saw_rogue_op = true;
+                }
+                Ok(NetEvent::PeerLeft(7)) => {
+                    saw_peer_left = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !saw_rogue_op,
+            "host must NOT apply v2 Text op after binary_v3 negotiation"
+        );
+        assert!(
+            saw_peer_left,
+            "host must disconnect peer that sends v2 Text frame after binary_v3 negotiation"
+        );
     }
 }

@@ -503,19 +503,42 @@ pub enum DecodedWireFrame {
     Compact(Vec<u8>),
 }
 
+fn inflate_bounded(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut dec = flate2::read::DeflateDecoder::new(data);
+    let init_cap = data
+        .len()
+        .saturating_mul(4)
+        .min(4 * 1024 * 1024)
+        .min(max_bytes);
+    let mut out = Vec::with_capacity(init_cap);
+    let mut scratch = [0u8; 32 * 1024];
+    loop {
+        let n = dec.read(&mut scratch).ok()?;
+        if n == 0 {
+            return Some(out);
+        }
+        let new_len = out.len().checked_add(n)?;
+        if new_len > max_bytes {
+            return None;
+        }
+        if new_len > out.capacity() {
+            // Grow geometrically up to `max_bytes`, never doubling past `max_bytes` (F33).
+            let target_cap = out
+                .capacity()
+                .saturating_mul(2)
+                .max(new_len)
+                .max(4096)
+                .min(max_bytes);
+            out.reserve_exact(target_cap - out.len());
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+}
+
 fn decompress_payload_bytes(data: &[u8], compression: WireCompression) -> Option<Vec<u8>> {
     match compression {
         WireCompression::None => Some(data.to_vec()),
-        WireCompression::Deflate => {
-            let mut dec = flate2::read::DeflateDecoder::new(data)
-                .take(MAX_DECOMPRESSED_BYTES + 1);
-            let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(4 * 1024 * 1024));
-            dec.read_to_end(&mut out).ok()?;
-            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-                return None;
-            }
-            Some(out)
-        }
+        WireCompression::Deflate => inflate_bounded(data, MAX_DECOMPRESSED_BYTES as usize),
         WireCompression::Lz4 => {
             crate::wire_lz4::decompress_framed(data, MAX_DECOMPRESSED_BYTES as usize)
         }
@@ -1062,13 +1085,7 @@ impl Session {
         self.recv_ctr = ctr_u64;
         apply_keystream(&self.enc, ctr, &Self::nonce(wire_dir, ctr), &mut raw[5..mac_offset]);
         if compressed {
-            let mut dec = flate2::read::DeflateDecoder::new(&raw[5..mac_offset])
-                .take(MAX_DECOMPRESSED_BYTES + 1);
-            let mut out = Vec::with_capacity((mac_offset - 5).saturating_mul(4).min(4 * 1024 * 1024));
-            dec.read_to_end(&mut out).ok()?;
-            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-                return None;
-            }
+            let out = inflate_bounded(&raw[5..mac_offset], MAX_DECOMPRESSED_BYTES as usize)?;
             String::from_utf8(out).ok()
         } else {
             raw.truncate(mac_offset);
@@ -1698,6 +1715,27 @@ mod tests {
         assert_eq!(
             client.open_binary(&valid_after[5..]).as_deref(),
             Some("{\"t\":\"Bye\",\"site\":1}")
+        );
+    }
+
+    #[test]
+    fn f33_deflate_decompress_caps_buffer_growth() {
+        let cap = 300 * 1024;
+        let payload = vec![b'Z'; cap];
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let out = inflate_bounded(&compressed, cap).expect("exact cap must succeed");
+        assert_eq!(out.len(), cap);
+        assert!(
+            out.capacity() <= cap,
+            "inflate_bounded must never double buffer past cap: cap={cap}, got={}",
+            out.capacity()
+        );
+        assert!(
+            inflate_bounded(&compressed, cap - 1).is_none(),
+            "decompressed stream exceeding cap by 1 byte must be rejected"
         );
     }
 }
