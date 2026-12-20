@@ -505,6 +505,38 @@ impl SheetApp {
         self.editor.edit_sel = Some(self.sel);
     }
 
+    fn finish_large_calc_cow_commit(
+        &mut self,
+        before_sheet: sheetcore::Sheet,
+        r: u32,
+        c: u32,
+        buf: &str,
+        has_ext_formula: bool,
+        advance: Option<(i32, i32)>,
+    ) {
+        let si = self.sheet_idx;
+        self.caches.cf_inputs.grid.mark_cells_dirty([(r, c)]);
+        self.commit_cow_batch_tx(
+            "设置表格计算列",
+            si,
+            &before_sheet,
+            (si, r, c),
+            sheetcore::tx::RecalcScope::Full,
+            true,
+        );
+        self.set_repeat_action(RepeatAction::CommitText(buf.to_owned()));
+        self.tasks.last_edit = Some(std::time::Instant::now());
+        if has_ext_formula {
+            self.sync_external_links_after_formula_write();
+        }
+        self.editor.edit_picked_books.clear();
+        self.release_lock();
+        if let Some((dr, dc)) = advance {
+            self.advance_active(dr, dc);
+        }
+        std::thread::spawn(move || drop(before_sheet));
+    }
+
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
         let mut wrote = false;
         self.editor.idle_ime_composing = false;
@@ -696,18 +728,64 @@ impl SheetApp {
             };
             let cell_clone = cell.clone();
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
-            let growth = if !is_cse && !cell_clone.is_blank() &&
-                self.wb.sheet(self.sheet_idx).protection.is_none() {
-                let extend_dv = self.net.as_ref().is_none_or(|n| n.supports_validation_sync())
-                    && !self.doc.collab.room_lost;
-                table_growth::TableGrowth::plan_with_dv(
-                    self.wb.sheet(self.sheet_idx),
-                    r,
-                    c,
-                    &cell_clone,
-                    extend_dv,
-                )
-            } else { None };
+            let mut growth = if !is_cse && !cell_clone.is_blank() && extra_sheets.is_empty() {
+                if self.wb.sheet(self.sheet_idx).protection.is_none() {
+                    let extend_dv = self.net.as_ref().is_none_or(|n| n.supports_validation_sync())
+                        && !self.doc.collab.room_lost;
+                    table_growth::TableGrowth::plan_with_dv(
+                        self.wb.sheet(self.sheet_idx),
+                        r,
+                        c,
+                        &cell_clone,
+                        extend_dv,
+                    )
+                } else {
+                    table_growth::TableGrowth::plan_calculated_column(
+                        self.wb.sheet(self.sheet_idx),
+                        r,
+                        c,
+                        &cell_clone,
+                    )
+                }
+            } else {
+                None
+            };
+            if let Some(ref g) = growth {
+                let si = self.sheet_idx;
+                if g.is_calculated_column_only() {
+                    let calc_rect = g.calc_col_rect().unwrap_or((r, c, r, c));
+                    let prev_status = self.status.clone();
+                    let calc_access = crate::tx_exec::AccessRequirements::for_sheet(si)
+                        .with_content_rect(calc_rect);
+                    if self.preflight_access(&calc_access, "延续表格计算列").is_err() {
+                        let cell_access = crate::tx_exec::AccessRequirements::for_sheet(si)
+                            .with_content_rect((r, c, r, c));
+                        if self.preflight_access(&cell_access, "编辑单元格").is_err() {
+                            self.editing = Some(ed);
+                            self.restore_edit_origin_markers();
+                            return false;
+                        }
+                        self.status = prev_status;
+                        growth = None;
+                    } else if self.net.is_some()
+                        && g.calc_col_fill_count()
+                            >= sheetcore::cell_shift_patch::MAX_CONDITIONAL_PASTE_ENTRIES
+                    {
+                        growth = None;
+                    }
+                } else {
+                    let expand_keys: Vec<_> = g.additional_cells().collect();
+                    if !expand_keys.is_empty() {
+                        let mut expand_access = crate::tx_exec::AccessRequirements::for_sheet(si);
+                        expand_access.content_cells = expand_keys;
+                        if self.preflight_access(&expand_access, "延续表格计算列").is_err() {
+                            self.editing = Some(ed);
+                            self.restore_edit_origin_markers();
+                            return false;
+                        }
+                    }
+                }
+            }
             let table_grew = growth.is_some();
             if predicted && !is_cse && extra_sheets.is_empty() && !table_grew && !rich_edit
                 && self.wb.sheet(self.sheet_idx).authored_input(r, c).as_deref() == Some(&cell)
@@ -732,36 +810,6 @@ impl SheetApp {
             if let Some(input) = cell.formula.as_deref() {
                 self.note_committed_formula_fns(input);
             }
-            // Large offline Table calculated column (>4,096 rows): commit via CoW batch +
-            // SharedFormula slabs instead of materializing 200k+ `fill_keys` & `CellDelta`s.
-            let large_calc_cow_before = if self.net.is_none()
-                && !self.doc.collab.room_lost
-                && !is_cse
-                && extra_sheets.is_empty()
-                && !rich_edit
-                && let Some(fill_rect) = growth.as_ref().and_then(|g| g.large_calc_col_rect())
-            {
-                let si = self.sheet_idx;
-                if !self.check_sparse_rect_preflight(si, fill_rect, &[(r, c)], "延续表格计算列") {
-                    self.editing = Some(ed);
-                    self.restore_edit_origin_markers();
-                    return false;
-                }
-                Some(self.wb.sheet(si).clone())
-            } else {
-                None
-            };
-            let fill_keys: Vec<_> = if large_calc_cow_before.is_some() {
-                Vec::new()
-            } else {
-                growth.iter().flat_map(|g| g.additional_cells()).collect()
-            };
-            if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
-                self.editing = Some(ed);
-                self.restore_edit_origin_markers();
-                return false;
-            }
-            let room_original = (large_calc_cow_before.is_none() && (rich_edit || table_grew) && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone());
             // 改表格标题行的文字 = 原子重命名该列（含跨表结构化引用改写、1步撤销与全对等协作同步）
             if !is_cse
                 && extra_sheets.is_empty()
@@ -813,38 +861,6 @@ impl SheetApp {
                     }
                 }
             }
-            let mut main_keys: Vec<(u32, u32)> = if is_cse {
-                // Only the anchor, the active cell (possible quote-style change)
-                // and existing inputs can change. Capture all of them without
-                // allocating undo deltas for millions of already empty cells.
-                let rect = (cse_r1, cse_c1, cse_r2, cse_c2);
-                let anchor = (cse_r1, cse_c1);
-                let mut keys = vec![anchor];
-                keys.extend(self.wb.sheet(self.sheet_idx).iter_rect_views(rect)
-                    .map(|(p, _)| (p.row, p.col))
-                    .filter(|&p| p != anchor && p != (r, c)));
-                if (r, c) != anchor {
-                    keys.push((r, c));
-                }
-                keys
-            } else {
-                vec![(r, c)]
-            };
-            main_keys.extend_from_slice(&fill_keys);
-            let before_main = sheetcore::undo::capture(
-                self.wb.sheet(self.sheet_idx),
-                self.sheet_idx,
-                &main_keys,
-            );
-            let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
-                .iter()
-                .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
-                .collect();
-            let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
-            let before_arrays_canonical = is_cse
-                .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
-                .flatten();
-
             let next_runs_for = |si: usize| -> Option<Vec<sheetcore::richtext::RichRun>> {
                 if cell.formula.is_none()
                     && let Value::Text(text) = &cell.value
@@ -873,6 +889,69 @@ impl SheetApp {
                     }
                 }
             }
+            let submit_via_room = (self.net.is_some() || self.doc.collab.room_lost)
+                && (table_grew || !rich_changes.is_empty());
+            if submit_via_room && self.net.is_none() {
+                self.status = "协作会话已关闭，已保留输入".into();
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
+            // Large offline Table calculated column (> COW_BATCH_THRESHOLD = 16,384 rows): commit
+            // via CoW batch + SharedFormula slabs instead of materializing 200k+ `fill_keys` & `CellDelta`s.
+            let large_calc_cow_before = if !submit_via_room
+                && self.net.is_none()
+                && !self.doc.collab.room_lost
+                && !is_cse
+                && extra_sheets.is_empty()
+                && growth.as_ref().and_then(|g| g.large_calc_col_rect()).is_some()
+            {
+                Some(self.wb.sheet(self.sheet_idx).clone())
+            } else {
+                None
+            };
+            let room_original = submit_via_room.then(|| self.wb.clone());
+            let fill_keys: Vec<_> = if large_calc_cow_before.is_some() || submit_via_room {
+                Vec::new()
+            } else {
+                growth.iter().flat_map(|g| g.additional_cells()).collect()
+            };
+            let (before_main, before_extras) = if large_calc_cow_before.is_some() || submit_via_room {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut main_keys: Vec<(u32, u32)> = if is_cse {
+                    // Only the anchor, the active cell (possible quote-style change)
+                    // and existing inputs can change. Capture all of them without
+                    // allocating undo deltas for millions of already empty cells.
+                    let rect = (cse_r1, cse_c1, cse_r2, cse_c2);
+                    let anchor = (cse_r1, cse_c1);
+                    let mut keys = vec![anchor];
+                    keys.extend(self.wb.sheet(self.sheet_idx).iter_rect_views(rect)
+                        .map(|(p, _)| (p.row, p.col))
+                        .filter(|&p| p != anchor && p != (r, c)));
+                    if (r, c) != anchor {
+                        keys.push((r, c));
+                    }
+                    keys
+                } else {
+                    vec![(r, c)]
+                };
+                main_keys.extend_from_slice(&fill_keys);
+                let before_main = sheetcore::undo::capture(
+                    self.wb.sheet(self.sheet_idx),
+                    self.sheet_idx,
+                    &main_keys,
+                );
+                let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
+                    .iter()
+                    .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
+                    .collect();
+                (before_main, before_extras)
+            };
+            let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
+            let before_arrays_canonical = is_cse
+                .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
+                .flatten();
 
             if is_cse {
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
@@ -897,30 +976,6 @@ impl SheetApp {
             if let Some((new_sid, _)) = &style_update {
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
             }
-            if let Some(before_sheet) = large_calc_cow_before {
-                let si = self.sheet_idx;
-                self.caches.cf_inputs.grid.mark_cells_dirty([(r, c)]);
-                self.commit_cow_batch_tx(
-                    "设置表格计算列",
-                    si,
-                    &before_sheet,
-                    (si, r, c),
-                    sheetcore::tx::RecalcScope::Full,
-                    true,
-                );
-                self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
-                self.tasks.last_edit = Some(std::time::Instant::now());
-                if has_ext_formula {
-                    self.sync_external_links_after_formula_write();
-                }
-                self.editor.edit_picked_books.clear();
-                self.release_lock();
-                if let Some((dr, dc)) = advance {
-                    self.advance_active(dr, dc);
-                }
-                std::thread::spawn(move || drop(before_sheet));
-                return true;
-            }
             for &si in &extra_sheets {
                 let sh = self.wb.sheet_mut(si);
                 sh.set(r, c, cell_clone.clone());
@@ -935,7 +990,18 @@ impl SheetApp {
                 sheet.rich_dirty = true;
                 sheet.bump_display_style_revision();
             }
-            if let Some(original) = room_original && (table_grew || !rich_changes.is_empty()) {
+            if let Some(before_sheet) = large_calc_cow_before {
+                self.finish_large_calc_cow_commit(
+                    before_sheet,
+                    r,
+                    c,
+                    &ed.buf,
+                    has_ext_formula,
+                    advance,
+                );
+                return true;
+            }
+            if let Some(original) = room_original {
                 if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
@@ -1003,51 +1069,6 @@ impl SheetApp {
             }
             for &si in &extra_sheets {
                 touched_keys.push((si, r, c));
-            }
-            // 表格计算列自动填充：在表格数据区首次输入公式时，自动填满该列空白数据行（与 Excel 一致）
-            if !table_grew && self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some() {
-                let target_tbl = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .tables
-                    .iter()
-                    .find(|t| {
-                        let data_r1 = if t.header_row { t.range.0 + 1 } else { t.range.0 };
-                        let data_r2 = if t.totals_row { t.range.2.saturating_sub(1) } else { t.range.2 };
-                        r >= data_r1 && r <= data_r2 && c >= t.range.1 && c <= t.range.3 && data_r2 > data_r1
-                    })
-                    .cloned();
-                if let Some(tb) = target_tbl {
-                    let data_r1 = if tb.header_row { tb.range.0 + 1 } else { tb.range.0 };
-                    let data_r2 = if tb.totals_row { tb.range.2.saturating_sub(1) } else { tb.range.2 };
-                    let col_idx = (c - tb.range.1) as usize;
-                    let others_empty = !self
-                        .wb
-                        .sheet(self.sheet_idx)
-                        .iter_rect_views((data_r1, c, data_r2, c))
-                        .any(|(k, v)| k.row != r && !v.is_blank());
-                    if others_empty
-                        && let Some(col_name) = tb.columns.get(col_idx)
-                    {
-                        let fill_keys: Vec<(u32, u32)> =
-                            (data_r1..=data_r2).filter(|&rr| rr != r).map(|rr| (rr, c)).collect();
-                        let fill_txn = self.txn_begin(&fill_keys);
-                        let filled = sheetcore::table::fill_calculated_column(
-                            self.wb.sheet_mut(self.sheet_idx),
-                            &tb.name,
-                            col_name,
-                        );
-                        if filled > 0 {
-                            self.txn_end("自动填充表格计算列", fill_txn);
-                            for rr in data_r1..=data_r2 {
-                                if rr != r {
-                                    touched_keys.push((self.sheet_idx, rr, c));
-                                }
-                            }
-                            self.status = format!("已自动填充表格计算列「{col_name}」（{filled} 行）");
-                        }
-                    }
-                }
             }
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
@@ -2992,5 +3013,272 @@ mod wrap_autofit_tests {
                 app.wb.sheet(0).rows.size(check_r)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod f09_calculated_column_tests {
+    use super::*;
+    use sheetcore::{Cell, Value, table::Table};
+
+    fn make_table_app(rows: u32) -> SheetApp {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.workspace.has_open_workbook = true;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.tables.push(Table {
+                name: "Sales".into(),
+                display: "Sales".into(),
+                range: (0, 0, rows, 1),
+                columns: vec!["数量".into(), "金额".into()],
+                column_ids: vec![1, 2],
+                header_row: true,
+                totals_row: false,
+                ..Default::default()
+            });
+            sh.set(0, 0, Cell { value: Value::Text("数量".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for r in 1..=rows {
+                sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            }
+        }
+        app
+    }
+
+    #[test]
+    fn f09_protected_sheet_calc_col_skips_locked_blanks_and_fills_when_column_unlocked() {
+        let _env = crate::test_env::TestEnv::new("f09-prot-calc-col");
+
+        // 1) Protected sheet with ONLY B2 unlocked and B3:B6 blank locked:
+        //    entering a formula in B2 must write B2 only and NEVER write locked cells B3:B6.
+        {
+            let mut app = make_table_app(5);
+            let mut unlocked = app.wb.styles.get(0).clone();
+            unlocked.locked = false;
+            let unlocked_sid = app.wb.styles.intern(unlocked);
+            {
+                let sh = app.wb.sheet_mut(0);
+                sh.set_style(1, 1, unlocked_sid);
+                sh.protection = Some(sheetcore::protection::SheetProtection::default());
+            }
+            app.sel = (1, 1);
+            app.sel_end = (1, 1);
+            app.begin_edit(Some("=A2*2".into()));
+            assert!(app.commit_edit(None), "unlocked B2 commit must succeed: {}", app.status);
+            assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(2.0));
+            for rr in 2..=5 {
+                assert!(
+                    app.wb.sheet(0).authored_input(rr, 1).is_none(),
+                    "locked blank cell row {rr} must never be written on protected sheet"
+                );
+            }
+            assert!(
+                app.wb.sheet(0).tables[0].calculated_columns.is_empty(),
+                "calculated_columns metadata must not be recorded when auto-fill was skipped"
+            );
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert!(app.apply_undo(false));
+            assert!(app.wb.sheet(0).authored_input(1, 1).is_none());
+        }
+
+        // 2) Protected sheet where the entire column B2:B6 IS unlocked:
+        //    auto-fill succeeds via unified TableGrowth with single-step undo/redo.
+        {
+            let mut app = make_table_app(5);
+            let mut unlocked = app.wb.styles.get(0).clone();
+            unlocked.locked = false;
+            let unlocked_sid = app.wb.styles.intern(unlocked);
+            {
+                let sh = app.wb.sheet_mut(0);
+                for rr in 1..=5 {
+                    sh.set_style(rr, 1, unlocked_sid);
+                }
+                sh.protection = Some(sheetcore::protection::SheetProtection::default());
+            }
+            app.sel = (1, 1);
+            app.sel_end = (1, 1);
+            app.begin_edit(Some("=A2*2".into()));
+            assert!(app.commit_edit(None), "unlocked column commit must succeed: {}", app.status);
+            for rr in 1..=5 {
+                let expected = format!("=A{}*2", rr + 1);
+                assert_eq!(app.wb.sheet(0).formula_of(rr, 1), Some(expected.as_str()));
+                assert_eq!(app.wb.sheet(0).value(rr, 1), Value::Number((rr as f64) * 2.0));
+            }
+            assert_eq!(app.wb.sheet(0).tables[0].calculated_columns["金额"], "A2*2");
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert!(app.apply_undo(false));
+            assert!(app.wb.sheet(0).tables[0].calculated_columns.is_empty());
+            for rr in 1..=5 {
+                assert!(app.wb.sheet(0).authored_input(rr, 1).is_none());
+            }
+            assert!(app.apply_undo(true));
+            assert_eq!(app.wb.sheet(0).tables[0].calculated_columns["金额"], "A2*2");
+            assert_eq!(app.wb.sheet(0).formula_of(5, 1), Some("=A6*2"));
+        }
+
+        // 3) Collaborator lock on another row of the column (B4): B2 commits cleanly without writing B3:B6.
+        {
+            let mut app = make_table_app(5);
+            let now = app.lock_now();
+            app.doc.collab.locks.request(0, 3, 1, 2, "PeerB", now);
+            app.sel = (1, 1);
+            app.sel_end = (1, 1);
+            app.begin_edit(Some("=A2*2".into()));
+            assert!(app.commit_edit(None), "B2 must commit even when B4 is peer-locked: {}", app.status);
+            assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
+            for rr in 2..=5 {
+                assert!(
+                    app.wb.sheet(0).authored_input(rr, 1).is_none(),
+                    "peer-locked column row {rr} must not be overwritten"
+                );
+            }
+            assert!(app.wb.sheet(0).tables[0].calculated_columns.is_empty());
+        }
+
+        // 4) Pivot table overlapping B5: B2 commits cleanly without writing into pivot cells.
+        {
+            let mut app = make_table_app(5);
+            let sid0 = app.wb.sheet(0).identity;
+            let mut pt = sheetcore::pivot_engine::PivotTableModel::new(
+                "PT1".into(),
+                app.wb.sheet(0).name.clone(),
+                Some(sid0),
+                0,
+                (4, 1),
+                sheetcore::pivot_multi::PivotSpec2 {
+                    source: (0, 5, 2, 6),
+                    rows: Vec::new(),
+                    cols: Vec::new(),
+                    values: Vec::new(),
+                    filters: Vec::new(),
+                    layout: sheetcore::pivot_multi::PivotLayout::default(),
+                },
+            );
+            pt.rect = (4, 1, 5, 2);
+            app.wb.pivots.push(pt);
+            app.sel = (1, 1);
+            app.sel_end = (1, 1);
+            app.begin_edit(Some("=A2*2".into()));
+            assert!(app.commit_edit(None), "B2 must commit when B5 overlaps pivot: {}", app.status);
+            assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
+            for rr in 2..=5 {
+                assert!(
+                    app.wb.sheet(0).authored_input(rr, 1).is_none(),
+                    "pivot-overlapping column row {rr} must not be overwritten"
+                );
+            }
+            assert!(app.wb.sheet(0).tables[0].calculated_columns.is_empty());
+        }
+    }
+
+    #[test]
+    fn f09_large_calc_col_uses_cow_with_rich_text_adjacent_table_and_single_undo() {
+        let _env = crate::test_env::TestEnv::new("f09-large-cow-calc-col");
+        let rows = (sheetcore::undo::COW_BATCH_THRESHOLD + 2) as u32;
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.workspace.has_open_workbook = true;
+        app.doc.calc.manual_calc = true;
+        app.wb.calc_manual = true;
+        let old_runs = vec![sheetcore::richtext::RichRun {
+            text: "旧富文本".into(),
+            font: None,
+            size: None,
+            color: Some([200, 0, 0]),
+            bold: true,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            vert_align: 0,
+        }];
+        {
+            let sh = app.wb.sheet_mut(0);
+            // Adjacent Table0 at cols A..=A directly left of Table1 at cols B..=C
+            // verifies editing col B (adjacent to Table0's right edge) falls back cleanly to Table1's calculated_column.
+            sh.tables.push(Table {
+                name: "LeftTbl".into(),
+                display: "LeftTbl".into(),
+                range: (0, 0, 5, 0),
+                columns: vec!["左列".into()],
+                column_ids: vec![1],
+                header_row: true,
+                totals_row: false,
+                ..Default::default()
+            });
+            sh.tables.push(Table {
+                name: "BigTbl".into(),
+                display: "BigTbl".into(),
+                range: (0, 1, rows, 2),
+                columns: vec!["金额".into(), "数量".into()],
+                column_ids: vec![1, 2],
+                header_row: true,
+                totals_row: false,
+                ..Default::default()
+            });
+            sh.set(0, 0, Cell { value: Value::Text("左列".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("数量".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Text("旧富文本".into()), formula: None });
+            sh.rich.insert((1, 1), old_runs.clone());
+        }
+        // Enter formula into B2 (row 1, col 1), adjacent to LeftTbl and previously holding rich text (`rich_edit == true`).
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        app.begin_edit(Some("=C2*3".into()));
+        assert!(app.commit_edit(None), "large calc-col CoW commit failed: {}", app.status);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.rich.get(&(1, 1)).is_none(), "rich runs on B2 must be cleared by formula commit");
+            assert_eq!(sh.tables[1].calculated_columns["金额"], "C2*3");
+            assert_eq!(sh.formula_of(1, 1), Some("=C2*3"));
+            assert_eq!(sh.formula_of(8_000, 1), Some("=C8001*3"));
+            assert_eq!(sh.formula_of(rows, 1), Some(format!("=C{}*3", rows + 1).as_str()));
+        }
+        assert_eq!(app.undo.depth(), (1, 0), "CoW calc-col commit must produce a single undo entry");
+        let cow_keys = app
+            .undo
+            .top_cow_batch_recalc_keys(rows as usize + 16)
+            .expect("large calc-col must commit via Entry::CowBatch");
+        assert_eq!(cow_keys.len(), rows as usize);
+        // Single Undo restores rich text, clears all 16,386 formulas, and clears calculated_columns.
+        assert!(app.apply_undo(false), "undo failed");
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.value(1, 1), Value::Text("旧富文本".into()));
+            assert_eq!(sh.rich.get(&(1, 1)), Some(&old_runs));
+            assert!(sh.authored_input(8_000, 1).is_none());
+            assert!(sh.authored_input(rows, 1).is_none());
+            assert!(sh.tables[1].calculated_columns.is_empty(), "CoW undo must restore table metadata");
+        }
+        // Single Redo restores all 16,386 formulas, removes rich text, and restores calculated_columns.
+        assert!(app.apply_undo(true), "redo failed");
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.rich.get(&(1, 1)).is_none());
+            assert_eq!(sh.tables[1].calculated_columns["金额"], "C2*3");
+            assert_eq!(sh.formula_of(1, 1), Some("=C2*3"));
+            assert_eq!(sh.formula_of(rows, 1), Some(format!("=C{}*3", rows + 1).as_str()));
+        }
+
+        // Grouped sheets & CSE must NOT auto-fill calculated columns.
+        let mut grouped = make_table_app(5);
+        grouped.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        grouped.interaction.selected_sheets.extend([0, 1]);
+        grouped.sel = (1, 1);
+        grouped.sel_end = (1, 1);
+        grouped.begin_edit(Some("=A2*2".into()));
+        assert!(grouped.commit_edit(None));
+        assert_eq!(grouped.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
+        assert_eq!(grouped.wb.sheet(1).formula_of(1, 1), Some("=A2*2"));
+        assert!(grouped.wb.sheet(0).authored_input(2, 1).is_none(), "grouped edit must not auto-fill table column");
+
+        let mut cse = make_table_app(5);
+        cse.sel = (1, 1);
+        cse.sel_end = (1, 1);
+        cse.begin_edit(Some("=A2*2".into()));
+        cse.editor.cse_pending = true;
+        assert!(cse.commit_edit(None));
+        assert_eq!(cse.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
+        assert!(cse.wb.sheet(0).authored_input(2, 1).is_none(), "CSE array edit must not auto-fill table column");
     }
 }

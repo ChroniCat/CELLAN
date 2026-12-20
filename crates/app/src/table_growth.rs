@@ -71,9 +71,27 @@ impl TableGrowth {
         entered: &Cell,
         extend_dv: bool,
     ) -> Option<Self> {
-        let Some((index, table)) = Self::adjacent_table(sheet, row, col) else {
-            return Self::calculated_column(sheet, row, col, entered);
-        };
+        Self::adjacent_growth(sheet, row, col, entered, extend_dv)
+            .or_else(|| Self::calculated_column(sheet, row, col, entered))
+    }
+
+    pub fn plan_calculated_column(
+        sheet: &Sheet,
+        row: u32,
+        col: u32,
+        entered: &Cell,
+    ) -> Option<Self> {
+        Self::calculated_column(sheet, row, col, entered)
+    }
+
+    fn adjacent_growth(
+        sheet: &Sheet,
+        row: u32,
+        col: u32,
+        entered: &Cell,
+        extend_dv: bool,
+    ) -> Option<Self> {
+        let (index, table) = Self::adjacent_table(sheet, row, col)?;
         let mut after = table.clone();
         let (r1, c1, r2, c2) = table.range;
         let mut fills = Vec::new();
@@ -271,6 +289,24 @@ impl TableGrowth {
             calc_col: (calc_col.fill_count() > 0).then_some(calc_col),
             dv: None,
         })
+    }
+
+    pub fn is_calculated_column_only(&self) -> bool {
+        self.before.range == self.after.range
+            && self.header_fill.is_none()
+            && self.fills.is_empty()
+            && self.dv.is_none()
+    }
+
+    pub fn calc_col_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        let cc = self.calc_col.as_ref()?;
+        Some((cc.first, cc.col, cc.end, cc.col))
+    }
+
+    pub fn calc_col_fill_count(&self) -> usize {
+        self.calc_col
+            .as_ref()
+            .map_or(0, CalculatedColumnFill::fill_count)
     }
 
     pub fn large_calc_col_rect(&self) -> Option<(u32, u32, u32, u32)> {

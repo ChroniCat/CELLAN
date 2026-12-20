@@ -37,6 +37,8 @@ use crate::{
 
 type Rect = (u32, u32, u32, u32);
 const MAX_ENTRIES: usize = 200_000;
+/// Maximum number of cell entries permitted in a single `ConditionalPastePatch` room transaction.
+pub const MAX_CONDITIONAL_PASTE_ENTRIES: usize = MAX_ENTRIES;
 
 pub(crate) fn valid_point(r: u32, c: u32) -> bool {
     r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS
