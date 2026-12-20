@@ -10497,7 +10497,7 @@ fn page_setup_accepts_excel_style_fields() {
     app.dialogs.page_setup.page_setup_draft.fit_height = 0;
     app.dialogs.page_setup.page_setup_draft.row_breaks = vec![49];
     app.dialogs.page_setup.page_setup_draft.col_breaks = vec![6];
-    app.apply_page_setup_draft();
+    assert_eq!(app.apply_page_setup_draft(), Ok(true));
     app.dialogs.page_setup.page_setup_open = false;
     let ps = &app.wb.sheet(0).page;
     assert!(ps.landscape);

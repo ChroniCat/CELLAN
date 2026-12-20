@@ -2944,6 +2944,7 @@ impl SheetApp {
                     preview_zoom: 1.0,
                     hf_dlg: false,
                     pagination_cache: None,
+                    ui: crate::app_state::PageSetupUiState::default(),
                     #[cfg(test)]
                     pagination_recompute_count: 0,
                 },
@@ -16202,8 +16203,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.dv_quick_window(ctx);
     }
     fn run_phase2_post_preview_dialogs_and_pivot_polls(&mut self, ctx: &egui::Context) {
-        self.page_setup_dialog(ctx);
         self.print_preview_window(ctx);
+        self.page_setup_dialog(ctx);
         self.members_window(ctx);
         self.refresh_invalid(ctx);
         self.rename_dialog(ctx);

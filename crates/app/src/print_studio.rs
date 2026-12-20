@@ -634,12 +634,13 @@ fn paint_preview_paper_sheet(
     );
 }
 
-/// 在纸张矩形内绘制 4 条虚线页边距参考线（左 / 右 / 上 / 下，严格裁剪在纸面以内）
+/// 在纸张矩形内绘制 4 条虚线页边距参考线（左 / 右 / 上 / 下，含可选页眉/页脚参考线，严格裁剪在纸面以内）
 fn paint_margin_guide_lines(
     painter: &egui::Painter,
     pr: Rect,
     ph_pt: f32,
     margins: [f32; 6],
+    show_hf_guides: (bool, bool),
 ) {
     let clip = pr.intersect(painter.clip_rect());
     if clip.width() <= 0.5 || clip.height() <= 0.5 {
@@ -688,6 +689,26 @@ fn paint_margin_guide_lines(
         4.0,
         3.0,
     ));
+    let hf_col = Color32::from_rgba_unmultiplied(guide_col.r(), guide_col.g(), guide_col.b(), 110);
+    let hf_stroke = Stroke::new(0.8_f32, hf_col);
+    if show_hf_guides.0 {
+        let hy = pr.min.y + margins[4] * 72.0 * s_pt;
+        gp.add(egui::Shape::dashed_line(
+            &[Pos2::new(pr.min.x, hy), Pos2::new(pr.max.x, hy)],
+            hf_stroke,
+            2.0,
+            3.0,
+        ));
+    }
+    if show_hf_guides.1 {
+        let fy = pr.max.y - margins[5] * 72.0 * s_pt;
+        gp.add(egui::Shape::dashed_line(
+            &[Pos2::new(pr.min.x, fy), Pos2::new(pr.max.x, fy)],
+            hf_stroke,
+            2.0,
+            3.0,
+        ));
+    }
 }
 
 /// 组装某一作用域（当前表 / 整本工作簿 / 仅选区）的有效 `PageSetup` 列表
@@ -952,13 +973,26 @@ impl SheetApp {
     /// 供实时预览与后台单页 PNG 导出共享完全一致的缓存键。
     fn current_studio_effective_setup(&self) -> (PageSetup, PageSetup) {
         let sheet = self.wb.sheet(self.sheet_idx);
-        let base_setup = if self.dialogs.page_setup.page_setup_open
+        let mut base_setup = if self.dialogs.page_setup.page_setup_open
             && self.dialogs.page_setup.page_setup_sheet == sheet.identity
         {
             self.dialogs.page_setup.page_setup_draft.clone()
         } else {
             sheet.page.clone()
         };
+        if self.dialogs.page_setup.hf_dlg
+            && let Some(hf) = self.print_studio.hf_draft.as_ref()
+            && hf.sheet_id == sheet.identity
+        {
+            base_setup.different_first_page = hf.different_first;
+            base_setup.different_odd_even = hf.different_odd_even;
+            base_setup.header = compose_hf_zones(&hf.header);
+            base_setup.footer = compose_hf_zones(&hf.footer);
+            base_setup.first_header = compose_hf_zones(&hf.first_header);
+            base_setup.first_footer = compose_hf_zones(&hf.first_footer);
+            base_setup.even_header = compose_hf_zones(&hf.even_header);
+            base_setup.even_footer = compose_hf_zones(&hf.even_footer);
+        }
         let mut eff_setup = effective_setup_for_scope(
             sheet,
             &base_setup,
@@ -1460,6 +1494,10 @@ impl SheetApp {
             }
             return;
         }
+        // 页面设置进入表格区域拾取模式时暂隐打印预览外壳（保留状态与纹理缓存），拾取完成立即恢复。
+        if self.dialogs.page_setup.page_setup_open && self.dialogs.page_setup.ui.picking.is_some() {
+            return;
+        }
         self.print_studio.preview_textures.sync_doc(self.doc_uid);
         let sheet_id = self.wb.sheet(self.sheet_idx).identity;
         if self
@@ -1477,11 +1515,13 @@ impl SheetApp {
         {
             self.print_studio.watermark_draft = None;
         }
+        let child_modal_open =
+            self.dialogs.page_setup.page_setup_open || self.dialogs.page_setup.hf_dlg;
         let mut open = true;
         let mut do_print = false;
         let mut do_export_pdf = false;
         let mut do_export_png = false;
-        let mut do_page_setup = false;
+        let mut do_page_setup_tab: Option<u8> = None;
         let mut do_refresh_printers = false;
         let mut do_system_print = false;
         let mut goto_page: Option<usize> = None;
@@ -1515,11 +1555,16 @@ impl SheetApp {
         let studio_w = if en { 1120.0_f32 } else { 1080.0_f32 };
         let left_panel_w = if en { 324.0_f32 } else { 296.0_f32 };
 
+        let (raw_hdr_cur, raw_ftr_cur) = eff_setup.header_footer_for_page(page_no + 1);
+        let show_hf_guides = (!raw_hdr_cur.is_empty(), !raw_ftr_cur.is_empty());
+
         ui_kit::window(ctx, tr("打印与出版工作室", "Print & Publish Studio"), studio_w)
             .open(&mut open)
+            .dismissible(!child_modal_open)
             .default_size([studio_w, 680.0_f32])
             .resizable(true)
             .collapsible(false)
+            .scrollable(false)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
                 let body_h = (ui.available_height() - 56.0).max(320.0);
@@ -1557,6 +1602,44 @@ impl SheetApp {
                                 .clicked()
                             {
                                 do_export_png = true;
+                            }
+                        });
+
+                        // WPS 风格常驻直达栏（无需滚到底部即可一键进入页面设置、页眉页脚与打印标题）
+                        ui.horizontal(|ui| {
+                            let ps_btn_resp = ui_kit::compact_button(
+                                ui,
+                                tr("页面设置…", "Page Setup…"),
+                            )
+                            .on_hover_text(tr(
+                                "打开 WPS 风格完整页面设置（页面、页边距、页眉/页脚、工作表）",
+                                "Open full Page Setup (Page, Margins, Header/Footer, Sheet)",
+                            ));
+                            #[cfg(test)]
+                            {
+                                self.print_studio.last_page_setup_btn_rect =
+                                    Some((ps_btn_resp.rect, ui.clip_rect()));
+                            }
+                            if ps_btn_resp.clicked() {
+                                do_page_setup_tab = Some(0);
+                            }
+                            if ui_kit::compact_button(ui, tr("页眉/页脚…", "Header/Footer"))
+                                .on_hover_text(tr(
+                                    "打开页面设置「页眉/页脚」页签（预设 + 三区可视化编辑）",
+                                    "Open Page Setup Header/Footer tab",
+                                ))
+                                .clicked()
+                            {
+                                do_page_setup_tab = Some(2);
+                            }
+                            if ui_kit::compact_button(ui, tr("打印标题…", "Print Titles"))
+                                .on_hover_text(tr(
+                                    "设置打印区域、顶端标题行、左侧标题列与分页符",
+                                    "Configure print area, repeat rows/columns, and page breaks",
+                                ))
+                                .clicked()
+                            {
+                                do_page_setup_tab = Some(3);
                             }
                         });
 
@@ -1912,18 +1995,21 @@ impl SheetApp {
                                                     .size(ui_kit::T_SMALL)
                                                     .color(pal.text_weak),
                                             );
-                                            let is_narrow = (margins[0] - 0.25).abs() < 0.05;
-                                            let is_wide = (margins[0] - 1.0).abs() < 0.05;
-                                            let margin_preset = if is_narrow {
-                                                1u8
-                                            } else if is_wide {
-                                                2
+                                            let near4 = |target: [f32; 4]| {
+                                                (0..4).all(|i| (margins[i] - target[i]).abs() < 0.03)
+                                            };
+                                            let margin_preset = if near4([0.7, 0.7, 0.75, 0.75]) {
+                                                Some(0u8)
+                                            } else if near4([0.25, 0.25, 0.75, 0.75]) {
+                                                Some(1u8)
+                                            } else if near4([1.0, 1.0, 1.0, 1.0]) {
+                                                Some(2u8)
                                             } else {
-                                                0
+                                                None
                                             };
                                             if let Some(picked) = ui_kit::dialog_segmented_pills(
                                                 ui,
-                                                Some(margin_preset),
+                                                margin_preset,
                                                 &[
                                                     (0u8, tr("常规", "Normal")),
                                                     (1, tr("窄", "Narrow")),
@@ -1945,7 +2031,37 @@ impl SheetApp {
                                                     }
                                                 });
                                             }
+                                            if ui_kit::compact_button(ui, tr("自定义…", "Custom…"))
+                                                .on_hover_text(tr(
+                                                    "在页面设置「页边距」页签精细调整上下左右及页眉页脚边距",
+                                                    "Fine-tune margins and centering in Page Setup",
+                                                ))
+                                                .clicked()
+                                            {
+                                                do_page_setup_tab = Some(1);
+                                            }
                                         });
+                                        ui.label(
+                                            egui::RichText::new(if en {
+                                                format!(
+                                                    "T {:.0} · B {:.0} · L {:.0} · R {:.0} mm",
+                                                    margins[2] * 25.4,
+                                                    margins[3] * 25.4,
+                                                    margins[0] * 25.4,
+                                                    margins[1] * 25.4
+                                                )
+                                            } else {
+                                                format!(
+                                                    "上 {:.0} · 下 {:.0} · 左 {:.0} · 右 {:.0} mm",
+                                                    margins[2] * 25.4,
+                                                    margins[3] * 25.4,
+                                                    margins[0] * 25.4,
+                                                    margins[1] * 25.4
+                                                )
+                                            })
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                        );
                                     });
 
                                     // 4. 缩放与分页顺序
@@ -2031,6 +2147,34 @@ impl SheetApp {
                                                 });
                                             }
                                         }
+                                        if fit_mode == 4 {
+                                            let fw_s = if base_setup.fit_width == 0 {
+                                                tr("自动", "Auto").to_string()
+                                            } else {
+                                                base_setup.fit_width.to_string()
+                                            };
+                                            let fh_s = if base_setup.fit_height == 0 {
+                                                tr("自动", "Auto").to_string()
+                                            } else {
+                                                base_setup.fit_height.to_string()
+                                            };
+                                            let custom_lbl = if en {
+                                                format!("Custom Fit ({fw_s} wide × {fh_s} tall)…")
+                                            } else {
+                                                format!("自定义适应（{fw_s} 页宽 × {fh_s} 页高）…")
+                                            };
+                                            if ui_kit::dialog_nav_row(
+                                                ui,
+                                                row_w,
+                                                24.0,
+                                                true,
+                                                &custom_lbl,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_page_setup_tab = Some(0);
+                                            }
+                                        }
                                         if fit_mode == 0 {
                                             ui.add_space(2.0);
                                             ui.horizontal(|ui| {
@@ -2045,6 +2189,25 @@ impl SheetApp {
                                                     self.set_page(|p| p.scale = sc as u16);
                                                 }
                                                 ui.label("%");
+                                                if ui_kit::compact_button(
+                                                    ui,
+                                                    tr("自定义…", "Custom…"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    do_page_setup_tab = Some(0);
+                                                }
+                                            });
+                                        } else if fit_mode != 4 {
+                                            ui.horizontal(|ui| {
+                                                if ui_kit::compact_button(
+                                                    ui,
+                                                    tr("自定义页数缩放…", "Custom Scaling…"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    do_page_setup_tab = Some(0);
+                                                }
                                             });
                                         }
                                     });
@@ -2183,6 +2346,56 @@ impl SheetApp {
                                                 err_w,
                                             ) {
                                                 self.set_page(move |p| p.print_errors = errors);
+                                            }
+                                        });
+                                        // 区域与重复标题摘要 + 一键直达「工作表」页签
+                                        let mut sheet_tags: Vec<String> = Vec::new();
+                                        if let Some((r1, c1, r2, c2)) = base_setup.print_area {
+                                            sheet_tags.push(format!(
+                                                "{}{}:{}",
+                                                tr("区域 ", "Area "),
+                                                sheetcore::model::cell_name(r1, c1),
+                                                sheetcore::model::cell_name(r2, c2)
+                                            ));
+                                        }
+                                        if let Some((ra, rb)) = base_setup.title_rows {
+                                            sheet_tags.push(format!(
+                                                "{}${}:${}",
+                                                tr("标题行 ", "Rows "),
+                                                ra + 1,
+                                                rb + 1
+                                            ));
+                                        }
+                                        if let Some((ca, cb)) = base_setup.title_cols {
+                                            sheet_tags.push(format!(
+                                                "{}${}:${}",
+                                                tr("标题列 ", "Cols "),
+                                                sheetcore::model::col_label(ca),
+                                                sheetcore::model::col_label(cb)
+                                            ));
+                                        }
+                                        let title_summary = if sheet_tags.is_empty() {
+                                            tr(
+                                                "打印区域与重复标题：未设置",
+                                                "Print area & repeat titles: None",
+                                            )
+                                            .to_string()
+                                        } else {
+                                            sheet_tags.join(" · ")
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(title_summary)
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                            if ui_kit::compact_button(
+                                                ui,
+                                                tr("设置…", "Configure…"),
+                                            )
+                                            .clicked()
+                                            {
+                                                do_page_setup_tab = Some(3);
                                             }
                                         });
                                     });
@@ -2445,6 +2658,32 @@ impl SheetApp {
                                                 self.print_studio.png_dpi = dpi;
                                             }
                                         });
+                                        let has_hf = !base_setup.header.is_empty()
+                                            || !base_setup.footer.is_empty()
+                                            || (base_setup.different_first_page
+                                                && (!base_setup.first_header.is_empty()
+                                                    || !base_setup.first_footer.is_empty()))
+                                            || (base_setup.different_odd_even
+                                                && (!base_setup.even_header.is_empty()
+                                                    || !base_setup.even_footer.is_empty()));
+                                        let fpn_txt = match base_setup.first_page_number {
+                                            Some(n) if en => format!("Start page #{n}"),
+                                            Some(n) => format!("起始页码：第 {n} 页"),
+                                            None if en => "Start page: Auto".to_string(),
+                                            None => "起始页码：自动".to_string(),
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {fpn_txt}",
+                                                if has_hf {
+                                                    tr("页眉/页脚：已设置", "Header/Footer: Set")
+                                                } else {
+                                                    tr("页眉/页脚：无", "Header/Footer: None")
+                                                }
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                        );
                                         ui.horizontal_wrapped(|ui| {
                                             if ui_kit::secondary_button(
                                                 ui,
@@ -2452,20 +2691,15 @@ impl SheetApp {
                                             )
                                             .clicked()
                                             {
-                                                self.dialogs.page_setup.hf_dlg = true;
-                                                self.print_studio.hf_draft = None;
+                                                do_page_setup_tab = Some(2);
                                             }
-                                            let ps_btn_resp = ui_kit::secondary_button(
+                                            if ui_kit::secondary_button(
                                                 ui,
-                                                tr("高级页面设置…", "Page Setup…"),
-                                            );
-                                            #[cfg(test)]
+                                                tr("完整页面设置…", "Page Setup…"),
+                                            )
+                                            .clicked()
                                             {
-                                                self.print_studio.last_page_setup_btn_rect =
-                                                    Some((ps_btn_resp.rect, ui.clip_rect()));
-                                            }
-                                            if ps_btn_resp.clicked() {
-                                                do_page_setup = true;
+                                                do_page_setup_tab = Some(0);
                                             }
                                         });
                                     });
@@ -3009,22 +3243,41 @@ impl SheetApp {
                                                                     tr("下边距", "Bottom Margin"),
                                                                 ),
                                                             ];
-                                                            let margin_inches_at = |idx: usize, pos: Pos2| -> f32 {
-                                                                match idx {
-                                                                    0 => ((pos.x - pr.min.x)
-                                                                        / (72.0 * s_pt))
-                                                                        .clamp(0.0, 2.5),
-                                                                    1 => ((pr.max.x - pos.x)
-                                                                        / (72.0 * s_pt))
-                                                                        .clamp(0.0, 2.5),
-                                                                    2 => ((pos.y - pr.min.y)
-                                                                        / (72.0 * s_pt))
-                                                                        .clamp(0.0, 2.5),
-                                                                    _ => ((pr.max.y - pos.y)
-                                                                        / (72.0 * s_pt))
-                                                                        .clamp(0.0, 2.5),
-                                                                }
-                                                            };
+                                                            let pw_in = pw / 72.0;
+                                                            let ph_in = ph / 72.0;
+                                                            let margin_inches_at =
+                                                                |idx: usize, pos: Pos2, cur: [f32; 6]| -> f32 {
+                                                                    match idx {
+                                                                        0 => {
+                                                                            let max_l = (pw_in - cur[1] - 1.0)
+                                                                                .clamp(0.0, 4.0);
+                                                                            ((pos.x - pr.min.x)
+                                                                                / (72.0 * s_pt))
+                                                                                .clamp(0.0, max_l)
+                                                                        }
+                                                                        1 => {
+                                                                            let max_r = (pw_in - cur[0] - 1.0)
+                                                                                .clamp(0.0, 4.0);
+                                                                            ((pr.max.x - pos.x)
+                                                                                / (72.0 * s_pt))
+                                                                                .clamp(0.0, max_r)
+                                                                        }
+                                                                        2 => {
+                                                                            let max_t = (ph_in - cur[3] - 1.0)
+                                                                                .clamp(0.0, 4.0);
+                                                                            ((pos.y - pr.min.y)
+                                                                                / (72.0 * s_pt))
+                                                                                .clamp(0.0, max_t)
+                                                                        }
+                                                                        _ => {
+                                                                            let max_b = (ph_in - cur[2] - 1.0)
+                                                                                .clamp(0.0, 4.0);
+                                                                            ((pr.max.y - pos.y)
+                                                                                / (72.0 * s_pt))
+                                                                                .clamp(0.0, max_b)
+                                                                        }
+                                                                    }
+                                                                };
                                                             let mut drag_readout: Option<(Pos2, &str, f32)> = None;
                                                             for (idx, hrect, horiz, label) in
                                                                 handles
@@ -3048,8 +3301,11 @@ impl SheetApp {
                                                                     && let Some(pos) =
                                                                         hr.interact_pointer_pos()
                                                                 {
-                                                                    let inches =
-                                                                        margin_inches_at(idx, pos);
+                                                                    let inches = margin_inches_at(
+                                                                        idx,
+                                                                        pos,
+                                                                        active_margins,
+                                                                    );
                                                                     active_margins[idx] = inches;
                                                                     self.print_studio.drag_margins =
                                                                         Some((
@@ -3082,8 +3338,10 @@ impl SheetApp {
                                                                     if let Some(pos) =
                                                                         hr.interact_pointer_pos()
                                                                     {
+                                                                        let mut cur = active_margins;
+                                                                        cur[0..4].copy_from_slice(&dm);
                                                                         dm[idx] = margin_inches_at(
-                                                                            idx, pos,
+                                                                            idx, pos, cur,
                                                                         );
                                                                     }
                                                                     active_margins[0..4]
@@ -3096,6 +3354,7 @@ impl SheetApp {
                                                                 pr,
                                                                 ph,
                                                                 active_margins,
+                                                                show_hf_guides,
                                                             );
                                                             if let Some((pos, label, inches)) =
                                                                 drag_readout
@@ -3183,6 +3442,7 @@ impl SheetApp {
                                                                     pr2,
                                                                     ph,
                                                                     active_margins,
+                                                                    show_hf_guides,
                                                                 );
                                                             }
                                                         }
@@ -3211,9 +3471,26 @@ impl SheetApp {
                 p.margins[3] = dm[3];
             });
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.print_studio.drag_margins = None;
-            open = false;
+        let no_popup_or_menu =
+            !ctx.memory(|m| m.any_popup_open()) && !ui_kit::any_text_edit_context_menu_open(ctx);
+        if !child_modal_open && no_popup_or_menu {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.print_studio.drag_margins = None;
+                open = false;
+            } else if !ctx.wants_keyboard_input() && total > 1 {
+                let step = if self.print_studio.facing_pages { 2 } else { 1 };
+                ctx.input(|i| {
+                    if i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight) {
+                        goto_page = Some((page_no + step).min(total - 1));
+                    } else if i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft) {
+                        goto_page = Some(page_no.saturating_sub(step));
+                    } else if i.key_pressed(Key::Home) {
+                        goto_page = Some(0);
+                    } else if i.key_pressed(Key::End) {
+                        goto_page = Some(total - 1);
+                    }
+                });
+            }
         }
         if let Some(p) = goto_page {
             self.dialogs.page_setup.preview_page = p;
@@ -3226,7 +3503,7 @@ impl SheetApp {
             || do_system_print
             || do_export_pdf
             || do_export_png
-            || do_page_setup
+            || do_page_setup_tab.is_some()
             || !open
         {
             self.flush_watermark_draft();
@@ -3243,7 +3520,8 @@ impl SheetApp {
         if do_export_png {
             self.export_current_page_png_dialog();
         }
-        if do_page_setup {
+        if let Some(tab) = do_page_setup_tab {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("page_setup_active_tab"), tab));
             self.open_page_setup();
         }
         if !open {
