@@ -14277,6 +14277,7 @@ impl SheetApp {
         self.workspace.wb_epoch.hash(&mut h);
         self.doc_gen.hash(&mut h);
         sh.hidden_rows.revision().hash(&mut h);
+        sh.in_place_advanced_filter.hash(&mut h);
         sh.cell_revision().hash(&mut h);
         sh.display_style_revision().hash(&mut h);
         sh.tables.len().hash(&mut h);

@@ -60,16 +60,35 @@ impl Sheet {
             }
         }
         self.separate_table_filter();
+        if filter.is_some() {
+            self.in_place_advanced_filter = false;
+        }
         self.filter = filter;
         self.filter_dirty = true;
         self.bump_display_style_revision();
         true
     }
 
+    /// Fast O(1) check for an explicitly active in-place Advanced Filter on this sheet.
+    /// Automatically false when an ordinary AutoFilter is active or no filter-hidden rows exist.
+    #[inline]
+    pub fn has_active_in_place_advanced_filter(&self) -> bool {
+        self.in_place_advanced_filter
+            && self.ordinary_filter().is_none()
+            && !self.hidden_rows.is_empty()
+    }
+
     /// True when the sheet currently has filter-hidden rows without an ordinary
     /// worksheet AutoFilter that are not explained by active table filters alone
     /// (i.e. an active in-place Advanced Filter).
     pub fn has_in_place_advanced_filter(&self, styles: &StyleTable, sys: DateSystem) -> bool {
+        if self.has_active_in_place_advanced_filter() {
+            return true;
+        }
+        self.has_in_place_advanced_filter_by_rows(styles, sys)
+    }
+
+    fn has_in_place_advanced_filter_by_rows(&self, styles: &StyleTable, sys: DateSystem) -> bool {
         if self.ordinary_filter().is_some() || self.hidden_rows.is_empty() {
             return false;
         }
@@ -140,6 +159,9 @@ impl Sheet {
             table.filter = None;
         } else {
             table.filter = filter.map(Box::new);
+        }
+        if self.hidden_rows.is_empty() {
+            self.in_place_advanced_filter = false;
         }
         self.filter_dirty = true;
         true
@@ -262,9 +284,14 @@ impl crate::Workbook {
 
     /// Refresh after moving cells and table columns, including dropping the last
     /// filtered column. A manual hide belongs to a separate set of rows.
-    /// Preserves any active in-place Advanced Filter hidden rows.
+    /// Preserves any explicitly active in-place Advanced Filter hidden rows without
+    /// misidentifying stale ordinary filtered Excel Table rows as an Advanced Filter.
     pub fn refresh_table_filter_rows(&mut self, sheet: usize) {
-        if self.has_in_place_advanced_filter(sheet) {
+        if self
+            .sheets
+            .get(sheet)
+            .is_some_and(Sheet::has_active_in_place_advanced_filter)
+        {
             return;
         }
         self.refresh_table_filter_rows_unchecked(sheet);
@@ -282,11 +309,12 @@ impl crate::Workbook {
         });
         if needs_refresh {
             let hidden = self.filtered_rows_for_sheet(sheet);
-            if let Some(sh) = self.sheets.get_mut(sheet)
-                && sh.hidden_rows != hidden
-            {
-                sh.hidden_rows = hidden;
-                sh.filter_dirty = true;
+            if let Some(sh) = self.sheets.get_mut(sheet) {
+                sh.in_place_advanced_filter = false;
+                if sh.hidden_rows != hidden {
+                    sh.hidden_rows = hidden;
+                    sh.filter_dirty = true;
+                }
             }
         }
     }
@@ -295,17 +323,38 @@ impl crate::Workbook {
     /// Advanced Filter was active prior to the replay. Returns `true` if visibility changed.
     pub fn refresh_table_filter_rows_for_undo(&mut self, sheet: usize) -> bool {
         let hidden = self.filtered_rows_for_sheet(sheet);
-        if let Some(sh) = self.sheets.get_mut(sheet)
-            && sh.hidden_rows != hidden
-        {
-            sh.hidden_rows = hidden;
-            sh.filter_dirty = true;
-            return true;
+        if let Some(sh) = self.sheets.get_mut(sheet) {
+            sh.in_place_advanced_filter = false;
+            if sh.hidden_rows != hidden {
+                sh.hidden_rows = hidden;
+                sh.filter_dirty = true;
+                return true;
+            }
         }
         false
     }
 
     pub fn has_in_place_advanced_filter(&self, sheet: usize) -> bool {
+        if self
+            .sheets
+            .get(sheet)
+            .is_some_and(Sheet::has_active_in_place_advanced_filter)
+        {
+            return true;
+        }
+        self.has_in_place_advanced_filter_by_rows(sheet)
+    }
+
+    /// Reconcile `Sheet::in_place_advanced_filter` from the sheet's current `ordinary_filter`,
+    /// table filters, and `hidden_rows` (used after XLSX load, snapshot overlay, and filter undo/redo).
+    pub fn sync_in_place_advanced_filter_flag(&mut self, sheet: usize) {
+        let active = self.has_in_place_advanced_filter_by_rows(sheet);
+        if let Some(sh) = self.sheets.get_mut(sheet) {
+            sh.in_place_advanced_filter = active;
+        }
+    }
+
+    fn has_in_place_advanced_filter_by_rows(&self, sheet: usize) -> bool {
         let Some(sh) = self.sheets.get(sheet) else {
             return false;
         };
@@ -376,7 +425,9 @@ impl crate::Workbook {
         let sh = self.sheets.get(sheet)?;
         let cur = sh.ordinary_filter();
         let expected_hidden = self.filtered_rows_for_sheet(sheet);
-        let after_hidden = (sh.hidden_rows != expected_hidden).then_some(&sh.hidden_rows);
+        let after_hidden = (sh.has_active_in_place_advanced_filter()
+            || sh.hidden_rows != expected_hidden)
+            .then_some(&sh.hidden_rows);
         Some(SheetMetaKind::sheet_filter_with_hidden(
             None,
             cur,
@@ -393,6 +444,7 @@ impl crate::Workbook {
         }
         let hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != hidden;
         if vis_changed {
             sh.hidden_rows = hidden;
@@ -417,10 +469,17 @@ impl crate::Workbook {
             Some(ivs) => HiddenIndices::from_intervals(ivs.iter().copied()),
             None => self.filtered_rows_for_sheet(sheet),
         };
-        let sh = self.sheets.get_mut(sheet)?;
-        let vis_changed = sh.hidden_rows != new_hidden;
-        if vis_changed {
-            sh.hidden_rows = new_hidden;
+        let vis_changed = {
+            let sh = self.sheets.get_mut(sheet)?;
+            let vis_changed = sh.hidden_rows != new_hidden;
+            if vis_changed {
+                sh.hidden_rows = new_hidden;
+            }
+            sh.in_place_advanced_filter = false;
+            vis_changed
+        };
+        if after.is_none() && after_hidden.is_some() {
+            self.sync_in_place_advanced_filter_flag(sheet);
         }
         Some(vis_changed)
     }
@@ -443,6 +502,7 @@ impl crate::Workbook {
         }
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -472,6 +532,7 @@ impl crate::Workbook {
         }
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -489,15 +550,19 @@ impl crate::Workbook {
         before_hidden: HiddenIndices,
         before_filter_dirty: bool,
     ) -> bool {
-        let Some(sh) = self.sheets.get_mut(sheet) else {
-            return false;
+        let vis_changed = {
+            let Some(sh) = self.sheets.get_mut(sheet) else {
+                return false;
+            };
+            sh.separate_table_filter();
+            sh.filter = before;
+            let vis_changed = sh.hidden_rows != before_hidden;
+            sh.hidden_rows = before_hidden;
+            sh.filter_dirty = before_filter_dirty;
+            sh.bump_display_style_revision();
+            vis_changed
         };
-        sh.separate_table_filter();
-        sh.filter = before;
-        let vis_changed = sh.hidden_rows != before_hidden;
-        sh.hidden_rows = before_hidden;
-        sh.filter_dirty = before_filter_dirty;
-        sh.bump_display_style_revision();
+        self.sync_in_place_advanced_filter_flag(sheet);
         vis_changed
     }
 
@@ -513,14 +578,18 @@ impl crate::Workbook {
         before_hidden: HiddenIndices,
         before_filter_dirty: bool,
     ) -> bool {
-        let Some(sh) = self.sheets.get_mut(sheet) else {
-            return false;
+        let vis_changed = {
+            let Some(sh) = self.sheets.get_mut(sheet) else {
+                return false;
+            };
+            sh.set_table_filter(name, range, before);
+            let vis_changed = sh.hidden_rows != before_hidden;
+            sh.hidden_rows = before_hidden;
+            sh.filter_dirty = before_filter_dirty;
+            sh.bump_display_style_revision();
+            vis_changed
         };
-        sh.set_table_filter(name, range, before);
-        let vis_changed = sh.hidden_rows != before_hidden;
-        sh.hidden_rows = before_hidden;
-        sh.filter_dirty = before_filter_dirty;
-        sh.bump_display_style_revision();
+        self.sync_in_place_advanced_filter_flag(sheet);
         vis_changed
     }
 
@@ -549,6 +618,7 @@ impl crate::Workbook {
             sh.filter = None;
             res
         };
+        let adv_hid_any = !adv_hidden.is_empty();
         let table_hidden = self.filtered_rows_for_sheet(sheet);
         let final_hidden = if table_hidden.is_empty() {
             adv_hidden
@@ -565,6 +635,7 @@ impl crate::Workbook {
             .ok_or_else(|| "工作表不存在".to_string())?;
         let vis_changed = sh.hidden_rows != final_hidden;
         sh.hidden_rows = final_hidden;
+        sh.in_place_advanced_filter = adv_hid_any;
         sh.filter_dirty = true;
         sh.bump_display_style_revision();
         Ok((rep, vis_changed))
@@ -580,6 +651,7 @@ impl crate::Workbook {
         let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         sh.hidden_rows = new_hidden;
+        sh.in_place_advanced_filter = false;
         sh.filter_dirty = true;
         sh.bump_display_style_revision();
         Some(vis_changed)
@@ -594,6 +666,7 @@ impl crate::Workbook {
         }
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -625,6 +698,7 @@ impl crate::Workbook {
         };
         let hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != hidden;
         if vis_changed {
             sh.hidden_rows = hidden;
@@ -668,6 +742,7 @@ impl crate::Workbook {
         };
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -703,6 +778,7 @@ impl crate::Workbook {
         };
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -744,6 +820,7 @@ impl crate::Workbook {
         };
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -774,6 +851,7 @@ impl crate::Workbook {
         };
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -829,6 +907,7 @@ impl crate::Workbook {
         };
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
+        sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -1231,5 +1310,207 @@ mod tests {
         crate::band_delete::apply(&mut wb, 0, &bands);
         assert_eq!(wb.sheets[0].hidden_rows, adv_hidden);
         assert!(wb.has_in_place_advanced_filter(0));
+
+        // 4. Coexisting active filtered Table + overlapping in-place Advanced Filter (adv hidden
+        // rows completely inside table's row range) survives refresh, CellShift, move_cols_wb,
+        // TablePatch, BandDelete, and ConditionalPastePatch — and clearing restores normal refresh.
+        let mut co = Workbook::new_blank();
+        {
+            let sh = co.sheet_mut(0);
+            sh.set(0, 0, text("Tag"));
+            for (r, tag) in [(1, "skip"), (2, "keep"), (3, "skip"), (4, "keep")] {
+                sh.set(r, 0, text(tag));
+            }
+            let mut tf = Filter::new(0, 0, 4, 0);
+            tf.allows.insert(0, ["keep".to_string()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "Tbl1".into(),
+                display: "Tbl1".into(),
+                range: (0, 0, 4, 0),
+                header_row: true,
+                columns: vec!["Tag".into()],
+                column_ids: vec![1],
+                filter: Some(Box::new(tf)),
+                ..Default::default()
+            });
+            // Data D1:D5 + criteria F1:F2 (Area = East -> hides rows 2 & 3, both inside Tbl1 1..=4!)
+            sh.set(0, 3, text("Area"));
+            for (r, area) in [(1, "East"), (2, "West"), (3, "West"), (4, "East")] {
+                sh.set(r, 3, text(area));
+            }
+            sh.set(0, 5, text("Area"));
+            sh.set(1, 5, text("East"));
+        }
+        co.refresh_table_filter_rows(0);
+        assert_eq!(co.sheets[0].hidden_rows.intervals(), &[(1, 1), (3, 3)]);
+        assert!(!co.sheets[0].in_place_advanced_filter);
+
+        co.run_in_place_advanced_filter(0, (0, 3, 4, 3), Some((0, 5, 1, 5)), false)
+            .unwrap();
+        assert!(co.sheets[0].in_place_advanced_filter);
+        assert!(co.has_in_place_advanced_filter(0));
+        let co_adv = co.sheets[0].hidden_rows.clone();
+        assert_eq!(co_adv.intervals(), &[(1, 3)]);
+
+        co.refresh_table_filter_rows(0);
+        assert_eq!(co.sheets[0].hidden_rows, co_adv);
+
+        assert!(
+            crate::structural::CellShift::new((1, 8, 1, 8), crate::cells::Shift::Vertical, true)
+                .apply(&mut co, 0)
+        );
+        assert_eq!(co.sheets[0].hidden_rows, co_adv);
+
+        crate::structural::move_cols_wb(&mut co, 0, 8, 1, 10);
+        assert_eq!(co.sheets[0].hidden_rows, co_adv);
+
+        // ConditionalPastePatch table growth (triggers `table_edit` + `filter_dirty` in `apply_metadata`)
+        // must also preserve the coexisting overlapping in-place Advanced Filter!
+        let mut cp_draft = co.clone();
+        cp_draft.sheets[0].set(5, 0, text("keep"));
+        cp_draft.sheets[0].tables[0].range = (0, 0, 5, 0);
+        cp_draft.sheets[0]
+            .filter_for_range_mut((0, 0, 4, 0))
+            .unwrap()
+            .range = (0, 0, 5, 0);
+        let cp = crate::cell_shift_patch::ConditionalPastePatch::between(
+            &co, &cp_draft, 0, false, false,
+        )
+        .expect("conditional paste patch");
+        assert!(cp.apply(&mut co, true));
+        assert_eq!(co.sheets[0].tables[0].range, (0, 0, 5, 0));
+        assert_eq!(co.sheets[0].hidden_rows, co_adv);
+        assert!(co.sheets[0].in_place_advanced_filter);
+
+        // Clearing in-place Advanced Filter resets the flag so ordinary table refreshes work again.
+        assert_eq!(co.clear_in_place_advanced_filter(0), Some(true));
+        assert!(!co.sheets[0].in_place_advanced_filter);
+        assert!(!co.has_in_place_advanced_filter(0));
+        assert_eq!(co.sheets[0].hidden_rows.intervals(), &[(1, 1), (3, 3)]);
+        co.sheets[0].set(1, 0, text("keep"));
+        co.refresh_table_filter_rows(0);
+        assert_eq!(co.sheets[0].hidden_rows.intervals(), &[(3, 3)]);
+    }
+
+    #[test]
+    fn ordinary_filtered_table_refreshes_when_starting_with_non_empty_hidden_rows() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, text("Status"));
+            sh.set(0, 1, text("Val"));
+            for (r, (st, v)) in [
+                (1, ("keep", 10.0)),
+                (2, ("drop", 20.0)),
+                (3, ("drop", 30.0)),
+                (4, ("keep", 40.0)),
+            ] {
+                sh.set(r, 0, text(st));
+                sh.set(r, 1, num(v));
+            }
+            let mut f = Filter::new(0, 0, 4, 1);
+            f.allows.insert(0, ["keep".to_string()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "Orders".into(),
+                display: "Orders".into(),
+                range: (0, 0, 4, 1),
+                header_row: true,
+                columns: vec!["Status".into(), "Val".into()],
+                filter: Some(Box::new(f)),
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+        }
+
+        // Initial refresh hides rows 2 and 3.
+        wb.refresh_table_filter_rows(0);
+        assert!(wb.sheets[0].ordinary_filter().is_none());
+        assert!(!wb.sheets[0].in_place_advanced_filter);
+        assert_eq!(wb.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+
+        // 1. Cell edit shrinks hidden set {2, 3} -> {3}: refresh_table_filter_rows MUST unhide row 2.
+        wb.sheets[0].set(2, 0, text("keep"));
+        wb.refresh_table_filter_rows(0);
+        assert_eq!(
+            wb.sheets[0].hidden_rows.intervals(),
+            &[(3, 3)],
+            "row 2 now matches and must be unhidden"
+        );
+
+        // 2. move_rows_wb shifts hidden row 3 -> row 1: refresh MUST update hidden_rows to {1}.
+        crate::structural::move_rows_wb(&mut wb, 0, 3, 1, 1);
+        assert_eq!(
+            wb.sheets[0].hidden_rows.intervals(),
+            &[(1, 1)],
+            "moved non-matching row must be hidden at row 1 and row 3 unhidden"
+        );
+
+        // 3. CellShift (invoking `CoordTransform::apply_workbook_references -> refresh_table_filter_rows`)
+        //    after editing row 1 to "keep" must update stale non-empty `hidden_rows = {1}` -> `{}`!
+        wb.sheets[0].set(1, 0, text("keep"));
+        assert!(
+            crate::structural::CellShift::new((1, 5, 1, 5), crate::cells::Shift::Vertical, true)
+                .apply(&mut wb, 0)
+        );
+        assert!(
+            wb.sheets[0].hidden_rows.is_empty(),
+            "CellShift refresh after row 1 becomes matching must clear hidden_rows: {:?}",
+            wb.sheets[0].hidden_rows.intervals()
+        );
+
+        // 3b. Re-hide {2, 3}, then `insert_rows_at_positions` inside table shifts & refreshes rows!
+        wb.sheets[0].set(2, 0, text("drop"));
+        wb.sheets[0].set(3, 0, text("drop"));
+        wb.refresh_table_filter_rows(0);
+        assert_eq!(wb.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+        wb.sheets[0]
+            .filter_for_range_mut((0, 0, 4, 1))
+            .unwrap()
+            .allows
+            .get_mut(&0)
+            .unwrap()
+            .insert(String::new());
+        crate::structural::insert_rows_at_positions(&mut wb, 0, &[2], false);
+        assert_eq!(
+            wb.sheets[0].hidden_rows.intervals(),
+            &[(3, 4)],
+            "insert_rows_at_positions must refresh shifted hidden rows to {{3, 4}}"
+        );
+        // Delete row 2 back so table returns to 0..=4 with hidden rows {2, 3}
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::DeleteRows { at: 2, n: 1 },
+        );
+        assert_eq!(wb.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+
+        // 4. Clear criteria directly and call refresh_table_filter_rows -> {}!
+        wb.sheets[0]
+            .filter_for_range_mut((0, 0, 4, 1))
+            .unwrap()
+            .clear_all_criteria();
+        wb.refresh_table_filter_rows(0);
+        assert!(
+            wb.sheets[0].hidden_rows.is_empty(),
+            "clearing last active table filter criteria must unhide all rows"
+        );
+
+        // 5. Re-hide {2, 3}, then drop the last filtered column (DeleteCols col 0) -> {}!
+        wb.sheets[0]
+            .filter_for_range_mut((0, 0, 4, 1))
+            .unwrap()
+            .allows
+            .insert(0, ["keep".to_string()].into_iter().collect());
+        wb.refresh_table_filter_rows(0);
+        assert_eq!(wb.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::DeleteCols { at: 0, n: 1 },
+        );
+        assert!(
+            wb.sheets[0].hidden_rows.is_empty(),
+            "dropping the last filtered column of a table must clear hidden_rows"
+        );
     }
 }

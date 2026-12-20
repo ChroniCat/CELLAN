@@ -381,6 +381,210 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
     assert!(app2.apply_undo(false));
     assert_eq!(app2.wb.sheet(0).tables[0].range, (0, 0, 1, 0));
     assert!(!app2.wb.sheet(0).hidden_rows.contains(&2), "undoing table growth must unhide dropped row");
+
+    // 6. Coexisting active filtered Table + overlapping in-place Advanced Filter applied via UI
+    //    command (with undo/redo): survives Sort/Dedup/Table-growth/recalc, and Undo clears the
+    //    flag so subsequent ordinary table-filter refreshes work normally again.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app3.wb.sheet_mut(0);
+        // Active table in A1:A5 hiding rows 1 & 3 ("skip")
+        sh.set(0, 0, txt("Tag"));
+        for (r, tag) in [(1, "skip"), (2, "keep"), (3, "skip"), (4, "keep")] {
+            sh.set(r, 0, txt(tag));
+        }
+        let mut tf = Filter::new(0, 0, 4, 0);
+        tf.allows.insert(0, ["keep".to_string()].into_iter().collect());
+        sh.tables.push(Table {
+            name: "ActiveTbl".into(),
+            display: "ActiveTbl".into(),
+            range: (0, 0, 4, 0),
+            header_row: true,
+            columns: vec!["Tag".into()],
+            filter: Some(Box::new(tf)),
+            ..Default::default()
+        });
+        // Data C1:C5 + criteria E1:E2 (Area = East -> hides rows 2 & 3, both inside ActiveTbl 1..=4)
+        sh.set(0, 2, txt("Area"));
+        for (r, area) in [(1, "East"), (2, "West"), (3, "West"), (4, "East")] {
+            sh.set(r, 2, txt(area));
+        }
+        sh.set(0, 4, txt("Area"));
+        sh.set(1, 4, txt("East"));
+        // Separate sortable/dedupable block G1:G5
+        sh.set(0, 6, txt("Note"));
+        for (r, v) in [(1, "z"), (2, "a"), (3, "a"), (4, "m")] {
+            sh.set(r, 6, txt(v));
+        }
+    }
+    app3.recalc_filter_hidden();
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 1), (3, 3)]);
+    assert!(!app3.wb.sheet(0).in_place_advanced_filter);
+
+    app3.apply_adv_filter_dlg(&crate::AdvFilterDlg {
+        list_range: "C1:C5".into(),
+        criteria_range: "E1:E2".into(),
+        copy_to: String::new(),
+        in_place: true,
+        unique_only: false,
+        msg: String::new(),
+    })
+    .unwrap();
+    assert!(app3.wb.sheet(0).in_place_advanced_filter);
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+
+    // Direct recalc, Sort, and Dedup must preserve the overlapping in-place Advanced Filter.
+    app3.recalc_filter_hidden();
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+    app3.run_reorder(
+        (0, 6, 4, 6),
+        Operation::Rows {
+            col: 6,
+            asc: true,
+            detect_header: true,
+        },
+    );
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+    assert!(app3.apply_undo(false), "undo sort");
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+
+    // Undo the in-place Advanced Filter itself -> flag clears and normal table refreshes resume!
+    assert!(app3.apply_undo(false), "undo advanced filter");
+    assert!(!app3.wb.sheet(0).in_place_advanced_filter);
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 1), (3, 3)]);
+    app3.wb.sheet_mut(0).set(1, 0, txt("keep"));
+    app3.recalc_filter_hidden();
+    assert_eq!(
+        app3.wb.sheet(0).hidden_rows.intervals(),
+        &[(3, 3)],
+        "after undoing advanced filter, ordinary table filter refresh must unhide row 1"
+    );
+
+    // Restore row 1 and Redo the in-place Advanced Filter -> protection resumes!
+    app3.wb.sheet_mut(0).set(1, 0, txt("skip"));
+    app3.recalc_filter_hidden();
+    assert!(app3.apply_undo(true), "redo advanced filter");
+    assert!(app3.wb.sheet(0).in_place_advanced_filter);
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+    app3.recalc_filter_hidden();
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+}
+
+#[test]
+fn item17_ordinary_filtered_table_updates_and_unhides_from_non_empty_hidden_rows() {
+    let _env = TestEnv::new("item17-ordinary-table-filter-unhide");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, txt("Kind"));
+        sh.set(0, 1, txt("Amt"));
+        for (r, (k, a)) in [
+            (1, ("keep", 1.0)),
+            (2, ("drop", 10.0)),
+            (3, ("drop", 10.0)),
+            (4, ("keep", 2.0)),
+        ] {
+            sh.set(r, 0, txt(k));
+            sh.set(r, 1, num(a));
+        }
+        let mut f = Filter::new(0, 0, 4, 1);
+        // Allow "keep" and blank so Dedup clearing duplicate row 3 makes it visible.
+        f.allows.insert(
+            0,
+            ["keep".to_string(), String::new()].into_iter().collect(),
+        );
+        sh.tables.push(Table {
+            name: "Sales".into(),
+            display: "Sales".into(),
+            range: (0, 0, 4, 1),
+            header_row: true,
+            columns: vec!["Kind".into(), "Amt".into()],
+            filter: Some(Box::new(f)),
+            ..Default::default()
+        });
+    }
+
+    // Start with non-empty hidden_rows = {2, 3} on an ordinary filtered Excel Table.
+    app.recalc_filter_hidden();
+    assert!(app.wb.sheet(0).ordinary_filter().is_none());
+    assert!(!app.wb.sheet(0).in_place_advanced_filter);
+    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 3)]);
+
+    // 1. Remove Duplicates shrinks hidden set {2, 3} -> {2} (strict subset!):
+    //    row 3 becomes ("keep", 2) and row 4 becomes blank (""), so row 3 MUST be unhidden!
+    app.run_reorder(
+        (0, 0, 4, 1),
+        Operation::Dedup {
+            cols: vec![0, 1],
+            header: true,
+            total_data_rows: 4,
+        },
+    );
+    assert_eq!(
+        app.wb.sheet(0).hidden_rows.intervals(),
+        &[(2, 2)],
+        "Dedup shrinking table hidden rows from {{2,3}} to subset {{2}} must unhide row 3"
+    );
+
+    // 2. Sort shifts hidden row {2} -> {1} ("drop" < "keep"):
+    //    row 2 becomes visible and row 1 becomes hidden!
+    app.run_reorder(
+        (0, 0, 3, 1),
+        Operation::Rows {
+            col: 0,
+            asc: true,
+            detect_header: true,
+        },
+    );
+    assert_eq!(
+        app.wb.sheet(0).hidden_rows.intervals(),
+        &[(1, 1)],
+        "Sort shifting hidden row from 2 to 1 must update hidden_rows to {{1}}"
+    );
+
+    // 3. Direct cell edit shrinking {1, 2} -> {2} (strict subset) + recalc_filter_hidden:
+    app.wb.sheet_mut(0).set(2, 0, txt("drop"));
+    app.recalc_filter_hidden();
+    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(1, 2)]);
+    app.wb.sheet_mut(0).set(1, 0, txt("keep"));
+    app.recalc_filter_hidden();
+    assert_eq!(
+        app.wb.sheet(0).hidden_rows.intervals(),
+        &[(2, 2)],
+        "subset shrink via cell edit + recalc_filter_hidden must unhide row 1"
+    );
+
+    // 4. Shrinking table range so previously hidden row 4 lies outside active table range:
+    app.wb.sheet_mut(0).set(4, 0, txt("drop"));
+    app.recalc_filter_hidden();
+    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2), (4, 4)]);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.tables[0].range = (0, 0, 3, 1);
+        sh.tables[0].sync_filter_bounds();
+    }
+    app.recalc_filter_hidden();
+    assert_eq!(
+        app.wb.sheet(0).hidden_rows.intervals(),
+        &[(2, 2)],
+        "shrinking table range must unhide row 4 that now lies outside the table"
+    );
+
+    // 5. Clearing last active table filter criteria + recalc_filter_hidden must unhide ALL rows!
+    app.wb
+        .sheet_mut(0)
+        .tables[0]
+        .filter
+        .as_deref_mut()
+        .unwrap()
+        .clear_all_criteria();
+    app.recalc_filter_hidden();
+    assert!(
+        app.wb.sheet(0).hidden_rows.is_empty(),
+        "clearing last active table filter + recalc_filter_hidden must unhide all rows: {:?}",
+        app.wb.sheet(0).hidden_rows.intervals()
+    );
 }
 
 #[test]

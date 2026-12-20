@@ -5933,6 +5933,16 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
         }
         let meta_sync = ctx.undo.take_meta_sync();
+        for (si, kind) in &meta_sync {
+            if matches!(
+                kind,
+                SheetMetaKind::SheetFilter { .. }
+                    | SheetMetaKind::TableFilter { .. }
+                    | SheetMetaKind::AutoFilter { .. }
+            ) {
+                ctx.wb.sync_in_place_advanced_filter_flag(*si);
+            }
+        }
         let meta_recalc = ctx.undo.take_needs_recalc();
         (
             applied,

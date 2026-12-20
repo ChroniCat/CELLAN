@@ -1074,54 +1074,10 @@ impl ConditionalPastePatch {
         }
         for s in &self.sheets {
             if let Some(edit) = &s.table_edit {
-                let prev_table = if forward { &edit.before } else { &edit.after };
-                let prev_active_range = prev_table
-                    .filter
-                    .as_deref()
-                    .filter(|f| f.has_any_active())
-                    .or_else(|| {
-                        wb.sheets
-                            .get(s.sheet)
-                            .and_then(|sh| sh.filter.as_ref())
-                            .filter(|f| {
-                                prev_table.filter_range() == Some(f.range) && f.has_any_active()
-                            })
-                    })
-                    .map(|f| f.range);
-                let had_adv = wb.sheets.get(s.sheet).is_some_and(|sh| {
-                    if sh.ordinary_filter().is_some() || sh.hidden_rows.is_empty() {
-                        return false;
-                    }
-                    let mut active_ranges: Vec<(u32, u32)> = Vec::new();
-                    if let Some(r) = prev_active_range
-                        && r.0 < r.2
-                    {
-                        active_ranges.push((r.0 + 1, r.2));
-                    }
-                    for f in sh.filters() {
-                        if f.has_any_active() && f.range.0 < f.range.2 {
-                            active_ranges.push((f.range.0 + 1, f.range.2));
-                        }
-                    }
-                    if active_ranges.is_empty() {
-                        return true;
-                    }
-                    active_ranges.sort_unstable();
-                    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(active_ranges.len());
-                    for (a, b) in active_ranges {
-                        if let Some(last) = merged.last_mut()
-                            && a <= last.1.saturating_add(1)
-                        {
-                            last.1 = last.1.max(b);
-                        } else {
-                            merged.push((a, b));
-                        }
-                    }
-                    sh.hidden_rows.intervals().iter().any(|&(lo, hi)| {
-                        let idx = merged.partition_point(|&(a, _)| a <= lo);
-                        !(idx > 0 && merged[idx - 1].1 >= hi)
-                    })
-                });
+                let had_adv = wb
+                    .sheets
+                    .get(s.sheet)
+                    .is_some_and(crate::Sheet::has_active_in_place_advanced_filter);
                 let sh = wb.sheet_mut(s.sheet);
                 edit.apply(sh, forward);
                 if edit.before.filter != edit.after.filter || edit.filter {

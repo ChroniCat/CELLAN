@@ -2199,6 +2199,7 @@ fn restore_hidden_rows_in_workbook(
     if manual.is_some() {
         wb.sheets[sheet_idx].hidden_rows_user = HiddenIndices::from_intervals(saved);
     }
+    wb.sync_in_place_advanced_filter_flag(sheet_idx);
 }
 
 fn clip_intervals(a: &[(u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {

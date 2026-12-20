@@ -5671,6 +5671,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
             snap.cols = sh.cols.clone();
             snap.rows = sh.rows.clone();
             snap.hidden_rows = sh.hidden_rows.clone();
+            snap.in_place_advanced_filter = sh.in_place_advanced_filter;
             snap.hidden_rows_user = sh.hidden_rows_user.clone();
             snap.hidden_cols = sh.hidden_cols.clone();
             snap.filter = sh.filter.clone();

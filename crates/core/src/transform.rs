@@ -63,6 +63,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         zoom_scale,
         show_gridlines,
         show_headings,
+        in_place_advanced_filter,
 
         // ---- DerivedOrDirty: caches, revisions, dirty flags & save journals ----
         shared_lookup,
@@ -166,6 +167,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(zoom_scale, FieldCoordPolicy::CoordFree);
     assert_field_policy(show_gridlines, FieldCoordPolicy::CoordFree);
     assert_field_policy(show_headings, FieldCoordPolicy::CoordFree);
+    assert_field_policy(in_place_advanced_filter, FieldCoordPolicy::CoordFree);
 
     // DerivedOrDirty
     assert_field_policy(shared_lookup, FieldCoordPolicy::DerivedOrDirty);

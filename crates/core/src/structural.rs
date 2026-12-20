@@ -3276,6 +3276,9 @@ fn apply_structural_wb_inner(
             sheet.filter_dirty = true;
         }
     }
+    if wb.sheets[sheet_idx].hidden_rows.is_empty() {
+        wb.sheets[sheet_idx].in_place_advanced_filter = false;
+    }
     if !deferred_fills.is_empty() {
         if inherit_borders {
             wb.sheets[sheet_idx].fit_table_fill_borders(&mut wb.styles, &mut deferred_fills);
@@ -4319,6 +4322,9 @@ pub fn delete_row_intervals_wb(
         } else {
             wb.refresh_table_filter_rows_unchecked(sheet_idx);
         }
+    }
+    if wb.sheets[sheet_idx].hidden_rows.is_empty() {
+        wb.sheets[sheet_idx].in_place_advanced_filter = false;
     }
     if wb.biff8_source.is_some() {
         for &(lo, hi) in del_map.intervals.iter().rev() {
