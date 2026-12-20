@@ -2146,13 +2146,13 @@ fn ensure_parts_inner(
                 for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
                     let id = node.attribute("Id");
                     let target = if id.is_some() && id == book_rid.as_deref() {
-                        Some(link.target.as_str())
+                        Some(normalize_ooxml_file_target(&link.target))
                     } else if id.is_some() && id == abs_rid.as_deref() {
-                        link.abs.as_deref()
+                        link.abs.as_deref().map(normalize_ooxml_file_target)
                     } else { None };
                     if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
-                        if old.value() != target {
-                            result.replace_range(old.range_value(), &xml_escape(target));
+                        if old.value() != target.as_ref() {
+                            result.replace_range(old.range_value(), &xml_escape(target.as_ref()));
                         }
                     }
                 }
@@ -2239,9 +2239,10 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
 }
 
 fn link_rels_xml(link: &ExternalBook) -> String {
+    let target = sanitize_new_ooxml_file_target(&link.target);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/></Relationships>",
-        xml_escape(&link.target)
+        xml_escape(&target)
     )
 }
 
@@ -2474,9 +2475,12 @@ pub fn resolve_safe_local_path(link: &ExternalBook, base: &Path) -> Option<PathB
     // 1) 相对路径（禁止 ..、盘符与根路径）
     let raw_target = link.target.trim();
     if !raw_target.is_empty() && !has_external_path_syntax(raw_target) {
-        let rel = crate::path_norm::normalize_nfc(&raw_target.replace('\\', "/")).into_owned();
-        if let Some(found) = verify_inside(base.join(&rel)) {
-            return Some(found);
+        let decoded = percent_decode(raw_target);
+        if !decoded.is_empty() && !has_external_path_syntax(&decoded) {
+            let rel = crate::path_norm::normalize_nfc(&decoded.replace('\\', "/")).into_owned();
+            if let Some(found) = verify_inside(base.join(&rel)) {
+                return Some(found);
+            }
         }
     }
 
@@ -3170,27 +3174,210 @@ fn resolve_path(link: &ExternalBook, base: &Path) -> Option<PathBuf> {
     None
 }
 
-fn path_of(target: &str, base: &Path) -> PathBuf {
-    let t = target.trim();
-    // file:///F:\dir\a.xlsx、file:///F:/dir/a.xlsx 或 Unix file:///Users/dir/a.xlsx
-    let decoded = if let Some(local) = t.strip_prefix("file:///") {
-        let dec = percent_decode(local);
-        #[cfg(not(windows))]
+fn uri_scheme(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let colon = b.iter().position(|&c| c == b':')?;
+    // Single-letter prefix like `C:\...` or `Z:/...` is a Windows drive, not a URI scheme.
+    if colon < 2 || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if b[1..colon]
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        Some(&s[..colon])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_pct_byte(b: &[u8], i: usize) -> Option<u8> {
+    if b.get(i) != Some(&b'%') || i + 2 >= b.len() {
+        return None;
+    }
+    Some((decode_hex_nibble(b[i + 1])? << 4) | decode_hex_nibble(b[i + 2])?)
+}
+
+/// Convert UTF-8 percent-encoded non-ASCII bytes in an OOXML external file target
+/// (`file:///...`, `file://...`, or relative path) into raw UTF-8 IRI characters (RFC 3987).
+///
+/// Both Microsoft Excel and WPS Spreadsheets expect raw UTF-8 characters (not `%E8%B4%A7`)
+/// in `xl/externalLinks/_rels/externalLink*.xml.rels` `Target` attributes:
+/// - WPS decodes `%XX` bytes as Latin-1 (`U+00XX`), turning UTF-8 Chinese paths into mojibake.
+/// - Excel leaves non-ASCII `%XX` percent-escapes undecoded in formulas and fails to resolve them.
+///
+/// ASCII percent-escapes (`%20`, `%23`, `%25`, etc.), invalid UTF-8 byte runs, C1 controls,
+/// and non-`file:` URL schemes (`http://`, `https://`, `ftp://`, `dav://`, etc.) are preserved verbatim.
+pub fn normalize_ooxml_file_target(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    if let Some(scheme) = uri_scheme(raw)
+        && !scheme.eq_ignore_ascii_case("file")
+    {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        if let Some(first) = decode_pct_byte(bytes, i)
+            && first >= 0x80
         {
-            let b = dec.as_bytes();
-            let has_win_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-            if !has_win_drive && !dec.starts_with('/') {
-                format!("/{dec}")
+            let run_start = i;
+            buf.clear();
+            while let Some(v) = decode_pct_byte(bytes, i)
+                && v >= 0x80
+            {
+                buf.push(v);
+                i += 3;
+            }
+            if let Ok(decoded) = std::str::from_utf8(&buf)
+                && decoded.chars().all(|ch| ch >= '\u{00A0}')
+            {
+                let dst = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(raw.len());
+                    s.push_str(&raw[..run_start]);
+                    s
+                });
+                dst.push_str(decoded);
+            } else if let Some(dst) = out.as_mut() {
+                dst.push_str(&raw[run_start..i]);
+            }
+            continue;
+        }
+        let next = if bytes[i] < 0x80 {
+            i + 1
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            i + ch.len_utf8()
+        };
+        if let Some(dst) = out.as_mut() {
+            dst.push_str(&raw[i..next]);
+        }
+        i = next;
+    }
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
+/// Sanitize a brand-new `externalLinkPath` `Target` before writing a new `.rels` part:
+/// normalize non-ASCII UTF-8 `%XX` runs into raw UTF-8 IRI characters and percent-encode
+/// raw URI-illegal ASCII characters (whitespace, `#`, `?`, `^`, `` ` ``, `{`, `}`, `<`, `>`, `"`)
+/// without touching existing `%XX` escapes or non-`file:` URL schemes.
+fn sanitize_new_ooxml_file_target(raw: &str) -> std::borrow::Cow<'_, str> {
+    let norm = normalize_ooxml_file_target(raw);
+    if let Some(scheme) = uri_scheme(&norm)
+        && !scheme.eq_ignore_ascii_case("file")
+    {
+        return norm;
+    }
+    let needs_escape = norm.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7F
+            || matches!(b, b'#' | b'?' | b'"' | b'<' | b'>' | b'{' | b'}' | b'^' | b'`')
+    });
+    if !needs_escape {
+        return norm;
+    }
+    let mut out = String::with_capacity(norm.len() + 8);
+    for ch in norm.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if b <= 0x20
+                || b == 0x7F
+                || matches!(b, b'#' | b'?' | b'"' | b'<' | b'>' | b'{' | b'}' | b'^' | b'`')
+            {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
             } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Encode a bare external workbook filename (e.g. from a user-typed formula `[预算 100%#1.xlsx]S!A1`)
+/// into an OOXML-compatible relative IRI target: non-ASCII UTF-8 stays raw, while URI-unsafe ASCII
+/// punctuation (`%`, space, `#`, `?`, etc.) is percent-encoded so Excel and WPS both resolve it.
+pub fn encode_ooxml_relative_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            let must_encode = b <= 0x20
+                || b == 0x7F
+                || matches!(
+                    b,
+                    b'%' | b'#' | b'?' | b'"' | b'<' | b'>' | b'{' | b'}' | b'|' | b'^' | b'`' | b'\\' | b'/'
+                );
+            if must_encode {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Resolve an OOXML external link target (`file:///...` IRI/URI, `file://server/...` UNC,
+/// WPS/Excel rooted `\Users\...`, or relative path) into a local/UNC filesystem `PathBuf`.
+/// Returns `None` for empty strings, non-`file:` network URLs (`http://`, `https://`, etc.),
+/// or relative paths when `base` is `None`.
+pub fn target_to_path(target: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let decoded = if let Some(scheme) = uri_scheme(t) {
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let rest = &t[scheme.len() + 1..];
+        if let Some(unc) = rest.strip_prefix("////") {
+            format!("//{}", percent_decode(unc))
+        } else if let Some(local) = rest.strip_prefix("///") {
+            let dec = percent_decode(local);
+            #[cfg(not(windows))]
+            {
+                let b = dec.as_bytes();
+                let has_win_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+                if !has_win_drive && !dec.starts_with('/') {
+                    format!("/{dec}")
+                } else {
+                    dec
+                }
+            }
+            #[cfg(windows)]
+            {
                 dec
             }
+        } else if let Some(server) = rest.strip_prefix("//") {
+            format!("//{}", percent_decode(server))
+        } else {
+            percent_decode(rest)
         }
-        #[cfg(windows)]
-        {
-            dec
-        }
-    } else if let Some(server) = t.strip_prefix("file://") {
-        format!("//{}", percent_decode(server))
     } else {
         percent_decode(t)
     };
@@ -3200,10 +3387,14 @@ fn path_of(target: &str, base: &Path) -> PathBuf {
     #[cfg(not(windows))]
     let p = PathBuf::from(nfc.replace('\\', "/"));
     if p.is_absolute() {
-        p
+        Some(p)
     } else {
-        base.join(p)
+        base.map(|b| b.join(p))
     }
+}
+
+fn path_of(target: &str, base: &Path) -> PathBuf {
+    target_to_path(target, Some(base)).unwrap_or_else(|| base.join(target.trim()))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -3766,7 +3957,7 @@ pub fn absorb_formula(wb: &mut Workbook, formula: &str) -> usize {
         }
         wb.links.push(ExternalBook {
             index: wb.links.len() + 1,
-            target: fname,
+            target: encode_ooxml_relative_segment(&fname),
             ..Default::default()
         });
         added += 1;
@@ -4534,5 +4725,152 @@ mod tests {
             "='[レポート_が_Café.xlsx]S'!A1+'[レホ\u{309A}ート_か\u{3099}_CAFE\u{0301}.xlsx]S'!A2",
         );
         assert_eq!(deduped, vec!["レポート_が_Café.xlsx".to_string()]);
+    }
+
+    #[test]
+    fn ooxml_file_target_iri_normalization_healing_and_safe_resolution() {
+        // 1. Non-ASCII UTF-8 %XX runs decode to RFC 3987 raw UTF-8 IRI while ASCII escapes stay intact.
+        let legacy_pct = "file:///Z:/%E5%B1%85%E5%AE%B6/%E7%9B%B4%E9%94%80%E8%B4%A7%E6%9F%9C/%E8%B4%A7%E6%9F%9C%E8%B7%9F%E8%B8%AA%E8%A1%A8.xlsx";
+        assert_eq!(
+            normalize_ooxml_file_target(legacy_pct),
+            "file:///Z:/居家/直销货柜/货柜跟踪表.xlsx"
+        );
+        assert_eq!(
+            normalize_ooxml_file_target("%E9%A2%84%E7%AE%97%20100%2520%231.xlsx"),
+            "预算%20100%2520%231.xlsx"
+        );
+        // Literal "%E8%B4%A7" encoded as "%25E8%25B4%25A7" must never double-decode.
+        assert!(matches!(
+            normalize_ooxml_file_target("file:///Z:/%25E8%25B4%25A7.xlsx"),
+            std::borrow::Cow::Borrowed("file:///Z:/%25E8%25B4%25A7.xlsx")
+        ));
+        // Non-file URL schemes, C1 controls, and non-UTF-8 byte runs stay untouched.
+        assert!(matches!(
+            normalize_ooxml_file_target("https://sharepoint.example.com/%E8%B4%A2%E5%8A%A1/a.xlsx"),
+            std::borrow::Cow::Borrowed("https://sharepoint.example.com/%E8%B4%A2%E5%8A%A1/a.xlsx")
+        ));
+        assert!(matches!(
+            normalize_ooxml_file_target("file:///Z:/%C2%85.xlsx"),
+            std::borrow::Cow::Borrowed("file:///Z:/%C2%85.xlsx")
+        ));
+        assert!(matches!(
+            normalize_ooxml_file_target("file:///Z:/%BB%F5.xlsx"),
+            std::borrow::Cow::Borrowed("file:///Z:/%BB%F5.xlsx")
+        ));
+        assert_eq!(
+            normalize_ooxml_file_target("file://filesrv/%E5%85%B1%E4%BA%AB/%E8%B4%A7%E6%9F%9C%20%231.xlsx"),
+            "file://filesrv/共享/货柜%20%231.xlsx"
+        );
+        assert_eq!(
+            normalize_ooxml_file_target("file:///C:/dir/%E6%97%A5%E6%9C%AC%E8%AA%9E_%F0%9F%93%8A.xlsx"),
+            "file:///C:/dir/日本語_📊.xlsx"
+        );
+        assert!(matches!(
+            normalize_ooxml_file_target("../居家%20空格/货柜%20跟踪%23表.xlsx"),
+            std::borrow::Cow::Borrowed("../居家%20空格/货柜%20跟踪%23表.xlsx")
+        ));
+
+        // 2. Brand-new link from typed formula encodes URI-unsafe ASCII but keeps Chinese raw UTF-8.
+        let mut typed_wb = Workbook::new_blank();
+        assert_eq!(absorb_formula(&mut typed_wb, "='[预算 100%#1.xlsx]Sheet1'!A1"), 1);
+        assert_eq!(typed_wb.links[0].target, "预算%20100%25%231.xlsx");
+        assert_eq!(typed_wb.links[0].file_name(), "预算 100%#1.xlsx");
+
+        // 3. Save auto-heals legacy percent-encoded UTF-8 .rels while preserving valid WPS IRI byte-for-byte.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy_corrupted.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                formula: Some("=XLOOKUP(A4,'[1]货柜跟踪表'!$A:$A,'[1]货柜跟踪表'!$BO:$BO)".into()),
+                value: Value::Number(70344.0),
+            },
+        );
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: legacy_pct.into(),
+            sheets: vec!["货柜跟踪表".into()],
+            ..Default::default()
+        });
+        crate::xlsx::save_atomic(&legacy_path, &wb).unwrap();
+        let rels_after_new = String::from_utf8(
+            crate::xlsx::read_part(&legacy_path, "xl/externalLinks/_rels/externalLink1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            rels_after_new.contains("Target=\"file:///Z:/居家/直销货柜/货柜跟踪表.xlsx\""),
+            "new externalLink rels must write raw UTF-8 IRI: {rels_after_new}"
+        );
+        assert!(!rels_after_new.contains("%E5%B1%85"));
+
+        // Inject a pre-existing corrupted .rels (as saved by older CELLAN), reload, and re-save -> healed!
+        let bad_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{legacy_pct}\" TargetMode=\"External\"/></Relationships>"
+        );
+        crate::patch::append_entry(
+            &legacy_path,
+            "xl/externalLinks/_rels/externalLink1.xml.rels",
+            bad_rels.as_bytes(),
+        )
+        .unwrap();
+        let mut loaded_bad = crate::xlsx::load(&legacy_path).unwrap();
+        assert_eq!(loaded_bad.links[0].file_name(), "货柜跟踪表.xlsx");
+        loaded_bad.dirty = true;
+        crate::xlsx::save_atomic(&legacy_path, &loaded_bad).unwrap();
+        let healed_rels = String::from_utf8(
+            crate::xlsx::read_part(&legacy_path, "xl/externalLinks/_rels/externalLink1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            healed_rels.contains("Target=\"file:///Z:/居家/直销货柜/货柜跟踪表.xlsx\""),
+            "resaving legacy percent-encoded externalLink must heal rels: {healed_rels}"
+        );
+
+        // Pre-existing WPS backslash IRI stays byte-for-byte untouched on save.
+        let wps_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"file:///Z:\\居家\\直销货柜\\货柜跟踪表.xlsx\" TargetMode=\"External\"/></Relationships>";
+        crate::patch::append_entry(
+            &legacy_path,
+            "xl/externalLinks/_rels/externalLink1.xml.rels",
+            wps_rels.as_bytes(),
+        )
+        .unwrap();
+        let mut loaded_wps = crate::xlsx::load(&legacy_path).unwrap();
+        loaded_wps.dirty = true;
+        crate::xlsx::save_atomic(&legacy_path, &loaded_wps).unwrap();
+        let kept_rels = String::from_utf8(
+            crate::xlsx::read_part(&legacy_path, "xl/externalLinks/_rels/externalLink1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept_rels, wps_rels, "valid WPS IRI rels must remain byte-for-byte untouched");
+
+        // 4. resolve_safe_local_path decodes relative %20/%23/%25 safely and still blocks %2e%2e traversal.
+        let sub = dir.path().join("子目录");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nested_src = sub.join("预算 100%20#1.xlsx");
+        crate::xlsx::save_atomic(&nested_src, &Workbook::new_blank()).unwrap();
+        let safe_link = ExternalBook {
+            index: 1,
+            target: "子目录/预算%20100%2520%231.xlsx".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_safe_local_path(&safe_link, dir.path()), Some(nested_src));
+
+        let outside = dir.path().join("secret.xlsx");
+        crate::xlsx::save_atomic(&outside, &Workbook::new_blank()).unwrap();
+        let traversal = ExternalBook {
+            index: 1,
+            target: "%2e%2e/secret.xlsx".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_safe_local_path(&traversal, &sub),
+            None,
+            "percent-encoded parent directory traversal must stay blocked"
+        );
     }
 }

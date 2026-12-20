@@ -5720,7 +5720,9 @@ fn workbench_review_changed_source_with_uri_punctuation_resolves_after_reopen() 
     let file = env.path("预算 100%20#1.xlsx");
     sheetcore::xlsx::save_atomic(&file,&Workbook::new_blank()).unwrap();
     let (target,absolute) = SheetApp::xlink_file_targets(Some(&book),&file).unwrap();
-    assert!(target.contains("%2520%23"));
+    assert_eq!(target, "预算%20100%2520%231.xlsx");
+    assert!(absolute.ends_with("/预算%20100%2520%231.xlsx"), "{absolute}");
+    assert!(!target.contains("%E9%A2%84") && !absolute.contains("%E9%A2%84"));
     let mut wb = Workbook::new_blank();
     wb.links.push(sheetcore::xlinks::ExternalBook{index:1,target,abs:Some(absolute),..Default::default()});
     sheetcore::xlsx::save_atomic(&book,&wb).unwrap();
