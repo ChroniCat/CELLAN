@@ -809,6 +809,27 @@ impl SheetApp {
         let mut notes_synced = false;
         let mut hyperlinks_synced = false;
         let mut changed = false;
+        let mut remote_filter_anchor = (sheet == self.sheet_idx
+            && matches!(
+                &kind,
+                SheetMetaKind::TableFilter { .. }
+                    | SheetMetaKind::SheetFilter { .. }
+                    | SheetMetaKind::AutoFilter { .. }
+            ))
+        .then(|| {
+            let range_hint = match &kind {
+                SheetMetaKind::TableFilter { range, .. } => Some(*range),
+                SheetMetaKind::SheetFilter { before, after, .. } => {
+                    after.as_deref().or(before.as_deref()).map(|f| f.range())
+                }
+                SheetMetaKind::AutoFilter { range } => *range,
+                _ => None,
+            };
+            (
+                crate::structural_ops::capture_filter_viewport_anchor(self, range_hint),
+                range_hint,
+            )
+        });
         match kind {
             SheetMetaKind::ColWidths(items) => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
@@ -1055,6 +1076,14 @@ impl SheetApp {
                     after_hidden.as_deref(),
                 ) {
                     self.mark_sheet_filter_synced(sheet);
+                    if let Some((anchor, range_hint)) = remote_filter_anchor.take() {
+                        crate::structural_ops::reanchor_viewport_after_filter_change(
+                            self,
+                            anchor,
+                            range_hint,
+                            false,
+                        );
+                    }
                     if vis_changed && !snapshot {
                         let scope = self.visibility_scope_for_sheet(sheet);
                         self.finish_post_mutation_effects(&scope, false, true, false, None);
@@ -1212,6 +1241,14 @@ impl SheetApp {
                     changed = true;
                 }
             }
+        }
+        if let Some((anchor, range_hint)) = remote_filter_anchor {
+            crate::structural_ops::reanchor_viewport_after_filter_change(
+                self,
+                anchor,
+                range_hint,
+                false,
+            );
         }
         if changed {
             if layout_synced {

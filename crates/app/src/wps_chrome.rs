@@ -5108,19 +5108,67 @@ impl SheetApp {
     pub(crate) fn draw_wps_bottom_bar(&mut self, ctx: &egui::Context) {
         let (cols, _) = self.view_axes();
         let view_w = (self.interaction.last_view.x - crate::HEAD_W).max(1.0);
-        let hard_max_x = (cols.pos(16_384) - view_w).max(0.0);
         let mut sx = self.doc.view.scroll.x;
-        self.caches.cf_inputs
-            .merges
-            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
-        let calc_total_w = |app: &SheetApp, cur_sx: f32| -> f32 {
-            let sh = app.wb.sheet(app.sheet_idx);
-            let used_c2 = sh.used_bounds().map(|(_, _, _, c2)| c2).unwrap_or(0);
-            let merge_c2 = app.caches.cf_inputs.merges.max_col();
-            let sel_c2 = app.sel.1.max(app.sel_end.1);
-            let view_c2 = cols.index_at((cur_sx + view_w).max(0.0));
-            let eff_cols = (used_c2.max(merge_c2).max(sel_c2).max(view_c2) + 16).clamp(32, 16_384);
-            cols.pos(eff_cols).max(view_w + 1.0)
+        let (sh_id, fx, frozen_w, visual_bounds) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            self.caches
+                .cf_inputs
+                .merges
+                .ensure(sh, self.doc_gen, self.workspace.wb_epoch);
+            let merges_max = (!sh.merges.is_empty()).then(|| {
+                (
+                    self.caches.cf_inputs.merges.max_row(),
+                    self.caches.cf_inputs.merges.max_col(),
+                )
+            });
+            let (_, fx) =
+                crate::structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+            let frozen_w = cols.pos(fx);
+            let vb = crate::grid::scroll_bounds::cached_sheet_visual_bounds(
+                ctx,
+                self.doc_uid,
+                self.doc_gen,
+                self.workspace.wb_epoch,
+                &self.wb,
+                self.sheet_idx,
+                merges_max,
+            );
+            (sh.identity, fx, frozen_w, vb)
+        };
+        self.interaction.wheel_soft_stop.sync_sheet(sh_id);
+        let page_total_w = (self.doc.view.view_mode != 0)
+            .then(|| {
+                self.caches
+                    .page_geometry
+                    .as_ref()
+                    .filter(|(k, _, _)| k.0 == sh_id && k.4 == self.doc.view.view_mode)
+                    .map(|(_, _, g)| g.total_w + crate::grid::PAGE_PAD)
+            })
+            .flatten();
+        let make_hbounds = |sel: (u32, u32), sel_end: (u32, u32), cur_sx: f32| -> crate::grid::scroll_bounds::AxisScrollBounds {
+            if let Some(pg_w) = page_total_w {
+                let body_view = view_w.max(1.0);
+                let content_total = pg_w.max(body_view);
+                let content_max = (content_total - body_view).max(0.0);
+                crate::grid::scroll_bounds::AxisScrollBounds {
+                    body_view,
+                    content_total,
+                    content_max_scroll: content_max,
+                    scrollbar_total: content_total.max(cur_sx + body_view),
+                    hard_max_scroll: content_max,
+                    has_content: true,
+                }
+            } else {
+                crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
+                    &cols,
+                    visual_bounds,
+                    sel,
+                    sel_end,
+                    view_w,
+                    frozen_w,
+                    cur_sx,
+                )
+            }
         };
         let ratio = self.app.sheet_tab_split_ratio.clamp(0.2, 0.8);
 
@@ -5924,21 +5972,76 @@ impl SheetApp {
                         .ctx()
                         .input(|ip| ip.pointer.hover_pos().is_some_and(|p| hsb_rect.contains(p)));
                 if hover_hsb {
-                    let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
+                    let (ctrl, d, now_secs) =
+                        ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta, ip.time));
                     if !ctrl {
                         if let Some(delta) = bottom_bar_wheel_scroll_delta(d) {
-                            sx = (sx + delta).clamp(0.0, hard_max_x);
+                            let b = make_hbounds(self.sel, self.sel_end, sx);
+                            sx = if page_total_w.is_some() {
+                                (sx + delta).clamp(0.0, b.hard_max_scroll)
+                            } else {
+                                crate::grid::scroll_bounds::apply_wheel_soft_boundary(
+                                    sx,
+                                    delta,
+                                    b.content_max_scroll,
+                                    b.hard_max_scroll,
+                                    b.has_content,
+                                    now_secs,
+                                    &mut self.interaction.wheel_soft_stop.x,
+                                )
+                            };
+                            self.interaction.scroll_target = None;
                             ctx.request_repaint();
                         }
                     }
                 }
-                let total_w = calc_total_w(self, sx);
+                let hb = make_hbounds(self.sel, self.sel_end, sx);
                 let hsb_bar = Rect::from_center_size(
                     hsb_rect.center(),
                     Vec2::new((hsb_rect.width() - 10.0).max(16.0), 14.0),
                 );
-                crate::scrollbar(ui, "hsb", hsb_bar, true, &mut sx, total_w, view_w);
-                self.doc.view.scroll.x = sx.clamp(0.0, hard_max_x);
+                let sb_res = {
+                    let wb_ref = &self.wb;
+                    let sheet_i = self.sheet_idx;
+                    let mut tip = |scroll_px: f32, fine: bool| {
+                        crate::grid::scroll_bounds::format_horizontal_drag_tooltip(
+                            wb_ref,
+                            sheet_i,
+                            &cols,
+                            frozen_w,
+                            fx,
+                            scroll_px,
+                            fine,
+                        )
+                    };
+                    let drag_tooltip: Option<&mut dyn FnMut(f32, bool) -> String> =
+                        if self.doc.view.view_mode == 0 && page_total_w.is_none() {
+                            Some(&mut tip)
+                        } else {
+                            None
+                        };
+                    crate::scrollbar_ex(
+                        ui,
+                        "hsb",
+                        hsb_bar,
+                        true,
+                        &mut sx,
+                        hb.scrollbar_total,
+                        hb.body_view,
+                        crate::ScrollbarOptions {
+                            hard_max: Some(hb.hard_max_scroll),
+                            drag_tooltip,
+                        },
+                    )
+                };
+                let clamped_sx = sx.clamp(0.0, hb.hard_max_scroll);
+                self.doc.view.scroll.x = clamped_sx;
+                if sb_res.changed || sb_res.dragging {
+                    self.interaction.scroll_target = None;
+                    self.interaction
+                        .wheel_soft_stop
+                        .on_external_scroll(true, clamped_sx, hb.content_max_scroll);
+                }
 
                 if let Some((from, to)) = move_sheet {
                     self.swap_sheet_positions(from, to);

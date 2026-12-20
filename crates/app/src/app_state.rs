@@ -952,6 +952,7 @@ pub(crate) struct GridInteractionState {
     pub(crate) last_grid_hit: Option<grid::GridHitSnapshot>,
     pub(crate) last_sel_cell_rect: Option<Rect>,
     pub(crate) scroll_target: Option<Vec2>,
+    pub(crate) wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState,
     pub(crate) paint_scale: f32,
 }
 
@@ -1075,6 +1076,7 @@ impl GridInteractionState {
         self.header_sel_drag = None;
         self.split_drag = None;
         self.scroll_target = None;
+        self.wheel_soft_stop = grid::scroll_bounds::WheelSoftStopState::default();
         self.note_hover_hold = None;
         self.dismissed_selected_comment = None;
         self.dismissed_hover_comment = None;

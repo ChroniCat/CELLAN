@@ -229,6 +229,8 @@ impl SheetApp {
         };
         let table_name = table.map(|t| t.name.clone());
         if self.block_unsynced_filter_edit(range, label) { return None; }
+        let (anchor_r, _) = cell_anchor_in_sheet(self.wb.sheet(si), r, c);
+        let anchor = crate::structural_ops::capture_cell_filter_anchor(self, anchor_r, Some(range));
         let before_filter_dirty = self.wb.sheet(si).filter_dirty;
         let was_adv = table_name.is_none() && self.wb.has_in_place_advanced_filter(si);
         let Some((before_filter, before_hidden, _)) = self.wb.apply_cell_filter_for_range(
@@ -251,6 +253,7 @@ impl SheetApp {
         ) {
             return None;
         }
+        crate::structural_ops::position_viewport_after_cell_filter(self, anchor, range);
         Some(range)
     }
 

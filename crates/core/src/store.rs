@@ -770,6 +770,67 @@ impl<T> PageCols<T> {
         self.iter_entries_in(0, u32::MAX)
     }
 
+    /// Visit stored entries with column index `>= min_c` in strictly descending column order
+    /// without heap allocation. Stops early when `f` returns `ControlFlow::Break`.
+    pub(crate) fn for_each_entry_rev_above(
+        &self,
+        min_c: u32,
+        mut f: impl FnMut(u32, &Arc<T>) -> std::ops::ControlFlow<()>,
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        match self {
+            Self::Dense { nonempty, slots } => {
+                if min_c >= DENSE_COL_LIMIT {
+                    return;
+                }
+                let start_w = (min_c / 64) as usize;
+                for w in (start_w..4).rev() {
+                    let mut bits = nonempty[w];
+                    if w == start_w {
+                        bits &= !0u64 << (min_c % 64);
+                    }
+                    while bits != 0 {
+                        let hi = 63 - bits.leading_zeros();
+                        bits &= !(1u64 << hi);
+                        let c = (w as u32) * 64 + hi;
+                        if let Some(Some(arc)) = slots.get(c as usize)
+                            && f(c, arc).is_break()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            Self::Sparse { chunks } => {
+                let start_w = (min_c / 64).min(u16::MAX as u32) as u16;
+                for ch in chunks.iter().rev() {
+                    if ch.word < start_w {
+                        break;
+                    }
+                    let mut bits = ch.mask;
+                    let mut rank = ch.slabs.len();
+                    let base = (ch.word as u32) * 64;
+                    while bits != 0 {
+                        let hi = 63 - bits.leading_zeros();
+                        bits &= !(1u64 << hi);
+                        rank = rank.saturating_sub(1);
+                        let c = base + hi;
+                        if c < min_c {
+                            break;
+                        }
+                        if let Some(arc) = ch.slabs.get(rank)
+                            && f(c, arc).is_break()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn into_entries(self) -> Vec<(u32, Arc<T>)> {
         match self {
             Self::Dense { nonempty, mut slots } => {
@@ -10767,6 +10828,142 @@ impl ColSlab {
     }
 
     #[inline]
+    fn value_is_visually_non_blank(v: &Value) -> bool {
+        match v {
+            Value::Empty => false,
+            Value::Text(s) => !s.trim().is_empty(),
+            Value::Number(_) | Value::Bool(_) | Value::Error(_) => true,
+        }
+    }
+
+    #[inline]
+    fn cell_view_is_visually_non_blank(v: CellView<'_>) -> bool {
+        match v {
+            CellView::Number(_) | CellView::Shared { .. } => true,
+            CellView::Value(val) => Self::value_is_visually_non_blank(val),
+            CellView::Cell(c) => {
+                c.formula.is_some() || Self::value_is_visually_non_blank(&c.value)
+            }
+        }
+    }
+
+    /// Highest row offset (`0..256`) in this slab containing visually non-blank content
+    /// (any non-whitespace literal value or any formula).
+    pub(crate) fn last_visual_row(&self) -> Option<u32> {
+        match self {
+            Self::Numbers(ns) => ns.first_last_occupied().map(|(_, last)| last),
+            Self::Values(vs) => {
+                for w in (0..4).rev() {
+                    let mut bits = vs.present[w];
+                    while bits != 0 {
+                        let hi = 63 - bits.leading_zeros();
+                        let bit = 1u64 << hi;
+                        bits &= !bit;
+                        let ro = w * 64 + hi as usize;
+                        if vs
+                            .get_view(ro)
+                            .is_some_and(Self::cell_view_is_visually_non_blank)
+                        {
+                            return Some(ro as u32);
+                        }
+                    }
+                }
+                None
+            }
+            Self::Mixed(cs) => {
+                let pm = cs.row_mask();
+                for w in (0..4).rev() {
+                    let mut bits = pm[w];
+                    while bits != 0 {
+                        let hi = 63 - bits.leading_zeros();
+                        let bit = 1u64 << hi;
+                        bits &= !bit;
+                        let ro = w * 64 + hi as usize;
+                        if !cs.dirty_mut && (cs.formula_mask[w] & bit) != 0 {
+                            return Some(ro as u32);
+                        }
+                        if cs
+                            .get_view(ro)
+                            .is_some_and(Self::cell_view_is_visually_non_blank)
+                        {
+                            return Some(ro as u32);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Lowest row offset (`0..256`) in this slab containing visually non-blank content.
+    pub(crate) fn first_visual_row(&self) -> Option<u32> {
+        match self {
+            Self::Numbers(ns) => ns.first_last_occupied().map(|(first, _)| first),
+            Self::Values(vs) => {
+                for w in 0..4 {
+                    let mut bits = vs.present[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz as usize;
+                        if vs
+                            .get_view(ro)
+                            .is_some_and(Self::cell_view_is_visually_non_blank)
+                        {
+                            return Some(ro as u32);
+                        }
+                    }
+                }
+                None
+            }
+            Self::Mixed(cs) => {
+                let pm = cs.row_mask();
+                for w in 0..4 {
+                    let mut bits = pm[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        let bit = 1u64 << tz;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz as usize;
+                        if !cs.dirty_mut && (cs.formula_mask[w] & bit) != 0 {
+                            return Some(ro as u32);
+                        }
+                        if cs
+                            .get_view(ro)
+                            .is_some_and(Self::cell_view_is_visually_non_blank)
+                        {
+                            return Some(ro as u32);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Returns `true` if this slab contains at least one visually non-blank cell.
+    #[inline]
+    pub(crate) fn has_any_visual(&self) -> bool {
+        match self {
+            Self::Numbers(ns) => !ns.is_empty(),
+            Self::Values(vs) => {
+                if let ValueSlabRepr::NumericWithExceptions(ex) = &vs.repr
+                    && (0..4).any(|w| (vs.present[w] & !ex.exc_mask[w]) != 0)
+                {
+                    return true;
+                }
+                self.first_visual_row().is_some()
+            }
+            Self::Mixed(cs) => {
+                if !cs.dirty_mut && cs.formula_mask != [0; 4] {
+                    return true;
+                }
+                self.first_visual_row().is_some()
+            }
+        }
+    }
+
+    #[inline]
     pub fn has_any_in(&self, lo: usize, hi_excl: usize) -> bool {
         match self {
             Self::Numbers(ns) => ns.has_any_in(lo, hi_excl),
@@ -11845,6 +12042,33 @@ impl Store {
 
     pub(crate) fn iter_pages(&self) -> impl Iterator<Item = (u32, &Arc<Page>)> + '_ {
         self.iter_pages_in(0, u32::MAX)
+    }
+
+    /// Visit non-empty pages in strictly descending page index order without heap allocation.
+    pub(crate) fn for_each_page_rev(
+        &self,
+        mut f: impl FnMut(u32, &Arc<Page>) -> std::ops::ControlFlow<()>,
+    ) {
+        if let Some(far) = self.far_pages.as_deref() {
+            for (&pi, page) in far.iter().rev() {
+                if f(pi, page).is_break() {
+                    return;
+                }
+            }
+        }
+        for w in (0..self.page_bits.len()).rev() {
+            let mut bits = self.page_bits[w];
+            while bits != 0 {
+                let hi = 63 - bits.leading_zeros();
+                bits &= !(1u64 << hi);
+                let pi = (w as u32) * 64 + hi;
+                if let Some(Some(page)) = self.pages.get(pi as usize)
+                    && f(pi, page).is_break()
+                {
+                    return;
+                }
+            }
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -17015,6 +17239,103 @@ impl Store {
         })
     }
 
+    /// Visual content bounds `(min_r, min_c, max_r, max_c)` (0-based), trimming trailing/leading
+    /// ghost cells that contain only whitespace literal text (`Value::Text(s)` where
+    /// `s.trim().is_empty()` and `formula.is_none()`).
+    ///
+    /// Leaves [`Self::used_bounds`] untouched for OOXML/formula callers. Uses reverse-page
+    /// scanning and bitmap column pruning so 100k-row sheets finish in microseconds.
+    pub fn visual_used_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut max_page: Option<u32> = None;
+        let mut max_r: u32 = 0;
+        let mut seed_min_c: u32 = u32::MAX;
+        let mut seed_max_c: u32 = 0;
+
+        self.for_each_page_rev(|pi, page| {
+            let mut best_ro: Option<u32> = None;
+            let mut page_min_c = u32::MAX;
+            let mut page_max_c = 0u32;
+            for (c, slab) in page.cols.iter_entries() {
+                let Some((_, raw_last)) = slab.first_last_occupied() else {
+                    continue;
+                };
+                if best_ro.is_some_and(|b| raw_last <= b) && c >= page_min_c && c <= page_max_c {
+                    continue;
+                }
+                if let Some(ro) = slab.last_visual_row() {
+                    best_ro = Some(best_ro.map_or(ro, |b| b.max(ro)));
+                    page_min_c = page_min_c.min(c);
+                    page_max_c = page_max_c.max(c);
+                }
+            }
+            if let Some(ro) = best_ro {
+                max_page = Some(pi);
+                max_r = pi * PAGE_ROWS + ro;
+                seed_min_c = page_min_c;
+                seed_max_c = page_max_c;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+
+        let max_pi = max_page?;
+
+        let mut min_pi = max_pi;
+        let mut min_r = max_r;
+        let mut min_c = seed_min_c;
+        let mut max_c = seed_max_c;
+
+        for (pi, page) in self.iter_pages_in(0, max_pi) {
+            let mut best_ro: Option<u32> = None;
+            for (c, slab) in page.cols.iter_entries() {
+                let Some((raw_first, _)) = slab.first_last_occupied() else {
+                    continue;
+                };
+                if best_ro.is_some_and(|b| raw_first >= b) && c >= min_c && c <= max_c {
+                    continue;
+                }
+                if let Some(ro) = slab.first_visual_row() {
+                    best_ro = Some(best_ro.map_or(ro, |b| b.min(ro)));
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c);
+                }
+            }
+            if let Some(ro) = best_ro {
+                min_pi = pi;
+                min_r = pi * PAGE_ROWS + ro;
+                break;
+            }
+        }
+
+        for (_, page) in self.iter_pages_in(min_pi, max_pi) {
+            if max_c < u32::MAX && page.cols.max_col().is_some_and(|mc| mc > max_c) {
+                let target_min = max_c + 1;
+                page.cols.for_each_entry_rev_above(target_min, |c, slab| {
+                    if slab.has_any_visual() {
+                        max_c = c;
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                });
+            }
+            if min_c > 0 {
+                for (c, slab) in page.cols.iter_entries_in(0, min_c - 1) {
+                    if slab.has_any_visual() {
+                        min_c = c;
+                        break;
+                    }
+                }
+            }
+        }
+
+        Some((min_r, min_c, max_r, max_c))
+    }
+
     /// 实际占用的字节数（调试用）
     pub fn allocated_bytes(&self) -> usize {
         let mut seen_templates = std::collections::HashSet::new();
@@ -19893,5 +20214,66 @@ mod page_dir_tests {
         assert!(a.pages.shares_with(&b.pages));
         assert!(!a.pages.is_shared());
         assert_eq!(std::mem::size_of::<PageDir<Page>>(), std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn visual_used_bounds_trims_whitespace_ghosts_without_altering_used_bounds() {
+        let mut s = Store::default();
+        assert_eq!(s.visual_used_bounds(), None);
+        assert_eq!(s.used_bounds(), None);
+
+        // Only whitespace-only literal text -> visual bounds is None, used_bounds still sees them.
+        s.set(5, 3, Cell { value: Value::Text("".into()), formula: None });
+        s.set(500, 40, Cell { value: Value::Text("   \t\n\u{3000} ".into()), formula: None });
+        assert_eq!(s.used_bounds(), Some((5, 3, 500, 40)));
+        assert_eq!(s.visual_used_bounds(), None);
+
+        // Real data in (2, 1)..=(10, 9), surrounded by ghost cells in far rows/cols (including sparse >256 col & far page).
+        s.set(2, 1, num(0.0));
+        s.set(10, 9, Cell { value: Value::Text("ok".into()), formula: None });
+        s.set(0, 0, Cell { value: Value::Text("  ".into()), formula: None });
+        s.set(300_000, 300, Cell { value: Value::Text("".into()), formula: None });
+        assert_eq!(s.used_bounds(), Some((0, 0, 300_000, 300)));
+        assert_eq!(s.visual_used_bounds(), Some((2, 1, 10, 9)));
+
+        // Formula returning empty string must NOT be trimmed.
+        s.set(
+            20,
+            12,
+            Cell {
+                value: Value::Text("".into()),
+                formula: Some("=\"\"".into()),
+            },
+        );
+        assert_eq!(s.visual_used_bounds(), Some((2, 1, 20, 12)));
+
+        // Far-column (> 256) and far-page (> DIRECT_PAGE_LIMIT) real data.
+        let far_row = DIRECT_PAGE_LIMIT * PAGE_ROWS + 7;
+        s.set(far_row, 320, Cell { value: Value::Bool(false), formula: None });
+        assert_eq!(s.visual_used_bounds(), Some((2, 1, far_row, 320)));
+    }
+
+    #[test]
+    fn visual_used_bounds_handles_dict_text_and_100k_rows_fast() {
+        let mut s = Store::default();
+        // Populate 100,000 rows x 10 cols (numbers + repeated dict text).
+        for r in 0..100_000u32 {
+            s.set(r, 0, num(f64::from(r)));
+            s.set(
+                r,
+                9,
+                Cell {
+                    value: Value::Text(if r % 2 == 0 { "Alpha".into() } else { "Beta".into() }),
+                    formula: None,
+                },
+            );
+        }
+        // Append trailing whitespace ghost rows & columns.
+        for r in 100_000..101_000u32 {
+            s.set(r, 0, Cell { value: Value::Text("   ".into()), formula: None });
+            s.set(r, 50, Cell { value: Value::Text("".into()), formula: None });
+        }
+        assert_eq!(s.used_bounds(), Some((0, 0, 100_999, 50)));
+        assert_eq!(s.visual_used_bounds(), Some((0, 0, 99_999, 9)));
     }
 }
