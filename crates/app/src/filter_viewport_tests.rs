@@ -189,13 +189,14 @@ fn filter_apply_10k_to_2k_jumps_to_first_screen_frozen_unfrozen_and_relocates_se
         assert_eq!(app.doc.view.scroll.y, 0.0, "frozen filter must jump to scroll.y = 0");
         assert_eq!(app.doc.view.scroll.x, 345.0, "horizontal scroll must stay unchanged");
         assert!(app.interaction.scroll_target.is_none(), "smooth scroll target must be cleared");
-        assert_eq!(app.sel, (1, 1), "hidden active cell must relocate to first visible match keeping col");
-        assert_eq!(app.sel_end, (1, 1), "relocated single selection must keep sel_end == sel");
+        assert_eq!(app.sel, (8_000, 1), "filter apply must preserve active cell even when hidden (Excel/WPS behavior)");
+        assert_eq!(app.sel_end, (8_000, 1), "preserved single selection must keep sel_end == sel");
 
-        // Pressing Arrow Down after relocation moves to row 2 and stays on first screen.
+        // Clearing the filter and pressing Arrow Down returns cleanly from row 8,000 -> 8,001.
+        assert!(app.clear_filter_criteria());
+        assert_eq!(app.sel, (8_000, 1));
         app.move_selection_by(1, 0);
-        assert_eq!(app.sel, (2, 1));
-        assert_eq!(app.doc.view.scroll.y, 0.0);
+        assert_eq!(app.sel, (8_001, 1));
     }
 
     // 2. Unfrozen header at row 5 (fy = 0, r1 = 5): aligns header row 5 to top of body.
@@ -221,8 +222,8 @@ fn filter_apply_10k_to_2k_jumps_to_first_screen_frozen_unfrozen_and_relocates_se
         );
         assert_eq!(app.doc.view.scroll.x, 210.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (6, 2));
-        assert_eq!(app.sel_end, (6, 2));
+        assert_eq!(app.sel, (8_005, 2));
+        assert_eq!(app.sel_end, (8_005, 2));
     }
 
     // 3. TopN / Dynamic / Custom / Color popup paths also jump to first screen & clear scroll_target.
@@ -250,7 +251,7 @@ fn filter_apply_10k_to_2k_jumps_to_first_screen_frozen_unfrozen_and_relocates_se
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 120.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (951, 1), "sel must relocate to first visible Top-50 match");
+        assert_eq!(app.sel, (10, 1), "Top-50 filter must preserve original active cell");
 
         // 3b. Custom filter via crit_dlg OK button (and active cell already matching stays put)
         app.clear_filter_criteria();
@@ -294,7 +295,7 @@ fn filter_apply_10k_to_2k_jumps_to_first_screen_frozen_unfrozen_and_relocates_se
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 77.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (501, 1));
+        assert_eq!(app.sel, (10, 1));
 
         // 3d. Hover "仅筛选此项" in value list jumps to first screen
         app.clear_filter_criteria();
@@ -315,7 +316,7 @@ fn filter_apply_10k_to_2k_jumps_to_first_screen_frozen_unfrozen_and_relocates_se
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 66.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (5, 0));
+        assert_eq!(app.sel, (2, 0));
 
         // 3e. Protected sheet (ProtOp::AutoFilter denied) leaves viewport and selection untouched
         let mut prot = sheetcore::protection::SheetProtection::default();
@@ -361,8 +362,8 @@ fn filter_zero_match_lands_on_header_and_clearing_never_teleports_to_blank_void(
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 180.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (0, 2), "0-match filter must land active cell on header row r1");
-        assert_eq!(app.sel_end, (0, 2));
+        assert_eq!(app.sel, (8_000, 2), "0-match filter must preserve active cell while viewport lands at header");
+        assert_eq!(app.sel_end, (8_000, 2));
 
         // Clearing the 0-match filter must stay at top (scroll.y == 0), NOT jump to row 10,001!
         assert!(app.clear_filter_criteria());
@@ -410,7 +411,7 @@ fn filter_zero_match_lands_on_header_and_clearing_never_teleports_to_blank_void(
         let (_, new_rows) = app.view_axes();
         assert_eq!(app.wb.sheet(0).hidden_rows.len(), 10_000);
         assert!((app.doc.view.scroll.y - new_rows.pos(5)).abs() < 0.01);
-        assert_eq!(app.sel, (5, 1));
+        assert_eq!(app.sel, (8_005, 1));
         assert_eq!(app.doc.view.scroll.x, 90.0);
 
         assert!(app.clear_filter_criteria());
@@ -642,10 +643,10 @@ fn clear_disable_column_clear_undo_redo_preserve_logical_row_and_guard_hidden_re
             top_vis >= 1 && top_vis <= 2_000,
             "redo hiding current row must not strand viewport in blank void; top_vis={top_vis}"
         );
-        assert!(
-            !app.wb.sheet(0).hidden_rows.contains(&app.sel.0),
-            "redo hiding active cell must relocate sel out of hidden rows; sel={:?}",
-            app.sel
+        assert_eq!(
+            app.sel,
+            (8_000, 1),
+            "redo hiding active cell must still preserve original sel while clamping viewport out of void"
         );
         assert_eq!(app.doc.view.scroll.x, 123.0);
         assert!(app.interaction.scroll_target.is_none());
@@ -691,7 +692,7 @@ fn in_place_advanced_filter_reapply_and_multi_table_filter_position_cleanly() {
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 150.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (1, 1));
+        assert_eq!(app.sel, (4_000, 1));
 
         // Examine row 500 under advanced filter, then clear_filter_criteria -> row 500 stays anchored!
         let (_, adv_rows) = app.view_axes();
@@ -737,7 +738,7 @@ fn in_place_advanced_filter_reapply_and_multi_table_filter_position_cleanly() {
         assert_eq!(app.doc.view.scroll.y, 0.0);
         assert_eq!(app.doc.view.scroll.x, 99.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (1, 0));
+        assert_eq!(app.sel, (4_000, 0));
 
         // Second reapply with no visibility change must not move scroll or selection.
         let (_, rows) = app.view_axes();
@@ -800,7 +801,7 @@ fn in_place_advanced_filter_reapply_and_multi_table_filter_position_cleanly() {
             "Table2 filter must align Table2 header row 600 to top of body"
         );
         assert_eq!(app.doc.view.scroll.x, 75.0);
-        assert_eq!(app.sel, (601, 1), "Table2 hidden sel must relocate to first match in Table2");
+        assert_eq!(app.sel, (4_000, 1), "Table2 filter must preserve active cell while jumping viewport to Table2 header");
     }
 }
 
@@ -1028,7 +1029,7 @@ fn frozen_zero_match_filter_with_footer_or_second_table_below_stays_at_top_on_cl
     let _ = click_pos(&mut app, &ctx, ok_pos);
     assert_eq!(app.wb.sheet(0).hidden_rows.len(), 10_000);
     assert_eq!(app.doc.view.scroll.y, 0.0);
-    assert_eq!(app.sel, (0, 1));
+    assert_eq!(app.sel, (8_000, 1));
 
     // 1. Undo 0-match filter with footer below r2: MUST stay at scroll.y == 0.0 (NOT jump to row 10,001!).
     assert!(app.apply_undo(false));
@@ -1084,7 +1085,7 @@ fn page_layout_and_page_break_preview_do_not_map_page_canvas_scroll_through_row_
         assert_eq!(app.doc.view.scroll.y, 0.0, "view_mode={view_mode}: apply resets scroll.y to 0");
         assert_eq!(app.doc.view.scroll.x, 160.0);
         assert!(app.interaction.scroll_target.is_none());
-        assert_eq!(app.sel, (5, 1), "view_mode={view_mode}: hidden sel relocates to first match");
+        assert_eq!(app.sel, (2, 1), "view_mode={view_mode}: apply preserves active cell");
 
         // 2. Clearing filter in page view preserves page-canvas scroll (does NOT feed page px into rows.pos/index_at!).
         app.doc.view.scroll = egui::vec2(160.0, 1_450.0);
@@ -1105,7 +1106,7 @@ fn page_layout_and_page_break_preview_do_not_map_page_canvas_scroll_through_row_
         app.doc.view.scroll = egui::vec2(160.0, 1_234.0);
         assert!(app.apply_undo(false));
         assert_eq!(app.doc.view.scroll, egui::vec2(160.0, 1_234.0));
-        assert_eq!(app.sel, (5, 1), "view_mode={view_mode}: hidden sel still relocated on undo/redo");
+        assert_eq!(app.sel, (2, 1), "view_mode={view_mode}: undo/redo preserves active cell");
 
         // 4. Right-click cell filter in page view does NOT map page-canvas scroll through row axes.
         assert!(app.clear_filter_criteria());
@@ -1210,7 +1211,7 @@ fn cross_feature_filter_jump_tightens_scrollbar_and_blank_col_delete_preserves_a
     assert_eq!(app.doc.view.scroll.y, 0.0, "filter apply must jump to top of filtered results");
     assert_eq!(app.doc.view.scroll.x, 180.0, "filter apply must preserve scroll.x");
     assert!(app.interaction.scroll_target.is_none());
-    assert_eq!(app.sel, (5, 1), "hidden active cell must relocate to first matching row");
+    assert_eq!(app.sel, (8_001, 1), "filter apply must preserve active cell while jumping viewport and tightening scrollbar");
 
     let (cols_filt, rows_filt) = app.view_axes();
     let frozen_h_filt = rows_filt.pos(1);

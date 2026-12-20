@@ -5199,103 +5199,11 @@ fn apply_split_pane_reanchor(
     }
 }
 
-fn relocate_hidden_selection(
-    host: &mut impl StructuralOpsHost,
-    rows: &Axis,
-    range: grid::CellRect,
-    preferred_row: Option<u32>,
-) {
-    let (r1, _, r2, _) = range;
-    let (sel, hidden) = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(*ctx.sheet_idx);
-        let sel = *ctx.sel;
-        (sel, sel.0 > r1 && sel.0 <= r2 && sh.hidden_rows.contains(&sel.0))
-    };
-    if !hidden {
-        return;
-    }
-    let target_r = preferred_row
-        .filter(|&r| r >= r1 && r <= r2 && rows.size(r) > 0.0)
-        .or_else(|| {
-            (r1 < r2)
-                .then(|| rows.next_visible(r1 + 1).filter(|&r| r <= r2))
-                .flatten()
-        })
-        .unwrap_or(r1);
-    let col = sel.1.min(MAX_COLS - 1);
-    let (ar, ac) = host.merge_anchor_at(target_r, col);
-    let target = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(*ctx.sheet_idx);
-        if !sh.hidden_rows.contains(&ar) && rows.size(ar) > 0.0 {
-            (ar, ac)
-        } else {
-            (target_r, col)
-        }
-    };
-    if !host.sel_blocked_at(target.0, target.1) {
-        let ctx = host.ctx_mut();
-        *ctx.sel = target;
-        *ctx.sel_end = target;
-        *ctx.nav_rect = None;
-    }
-}
-
-fn relocate_hidden_selection_after_filter(
-    host: &mut impl StructuralOpsHost,
-    new_rows: &Axis,
-    filter_range: Option<grid::CellRect>,
-    fallback_visible_row: Option<u32>,
-) {
-    let hidden_sel_info = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(*ctx.sheet_idx);
-        let sel = *ctx.sel;
-        if sh.hidden_rows.contains(&sel.0) {
-            let containing = filter_range
-                .filter(|&(r1, _, r2, _)| sel.0 > r1 && sel.0 <= r2)
-                .or_else(|| {
-                    sh.filters()
-                        .find(|f| sel.0 > f.range.0 && sel.0 <= f.range.2)
-                        .map(|f| f.range)
-                });
-            Some((sel, containing))
-        } else {
-            None
-        }
-    };
-    if let Some((sel, containing)) = hidden_sel_info {
-        if let Some(range) = containing {
-            relocate_hidden_selection(host, new_rows, range, fallback_visible_row);
-        } else if let Some(target_r) = fallback_visible_row
-            .or_else(|| new_rows.prev_visible(sel.0))
-            .or_else(|| new_rows.next_visible(sel.0))
-        {
-            let col = sel.1.min(MAX_COLS - 1);
-            let (ar, ac) = host.merge_anchor_at(target_r, col);
-            let target = {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet(*ctx.sheet_idx);
-                if !sh.hidden_rows.contains(&ar) && new_rows.size(ar) > 0.0 {
-                    (ar, ac)
-                } else {
-                    (target_r, col)
-                }
-            };
-            if !host.sel_blocked_at(target.0, target.1) {
-                let ctx = host.ctx_mut();
-                *ctx.sel = target;
-                *ctx.sel_end = target;
-                *ctx.nav_rect = None;
-            }
-        }
-    }
-}
-
 /// Scenario 1: After applying / tightening / changing a filter (popup, advanced filter,
 /// reapply, table filter), jump vertically to the first screen of filtered results while
-/// preserving `scroll.x`, clearing `scroll_target`, and relocating `sel` if hidden.
+/// preserving `scroll.x`, clearing `scroll_target`, and preserving the user's active selection
+/// (Excel/WPS behavior: even when the active cell is hidden by the filter, keep `sel` intact
+/// so clearing the filter and pressing Enter returns to the original working position).
 pub(crate) fn position_viewport_after_filter_apply(
     host: &mut impl StructuralOpsHost,
     anchor: FilterViewportAnchor,
@@ -5315,12 +5223,9 @@ pub(crate) fn position_viewport_after_filter_apply(
     };
     // Page Layout / Page Break Preview uses `PageGeo` canvas pixels rather than `rows.pos(r)`.
     if view_mode != 0 {
-        {
-            let ctx = host.ctx_mut();
-            ctx.view.scroll.y = 0.0;
-            *ctx.scroll_target = None;
-        }
-        relocate_hidden_selection(host, &new_rows, range, None);
+        let ctx = host.ctx_mut();
+        ctx.view.scroll.y = 0.0;
+        *ctx.scroll_target = None;
         return;
     }
     let frozen_h = new_rows.pos(fy);
@@ -5330,7 +5235,6 @@ pub(crate) fn position_viewport_after_filter_apply(
         ctx.view.scroll.y = target_y;
         *ctx.scroll_target = None;
     }
-    relocate_hidden_selection(host, &new_rows, range, None);
     apply_split_pane_reanchor(
         host,
         &anchor,
@@ -5364,7 +5268,6 @@ pub(crate) fn position_viewport_after_cell_filter(
     };
     if view_mode != 0 || anchor.view_mode != 0 {
         *host.ctx_mut().scroll_target = None;
-        relocate_hidden_selection(host, &new_rows, range, None);
         return;
     }
     let new_frozen_h = new_rows.pos(fy);
@@ -5407,13 +5310,13 @@ pub(crate) fn position_viewport_after_cell_filter(
 }
 
 /// Scenarios 3 & 4: Logical-row re-anchoring after clearing / disabling / undoing / redoing
-/// a filter (with `allow_relocate_sel = true`) or receiving a remote collaboration filter
-/// update on the active sheet (with `allow_relocate_sel = false`, never stealing selection).
+/// a filter or receiving a remote collaboration filter update on the active sheet, always
+/// preserving the user's active selection without stealing or relocating `sel`.
 pub(crate) fn reanchor_viewport_after_filter_change(
     host: &mut impl StructuralOpsHost,
     anchor: FilterViewportAnchor,
     filter_range: Option<grid::CellRect>,
-    allow_relocate_sel: bool,
+    _allow_relocate_sel: bool,
 ) {
     let (view_mode, fy, content_bottom, should_run) = {
         let ctx = host.ctx_mut();
@@ -5446,9 +5349,6 @@ pub(crate) fn reanchor_viewport_after_filter_change(
     let (_, new_rows) = host.view_axes();
     if view_mode != 0 || anchor.view_mode != 0 {
         *host.ctx_mut().scroll_target = None;
-        if allow_relocate_sel {
-            relocate_hidden_selection_after_filter(host, &new_rows, filter_range, None);
-        }
         return;
     }
     let new_frozen_h = new_rows.pos(fy);
@@ -5456,7 +5356,6 @@ pub(crate) fn reanchor_viewport_after_filter_change(
         filter_top_scroll_y(&new_rows, fy, new_frozen_h, range)
     });
 
-    let mut fallback_visible_row = None;
     let target_y = if anchor.in_void {
         floor_scroll_y
     } else if anchor.anchor_r >= fy && new_rows.size(anchor.anchor_r) > 0.0 {
@@ -5477,7 +5376,6 @@ pub(crate) fn reanchor_viewport_after_filter_change(
         let search_max = in_range.map_or(content_bottom, |r| r.2);
         match nearest_visible_content_row(&new_rows, anchor.anchor_r, search_min, search_max) {
             Some(target_r) => {
-                fallback_visible_row = Some(target_r);
                 let candidate = (new_rows.pos(target_r) - new_frozen_h - anchor.rel_y).max(0.0);
                 clamp_hidden_fallback_scroll(
                     candidate,
@@ -5498,15 +5396,6 @@ pub(crate) fn reanchor_viewport_after_filter_change(
         *ctx.scroll_target = None;
     }
 
-    if allow_relocate_sel {
-        relocate_hidden_selection_after_filter(
-            host,
-            &new_rows,
-            filter_range,
-            fallback_visible_row,
-        );
-    }
-
     apply_split_pane_reanchor(
         host,
         &anchor,
@@ -5519,14 +5408,14 @@ pub(crate) fn reanchor_viewport_after_filter_change(
 }
 
 /// Guard a sheet we just switched to during cross-sheet filter undo/redo so its restored
-/// viewport cannot stay stranded in blank void or on a hidden active cell.
+/// viewport cannot stay stranded in blank void while keeping the active cell intact.
 fn guard_switched_sheet_after_filter_undo(
     host: &mut impl StructuralOpsHost,
     filter_range: Option<grid::CellRect>,
 ) {
     let (_, rows) = host.view_axes();
     let outline = outline_groups(host);
-    let (view_mode, fy, view_h, scroll_y, content_bottom, range, sel_hidden) = {
+    let (view_mode, fy, view_h, scroll_y, content_bottom, range) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(*ctx.sheet_idx);
         let view_mode = ctx.view.view_mode;
@@ -5542,7 +5431,6 @@ fn guard_switched_sheet_after_filter_undo(
         let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
         let range = filter_range.or_else(|| sh.filters().next().map(|f| f.range));
         let content_bottom = used_r2.max(range.map_or(0, |r| r.2));
-        let sel_hidden = sh.hidden_rows.contains(&ctx.sel.0);
         (
             view_mode,
             fy,
@@ -5550,12 +5438,8 @@ fn guard_switched_sheet_after_filter_undo(
             ctx.view.scroll.y.max(0.0),
             content_bottom,
             range,
-            sel_hidden,
         )
     };
-    if sel_hidden {
-        relocate_hidden_selection_after_filter(host, &rows, range, None);
-    }
     if view_mode != 0 {
         *host.ctx_mut().scroll_target = None;
         return;
