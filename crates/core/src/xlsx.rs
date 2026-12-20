@@ -5354,6 +5354,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     } else {
         write_ooxml_with_cache(
             &staged,
+            path,
             wb,
             Some(&mut pending_decrypted_cache),
             trusted_sigs.as_mut(),
@@ -6326,6 +6327,7 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
 /// and encrypt directly to `path` without writing any temporary plaintext file to `%TEMP%`.
 fn try_save_encrypted_delta_in_memory(
     path: &Path,
+    logical_target: &Path,
     wb: &Workbook,
     base_bytes: &[u8],
     enc: &crate::crypto::EncryptionSettings,
@@ -6526,7 +6528,13 @@ fn try_save_encrypted_delta_in_memory(
     let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(plain_bytes.as_slice()))?;
     let receipt = package_receipt_from_zip(&mut out_zip, wb, write)?;
     drop(out_zip);
-    let cfb_meta = crate::crypto::encrypt_with_fingerprint(path, &plain_bytes, enc)?;
+    let cfb_meta = crate::crypto::encrypt_with_fingerprint_cached(
+        path,
+        Some(logical_target),
+        &plain_bytes,
+        enc,
+        Some(wb.crypto_keys()),
+    )?;
     if let Some(slot) = pending_cache {
         *slot = Some((enc.password.clone(), plain_bytes, cfb_meta));
     } else {
@@ -6541,11 +6549,13 @@ fn try_save_encrypted_delta_in_memory(
 
 fn write_ooxml_with_cache(
     path: &Path,
+    logical_target: &Path,
     wb: &mut Cow<'_, Workbook>,
     pending_cache: Option<&mut Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)>>,
     extra_trusted: Option<&mut std::collections::HashMap<String, (u32, u64)>>,
 ) -> Result<SaveReceipt> {
     if wb.encryption.is_none() && wb.source_encryption.is_none() {
+        wb.crypto_keys().clear();
         let write = save_plain_base(path, wb, None)?;
         if let Some(trusted) = extra_trusted {
             trusted.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
@@ -6572,6 +6582,7 @@ fn write_ooxml_with_cache(
     if let (Some(cached), Some(enc)) = (cached_by_digest.as_ref(), wb.encryption.as_ref()) {
         if let Some(receipt) = try_save_encrypted_delta_in_memory(
             path,
+            logical_target,
             wb,
             cached.as_slice(),
             enc,
@@ -6609,6 +6620,7 @@ fn write_ooxml_with_cache(
                 if let Some(enc) = wb.encryption.as_ref()
                     && let Some(receipt) = try_save_encrypted_delta_in_memory(
                         path,
+                        logical_target,
                         wb,
                         cached.as_slice(),
                         enc,
@@ -6618,8 +6630,24 @@ fn write_ooxml_with_cache(
                     return Ok(receipt);
                 }
                 std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
+            } else if std::fs::metadata(src)
+                .ok()
+                .is_some_and(|m| m.len() > DECRYPTED_CACHE_MAX_BYTES as u64)
+            {
+                // >64 MiB: stream-decrypt in 4 KiB segments directly to restricted temp `base`
+                // using the document-scoped derived KDF key cache (avoids 3x RAM peak and KDF).
+                crate::crypto::decrypt_to_file_cached(
+                    src,
+                    &base,
+                    &credentials.password,
+                    Some(wb.crypto_keys()),
+                )?;
             } else {
-                let bytes = crate::crypto::decrypt(src, &credentials.password)?;
+                let bytes = crate::crypto::decrypt_cached(
+                    src,
+                    &credentials.password,
+                    Some(wb.crypto_keys()),
+                )?;
                 std::fs::write(&base, &bytes).context("写临时明文基准失败")?;
                 decrypted_cache_put_with_meta(
                     src,
@@ -6646,6 +6674,7 @@ fn write_ooxml_with_cache(
     };
     let write = save_plain_base(output, wb, base_override)?;
     let Some(enc) = wb.encryption.as_ref() else {
+        wb.crypto_keys().clear();
         if let Some(trusted) = extra_trusted {
             trusted.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
         }
@@ -6660,6 +6689,45 @@ fn write_ooxml_with_cache(
         map.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
         map
     });
+    let output_len = std::fs::metadata(output)
+        .context("读取临时明文元数据失败")?
+        .len();
+    if output_len > DECRYPTED_CACHE_MAX_BYTES as u64 {
+        // >64 MiB: verify ZIP, build receipt, and stream-encrypt directly from the temporary
+        // plaintext file in 4 KiB segments without pulling the whole plaintext into RAM.
+        let mut hdr = [0u8; 8];
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(output).context("读取临时明文失败")?;
+            anyhow::ensure!(
+                output_len >= 8 && f.read_exact(&mut hdr).is_ok()
+                    && (hdr.starts_with(b"PK\x03\x04")
+                        || hdr.starts_with(b"PK\x05\x06")
+                        || hdr.starts_with(b"PK\x07\x08")),
+                "加密前的临时明文未通过完整性校验：文件头不是有效的 ZIP 签名"
+            );
+        }
+        verify_saved_zip_reader(
+            std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(output)?),
+            pre_encrypt_trusted.as_ref(),
+        )
+        .context("加密前的临时明文未通过完整性校验")?;
+        let receipt = {
+            let mut out_zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+                256 * 1024,
+                std::fs::File::open(output)?,
+            ))?;
+            package_receipt_from_zip(&mut out_zip, wb, write)?
+        };
+        crate::crypto::encrypt_file_cached(
+            path,
+            Some(logical_target),
+            output,
+            enc,
+            Some(wb.crypto_keys()),
+        )?;
+        return Ok(receipt);
+    }
     // Single read of `output` into RAM, then verify ZIP + build receipt in memory to avoid
     // 3 separate `File::open` + ZIP central directory parses on the temporary plaintext package.
     let bytes = std::fs::read(output).context("读取临时明文失败")?;
@@ -6679,7 +6747,13 @@ fn write_ooxml_with_cache(
         let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
         package_receipt_from_zip(&mut out_zip, wb, write)?
     };
-    let cfb_meta = crate::crypto::encrypt_with_fingerprint(path, &bytes, enc)?;
+    let cfb_meta = crate::crypto::encrypt_with_fingerprint_cached(
+        path,
+        Some(logical_target),
+        &bytes,
+        enc,
+        Some(wb.crypto_keys()),
+    )?;
     if let Some(slot) = pending_cache {
         *slot = Some((enc.password.clone(), bytes, cfb_meta));
     } else {
@@ -7155,8 +7229,9 @@ pub fn load_with_password_diag_with_control(
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
+    let crypto_keys = std::sync::Arc::new(crate::crypto::DerivedKeyCache::new());
     let (plain, len, fp, encrypted_digest, raw_cfb) =
-        crate::crypto::decrypt_with_fingerprint(path, password)?;
+        crate::crypto::decrypt_with_fingerprint_cached(path, password, Some(&crypto_keys))?;
     let native_digest = (crate::office_compat::enabled() && crate::office_compat::format(path).is_some())
         .then_some(encrypted_digest);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -7174,6 +7249,7 @@ pub fn load_with_password_diag_with_control(
             s
         };
         wb.package_revision.set(Some(source));
+        wb.package_revision.set_crypto_keys(crypto_keys);
         wb.decrypted = None;
         wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
         wb.source_encryption.clone_from(&wb.encryption);
@@ -7225,6 +7301,7 @@ pub fn load_with_password_diag_with_control(
         };
         wb.package_revision.set(Some(source));
     }
+    wb.package_revision.set_crypto_keys(crypto_keys);
     wb.decrypted = None;
     wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
     wb.source_encryption.clone_from(&wb.encryption);
@@ -13562,6 +13639,123 @@ mod tests {
         let (doc, _) = load_rust(&path, None).unwrap();
         assert_eq!(OPEN_RETAIN_STARTS.with(|c| c.get()), 1, "document load keeps the open-time snapshot");
         assert!(doc.package_revision.snapshot(Some(&path)).unwrap().wait_digest().is_some());
+    }
+
+    #[test]
+    fn encrypted_workbook_consecutive_saves_skip_full_kdf_and_invalidate_on_password_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kdf-cache-book.xlsx");
+        let other_path = dir.path().join("kdf-cache-saveas.xlsx");
+        let doc2_path = dir.path().join("kdf-cache-doc2.xlsx");
+
+        let read_enc_salts = |p: &Path| -> (String, String) {
+            use std::io::Read;
+            let mut cf = cfb::open(p).unwrap();
+            let mut info = Vec::new();
+            cf.open_stream("EncryptionInfo").unwrap().read_to_end(&mut info).unwrap();
+            let start = info.windows(5).position(|w| w == b"<?xml").unwrap();
+            let xml = std::str::from_utf8(&info[start..]).unwrap();
+            let grab = |tag: &str| -> String {
+                let ti = xml.find(tag).unwrap();
+                let block = &xml[ti..ti + xml[ti..].find('>').unwrap() + 1];
+                let si = block.find("saltValue=\"").unwrap() + "saltValue=\"".len();
+                let rest = &block[si..];
+                rest[..rest.find('"').unwrap()].to_string()
+            };
+            (grab("<p:encryptedKey"), grab("<keyData"))
+        };
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v1".into()), formula: None });
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "pw-alpha".into(),
+            spin: 64,
+        });
+
+        // Save 1: initial encrypt runs full KDF once.
+        wb.reset_crypto_kdf_stats();
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        wb.source_encryption.clone_from(&wb.encryption);
+        assert_eq!(wb.crypto_kdf_stats(), (0, 1), "first encrypted save runs KDF once");
+        let (salt_key_1, salt_pkg_1) = read_enc_salts(&path);
+
+        // Save 2 (same doc, same path, same password): 0 full KDF runs, fresh package salt/DEK.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v2".into()), formula: None });
+        wb.reset_crypto_kdf_stats();
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+        let (hits2, misses2) = wb.crypto_kdf_stats();
+        assert_eq!(misses2, 0, "second consecutive save must skip full KDF");
+        assert!(hits2 >= 1, "second save must hit derived key cache");
+        let (salt_key_2, salt_pkg_2) = read_enc_salts(&path);
+        assert_eq!(salt_key_2, salt_key_1);
+        assert_ne!(salt_pkg_2, salt_pkg_1, "each save must still use a fresh package salt & DEK");
+
+        // Save 3 with plaintext cache cleared (simulates >64 MiB path forcing base decrypt + re-encrypt):
+        // BOTH base-package decrypt and output encrypt must hit derived key cache (0 KDF misses!).
+        if let Ok(mut guard) = decrypted_cache().lock() {
+            guard.clear();
+        }
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v3".into()), formula: None });
+        wb.reset_crypto_kdf_stats();
+        let r3 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r3.adopt_document(&mut wb, &path, true);
+        let (hits3, misses3) = wb.crypto_kdf_stats();
+        assert_eq!(misses3, 0, "evicted plaintext cache save must still skip KDF for both decrypt and encrypt");
+        assert_eq!(hits3, 2, "both base decrypt and output encrypt must hit derived key cache");
+
+        // Save 4 with password changed: cache must invalidate, run full KDF, and generate a new salt.
+        if let Ok(mut guard) = decrypted_cache().lock() {
+            guard.clear();
+        }
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v4".into()), formula: None });
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "pw-beta".into(),
+            spin: 64,
+        });
+        wb.reset_crypto_kdf_stats();
+        let r4 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r4.adopt_document(&mut wb, &path, true);
+        wb.source_encryption.clone_from(&wb.encryption);
+        let (_hits4, misses4) = wb.crypto_kdf_stats();
+        assert_eq!(misses4, 1, "password change must invalidate encrypt KDF cache");
+        let (salt_key_4, _) = read_enc_salts(&path);
+        assert_ne!(salt_key_4, salt_key_1, "password change must generate a brand new KDF salt");
+
+        // Save 5 with new password: hits new cached derived key (0 misses).
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v5".into()), formula: None });
+        wb.reset_crypto_kdf_stats();
+        let r5 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r5.adopt_document(&mut wb, &path, true);
+        assert_eq!(wb.crypto_kdf_stats().1, 0, "subsequent save under new password must hit cache");
+
+        // Reopen verification: old password rejected, new password decrypts v5 accurately.
+        assert!(load_with_password(&path, "pw-alpha").is_err());
+        let reopened = load_with_password(&path, "pw-beta").unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Text("v5".into()));
+
+        // Save As to a different target path must miss and use a fresh salt.
+        wb.reset_crypto_kdf_stats();
+        save_atomic(&other_path, &wb).unwrap();
+        assert_eq!(wb.crypto_kdf_stats().1, 1, "Save As to another path must run fresh KDF");
+        let (salt_other, _) = read_enc_salts(&other_path);
+        assert_ne!(salt_other, salt_key_4, "Save As target must not reuse prior file's KDF salt");
+
+        // A second independent workbook with the same password must have an isolated cache.
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets[0].set(0, 0, Cell { value: Value::Text("independent".into()), formula: None });
+        wb2.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "pw-beta".into(),
+            spin: 64,
+        });
+        wb2.reset_crypto_kdf_stats();
+        save_atomic(&doc2_path, &wb2).unwrap();
+        assert_eq!(wb2.crypto_kdf_stats(), (0, 1), "separate workbook must not share KDF cache");
+        assert_eq!(
+            load_with_password(&doc2_path, "pw-beta").unwrap().sheets[0].value(0, 0),
+            Value::Text("independent".into())
+        );
     }
 
     #[test]

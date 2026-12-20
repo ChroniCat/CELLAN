@@ -5147,10 +5147,21 @@ impl PackageSource {
 
 /// A borrowed save advances the expected disk version. Only adopting its receipt
 /// advances the template as the live model may still carry the old sheet IDs and journals.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PackageRevision {
     current: std::sync::Mutex<Option<PackageSource>>,
     template: Option<PackageSource>,
+    crypto_keys: std::sync::Arc<crate::crypto::DerivedKeyCache>,
+}
+
+impl Default for PackageRevision {
+    fn default() -> Self {
+        Self {
+            current: std::sync::Mutex::new(None),
+            template: None,
+            crypto_keys: std::sync::Arc::new(crate::crypto::DerivedKeyCache::new()),
+        }
+    }
 }
 
 impl Clone for PackageRevision {
@@ -5158,6 +5169,7 @@ impl Clone for PackageRevision {
         Self {
             current: std::sync::Mutex::new(self.snapshot(None)),
             template: self.template.clone(),
+            crypto_keys: std::sync::Arc::clone(&self.crypto_keys),
         }
     }
 }
@@ -5205,6 +5217,14 @@ impl PackageRevision {
         self.template.as_ref().is_some_and(|s| s.preserved.is_pending())
             || self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 .is_some_and(|s| s.preserved.is_pending())
+    }
+
+    pub(crate) fn crypto_keys(&self) -> &crate::crypto::DerivedKeyCache {
+        &self.crypto_keys
+    }
+
+    pub(crate) fn set_crypto_keys(&mut self, keys: std::sync::Arc<crate::crypto::DerivedKeyCache>) {
+        self.crypto_keys = keys;
     }
 
     pub(crate) fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
@@ -5537,6 +5557,21 @@ impl Workbook {
         self.package_revision
             .set(Some(PackageSource::new_async(source_path, true, pkg)));
         gate
+    }
+
+    /// Document-scoped derived KDF key cache (memory-only, zeroized on drop).
+    pub(crate) fn crypto_keys(&self) -> &crate::crypto::DerivedKeyCache {
+        self.package_revision.crypto_keys()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crypto_kdf_stats(&self) -> (usize, usize) {
+        self.package_revision.crypto_keys().kdf_stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_crypto_kdf_stats(&self) {
+        self.package_revision.crypto_keys().reset_kdf_stats();
     }
 
     /// Expected digest from the loader, writer or an accepted shared save.
