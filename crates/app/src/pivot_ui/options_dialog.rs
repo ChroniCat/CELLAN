@@ -732,7 +732,7 @@ impl SheetApp {
                             self.capture_pivot_undo_before();
                             self.wb.pivots[pidx] = next_model;
                             self.pivot_ui.profiles_cache = None;
-                            self.pivot_ui.distinct_items_cache.clear();
+                            self.pivot_ui.clear_distinct_items_cache();
                             self.pivot_ui.timeline_cache.clear();
                             if self.recompute_pivot_by_id_checked(pid, "修改透视表选项", true) {
                                 self.pivot_ui.options_pivot_id = None;

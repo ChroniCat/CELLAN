@@ -1800,7 +1800,7 @@ impl SheetApp {
             &settings.group,
             100_000,
         );
-        let mut items = summary.items.clone();
+        let mut items = summary.items.to_vec();
         // 尊重用户对透视项目设置的自定义重命名标签（保留原始 key 不变）
         let custom_captions = match target {
             PivotFilterTarget::RowField(i) => {

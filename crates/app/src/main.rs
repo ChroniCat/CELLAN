@@ -18791,7 +18791,7 @@ impl doc_io::DocIoHost for SheetApp {
                     .as_ref()
                     .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
             {
-                audit_store::record_verified_watermark(Some(new_path.as_path()), log);
+                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
             }
         } else if let Some(TabSlot::Parked(doc)) = self
             .workspace
@@ -18808,7 +18808,7 @@ impl doc_io::DocIoHost for SheetApp {
                     .as_ref()
                     .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
             {
-                audit_store::record_verified_watermark(Some(new_path.as_path()), log);
+                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
             }
         }
     }

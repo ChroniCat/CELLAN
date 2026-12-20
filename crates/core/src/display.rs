@@ -59,6 +59,8 @@ pub struct CellView {
     pub rich_runs: Option<Vec<crate::richtext::RichRun>>,
     /// 原始值是否为错误值（供打印错误替换策略使用）
     pub is_error: bool,
+    /// 透视表回退边框 `[Left, Right, Top, Bottom]`（与 `fill`/`bold` 同源解析，打印无需再次查找透视表）
+    pub pivot_borders: [Option<crate::style::Border>; 4],
 }
 
 impl CellView {
@@ -123,7 +125,32 @@ pub fn view_at_value_fit(
     value_override: Option<&Value>,
     cap: Option<usize>,
 ) -> Option<CellView> {
-    view_with_merge(wb, sheet, r, c, overlay, value_override, cap, merge_span(sheet, r, c))
+    let pivot_vis = if wb.pivots.is_empty()
+        || !wb.pivots.iter().any(|p| p.last_meta.contains(r, c))
+    {
+        None
+    } else {
+        let si = wb.sheets.iter().position(|s| s.identity == sheet.identity);
+        pivot_visual_at(wb, si, r, c)
+    };
+    view_with_merge(wb, sheet, r, c, overlay, value_override, cap, merge_span(sheet, r, c), pivot_vis)
+}
+
+/// Resolves the pivot fallback visual of `(r, c)` on worksheet `si` with a single scan.
+pub(crate) fn pivot_visual_at(
+    wb: &Workbook,
+    si: Option<usize>,
+    r: u32,
+    c: u32,
+) -> Option<crate::pivot_engine::PivotCellVisual> {
+    if wb.pivots.is_empty() {
+        return None;
+    }
+    let si = si?;
+    wb.pivots
+        .iter()
+        .find(|p| p.target_sheet == si && p.last_meta.contains(r, c))
+        .and_then(|p| p.render_cell_style(r, c))
 }
 
 pub(crate) fn view_with_merge(
@@ -135,26 +162,12 @@ pub(crate) fn view_with_merge(
     value_override: Option<&Value>,
     cap: Option<usize>,
     merge: Option<(u32, u32, u32, u32)>,
+    pivot_vis: Option<crate::pivot_engine::PivotCellVisual>,
 ) -> Option<CellView> {
     let cell = sheet.get_view(r, c);
     let sid = sheet.style_of(r, c);
     let st: &CellStyle = wb.styles.get(sid);
     let pattern = wb.styles.display_pattern_of(sid).map(std::borrow::Cow::into_owned);
-    let pivot_vis = if wb.pivots.is_empty()
-        || !wb.pivots.iter().any(|p| p.last_meta.contains(r, c))
-    {
-        None
-    } else {
-        wb.sheets
-            .iter()
-            .position(|s| s.identity == sheet.identity)
-            .and_then(|si| {
-                wb.pivots
-                    .iter()
-                    .find(|p| p.target_sheet == si && p.last_meta.contains(r, c))
-                    .and_then(|p| p.render_cell_style(r, c))
-            })
-    };
     let has_style = st.fill.is_some()
         || pattern.is_some()
         || st.border.iter().any(|b| b.style != 0)
@@ -235,6 +248,7 @@ pub(crate) fn view_with_merge(
     let mut bold = st.bold;
     let mut italic = st.italic;
     let mut fill = st.fill;
+    let pivot_borders = pivot_vis.map(|pv| pv.borders).unwrap_or_default();
     if let Some(pv) = pivot_vis {
         if fill.is_none() {
             fill = pv.fill;
@@ -297,6 +311,7 @@ pub(crate) fn view_with_merge(
         cf_border,
         rich_runs,
         is_error,
+        pivot_borders,
     })
 }
 

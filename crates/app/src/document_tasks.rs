@@ -209,6 +209,8 @@ pub(crate) struct AuditSaveReceipt {
     pub consumed_external_gap: bool,
     pub cleared_for_xls: bool,
     pub committed_rev_len: usize,
+    /// True only when this save appended at least one new rollup during `compact_if_needed`.
+    pub compacted_this_save: bool,
     /// Pre-verified audit result computed on the background save worker (including watermark/trust
     /// persistence) so the UI thread never runs full-workbook SHA-256 / ECDSA / JSON I/O on save.
     pub precomputed_verification: Option<Option<sheetcore::audit::AuditVerification>>,
@@ -2298,6 +2300,7 @@ impl DocumentTasks {
                 consumed_external_gap: bool,
                 cleared_for_xls: bool,
                 committed_rev_len: usize,
+                compacted_this_save: bool,
                 clean_state_hash: Option<String>,
             }
             let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
@@ -2312,6 +2315,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: true,
                         committed_rev_len: ctx.committed_rev_len,
+                        compacted_this_save: false,
                         clean_state_hash: None,
                     });
                 }
@@ -2395,7 +2399,7 @@ impl DocumentTasks {
                     match enable_res {
                         Ok(init_log) => {
                             init_log.bind_workbook_sheets(&mut snapshot);
-                            snapshot.audit.log = Some(std::sync::Arc::new(init_log));
+                            snapshot.audit.log = Some(init_log.into_shared());
                             snapshot.audit.stripped_marker = None;
                             snapshot.audit.parse_error = None;
                         }
@@ -2406,6 +2410,11 @@ impl DocumentTasks {
                     }
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
+                    let rollups_before = existing_log.rollups.len();
+                    let existing_head_hash = existing_log.head_state_hash().map(str::to_string);
+                    let existing_is_v1 = existing_head_hash
+                        .as_deref()
+                        .is_some_and(|h| !sheetcore::audit::is_v2_state_hash(h));
                     let committed_cell_authors_id = ctx.cell_attributions.id();
                     let cur_state_hash = precomputed_cur_state_hash.unwrap_or_else(|| {
                         #[cfg(test)]
@@ -2415,7 +2424,13 @@ impl DocumentTasks {
                         );
                         sheetcore::audit::workbook_state_hash(&snapshot)
                     });
-                    let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
+                    let state_changed = if existing_is_v1 {
+                        existing_head_hash.as_deref().is_none_or(|exp| {
+                            !sheetcore::audit::workbook_state_hash_matches(&snapshot, exp)
+                        })
+                    } else {
+                        existing_head_hash.as_deref() != Some(cur_state_hash.as_str())
+                    };
                     let upgrade_strict = ctx.upgrade_to_strict && !existing_log.is_strict_tamper_alert();
                     let mut bulk_ops = ctx.bulk_ops;
                     if upgrade_strict {
@@ -2456,7 +2471,7 @@ impl DocumentTasks {
                         ) {
                             Ok(Some(_)) => {
                                 next_log.bind_workbook_sheets(&mut snapshot);
-                                snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                snapshot.audit.log = Some(next_log.into_shared());
                                 snapshot.audit.stripped_marker = None;
                                 snapshot.audit.parse_error = None;
                             }
@@ -2518,7 +2533,7 @@ impl DocumentTasks {
                             ) {
                                 Ok(_) => {
                                     next_log.bind_workbook_sheets(&mut snapshot);
-                                    snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                    snapshot.audit.log = Some(next_log.into_shared());
                                     snapshot.audit.stripped_marker = None;
                                     snapshot.audit.parse_error = None;
                                 }
@@ -2532,18 +2547,32 @@ impl DocumentTasks {
                             }
                         }
                     }
-                    let head_matches = snapshot
+                    let compacted_this_save = snapshot
                         .audit
                         .log
                         .as_ref()
-                        .and_then(|l| l.head_state_hash())
-                        == Some(cur_state_hash.as_str());
+                        .is_some_and(|l| l.rollups.len() > rollups_before);
+                    let final_head_hash = snapshot
+                        .audit
+                        .log
+                        .as_ref()
+                        .and_then(|l| l.head_state_hash());
+                    let head_matches = final_head_hash == Some(cur_state_hash.as_str())
+                        || (existing_is_v1
+                            && !state_changed
+                            && final_head_hash == existing_head_hash.as_deref());
                     let clean_state_hash = (ctx.prior_clean_verified
                         && co_signers_empty
                         && !had_gap_before
                         && effective_gap.is_none()
                         && head_matches)
-                        .then_some(cur_state_hash);
+                        .then(|| {
+                            if final_head_hash == Some(cur_state_hash.as_str()) {
+                                cur_state_hash
+                            } else {
+                                final_head_hash.unwrap_or(cur_state_hash.as_str()).to_string()
+                            }
+                        });
                     audit_saved_meta = Some(AuditSavePendingMeta {
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
@@ -2553,6 +2582,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: false,
                         committed_rev_len: ctx.committed_rev_len,
+                        compacted_this_save,
                         clean_state_hash,
                     });
                 }
@@ -2805,6 +2835,7 @@ impl DocumentTasks {
                             consumed_external_gap: meta.consumed_external_gap,
                             cleared_for_xls: meta.cleared_for_xls,
                             committed_rev_len: meta.committed_rev_len,
+                            compacted_this_save: meta.compacted_this_save,
                             precomputed_verification,
                         });
                     }

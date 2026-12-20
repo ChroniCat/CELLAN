@@ -960,7 +960,7 @@ pub struct AuditColdArchive {
     pub author_dict: Vec<AuditAuthor>,
     pub sheet_dict: Vec<String>,
     pub rollup: AuditRollup,
-    pub commits: Vec<AuditCommit>,
+    pub commits: Vec<Arc<AuditCommit>>,
 }
 
 /// 协作联署待提交输入
@@ -1008,24 +1008,58 @@ pub struct AuditLog {
     /// 当前存活工作表名称 -> 持久化审计槽位 `sheet_idx`（跨重命名、新建同名表、保存与重开精确识别同一张表）
     pub live_sheet_slots: Vec<(String, u16)>,
     pub rollups: Vec<AuditRollup>,
-    pub commits: Vec<AuditCommit>,
+    pub commits: Vec<Arc<AuditCommit>>,
     /// 按 `(sheet_idx, row, col)` 严格升序排列的单元格最后修改溯源表
     pub blame: Vec<BlameRecord>,
     /// 是否启用严格防篡改告警（`true` 时外部软件修改/剥离触发高危红警；`false` 时按 WPS/Excel 兼容的中性外部编辑提示处理）
     pub strict_tamper_alert: bool,
     /// 最近一次压缩落盘时刚被折叠掉的详细提交（供 UI 立即导出 `.cellan-audit` 冷归档，不重复写入 `.xlsx`）
-    pub last_compacted: Option<AuditColdArchive>,
+    pub last_compacted: Option<Arc<AuditColdArchive>>,
     /// 紧凑编码字节缓存（按 128-bit 结构指纹自校验，避免 `compact_if_needed` / `verify_against_workbook` / 保存落盘重复执行 JSON + Varint + Level-6 DEFLATE）
     compact_cache: CompactBytesCache,
 }
 
-#[derive(Default)]
-struct CompactBytesCache(std::sync::Mutex<Option<(u128, Arc<[u8]>)>>);
+#[derive(Clone)]
+struct CompactCacheEntry {
+    epoch: u64,
+    fp: Option<u128>,
+    bytes: Arc<[u8]>,
+}
+
+struct CompactBytesCache {
+    epoch: u64,
+    sealed: bool,
+    cached: std::sync::Mutex<Option<CompactCacheEntry>>,
+}
+
+impl Default for CompactBytesCache {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            sealed: false,
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl CompactBytesCache {
+    #[inline]
+    fn mark_mutated(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.sealed = false;
+        *self.cached.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 impl Clone for CompactBytesCache {
     fn clone(&self) -> Self {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Self(std::sync::Mutex::new(guard.clone()))
+        let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let carried = guard.as_ref().filter(|e| e.fp.is_some()).cloned();
+        Self {
+            epoch: self.epoch.wrapping_add(1).max(1),
+            sealed: false,
+            cached: std::sync::Mutex::new(carried),
+        }
     }
 }
 
@@ -1039,6 +1073,12 @@ impl std::fmt::Debug for CompactBytesCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CompactBytesCache(..)")
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPACT_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPACT_KEY_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct FastFp128 {
@@ -1140,7 +1180,7 @@ struct AuditLogHeader {
     #[serde(rename = "ro", default, skip_serializing_if = "Vec::is_empty")]
     rollups: Vec<AuditRollup>,
     #[serde(rename = "cm", default, skip_serializing_if = "Vec::is_empty")]
-    commits: Vec<AuditCommit>,
+    commits: Vec<Arc<AuditCommit>>,
     #[serde(rename = "sa", default, skip_serializing_if = "std::ops::Not::not")]
     strict_tamper_alert: bool,
 }
@@ -2073,7 +2113,18 @@ fn serialize_page_canonical(
     count
 }
 
-type StateHashCacheKey = (bool, [u8; 32], Vec<crate::store::CellVersion>);
+/// V2 页级 Merkle 状态根前缀（与旧版 64 字符十六进制 V1 顺序 SHA-256 严格区分，零歧义）
+const STATE_HASH_V2_PREFIX: &str = "v2:";
+const STATE_HASH_KIND_V1: u8 = 0;
+const STATE_HASH_KIND_V1_LOSSY: u8 = 1;
+const STATE_HASH_KIND_V2: u8 = 2;
+
+#[inline]
+pub fn is_v2_state_hash(h: &str) -> bool {
+    h.starts_with(STATE_HASH_V2_PREFIX)
+}
+
+type StateHashCacheKey = (u8, [u8; 32], Vec<crate::store::CellVersion>);
 
 fn state_hash_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(StateHashCacheKey, String)>> {
     static CACHE: std::sync::OnceLock<
@@ -2139,11 +2190,16 @@ fn workbook_meta_fingerprint(wb: &Workbook) -> [u8; 32] {
 
 fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
     let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
+    let kind = if legacy_v1_lossy {
+        STATE_HASH_KIND_V1_LOSSY
+    } else {
+        STATE_HASH_KIND_V1
+    };
     let cache_key = if total_pages >= 4 {
         // Revision numbers are local to a store. Retain lineage as well so
         // independently loaded or divergently edited snapshots cannot alias.
         let versions = wb.sheets.iter().map(|s| s.cell_version().clone()).collect();
-        let key = (legacy_v1_lossy, workbook_meta_fingerprint(wb), versions);
+        let key = (kind, workbook_meta_fingerprint(wb), versions);
         if let Ok(guard) = state_hash_cache().lock() {
             if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
                 return hit.clone();
@@ -2296,6 +2352,184 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
     digest
 }
 
+fn compute_page_hash_v2(
+    pi: u32,
+    page: &crate::store::Page,
+    buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> ([u8; 32], u64) {
+    buf.clear();
+    let cnt = serialize_page_canonical(pi, page, false, buf, scratch);
+    let digest: [u8; 32] = if cnt == 0 {
+        [0u8; 32]
+    } else {
+        let mut ph = Sha256::new();
+        ph.update(b"CELLAN-WB-PAGE-V2\n");
+        ph.update(pi.to_le_bytes());
+        ph.update(buf.as_slice());
+        ph.update(cnt.to_le_bytes());
+        ph.finalize().into()
+    };
+    page.audit_v2_cache.set_for_page(pi, digest, cnt);
+    (digest, cnt)
+}
+
+/// V2 页级 Merkle 工作簿状态根：每张表对非空 256 行数据页独立计算叶摘要并缓存在 CoW `Page` 上，
+/// 单格修改仅重算脏页（其余未改页 O(1) 复用 `Page::audit_v2_cache`），冷加载仍走线程池并行。
+fn workbook_state_hash_v2_inner(
+    wb: &Workbook,
+    misses_out: Option<&std::sync::atomic::AtomicUsize>,
+) -> String {
+    let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
+    let cache_key = if total_pages >= 4 {
+        let versions = wb.sheets.iter().map(|s| s.cell_version().clone()).collect();
+        let key = (STATE_HASH_KIND_V2, workbook_meta_fingerprint(wb), versions);
+        if let Ok(guard) = state_hash_cache().lock() {
+            if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
+                return hit.clone();
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let mut h = Sha256::new();
+    h.update(b"CELLAN-WB-STATE-V2\n");
+    h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+
+    match &wb.protection {
+        Some(p) => {
+            h.update([1u8, u8::from(p.lock_structure), u8::from(p.lock_windows)]);
+            write_str(&mut h, &p.hash);
+            h.update(p.legacy.unwrap_or(0).to_le_bytes());
+        }
+        None => h.update([0u8]),
+    }
+
+    let mut names: Vec<(&str, i32, &str)> = wb
+        .names
+        .iter()
+        .filter(|(n, _, _)| !n.starts_with("_sc_") && !n.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+        .map(|(n, scope, f)| {
+            (
+                n.as_str(),
+                scope.map(|i| i as i32).unwrap_or(-1),
+                canonical_defined_name_formula(f),
+            )
+        })
+        .collect();
+    names.sort_unstable();
+    h.update((names.len() as u32).to_le_bytes());
+    for (n, scope, f) in names {
+        write_str(&mut h, n);
+        h.update(scope.to_le_bytes());
+        write_str(&mut h, f);
+    }
+
+    let max_threads = crate::formula::pool::max_workers().min(8);
+    let mut single_buf = Vec::new();
+    let mut single_scratch = Vec::new();
+
+    h.update((wb.sheets.len() as u32).to_le_bytes());
+    for sheet in &wb.sheets {
+        write_str(&mut h, &sheet.name);
+        h.update([u8::from(sheet.hidden), u8::from(sheet.very_hidden)]);
+        match &sheet.protection {
+            Some(sp) => {
+                h.update([1u8]);
+                write_str(&mut h, &sp.hash);
+                h.update(sp.legacy.unwrap_or(0).to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
+
+        let mut merges: Vec<(u32, u32, u32, u32)> = sheet.merges.iter().copied().collect();
+        merges.sort_unstable();
+        h.update((merges.len() as u32).to_le_bytes());
+        for (r1, c1, r2, c2) in merges {
+            h.update(r1.to_le_bytes());
+            h.update(c1.to_le_bytes());
+            h.update(r2.to_le_bytes());
+            h.update(c2.to_le_bytes());
+        }
+
+        let pages: Vec<(u32, &Arc<crate::store::Page>)> = sheet.cells().iter_pages().collect();
+        let mut results: Vec<([u8; 32], u64)> = vec![([0u8; 32], 0u64); pages.len()];
+        let mut misses: Vec<usize> = Vec::new();
+
+        for (idx, &(pi, page)) in pages.iter().enumerate() {
+            if let Some(hit) = page.audit_v2_cache.get_for_page(pi) {
+                results[idx] = hit;
+            } else {
+                misses.push(idx);
+            }
+        }
+        if let Some(counter) = misses_out {
+            counter.fetch_add(misses.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+
+        if misses.len() < 16 || max_threads <= 1 {
+            if !misses.is_empty() && single_buf.capacity() == 0 {
+                single_buf.reserve(64 * 1024);
+            }
+            for &idx in &misses {
+                let (pi, page) = pages[idx];
+                results[idx] = compute_page_hash_v2(pi, page, &mut single_buf, &mut single_scratch);
+            }
+        } else {
+            let workers = max_threads.min(misses.len() / 4).max(2);
+            let miss_out: Vec<std::sync::Mutex<([u8; 32], u64)>> =
+                (0..misses.len()).map(|_| std::sync::Mutex::new(([0u8; 32], 0u64))).collect();
+            let next_i = std::sync::atomic::AtomicUsize::new(0);
+            let misses_ref = &misses;
+            let pages_ref = &pages;
+            let out_ref = &miss_out;
+            crate::formula::pool::run_parallel(workers, |_| {
+                let mut buf = Vec::with_capacity(32 * 1024);
+                let mut scratch = Vec::new();
+                loop {
+                    let mi = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if mi >= misses_ref.len() {
+                        break;
+                    }
+                    let (pi, page) = pages_ref[misses_ref[mi]];
+                    let res = compute_page_hash_v2(pi, page, &mut buf, &mut scratch);
+                    *out_ref[mi].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                }
+            });
+            for (mi, &idx) in misses.iter().enumerate() {
+                results[idx] = *miss_out[mi].lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let mut non_empty_pages = 0u64;
+        let mut total_cells = 0u64;
+        for (&(pi, _), &(digest, cnt)) in pages.iter().zip(results.iter()) {
+            if cnt > 0 {
+                h.update(pi.to_le_bytes());
+                h.update(cnt.to_le_bytes());
+                h.update(digest);
+                non_empty_pages += 1;
+                total_cells += cnt;
+            }
+        }
+        h.update(non_empty_pages.to_le_bytes());
+        h.update(total_cells.to_le_bytes());
+    }
+
+    let digest = format!("{STATE_HASH_V2_PREFIX}{}", hex_encode(&h.finalize()));
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = state_hash_cache().lock() {
+            if guard.len() >= 4 {
+                guard.pop_front();
+            }
+            guard.push_back((key, digest.clone()));
+        }
+    }
+    digest
+}
+
 /// 尝试从原磁盘路径加载未加密工作簿并核对其审计链头 `(doc_id, head_seq, expected_hash)`，
 /// 核验一致时将各工作表运行时 `Sheet.identity` 对齐到 `target` 以便后续 CoW 净差按逻辑表匹配。
 pub fn load_verified_recovery_baseline(
@@ -2313,7 +2547,7 @@ pub fn load_verified_recovery_baseline(
         .log
         .as_ref()
         .is_some_and(|l| l.doc_id == log.doc_id && l.head_seq() == log.head_seq());
-    if !same_doc || workbook_state_hash(&orig_wb) != expected_hash {
+    if !same_doc || !workbook_state_hash_matches(&orig_wb, expected_hash) {
         return None;
     }
     for osh in &mut orig_wb.sheets {
@@ -2370,7 +2604,21 @@ fn audit_snap_from_cell_view_v1_legacy(v: CellView<'_>) -> AuditSnap {
 }
 
 pub fn workbook_state_hash(wb: &Workbook) -> String {
+    workbook_state_hash_v2_inner(wb, None)
+}
+
+/// 旧版 V1 扁平顺序状态哈希（用于向后兼容验签历史 V1 文件）。
+pub fn workbook_state_hash_v1(wb: &Workbook) -> String {
     workbook_state_hash_inner(wb, false)
+}
+
+/// 按 `expected` 的版本前缀自动分发 V2 页级 Merkle 或 V1 顺序状态哈希并比对。
+pub fn workbook_state_hash_matches(wb: &Workbook, expected: &str) -> bool {
+    if is_v2_state_hash(expected) {
+        workbook_state_hash(wb) == expected
+    } else {
+        workbook_state_hash_v1(wb) == expected
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2972,7 +3220,7 @@ impl AuditLog {
         let digest = commit.compute_hash(&log.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        log.commits.push(commit);
+        log.commits.push(Arc::new(commit));
 
         // 为现有每张工作表分配独立持久化槽位，再为非空单元格建立初始基线 Blame（若不超过上限）
         let mut blame = Vec::new();
@@ -3006,7 +3254,7 @@ impl AuditLog {
     }
 
     pub fn head(&self) -> Option<&AuditCommit> {
-        self.commits.last()
+        self.commits.last().map(Arc::as_ref)
     }
 
     /// 是否处于严格防篡改告警模式（头标记或任一已签名提交开启严格模式即为 `true`，防止未签名降级）
@@ -3017,6 +3265,15 @@ impl AuditLog {
     /// 将当前审计链升级为严格防篡改告警模式（下一次保存签入 `strict_alert = true` 的不可抵赖提交）
     pub fn set_strict_tamper_alert(&mut self) {
         self.strict_tamper_alert = true;
+        self.compact_cache.mark_mutated();
+    }
+
+    /// 封装为不可变共享 `Arc<AuditLog>` 并封存紧凑字节缓存版本号：
+    /// 后续 `encode_base64` / `encoded_compact_len` / `encode_compact_bytes` 在 O(1) 校验版本号命中缓存，
+    /// 彻底省去 `compact_cache_key` 对 `commits + blame` 的线性全扫。
+    pub fn into_shared(mut self) -> Arc<Self> {
+        self.compact_cache.sealed = true;
+        Arc::new(self)
     }
 
     pub fn head_seq(&self) -> u64 {
@@ -3053,6 +3310,7 @@ impl AuditLog {
         let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
         if self.author_dict.len() < u16::MAX as usize {
             self.author_dict.push(author);
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3064,6 +3322,7 @@ impl AuditLog {
         let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
         if self.author_dict.len() < u16::MAX as usize {
             self.author_dict.push(author.clone());
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3082,6 +3341,7 @@ impl AuditLog {
         let idx = self.sheet_dict.len().min(u16::MAX as usize) as u16;
         if self.sheet_dict.len() < u16::MAX as usize {
             self.sheet_dict.push(name.to_string());
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3155,6 +3415,7 @@ impl AuditLog {
         }
         next.sort_unstable_by_key(|b| (b.sheet_idx, b.row, b.col));
         self.blame = next;
+        self.compact_cache.mark_mutated();
     }
 
     /// 按表名同步平移 Blame 坐标（兼容旧调用方）
@@ -3477,15 +3738,16 @@ impl AuditLog {
         let digest = commit.compute_hash(&self.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        self.commits.push(commit);
+        self.commits.push(Arc::new(commit));
 
         // 4. 归并有序 Blame（内存有界、百万格批量操作 O(MAX_BLAME_ENTRIES)）
         blame_collector.finish_into(&mut self.blame, seq);
+        self.compact_cache.mark_mutated();
 
         // 若超限，自动执行滚动折叠（保留链条连续性，同时产生可导出冷归档包）
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
-        Ok(self.commits.last().expect("commit just pushed"))
+        Ok(self.commits.last().map(Arc::as_ref).expect("commit just pushed"))
     }
 
     /// 流式比对 `baseline` 与 `current` 并直接生成签名提交：
@@ -3829,12 +4091,13 @@ impl AuditLog {
         let digest = commit.compute_hash(&self.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        self.commits.push(commit);
+        self.commits.push(Arc::new(commit));
 
         blame_collector.finish_into(&mut self.blame, seq);
+        self.compact_cache.mark_mutated();
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
-        Ok(Some(self.commits.last().expect("commit just pushed")))
+        Ok(Some(self.commits.last().map(Arc::as_ref).expect("commit just pushed")))
     }
 
     /// 检查提交数与压缩后字节体积是否超过硬上限；超出则将最老的一批提交折叠为带签名与 Merkle 根的 `AuditRollup`
@@ -3850,8 +4113,13 @@ impl AuditLog {
 
         loop {
             let over_count = self.commits.len() > max_commits;
-            let cur_bytes = self.encoded_compact_len()?;
-            let over_bytes = cur_bytes > max_bytes;
+            // F50: Fold over-count commits BEFORE measuring compressed size so we never run a
+            // throwaway JSON + Varint + Level-6 DEFLATE pass on commits we are about to drain.
+            let over_bytes = if over_count {
+                false
+            } else {
+                self.encode_compact_shared_mut()?.len() > max_bytes
+            };
             if !over_count && !over_bytes {
                 break;
             }
@@ -3876,6 +4144,7 @@ impl AuditLog {
                         idx += 1;
                         keep
                     });
+                    self.compact_cache.mark_mutated();
                     compacted_any = true;
                     continue;
                 }
@@ -3890,7 +4159,7 @@ impl AuditLog {
                 (self.commits.len() / 2).max(1).min(self.commits.len() - 2)
             };
 
-            let folded: Vec<AuditCommit> = self.commits.drain(0..fold_count).collect();
+            let folded: Vec<Arc<AuditCommit>> = self.commits.drain(0..fold_count).collect();
             let first = folded.first().unwrap();
             let last = folded.last().unwrap();
 
@@ -3925,15 +4194,16 @@ impl AuditLog {
             rollup.rollup_hash = hex_encode(&digest);
             rollup.sig_hex = keypair.sign_digest(&digest)?;
 
-            self.last_compacted = Some(AuditColdArchive {
+            self.last_compacted = Some(Arc::new(AuditColdArchive {
                 version: AUDIT_FORMAT_VERSION,
                 doc_id: self.doc_id.clone(),
                 author_dict: self.author_dict.clone(),
                 sheet_dict: self.sheet_dict.clone(),
                 rollup: rollup.clone(),
                 commits: folded,
-            });
+            }));
             self.rollups.push(rollup);
+            self.compact_cache.mark_mutated();
             compacted_any = true;
         }
 
@@ -4038,7 +4308,10 @@ impl AuditLog {
 
     /// 全量密码学校验：哈希链 + ECDSA P-256 签名 + Rollup 锚点 + 协作联署 + 时钟顺序 + 工作簿业务状态根
     pub fn verify_against_workbook(&self, wb: &Workbook) -> AuditVerification {
-        let current_state_hash = workbook_state_hash(wb);
+        let current_state_hash = match self.head_state_hash() {
+            Some(exp) if !is_v2_state_hash(exp) => workbook_state_hash_v1(wb),
+            _ => workbook_state_hash(wb),
+        };
         let embedded_bytes = self.encoded_compact_len().unwrap_or(0);
         let strict = self.is_strict_tamper_alert();
         let mut res = AuditVerification {
@@ -4400,7 +4673,7 @@ impl AuditLog {
             }
             let mut digest = c.compute_hash(&archive.doc_id);
             if hex_encode(&digest) != c.commit_hash {
-                let mut repaired = c.clone();
+                let mut repaired = (**c).clone();
                 if repair_legacy_float_drift_commit(
                     &archive.doc_id,
                     &archive.author_dict,
@@ -4587,7 +4860,7 @@ impl AuditLog {
             #[serde(rename = "ro", skip_serializing_if = "<[_]>::is_empty")]
             rollups: &'a [AuditRollup],
             #[serde(rename = "cm", skip_serializing_if = "<[_]>::is_empty")]
-            commits: &'a [AuditCommit],
+            commits: &'a [Arc<AuditCommit>],
             #[serde(rename = "sa", skip_serializing_if = "std::ops::Not::not")]
             strict_tamper_alert: bool,
         }
@@ -4619,6 +4892,8 @@ impl AuditLog {
     }
 
     fn compact_cache_key(&self) -> u128 {
+        #[cfg(test)]
+        COMPACT_KEY_SCAN_CALLS.with(|c| c.set(c.get() + 1));
         let mut fp = FastFp128::new();
         fp.mix_u64(u64::from(self.version));
         fp.mix_str(&self.doc_id);
@@ -4725,26 +5000,73 @@ impl AuditLog {
         fp.finish()
     }
 
-    fn encode_compact_shared(&self) -> Result<Arc<[u8]>> {
-        let key = self.compact_cache_key();
-        {
-            let guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_key, bytes)) = guard.as_ref()
-                && *cached_key == key
-            {
-                return Ok(Arc::clone(bytes));
-            }
-        }
+    fn encode_compact_fresh(&self) -> Result<Arc<[u8]>> {
+        #[cfg(test)]
+        COMPACT_ENCODE_CALLS.with(|c| c.set(c.get() + 1));
         let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + 1024);
         out.extend_from_slice(PAYLOAD_MAGIC);
         let out = self.encode_compact_into(out)?;
-        let shared: Arc<[u8]> = Arc::from(out);
-        let mut guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((key, Arc::clone(&shared)));
+        Ok(Arc::from(out))
+    }
+
+    /// Mutable-receiver fast path (e.g. `compact_if_needed`): keys by monotonic mutation epoch
+    /// without linearly scanning `commits + blame` to compute a fingerprint.
+    fn encode_compact_shared_mut(&mut self) -> Result<Arc<[u8]>> {
+        let epoch = self.compact_cache.epoch;
+        if let Some(entry) = self.compact_cache.cached.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && entry.epoch == epoch
+        {
+            return Ok(Arc::clone(&entry.bytes));
+        }
+        let shared = self.encode_compact_fresh()?;
+        *self.compact_cache.cached.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(CompactCacheEntry {
+            epoch,
+            fp: None,
+            bytes: Arc::clone(&shared),
+        });
         Ok(shared)
     }
 
-    fn encoded_compact_len(&self) -> Result<usize> {
+    fn encode_compact_shared(&self) -> Result<Arc<[u8]>> {
+        if self.compact_cache.sealed {
+            let epoch = self.compact_cache.epoch;
+            {
+                let guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.as_ref()
+                    && entry.epoch == epoch
+                {
+                    return Ok(Arc::clone(&entry.bytes));
+                }
+            }
+            let shared = self.encode_compact_fresh()?;
+            let mut guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CompactCacheEntry {
+                epoch,
+                fp: None,
+                bytes: Arc::clone(&shared),
+            });
+            return Ok(shared);
+        }
+        let key = self.compact_cache_key();
+        {
+            let guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.fp == Some(key)
+            {
+                return Ok(Arc::clone(&entry.bytes));
+            }
+        }
+        let shared = self.encode_compact_fresh()?;
+        let mut guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CompactCacheEntry {
+            epoch: self.compact_cache.epoch,
+            fp: Some(key),
+            bytes: Arc::clone(&shared),
+        });
+        Ok(shared)
+    }
+
+    pub fn encoded_compact_len(&self) -> Result<usize> {
         Ok(self.encode_compact_shared()?.len())
     }
 
@@ -4808,13 +5130,18 @@ impl AuditLog {
 
     fn repair_legacy_float_drift(&mut self) {
         let doc_id = self.doc_id.clone();
+        let mut repaired_any = false;
         for c in &mut self.commits {
             if c.cells
                 .iter()
                 .any(|ch| matches!(ch.before, AuditSnap::Num(_)) || matches!(ch.after, AuditSnap::Num(_)))
+                && repair_legacy_float_drift_commit(&doc_id, &self.author_dict, Arc::make_mut(c))
             {
-                let _ = repair_legacy_float_drift_commit(&doc_id, &self.author_dict, c);
+                repaired_any = true;
             }
+        }
+        if repaired_any {
+            self.compact_cache.mark_mutated();
         }
     }
 
@@ -6653,14 +6980,14 @@ mod tests {
         strict_log.strict_tamper_alert = false;
         assert!(strict_log.is_strict_tamper_alert());
         // 企图连 commit.strict_alert 一并抹除 -> 必须触发 BrokenHashChain / InvalidCommitSignature 红警
-        strict_log.commits[0].strict_alert = false;
+        Arc::make_mut(&mut strict_log.commits[0]).strict_alert = false;
         let downgrade_v = strict_log.verify_against_workbook(&wb);
         assert_eq!(downgrade_v.severity, AuditSeverity::Tampered);
         assert!(downgrade_v.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
 
         // 2. 模拟人为修改内嵌日志里的金额 -> 即使普通模式也必须报 BrokenHashChain 红警
         let mut tampered_log = log.clone();
-        tampered_log.commits[1].cells[0].after = AuditSnap::Num(100.0);
+        Arc::make_mut(&mut tampered_log.commits[1]).cells[0].after = AuditSnap::Num(100.0);
         let tam_v = tampered_log.verify_against_workbook(&wb);
         assert_eq!(tam_v.severity, AuditSeverity::Tampered);
         assert!(tam_v.should_show_top_banner());
@@ -6669,7 +6996,7 @@ mod tests {
         // 3. 模拟修改日志并重算 commit_hash 但伪造签名 -> 必须报 InvalidCommitSignature 红警
         let mut forged = tampered_log.clone();
         let new_h = forged.commits[1].compute_hash(&forged.doc_id);
-        forged.commits[1].commit_hash = hex_encode(&new_h);
+        Arc::make_mut(&mut forged.commits[1]).commit_hash = hex_encode(&new_h);
         let forge_v = forged.verify_against_workbook(&wb);
         assert_eq!(forge_v.severity, AuditSeverity::Tampered);
         assert!(forge_v.should_show_top_banner());
@@ -6717,8 +7044,8 @@ mod tests {
         let av = log.verify_cold_archive(&archive);
         assert!(av.valid, "{}", av.summary);
 
-        let mut bad_archive = archive.clone();
-        bad_archive.commits[0].action = "伪造动作".into();
+        let mut bad_archive = (*archive).clone();
+        Arc::make_mut(&mut bad_archive.commits[0]).action = "伪造动作".into();
         assert!(!log.verify_cold_archive(&bad_archive).valid);
 
         // 即使第 1 行早已被折叠进 Rollup，单元格 Blame 依然能精准查出修改人与序号！
@@ -6787,10 +7114,10 @@ mod tests {
 
         // 篡改访客联署签名 -> 必须检测失败
         let mut bad = log.clone();
-        bad.commits[1].co_signers[0].sig_hex = "00".repeat(64);
+        Arc::make_mut(&mut bad.commits[1]).co_signers[0].sig_hex = "00".repeat(64);
         let bad_h = bad.commits[1].compute_hash(&bad.doc_id);
-        bad.commits[1].commit_hash = hex_encode(&bad_h);
-        bad.commits[1].sig_hex = kp_host.sign_digest(&bad_h).unwrap();
+        Arc::make_mut(&mut bad.commits[1]).commit_hash = hex_encode(&bad_h);
+        Arc::make_mut(&mut bad.commits[1]).sig_hex = kp_host.sign_digest(&bad_h).unwrap();
         let bv = bad.verify_against_workbook(&wb);
         assert_eq!(bv.severity, AuditSeverity::Tampered);
         assert!(bv.issues.iter().any(|i| i.kind == AuditIssueKind::InvalidCoSignerSignature));
@@ -7290,7 +7617,7 @@ mod tests {
         // 模拟旧版未开启 float_roundtrip 时重开再保存：把提交 #2 的浮点按旧解析器劣化后落盘
         let mut drifted_log = log.clone();
         let mut drifted_count = 0usize;
-        for ch in &mut drifted_log.commits[1].cells {
+        for ch in &mut Arc::make_mut(&mut drifted_log.commits[1]).cells {
             if let AuditSnap::Num(v) = ch.after {
                 let legacy = legacy_serde_json_roundtrip_f64(v).unwrap();
                 if legacy.to_bits() != v.to_bits() {
@@ -7324,7 +7651,7 @@ mod tests {
 
         // 2. 真实篡改（哪怕仅改小数点后几位，或签名无效）必须 100% 拦截，绝不可被自愈逻辑放过
         let mut tampered = log.clone();
-        tampered.commits[1].cells[0].after = AuditSnap::Num(51.2481783755_f64);
+        Arc::make_mut(&mut tampered.commits[1]).cells[0].after = AuditSnap::Num(51.2481783755_f64);
         let tampered_bytes = tampered.encode_compact_bytes().unwrap();
         let tampered_dec = AuditLog::decode_compact_bytes(&tampered_bytes).unwrap();
         let tv = tampered_dec.verify_against_workbook(&wb);
@@ -7332,7 +7659,7 @@ mod tests {
         assert!(tv.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
 
         let mut bad_sig = drifted_log;
-        bad_sig.commits[1].sig_hex = "00".repeat(64);
+        Arc::make_mut(&mut bad_sig.commits[1]).sig_hex = "00".repeat(64);
         let bad_sig_bytes = bad_sig.encode_compact_bytes().unwrap();
         let bad_sig_dec = AuditLog::decode_compact_bytes(&bad_sig_bytes).unwrap();
         let bsv = bad_sig_dec.verify_against_workbook(&wb);
@@ -7386,7 +7713,7 @@ mod tests {
         // 模拟旧版导出的 1-ULP 漂移冷归档包也可密码学自愈验真
         let mut legacy_archive = decoded_archive;
         for c in &mut legacy_archive.commits {
-            for ch in &mut c.cells {
+            for ch in &mut Arc::make_mut(c).cells {
                 if let AuditSnap::Num(v) = ch.after {
                     ch.after = AuditSnap::Num(legacy_serde_json_roundtrip_f64(v).unwrap());
                 }
@@ -7713,13 +8040,13 @@ mod tests {
         }
         let parallel_hash = workbook_state_hash(&wb);
 
-        // Compute the exact serial reference digest using `serialize_page_canonical` directly.
+        // Compute the exact serial V2 reference digest using `serialize_page_canonical` directly.
         let mut h = Sha256::new();
         let write_str = |h: &mut Sha256, s: &str| {
             h.update((s.len() as u32).to_le_bytes());
             h.update(s.as_bytes());
         };
-        h.update(b"CELLAN-WB-STATE-V1\n");
+        h.update(b"CELLAN-WB-STATE-V2\n");
         h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
         h.update([0u8]); // no workbook protection
         h.update(0u32.to_le_bytes()); // no defined names
@@ -7730,17 +8057,51 @@ mod tests {
         h.update(0u32.to_le_bytes()); // no merges
         let mut buf = Vec::new();
         let mut scratch = Vec::new();
+        let mut non_empty_pages = 0u64;
         let mut cnt = 0u64;
         for (pi, page) in sh.cells().iter_pages() {
             buf.clear();
-            cnt += serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
-            if !buf.is_empty() {
-                h.update(&buf);
+            let pcnt = serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
+            if pcnt > 0 {
+                let mut ph = Sha256::new();
+                ph.update(b"CELLAN-WB-PAGE-V2\n");
+                ph.update(pi.to_le_bytes());
+                ph.update(&buf);
+                ph.update(pcnt.to_le_bytes());
+                let pd: [u8; 32] = ph.finalize().into();
+                h.update(pi.to_le_bytes());
+                h.update(pcnt.to_le_bytes());
+                h.update(pd);
+                non_empty_pages += 1;
+                cnt += pcnt;
             }
         }
+        h.update(non_empty_pages.to_le_bytes());
         h.update(cnt.to_le_bytes());
-        let serial_hash = hex_encode(&h.finalize());
+        let serial_hash = format!("{STATE_HASH_V2_PREFIX}{}", hex_encode(&h.finalize()));
         assert_eq!(parallel_hash, serial_hash);
+
+        // Also keep V1 parallel-vs-serial equivalence verified for legacy files.
+        let parallel_v1 = workbook_state_hash_v1(&wb);
+        let mut h1 = Sha256::new();
+        h1.update(b"CELLAN-WB-STATE-V1\n");
+        h1.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+        h1.update([0u8]);
+        h1.update(0u32.to_le_bytes());
+        h1.update((wb.sheets.len() as u32).to_le_bytes());
+        write_str(&mut h1, &sh.name);
+        h1.update([u8::from(sh.hidden), u8::from(sh.very_hidden), 0u8]);
+        h1.update(0u32.to_le_bytes());
+        let mut cnt1 = 0u64;
+        for (pi, page) in sh.cells().iter_pages() {
+            buf.clear();
+            cnt1 += serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
+            if !buf.is_empty() {
+                h1.update(&buf);
+            }
+        }
+        h1.update(cnt1.to_le_bytes());
+        assert_eq!(parallel_v1, hex_encode(&h1.finalize()));
     }
 
     #[test]
@@ -7782,10 +8143,10 @@ mod tests {
         log.max_embedded_bytes = 256 * 1024;
         check_eq(&log, "mut-max_embedded_bytes");
 
-        log.commits[1].action = "改名操作".into();
+        Arc::make_mut(&mut log.commits[1]).action = "改名操作".into();
         check_eq(&log, "mut-commit-action");
 
-        log.commits[1].cells[0].after = AuditSnap::Num(42.5);
+        Arc::make_mut(&mut log.commits[1]).cells[0].after = AuditSnap::Num(42.5);
         check_eq(&log, "mut-cell-snap");
 
         if let Some(b) = log.blame.first_mut() {
@@ -7977,5 +8338,216 @@ mod tests {
         roxmltree::Document::parse(&updated_ct).expect("updated [Content_Types].xml must be well-formed");
         assert!(!updated_ct.contains("cellanAudit.xml"), "{updated_ct}");
         assert!(updated_ct.contains("/xl/workbook.xml"), "{updated_ct}");
+    }
+
+    #[test]
+    fn audit_log_clone_shares_commit_and_cold_archive_arcs() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.max_detailed_commits = 4;
+
+        for step in 1..=6u32 {
+            let base = wb.clone();
+            wb.sheets[0].set(step, 0, Cell { value: Value::Number(step as f64), formula: None });
+            let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+            log.append_commit(
+                &wb,
+                alice.clone(),
+                &kp,
+                "保存",
+                &diff,
+                &[],
+                None,
+                1_700_000_000_000 + step as u64 * 1000,
+            )
+            .unwrap();
+        }
+        assert!(!log.rollups.is_empty(), "must compact into at least one rollup");
+        let arch_before = log.last_compacted.as_ref().expect("compaction must populate last_compacted");
+        let cloned = log.clone();
+        assert_eq!(cloned.commits.len(), log.commits.len());
+        for (a, b) in log.commits.iter().zip(cloned.commits.iter()) {
+            assert!(Arc::ptr_eq(a, b), "AuditLog::clone must share Arc<AuditCommit> entries");
+        }
+        let arch_cloned = cloned.last_compacted.as_ref().expect("cloned log must retain last_compacted");
+        assert!(
+            Arc::ptr_eq(arch_before, arch_cloned),
+            "AuditLog::clone must share Option<Arc<AuditColdArchive>>"
+        );
+        // Compact binary and cold archive JSON roundtrip must remain identical.
+        let bytes = log.encode_compact_bytes().unwrap();
+        let decoded = AuditLog::decode_compact_bytes(&bytes).unwrap();
+        assert_eq!(decoded.commits, log.commits);
+        let arch_json = serde_json::to_vec(arch_before.as_ref()).unwrap();
+        let decoded_arch: AuditColdArchive = serde_json::from_slice(&arch_json).unwrap();
+        assert!(log.verify_cold_archive(&decoded_arch).valid);
+    }
+
+    #[test]
+    fn compact_over_count_skips_pre_fold_encode_and_sealed_arc_skips_key_scan() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.max_detailed_commits = 4;
+
+        // Bring commits right to max_detailed_commits = 4.
+        for step in 1..=3u32 {
+            let base = wb.clone();
+            wb.sheets[0].set(step, 0, Cell { value: Value::Number(step as f64), formula: None });
+            let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+            log.append_commit(
+                &wb,
+                alice.clone(),
+                &kp,
+                "保存",
+                &diff,
+                &[],
+                None,
+                1_700_000_000_000 + step as u64 * 1000,
+            )
+            .unwrap();
+        }
+        assert_eq!(log.commits.len(), 4);
+
+        // Next commit triggers over_count (5 > 4): must fold BEFORE compressing, so only ONE
+        // DEFLATE encode runs (the post-fold size check) and ZERO linear compact_cache_key scans.
+        let base = wb.clone();
+        wb.sheets[0].set(4, 0, Cell { value: Value::Number(4.0), formula: None });
+        let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+        let enc_before = COMPACT_ENCODE_CALLS.with(|c| c.get());
+        let scan_before = COMPACT_KEY_SCAN_CALLS.with(|c| c.get());
+        log.append_commit(&wb, alice, &kp, "保存", &diff, &[], None, 1_700_000_005_000)
+            .unwrap();
+        let enc_after_compact = COMPACT_ENCODE_CALLS.with(|c| c.get());
+        let scan_after_compact = COMPACT_KEY_SCAN_CALLS.with(|c| c.get());
+        assert_eq!(log.rollups.len(), 1);
+        assert_eq!(
+            enc_after_compact - enc_before,
+            1,
+            "over_count compaction must fold before encoding (1 encode instead of 2)"
+        );
+        assert_eq!(
+            scan_after_compact - scan_before,
+            0,
+            "compact_if_needed must not run linear compact_cache_key scan"
+        );
+
+        // Sealing into Arc<AuditLog> reuses the post-fold compressed bytes across encode_base64,
+        // encoded_compact_len, and encode_compact_bytes with 0 re-encodes and 0 key scans.
+        let shared = log.into_shared();
+        let b64 = shared.encode_base64().unwrap();
+        let len = shared.encoded_compact_len().unwrap();
+        let raw = shared.encode_compact_bytes().unwrap();
+        assert_eq!(len, raw.len());
+        assert_eq!(
+            COMPACT_ENCODE_CALLS.with(|c| c.get()),
+            enc_after_compact,
+            "sealed Arc<AuditLog> must hit epoch cache without re-encoding"
+        );
+        assert_eq!(
+            COMPACT_KEY_SCAN_CALLS.with(|c| c.get()),
+            scan_after_compact,
+            "sealed Arc<AuditLog> must validate by epoch without scanning commits/blame"
+        );
+        let decoded = AuditLog::decode_base64(&b64).unwrap();
+        assert_eq!(decoded.commits, shared.commits);
+        assert_eq!(decoded.rollups, shared.rollups);
+        assert_eq!(decoded.blame, shared.blame);
+        assert!(decoded.last_compacted.is_none());
+    }
+
+    #[test]
+    fn workbook_state_hash_v2_page_merkle_cache_reuses_unchanged_pages_and_verifies_v1_legacy() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for p in 0..40u32 {
+                let r = p * 256 + 3;
+                sh.set(r, 0, Cell { value: Value::Number(p as f64 * 10.0), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(format!("p-{p}").into()), formula: None });
+            }
+        }
+
+        // 1. Cold hash computes all 40 pages.
+        let m1 = std::sync::atomic::AtomicUsize::new(0);
+        let h1 = workbook_state_hash_v2_inner(&wb, Some(&m1));
+        assert!(is_v2_state_hash(&h1));
+        assert_eq!(m1.load(std::sync::atomic::Ordering::Relaxed), 40);
+
+        // 2. Single-cell edit on page 5 invalidates ONLY page 5 (1 page serialized, 39 reused!).
+        let baseline = wb.clone();
+        wb.sheets[0].set(5 * 256 + 3, 0, Cell { value: Value::Number(9999.0), formula: None });
+        let m2 = std::sync::atomic::AtomicUsize::new(0);
+        let h2 = workbook_state_hash_v2_inner(&wb, Some(&m2));
+        assert_ne!(h1, h2);
+        assert_eq!(
+            m2.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "single-cell edit must serialize only the 1 dirty page"
+        );
+
+        // 3. Untouched CoW baseline clone shares page caches (0 misses even on state_hash_cache miss).
+        let mut baseline_copy = baseline.clone();
+        baseline_copy.sheets[0].name = "RenamedSheet".into(); // bypass top-level state_hash_cache
+        let m_base = std::sync::atomic::AtomicUsize::new(0);
+        let _ = workbook_state_hash_v2_inner(&baseline_copy, Some(&m_base));
+        assert_eq!(
+            m_base.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "metadata-only rename must reuse all 40 cached page digests"
+        );
+
+        // 4. Empty-page canonical invariance: setting and clearing a distant page restores h2.
+        wb.sheets[0].set(55 * 256, 0, Cell { value: Value::Text("tmp".into()), formula: None });
+        assert_ne!(workbook_state_hash(&wb), h2);
+        wb.sheets[0].set(55 * 256, 0, Cell { value: Value::Text("".into()), formula: None });
+        assert_eq!(workbook_state_hash(&wb), h2, "empty-text page must hash identically to absent page");
+
+        // 5. Save and reload .xlsx produces the exact same V2 state hash.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2-merkle.xlsx");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(workbook_state_hash(&reloaded), h2);
+
+        // 6. Legacy V1 AuditLog verifies cleanly and still catches tampering.
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut v1_log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        let v1_hash = workbook_state_hash_v1(&wb);
+        assert!(!is_v2_state_hash(&v1_hash));
+        {
+            let c0 = Arc::make_mut(&mut v1_log.commits[0]);
+            c0.state_hash = v1_hash.clone();
+            let digest = c0.compute_hash(&v1_log.doc_id);
+            c0.commit_hash = hex_encode(&digest);
+            c0.sig_hex = kp.sign_digest(&digest).unwrap();
+        }
+        assert!(workbook_state_hash_matches(&wb, &v1_hash));
+        let v_ok = v1_log.verify_against_workbook(&wb);
+        assert_eq!(v_ok.severity, AuditSeverity::Verified, "{:?}", v_ok.issues);
+        assert_eq!(v_ok.current_state_hash, v1_hash);
+
+        let mut tampered_wb = wb.clone();
+        tampered_wb.sheets[0].set(0 * 256 + 3, 0, Cell { value: Value::Number(12345.0), formula: None });
+        assert!(!workbook_state_hash_matches(&tampered_wb, &v1_hash));
+        let v_bad = v1_log.verify_against_workbook(&tampered_wb);
+        assert!(v_bad.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+
+        // 7. Page shift (insert 256 rows -> moves Arc<Page> verbatim to pi+1) invalidates cached pi.
+        let mut shifted = wb.clone();
+        let mut cleared = crate::model::CellJournal::default();
+        shifted.sheets[0].cells.remap_axis(true, 0, |r| r.checked_add(256), &mut cleared);
+        let h_shifted_cached = workbook_state_hash(&shifted);
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("v2-shifted.xlsx");
+        crate::xlsx::save_atomic(&path2, &shifted).unwrap();
+        let reloaded_shifted = crate::xlsx::load(&path2).unwrap();
+        assert_eq!(h_shifted_cached, workbook_state_hash(&reloaded_shifted));
     }
 }

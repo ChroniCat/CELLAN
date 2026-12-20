@@ -864,7 +864,7 @@ impl SheetApp {
             self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
         self.pivot_ui.profiles_cache = None;
-        self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.clear_distinct_items_cache();
         self.clear_transient_pivot_popups();
 
         if is_guest {

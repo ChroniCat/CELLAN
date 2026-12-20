@@ -40,7 +40,7 @@ use sheetcore::pivot_engine::compute_table;
 use sheetcore::pivot_engine::{
     build_drill_down_sheet, compute_filter_pages_with_styles, compute_table_with_styles,
     detect_expanded_source_excluding,
-    distinct_field_items_with_counts_and_date, distinct_field_items_with_styles,
+    distinct_field_items_with_counts_and_date, distinct_field_items_with_styles_arc,
     next_pivot_id, pivot_item_matches_query, profile_source_fields,
     source_field_names, suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot,
     DistinctFieldItem, DistinctFieldItemsSummary, FieldKind, FieldProfile, FieldSortMode,
@@ -533,6 +533,41 @@ impl PivotRefreshBefore {
     }
 }
 
+enum PreparedPivotDiff {
+    Full {
+        deltas: Vec<CellDelta>,
+        col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
+    },
+    CoordsOnly(Vec<(usize, u32, u32)>),
+}
+
+struct BgPreparedWriteback {
+    target_sheet: usize,
+    target_rev_before: u64,
+    target_style_rev_before: u64,
+    styles_len_before: usize,
+    target_row_styles_before: sheetcore::layout::AxisStyles,
+    target_col_styles_before: sheetcore::layout::AxisStyles,
+    old_rect: Region,
+    need_full_deltas: bool,
+    target_after: Sheet,
+    styles_after: sheetcore::style::StyleTable,
+    new_rect: Region,
+    full_r: Region,
+    overrides: std::collections::BTreeMap<
+        sheetcore::pivot_engine::PivotStyleKey,
+        sheetcore::style::CellStyle,
+    >,
+    diff: PreparedPivotDiff,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BG_PIVOT_PREPARED_ADOPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UI_PIVOT_FULL_DELTAS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UI_PIVOT_COORD_DIFFS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct BgModelPivotDone {
     pub doc_uid: u64,
     pub coord_epoch: u64,
@@ -545,6 +580,9 @@ pub(crate) struct BgModelPivotDone {
     pub label: String,
     pub record_undo: bool,
     before: PivotRefreshBefore,
+    top_undo_id: Option<u64>,
+    doc_rev_len: usize,
+    prepared: Option<BgPreparedWriteback>,
 }
 
 /// Only the worker and its dependent commands travel with the document.
@@ -710,23 +748,83 @@ impl GroupByCacheKey {
     }
 }
 
-/// 去重字段项缓存键 `(doc_uid, sheet_id, cell_rev, style_rev, styles_len, is_1904, source, col, group)`
+/// 去重字段项缓存键 `(doc_uid, sheet_id, source, col, group)`。
+/// 修订号与样式版本存放在条目值内，源表变更时就地覆写而非堆积过期副本。
 pub(crate) type DistinctItemsCacheKey = (
     u64,
     u64,
-    u64,
-    u64,
-    usize,
-    bool,
     (u32, u32, u32, u32),
     u32,
     GroupByCacheKey,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DistinctItemsRev {
+    pub(crate) cell_rev: u64,
+    pub(crate) style_rev: u64,
+    pub(crate) styles_len: usize,
+    pub(crate) is_1904: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DistinctItemsCacheEntry {
+    pub(crate) rev: DistinctItemsRev,
     pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
     pub(crate) summary: Option<std::sync::Arc<DistinctFieldItemsSummary>>,
+    pub(crate) summary_count_max_rows: usize,
+    pub(crate) approx_bytes: usize,
+    pub(crate) last_used: u64,
+}
+
+pub(crate) struct SlicerDistinctItems {
+    pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
+    pub(crate) loading: bool,
+    pub(crate) stale: bool,
+}
+
+pub(crate) struct BgDistinctItemsDone {
+    epoch: u64,
+    key: DistinctItemsCacheKey,
+    rev: DistinctItemsRev,
+    items: std::sync::Arc<[DistinctFieldItem]>,
+    approx_bytes: usize,
+}
+
+pub(crate) const DISTINCT_ITEMS_CACHE_MAX_ENTRIES: usize = 64;
+pub(crate) const DISTINCT_ITEMS_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const BG_DISTINCT_SCAN_MIN_ROWS: u32 = 8_000;
+
+fn approx_distinct_items_bytes(items: &[DistinctFieldItem]) -> usize {
+    let mut bytes = std::mem::size_of_val(items).saturating_add(64);
+    for it in items {
+        bytes = bytes
+            .saturating_add(it.key.capacity())
+            .saturating_add(it.label.capacity());
+    }
+    bytes
+}
+
+fn approx_distinct_entry_bytes(
+    items: &[DistinctFieldItem],
+    summary: Option<&DistinctFieldItemsSummary>,
+) -> usize {
+    let mut bytes = approx_distinct_items_bytes(items)
+        .saturating_add(std::mem::size_of::<DistinctItemsCacheEntry>())
+        .saturating_add(std::mem::size_of::<DistinctItemsCacheKey>());
+    if let Some(s) = summary {
+        // `s.items` 与 `entry.items` 共享同一 Arc，不再重复计费；只计入 `item_counts` 与结构开销。
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<DistinctFieldItemsSummary>())
+            .saturating_add(
+                s.item_counts.capacity().saturating_mul(
+                    std::mem::size_of::<String>() + std::mem::size_of::<u32>() + 8,
+                ),
+            );
+        for k in s.item_counts.keys() {
+            bytes = bytes.saturating_add(k.capacity());
+        }
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -769,10 +867,23 @@ pub(crate) struct PivotUiState {
     /// 隐藏数据透视图上的交互式字段筛选按钮
     pub hide_chart_field_buttons: bool,
     pub profiles_cache: Option<(u64, u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
-    /// 去重字段项缓存（`Arc` 共享，切片器、筛选弹窗与值字段设置共用，避免重复全表扫描与整表克隆）
+    /// 去重字段项缓存（`Arc` 共享、就地按修订号覆写并受总字节与条目上限 LRU 约束）
     pub distinct_items_cache: std::collections::HashMap<
         DistinctItemsCacheKey,
         DistinctItemsCacheEntry,
+    >,
+    pub(crate) distinct_items_cache_bytes: usize,
+    distinct_items_cache_clock: u64,
+    distinct_items_cache_epoch: u64,
+    bg_distinct_tx: Option<std::sync::mpsc::Sender<BgDistinctItemsDone>>,
+    bg_distinct_rx: Option<std::sync::mpsc::Receiver<BgDistinctItemsDone>>,
+    bg_distinct_in_flight: std::collections::HashMap<DistinctItemsCacheKey, DistinctItemsRev>,
+    bg_distinct_latest: Option<
+        std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<DistinctItemsCacheKey, (u64, DistinctItemsRev)>,
+            >,
+        >,
     >,
     /// 最近一帧现代切片器实际虚拟化渲染的按钮行数（用于回归校验）
     pub(crate) last_slicer_rendered_rows: usize,
@@ -791,6 +902,7 @@ pub(crate) struct PivotUiState {
     /// 切片器拖动开始前的 `wb.pivots` 快照，松手后记入单步 Undo
     pub slicer_drag_before: Option<Vec<PivotTableModel>>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
+    ready_bg_writeback: Option<BgPreparedWriteback>,
     bg_filter_pages_rx: Option<std::sync::mpsc::Receiver<filter_pages::BgFilterPagesDone>>,
     ready_bg_filter_pages: Option<filter_pages::ReadyBgFilterPages>,
     bg_drill_rx: Option<std::sync::mpsc::Receiver<BgDrillDownDone>>,
@@ -816,6 +928,94 @@ impl PivotUiState {
         if let Some(key) = self.desktop.table.clone().or(fallback) {
             self.desktop.dismissed_table = Some(key);
         }
+    }
+
+    pub(crate) fn clear_distinct_items_cache(&mut self) {
+        if !self.distinct_items_cache.is_empty() {
+            let old = std::mem::take(&mut self.distinct_items_cache);
+            if self.distinct_items_cache_bytes >= 256 * 1024 {
+                crate::recalc_sched::dispose_large_value(old);
+            }
+        }
+        self.distinct_items_cache_bytes = 0;
+        self.distinct_items_cache_epoch = self.distinct_items_cache_epoch.wrapping_add(1);
+        self.bg_distinct_in_flight.clear();
+        if let Some(latest) = &self.bg_distinct_latest
+            && let Ok(mut guard) = latest.lock()
+        {
+            guard.clear();
+        }
+        self.bg_distinct_tx = None;
+        if let Some(rx) = self.bg_distinct_rx.take() {
+            crate::recalc_sched::dispose_large_value(rx);
+        }
+    }
+
+    fn touch_distinct_items_clock(&mut self) -> u64 {
+        self.distinct_items_cache_clock = self.distinct_items_cache_clock.wrapping_add(1);
+        self.distinct_items_cache_clock
+    }
+
+    pub(crate) fn insert_distinct_items_entry(
+        &mut self,
+        key: DistinctItemsCacheKey,
+        entry: DistinctItemsCacheEntry,
+    ) {
+        self.insert_distinct_items_entry_with_caps(
+            key,
+            entry,
+            DISTINCT_ITEMS_CACHE_MAX_ENTRIES,
+            DISTINCT_ITEMS_CACHE_MAX_BYTES,
+        );
+    }
+
+    pub(crate) fn insert_distinct_items_entry_with_caps(
+        &mut self,
+        key: DistinctItemsCacheKey,
+        mut entry: DistinctItemsCacheEntry,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if let Some(old) = self.distinct_items_cache.remove(&key) {
+            self.distinct_items_cache_bytes = self
+                .distinct_items_cache_bytes
+                .saturating_sub(old.approx_bytes);
+            if old.approx_bytes >= 256 * 1024 {
+                crate::recalc_sched::dispose_large_value(old);
+            }
+        }
+        if max_entries == 0 || max_bytes == 0 {
+            return;
+        }
+        while !self.distinct_items_cache.is_empty()
+            && (self.distinct_items_cache.len() >= max_entries
+                || self
+                    .distinct_items_cache_bytes
+                    .saturating_add(entry.approx_bytes)
+                    > max_bytes)
+        {
+            let Some(victim_key) = self
+                .distinct_items_cache
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.distinct_items_cache.remove(&victim_key) {
+                self.distinct_items_cache_bytes = self
+                    .distinct_items_cache_bytes
+                    .saturating_sub(evicted.approx_bytes);
+                if evicted.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(evicted);
+                }
+            }
+        }
+        entry.last_used = self.touch_distinct_items_clock();
+        self.distinct_items_cache_bytes = self
+            .distinct_items_cache_bytes
+            .saturating_add(entry.approx_bytes);
+        self.distinct_items_cache.insert(key, entry);
     }
 
     /// 切换工作簿标签页或打开新文档时清理所有跨文档临时透视表弹窗、草稿与缓存。
@@ -848,9 +1048,12 @@ impl PivotUiState {
         self.last_grid_origin = None;
         self.profiles_cache = None;
         self.source_expand_cache.clear();
-        self.distinct_items_cache.clear();
+        self.clear_distinct_items_cache();
         self.timeline_cache.clear();
         self.slicer_keep_cache.clear();
+        if let Some(wb_prep) = self.ready_bg_writeback.take() {
+            crate::recalc_sched::dispose_large_value(wb_prep);
+        }
         if let Some(rx) = self.bg_filter_pages_rx.take() {
             crate::recalc_sched::dispose_large_value(rx);
         }
@@ -1641,17 +1844,97 @@ impl SheetApp {
             let doc_uid = self.doc_uid;
             let coord_epoch = self.wb.coord_epoch();
             let source_id = self.wb.sheets[src_idx].identity;
-            let target_id = self.wb.sheets[model_snap.target_sheet].identity;
+            let target_sheet = model_snap.target_sheet;
+            let target_id = self.wb.sheets[target_sheet].identity;
             let ds = self.wb.date_system;
             let src_snap = self.wb.sheets[src_idx].clone();
+            let src_is_target = src_idx == target_sheet;
+            let target_snap = (!src_is_target).then(|| self.wb.sheets[target_sheet].clone());
+            let target_rev_before = self.wb.sheets[target_sheet].cell_revision();
+            let target_style_rev_before = self.wb.sheets[target_sheet].display_style_revision();
+            let styles_len_before = self.wb.styles.len();
+            let target_row_styles_before = self.wb.sheets[target_sheet].row_styles.clone();
+            let target_col_styles_before = self.wb.sheets[target_sheet].col_styles.clone();
+            let old_rect = self.wb.pivots[pidx].rect;
+            let need_full_deltas =
+                record_undo || self.net.is_some() || self.doc.collab.room_lost;
+            let mut write_model = self.wb.pivots[pidx].clone();
+            let top_undo_id = self.undo.top_undo_id();
+            let doc_rev_len = self.doc.audit.rev.len();
             let styles_snap = self.wb.styles.clone();
             let lbl = label.to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             self.pivot_ui.bg_rx = Some(rx);
             self.status = format!("正在后台刷新透视表「{}」…", model_snap.name);
             let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
-                let computed = sheetcore::formula::with_date_system(ds, || {
+                let mut computed = sheetcore::formula::with_date_system(ds, || {
                     compute_table_with_styles(&src_snap, &styles_snap, &model_snap)
+                });
+                // F48: Build the writeback sheet, styles, and sparse diff off the UI thread so
+                // UI adoption becomes an O(1) swap when target sheet stayed unchanged.
+                write_model.ensure_ext_synced();
+                let est_new = pivot_output_rect(&write_model, &computed);
+                let dirty_rect = union_rect(old_rect, est_new);
+                let mut target_after = target_snap.unwrap_or(src_snap);
+                let mut styles_after = styles_snap;
+                let before_cells = capture_rect_cells(&target_after, dirty_rect);
+                let before_widths = if need_full_deltas {
+                    capture_col_widths(&target_after, dirty_rect.1, dirty_rect.3)
+                } else {
+                    Vec::new()
+                };
+                write_model.snapshot_user_style_overrides(&target_after, &styles_after);
+                target_after.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
+                target_after.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
+                let new_rect = Self::write_pivot_report(
+                    &mut target_after,
+                    &mut styles_after,
+                    &write_model,
+                    &computed,
+                );
+                let full_r = union_rect(dirty_rect, new_rect);
+                computed.meta.rect = new_rect;
+                computed.meta.record_written_styles(&target_after);
+                let diff = if need_full_deltas {
+                    PreparedPivotDiff::Full {
+                        deltas: build_rect_deltas(
+                            target_sheet,
+                            &before_cells,
+                            &target_after,
+                            full_r,
+                        ),
+                        col_widths: build_col_width_deltas(
+                            &before_widths,
+                            &target_after,
+                            full_r.1,
+                            full_r.3,
+                        ),
+                    }
+                } else {
+                    PreparedPivotDiff::CoordsOnly(
+                        sheetcore::pivot_engine::build_rect_changed_coords_fast(
+                            target_sheet,
+                            &before_cells,
+                            &target_after,
+                            full_r,
+                        ),
+                    )
+                };
+                let prepared = Some(BgPreparedWriteback {
+                    target_sheet,
+                    target_rev_before,
+                    target_style_rev_before,
+                    styles_len_before,
+                    target_row_styles_before,
+                    target_col_styles_before,
+                    old_rect,
+                    need_full_deltas,
+                    target_after,
+                    styles_after,
+                    new_rect,
+                    full_r,
+                    overrides: write_model.options.cell_style_overrides,
+                    diff,
                 });
                 let _ = tx.send(BgModelPivotDone {
                     doc_uid,
@@ -1665,6 +1948,9 @@ impl SheetApp {
                     label: lbl,
                     record_undo,
                     before,
+                    top_undo_id,
+                    doc_rev_len,
+                    prepared,
                 });
             });
             return true;
@@ -2011,6 +2297,19 @@ impl SheetApp {
                     // Local automatic refresh needs only the target for rollback and name lookup.
                     vec![done.before.changed.remove(&done.pivot_id).unwrap_or_else(|| p.clone())]
                 };
+                let can_use_prepared = self.undo.top_undo_id() == done.top_undo_id
+                    && self.doc.audit.rev.len() == done.doc_rev_len;
+                let prepared = if can_use_prepared {
+                    done.prepared.take()
+                } else {
+                    if let Some(stale) = done.prepared.take() {
+                        crate::recalc_sched::dispose_large_value(stale);
+                    }
+                    None
+                };
+                if let Some(prev) = std::mem::replace(&mut self.pivot_ui.ready_bg_writeback, prepared) {
+                    crate::recalc_sched::dispose_large_value(prev);
+                }
                 self.commit_computed_pivot(
                     done.pivot_id,
                     done.source_rev,
@@ -2051,11 +2350,18 @@ impl SheetApp {
         record_undo: bool,
         pivots_before: Vec<PivotTableModel>,
     ) -> bool {
+        let prepared = self.pivot_ui.ready_bg_writeback.take();
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             return false;
         };
         let target_sheet = self.wb.pivots[pidx].target_sheet;
         if target_sheet >= self.wb.sheets.len() {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             return false;
         }
         let anchor = self.wb.pivots[pidx].anchor;
@@ -2066,44 +2372,111 @@ impl SheetApp {
         let est_new = pivot_output_rect(model, &computed);
         let dirty_rect = union_rect(old_rect, est_new);
         if let Err(reason) = self.check_pivot_write(target_sheet, dirty_rect) {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             self.status = reason;
             self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         let same_sheet_source = (self.source_sheet_index_of(model) == Some(target_sheet)).then_some(src_rect);
         if same_sheet_source.is_some_and(|src| rect_overlaps(src, est_new)) {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             self.status = format!("透视表「{}」刷新已停止：透视表输出覆盖了源数据", model.name);
             self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         for added in sheetcore::cf::subtract_rect(&[est_new], old_rect) {
             if let Err(reason) = validate_output(&self.wb, target_sheet, added, same_sheet_source, Some(model)) {
+                if let Some(stale) = prepared {
+                    crate::recalc_sched::dispose_large_value(stale);
+                }
                 self.status = format!("透视表「{}」刷新已停止：{reason}", model.name);
                 self.restore_pivot_refresh_models(pivots_before);
                 return false;
             }
         }
         self.wb.pivots[pidx].ensure_ext_synced();
-        let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet], dirty_rect);
-        let before_widths =
-            capture_col_widths(&self.wb.sheets[target_sheet], dirty_rect.1, dirty_rect.3);
+        let need_full_deltas = record_undo || self.net.is_some() || self.doc.collab.room_lost;
         let rev_before_write = self.wb.sheets[target_sheet].cell_revision();
+        let can_adopt_prepared = prepared.as_ref().is_some_and(|p| {
+            p.target_sheet == target_sheet
+                && p.old_rect == old_rect
+                && p.target_rev_before == rev_before_write
+                && p.target_style_rev_before == self.wb.sheets[target_sheet].display_style_revision()
+                && p.styles_len_before == self.wb.styles.len()
+                && p.target_row_styles_before == self.wb.sheets[target_sheet].row_styles
+                && p.target_col_styles_before == self.wb.sheets[target_sheet].col_styles
+                && p.need_full_deltas == need_full_deltas
+        });
 
-        // 在清理旧单元格前快照用户的手动格式化覆盖（对齐 WPS「更新时保留单元格格式」）
-        self.wb.pivots[pidx]
-            .snapshot_user_style_overrides(&self.wb.sheets[target_sheet], &self.wb.styles);
-
-        // 清除旧透视表占用的单元格与样式（页级批量清除，避免升序逐格拆解 Uniform 样式页）
+        let (new_rect, full_r, prepared_diff, written_styles_recorded) = if can_adopt_prepared
+            && let Some(p) = prepared
         {
-            let sh = &mut self.wb.sheets[target_sheet];
-            sh.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
-            sh.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
-        }
+            #[cfg(test)]
+            BG_PIVOT_PREPARED_ADOPTED.with(|c| c.set(c.get() + 1));
+            self.wb.pivots[pidx].options.cell_style_overrides = p.overrides;
+            let old_sheet =
+                self.wb
+                    .adopt_prepared_pivot_sheet(target_sheet, p.target_after, p.styles_after);
+            crate::recalc_sched::dispose_large_value(old_sheet);
+            (p.new_rect, p.full_r, p.diff, true)
+        } else {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
+            let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet], dirty_rect);
+            let before_widths = if need_full_deltas {
+                capture_col_widths(&self.wb.sheets[target_sheet], dirty_rect.1, dirty_rect.3)
+            } else {
+                Vec::new()
+            };
 
-        let model_clone = self.wb.pivots[pidx].clone_for_write();
-        let new_rect = Self::write_pivot_report(
-            &mut self.wb.sheets[target_sheet], &mut self.wb.styles, &model_clone, &computed,
-        );
+            // 在清理旧单元格前快照用户的手动格式化覆盖（对齐 WPS「更新时保留单元格格式」）
+            self.wb.pivots[pidx]
+                .snapshot_user_style_overrides(&self.wb.sheets[target_sheet], &self.wb.styles);
+
+            // 清除旧透视表占用的单元格与样式并写入新透视报表
+            let model_clone = self.wb.pivots[pidx].clone_for_write();
+            let new_rect =
+                self.wb
+                    .replace_pivot_report_rect(target_sheet, old_rect, |sh, styles| {
+                        Self::write_pivot_report(sh, styles, &model_clone, &computed)
+                    });
+            let full_r = union_rect(dirty_rect, new_rect);
+            let diff = if need_full_deltas {
+                #[cfg(test)]
+                UI_PIVOT_FULL_DELTAS_BUILT.with(|c| c.set(c.get() + 1));
+                PreparedPivotDiff::Full {
+                    deltas: build_rect_deltas(
+                        target_sheet,
+                        &before_cells,
+                        &self.wb.sheets[target_sheet],
+                        full_r,
+                    ),
+                    col_widths: build_col_width_deltas(
+                        &before_widths,
+                        &self.wb.sheets[target_sheet],
+                        full_r.1,
+                        full_r.3,
+                    ),
+                }
+            } else {
+                #[cfg(test)]
+                UI_PIVOT_COORD_DIFFS_BUILT.with(|c| c.set(c.get() + 1));
+                PreparedPivotDiff::CoordsOnly(
+                    sheetcore::pivot_engine::build_rect_changed_coords_fast(
+                        target_sheet,
+                        &before_cells,
+                        &self.wb.sheets[target_sheet],
+                        full_r,
+                    ),
+                )
+            };
+            (new_rect, full_r, diff, false)
+        };
         let rev_after_write = self.wb.sheets[target_sheet].cell_revision();
         let src_is_target = self.source_sheet_index_of(&self.wb.pivots[pidx]) == Some(target_sheet);
 
@@ -2122,11 +2495,12 @@ impl SheetApp {
         if model.last_meta.theme_accent_palette.is_none() {
             model.last_meta.theme_accent_palette = prev_theme_palette;
         }
-        model
-            .last_meta
-            .record_written_styles(&self.wb.sheets[target_sheet]);
+        if !written_styles_recorded {
+            model
+                .last_meta
+                .record_written_styles(&self.wb.sheets[target_sheet]);
+        }
         let name = model.name.clone();
-        let full_r = union_rect(dirty_rect, new_rect);
         self.sync_same_sheet_pivot_revs_after_write(
             pivot_id,
             target_sheet,
@@ -2140,24 +2514,15 @@ impl SheetApp {
             pidx,
             old_name,
             target_sheet,
-            record_undo || self.net.is_some() || self.doc.collab.room_lost,
+            need_full_deltas,
         );
 
-        let deltas = build_rect_deltas(
-            target_sheet,
-            &before_cells,
-            &self.wb.sheets[target_sheet],
-            full_r,
-        );
         let post_write_digests =
             self.capture_same_sheet_source_digests(target_sheet, rev_after_write);
         if record_undo {
-            let col_widths = build_col_width_deltas(
-                &before_widths,
-                &self.wb.sheets[target_sheet],
-                full_r.1,
-                full_r.3,
-            );
+            let PreparedPivotDiff::Full { deltas, col_widths } = prepared_diff else {
+                unreachable!("record_undo always builds full deltas")
+            };
             self.commit_pivot_tx(
                 label.to_string(),
                 (self.sheet_idx, self.sel.0, self.sel.1),
@@ -2175,43 +2540,43 @@ impl SheetApp {
                 },
             );
         } else {
-            let col_widths = build_col_width_deltas(
-                &before_widths,
-                &self.wb.sheets[target_sheet],
-                full_r.1,
-                full_r.3,
-            );
-            let mut changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
-            changed.push((target_sheet, anchor.0, anchor.1));
             let was_shared_only = self.only_shared_or_pending_pivot_edits();
-            let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
-                let full_pivots_before = if pivots_before.len() == self.wb.pivots.len() {
-                    pivots_before
-                } else {
-                    let mut full = self.wb.pivots.clone();
-                    if let Some(prev) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                        full[pidx] = prev;
-                    }
-                    full
-                };
-                let temp_edit = PivotUndoEdit {
-                    relocation: None,
-                    target_sheet,
-                    inserted_sheets: Vec::new(),
-                    linked_charts,
-                    deltas,
-                    col_widths,
-                    pivots_before: full_pivots_before,
-                    pivots_after: self.wb.pivots.clone(),
-                    removed_before,
-                    removed_after: self.wb.pivots_removed_parts.clone(),
-                };
-                let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
-                    label, &temp_edit, &self.wb, true,
-                );
-                let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
-                (patch, base_sheets)
-            });
+            let (mut changed, sync_payload) = match prepared_diff {
+                PreparedPivotDiff::Full { deltas, col_widths } => {
+                    let changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+                    let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
+                        let full_pivots_before = if pivots_before.len() == self.wb.pivots.len() {
+                            pivots_before
+                        } else {
+                            let mut full = self.wb.pivots.clone();
+                            if let Some(prev) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
+                                full[pidx] = prev;
+                            }
+                            full
+                        };
+                        let temp_edit = PivotUndoEdit {
+                            relocation: None,
+                            target_sheet,
+                            inserted_sheets: Vec::new(),
+                            linked_charts,
+                            deltas,
+                            col_widths,
+                            pivots_before: full_pivots_before,
+                            pivots_after: self.wb.pivots.clone(),
+                            removed_before,
+                            removed_after: self.wb.pivots_removed_parts.clone(),
+                        };
+                        let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                            label, &temp_edit, &self.wb, true,
+                        );
+                        let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
+                        (patch, base_sheets)
+                    });
+                    (changed, sync_payload)
+                }
+                PreparedPivotDiff::CoordsOnly(coords) => (coords, None),
+            };
+            changed.push((target_sheet, anchor.0, anchor.1));
             let effects = sheetcore::tx::TxEffects {
                 recalc: sheetcore::tx::RecalcScope::Cells(changed),
                 invalidate_render_caches: true,
@@ -2231,7 +2596,6 @@ impl SheetApp {
         self.pivot_ui.last_auto_check_rev.remove(&pivot_id);
 
         self.pivot_ui.profiles_cache = None;
-        self.pivot_ui.distinct_items_cache.clear();
         self.pivot_ui.timeline_cache.clear();
         // 透视表刷新后若尺寸收缩，把原本停在透视表内的光标夹紧到新矩形内，
         // 避免误判离开透视表导致字段面板关闭与上下文页签消失。
@@ -2468,7 +2832,7 @@ impl SheetApp {
         self.pivot_ui.grid_filter = None;
         self.pivot_ui.drag = None;
         self.pivot_ui.profiles_cache = None;
-        self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.clear_distinct_items_cache();
         self.pivot_ui.timeline_cache.clear();
         self.status = format!("已删除透视表「{name}」（可 Ctrl+Z 撤销）");
     }
@@ -2672,6 +3036,27 @@ impl SheetApp {
             || self.doc.calc.deps_pending
     }
 
+    fn is_pivot_sync_deferred_guest(&self) -> bool {
+        !self.doc.collab.room_lost
+            && self
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.hosting && n.is_live() && n.supports_pivot_sync())
+    }
+
+    fn pivot_auto_refresh_debounce_remaining(&self) -> Option<std::time::Duration> {
+        const PIVOT_AUTO_REFRESH_DEBOUNCE: std::time::Duration =
+            std::time::Duration::from_millis(200);
+        let last_activity = match (self.tasks.last_edit, self.app.last_typing_input) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let elapsed = last_activity?.elapsed();
+        (elapsed < PIVOT_AUTO_REFRESH_DEBOUNCE).then(|| PIVOT_AUTO_REFRESH_DEBOUNCE - elapsed)
+    }
+
     /// P2：自动检测源表修改，若透视表开启了「自动刷新」则静默重算。
     pub(crate) fn tick_pivot_auto_refresh(&mut self) {
         self.tick_pivot_auto_refresh_with_ctx(None);
@@ -2708,12 +3093,7 @@ impl SheetApp {
         // so host broadcasts a single authoritative `PivotSyncCommitted` (zero ping-pong).
         // Local, solo host, multi-user host, offline `room_lost` guests, and legacy `!pivot_sync`
         // guests run auto-refresh locally without restriction.
-        if !self.doc.collab.room_lost
-            && self
-                .net
-                .as_ref()
-                .is_some_and(|n| !n.hosting && n.is_live() && n.supports_pivot_sync())
-        {
+        if self.is_pivot_sync_deferred_guest() {
             return;
         }
         let mut to_refresh = Vec::new();
@@ -2734,22 +3114,11 @@ impl SheetApp {
         if to_refresh.is_empty() {
             return;
         }
-        if let Some(ctx) = ctx {
-            const PIVOT_AUTO_REFRESH_DEBOUNCE: std::time::Duration =
-                std::time::Duration::from_millis(200);
-            let last_activity = match (self.tasks.last_edit, self.app.last_typing_input) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(t) = last_activity {
-                let elapsed = t.elapsed();
-                if elapsed < PIVOT_AUTO_REFRESH_DEBOUNCE {
-                    ctx.request_repaint_after(PIVOT_AUTO_REFRESH_DEBOUNCE - elapsed);
-                    return;
-                }
-            }
+        if let Some(ctx) = ctx
+            && let Some(rem) = self.pivot_auto_refresh_debounce_remaining()
+        {
+            ctx.request_repaint_after(rem);
+            return;
         }
         for (id, rev) in to_refresh {
             self.pivot_ui.last_auto_check_rev.insert(id, rev);
@@ -6639,6 +7008,221 @@ impl SheetApp {
         rect
     }
 
+    fn distinct_items_rev_for_sheet(&self, si: usize) -> DistinctItemsRev {
+        let sheet = &self.wb.sheets[si];
+        DistinctItemsRev {
+            cell_rev: sheet.cell_revision(),
+            style_rev: sheet.display_style_revision(),
+            styles_len: self.wb.styles.len(),
+            is_1904: self.wb.date_system.is_1904(),
+        }
+    }
+
+    pub(crate) fn poll_bg_distinct_items(&mut self) -> bool {
+        let mut applied = false;
+        let mut disconnected = false;
+        let cur_doc_uid = self.doc_uid;
+        let cur_epoch = self.pivot_ui.distinct_items_cache_epoch;
+        let mut received = Vec::new();
+        if let Some(rx) = &self.pivot_ui.bg_distinct_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(done) => received.push(done),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.pivot_ui.bg_distinct_rx = None;
+            self.pivot_ui.bg_distinct_tx = None;
+            self.pivot_ui.bg_distinct_in_flight.clear();
+        }
+        for done in received {
+            if self.pivot_ui.bg_distinct_in_flight.get(&done.key) == Some(&done.rev) {
+                self.pivot_ui.bg_distinct_in_flight.remove(&done.key);
+            }
+            if done.epoch != cur_epoch || done.key.0 != cur_doc_uid {
+                if done.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(done.items);
+                }
+                continue;
+            }
+            let live_rev = self
+                .wb
+                .sheets
+                .iter()
+                .position(|sh| sh.identity == done.key.1)
+                .map(|si| self.distinct_items_rev_for_sheet(si));
+            let existing_matches_live = live_rev.is_some_and(|live| {
+                self.pivot_ui
+                    .distinct_items_cache
+                    .get(&done.key)
+                    .is_some_and(|e| e.rev == live)
+            });
+            if existing_matches_live && live_rev != Some(done.rev) {
+                if done.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(done.items);
+                }
+                continue;
+            }
+            let entry = DistinctItemsCacheEntry {
+                rev: done.rev,
+                items: done.items,
+                summary: None,
+                summary_count_max_rows: 0,
+                approx_bytes: done.approx_bytes,
+                last_used: 0,
+            };
+            self.pivot_ui.insert_distinct_items_entry(done.key, entry);
+            applied = true;
+        }
+        applied
+    }
+
+    pub(super) fn distinct_items_for_slicer(
+        &mut self,
+        ctx: &egui::Context,
+        src_si: Option<usize>,
+        source: (u32, u32, u32, u32),
+        col: u32,
+        group: &GroupBy,
+    ) -> SlicerDistinctItems {
+        self.poll_bg_distinct_items();
+        let Some(si) = src_si else {
+            return SlicerDistinctItems {
+                items: std::sync::Arc::from(Vec::new()),
+                loading: false,
+                stale: false,
+            };
+        };
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
+            self.doc_uid,
+            sheet_id,
+            source,
+            col,
+            GroupByCacheKey::from_group(group),
+        );
+        let mut stale_items = None;
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
+            if cached.rev == rev {
+                let items = std::sync::Arc::clone(&cached.items);
+                let ts = self.pivot_ui.touch_distinct_items_clock();
+                if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                    cached_mut.last_used = ts;
+                }
+                return SlicerDistinctItems {
+                    items,
+                    loading: false,
+                    stale: false,
+                };
+            }
+            stale_items = Some(std::sync::Arc::clone(&cached.items));
+        }
+
+        let populated_rows = {
+            let sheet = &self.wb.sheets[si];
+            let first = source.0.saturating_add(1);
+            let scan_r2 = sheet
+                .used_bounds()
+                .map_or(source.0, |(_, _, ur2, _)| ur2.min(source.2));
+            if first <= scan_r2 {
+                scan_r2 - first + 1
+            } else {
+                0
+            }
+        };
+
+        if populated_rows > BG_DISTINCT_SCAN_MIN_ROWS {
+            let need_submit = self.pivot_ui.bg_distinct_in_flight.get(&key) != Some(&rev);
+            let mut submitted_ok = !need_submit;
+            if need_submit {
+                if self.pivot_ui.bg_distinct_tx.is_none() || self.pivot_ui.bg_distinct_rx.is_none()
+                {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pivot_ui.bg_distinct_tx = Some(tx);
+                    self.pivot_ui.bg_distinct_rx = Some(rx);
+                }
+                let latest = self
+                    .pivot_ui
+                    .bg_distinct_latest
+                    .get_or_insert_with(|| {
+                        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+                    })
+                    .clone();
+                let epoch = self.pivot_ui.distinct_items_cache_epoch;
+                if let Ok(mut guard) = latest.lock() {
+                    guard.insert(key.clone(), (epoch, rev));
+                }
+                if let Some(tx) = self.pivot_ui.bg_distinct_tx.clone() {
+                    let sheet_snap = self.wb.sheets[si].clone();
+                    let styles_snap = self.wb.styles.clone();
+                    let date_system = self.wb.date_system;
+                    let group_owned = group.clone();
+                    let key_bg = key.clone();
+                    let repaint_ctx = ctx.clone();
+                    if crate::recalc_sched::bg_calc_worker_pool().submit(move || {
+                        if let Ok(guard) = latest.lock()
+                            && guard.get(&key_bg) != Some(&(epoch, rev))
+                        {
+                            return;
+                        }
+                        let items = sheetcore::formula::with_date_system(date_system, || {
+                            distinct_field_items_with_styles_arc(
+                                &sheet_snap,
+                                Some(&styles_snap),
+                                source,
+                                col,
+                                &group_owned,
+                            )
+                        });
+                        let approx_bytes = approx_distinct_entry_bytes(&items, None);
+                        let _ = tx.send(BgDistinctItemsDone {
+                            epoch,
+                            key: key_bg,
+                            rev,
+                            items,
+                            approx_bytes,
+                        });
+                        repaint_ctx.request_repaint();
+                    })
+                    .is_ok()
+                    {
+                        self.pivot_ui.bg_distinct_in_flight.insert(key, rev);
+                        submitted_ok = true;
+                    }
+                }
+            }
+            if submitted_ok {
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                return match stale_items {
+                    Some(items) => SlicerDistinctItems {
+                        items,
+                        loading: true,
+                        stale: true,
+                    },
+                    None => SlicerDistinctItems {
+                        items: std::sync::Arc::from(Vec::new()),
+                        loading: true,
+                        stale: false,
+                    },
+                };
+            }
+        }
+
+        let items = self.distinct_items_for_source_arc(src_si, source, col, group);
+        SlicerDistinctItems {
+            items,
+            loading: false,
+            stale: false,
+        }
+    }
+
     pub(super) fn distinct_items_for_source_arc(
         &mut self,
         src_si: Option<usize>,
@@ -6646,43 +7230,48 @@ impl SheetApp {
         col: u32,
         group: &GroupBy,
     ) -> std::sync::Arc<[DistinctFieldItem]> {
+        self.poll_bg_distinct_items();
         let Some(si) = src_si else {
             return std::sync::Arc::from(Vec::new());
         };
-        let sheet = &self.wb.sheets[si];
-        let key = (
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
             self.doc_uid,
-            sheet.identity,
-            sheet.cell_revision(),
-            sheet.display_style_revision(),
-            self.wb.styles.len(),
-            self.wb.date_system.is_1904(),
+            sheet_id,
             source,
             col,
             GroupByCacheKey::from_group(group),
         );
-        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
-            return std::sync::Arc::clone(&cached.items);
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key)
+            && cached.rev == rev
+        {
+            let items = std::sync::Arc::clone(&cached.items);
+            let ts = self.pivot_ui.touch_distinct_items_clock();
+            if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                cached_mut.last_used = ts;
+            }
+            return items;
         }
-        let items: std::sync::Arc<[DistinctFieldItem]> = std::sync::Arc::from(
-            sheetcore::formula::with_date_system(self.wb.date_system, || {
-                distinct_field_items_with_styles(
-                    sheet,
-                    Some(&self.wb.styles),
-                    source,
-                    col,
-                    group,
-                )
-            }),
-        );
-        if self.pivot_ui.distinct_items_cache.len() >= 64 {
-            self.pivot_ui.distinct_items_cache.clear();
-        }
-        self.pivot_ui.distinct_items_cache.insert(
+        let items = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            distinct_field_items_with_styles_arc(
+                &self.wb.sheets[si],
+                Some(&self.wb.styles),
+                source,
+                col,
+                group,
+            )
+        });
+        let approx_bytes = approx_distinct_entry_bytes(&items, None);
+        self.pivot_ui.insert_distinct_items_entry(
             key,
             DistinctItemsCacheEntry {
+                rev,
                 items: std::sync::Arc::clone(&items),
                 summary: None,
+                summary_count_max_rows: 0,
+                approx_bytes,
+                last_used: 0,
             },
         );
         items
@@ -6705,31 +7294,36 @@ impl SheetApp {
         group: &GroupBy,
         count_max_rows: usize,
     ) -> std::sync::Arc<DistinctFieldItemsSummary> {
+        self.poll_bg_distinct_items();
         let Some(si) = self.source_sheet_index_of(model) else {
             return std::sync::Arc::new(DistinctFieldItemsSummary::default());
         };
-        let sheet = &self.wb.sheets[si];
-        let key = (
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
             self.doc_uid,
-            sheet.identity,
-            sheet.cell_revision(),
-            sheet.display_style_revision(),
-            self.wb.styles.len(),
-            self.wb.date_system.is_1904(),
+            sheet_id,
             model.spec.source,
             col,
             GroupByCacheKey::from_group(group),
         );
         if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key)
+            && cached.rev == rev
+            && cached.summary_count_max_rows == count_max_rows
             && let Some(summary) = &cached.summary
         {
-            return std::sync::Arc::clone(summary);
+            let summary = std::sync::Arc::clone(summary);
+            let ts = self.pivot_ui.touch_distinct_items_clock();
+            if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                cached_mut.last_used = ts;
+            }
+            return summary;
         }
         let summary = std::sync::Arc::new(sheetcore::formula::with_date_system(
             self.wb.date_system,
             || {
                 distinct_field_items_with_counts_and_date(
-                    sheet,
+                    &self.wb.sheets[si],
                     Some(&self.wb.styles),
                     model.spec.source,
                     col,
@@ -6738,16 +7332,17 @@ impl SheetApp {
                 )
             },
         ));
-        let items: std::sync::Arc<[DistinctFieldItem]> =
-            std::sync::Arc::from(summary.items.as_slice());
-        if self.pivot_ui.distinct_items_cache.len() >= 64 {
-            self.pivot_ui.distinct_items_cache.clear();
-        }
-        self.pivot_ui.distinct_items_cache.insert(
+        let items = std::sync::Arc::clone(&summary.items);
+        let approx_bytes = approx_distinct_entry_bytes(&items, Some(&summary));
+        self.pivot_ui.insert_distinct_items_entry(
             key,
             DistinctItemsCacheEntry {
+                rev,
                 items,
                 summary: Some(std::sync::Arc::clone(&summary)),
+                summary_count_max_rows: count_max_rows,
+                approx_bytes,
+                last_used: 0,
             },
         );
         summary
@@ -8561,7 +9156,7 @@ impl SheetApp {
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
         let mut overlay_ctx_click: Option<((u32, u32), Pos2)> = None;
         let mut stale_refresh_id: Option<u64> = None;
-        let mut auto_refresh_ids: Vec<(u64, u64)> = Vec::new();
+        let mut auto_refresh_pending = false;
         let mut expand_cache_updates: Vec<(u64, (u64, u64, (u32, u32, u32, u32), u64, u32))> =
             Vec::new();
         let mut classic_drop: Option<(usize, PivotDragPayload, PivotZone)> = None;
@@ -9080,10 +9675,13 @@ impl SheetApp {
                     && self.editing.is_none()
                     && self.pivot_ui.bg_rx.is_none()
                     && !self.pivot_auto_refresh_blocked()
+                    && !self.is_pivot_sync_deferred_guest()
                     && self.wb.sheet(sheet_idx).protection.is_none()
                     && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&rev);
                 if can_auto_now {
-                    auto_refresh_ids.push((model.id, rev));
+                    // F48: Converge visible auto-refresh onto `tick_pivot_auto_refresh_with_ctx`'s
+                    // 200 ms debounce queue instead of bypassing debounce on the first render frame.
+                    auto_refresh_pending = true;
                 } else if rev_changed || extra_rows > 0 {
                     let bg_busy = self.pivot_ui.bg_rx.is_some();
                     let pill_txt = if bg_busy {
@@ -9447,12 +10045,12 @@ impl SheetApp {
                 ui.ctx().request_repaint();
             }
         }
-        if !auto_refresh_ids.is_empty() {
-            for (pid, rev) in auto_refresh_ids {
-                self.pivot_ui.last_auto_check_rev.insert(pid, rev);
-                self.recompute_pivot_by_id(pid, "源数据变动自动刷新透视表", false);
+        if auto_refresh_pending {
+            if let Some(rem) = self.pivot_auto_refresh_debounce_remaining() {
+                ui.ctx().request_repaint_after(rem);
+            } else {
+                ui.ctx().request_repaint();
             }
-            ui.ctx().request_repaint();
         }
     }
 
@@ -13437,5 +14035,192 @@ mod tests {
             texts.iter().any(|t| t.contains("值：") || t.contains("R1")),
             "二分命中透视数据格后必须展示悬停提示，实际文本：{texts:?}"
         );
+    }
+
+    #[test]
+    fn f48_visible_auto_refresh_respects_200ms_debounce_and_solo_uses_coord_only_diff() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("Region"), formula: None });
+            sh.set(0, 1, Cell { value: Value::text("Sales"), formula: None });
+            sh.set(1, 0, Cell { value: Value::text("East"), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::text("West"), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+        }
+        let mut model = PivotTableModel::new(
+            "AutoDeb".into(),
+            app.wb.sheet(0).name.clone(),
+            Some(app.wb.sheet(0).identity),
+            0,
+            (0, 4),
+            PivotSpec2 {
+                source: (0, 0, 2, 1),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        model.id = 88;
+        model.options.auto_refresh = true;
+        model.ensure_ext_synced();
+        let computed = compute_table(app.wb.sheet(0), &model);
+        model.rect = write_table_styled(
+            &mut app.wb.sheets[0],
+            &mut app.wb.styles,
+            model.anchor,
+            &computed,
+            &model,
+        );
+        model.last_meta = computed.meta;
+        model.last_meta.rect = model.rect;
+        model.last_source_rev = app.wb.sheet(0).cell_revision();
+        let grand_row = model.rect.2;
+        let grand_col = model.rect.3;
+        app.wb.pivots.push(model);
+
+        // Formula referencing the pivot grand total cell must recalculate via RecalcScope::Cells.
+        let formula_ref = format!("={}*10", sheetcore::cell_name(grand_row, grand_col));
+        app.wb.sheet_mut(0).set(
+            0,
+            8,
+            Cell { value: Value::Number(3000.0), formula: Some(formula_ref.into()) },
+        );
+        app.wb.pivots[0].last_source_rev = app.wb.sheet(0).cell_revision();
+        assert_eq!(app.wb.sheet(0).value(grand_row, grand_col), Value::Number(300.0));
+
+        // Edit source cell and mark recent edit activity within the 200ms debounce window.
+        app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(400.0), formula: None });
+        app.tasks.last_edit = Some(std::time::Instant::now());
+
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+        };
+
+        // Visible same-sheet auto_refresh pivot MUST NOT bypass the 200ms debounce on first frame.
+        let _ = run_frame(&mut app);
+        assert_eq!(
+            app.wb.sheet(0).value(grand_row, grand_col),
+            Value::Number(300.0),
+            "draw_pivot_overlays must not bypass 200ms debounce during active typing/editing"
+        );
+
+        // Once 200ms debounce has elapsed, the unified tick_pivot_auto_refresh refreshes it using
+        // the solo coordinate-only path (0 full CellDelta builds) AND still recalculates dependents.
+        app.tasks.last_edit = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
+        let full_before = UI_PIVOT_FULL_DELTAS_BUILT.with(|c| c.get());
+        let coord_before = UI_PIVOT_COORD_DIFFS_BUILT.with(|c| c.get());
+        let _ = run_frame(&mut app);
+        assert_eq!(app.wb.sheet(0).value(grand_row, grand_col), Value::Number(600.0));
+        assert_eq!(
+            app.wb.sheet(0).value(0, 8),
+            Value::Number(6000.0),
+            "dependent formula referencing pivot cell must still recalc via RecalcScope::Cells"
+        );
+        assert_eq!(
+            UI_PIVOT_FULL_DELTAS_BUILT.with(|c| c.get()),
+            full_before,
+            "solo !record_undo auto-refresh must not construct full CellDelta vec"
+        );
+        assert_eq!(
+            UI_PIVOT_COORD_DIFFS_BUILT.with(|c| c.get()),
+            coord_before + 1,
+            "solo !record_undo auto-refresh must use coordinate-only diff"
+        );
+    }
+
+    #[test]
+    fn f48_background_pivot_refresh_prepares_writeback_and_deltas_off_ui_with_undo_parity() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(Sheet::new("Report"));
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("Cat"), formula: None });
+            sh.set(0, 1, Cell { value: Value::text("Val"), formula: None });
+            // Populate > 8,000 row span to force background worker path.
+            for r in 1..=8_100u32 {
+                let cat = if r % 2 == 0 { "A" } else { "B" };
+                sh.set(r, 0, Cell { value: Value::text(cat), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(1.0), formula: None });
+            }
+        }
+        let mut model = PivotTableModel::new(
+            "BigBg".into(),
+            app.wb.sheet(0).name.clone(),
+            Some(app.wb.sheet(0).identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 8_100, 1),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        model.id = 99;
+        model.ensure_ext_synced();
+        let comp0 = compute_table(app.wb.sheet(0), &model);
+        model.rect = write_table_styled(
+            &mut app.wb.sheets[1],
+            &mut app.wb.styles,
+            model.anchor,
+            &comp0,
+            &model,
+        );
+        model.last_meta = comp0.meta;
+        model.last_meta.rect = model.rect;
+        model.last_source_rev = app.wb.sheet(0).cell_revision();
+        let grand_r = model.rect.2;
+        let grand_c = model.rect.3;
+        app.wb.pivots.push(model);
+        assert_eq!(app.wb.sheet(1).value(grand_r, grand_c), Value::Number(8100.0));
+
+        // Modify source and trigger undoable background refresh.
+        app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(101.0), formula: None });
+        let adopted_before = BG_PIVOT_PREPARED_ADOPTED.with(|c| c.get());
+        let ui_full_before = UI_PIVOT_FULL_DELTAS_BUILT.with(|c| c.get());
+        assert!(app.recompute_pivot_by_id_checked(99, "后台刷新", true));
+        assert!(app.pivot_ui.bg_rx.is_some(), "row_span > 8000 must run in background");
+        app.finish_pivot_refreshes_before_park();
+
+        assert_eq!(app.wb.sheet(1).value(grand_r, grand_c), Value::Number(8200.0));
+        assert_eq!(
+            BG_PIVOT_PREPARED_ADOPTED.with(|c| c.get()),
+            adopted_before + 1,
+            "UI must adopt background-prepared writeback + deltas in O(1)"
+        );
+        assert_eq!(
+            UI_PIVOT_FULL_DELTAS_BUILT.with(|c| c.get()),
+            ui_full_before,
+            "UI must not rebuild deltas when background writeback is adopted"
+        );
+
+        // Undo must cleanly restore the prior pivot cell value using the background-built deltas.
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(1).value(grand_r, grand_c), Value::Number(8100.0));
     }
 }

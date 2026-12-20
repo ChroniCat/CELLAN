@@ -4954,14 +4954,24 @@ pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
 }
 
 /// 单趟列式扫描源表某列得到的去重项、可选计数与日期列判定摘要（避免筛选弹窗打开时重复 3 趟全表扫描）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DistinctFieldItemsSummary {
-    pub items: Vec<DistinctFieldItem>,
+    pub items: std::sync::Arc<[DistinctFieldItem]>,
     pub item_counts: HashMap<String, u32>,
     pub is_date_col: bool,
 }
 
-fn collect_distinct_field_summary(
+impl Default for DistinctFieldItemsSummary {
+    fn default() -> Self {
+        Self {
+            items: std::sync::Arc::from(Vec::new()),
+            item_counts: HashMap::new(),
+            is_date_col: false,
+        }
+    }
+}
+
+fn collect_distinct_field_summary_raw(
     sheet: &Sheet,
     styles: Option<&StyleTable>,
     source: (u32, u32, u32, u32),
@@ -4970,11 +4980,11 @@ fn collect_distinct_field_summary(
     want_items: bool,
     count_max_rows: usize,
     want_date_check: bool,
-) -> DistinctFieldItemsSummary {
+) -> (Vec<DistinctFieldItem>, HashMap<String, u32>, bool) {
     let (r1, _, r2, _) = source;
     let first = r1.saturating_add(1);
     if first > r2 {
-        return DistinctFieldItemsSummary::default();
+        return (Vec::new(), HashMap::new(), false);
     }
     let scan_r2 = sheet
         .used_bounds()
@@ -4987,7 +4997,7 @@ fn collect_distinct_field_summary(
     let want_counts =
         count_max_rows > 0 && populated_rows > 0 && populated_rows <= count_max_rows;
     if !want_items && !want_counts && !want_date_check {
-        return DistinctFieldItemsSummary::default();
+        return (Vec::new(), HashMap::new(), false);
     }
     let total_rows = (r2 - first + 1) as usize;
     if first > scan_r2 {
@@ -4999,11 +5009,7 @@ fn collect_distinct_field_summary(
         } else {
             Vec::new()
         };
-        return DistinctFieldItemsSummary {
-            items,
-            item_counts: HashMap::new(),
-            is_date_col: false,
-        };
+        return (items, HashMap::new(), false);
     }
 
     let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
@@ -5466,11 +5472,7 @@ fn collect_distinct_field_summary(
     };
 
     if !want_items {
-        return DistinctFieldItemsSummary {
-            items: Vec::new(),
-            item_counts,
-            is_date_col,
-        };
+        return (Vec::new(), item_counts, is_date_col);
     }
 
     let has_blank = col_acc.has_blank || non_empty_rows < total_rows;
@@ -5569,11 +5571,7 @@ fn collect_distinct_field_summary(
         });
     }
     let _ = &mut item_counts;
-    DistinctFieldItemsSummary {
-        items: out,
-        item_counts,
-        is_date_col,
-    }
+    (out, item_counts, is_date_col)
 }
 
 /// 单趟列式提取源表某列的去重透视项、记录行数统计以及日期列判定（供透视表筛选弹窗一次完成）。
@@ -5585,7 +5583,21 @@ pub fn distinct_field_items_with_counts_and_date(
     group: &GroupBy,
     count_max_rows: usize,
 ) -> DistinctFieldItemsSummary {
-    collect_distinct_field_summary(sheet, styles, source, col, group, true, count_max_rows, true)
+    let (items, item_counts, is_date_col) = collect_distinct_field_summary_raw(
+        sheet,
+        styles,
+        source,
+        col,
+        group,
+        true,
+        count_max_rows,
+        true,
+    );
+    DistinctFieldItemsSummary {
+        items: std::sync::Arc::from(items),
+        item_counts,
+        is_date_col,
+    }
 }
 
 /// 统计源表某列各去重透视项的记录行数（超出 `max_rows` 行时跳过以保证超大数据表瞬时弹出）。
@@ -5597,8 +5609,20 @@ pub fn distinct_field_item_counts(
     group: &GroupBy,
     max_rows: usize,
 ) -> HashMap<String, u32> {
-    collect_distinct_field_summary(sheet, styles, source, col, group, false, max_rows, false)
-        .item_counts
+    collect_distinct_field_summary_raw(sheet, styles, source, col, group, false, max_rows, false).1
+}
+
+/// 返回源表某列按分组方式归一后的所有去重项（以 `Arc<[DistinctFieldItem]>` 共享存储，避免二次拷贝）。
+pub fn distinct_field_items_with_styles_arc(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+) -> std::sync::Arc<[DistinctFieldItem]> {
+    std::sync::Arc::from(
+        collect_distinct_field_summary_raw(sheet, styles, source, col, group, true, 0, false).0,
+    )
 }
 
 /// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
@@ -5609,7 +5633,7 @@ pub fn distinct_field_items_with_styles(
     col: u32,
     group: &GroupBy,
 ) -> Vec<DistinctFieldItem> {
-    collect_distinct_field_summary(sheet, styles, source, col, group, true, 0, false).items
+    collect_distinct_field_summary_raw(sheet, styles, source, col, group, true, 0, false).0
 }
 
 /// 返回源表某列按分组方式归一后的所有去重标签（已按拼音排序，供筛选器与切片器使用）
@@ -13535,7 +13559,7 @@ pub fn write_table_styled(
                     14.0
                 };
                 col_max_px[ci] = col_max_px[ci].max(measure_px(text, extra));
-            } else {
+            } else if sheet.contains(r, c0 + ci as u32) {
                 sheet.remove(r, c0 + ci as u32);
             }
             let st = if has_col_collapse {
@@ -13710,7 +13734,9 @@ pub fn write_table_styled(
                 default_st_id
             };
             if matches!(v, Value::Empty) {
-                sheet.remove(r, col);
+                if sheet.contains(r, col) {
+                    sheet.remove(r, col);
+                }
             } else {
                 if opts.autofit_cols && col_max_px[ci] < 260.0 {
                     let extra = if ci == 0 || has_collapse {
@@ -13807,92 +13833,256 @@ pub fn write_table_styled(
     )
 }
 
-/// High-performance snapshot of a rectangular cell + style region for pivot delta computation.
-/// Uses flat dense storage (O(1) indexing, zero hashing) up to 2M cells, with FxHashMap fallback.
-pub struct RectCellsSnapshot(RectCellsInner);
-
-enum RectCellsInner {
-    Dense {
-        rect: (u32, u32, u32, u32),
-        width: usize,
-        cells: Vec<((u32, u32), (Cell, u16))>,
-    },
-    Sparse(FxHashMap<(u32, u32), (Cell, u16)>),
+struct RectPageSnapshot {
+    pi: u32,
+    /// Sorted by ascending `col`; only columns inside `rect.1..=rect.3` with a cell slab or style col.
+    cols: Vec<(
+        u32,
+        Option<std::sync::Arc<crate::store::ColSlab>>,
+        Option<std::sync::Arc<crate::store::StyleColumn>>,
+    )>,
 }
 
-pub enum RectCellsIter<'a> {
-    Dense(std::slice::Iter<'a, ((u32, u32), (Cell, u16))>),
-    Sparse(std::collections::hash_map::Iter<'a, (u32, u32), (Cell, u16)>),
+/// Sparse page-and-slab CoW snapshot of a rectangular cell + style region for pivot delta computation.
+/// Borrows `Arc<ColSlab>` / `Arc<StyleColumn>` and CoW `AxisStyles` without allocating blank cells
+/// or cloning unchanged payloads, even for arbitrarily large rects.
+pub struct RectCellsSnapshot {
+    rect: (u32, u32, u32, u32),
+    pages: Vec<RectPageSnapshot>,
+    row_styles: crate::layout::AxisStyles,
+    col_styles: crate::layout::AxisStyles,
 }
 
-impl<'a> Iterator for RectCellsIter<'a> {
-    type Item = (&'a (u32, u32), &'a (Cell, u16));
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Dense(it) => {
-                for (pos, pair) in it.by_ref() {
-                    if !pair.0.is_blank() || pair.1 != 0 {
-                        return Some((pos, pair));
-                    }
-                }
-                None
-            }
-            Self::Sparse(it) => it.next(),
-        }
+#[inline]
+fn range_row_mask(lo: u32, hi: u32) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    if lo > hi || lo >= crate::store::PAGE_ROWS {
+        return mask;
     }
+    let hi = hi.min(crate::store::PAGE_ROWS - 1);
+    for w in 0..4u32 {
+        let w_lo = w * 64;
+        let w_hi = w_lo + 63;
+        if hi < w_lo || lo > w_hi {
+            continue;
+        }
+        let a = lo.saturating_sub(w_lo);
+        let b = hi.min(w_hi) - w_lo;
+        let bits = if a == 0 && b == 63 {
+            u64::MAX
+        } else {
+            ((1u64 << (b - a + 1)) - 1) << a
+        };
+        mask[w as usize] = bits;
+    }
+    mask
 }
 
-pub struct RectCellsKeysIter<'a>(RectCellsIter<'a>);
-
-impl<'a> Iterator for RectCellsKeysIter<'a> {
-    type Item = &'a (u32, u32);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(pos, _)| pos)
+#[inline]
+fn same_cell_views(
+    a: Option<crate::store::CellView<'_>>,
+    b: Option<crate::store::CellView<'_>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(av), None) => av.is_blank(),
+        (None, Some(bv)) => bv.is_blank(),
+        (Some(av), Some(bv)) => {
+            let af = av.formula();
+            let bf = bv.formula();
+            if af.is_some() || bf.is_some() {
+                af == bf
+            } else {
+                av.value().as_ref().same_stored_value(bv.value().as_ref())
+            }
+        }
     }
 }
 
 impl RectCellsSnapshot {
-    #[inline]
-    fn get(&self, r: u32, c: u32) -> Option<&(Cell, u16)> {
-        match &self.0 {
-            RectCellsInner::Dense {
-                rect: (r1, c1, r2, c2),
-                width,
-                cells,
-            } => {
-                if r >= *r1 && r <= *r2 && c >= *c1 && c <= *c2 && *width > 0 {
-                    let idx = (r - *r1) as usize * *width + (c - *c1) as usize;
-                    cells.get(idx).map(|(_, pair)| pair)
-                } else {
-                    None
+    /// Approximate heap bytes owned by this snapshot's sparse directory (excluding shared CoW slabs).
+    pub fn approx_heap_bytes(&self) -> usize {
+        let mut bytes = self.pages.capacity() * std::mem::size_of::<RectPageSnapshot>();
+        for p in &self.pages {
+            bytes += p.cols.capacity()
+                * std::mem::size_of::<(
+                    u32,
+                    Option<std::sync::Arc<crate::store::ColSlab>>,
+                    Option<std::sync::Arc<crate::store::StyleColumn>>,
+                )>();
+        }
+        bytes
+    }
+
+    /// Calls `f(row, col, cell, style)` in strict ascending `(row, col)` order for every cell in
+    /// `self.rect` that has a non-blank cell or non-zero effective style.
+    pub fn for_each_occupied(&self, mut f: impl FnMut(u32, u32, Cell, u16)) {
+        use crate::store::{PAGE_ROWS, StyleColumn};
+        let (r1, c1, r2, c2) = self.rect;
+        if r1 > r2 || c1 > c2 {
+            return;
+        }
+        let has_row_styles = !self.row_styles.is_empty();
+        let has_col_styles = !self.col_styles.is_empty();
+        let styled_cols: Vec<u32> = if has_col_styles {
+            (c1..=c2)
+                .filter(|c| self.col_styles.get(c).copied().unwrap_or(0) != 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let start_page = r1 / PAGE_ROWS;
+        let end_page = r2 / PAGE_ROWS;
+        let mut bp_idx = 0usize;
+        let mut cand_cols: Vec<u32> = Vec::new();
+        struct ActiveCol<'a> {
+            col: u32,
+            slab: Option<&'a crate::store::ColSlab>,
+            st_col: Option<&'a StyleColumn>,
+            col_def: u16,
+            mask: [u64; 4],
+        }
+        let mut active: Vec<ActiveCol<'_>> = Vec::new();
+
+        for pi in start_page..=end_page {
+            while bp_idx < self.pages.len() && self.pages[bp_idx].pi < pi {
+                bp_idx += 1;
+            }
+            let bpage = self.pages.get(bp_idx).filter(|p| p.pi == pi);
+            let base = pi * PAGE_ROWS;
+            let r_lo = r1.max(base);
+            let r_hi = r2.min(base + PAGE_ROWS - 1);
+            let range_mask = range_row_mask(r_lo - base, r_hi - base);
+
+            let mut row_def_mask = [0u64; 4];
+            if has_row_styles {
+                for r in r_lo..=r_hi {
+                    if self.row_styles.get(&r).copied().unwrap_or(0) != 0 {
+                        let ro = (r - base) as usize;
+                        row_def_mask[ro / 64] |= 1u64 << (ro % 64);
+                    }
                 }
             }
-            RectCellsInner::Sparse(map) => map.get(&(r, c)),
+            let has_page_row_def = row_def_mask != [0; 4];
+            if bpage.is_none() && !has_page_row_def && styled_cols.is_empty() {
+                continue;
+            }
+
+            cand_cols.clear();
+            if has_page_row_def {
+                cand_cols.extend(c1..=c2);
+            } else {
+                if let Some(bp) = bpage {
+                    cand_cols.extend(bp.cols.iter().map(|&(col, _, _)| col));
+                }
+                cand_cols.extend_from_slice(&styled_cols);
+                cand_cols.sort_unstable();
+                cand_cols.dedup();
+            }
+
+            active.clear();
+            let mut page_mask = [0u64; 4];
+            let mut bcol_idx = 0usize;
+            for &col in &cand_cols {
+                let (slab, st_col) = if let Some(bp) = bpage {
+                    while bcol_idx < bp.cols.len() && bp.cols[bcol_idx].0 < col {
+                        bcol_idx += 1;
+                    }
+                    bp.cols
+                        .get(bcol_idx)
+                        .filter(|e| e.0 == col)
+                        .map(|e| (e.1.as_deref(), e.2.as_deref()))
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                let col_def = if has_col_styles {
+                    self.col_styles.get(&col).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut mask = slab.map_or([0; 4], |s| s.row_mask());
+                match st_col {
+                    Some(StyleColumn::Uniform(id)) => {
+                        if *id != 0 {
+                            for w in 0..4 {
+                                mask[w] |= range_mask[w];
+                            }
+                        }
+                    }
+                    Some(StyleColumn::Sparse { rows, .. }) => {
+                        for w in 0..4 {
+                            mask[w] |= rows[w];
+                        }
+                        if col_def != 0 {
+                            for w in 0..4 {
+                                mask[w] |= range_mask[w];
+                            }
+                        } else if has_page_row_def {
+                            for w in 0..4 {
+                                mask[w] |= row_def_mask[w];
+                            }
+                        }
+                    }
+                    None => {
+                        if col_def != 0 {
+                            for w in 0..4 {
+                                mask[w] |= range_mask[w];
+                            }
+                        } else if has_page_row_def {
+                            for w in 0..4 {
+                                mask[w] |= row_def_mask[w];
+                            }
+                        }
+                    }
+                }
+                for w in 0..4 {
+                    mask[w] &= range_mask[w];
+                    page_mask[w] |= mask[w];
+                }
+                if mask != [0; 4] {
+                    active.push(ActiveCol {
+                        col,
+                        slab,
+                        st_col,
+                        col_def,
+                        mask,
+                    });
+                }
+            }
+
+            if page_mask == [0; 4] {
+                continue;
+            }
+            for w in 0..4 {
+                let mut bits = page_mask[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let bit = 1u64 << tz;
+                    bits &= bits - 1;
+                    let ro = w * 64 + tz;
+                    let r = base + ro as u32;
+                    let row_def = if has_row_styles {
+                        self.row_styles.get(&r).copied()
+                    } else {
+                        None
+                    };
+                    for ac in &active {
+                        if (ac.mask[w] & bit) == 0 {
+                            continue;
+                        }
+                        let st = style_from_page_col(ac.st_col, ro, row_def, ac.col_def);
+                        let view = ac.slab.and_then(|s| s.get_view(ro as u32));
+                        let blank = view.is_none_or(|v| v.is_blank());
+                        if !blank || st != 0 {
+                            let cell = view.map_or_else(Cell::default, |v| v.to_cell());
+                            f(r, ac.col, cell, st);
+                        }
+                    }
+                }
+            }
         }
-    }
-
-    pub fn iter(&self) -> RectCellsIter<'_> {
-        match &self.0 {
-            RectCellsInner::Dense { cells, .. } => RectCellsIter::Dense(cells.iter()),
-            RectCellsInner::Sparse(map) => RectCellsIter::Sparse(map.iter()),
-        }
-    }
-
-    pub fn keys(&self) -> RectCellsKeysIter<'_> {
-        RectCellsKeysIter(self.iter())
-    }
-}
-
-impl<'a> IntoIterator for &'a RectCellsSnapshot {
-    type Item = (&'a (u32, u32), &'a (Cell, u16));
-    type IntoIter = RectCellsIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
     }
 }
 
@@ -13924,209 +14114,483 @@ fn style_from_page_col(
     }
 }
 
-/// Fast page-oriented snapshot of cells and effective styles in `rect`.
+/// Sparse page-and-slab CoW snapshot of cells and effective styles in `rect` (O(present slabs), zero blank allocation).
 pub fn capture_rect_cells_fast(sh: &Sheet, rect: (u32, u32, u32, u32)) -> RectCellsSnapshot {
-    use crate::store::{PAGE_ROWS, StyleColumn};
+    use crate::store::PAGE_ROWS;
     if rect.0 > rect.2 || rect.1 > rect.3 {
-        return RectCellsSnapshot(RectCellsInner::Dense {
+        return RectCellsSnapshot {
             rect,
-            width: 0,
-            cells: Vec::new(),
-        });
+            pages: Vec::new(),
+            row_styles: crate::layout::AxisStyles::default(),
+            col_styles: crate::layout::AxisStyles::default(),
+        };
     }
-    let h = rect.2.saturating_sub(rect.0).saturating_add(1) as usize;
-    let w = rect.3.saturating_sub(rect.1).saturating_add(1) as usize;
-    let area = h.saturating_mul(w);
-    if area > 2_000_000 {
-        let mut out: FxHashMap<(u32, u32), (Cell, u16)> = FxHashMap::default();
-        for r in rect.0..=rect.2 {
-            for c in rect.1..=rect.3 {
-                let cell = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
-                let st = sh.style_of(r, c);
-                if !cell.is_blank() || st != 0 {
-                    out.insert((r, c), (cell, st));
+    let start_page = rect.0 / PAGE_ROWS;
+    let end_page = rect.2 / PAGE_ROWS;
+    let mut pages = Vec::new();
+    for pi in start_page..=end_page {
+        let cpage = sh.cells.page(pi);
+        let spage = sh.styles.page(pi);
+        if cpage.is_none() && spage.is_none() {
+            continue;
+        }
+        let mut c_iter = cpage
+            .into_iter()
+            .flat_map(|p| p.cols.iter_entries_in(rect.1, rect.3))
+            .peekable();
+        let mut s_iter = spage
+            .into_iter()
+            .flat_map(|p| p.cols.iter_entries_in(rect.1, rect.3))
+            .peekable();
+        let mut cols = Vec::new();
+        loop {
+            match (c_iter.peek(), s_iter.peek()) {
+                (Some(&(cc, _)), Some(&(sc, _))) => {
+                    if cc < sc {
+                        let (c, slab) = c_iter.next().unwrap();
+                        cols.push((c, Some(std::sync::Arc::clone(slab)), None));
+                    } else if sc < cc {
+                        let (c, scol) = s_iter.next().unwrap();
+                        cols.push((c, None, Some(std::sync::Arc::clone(scol))));
+                    } else {
+                        let (c, slab) = c_iter.next().unwrap();
+                        let (_, scol) = s_iter.next().unwrap();
+                        cols.push((
+                            c,
+                            Some(std::sync::Arc::clone(slab)),
+                            Some(std::sync::Arc::clone(scol)),
+                        ));
+                    }
                 }
+                (Some(_), None) => {
+                    let (c, slab) = c_iter.next().unwrap();
+                    cols.push((c, Some(std::sync::Arc::clone(slab)), None));
+                }
+                (None, Some(_)) => {
+                    let (c, scol) = s_iter.next().unwrap();
+                    cols.push((c, None, Some(std::sync::Arc::clone(scol))));
+                }
+                (None, None) => break,
             }
         }
-        return RectCellsSnapshot(RectCellsInner::Sparse(out));
+        if !cols.is_empty() {
+            pages.push(RectPageSnapshot { pi, cols });
+        }
     }
+    RectCellsSnapshot {
+        rect,
+        pages,
+        row_styles: sh.row_styles.clone(),
+        col_styles: sh.col_styles.clone(),
+    }
+}
 
-    let mut cells: Vec<((u32, u32), (Cell, u16))> = Vec::with_capacity(area);
-    for r in rect.0..=rect.2 {
+fn for_each_rect_diff(
+    before: &RectCellsSnapshot,
+    after_sh: &Sheet,
+    rect: (u32, u32, u32, u32),
+    mut emit: impl FnMut(
+        u32,
+        u32,
+        Option<crate::store::CellView<'_>>,
+        u16,
+        Option<crate::store::CellView<'_>>,
+        u16,
+    ),
+) {
+    use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
+    if rect.0 > rect.2 || rect.1 > rect.3 {
+        return;
+    }
+    let b_valid = before.rect.0 <= before.rect.2 && before.rect.1 <= before.rect.3;
+    let same_row_styles = before.row_styles == after_sh.row_styles;
+    let same_col_styles = before.col_styles == after_sh.col_styles;
+    let b_has_row_styles = !before.row_styles.is_empty();
+    let a_has_row_styles = !after_sh.row_styles.is_empty();
+    let b_has_col_styles = !before.col_styles.is_empty();
+    let a_has_col_styles = !after_sh.col_styles.is_empty();
+
+    let mut diff_or_oob_col_defaults: Vec<u32> = Vec::new();
+    let any_vertical_oob = !b_valid || rect.0 < before.rect.0 || rect.2 > before.rect.2;
+    let any_horiz_oob = !b_valid || rect.1 < before.rect.1 || rect.3 > before.rect.3;
+    if !same_col_styles || ((any_vertical_oob || any_horiz_oob) && a_has_col_styles) {
         for c in rect.1..=rect.3 {
-            cells.push(((r, c), (Cell::default(), 0u16)));
+            let in_b_col = b_valid && c >= before.rect.1 && c <= before.rect.3;
+            let b_def = if in_b_col && b_has_col_styles {
+                before.col_styles.get(&c).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let a_def = if a_has_col_styles {
+                after_sh.col_styles.get(&c).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if b_def != a_def || (any_vertical_oob && a_def != 0) {
+                diff_or_oob_col_defaults.push(c);
+            }
         }
     }
-    for (pos, view) in sh.iter_rect_views(rect) {
-        if !view.is_blank() {
-            let idx = (pos.row - rect.0) as usize * w + (pos.col - rect.1) as usize;
-            cells[idx].1.0 = view.to_cell();
-        }
-    }
-
-    let has_row_styles = !sh.row_styles.is_empty();
-    let has_col_styles = !sh.col_styles.is_empty();
-    let col_defaults: Vec<u16> = if has_col_styles {
-        (rect.1..=rect.3)
-            .map(|c| sh.col_styles.get(&c).copied().unwrap_or(0))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let row_defaults: Vec<Option<u16>> = if has_row_styles {
-        (rect.0..=rect.2)
-            .map(|r| sh.row_styles.get(&r).copied())
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let start_page = rect.0 / PAGE_ROWS;
     let end_page = rect.2 / PAGE_ROWS;
+    let mut bp_idx = 0usize;
+    let mut cand_cols: Vec<u32> = Vec::new();
+    struct ActiveDiffCol<'a> {
+        col: u32,
+        in_b_col: bool,
+        b_slab: Option<&'a ColSlab>,
+        a_slab: Option<&'a ColSlab>,
+        b_st: Option<&'a StyleColumn>,
+        a_st: Option<&'a StyleColumn>,
+        b_col_def: u16,
+        a_col_def: u16,
+        mask: [u64; 4],
+    }
+    let mut active: Vec<ActiveDiffCol<'_>> = Vec::new();
+
     for pi in start_page..=end_page {
+        while bp_idx < before.pages.len() && before.pages[bp_idx].pi < pi {
+            bp_idx += 1;
+        }
+        let bpage = before.pages.get(bp_idx).filter(|p| p.pi == pi);
+        let after_cpage = after_sh.cells.page(pi);
+        let after_spage = after_sh.styles.page(pi);
+
         let base = pi * PAGE_ROWS;
         let r_lo = rect.0.max(base);
         let r_hi = rect.2.min(base + PAGE_ROWS - 1);
-        for ci in 0..w {
-            let c = rect.1 + ci as u32;
-            let col_def = if has_col_styles { col_defaults[ci] } else { 0 };
-            match sh.styles.page_col(pi, c).map(std::sync::Arc::as_ref) {
-                Some(StyleColumn::Uniform(id)) => {
-                    if *id != 0 {
-                        for r in r_lo..=r_hi {
-                            cells[(r - rect.0) as usize * w + ci].1.1 = *id;
+        let range_mask = range_row_mask(r_lo - base, r_hi - base);
+        let in_b_row_mask = if b_valid && r_hi >= before.rect.0 && r_lo <= before.rect.2 {
+            range_row_mask(
+                r_lo.max(before.rect.0) - base,
+                r_hi.min(before.rect.2) - base,
+            )
+        } else {
+            [0; 4]
+        };
+        let all_rows_in_before = in_b_row_mask == range_mask;
+
+        let mut row_def_diff_mask = [0u64; 4];
+        let mut a_row_def_oob_mask = [0u64; 4];
+        if !same_row_styles || ((!all_rows_in_before || any_horiz_oob) && a_has_row_styles) {
+            for r in r_lo..=r_hi {
+                let ro = (r - base) as usize;
+                let in_b_row = b_valid && r >= before.rect.0 && r <= before.rect.2;
+                let b_rd = if in_b_row && b_has_row_styles {
+                    before.row_styles.get(&r).copied()
+                } else {
+                    None
+                };
+                let a_rd = if a_has_row_styles {
+                    after_sh.row_styles.get(&r).copied()
+                } else {
+                    None
+                };
+                if b_rd != a_rd {
+                    row_def_diff_mask[ro / 64] |= 1u64 << (ro % 64);
+                }
+                if any_horiz_oob && a_rd.is_some_and(|s| s != 0) {
+                    a_row_def_oob_mask[ro / 64] |= 1u64 << (ro % 64);
+                }
+            }
+        }
+        let has_row_def_diff = row_def_diff_mask != [0; 4];
+        let has_horiz_oob_row_def = a_row_def_oob_mask != [0; 4];
+
+        if bpage.is_none()
+            && after_cpage.is_none()
+            && after_spage.is_none()
+            && !has_row_def_diff
+            && !has_horiz_oob_row_def
+            && diff_or_oob_col_defaults.is_empty()
+        {
+            continue;
+        }
+
+        cand_cols.clear();
+        if has_row_def_diff {
+            cand_cols.extend(rect.1..=rect.3);
+        } else {
+            if let Some(bp) = bpage {
+                for &(c, _, _) in &bp.cols {
+                    if c >= rect.1 && c <= rect.3 {
+                        cand_cols.push(c);
+                    }
+                }
+            }
+            if let Some(ac) = after_cpage {
+                for (c, _) in ac.cols.iter_entries_in(rect.1, rect.3) {
+                    cand_cols.push(c);
+                }
+            }
+            if let Some(as_) = after_spage {
+                for (c, _) in as_.cols.iter_entries_in(rect.1, rect.3) {
+                    cand_cols.push(c);
+                }
+            }
+            cand_cols.extend_from_slice(&diff_or_oob_col_defaults);
+            if has_horiz_oob_row_def {
+                for c in rect.1..=rect.3 {
+                    if !b_valid || c < before.rect.1 || c > before.rect.3 {
+                        cand_cols.push(c);
+                    }
+                }
+            }
+            cand_cols.sort_unstable();
+            cand_cols.dedup();
+        }
+
+        active.clear();
+        let mut page_mask = [0u64; 4];
+        let mut bcol_idx = 0usize;
+        for &col in &cand_cols {
+            let in_b_col = b_valid && col >= before.rect.1 && col <= before.rect.3;
+            let (b_slab_arc, b_st_arc) = if in_b_col
+                && let Some(bp) = bpage
+            {
+                while bcol_idx < bp.cols.len() && bp.cols[bcol_idx].0 < col {
+                    bcol_idx += 1;
+                }
+                bp.cols
+                    .get(bcol_idx)
+                    .filter(|e| e.0 == col)
+                    .map(|e| (e.1.as_ref(), e.2.as_ref()))
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+            let a_slab_arc = after_cpage.and_then(|p| p.cols.get(col));
+            let a_st_arc = after_spage.and_then(|p| p.cols.get(col));
+
+            let b_col_def = if in_b_col && b_has_col_styles {
+                before.col_styles.get(&col).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let a_col_def = if a_has_col_styles {
+                after_sh.col_styles.get(&col).copied().unwrap_or(0)
+            } else {
+                0
+            };
+
+            let all_in_before = in_b_col && all_rows_in_before;
+            let same_slab = all_in_before
+                && match (b_slab_arc, a_slab_arc) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+                    _ => false,
+                };
+            let same_st = all_in_before
+                && !has_row_def_diff
+                && b_col_def == a_col_def
+                && match (b_st_arc, a_st_arc) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => {
+                        std::sync::Arc::ptr_eq(x, y)
+                            || matches!(
+                                (x.as_ref(), y.as_ref()),
+                                (StyleColumn::Uniform(u1), StyleColumn::Uniform(u2)) if u1 == u2
+                            )
+                    }
+                    (Some(x), None) | (None, Some(x)) => matches!(
+                        x.as_ref(),
+                        StyleColumn::Uniform(0)
+                            if b_col_def == 0 && !b_has_row_styles && !a_has_row_styles
+                    ),
+                };
+            if same_slab && same_st {
+                continue;
+            }
+
+            let mut mask = [0u64; 4];
+            if !same_slab {
+                if let Some(s) = b_slab_arc {
+                    let rm = s.row_mask();
+                    for w in 0..4 {
+                        mask[w] |= rm[w] & in_b_row_mask[w];
+                    }
+                }
+                if let Some(s) = a_slab_arc {
+                    let rm = s.row_mask();
+                    for w in 0..4 {
+                        mask[w] |= rm[w];
+                    }
+                }
+            }
+            if !same_st {
+                let any_uniform_or_col_def = b_col_def != a_col_def
+                    || (!all_in_before && a_col_def != 0)
+                    || matches!(b_st_arc.map(std::sync::Arc::as_ref), Some(StyleColumn::Uniform(_)))
+                    || matches!(a_st_arc.map(std::sync::Arc::as_ref), Some(StyleColumn::Uniform(_)));
+                if any_uniform_or_col_def {
+                    for w in 0..4 {
+                        mask[w] |= range_mask[w];
+                    }
+                } else {
+                    if let Some(StyleColumn::Sparse { rows, .. }) =
+                        b_st_arc.map(std::sync::Arc::as_ref)
+                    {
+                        for w in 0..4 {
+                            mask[w] |= rows[w] & in_b_row_mask[w];
+                        }
+                    }
+                    if let Some(StyleColumn::Sparse { rows, .. }) =
+                        a_st_arc.map(std::sync::Arc::as_ref)
+                    {
+                        for w in 0..4 {
+                            mask[w] |= rows[w];
+                        }
+                    }
+                    for w in 0..4 {
+                        mask[w] |= row_def_diff_mask[w];
+                    }
+                    if !in_b_col && has_horiz_oob_row_def {
+                        for w in 0..4 {
+                            mask[w] |= a_row_def_oob_mask[w];
                         }
                     }
                 }
-                Some(sc @ StyleColumn::Sparse { .. }) => {
-                    for r in r_lo..=r_hi {
-                        let r_off = (r - base) as usize;
-                        let row_def = if has_row_styles {
-                            row_defaults[(r - rect.0) as usize]
-                        } else {
-                            None
-                        };
-                        let st = style_from_page_col(Some(sc), r_off, row_def, col_def);
-                        if st != 0 {
-                            cells[(r - rect.0) as usize * w + ci].1.1 = st;
-                        }
+            }
+
+            for w in 0..4 {
+                mask[w] &= range_mask[w];
+                page_mask[w] |= mask[w];
+            }
+            if mask != [0; 4] {
+                active.push(ActiveDiffCol {
+                    col,
+                    in_b_col,
+                    b_slab: b_slab_arc.map(std::sync::Arc::as_ref),
+                    a_slab: a_slab_arc.map(std::sync::Arc::as_ref),
+                    b_st: b_st_arc.map(std::sync::Arc::as_ref),
+                    a_st: a_st_arc.map(std::sync::Arc::as_ref),
+                    b_col_def,
+                    a_col_def,
+                    mask,
+                });
+            }
+        }
+
+        if page_mask == [0; 4] {
+            continue;
+        }
+        for w in 0..4 {
+            let mut bits = page_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let bit = 1u64 << tz;
+                bits &= bits - 1;
+                let ro = w * 64 + tz;
+                let ro_u32 = ro as u32;
+                let r = base + ro_u32;
+                let in_b_row = b_valid && r >= before.rect.0 && r <= before.rect.2;
+                let b_row_def = if in_b_row && b_has_row_styles {
+                    before.row_styles.get(&r).copied()
+                } else {
+                    None
+                };
+                let a_row_def = if a_has_row_styles {
+                    after_sh.row_styles.get(&r).copied()
+                } else {
+                    None
+                };
+                for ac in &active {
+                    if (ac.mask[w] & bit) == 0 {
+                        continue;
                     }
-                }
-                None => {
-                    if has_row_styles || col_def != 0 {
-                        for r in r_lo..=r_hi {
-                            let row_def = if has_row_styles {
-                                row_defaults[(r - rect.0) as usize]
-                            } else {
-                                None
-                            };
-                            let st = row_def.unwrap_or(col_def);
-                            if st != 0 {
-                                cells[(r - rect.0) as usize * w + ci].1.1 = st;
-                            }
-                        }
+                    let in_b = in_b_row && ac.in_b_col;
+                    let b_st = if in_b {
+                        style_from_page_col(ac.b_st, ro, b_row_def, ac.b_col_def)
+                    } else {
+                        0
+                    };
+                    let a_st = style_from_page_col(ac.a_st, ro, a_row_def, ac.a_col_def);
+                    let b_view = if in_b {
+                        ac.b_slab.and_then(|s| s.get_view(ro_u32))
+                    } else {
+                        None
+                    };
+                    let a_view = ac.a_slab.and_then(|s| s.get_view(ro_u32));
+                    if b_st != a_st || !same_cell_views(b_view, a_view) {
+                        emit(r, ac.col, b_view, b_st, a_view, a_st);
                     }
                 }
             }
         }
     }
-
-    RectCellsSnapshot(RectCellsInner::Dense {
-        rect,
-        width: w,
-        cells,
-    })
 }
 
-/// Fast page-oriented delta builder in exact row-major `(r, c)` order.
-/// Borrows `after_sh` via `CellView` and avoids cloning unchanged cells.
+/// Fast sparse slab-and-bitmask delta builder in exact row-major `(r, c)` order.
+/// Skips unchanged `Arc<ColSlab>` / `Arc<StyleColumn>` and blank-to-blank gaps in O(1),
+/// materializing `Cell` values only for cells that actually changed.
 pub fn build_rect_deltas_fast(
     sheet_idx: usize,
     before: &RectCellsSnapshot,
     after_sh: &Sheet,
     rect: (u32, u32, u32, u32),
 ) -> Vec<crate::undo::CellDelta> {
-    use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
     let mut deltas = Vec::new();
-    if rect.0 > rect.2 || rect.1 > rect.3 {
-        return deltas;
-    }
-    let w = rect.3.saturating_sub(rect.1).saturating_add(1) as usize;
-    let has_row_styles = !after_sh.row_styles.is_empty();
-    let has_col_styles = !after_sh.col_styles.is_empty();
-    let col_defaults: Vec<u16> = if has_col_styles {
-        (rect.1..=rect.3)
-            .map(|c| after_sh.col_styles.get(&c).copied().unwrap_or(0))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let empty_cell = Cell::default();
-    let mut page_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(w);
-    let mut page_styles: Vec<Option<&StyleColumn>> = Vec::with_capacity(w);
-
-    let start_page = rect.0 / PAGE_ROWS;
-    let end_page = rect.2 / PAGE_ROWS;
-    for pi in start_page..=end_page {
-        let base = pi * PAGE_ROWS;
-        let r_lo = rect.0.max(base);
-        let r_hi = rect.2.min(base + PAGE_ROWS - 1);
-        let page = after_sh.cells.page(pi);
-        page_slabs.clear();
-        page_styles.clear();
-        for ci in 0..w {
-            let c = rect.1 + ci as u32;
-            page_slabs.push(page.and_then(|p| p.cols.get(c)).map(std::sync::Arc::as_ref));
-            page_styles.push(after_sh.styles.page_col(pi, c).map(std::sync::Arc::as_ref));
-        }
-        for r in r_lo..=r_hi {
-            let r_off = (r - base) as usize;
-            let r_off_u32 = r_off as u32;
-            let row_def = if has_row_styles {
-                after_sh.row_styles.get(&r).copied()
-            } else {
-                None
-            };
-            for ci in 0..w {
-                let c = rect.1 + ci as u32;
-                let (b_cell, b_st) = match before.get(r, c) {
-                    Some((cell, st)) => (cell, *st),
-                    None => (&empty_cell, 0u16),
-                };
-                let col_def = if has_col_styles { col_defaults[ci] } else { 0 };
-                let a_st = style_from_page_col(page_styles[ci], r_off, row_def, col_def);
-                let a_view = page_slabs[ci].and_then(|slab| slab.get_view(r_off_u32));
-
-                let same_content = match a_view {
-                    None => b_cell.is_blank(),
-                    Some(cv) => {
-                        let af = cv.formula();
-                        if b_cell.formula.is_some() || af.is_some() {
-                            b_cell.formula.as_deref() == af
-                        } else {
-                            let av = cv.value();
-                            b_cell.value.same_stored_value(av.as_ref())
-                        }
-                    }
-                };
-                if !same_content || b_st != a_st {
-                    let a_cell = a_view.map_or_else(Cell::default, |cv| cv.to_cell());
-                    deltas.push(crate::undo::CellDelta {
-                        dynamic: None,
-                        sheet: sheet_idx,
-                        row: r,
-                        col: c,
-                        before: b_cell.clone(),
-                        after: a_cell,
-                        before_style: b_st,
-                        after_style: a_st,
-                    });
-                }
-            }
-        }
-    }
+    for_each_rect_diff(before, after_sh, rect, |r, c, b_view, b_st, a_view, a_st| {
+        let b_cell = b_view.map_or_else(Cell::default, |cv| cv.to_cell());
+        let a_cell = a_view.map_or_else(Cell::default, |cv| cv.to_cell());
+        deltas.push(crate::undo::CellDelta {
+            dynamic: None,
+            sheet: sheet_idx,
+            row: r,
+            col: c,
+            before: b_cell,
+            after: a_cell,
+            before_style: b_st,
+            after_style: a_st,
+        });
+    });
     deltas
+}
+
+/// Sparse coordinate-only diff for solo `!record_undo` refreshes (`RecalcScope::Cells`):
+/// returns the exact same `(sheet_idx, r, c)` list as `build_rect_deltas_fast` without
+/// allocating or cloning any `Cell` / `CellDelta` payloads.
+pub fn build_rect_changed_coords_fast(
+    sheet_idx: usize,
+    before: &RectCellsSnapshot,
+    after_sh: &Sheet,
+    rect: (u32, u32, u32, u32),
+) -> Vec<(usize, u32, u32)> {
+    let mut coords = Vec::new();
+    for_each_rect_diff(before, after_sh, rect, |r, c, _, _, _, _| {
+        coords.push((sheet_idx, r, c));
+    });
+    coords
+}
+
+impl crate::model::Workbook {
+    /// 采用后台预构建的透视表目标工作表与样式表，返回被替换的旧工作表（供调用方后台释放）。
+    pub fn adopt_prepared_pivot_sheet(
+        &mut self,
+        target_sheet: usize,
+        target_after: Sheet,
+        styles_after: StyleTable,
+    ) -> Sheet {
+        self.styles = styles_after;
+        std::mem::replace(&mut self.sheets[target_sheet], target_after)
+    }
+
+    /// 清除旧透视表占用的单元格与样式并写入新透视报表，统一封装目标表与样式表的协同变更。
+    pub fn replace_pivot_report_rect<F>(
+        &mut self,
+        target_sheet: usize,
+        old_rect: (u32, u32, u32, u32),
+        write_fn: F,
+    ) -> (u32, u32, u32, u32)
+    where
+        F: FnOnce(&mut Sheet, &mut StyleTable) -> (u32, u32, u32, u32),
+    {
+        let sh = &mut self.sheets[target_sheet];
+        sh.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
+        sh.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
+        write_fn(&mut self.sheets[target_sheet], &mut self.styles)
+    }
 }
 
 // =========================================================================
@@ -16242,5 +16706,129 @@ mod tests {
             label: "Total".into(),
         };
         assert_eq!(drill_down_row_indices(&sh, &model, &drill_grand), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn sparse_rect_snapshot_and_deltas_match_dense_reference_across_styles_and_boundaries() {
+        let mut sh = Sheet::new("Diff");
+        // Populate across 2 pages (rows 250..=262) with values, formulas, uniform/sparse/row/col styles.
+        sh.set(250, 1, Cell { value: Value::Number(10.0), formula: None });
+        sh.set(252, 2, Cell { value: Value::Text("keep".into()), formula: None });
+        sh.set(255, 3, Cell { value: Value::Number(0.0), formula: Some("=B251*2".into()) });
+        sh.set(258, 1, Cell { value: Value::Bool(true), formula: None });
+        sh.set_style(250, 1, 3);
+        sh.set_style_rect(0, 4, 511, 4, 7); // Uniform style column across pages 0 & 1
+        sh.row_styles.insert(254, 5);
+        sh.col_styles.insert(2, 9);
+
+        let before_rect = (250u32, 1u32, 260u32, 4u32);
+        let snap = capture_rect_cells_fast(&sh, before_rect);
+
+        // Verify `for_each_occupied` matches cell-by-cell ground truth in ascending (r, c) order.
+        let mut ref_occupied = Vec::new();
+        for r in before_rect.0..=before_rect.2 {
+            for c in before_rect.1..=before_rect.3 {
+                let cell = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+                let st = sh.style_of(r, c);
+                if !cell.is_blank() || st != 0 {
+                    ref_occupied.push((r, c, cell, st));
+                }
+            }
+        }
+        let mut got_occupied = Vec::new();
+        snap.for_each_occupied(|r, c, cell, st| got_occupied.push((r, c, cell, st)));
+        assert_eq!(got_occupied, ref_occupied);
+
+        // Mutate: edit cell, clear cell, change uniform style, add cell outside before_rect (full_r > before_rect).
+        let before_sh = sh.clone();
+        sh.set(250, 1, Cell { value: Value::Number(99.0), formula: None });
+        sh.remove(258, 1);
+        sh.set_style(252, 2, 11);
+        sh.set_style_rect(250, 4, 255, 4, 0);
+        sh.set(262, 5, Cell { value: Value::Text("expanded".into()), formula: None });
+        sh.set_style(262, 5, 13);
+
+        let full_r = (249u32, 1u32, 263u32, 5u32); // extends above, below, and right of before_rect
+        let deltas = build_rect_deltas_fast(2, &snap, &sh, full_r);
+        let coords = build_rect_changed_coords_fast(2, &snap, &sh, full_r);
+
+        // Ground truth row-major reference diff matching original `before.get(r, c)` boundary semantics.
+        let mut ref_deltas = Vec::new();
+        for r in full_r.0..=full_r.2 {
+            for c in full_r.1..=full_r.3 {
+                let in_b = r >= before_rect.0
+                    && r <= before_rect.2
+                    && c >= before_rect.1
+                    && c <= before_rect.3;
+                let (b_cell, b_st) = if in_b {
+                    (
+                        before_sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default(),
+                        before_sh.style_of(r, c),
+                    )
+                } else {
+                    (Cell::default(), 0u16)
+                };
+                let a_cell = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+                let a_st = sh.style_of(r, c);
+                let same_content = if b_cell.formula.is_some() || a_cell.formula.is_some() {
+                    b_cell.formula == a_cell.formula
+                } else {
+                    b_cell.value.same_stored_value(&a_cell.value)
+                };
+                if !same_content || b_st != a_st {
+                    ref_deltas.push(crate::undo::CellDelta {
+                        dynamic: None,
+                        sheet: 2,
+                        row: r,
+                        col: c,
+                        before: b_cell,
+                        after: a_cell,
+                        before_style: b_st,
+                        after_style: a_st,
+                    });
+                }
+            }
+        }
+        assert_eq!(deltas.len(), ref_deltas.len());
+        for (got, want) in deltas.iter().zip(ref_deltas.iter()) {
+            assert_eq!(
+                (got.sheet, got.row, got.col, got.before_style, got.after_style),
+                (want.sheet, want.row, want.col, want.before_style, want.after_style)
+            );
+            assert_eq!(got.before, want.before);
+            assert_eq!(got.after, want.after);
+        }
+        let delta_coords: Vec<(usize, u32, u32)> =
+            deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+        assert_eq!(coords, delta_coords);
+    }
+
+    #[test]
+    fn sparse_rect_snapshot_2m_rect_stays_compact_and_skips_unchanged_slabs() {
+        let mut sh = Sheet::new("BigSparse");
+        sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sh.set(25_000, 15, Cell { value: Value::Text("mid".into()), formula: None });
+        sh.set(49_999, 39, Cell { value: Value::Number(42.0), formula: None });
+        sh.set_style(25_000, 15, 4);
+
+        // 50,000 × 40 = 2,000,000 cells (previously allocated a 112 MB dense Vec).
+        let big_rect = (0u32, 0u32, 49_999u32, 39u32);
+        let snap = capture_rect_cells_fast(&sh, big_rect);
+        assert!(
+            snap.approx_heap_bytes() < 16 * 1024,
+            "sparse 2M-cell snapshot should take a few KB, got {} bytes",
+            snap.approx_heap_bytes()
+        );
+        assert!(build_rect_deltas_fast(0, &snap, &sh, big_rect).is_empty());
+
+        // Edit 1 cell out of 2,000,000: must emit exactly 1 delta / 1 coord.
+        sh.set(25_000, 15, Cell { value: Value::Text("updated".into()), formula: None });
+        let deltas = build_rect_deltas_fast(0, &snap, &sh, big_rect);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!((deltas[0].row, deltas[0].col), (25_000, 15));
+        assert_eq!(
+            build_rect_changed_coords_fast(0, &snap, &sh, big_rect),
+            vec![(0, 25_000, 15)]
+        );
     }
 }

@@ -779,6 +779,9 @@ fn parked_refresh_switches_before_completion_and_saves_only_the_original_report(
         label: "refresh".into(),
         record_undo: true,
         before: PivotRefreshBefore::default(),
+        top_undo_id: app.undo.top_undo_id(),
+        doc_rev_len: app.doc.audit.rev.len(),
+        prepared: None,
     };
     let before = app.undo.depth().0;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -839,6 +842,9 @@ fn pivot_refresh_recomputes_stale_background_geometry_and_source_values() {
             label: "refresh".into(),
             record_undo: true,
             before: PivotRefreshBefore::default(),
+            top_undo_id: app.undo.top_undo_id(),
+            doc_rev_len: app.doc.audit.rev.len(),
+            prepared: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         app.pivot_ui.bg_rx = Some(rx);
@@ -2353,6 +2359,9 @@ fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions(
             label: "edit p1 v1".into(),
             record_undo: true,
             before: PivotRefreshBefore::capture(pivots_before_v0, &app.wb.pivots),
+            top_undo_id: app.undo.top_undo_id(),
+            doc_rev_len: app.doc.audit.rev.len(),
+            prepared: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         app.pivot_ui.bg_rx = Some(rx);
