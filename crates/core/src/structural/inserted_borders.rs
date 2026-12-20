@@ -24,6 +24,32 @@ impl InsertedBorders {
         if at == 0 || n == 0 {
             return None;
         }
+        Self::plan_inner(sh, styles, rows, at - 1, at, at, n, limit)
+    }
+
+    /// Column plan for one inserted column at `at`, continuing borders between the
+    /// `left` and `right` neighbors in the current coordinates. When `at == MAX_COLS - 1`
+    /// and the original right neighbor was pushed past the sheet edge (which preflight
+    /// only allows when that column carries no column/cell styles beyond `row_styles`),
+    /// `right` may equal `at` (blank column inheriting `row_styles`).
+    pub(crate) fn plan_between(sh: &Sheet, styles: &StyleTable, left: u32, right: u32, at: u32) -> Option<Self> {
+        if right >= MAX_COLS || !(left < at && (at < right || (at == MAX_COLS - 1 && right == at))) {
+            return None;
+        }
+        Self::plan_inner(sh, styles, false, left, right, at, 1, MAX_ROWS)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_inner(
+        sh: &Sheet,
+        styles: &StyleTable,
+        rows: bool,
+        left: u32,
+        right: u32,
+        at: u32,
+        n: u32,
+        limit: u32,
+    ) -> Option<Self> {
         let (axis, cross) = if rows {
             (&sh.row_styles, &sh.col_styles)
         } else {
@@ -56,27 +82,31 @@ impl InsertedBorders {
             }
             result
         };
-        let first = axis.get(&(at - 1)).copied().unwrap_or(0);
-        let second = axis.get(&at).copied().unwrap_or(0);
+        let first = axis.get(&left).copied().unwrap_or(0);
+        let second = axis.get(&right).copied().unwrap_or(0);
         let axis_edges: Edges = edges(first, second, Some((first, second)));
         let axis_fill = axis_edges.iter().any(|e| !e.is_none());
         let mut cuts = vec![0, limit];
         for span in cross.spans() {
             cuts.extend([span.start, span.end + 1]);
         }
-        let rect = if rows {
-            (at - 1, 0, at, limit - 1)
-        } else {
-            (0, at - 1, limit - 1, at)
-        };
-        sh.styles.visit_rect_style_runs(rect, |col, lo, hi, _| {
-            if rows {
+        if rows {
+            sh.styles.visit_rect_style_runs((left, 0, right, limit - 1), |col, _, _, _| {
                 cuts.extend([col, col + 1]);
-            } else {
+                std::ops::ControlFlow::Continue(())
+            });
+        } else {
+            sh.styles.visit_rect_style_runs((0, left, limit - 1, left), |_, lo, hi, _| {
                 cuts.extend([lo, hi + 1]);
+                std::ops::ControlFlow::Continue(())
+            });
+            if right != left {
+                sh.styles.visit_rect_style_runs((0, right, limit - 1, right), |_, lo, hi, _| {
+                    cuts.extend([lo, hi + 1]);
+                    std::ops::ControlFlow::Continue(())
+                });
             }
-            std::ops::ControlFlow::Continue(())
-        });
+        }
         // A change at x also changes the shared edge of x-1 with x. One extra boundary
         // per run keeps evaluation sparse, including the outermost grid edge.
         let cut_count = cuts.len();
@@ -99,9 +129,9 @@ impl InsertedBorders {
             };
             let neighbors = |x| {
                 if rows {
-                    (sh.style_of(at - 1, x), sh.style_of(at, x))
+                    (sh.style_of(left, x), sh.style_of(right, x))
                 } else {
-                    (sh.style_of(x, at - 1), sh.style_of(x, at))
+                    (sh.style_of(x, left), sh.style_of(x, right))
                 }
             };
             let (a, b) = neighbors(lo);

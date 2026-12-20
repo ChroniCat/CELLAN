@@ -3844,7 +3844,7 @@ impl TxAction {
             applied.skipped = deltas.len();
             return Some(applied);
         }
-        for delta in deltas {
+        for delta in deltas.iter() {
             delta.replay(&mut sheets[delta.sheet], redo, &mut applied.style_changes);
             applied.touched.push((delta.sheet, delta.row, delta.col));
         }
@@ -4763,6 +4763,7 @@ struct CowBatchAction {
     merges: Option<MergeEdit>,
     cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
     dv: Option<move_refs::PastedValidation>,
+    tables: Option<Box<(Vec<crate::table::Table>, Vec<crate::table::Table>)>>,
     notes: Option<NoteUndoEdit>,
     refresh_sizes: Option<(Vec<(String, u32, u32)>, Vec<(String, u32, u32)>)>,
     label: String,
@@ -6020,6 +6021,7 @@ impl CowBatchAction {
                 merges: None,
                 cf: None,
                 dv: None,
+                tables: None,
                 notes,
                 refresh_sizes: None,
                 label,
@@ -6208,6 +6210,8 @@ impl CowBatchAction {
         let cf = (before.cf != after.cf).then(|| (before.cf.clone(), after.cf.clone()));
         let dv = (before.dv != after.dv)
             .then(|| move_refs::PastedValidation::new(after, before.dv.clone()));
+        let tables = (before.tables != after.tables)
+            .then(|| Box::new((before.tables.clone(), after.tables.clone())));
         let mut notes = NoteUndoEdit::between_sheet(sheet_idx, before, after);
         // The visible runs may be equal or absent on both sides (e.g. two
         // different pronunciations). A later edit to them must still prevent
@@ -6240,6 +6244,7 @@ impl CowBatchAction {
             && merges.is_none()
             && cf.is_none()
             && dv.is_none()
+            && tables.is_none()
             && notes.is_none()
             && refresh_sizes.is_none()
         {
@@ -6341,6 +6346,15 @@ impl CowBatchAction {
         } else {
             (before.spilled.capacity() + after.spilled.capacity()) * std::mem::size_of::<CellRef>()
         } + spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>();
+        let tables_bytes = tables.as_ref().map_or(0, |pair| {
+            (pair.0.capacity() + pair.1.capacity()) * std::mem::size_of::<crate::table::Table>()
+                + pair
+                    .0
+                    .iter()
+                    .chain(&pair.1)
+                    .map(estimate_table_bytes)
+                    .sum::<usize>()
+        });
         let payload = forked_cell_bytes
             + dynamic_bytes
             + spilled_bytes
@@ -6354,6 +6368,7 @@ impl CowBatchAction {
             + all_mask.payload_bytes()
             + merges_bytes
             + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
+            + tables_bytes
             + notes_bytes
             + rich_cell_bytes
             + refresh_bytes;
@@ -6391,6 +6406,7 @@ impl CowBatchAction {
                 merges,
                 cf,
                 dv,
+                tables,
                 notes,
                 refresh_sizes,
                 label,
@@ -6903,6 +6919,9 @@ impl CowBatchAction {
             && self.style_only_versions.as_ref().is_none_or(|(before, after)| {
                 &sheet.cells().version == if redo { before } else { after }
             })
+            && self.tables.as_ref().is_none_or(|pair| {
+                &sheet.tables == if redo { &pair.0 } else { &pair.1 }
+            })
             && self.excluded.is_empty()
             && (self.cell_mask.is_empty()
                 || sheet.cells().version == exp_cells.version)
@@ -7025,6 +7044,14 @@ impl CowBatchAction {
             if let Some(dv) = &self.dv {
                 dv.apply(sheet, redo);
             }
+            if let Some(tables) = &self.tables {
+                sheet.tables = if redo { tables.1.clone() } else { tables.0.clone() };
+                sheet.tables_dirty = true;
+                sheet.bump_display_style_revision();
+                if !sheet.loading {
+                    sheet.edited = true;
+                }
+            }
             let meta_sync = if let Some(ref mut note_edit) = self.notes {
                 note_edit.apply_history(sheets, redo, &mut applied.skipped)
             } else {
@@ -7037,7 +7064,7 @@ impl CowBatchAction {
             for k in self.all_mask.iter().take(2_001) {
                 applied.touched.push((self.sheet, k.row, k.col));
             }
-            if !touched_spilled {
+            if !touched_spilled && self.tables.is_none() {
                 applied.recalc_journal = Some((self.sheet, self.cell_mask.clone()));
             }
             applied.style_only = self.cell_mask.is_empty()
@@ -7046,6 +7073,7 @@ impl CowBatchAction {
                 && self.refresh_sizes.is_none()
                 && self.notes.is_none()
                 && self.dv.is_none()
+                && self.tables.is_none()
                 && self.paste_widths.is_none();
             applied.refresh_sizes = self
                 .refresh_sizes
@@ -7710,6 +7738,21 @@ impl CowBatchAction {
         }
         if let Some(dv) = &self.dv {
             dv.apply(sheet, redo);
+        }
+        if let Some(tables) = &self.tables {
+            let (expected, target) = if redo {
+                (&tables.0, &tables.1)
+            } else {
+                (&tables.1, &tables.0)
+            };
+            if sheet.tables == *expected {
+                sheet.tables = target.clone();
+                sheet.tables_dirty = true;
+                sheet.bump_display_style_revision();
+                if !sheet.loading {
+                    sheet.edited = true;
+                }
+            }
         }
         if !self.cell_rich.is_empty() {
             let mut excluded_rich = std::collections::HashSet::new();
@@ -8869,6 +8912,10 @@ impl StructureSnapshot {
         out
     }
 
+    pub(crate) fn names_changed(&self, wb: &Workbook) -> bool {
+        self.names != wb.names
+    }
+
     /// Cell deltas already cover values, formulas and styles. A partial shift
     /// needs structural history only if it also changed other workbook state.
     pub fn cell_shift_changed_metadata(&self, wb: &Workbook) -> bool {
@@ -9867,7 +9914,9 @@ impl UndoStack {
                 }
             }
             crate::tx::TxDelta::SparseShift { deltas, .. } => {
-                deltas.shrink_to_fit();
+                if let Some(v) = std::sync::Arc::get_mut(deltas) {
+                    v.shrink_to_fit();
+                }
             }
             _ => {}
         }
@@ -9909,7 +9958,7 @@ impl UndoStack {
         match delta {
             TxDelta::SparseShift { deltas, .. } => {
                 let mut arcs = ArcHeapCounter::default();
-                for d in deltas {
+                for d in deltas.iter() {
                     arcs.add_cell_pair(&d.before, &d.after);
                 }
                 deltas.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes()
@@ -10062,18 +10111,19 @@ impl UndoStack {
     }
 
     /// One partial shift may span sheets, but it must replay as a single move.
-    pub fn push_cell_shift(&mut self, label: &str, deltas: Vec<CellDelta>, focus: (usize, u32, u32), sheets: &[Sheet]) {
+    pub fn push_cell_shift(&mut self, label: &str, mut deltas: Vec<CellDelta>, focus: (usize, u32, u32), sheets: &[Sheet]) {
         if deltas.is_empty() { return; }
         let mut indices: Vec<_> = deltas.chunk_by(|a, b| a.sheet == b.sheet).map(|group| group[0].sheet).collect();
         indices.push(focus.0);
         indices.sort_unstable();
         indices.dedup();
         let sheet_ids = indices.into_iter().map(|idx| (idx, sheets[idx].identity)).collect();
+        deltas.shrink_to_fit();
         self.push_tx_delta(
             label.to_owned(),
             focus,
             crate::tx::TxDelta::SparseShift {
-                deltas,
+                deltas: std::sync::Arc::new(deltas),
                 sheet_ids,
                 focus_sheet: focus.0,
             },

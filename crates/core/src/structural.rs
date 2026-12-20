@@ -1956,6 +1956,95 @@ impl Sheet {
         self.freeze_dirty = true;
     }
 
+    /// Single-pass equivalent of inserting one column at each sorted original position in
+    /// `shift.insertions`, processed from right to left. Coordinates move once; table column
+    /// names and IDs keep the sequential right-to-left allocation order.
+    fn insert_mapped_cols(&mut self, shift: &MappedShift) {
+        let positions = shift.insertions;
+        let Some(&min_at) = positions.first() else { return };
+        let orphans = self.shift_array_and_hyperlink_ranges(shift);
+        self.remap_cell_axis(false, min_at, |col| shift.map_bounded(col));
+        self.clear_orphan_spill_tails(&orphans);
+        if !self.merges.is_empty() && self.merges.max_col().is_none_or(|mc| mc >= min_at) {
+            self.merges = self
+                .merges
+                .iter()
+                .filter_map(|&(r1, c1, r2, c2)| {
+                    let (nc1, nc2) = shift.map_range_bounded(c1, c2)?;
+                    Some((r1, nc1, r2, nc2))
+                })
+                .collect();
+            self.merges_dirty = true;
+        }
+        self.shift_notes(shift);
+        self.shift_cf(shift);
+        self.shift_dv(shift);
+        self.shift_sparklines(shift);
+        if let Some((fr, fc)) = self.freeze {
+            let added = positions.partition_point(|&at| at < fc) as u32;
+            if added > 0 {
+                self.freeze = Some((fr, fc.saturating_add(added).min(crate::sync::MAX_COLS - 1)));
+            }
+        }
+        self.layout_dirty |= self.cols.remap_indices(|c| shift.map_bounded(c));
+        self.shift_filter(shift);
+        if !self.tables.is_empty() {
+            self.shift_tables_multi_insert(positions);
+        }
+        self.shift_objects_and_page(shift);
+        self.shift_axis_metadata(shift);
+        self.freeze_dirty = true;
+    }
+
+    fn shift_tables_multi_insert(&mut self, positions: &[u32]) {
+        if self.tables.is_empty() || positions.is_empty() {
+            return;
+        }
+        let max_col = crate::sync::MAX_COLS - 1;
+        let mut changed = false;
+        for t in &mut self.tables {
+            let (_, c1, _, c2) = t.range;
+            let before = positions.partition_point(|&p| p <= c1);
+            let after_inside = positions.partition_point(|&p| p <= c2);
+            let inside = &positions[before..after_inside];
+            let total_added = after_inside as u32;
+            if total_added == 0 {
+                continue;
+            }
+            let Some(nc1) = c1.checked_add(before as u32).filter(|&v| v <= max_col) else {
+                continue;
+            };
+            let Some(nc2) = c2.checked_add(total_added).filter(|&v| v <= max_col) else {
+                continue;
+            };
+            if !inside.is_empty() {
+                let old_len = t.columns.len();
+                let mut order: Vec<Option<usize>> = Vec::with_capacity(old_len + inside.len());
+                let mut ins_idx = 0usize;
+                for orig_col_idx in 0..old_len {
+                    let orig_col = c1 + orig_col_idx as u32;
+                    while ins_idx < inside.len() && inside[ins_idx] == orig_col {
+                        order.push(None);
+                        ins_idx += 1;
+                    }
+                    order.push(Some(orig_col_idx));
+                }
+                while ins_idx < inside.len() {
+                    order.push(None);
+                    ins_idx += 1;
+                }
+                t.remap_columns_multi_insert(&order);
+            }
+            t.range.1 = nc1;
+            t.range.3 = nc2;
+            changed = true;
+        }
+        self.sync_table_filter_bounds();
+        if changed {
+            self.tables_dirty = true;
+        }
+    }
+
     pub fn delete_cols(&mut self, at: u32, n: u32) {
         self.delete_cols_inner(at, n, true);
     }
@@ -2183,6 +2272,9 @@ impl Sheet {
         let map_anchor_point = |v: u32| -> u32 {
             if let Some(m) = shift.map_bounded(v) {
                 m
+            } else if !shift.insertions.is_empty() {
+                // Repeated single insertions clamp an anchor at the last index.
+                max_idx
             } else if shift.delete {
                 shift.at.min(max_idx)
             } else {
@@ -3257,6 +3349,92 @@ pub(crate) fn insert_rows_at_positions(wb: &mut crate::model::Workbook, sheet_id
     if inherits {
         let total = last + grouped.len() as u32;
         apply_structural_wb_inner(wb, sheet_idx, &Structural::InsertRows { at: total, n: 1 }, true, inherit_borders);
+    }
+}
+
+/// Insert one column at each sorted original position in one pass. Cells, metadata and
+/// workbook references move once instead of once per position; the result matches
+/// inserting the positions one by one from right to left.
+pub(crate) fn insert_cols_at_positions(wb: &mut crate::model::Workbook, sheet_idx: usize, positions: &[u32], inherit_borders: bool) {
+    let Some(&at) = positions.first() else { return };
+    if positions.len() == 1 {
+        apply_structural_wb_inner(wb, sheet_idx, &Structural::InsertCols { at, n: 1 }, true, inherit_borders);
+        return;
+    }
+    let tx = crate::transform::CoordTransform::from_multi_insert(
+        sheet_idx,
+        crate::refs::Axis::Col,
+        positions.to_vec(),
+    );
+    if tx.preflight(wb).is_err() {
+        return;
+    }
+    let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return };
+    let explicit_rows = sheet
+        .has_in_place_advanced_filter(&wb.styles, wb.date_system)
+        .then(|| sheet.hidden_rows.clone());
+    let shift = (Structural::InsertCols { at, n: 1 }).reference_shift();
+    sheet.insert_mapped_cols(&MappedShift { shift: &shift, insertions: positions });
+    if inherit_borders {
+        let has_any_border = (0..wb.styles.len()).any(|id| {
+            wb.styles
+                .get(id as u16)
+                .border
+                .iter()
+                .any(|b| !b.is_none())
+        });
+        if has_any_border {
+            let row_has_border = sheet.row_styles.spans().iter().any(|sp| {
+                wb.styles
+                    .get(sp.style_id)
+                    .border
+                    .iter()
+                    .any(|b| !b.is_none())
+            });
+            let max_styled_col = if row_has_border {
+                Some(crate::sync::MAX_COLS - 1)
+            } else {
+                let col_max = sheet.col_styles.spans().last().map(|sp| sp.end);
+                let cell_max = sheet.styles.max_coords().map(|(_, c)| c);
+                match (col_max, cell_max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            };
+            if let Some(max_styled_col) = max_styled_col {
+                // Replay each sequential plan in final coordinates, right to left. A run of
+                // duplicate positions reads the original left neighbor and the column inserted
+                // just before it, exactly as one-by-one insertion would.
+                for (i, &q) in positions.iter().enumerate().rev() {
+                    if q == 0 {
+                        continue;
+                    }
+                    let first = positions.partition_point(|&p| p < q) as u32;
+                    let left = q - 1 + first;
+                    if left > max_styled_col {
+                        continue;
+                    }
+                    let target = q + i as u32;
+                    let right = (target + 1).min(crate::sync::MAX_COLS - 1);
+                    if let Some(plan) =
+                        InsertedBorders::plan_between(sheet, &wb.styles, left, right, target)
+                    {
+                        plan.apply(sheet, &mut wb.styles);
+                    }
+                }
+            }
+        }
+    }
+    tx.apply_workbook_references(wb);
+    if let Some(rows) = explicit_rows
+        && rows != wb.sheets[sheet_idx].hidden_rows
+    {
+        let sheet = &mut wb.sheets[sheet_idx];
+        sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(
+            rows.intervals().iter().chain(sheet.hidden_rows.intervals()).copied(),
+        );
+        sheet.filter_dirty = true;
     }
 }
 

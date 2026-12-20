@@ -5780,4 +5780,87 @@ mod track_d_tests {
             .expect_err("CAS conflict inside deleted slice must still reject");
         assert!(cas_err.contains("已由其他成员修改"), "got: {cas_err}");
     }
+
+    #[test]
+    fn f08_shift_cells_preserves_deps_on_sparse_shift_and_recalcs_defined_name_formulas() {
+        let _env = crate::test_env::TestEnv::new("f08-shift-cells-recalc");
+
+        // 1. Large workbook (> 2,000 cells) without defined-name mutation:
+        //    local band CellShift keeps `deps_built == true` and updates formulas accurately.
+        let mut large = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        for r in 0..2_500u32 {
+            large.wb.sheets[0].set(r, 0, num_cell((r + 1) as f64));
+        }
+        large.wb.sheets[0].set(0, 1, formula_cell("=SUM(A1:A5)"));
+        large.wb.sheets[0].set(1, 1, formula_cell("=A3*10"));
+        sheetcore::formula::recalc_all(&mut large.wb);
+        large.doc.calc.deps =
+            std::sync::Arc::new(sheetcore::formula::deps::Deps::build_after_recalc(&large.wb));
+        large.doc.calc.deps_built = true;
+        large.doc.calc.deps_pending = false;
+
+        large.sel = (1, 0);
+        large.sel_end = (1, 0);
+        large.shift_cells(true, false);
+
+        assert!(
+            large.doc.calc.deps_built,
+            "sparse CellShift without defined-name changes must NOT invalidate DepGraph"
+        );
+        assert!(
+            !large.tasks.needs_full,
+            "sparse CellShift must not schedule full background recalc"
+        );
+        if !large.tasks.dirty_recalc_seeds.is_empty() {
+            let seeds: Vec<_> = large.tasks.dirty_recalc_seeds.iter().copied().collect();
+            sheetcore::formula::recalc_dirty(&mut large.wb, &large.doc.calc.deps, &seeds);
+        }
+        assert_eq!(large.wb.sheets[0].formula_of(0, 1), Some("=SUM(A1:A6)"));
+        assert_eq!(large.wb.sheets[0].formula_of(1, 1), Some("=A4*10"));
+        assert_eq!(large.wb.sheets[0].value(0, 1), Value::Number(15.0));
+        assert_eq!(large.wb.sheets[0].value(1, 1), Value::Number(30.0));
+
+        // 2. Workbook with a defined name referencing the shifted band:
+        //    formulas `=SUM(MySum)` and `=ROWS(MySum)` do NOT change text, so deps MUST rebuild
+        //    and both formulas MUST recalculate cleanly.
+        let mut named = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        named.wb.sheets[0].name = "Sheet1".into();
+        named.wb.sheets[0].set(0, 0, num_cell(10.0));
+        named.wb.sheets[0].set(1, 0, num_cell(20.0));
+        named.wb.sheets[0].set(2, 0, num_cell(30.0));
+        named
+            .wb
+            .names
+            .push(("MySum".into(), None, "Sheet1!$A$1:$A$3".into()));
+        named.wb.sheets[0].set(0, 1, formula_cell("=SUM(MySum)"));
+        named.wb.sheets[0].set(1, 1, formula_cell("=ROWS(MySum)"));
+        sheetcore::formula::recalc_all(&mut named.wb);
+        named.doc.calc.deps =
+            std::sync::Arc::new(sheetcore::formula::deps::Deps::build_after_recalc(&named.wb));
+        named.doc.calc.deps_built = true;
+        assert_eq!(named.wb.sheets[0].value(0, 1), Value::Number(60.0));
+        assert_eq!(named.wb.sheets[0].value(1, 1), Value::Number(3.0));
+
+        // Insert a cell at A2 (shift down): MySum becomes Sheet1!$A$1:$A$4; A1=10, A2=empty, A3=20, A4=30.
+        named.sel = (1, 0);
+        named.sel_end = (1, 0);
+        named.shift_cells(true, false);
+        assert_eq!(named.wb.names[0].2, "Sheet1!$A$1:$A$4");
+        assert_eq!(named.wb.sheets[0].value(0, 1), Value::Number(60.0));
+        assert_eq!(
+            named.wb.sheets[0].value(1, 1),
+            Value::Number(4.0),
+            "=ROWS(MySum) must immediately recalculate after MySum expands"
+        );
+
+        // Now write 100 into A4 (the newly expanded tail of MySum) and incrementally recalculate:
+        // `=SUM(MySum)` MUST observe A4 because DepGraph was rebuilt when MySum shifted!
+        named.wb.sheets[0].set(3, 0, num_cell(100.0));
+        named.fast_recalc_cells(&[(0, 3, 0)]);
+        assert_eq!(
+            named.wb.sheets[0].value(0, 1),
+            Value::Number(130.0),
+            "formula referencing shifted defined name must not silently miss recalculation"
+        );
+    }
 }

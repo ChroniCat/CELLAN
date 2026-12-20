@@ -1481,7 +1481,7 @@ pub struct CellRichDelta {
 #[derive(Debug)]
 pub enum TxDelta {
     SparseShift {
-        deltas: Vec<CellDelta>,
+        deltas: Arc<Vec<CellDelta>>,
         sheet_ids: Vec<(usize, u64)>,
         focus_sheet: usize,
     },
@@ -4583,14 +4583,7 @@ impl WorkbookTx {
                         crate::structural::insert_rows_at_positions(wb, sheet_idx, &positions, inherit_borders);
                     }
                     Axis::Col => {
-                        for &at in positions.iter().rev() {
-                            crate::structural::apply_axis_edit(
-                                wb,
-                                sheet_idx,
-                                &Structural::InsertCols { at, n: 1 },
-                                inherit_borders,
-                            );
-                        }
+                        crate::structural::insert_cols_at_positions(wb, sheet_idx, &positions, inherit_borders);
                     }
                 }
                 wb.dirty = true;
@@ -4632,13 +4625,28 @@ impl WorkbookTx {
         // 1. Snapshot metadata only when metadata exists on the workbook.
         let before_meta = crate::undo::snapshot_cell_shift_if_metadata(wb, sheet_idx, &op);
 
-        // 2. Capture O(pages) CoW references to cell/style stores across all sheets
-        //    so exact moved + rewritten CellDeltas are derived for both sparse undo
-        //    and per-sheet revision logging without scanning empty grid space.
-        let before_stores: Vec<(crate::store::Store, crate::store::CellStyles)> = wb
+        // 2. Capture O(pages) CoW references only for stores `op.apply` can actually
+        //    mutate: the target sheet's cells + styles, and foreign sheets whose pages
+        //    may hold cross-sheet formulas. Foreign `CellStyles` are never mutated by
+        //    `CellShift::apply`.
+        let target_name = wb.sheets[sheet_idx].name.as_str();
+        let before_stores: Vec<_> = wb
             .sheets
             .iter()
-            .map(|sh| (sh.cells().clone(), sh.styles.clone()))
+            .enumerate()
+            .map(|(idx, sh)| {
+                let cell_ver = sh.cells().version.clone();
+                let style_ver = sh.styles.version.clone();
+                if idx == sheet_idx {
+                    (Some(sh.cells().clone()), Some(sh.styles.clone()), cell_ver, style_ver)
+                } else {
+                    let same_name = sh.name.eq_ignore_ascii_case(target_name);
+                    let may_rewrite = sh.cells().iter_pages().any(|(_, p)| {
+                        p.may_have_formula && (same_name || p.may_have_qualified_formula)
+                    });
+                    (may_rewrite.then(|| sh.cells().clone()), None, cell_ver, style_ver)
+                }
+            })
             .collect();
 
         // 3. Apply the partial-band cell shift + unified workbook reference rewrite.
@@ -4650,16 +4658,32 @@ impl WorkbookTx {
         // 4. Derive exact sorted CellDeltas across every sheet whose cells/styles changed.
         let mut deltas: Vec<CellDelta> = Vec::new();
         let mut touched_sheets: Vec<usize> = vec![sheet_idx];
-        for (idx, (before_cells, before_styles)) in before_stores.iter().enumerate() {
+        for (idx, (before_cells, before_styles, before_cell_ver, before_style_ver)) in
+            before_stores.iter().enumerate()
+        {
             let after_sheet = &wb.sheets[idx];
-            if before_cells.version == after_sheet.cells().version
-                && before_styles.version == after_sheet.styles.version
-            {
+            let Some(before_cells) = before_cells else {
+                debug_assert_eq!(after_sheet.cells().version, *before_cell_ver);
+                debug_assert_eq!(after_sheet.styles.version, *before_style_ver);
+                continue;
+            };
+            let styles_changed = match before_styles {
+                Some(bs) => bs.version != after_sheet.styles.version,
+                None => {
+                    debug_assert_eq!(after_sheet.styles.version, *before_style_ver);
+                    false
+                }
+            };
+            if before_cells.version == after_sheet.cells().version && !styles_changed {
                 continue;
             }
             let mut touched = CellJournal::default();
-            before_cells.diff_into_journal(after_sheet.cells(), &mut touched);
-            before_styles.diff_into_journal(&after_sheet.styles, &mut touched);
+            if before_cells.version != after_sheet.cells().version {
+                before_cells.diff_into_journal(after_sheet.cells(), &mut touched);
+            }
+            if let Some(bs) = before_styles.as_ref().filter(|_| styles_changed) {
+                bs.diff_into_journal(&after_sheet.styles, &mut touched);
+            }
             if touched.is_empty() {
                 continue;
             }
@@ -4676,15 +4700,18 @@ impl WorkbookTx {
                     .get(r, c)
                     .map(|cell| cell.into_owned())
                     .unwrap_or_default();
-                // Partial cell shifts never mutate row_styles/col_styles.
-                let before_style = crate::undo::effective_snapshot_style(
-                    before_styles,
-                    &after_sheet.row_styles,
-                    &after_sheet.col_styles,
-                    r,
-                    c,
-                );
+                // Partial cell shifts never mutate row_styles/col_styles or foreign styles.
                 let after_style = after_sheet.style_of(r, c);
+                let before_style = match before_styles {
+                    Some(bs) => crate::undo::effective_snapshot_style(
+                        bs,
+                        &after_sheet.row_styles,
+                        &after_sheet.col_styles,
+                        r,
+                        c,
+                    ),
+                    None => after_style,
+                };
                 if crate::undo::undo_values_eq(&before.value, &after.value)
                     && before.formula == after.formula
                     && before_style == after_style
@@ -4723,12 +4750,33 @@ impl WorkbookTx {
             ..TxCollabSync::default()
         };
 
+        const MAX_INCREMENTAL_SHIFT_RECALC_KEYS: usize = 500_000;
+        let cell_shift_recalc_scope =
+            |deltas: &[CellDelta], force_full: bool| -> (RecalcScope, bool) {
+                if force_full || deltas.len() > MAX_INCREMENTAL_SHIFT_RECALC_KEYS {
+                    return (RecalcScope::Full, true);
+                }
+                if deltas.is_empty() {
+                    return (RecalcScope::None, false);
+                }
+                let mut keys: Vec<(usize, u32, u32)> =
+                    deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                (RecalcScope::Cells(keys), false)
+            };
+
         if let Some(before) = before_meta.filter(|s| s.cell_shift_changed_metadata(wb)) {
+            let (recalc, invalidate_deps) = cell_shift_recalc_scope(
+                &deltas,
+                wb.precision_as_displayed || before.names_changed(wb),
+            );
             touched_sheets.extend(before.foreign_sheets());
             touched_sheets.sort_unstable();
             touched_sheets.dedup();
             let after = before.capture_after(wb);
             let history = StructureHistory::record(before, after);
+            deltas.shrink_to_fit();
             Ok(TxCommit {
                 label,
                 focus,
@@ -4736,8 +4784,8 @@ impl WorkbookTx {
                 changes,
                 collab_sync,
                 effects: TxEffects {
-                    recalc: RecalcScope::Full,
-                    invalidate_deps: true,
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     coord_changed: true,
                     structural: true,
@@ -4750,6 +4798,8 @@ impl WorkbookTx {
                 by_site: 0,
             })
         } else {
+            let (recalc, invalidate_deps) =
+                cell_shift_recalc_scope(&deltas, wb.precision_as_displayed);
             touched_sheets.sort_unstable();
             touched_sheets.dedup();
             let mut id_indices: Vec<usize> = deltas
@@ -4763,24 +4813,26 @@ impl WorkbookTx {
                 .into_iter()
                 .map(|idx| (idx, wb.sheets[idx].identity))
                 .collect();
+            deltas.shrink_to_fit();
+            let deltas = Arc::new(deltas);
             Ok(TxCommit {
                 label,
                 focus,
                 delta: TxDelta::SparseShift {
-                    deltas: deltas.clone(),
+                    deltas: Arc::clone(&deltas),
                     sheet_ids,
                     focus_sheet: sheet_idx,
                 },
                 changes,
                 collab_sync,
                 effects: TxEffects {
-                    recalc: RecalcScope::Full,
-                    invalidate_deps: true,
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     coord_changed: true,
                     structural: false,
                     detached_sources,
-                    revision_deltas: Arc::new(deltas),
+                    revision_deltas: deltas,
                     touched_sheets,
                     new_focus: None,
                 },
