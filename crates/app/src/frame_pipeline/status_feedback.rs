@@ -341,21 +341,12 @@ impl FilterLabels {
                 if allowed.is_empty() {
                     continue;
                 }
-                // Match the dropdown's key/label conversion. Include choices currently
-                // hidden by a different column, since they are still part of the rule.
-                let (choices, _) = sheetcore::sort_filter::cascading_column_choices_with_counts_and_hidden(
-                    sh, *range, col, styles, self.dates, None,
+                // Match the dropdown's key/label conversion (preserving already-formatted keys
+                // while still formatting legacy/raw keys against column styles). Include choices
+                // currently hidden by a different column, since they are still part of the rule.
+                let selected = sheetcore::sort_filter::resolve_filter_allow_display_labels(
+                    sh, *range, col, styles, self.dates, allowed,
                 );
-                let mut labels: std::collections::HashMap<_, _> = choices
-                    .into_iter()
-                    .filter(|(key, label, _)| allowed.contains(key) && !label.is_empty() && key != label)
-                    .map(|(key, label, _)| (key, label))
-                    .collect();
-                let mut selected: Vec<_> = allowed
-                    .iter()
-                    .map(|key| labels.remove(key).unwrap_or_else(|| key.clone()))
-                    .collect();
-                selected.sort_unstable();
                 output.insert((*range, col), selected);
             }
         }

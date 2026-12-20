@@ -5517,6 +5517,373 @@ impl<'a> StyledChoiceAcc<'a> {
         out.retain(|(_, _, count)| *count != 0);
         Some((out, any_nonempty && all_numeric))
     }
+
+    fn resolve_allowed_labels(
+        mut self,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+        allowed: &HashSet<String>,
+    ) -> Vec<String> {
+        for ((_, eff_sid), (s_ref, cnt)) in self.ptr_styled {
+            self.text_styled
+                .entry((s_ref, eff_sid))
+                .and_modify(|c| *c = c.saturating_add(cnt))
+                .or_insert(cnt);
+        }
+
+        let mut exact_formatted: HashSet<String> = HashSet::new();
+        let mut raw_to_formatted: HashMap<String, String> = HashMap::new();
+
+        let mut record_pair = |raw: &str, disp: String| {
+            if disp.is_empty() {
+                return;
+            }
+            if allowed.contains(&disp) {
+                exact_formatted.insert(disp);
+            } else if raw != disp && allowed.contains(raw) {
+                raw_to_formatted
+                    .entry(raw.to_owned())
+                    .and_modify(|cur| {
+                        if disp < *cur {
+                            *cur = disp.clone();
+                        }
+                    })
+                    .or_insert(disp);
+            }
+        };
+
+        for ((_, eff_sid), (n, _)) in self.num_styled {
+            let raw = crate::model::format_number(n);
+            let disp = if eff_sid == 0 {
+                raw.clone()
+            } else {
+                crate::style::format_value_in(sys, &Value::Number(n), &styles.get(eff_sid).format)
+            };
+            record_pair(&raw, disp);
+        }
+        for ((s_ref, eff_sid), _) in self.text_styled {
+            let disp = if eff_sid == 0 {
+                s_ref.to_owned()
+            } else {
+                crate::style::format_value_in(
+                    sys,
+                    &Value::Text(s_ref.into()),
+                    &styles.get(eff_sid).format,
+                )
+            };
+            record_pair(s_ref, disp);
+        }
+        for (raw_str, val, eff_sid, _) in self.special_styled {
+            let disp = if eff_sid == 0 {
+                raw_str.to_owned()
+            } else {
+                crate::style::format_value_in(sys, &val, &styles.get(eff_sid).format)
+            };
+            record_pair(raw_str, disp);
+        }
+
+        let mut selected: Vec<String> = allowed
+            .iter()
+            .map(|key| {
+                if exact_formatted.contains(key) {
+                    key.clone()
+                } else {
+                    raw_to_formatted
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| key.clone())
+                }
+            })
+            .collect();
+        selected.sort_unstable();
+        selected
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_styled_choices_for_intervals<'a>(
+    sheet: &'a Sheet,
+    col: u32,
+    p_lo: u32,
+    vis_intervals: &[(u32, u32)],
+    merges: &ColMergeIndex,
+    col_slabs: &[Option<&'a crate::store::ColSlab>],
+    styles: &crate::style::StyleTable,
+    est_text: usize,
+) -> StyledChoiceAcc<'a> {
+    let mut acc = StyledChoiceAcc::new(styles.len(), est_text);
+    if merges.is_empty() {
+        let has_row_styles = !sheet.row_styles.is_empty();
+        let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+        for &(va, vb) in vis_intervals {
+            let vp_lo = va / crate::store::PAGE_ROWS;
+            let vp_hi = vb / crate::store::PAGE_ROWS;
+            for pi in vp_lo..=vp_hi {
+                let base = pi * crate::store::PAGE_ROWS;
+                let lo = va.saturating_sub(base) as usize;
+                let hi = (vb - base).min(crate::store::PAGE_ROWS - 1) as usize;
+                let span_rows = (hi - lo + 1) as u32;
+                let Some(slab) = col_slabs[(pi - p_lo) as usize] else {
+                    acc.empty_count = acc.empty_count.saturating_add(span_rows);
+                    continue;
+                };
+                let end = (hi + 1).min(slab.len());
+                if lo >= end {
+                    acc.empty_count = acc.empty_count.saturating_add(span_rows);
+                    continue;
+                }
+                acc.empty_count = acc.empty_count.saturating_add((hi + 1 - end) as u32);
+
+                let sc = sheet.styles.page_col(pi, col);
+                let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                    Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                    None if !has_row_styles => Some(col_fb),
+                    _ => None,
+                };
+                let row_sid = |r_off: usize| -> u16 {
+                    if let Some(sid) = uniform_sid {
+                        return sid;
+                    }
+                    sc.and_then(|c| c.get(r_off as u32).copied())
+                        .or_else(|| {
+                            has_row_styles
+                                .then(|| sheet.row_styles.get(&(base + r_off as u32)).copied())
+                                .flatten()
+                        })
+                        .unwrap_or(col_fb)
+                };
+
+                let hi_idx = end - 1;
+                let start_w = lo / 64;
+                let end_w = hi_idx / 64;
+                let span_present_cap = (end - lo) as u32;
+
+                match slab {
+                    crate::store::ColSlab::Numbers(ns) => {
+                        let mut present_cnt = 0u32;
+                        for w in start_w..=end_w {
+                            let mut bits = ns.present[w];
+                            if w == start_w {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == end_w && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            present_cnt = present_cnt.saturating_add(bits.count_ones());
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                acc.record_num(ns.get_present(r_off), row_sid(r_off), 1, styles);
+                            }
+                        }
+                        acc.empty_count = acc
+                            .empty_count
+                            .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        if let Some((codes, dict)) = vs.dict_text() {
+                            if let Some(sid) = uniform_sid {
+                                let mut code_counts =
+                                    [0u32; crate::store::DICT_TEXT_TABLE_LEN];
+                                for &code in &codes[lo..end] {
+                                    code_counts[code as usize] += 1;
+                                }
+                                acc.empty_count = acc.empty_count.saturating_add(code_counts[0]);
+                                for (code, &cnt) in
+                                    code_counts.iter().enumerate().take(dict.len()).skip(1)
+                                {
+                                    if cnt > 0 {
+                                        acc.record_val(&dict[code], sid, cnt, styles);
+                                    }
+                                }
+                            } else {
+                                for r_off in lo..end {
+                                    let code = codes[r_off] as usize;
+                                    if code == 0 {
+                                        acc.empty_count = acc.empty_count.saturating_add(1);
+                                    } else {
+                                        acc.record_val(&dict[code], row_sid(r_off), 1, styles);
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut present_cnt = 0u32;
+                            for w in start_w..=end_w {
+                                let mut bits = vs.present[w];
+                                if w == start_w {
+                                    bits &= !0u64 << (lo % 64);
+                                }
+                                if w == end_w && (hi_idx % 64) < 63 {
+                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                }
+                                present_cnt = present_cnt.saturating_add(bits.count_ones());
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    match vs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n)) => {
+                                            acc.record_num(n, row_sid(r_off), 1, styles);
+                                        }
+                                        Some(crate::store::CellView::Value(v)) => {
+                                            acc.record_val(v, row_sid(r_off), 1, styles);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            acc.empty_count = acc
+                                .empty_count
+                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                        }
+                    }
+                    crate::store::ColSlab::Mixed(cs) => {
+                        let pm = cs.row_mask();
+                        let mut present_cnt = 0u32;
+                        for w in start_w..=end_w {
+                            let mut bits = pm[w];
+                            if w == start_w {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == end_w && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            present_cnt = present_cnt.saturating_add(bits.count_ones());
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                match cs.get_view(r_off) {
+                                    Some(crate::store::CellView::Number(n))
+                                    | Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Number(n),
+                                        ..
+                                    }) => {
+                                        acc.record_num(n, row_sid(r_off), 1, styles);
+                                    }
+                                    Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Empty,
+                                        ..
+                                    }) => {
+                                        acc.empty_count = acc.empty_count.saturating_add(1);
+                                    }
+                                    Some(crate::store::CellView::Value(v))
+                                    | Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Value(v),
+                                        ..
+                                    }) => {
+                                        acc.record_val(v, row_sid(r_off), 1, styles);
+                                    }
+                                    Some(crate::store::CellView::Cell(c)) => {
+                                        acc.record_val(&c.value, row_sid(r_off), 1, styles);
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        acc.empty_count = acc
+                            .empty_count
+                            .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                    }
+                }
+            }
+        }
+    } else {
+        for &(va, vb) in vis_intervals {
+            for r in va..=vb {
+                let (eff_r, eff_c) = merges.resolve(r, col);
+                let sid = sheet.style_of(eff_r, eff_c);
+                match sheet.get_view(eff_r, eff_c) {
+                    None
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Empty,
+                        ..
+                    }) => acc.empty_count = acc.empty_count.saturating_add(1),
+                    Some(crate::store::CellView::Number(n))
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Number(n),
+                        ..
+                    }) => {
+                        acc.record_num(n, sid, 1, styles);
+                    }
+                    Some(crate::store::CellView::Value(v))
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Value(v),
+                        ..
+                    }) => {
+                        acc.record_val(v, sid, 1, styles);
+                    }
+                    Some(crate::store::CellView::Cell(c)) => {
+                        acc.record_val(&c.value, sid, 1, styles);
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Resolve display labels for active `Filter::allows` entries on column `col` of `range`.
+///
+/// Preserves formatted display keys (e.g. `"12.5%"`, `"1.00"`) verbatim while formatting
+/// legacy/raw allow keys (e.g. `"0.125"` on a `0.0%` column or `"1"` on a date column) using
+/// the column's effective number/date styles and workbook date system.
+pub fn resolve_filter_allow_display_labels(
+    sheet: &Sheet,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    allowed: &HashSet<String>,
+) -> Vec<String> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let (r1, _, r2_raw, _) = range;
+    let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+    if r1 >= r2 || styles.len() <= 1 {
+        let mut selected: Vec<String> = allowed.iter().cloned().collect();
+        selected.sort_unstable();
+        return selected;
+    }
+    let first = r1 + 1;
+    let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
+    let p_lo = first / crate::store::PAGE_ROWS;
+    let p_hi = r2 / crate::store::PAGE_ROWS;
+    let has_styled = col_has_non_general_style(sheet, col, p_lo, p_hi, styles)
+        || merges.spans().iter().any(|&(mr1, _, mc1)| {
+            !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
+        });
+    if !has_styled {
+        let mut selected: Vec<String> = allowed.iter().cloned().collect();
+        selected.sort_unstable();
+        return selected;
+    }
+    let col_slabs = if merges.is_empty() {
+        sheet.cells().col_page_slices(col, p_lo, p_hi)
+    } else {
+        Vec::new()
+    };
+    let est_text = match col_slabs.first().copied().flatten() {
+        Some(crate::store::ColSlab::Values(vs))
+            if !vs.is_dict_text() && vs.occupied_count() > 128 =>
+        {
+            (col_slabs.len() * 256).min(131_072)
+        }
+        _ => (col_slabs.len() * 64).min(4096),
+    };
+    let acc = collect_styled_choices_for_intervals(
+        sheet,
+        col,
+        p_lo,
+        &[(first, r2)],
+        &merges,
+        &col_slabs,
+        styles,
+        est_text,
+    );
+    acc.resolve_allowed_labels(styles, sys, allowed)
 }
 
 /// 在已预计算 `other_hidden`（其他列筛选隐藏行）的前提下收集级联候选项及每项计数。
@@ -5579,216 +5946,16 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                 !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
             }));
     if has_styled {
-        let mut acc = StyledChoiceAcc::new(styles.len(), est_text);
-        if merges.is_empty() {
-            let has_row_styles = !sheet.row_styles.is_empty();
-            let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
-            for &(va, vb) in &vis_intervals {
-                let vp_lo = va / crate::store::PAGE_ROWS;
-                let vp_hi = vb / crate::store::PAGE_ROWS;
-                for pi in vp_lo..=vp_hi {
-                    let base = pi * crate::store::PAGE_ROWS;
-                    let lo = va.saturating_sub(base) as usize;
-                    let hi = (vb - base).min(crate::store::PAGE_ROWS - 1) as usize;
-                    let span_rows = (hi - lo + 1) as u32;
-                    let Some(slab) = col_slabs[(pi - p_lo) as usize] else {
-                        acc.empty_count = acc.empty_count.saturating_add(span_rows);
-                        continue;
-                    };
-                    let end = (hi + 1).min(slab.len());
-                    if lo >= end {
-                        acc.empty_count = acc.empty_count.saturating_add(span_rows);
-                        continue;
-                    }
-                    acc.empty_count = acc.empty_count.saturating_add((hi + 1 - end) as u32);
-
-                    let sc = sheet.styles.page_col(pi, col);
-                    let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
-                        Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
-                        None if !has_row_styles => Some(col_fb),
-                        _ => None,
-                    };
-                    let row_sid = |r_off: usize| -> u16 {
-                        if let Some(sid) = uniform_sid {
-                            return sid;
-                        }
-                        sc.and_then(|c| c.get(r_off as u32).copied())
-                            .or_else(|| {
-                                has_row_styles
-                                    .then(|| sheet.row_styles.get(&(base + r_off as u32)).copied())
-                                    .flatten()
-                            })
-                            .unwrap_or(col_fb)
-                    };
-
-                    let hi_idx = end - 1;
-                    let start_w = lo / 64;
-                    let end_w = hi_idx / 64;
-                    let span_present_cap = (end - lo) as u32;
-
-                    match slab {
-                        crate::store::ColSlab::Numbers(ns) => {
-                            let mut present_cnt = 0u32;
-                            for w in start_w..=end_w {
-                                let mut bits = ns.present[w];
-                                if w == start_w {
-                                    bits &= !0u64 << (lo % 64);
-                                }
-                                if w == end_w && (hi_idx % 64) < 63 {
-                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                                }
-                                present_cnt = present_cnt.saturating_add(bits.count_ones());
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let r_off = w * 64 + tz;
-                                    acc.record_num(ns.get_present(r_off), row_sid(r_off), 1, styles);
-                                }
-                            }
-                            acc.empty_count = acc
-                                .empty_count
-                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
-                        }
-                        crate::store::ColSlab::Values(vs) => {
-                            if let Some((codes, dict)) = vs.dict_text() {
-                                if let Some(sid) = uniform_sid {
-                                    let mut code_counts =
-                                        [0u32; crate::store::DICT_TEXT_TABLE_LEN];
-                                    for &code in &codes[lo..end] {
-                                        code_counts[code as usize] += 1;
-                                    }
-                                    acc.empty_count = acc.empty_count.saturating_add(code_counts[0]);
-                                    for (code, &cnt) in
-                                        code_counts.iter().enumerate().take(dict.len()).skip(1)
-                                    {
-                                        if cnt > 0 {
-                                            acc.record_val(&dict[code], sid, cnt, styles);
-                                        }
-                                    }
-                                } else {
-                                    for r_off in lo..end {
-                                        let code = codes[r_off] as usize;
-                                        if code == 0 {
-                                            acc.empty_count = acc.empty_count.saturating_add(1);
-                                        } else {
-                                            acc.record_val(&dict[code], row_sid(r_off), 1, styles);
-                                        }
-                                    }
-                                }
-                            } else {
-                                let mut present_cnt = 0u32;
-                                for w in start_w..=end_w {
-                                    let mut bits = vs.present[w];
-                                    if w == start_w {
-                                        bits &= !0u64 << (lo % 64);
-                                    }
-                                    if w == end_w && (hi_idx % 64) < 63 {
-                                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                                    }
-                                    present_cnt = present_cnt.saturating_add(bits.count_ones());
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        let r_off = w * 64 + tz;
-                                        match vs.get_view(r_off) {
-                                            Some(crate::store::CellView::Number(n)) => {
-                                                acc.record_num(n, row_sid(r_off), 1, styles);
-                                            }
-                                            Some(crate::store::CellView::Value(v)) => {
-                                                acc.record_val(v, row_sid(r_off), 1, styles);
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                acc.empty_count = acc
-                                    .empty_count
-                                    .saturating_add(span_present_cap.saturating_sub(present_cnt));
-                            }
-                        }
-                        crate::store::ColSlab::Mixed(cs) => {
-                            let pm = cs.row_mask();
-                            let mut present_cnt = 0u32;
-                            for w in start_w..=end_w {
-                                let mut bits = pm[w];
-                                if w == start_w {
-                                    bits &= !0u64 << (lo % 64);
-                                }
-                                if w == end_w && (hi_idx % 64) < 63 {
-                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                                }
-                                present_cnt = present_cnt.saturating_add(bits.count_ones());
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let r_off = w * 64 + tz;
-                                    match cs.get_view(r_off) {
-                                        Some(crate::store::CellView::Number(n))
-                                        | Some(crate::store::CellView::Shared {
-                                            value: crate::store::SharedCellValue::Number(n),
-                                            ..
-                                        }) => {
-                                            acc.record_num(n, row_sid(r_off), 1, styles);
-                                        }
-                                        Some(crate::store::CellView::Shared {
-                                            value: crate::store::SharedCellValue::Empty,
-                                            ..
-                                        }) => {
-                                            acc.empty_count = acc.empty_count.saturating_add(1);
-                                        }
-                                        Some(crate::store::CellView::Value(v))
-                                        | Some(crate::store::CellView::Shared {
-                                            value: crate::store::SharedCellValue::Value(v),
-                                            ..
-                                        }) => {
-                                            acc.record_val(v, row_sid(r_off), 1, styles);
-                                        }
-                                        Some(crate::store::CellView::Cell(c)) => {
-                                            acc.record_val(&c.value, row_sid(r_off), 1, styles);
-                                        }
-                                        None => {}
-                                    }
-                                }
-                            }
-                            acc.empty_count = acc
-                                .empty_count
-                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
-                        }
-                    }
-                }
-            }
-        } else {
-            for &(va, vb) in &vis_intervals {
-                for r in va..=vb {
-                    let (eff_r, eff_c) = merges.resolve(r, col);
-                    let sid = sheet.style_of(eff_r, eff_c);
-                    match sheet.get_view(eff_r, eff_c) {
-                        None
-                        | Some(crate::store::CellView::Shared {
-                            value: crate::store::SharedCellValue::Empty,
-                            ..
-                        }) => acc.empty_count = acc.empty_count.saturating_add(1),
-                        Some(crate::store::CellView::Number(n))
-                        | Some(crate::store::CellView::Shared {
-                            value: crate::store::SharedCellValue::Number(n),
-                            ..
-                        }) => {
-                            acc.record_num(n, sid, 1, styles);
-                        }
-                        Some(crate::store::CellView::Value(v))
-                        | Some(crate::store::CellView::Shared {
-                            value: crate::store::SharedCellValue::Value(v),
-                            ..
-                        }) => {
-                            acc.record_val(v, sid, 1, styles);
-                        }
-                        Some(crate::store::CellView::Cell(c)) => {
-                            acc.record_val(&c.value, sid, 1, styles);
-                        }
-                    }
-                }
-            }
-        }
+        let acc = collect_styled_choices_for_intervals(
+            sheet,
+            col,
+            p_lo,
+            &vis_intervals,
+            &merges,
+            &col_slabs,
+            styles,
+            est_text,
+        );
         return acc.finish(styles, sys, || true).unwrap();
     }
     let mut text_counts: FxHashMap<&str, TextAcc> =
