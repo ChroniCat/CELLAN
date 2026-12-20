@@ -175,6 +175,8 @@ impl Drop for TestEnv {
             unsafe { std::env::remove_var(&key) };
         }
         bump_env_gen();
+        // Wait for any queued background watermark writes targeting this test profile before removal.
+        crate::audit_store::flush_background_watermarks();
         // 只删自己建的目录：必须是 base 的子路径，且不等于 base 本身。
         if self.root.starts_with(&self.base) && self.root != self.base {
             let _ = std::fs::remove_dir_all(&self.root);

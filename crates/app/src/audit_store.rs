@@ -262,9 +262,74 @@ struct WatermarkStore {
     by_path_hash: HashMap<String, PathWatermark>,
 }
 
+struct WatermarkStoreCacheEntry {
+    path: PathBuf,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    store: std::sync::Arc<WatermarkStore>,
+}
+
+/// In-memory copy of `audit_watermarks.json`, validated against the file's path, mtime and
+/// length on every load (one `metadata` call instead of a read and JSON parse). Any external
+/// rewrite changes the stamp and forces a reparse, so rollback checks still see the file.
+/// Lock order: always `AUDIT_STORE_IO_LOCK` first, then `WATERMARK_STORE_CACHE`.
+static WATERMARK_STORE_CACHE: std::sync::Mutex<Option<WatermarkStoreCacheEntry>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static WATERMARK_DISK_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl WatermarkStore {
+    /// Callers must hold `AUDIT_STORE_IO_LOCK`.
     fn load() -> Self {
-        let path = audit_path(WATERMARKS_FILE);
+        Self::load_at(&audit_path(WATERMARKS_FILE))
+    }
+
+    /// Callers must hold `AUDIT_STORE_IO_LOCK`.
+    fn load_at(path: &Path) -> Self {
+        (*Self::load_arc_under_io_lock(path)).clone()
+    }
+
+    /// Read-only cached lookup: validates file mtime/len and returns a shared `Arc` without
+    /// acquiring `AUDIT_STORE_IO_LOCK` or cloning the maps on cache hit.
+    fn load_cached_arc(path: &Path) -> std::sync::Arc<Self> {
+        let stamp = trust_file_stamp(path);
+        {
+            let guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.path == path
+                && entry.stamp == stamp
+            {
+                return std::sync::Arc::clone(&entry.store);
+            }
+        }
+        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_arc_under_io_lock(path)
+    }
+
+    /// Callers must hold `AUDIT_STORE_IO_LOCK`.
+    fn load_arc_under_io_lock(path: &Path) -> std::sync::Arc<Self> {
+        let stamp = trust_file_stamp(path);
+        {
+            let guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.path == path
+                && entry.stamp == stamp
+            {
+                return std::sync::Arc::clone(&entry.store);
+            }
+        }
+        let store = std::sync::Arc::new(Self::parse_from_disk(path));
+        let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(WatermarkStoreCacheEntry {
+            path: path.to_path_buf(),
+            stamp,
+            store: std::sync::Arc::clone(&store),
+        });
+        store
+    }
+
+    fn parse_from_disk(path: &Path) -> Self {
+        #[cfg(test)]
+        WATERMARK_DISK_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
@@ -290,6 +355,10 @@ impl WatermarkStore {
     }
 
     fn save(&mut self) {
+        self.save_at(&audit_path(WATERMARKS_FILE));
+    }
+
+    fn save_at(&mut self, path: &Path) {
         // LRU 裁剪，保证本地配置目录也有严格上界
         if self.by_doc_id.len() > MAX_WATERMARK_DOCS {
             let mut items: Vec<(String, u64)> = self
@@ -327,9 +396,17 @@ impl WatermarkStore {
             "by_doc_id": by_doc_id,
             "by_path_hash": by_path_hash,
         });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
-            let _ = write_atomic(&audit_path(WATERMARKS_FILE), &bytes);
-        }
+        let written = serde_json::to_vec_pretty(&val)
+            .ok()
+            .is_some_and(|bytes| write_atomic(path, &bytes).is_ok());
+        let stamp = trust_file_stamp(path);
+        let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        // Only cache what is actually on disk; a failed write must not hide the file's state.
+        *guard = written.then(|| WatermarkStoreCacheEntry {
+            path: path.to_path_buf(),
+            stamp,
+            store: std::sync::Arc::new(self.clone()),
+        });
     }
 }
 
@@ -360,16 +437,89 @@ pub fn has_path_watermark(path: Option<&Path>) -> bool {
         return false;
     }
     let path_hash = normalized_path_hash(path);
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = WatermarkStore::load();
+    let store = WatermarkStore::load_cached_arc(&wm_path);
     store.by_path_hash.contains_key(&path_hash)
 }
 
 /// 推进本机防回滚水印（仅在保存成功或通过验签的正常打开/协作同步时调用）
 pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
+    record_verified_watermark_at(&audit_path(WATERMARKS_FILE), path, log);
+}
+
+struct WatermarkJob {
+    store_path: PathBuf,
+    doc_path: PathBuf,
+    log: std::sync::Arc<AuditLog>,
+}
+
+enum WatermarkWork {
+    Record(WatermarkJob),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static WATERMARK_WORKER: std::sync::OnceLock<
+    Option<std::sync::Mutex<std::sync::mpsc::Sender<WatermarkWork>>>,
+> = std::sync::OnceLock::new();
+
+fn watermark_worker() -> Option<std::sync::mpsc::Sender<WatermarkWork>> {
+    WATERMARK_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<WatermarkWork>();
+            std::thread::Builder::new()
+                .name("cellan-audit-watermark".into())
+                .spawn(move || {
+                    for work in rx {
+                        match work {
+                            WatermarkWork::Record(job) => record_verified_watermark_at(
+                                &job.store_path,
+                                Some(&job.doc_path),
+                                &job.log,
+                            ),
+                            WatermarkWork::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| std::sync::Mutex::new(tx))
+        })
+        .as_ref()
+        .map(|tx| tx.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Advances the rollback watermark off the UI thread. The store location is resolved here, so
+/// the write lands in the same profile directory as a synchronous call. Jobs run in FIFO order
+/// on one worker; the watermark update itself is monotonic, so a delayed write never lowers it.
+pub fn record_verified_watermark_in_background(path: PathBuf, log: std::sync::Arc<AuditLog>) {
+    let job = WatermarkJob { store_path: audit_path(WATERMARKS_FILE), doc_path: path, log };
+    let job = match watermark_worker() {
+        Some(tx) => match tx.send(WatermarkWork::Record(job)) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(WatermarkWork::Record(job))) => job,
+            Err(_) => return,
+        },
+        None => job,
+    };
+    record_verified_watermark_at(&job.store_path, Some(&job.doc_path), &job.log);
+}
+
+/// Waits until every watermark write queued before this call has finished.
+pub fn flush_background_watermarks() {
+    let Some(Some(tx)) = WATERMARK_WORKER.get() else {
+        return;
+    };
+    let tx = tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if tx.send(WatermarkWork::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv();
+    }
+}
+
+fn record_verified_watermark_at(store_path: &Path, path: Option<&Path>, log: &AuditLog) {
     let path_hash = path.map(normalized_path_hash).unwrap_or_default();
     let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = WatermarkStore::load();
+    let mut store = WatermarkStore::load_at(store_path);
     let seq = log.head_seq();
     let head_hash = log.head_hash().to_string();
     let now_ms = sheetcore::revision::now_ms();
@@ -425,7 +575,7 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
             );
         }
     }
-    store.save();
+    store.save_at(store_path);
 }
 
 // ---------------------------------------------------------------------------
@@ -669,8 +819,7 @@ pub fn verify_workbook_full(
     let path_hash = path.map(normalized_path_hash);
     let core_verification = sheetcore::audit::verify_workbook_audit(wb);
     let stripped_prev = if core_verification.is_none() {
-        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let wm_store = WatermarkStore::load();
+        let wm_store = WatermarkStore::load_cached_arc(&audit_path(WATERMARKS_FILE));
         path_hash
             .as_deref()
             .and_then(|ph| wm_store.by_path_hash.get(ph).cloned())
@@ -736,8 +885,7 @@ pub fn verify_workbook_full(
                 .iter()
                 .any(|i| i.kind == AuditIssueKind::AuditStripped)
         {
-            let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let wm_store = WatermarkStore::load();
+            let wm_store = WatermarkStore::load_cached_arc(&audit_path(WATERMARKS_FILE));
             let known_strict = verification
                 .doc_id
                 .as_deref()
@@ -1137,6 +1285,60 @@ mod tests {
     use sheetcore::audit::{compute_net_diff, AuditLog};
     use sheetcore::model::{Cell, Value, Workbook};
     use std::sync::Arc;
+
+    #[test]
+    fn watermark_store_cache_background_write_and_external_rewrite_keep_rollback_checks() {
+        let env = crate::test_env::TestEnv::new("audit-wm-cache");
+        let file = env.root().join("cached.xlsx");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = AuditAuthor {
+            display_name: "王出纳".into(),
+            os_user: "wang".into(),
+            machine: "FIN-03".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let mut wb1 = Workbook::new_blank();
+        wb1.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb1, author.clone(), &kp, 1_700_000_000_000).unwrap();
+        wb1.audit.log = Some(Arc::new(log.clone()));
+        let mut wb2 = wb1.clone();
+        wb2.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        let diff = compute_net_diff(&wb1, &wb2, &author, &HashMap::new(), &[]);
+        log.append_commit(&wb2, author, &kp, "保存", &diff, &[], None, 1_700_000_060_000).unwrap();
+        let log2 = Arc::new(log);
+        wb2.audit.log = Some(Arc::clone(&log2));
+
+        // The rename/fallback path queues the write; the store path is resolved in this profile.
+        record_verified_watermark_in_background(file.clone(), Arc::clone(&log2));
+        flush_background_watermarks();
+        let wm_file = env.profile().join("CELLAN").join(WATERMARKS_FILE);
+        assert!(wm_file.is_file(), "background write must land in the isolated profile");
+        assert!(has_path_watermark(Some(&file)));
+
+        // Repeated read-only and RMW loads hit memory: no reparse while the file stamp is unchanged.
+        {
+            let before = WATERMARK_DISK_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+            for _ in 0..5 {
+                assert!(has_path_watermark(Some(&file)));
+            }
+            let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..5 {
+                assert!(WatermarkStore::load().by_doc_id.contains_key(&log2.doc_id));
+            }
+            assert_eq!(WATERMARK_DISK_PARSES.load(std::sync::atomic::Ordering::Relaxed), before);
+        }
+
+        // Rollback to version 1 is still detected through the cached store.
+        let v_rb = verify_workbook_full(Some(&file), &wb1, None).unwrap();
+        assert!(v_rb.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+
+        // An external rewrite of the file changes the stamp and is reparsed, never masked.
+        std::fs::write(&wm_file, b"{\"by_doc_id\":{},\"by_path_hash\":{}}").unwrap();
+        assert!(!has_path_watermark(Some(&file)), "cache must follow the rewritten file");
+        let v_after = verify_workbook_full(Some(&file), &wb1, None).unwrap();
+        assert!(!v_after.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        drop(env);
+    }
 
     #[test]
     fn device_identity_dpapi_persists_isolated_and_detects_rollback_and_tofu_change() {

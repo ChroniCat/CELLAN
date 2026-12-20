@@ -3413,12 +3413,15 @@ impl SheetApp {
                 if !wb.dirty {
                     audit_state.verification = ver;
                 }
+            } else if had_receipt && !wb.dirty {
+                audit_state.verification =
+                    audit_store::verify_workbook_full(Some(saved_path), wb, my_pubkey);
             } else {
-                audit_store::record_verified_watermark(Some(saved_path), log);
-                if had_receipt && !wb.dirty {
-                    audit_state.verification =
-                        audit_store::verify_workbook_full(Some(saved_path), wb, my_pubkey);
-                }
+                // Monotonic watermark advance; keep the JSON read-modify-write off the UI thread.
+                audit_store::record_verified_watermark_in_background(
+                    saved_path.to_path_buf(),
+                    Arc::clone(log),
+                );
             }
             if let Some(n) = net.filter(|n| n.hosting) {
                 n.publish_audit_sync_arc(Arc::clone(log));
