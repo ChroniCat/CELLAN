@@ -365,19 +365,49 @@ impl SheetApp {
         Ok(())
     }
 
+    /// Invalidate specific render / layout caches according to a fine-grained bitmask (F40),
+    /// avoiding unnecessary eviction of unrelated `sheet_lru`, `charts`, `cell_galleys`, or `view_axes_cache`.
+    pub(crate) fn invalidate_render_caches_with(
+        &mut self,
+        flags: crate::grid_render_cache::RenderCacheInvalidation,
+    ) {
+        use crate::grid_render_cache::RenderCacheInvalidation as Inv;
+        if self.workspace.polling_parked_collab || flags.is_empty() {
+            return;
+        }
+        if flags.contains(Inv::CF) {
+            self.caches.cf_stats_gen = u64::MAX;
+            self.caches.cf_cache = None;
+            self.caches.cf_inputs.clear_split_cf_caches();
+            self.caches.cf_inputs.cancel_cf_worker_in_flight();
+            self.caches.cf_inputs.grid.invalidate_viewport();
+            self.caches.normal_page_breaks.print_preview = None;
+        }
+        if flags.contains(Inv::DV) {
+            self.caches.invalid_gen = u64::MAX;
+        }
+        if flags.contains(Inv::MERGES) {
+            self.caches.cf_cache = None;
+            self.caches.cf_inputs.clear_split_cf_caches();
+            self.caches.cf_inputs.grid.invalidate_row_neighbors();
+            self.caches.normal_page_breaks.print_preview = None;
+        }
+        if flags.contains(Inv::LAYOUT) {
+            *self.caches.view_axes_cache.borrow_mut() = None;
+            self.caches.normal_page_breaks.invalidate_layout_and_pivot_caches();
+            self.caches.cf_inputs.grid.invalidate_viewport();
+        }
+        if flags.contains(Inv::SHEET_LRU) {
+            self.caches.cf_inputs.clear_sheet_lru();
+        } else if flags.contains(Inv::CHARTS) {
+            self.caches.cf_inputs.clear_charts_cache();
+        }
+    }
+
     /// Invalidate all coordinate-, layout-, conditional-format-, validation-,
     /// formula-bar-, and print-preview render caches after a workbook mutation.
     pub(crate) fn invalidate_render_and_layout_caches(&mut self) {
-        if self.workspace.polling_parked_collab {
-            return;
-        }
-        self.caches.cf_stats_gen = u64::MAX;
-        self.caches.invalid_gen = u64::MAX;
-        self.caches.cf_cache = None;
-        self.caches.cf_inputs.grid.invalidate_viewport();
-        self.caches.cf_inputs.clear_sheet_lru();
-        *self.caches.view_axes_cache.borrow_mut() = None;
-        self.caches.normal_page_breaks.invalidate_layout_and_pivot_caches();
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::ALL);
     }
 
     /// Dismiss transient pivot popups and resync the pivot sidebar with the live selection.
@@ -416,7 +446,7 @@ impl SheetApp {
         &mut self,
         recalc: &RecalcScope,
         invalidate_deps: bool,
-        invalidate_render_caches: bool,
+        invalidate_render_caches: impl Into<crate::grid_render_cache::RenderCacheInvalidation>,
         clear_transient_pivot_ui: bool,
         structural_recalc: Option<StructuralRecalc>,
     ) {
@@ -425,8 +455,11 @@ impl SheetApp {
         self.tasks.last_edit = Some(std::time::Instant::now());
 
         let epoch_changed = self.sync_coord_epoch_side_effects();
-        if !epoch_changed && invalidate_render_caches {
-            self.invalidate_render_and_layout_caches();
+        if !epoch_changed {
+            let mask = invalidate_render_caches.into();
+            if !mask.is_empty() {
+                self.invalidate_render_caches_with(mask);
+            }
         }
 
         if let Some(updates) = structural_recalc {

@@ -12,6 +12,78 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc};
 
 pub(crate) type MergeRect = (u32, u32, u32, u32);
+
+/// 细粒度渲染与布局缓存失效位标志（F40）：
+/// 区分条件格式、数据验证、合并单元格、布局轴/分页、图表与跨表 LRU，
+/// 避免局部元信息改动误清无关表的 `sheet_lru`、`charts`、`cell_galleys` 或 `view_axes_cache`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenderCacheInvalidation(u8);
+
+impl RenderCacheInvalidation {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const CF: Self = Self(1 << 0);
+    pub(crate) const DV: Self = Self(1 << 1);
+    pub(crate) const MERGES: Self = Self(1 << 2);
+    pub(crate) const LAYOUT: Self = Self(1 << 3);
+    pub(crate) const CHARTS: Self = Self(1 << 4);
+    pub(crate) const SHEET_LRU: Self = Self(1 << 5);
+    pub(crate) const ALL: Self = Self(
+        Self::CF.0
+            | Self::DV.0
+            | Self::MERGES.0
+            | Self::LAYOUT.0
+            | Self::CHARTS.0
+            | Self::SHEET_LRU.0,
+    );
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 粘贴路径按实际携带的元数据组合最小失效位集（不误伤 `sheet_lru`、`charts`、`cell_galleys`）。
+    #[inline]
+    pub(crate) const fn for_paste(carry_cf: bool, carry_dv: bool, has_merge: bool) -> Self {
+        let mut bits = 0u8;
+        if carry_cf {
+            bits |= Self::CF.0;
+        }
+        if carry_dv {
+            bits |= Self::DV.0;
+        }
+        if has_merge {
+            bits |= Self::MERGES.0;
+        }
+        Self(bits)
+    }
+}
+
+impl std::ops::BitOr for RenderCacheInvalidation {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for RenderCacheInvalidation {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl From<bool> for RenderCacheInvalidation {
+    #[inline]
+    fn from(v: bool) -> Self {
+        if v { Self::ALL } else { Self::NONE }
+    }
+}
 pub(crate) type CfViewportCache = (
     (
         usize,
@@ -1277,6 +1349,14 @@ impl RetainedGridCache {
     }
 
     #[inline]
+    pub fn invalidate_row_neighbors(&mut self) {
+        self.pending_dirty_overflow = true;
+        self.pending_dirty_coords.clear();
+        self.pending_dirty_rows.clear();
+        self.invalidate_viewport();
+    }
+
+    #[inline]
     pub fn is_split_frame(&self) -> bool {
         self.defer_prune
     }
@@ -2224,6 +2304,13 @@ impl Rules {
     #[inline]
     pub(crate) fn has_charts_cache(&self) -> bool {
         !self.charts.is_empty() || self.charts_source.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn cancel_cf_worker_in_flight(&mut self) {
+        if let Some(w) = self.cf_worker.as_mut() {
+            w.in_flight = None;
+        }
     }
 
     #[inline]
@@ -7595,5 +7682,146 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn f40_paste_with_cf_and_mutate_cf_preserve_unrelated_caches_and_refresh_grid() {
+        let _env = crate::test_env::TestEnv::new("f40-fine-grained-render-invalidation");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::install_fonts(&ctx);
+        // Add Sheet2 so we can verify `sheet_lru` retains untouched Sheet2 across CF edits & CF pastes on Sheet1.
+        let mut sh2 = Sheet::new("Sheet2");
+        sh2.set(0, 0, Cell { value: Value::Text("保留的表2缓存".into()), formula: None });
+        app.wb.sheets.push(sh2);
+
+        // Add a chart and CF rule on Sheet1.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(5.0), formula: None });
+            sh.charts.push(sheetcore::charts::Chart {
+                kind: sheetcore::charts::ChartKind::Line,
+                title: "KeepChart".into(),
+                series: vec![sheetcore::charts::Series {
+                    name: "S1".into(),
+                    cats: vec!["A".into(), "B".into()],
+                    vals: vec![1.0, 2.0],
+                    ..Default::default()
+                }],
+                anchor: (4, 4, 14, 9),
+                ..Default::default()
+            });
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 180, 180]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 0, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::CellIs {
+                        op: cf::CfOp::Greater,
+                        a: "50".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+        }
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        // Warm Sheet2 into `sheet_lru`, then switch back to Sheet1 and warm charts + cell_galleys + view_axes.
+        app.sheet_idx = 1;
+        run_frame(&mut app);
+        app.sheet_idx = 0;
+        run_frame(&mut app);
+
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "Sheet2 must be in sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "Sheet1 chart must be cached");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "cell_galleys must be populated");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "view_axes_cache must be populated");
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 0)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([255, 180, 180])
+        );
+        app.caches.invalid_gen = 777;
+
+        // 1) Normal paste carrying CF from A1 to B1: must invalidate CF only, preserving sheet_lru / charts / cell_galleys / view_axes / invalid_gen.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.clip_paste(false, None);
+
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "CF paste must invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_none(), "CF paste must invalidate cf_cache");
+        assert_eq!(app.caches.invalid_gen, 777, "CF-only paste must NOT invalidate DV invalid_gen");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "CF paste must NOT clear unrelated sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "CF paste must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "CF paste must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "CF paste must NOT clear view_axes_cache");
+
+        // Next frame renders B1 with the pasted CF fill!
+        run_frame(&mut app);
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 1)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([255, 180, 180]),
+            "pasted B1 must refresh and display CF fill on next frame"
+        );
+
+        // 2) Mutating a CF rule via `mutate_cf`: must invalidate CF & refresh grid on next frame,
+        //    without clearing sheet_lru / charts / cell_galleys / view_axes / invalid_gen.
+        app.caches.invalid_gen = 888;
+        let ok = app.mutate_cf("修改条件格式颜色", |cf| {
+            cf.dxfs[0].fill = Some([120, 220, 160]);
+            true
+        });
+        assert!(ok);
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "mutate_cf must invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_none(), "mutate_cf must invalidate cf_cache");
+        assert_eq!(app.caches.invalid_gen, 888, "mutate_cf must NOT invalidate DV invalid_gen");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "mutate_cf must NOT clear sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "mutate_cf must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "mutate_cf must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "mutate_cf must NOT clear view_axes_cache");
+
+        run_frame(&mut app);
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 0)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([120, 220, 160]),
+            "grid must render updated CF rule color after mutate_cf"
+        );
+
+        // 3) DV-only edit via `replace_validation_rule`: invalidates DV only, preserving CF / sheet_lru / charts / cell_galleys / view_axes.
+        let cf_gen_before_dv = app.caches.cf_stats_gen;
+        assert_ne!(cf_gen_before_dv, u64::MAX);
+        app.caches.invalid_gen = 999;
+        assert!(app.replace_validation_rule(
+            (2, 0, 2, 0),
+            Some(sheetcore::dv::DataValidation {
+                kind: sheetcore::dv::DvKind::List,
+                f1: "\"A,B\"".into(),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.caches.invalid_gen, u64::MAX, "DV edit must invalidate invalid_gen");
+        assert_eq!(app.caches.cf_stats_gen, cf_gen_before_dv, "DV edit must NOT invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_some(), "DV edit must NOT clear cf_cache");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "DV edit must NOT clear sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "DV edit must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "DV edit must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "DV edit must NOT clear view_axes_cache");
     }
 }

@@ -1224,9 +1224,10 @@ impl SheetApp {
                 ..Default::default()
             },
             sheetcore::tx::RecalcScope::None,
-            true,
+            false,
             Vec::new(),
         );
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::DV);
         true
     }
 
@@ -1269,9 +1270,10 @@ impl SheetApp {
                 ..Default::default()
             },
             sheetcore::tx::RecalcScope::None,
-            true,
+            false,
             Vec::new(),
         );
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::DV);
         true
     }
 
