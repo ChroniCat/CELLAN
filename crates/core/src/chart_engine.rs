@@ -279,6 +279,48 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
     }
 }
 
+/// 将自定义卡片背景填充与外框轮廓应用到解析后的图表主题，并在深浅背景切换时自动保证文字与网格高对比度可读。
+pub fn apply_custom_style_to_theme(
+    th: &mut ChartThemeSpec,
+    style: &crate::charts::ChartStyleOpts,
+) {
+    if !style.transparent_bg
+        && let Some(bg) = style.bg_color
+    {
+        let lum = bg[0] as u32 * 299 + bg[1] as u32 * 587 + bg[2] as u32 * 114;
+        let is_dark_bg = lum < 135_000;
+        th.bg = bg;
+        th.plot_bg = bg;
+        if is_dark_bg != th.is_dark {
+            th.is_dark = is_dark_bg;
+            if is_dark_bg {
+                th.title_fg = [241, 245, 252];
+                th.subtitle_fg = [176, 190, 214];
+                th.text_fg = [218, 226, 240];
+                th.muted_fg = [148, 163, 188];
+                th.grid = [64, 78, 102];
+                th.minor_grid = [46, 58, 78];
+                th.axis_line = [116, 134, 166];
+                th.border = [72, 86, 112];
+            } else {
+                th.title_fg = [17, 24, 39];
+                th.subtitle_fg = [100, 116, 139];
+                th.text_fg = [51, 65, 85];
+                th.muted_fg = [120, 134, 152];
+                th.grid = [214, 222, 232];
+                th.minor_grid = [234, 238, 244];
+                th.axis_line = [148, 163, 184];
+                th.border = [208, 215, 226];
+            }
+        }
+    }
+    if !style.no_border
+        && let Some(bc) = style.border_color
+    {
+        th.border = bc;
+    }
+}
+
 pub fn series_rgb(chart: &Chart, series_idx: usize) -> [u8; 3] {
     if let Some(c) = chart.series.get(series_idx).and_then(|s| s.color) {
         return c;
@@ -2457,11 +2499,13 @@ pub fn build_smart_chart(
             ChartKind::Waterfall | ChartKind::Funnel | ChartKind::Histogram | ChartKind::Treemap
         ),
         anchor: (r1, c2 + 2, r1 + 16, c2 + 10),
+        placement: crate::charts::ChartPlacement::default_free(),
         legend_pos: "b".into(),
         source_range: src_ref,
         content_dirty: true,
         ..Chart::default()
     };
+    ch.sync_free_anchor_span_on_sheet(sheet);
     ch.style.switch_row_col = switch_row_col;
     if kind == ChartKind::Doughnut {
         ch.analytics.show_center_kpi = true;

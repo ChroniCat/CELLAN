@@ -87,6 +87,7 @@ mod cell_edit;
 mod cell_prediction;
 mod cell_edit_ops;
 mod canvas_objects;
+mod chart_ctx_menu;
 mod shape_geometry;
 mod shape_ui;
 mod app_dialogs;
@@ -1106,8 +1107,11 @@ pub(crate) struct ChartDrag {
     start: egui::Pos2,
     rect: (f32, f32, f32, f32),
     anchor: (u32, u32, u32, u32),
+    placement: sheetcore::charts::ChartPlacement,
+    lock_aspect: bool,
     uid: u64,
-    preview: Option<(u32, u32, u32, u32)>,
+    preview: Option<((u32, u32, u32, u32), sheetcore::charts::ChartPlacement)>,
+    hud_text: String,
 }
 
 /// 图片拖动/缩放：松手才进撤销栈
@@ -2817,6 +2821,7 @@ impl SheetApp {
                 clip_pic: None,
                 pic_clip_obj: None,
                 tb_clip_objs: Vec::new(),
+                chart_clip_obj: None,
                 eager_cut_source: None,
                 clip_stamp: None,
                 clip_generation: 0,
@@ -2867,6 +2872,7 @@ impl SheetApp {
                 tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
                 tb_align_guides: Vec::new(),
                 tb_ctx_menu: None,
+                chart_ctx_menu: None,
                 tb_change_picker: None,
                 chart_drag: None,
                 pic_drag: None,
@@ -9261,6 +9267,17 @@ impl SheetApp {
                 self.status = "已退出绘图模式".into();
                 return;
             }
+            if let Some(cm) = self.interaction.chart_ctx_menu.as_mut() {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+                if cm.mini_tab.is_some() {
+                    cm.mini_tab = None;
+                } else if cm.submenu.is_some() {
+                    cm.submenu = None;
+                } else {
+                    self.interaction.chart_ctx_menu = None;
+                }
+                return;
+            }
             if self.interaction.tb_ctx_menu.is_some() || self.interaction.tb_change_picker.is_some() {
                 self.interaction.tb_ctx_menu = None;
                 self.interaction.tb_change_picker = None;
@@ -9302,6 +9319,11 @@ impl SheetApp {
         }
         match post.intent {
             PostKeyTipsIntent::Copy => {
+                if let Some(ci) = self.interaction.selected_chart()
+                    && self.copy_chart_at(ci, false)
+                {
+                    return;
+                }
                 if self.interaction.selected_shape().is_some() && self.tb_copy_selected(false) {
                     return;
                 }
@@ -9314,6 +9336,7 @@ impl SheetApp {
                         }
                         self.clipboard.pic_clip_obj = Some(pic);
                         self.clipboard.tb_clip_objs.clear();
+                        self.clipboard.chart_clip_obj = None;
                         self.clear_internal_clip();
                         self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
                         return;
@@ -9321,20 +9344,30 @@ impl SheetApp {
                 }
                 self.clipboard.pic_clip_obj = None;
                 self.clipboard.tb_clip_objs.clear();
+                self.clipboard.chart_clip_obj = None;
                 self.clip_copy(false, ctx);
                 return;
             }
             PostKeyTipsIntent::Cut => {
+                if let Some(ci) = self.interaction.selected_chart()
+                    && self.copy_chart_at(ci, true)
+                {
+                    return;
+                }
                 if self.interaction.selected_shape().is_some() && self.tb_copy_selected(true) {
                     return;
                 }
                 self.clipboard.pic_clip_obj = None;
                 self.clipboard.tb_clip_objs.clear();
+                self.clipboard.chart_clip_obj = None;
                 self.clip_copy(true, ctx);
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
                 if !values_only && self.clipboard.clip.is_none() {
+                    if self.clipboard.chart_clip_obj.is_some() && self.paste_chart_clipboard() {
+                        return;
+                    }
                     if !self.clipboard.tb_clip_objs.is_empty() && self.tb_paste_clipboard() {
                         return;
                     }
@@ -9503,6 +9536,10 @@ impl SheetApp {
             PostKeyTipsIntent::FillCmd { down } => {
                 if down && self.interaction.selected_shape().is_some() {
                     self.tb_duplicate_selected();
+                    return;
+                }
+                if down && let Some(ci) = self.interaction.selected_chart() {
+                    self.duplicate_chart_at(ci);
                     return;
                 }
                 self.fill_cmd(down);
@@ -13222,6 +13259,14 @@ impl SheetApp {
             if !keep_chart_popover {
                 self.chart_studio.active_popover = None;
             }
+            if self
+                .chart_studio
+                .template_save_modal
+                .as_ref()
+                .is_some_and(|m| next.chart() != Some(m.chart_idx))
+            {
+                self.chart_studio.template_save_modal = None;
+            }
             // 调整层级也会改变下标。图表之间切换时由编辑器按实际对象身份决定是否重载。
             if next.chart().is_none() {
                 self.chart_studio.clear_source_editor();
@@ -13304,6 +13349,28 @@ impl SheetApp {
         }
         if self
             .chart_studio
+            .template_save_modal
+            .as_ref()
+            .is_some_and(|m| {
+                m.chart_idx >= ch_len
+                    || self.wb.sheet(self.sheet_idx).charts[m.chart_idx].uid.raw() != m.chart_uid
+            })
+        {
+            self.chart_studio.template_save_modal = None;
+        }
+        if self
+            .interaction
+            .chart_ctx_menu
+            .as_ref()
+            .is_some_and(|m| {
+                m.chart_idx >= ch_len
+                    || self.wb.sheet(self.sheet_idx).charts[m.chart_idx].uid.raw() != m.chart_uid
+            })
+        {
+            self.interaction.chart_ctx_menu = None;
+        }
+        if self
+            .chart_studio
             .active_popover
             .as_ref()
             .is_some_and(|pop| {
@@ -13372,11 +13439,13 @@ impl SheetApp {
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.template_save_modal = None;
         self.chart_studio.active_popover = None;
         self.print_studio.clear_sheet_drafts();
         if let Some(ctx) = self.caches.ui_ctx.as_ref() {
             frame_pipeline::close_status_zoom_popover(ctx);
         }
+        self.interaction.chart_ctx_menu = None;
         self.clear_canvas_focus();
     }
 
@@ -15098,7 +15167,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         // 再调用本方法；若先调用 `close_non_ai_sidebar` 触发 flush，会把旧文档快照误写入新工作簿撤销栈并置脏 `wb.dirty`。
         self.chart_studio.pending_undo = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.template_save_modal = None;
         self.chart_studio.active_popover = None;
+        self.interaction.chart_ctx_menu = None;
         self.chart_studio.last_selected_chart_rect = None;
         self.chart_studio.last_side_bar_rect = None;
         self.chart_studio.clear_source_editor();
@@ -16178,6 +16249,8 @@ impl SheetApp {
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
             || self.chart_studio.wizard.is_some()
             || self.chart_studio.active_popover.is_some()
+            || self.chart_studio.template_save_modal.is_some()
+            || self.interaction.chart_ctx_menu.is_some()
             || self.dialogs.collab_chart_app.chart_edit.is_some()
             || self.dialogs.collab_chart_app.chart_mgr
             || self.doc.compare.compare.is_some()
@@ -16396,10 +16469,12 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
             | ((self.app.status_history_open as u64) << 56)
             | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
+            | ((self.interaction.chart_ctx_menu.is_some() as u64) << 58)
             | ((self.interaction.tb_inline_edit.is_some() as u64) << 59)
             | ((self.interaction.tb_ctx_menu.is_some() as u64) << 60)
             | ((self.interaction.tb_change_picker.is_some() as u64) << 61)
-            | ((self.workspace.doc_tab_menu.is_some() as u64) << 62);
+            | ((self.workspace.doc_tab_menu.is_some() as u64) << 62)
+            | ((self.chart_studio.template_save_modal.is_some() as u64) << 63);
         mix(bits2);
         mix(self
             .app
@@ -16706,6 +16781,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.show_wps_data_tools(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
+        self.draw_chart_template_save_modal(ctx);
         self.draw_chart_popover(ctx);
         self.show_compare_window(ctx);
         self.show_workbook_windows(ctx);

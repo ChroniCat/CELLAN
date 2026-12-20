@@ -1788,3 +1788,180 @@ fn collab_chart_filter_async_ui_defers_draft_and_status_until_host_confirm() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_canvas_chart_free_size_mode_ratio_lock_undo_and_xlsx_roundtrip() {
+    use sheetcore::charts::ChartPlacement;
+
+    let env = crate::test_env::TestEnv::new("collab-canvas-chart-free-size");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("chart_free_size_room.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let ch = sheetcore::chart_engine::build_smart_chart(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "自由尺寸协同",
+        ChartKind::Column,
+        false,
+        Some(&seed_wb.styles),
+        seed_wb.date_system,
+    );
+    assert_eq!(ch.placement, ChartPlacement::default_free());
+    {
+        let sh = seed_wb.sheet_mut(0);
+        sh.charts.push(ch);
+        sh.charts_dirty = true;
+    }
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "guest joins chart free-size room", |p| {
+        p[1].doc.collab.joined_doc
+            && !p[1].doc.collab.in_snapshot
+            && p[1].wb.sheet(0).charts.len() == 1
+            && p[1].wb.sheet(0).charts[0].placement == ChartPlacement::default_free()
+    });
+
+    // 1) Guest sets exact 12.00 × 9.00 cm (4:3) + locks aspect ratio; both peers converge.
+    let target_w = ChartPlacement::cm_to_emu(12.0);
+    let target_h = ChartPlacement::cm_to_emu(9.0);
+    guest.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+    assert!(guest.set_chart_size_emu(0, target_w, target_h));
+    poll_until(&mut [&mut host, &mut guest], "free size converges", |p| {
+        p.iter().all(|a| {
+            matches!(
+                a.wb.sheet(0).charts[0].placement,
+                ChartPlacement::FreeSize { width_emu, height_emu, .. }
+                    if width_emu == target_w && height_emu == target_h
+            )
+        })
+    });
+    assert!(guest.set_chart_lock_aspect(0, true));
+    poll_until(&mut [&mut host, &mut guest], "lock_aspect converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].lock_aspect)
+    });
+
+    // 2) Guest toggles to CellFit via ribbon helper, then undoes back to FreeSize 12×9 cm.
+    assert!(guest.toggle_selected_chart_fit_to_cells());
+    poll_until(&mut [&mut host, &mut guest], "CellFit mode converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].placement == ChartPlacement::CellFit)
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "undo restores FreeSize 12x9 cm", |p| {
+        p.iter().all(|a| {
+            matches!(
+                a.wb.sheet(0).charts[0].placement,
+                ChartPlacement::FreeSize { width_emu, height_emu, .. }
+                    if width_emu == target_w && height_emu == target_h
+            ) && a.wb.sheet(0).charts[0].lock_aspect
+        })
+    });
+
+    // 3) Delegated save persists oneCellAnchor + noChangeAspect=1 to disk and reloads cleanly.
+    guest.save(false);
+    poll_until(&mut [&mut host, &mut guest], "delegated save writes chart free size", |p| {
+        !p[0].wb.dirty && !p[1].wb.dirty
+    });
+    let reopened = sheetcore::xlsx::load(&shared_path).unwrap();
+    let rc = &reopened.sheet(0).charts[0];
+    assert!(matches!(
+        rc.placement,
+        ChartPlacement::FreeSize { width_emu, height_emu, .. }
+            if width_emu == target_w && height_emu == target_h
+    ));
+    assert!(rc.lock_aspect);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_canvas_chart_surface_style_and_cross_sheet_move_undo_roundtrip() {
+    let env = crate::test_env::TestEnv::new("collab-chart-surface-and-move");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_path = env.path("shared_chart_move.xlsx");
+    let mut seed = make_chart_workbook();
+    seed.sheets.push(sheetcore::Sheet::new("Dashboard"));
+    let ch = sheetcore::chart_engine::build_smart_chart(
+        seed.sheet(0),
+        &seed.sheet(0).name,
+        (0, 0, 3, 1),
+        "协作图表",
+        ChartKind::Column,
+        false,
+        Some(&seed.styles),
+        seed.date_system,
+    );
+    seed.sheet_mut(0).charts.push(ch);
+    seed.sheet_mut(0).charts_dirty = true;
+    sheetcore::xlsx::save_atomic(&shared_path, &seed).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "guest joins chart move room", |p| {
+        p[1].doc.collab.joined_doc
+            && !p[1].doc.collab.in_snapshot
+            && p[1].wb.sheets.len() == 2
+            && p[1].wb.sheet(0).charts.len() == 1
+    });
+
+    // 1) Host updates card fill, outline color/weight, and font scale via chart context actions.
+    use crate::chart_ctx_menu::ChartCtxAction as A;
+    host.apply_chart_ctx_action(0, A::SetBgColor([15, 23, 42]));
+    poll_until(&mut [&mut host, &mut guest], "bg_color converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].style.bg_color == Some([15, 23, 42]))
+    });
+    host.apply_chart_ctx_action(0, A::SetBorderColor([37, 99, 235]));
+    poll_until(&mut [&mut host, &mut guest], "border_color converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].style.border_color == Some([37, 99, 235]))
+    });
+    host.apply_chart_ctx_action(0, A::SetBorderWidthPt(2.25));
+    poll_until(&mut [&mut host, &mut guest], "border_width_pt converges", |p| {
+        p.iter().all(|a| (a.wb.sheet(0).charts[0].style.border_width_pt - 2.25).abs() < 0.02)
+    });
+    host.apply_chart_ctx_action(0, A::SetFontScalePct(115));
+    poll_until(&mut [&mut host, &mut guest], "font_scale_pct converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].style.effective_font_scale_pct() == 115)
+    });
+
+    // 2) Guest atomically moves chart from Report (0) to Dashboard (1), then undoes back to Report.
+    guest.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+    assert!(guest.move_chart_to_sheet(0, 1));
+    poll_until(&mut [&mut host, &mut guest], "cross-sheet move converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts.is_empty() && a.wb.sheet(1).charts.len() == 1)
+    });
+    assert!(
+        host.wb.sheet(1).charts[0].source_range.contains("'Report'!"),
+        "moved chart must preserve source sheet qualification: {}",
+        host.wb.sheet(1).charts[0].source_range
+    );
+
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "undo cross-sheet move converges", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts.len() == 1 && a.wb.sheet(1).charts.is_empty())
+    });
+
+    // 3) Delegated save persists surface styling & font scale across reload.
+    guest.save(false);
+    poll_until(&mut [&mut host, &mut guest], "delegated save finishes", |p| {
+        !p[0].wb.dirty && !p[1].wb.dirty
+    });
+    let reopened = sheetcore::xlsx::load(&shared_path).unwrap();
+    let rc = &reopened.sheet(0).charts[0];
+    assert_eq!(rc.style.bg_color, Some([15, 23, 42]));
+    assert_eq!(rc.style.border_color, Some([37, 99, 235]));
+    assert!((rc.style.border_width_pt - 2.25).abs() < 0.02);
+    assert_eq!(rc.style.effective_font_scale_pct(), 115);
+
+    guest.leave_session();
+    host.leave_session();
+}

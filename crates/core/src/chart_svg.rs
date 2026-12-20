@@ -83,7 +83,9 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
     let chart = chart_cow.as_ref();
     let w = width.max(240.0);
     let h = height.max(180.0);
-    let th = theme_spec(chart.style.theme);
+    let mut th = theme_spec(chart.style.theme);
+    crate::chart_engine::apply_custom_style_to_theme(&mut th, &chart.style);
+    let font_scale = chart.style.effective_font_scale();
     let mut out = String::with_capacity(8192);
     let _ = writeln!(
         out,
@@ -91,39 +93,54 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
          <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" \
          style=\"font-family: 'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif;\">"
     );
-    if !chart.style.transparent_bg {
+    let border_w = chart.style.effective_border_width_px();
+    let show_border = !chart.style.no_border
+        && (!chart.style.transparent_bg
+            || chart.style.border_color.is_some()
+            || chart.style.border_width_pt > 0.0);
+    if !chart.style.transparent_bg || show_border {
+        let fill_attr = if chart.style.transparent_bg {
+            "none".to_owned()
+        } else {
+            hex(th.bg)
+        };
+        let (stroke_attr, sw_attr) = if show_border {
+            (hex(th.border), format!("{border_w:.2}"))
+        } else {
+            ("none".to_owned(), "0".to_owned())
+        };
         let _ = writeln!(
             out,
-            "<rect x=\"0.5\" y=\"0.5\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/>",
+            "<rect x=\"0.5\" y=\"0.5\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"{fill_attr}\" stroke=\"{stroke_attr}\" stroke-width=\"{sw_attr}\"/>",
             w - 1.0,
             h - 1.0,
-            hex(th.bg),
-            hex(th.border)
         );
     }
 
     let mut top = 16.0f32;
     if !chart.title.is_empty() {
+        let fs = (15.0 * font_scale).clamp(10.0, 26.0);
         let _ = writeln!(
             out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"{}\">{}</text>",
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"{fs:.1}\" font-weight=\"700\" fill=\"{}\">{}</text>",
             w * 0.5,
-            top + 14.0,
+            top + fs * 0.93,
             hex(th.title_fg),
             esc(&chart.title)
         );
-        top += 24.0;
+        top += fs * 1.6;
     }
     if !chart.subtitle.is_empty() {
+        let fs = (11.0 * font_scale).clamp(8.0, 20.0);
         let _ = writeln!(
             out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{}\">{}</text>",
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"{fs:.1}\" fill=\"{}\">{}</text>",
             w * 0.5,
-            top + 10.0,
+            top + fs * 0.91,
             hex(th.subtitle_fg),
             esc(&chart.subtitle)
         );
-        top += 18.0;
+        top += fs * 1.63;
     }
 
     let mut bottom = h - 14.0;

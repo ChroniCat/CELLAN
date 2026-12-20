@@ -329,6 +329,7 @@ fn chart_plan(
         let r = chart.anchor.0.min(MAX_ROWS - 19);
         let c = chart.anchor.1.min(MAX_COLS - 10);
         chart.anchor = (r, c, r + 16, c + 8);
+        chart.sync_free_anchor_span_on_sheet(sh);
 
         return Ok(ObjectPlan {
             before: format!("{} 个图表", sh.charts.len()),

@@ -300,8 +300,11 @@ impl SheetApp {
             self.interaction.tb_ctx_menu = None;
             self.interaction.tb_change_picker = None;
         }
-        if charts && self.interaction.chart_drag.take().is_some() {
-            self.interaction.layout_drag_target = None;
+        if charts {
+            if self.interaction.chart_drag.take().is_some() {
+                self.interaction.layout_drag_target = None;
+            }
+            self.interaction.chart_ctx_menu = None;
         }
         if pics && self.interaction.pic_drag.take().is_some() {
             self.interaction.layout_drag_target = None;
@@ -443,7 +446,9 @@ impl SheetApp {
             self.dialogs.collab_chart_app.tb_dlg = None;
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
             self.chart_studio.inline_title_modal = None;
+            self.chart_studio.template_save_modal = None;
             self.chart_studio.active_popover = None;
+            self.interaction.chart_ctx_menu = None;
             self.clear_canvas_focus();
             return;
         }
@@ -2407,6 +2412,7 @@ impl SheetApp {
         }
         self.clipboard.tb_clip_objs = objs;
         self.clipboard.pic_clip_obj = None;
+        self.clipboard.chart_clip_obj = None;
         self.clear_internal_clip();
         if cut {
             self.tb_delete_selected();

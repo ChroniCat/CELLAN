@@ -623,6 +623,18 @@ pub struct AnalyticsOpts {
     pub show_center_kpi: bool,
 }
 
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_default_font_scale_pct(v: &u16) -> bool {
+    *v == 0 || *v == 100
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChartStyleOpts {
     pub theme: ChartThemeId,
@@ -636,6 +648,21 @@ pub struct ChartStyleOpts {
     pub plot_vis_only: bool,
     pub blank_policy: BlankPolicy,
     pub switch_row_col: bool,
+    /// 自定义图表卡片背景填充色（`None` = 跟随配色主题；`transparent_bg == true` 时优先无填充）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<[u8; 3]>,
+    /// 自定义图表卡片外框轮廓颜色（`None` = 跟随配色主题；`no_border == true` 时优先无轮廓）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<[u8; 3]>,
+    /// 隐藏图表卡片外框轮廓（对应 OOXML `<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>`）
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub no_border: bool,
+    /// 自定义卡片外框线宽（磅 pt；`0.0` = 跟随主题默认 1px）
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub border_width_pt: f32,
+    /// 图表整体字号缩放百分比（`0` 或 `100` = 标准 100%，有效范围 75..=150）
+    #[serde(default, skip_serializing_if = "is_default_font_scale_pct")]
+    pub font_scale_pct: u16,
 }
 
 impl Default for ChartStyleOpts {
@@ -652,7 +679,88 @@ impl Default for ChartStyleOpts {
             plot_vis_only: true,
             blank_policy: BlankPolicy::Gap,
             switch_row_col: false,
+            bg_color: None,
+            border_color: None,
+            no_border: false,
+            border_width_pt: 0.0,
+            font_scale_pct: 0,
         }
+    }
+}
+
+impl ChartStyleOpts {
+    #[inline]
+    pub fn effective_font_scale_pct(&self) -> u16 {
+        if self.font_scale_pct == 0 {
+            100
+        } else {
+            self.font_scale_pct.clamp(75, 150)
+        }
+    }
+
+    #[inline]
+    pub fn effective_font_scale(&self) -> f32 {
+        self.effective_font_scale_pct() as f32 / 100.0
+    }
+
+    #[inline]
+    pub fn effective_border_width_px(&self) -> f32 {
+        if self.no_border {
+            0.0
+        } else if !self.border_width_pt.is_finite() || self.border_width_pt <= 0.0 {
+            1.0
+        } else {
+            (self.border_width_pt * (96.0 / 72.0)).clamp(0.75, 8.0)
+        }
+    }
+
+    #[inline]
+    pub fn effective_border_width_pt(&self) -> f32 {
+        if self.no_border {
+            0.0
+        } else if !self.border_width_pt.is_finite() || self.border_width_pt <= 0.0 {
+            0.75
+        } else {
+            self.border_width_pt.clamp(0.5, 6.0)
+        }
+    }
+
+    #[inline]
+    pub fn has_custom_surface(&self) -> bool {
+        self.transparent_bg
+            || self.bg_color.is_some()
+            || self.no_border
+            || self.border_color.is_some()
+            || (self.border_width_pt.is_finite() && self.border_width_pt > 0.0)
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        if !out.border_width_pt.is_finite() || out.border_width_pt <= 0.0 {
+            out.border_width_pt = 0.0;
+        } else {
+            out.border_width_pt = (out.border_width_pt.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+        }
+        if out.no_border {
+            out.border_color = None;
+            out.border_width_pt = 0.0;
+        }
+        if out.transparent_bg {
+            out.bg_color = None;
+        }
+        out.font_scale_pct = if out.font_scale_pct == 0 || out.font_scale_pct == 100 {
+            0
+        } else {
+            out.font_scale_pct.clamp(75, 150)
+        };
+        out
+    }
+
+    #[inline]
+    pub fn valid(&self) -> bool {
+        self.border_width_pt.is_finite()
+            && (0.0..=12.0).contains(&self.border_width_pt)
+            && (self.font_scale_pct == 0 || (50..=200).contains(&self.font_scale_pct))
     }
 }
 
@@ -1016,6 +1124,141 @@ pub(crate) fn decode_hidden_categories_attr(raw: &str) -> Vec<usize> {
     out
 }
 
+/// 96 DPI 下 1 逻辑像素对应的 OOXML EMU 数量（1 inch = 96 px = 914400 EMU）。
+pub const EMU_PER_PX: i64 = 9_525;
+/// 1 厘米对应的 OOXML EMU 数量（1 inch = 2.54 cm = 914400 EMU）。
+pub const EMU_PER_CM: i64 = 360_000;
+/// 96 DPI 下 1 厘米对应的逻辑像素数（360000 / 9525 ≈ 37.79527559 px）。
+pub const PX_PER_CM: f64 = 360_000.0 / 9_525.0;
+
+/// 新建自由尺寸图表的默认物理尺寸（精确 16:9，560 × 315 px ≈ 14.82 × 8.33 cm）。
+pub const DEFAULT_FREE_CHART_W_EMU: i64 = 560 * EMU_PER_PX;
+pub const DEFAULT_FREE_CHART_H_EMU: i64 = 315 * EMU_PER_PX;
+/// 自由尺寸图表合法最小/最大尺寸（EMU）
+pub const MIN_CHART_W_EMU: i64 = 48 * EMU_PER_PX;
+pub const MIN_CHART_H_EMU: i64 = 36 * EMU_PER_PX;
+pub const MAX_CHART_W_EMU: i64 = 10_000 * EMU_PER_PX;
+pub const MAX_CHART_H_EMU: i64 = 10_000 * EMU_PER_PX;
+/// 单元格内亚格偏移合法上限（EMU，约 2000 px）
+pub const MAX_CHART_CELL_OFF_EMU: i64 = 2_000 * EMU_PER_PX;
+
+/// 图表定位与尺寸模式：
+/// - `CellFit`：贴合单元格网格线（对应 OOXML `twoCellAnchor`），四边紧贴 `anchor = (r1, c1, r2, c2)`，
+///   调整列宽或行高时图表随单元格同步拉伸。
+/// - `FreeSize`：自由尺寸，不贴合单元格网格线（对应 OOXML `oneCellAnchor`），
+///   以 `anchor` 左上格 `(r1, c1)` 叠加亚格偏移 `(col_off, row_off)` 定位，
+///   并以独立固定物理宽高 `(width_emu, height_emu)` 渲染，调列宽/行高或隐藏行列时尺寸与比例严格不变。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ChartPlacement {
+    #[default]
+    CellFit,
+    FreeSize {
+        /// 左上角单元格内水平偏移（EMU，>= 0）
+        col_off: i64,
+        /// 左上角单元格内垂直偏移（EMU，>= 0）
+        row_off: i64,
+        /// 独立固定宽度（EMU，1 px = 9525 EMU，1 cm = 360000 EMU）
+        width_emu: i64,
+        /// 独立固定高度（EMU）
+        height_emu: i64,
+    },
+}
+
+impl ChartPlacement {
+    #[inline]
+    pub const fn default_free() -> Self {
+        Self::FreeSize {
+            col_off: 0,
+            row_off: 0,
+            width_emu: DEFAULT_FREE_CHART_W_EMU,
+            height_emu: DEFAULT_FREE_CHART_H_EMU,
+        }
+    }
+
+    #[inline]
+    pub fn free_px(col_off: i64, row_off: i64, width_px: f64, height_px: f64) -> Self {
+        Self::FreeSize {
+            col_off,
+            row_off,
+            width_emu: Self::px_to_emu(width_px),
+            height_emu: Self::px_to_emu(height_px),
+        }
+        .normalized()
+    }
+
+    #[inline]
+    pub fn is_free(&self) -> bool {
+        matches!(self, Self::FreeSize { .. })
+    }
+
+    #[inline]
+    pub fn is_cell_fit(&self) -> bool {
+        matches!(self, Self::CellFit)
+    }
+
+    #[inline]
+    pub fn emu_to_px(emu: i64) -> f64 {
+        emu as f64 / EMU_PER_PX as f64
+    }
+
+    #[inline]
+    pub fn px_to_emu(px: f64) -> i64 {
+        if !px.is_finite() {
+            return DEFAULT_FREE_CHART_W_EMU;
+        }
+        (px * EMU_PER_PX as f64).round() as i64
+    }
+
+    #[inline]
+    pub fn emu_to_cm(emu: i64) -> f64 {
+        emu as f64 / EMU_PER_CM as f64
+    }
+
+    #[inline]
+    pub fn cm_to_emu(cm: f64) -> i64 {
+        if !cm.is_finite() {
+            return DEFAULT_FREE_CHART_W_EMU;
+        }
+        (cm * EMU_PER_CM as f64).round() as i64
+    }
+
+    #[inline]
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::CellFit => Self::CellFit,
+            Self::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => Self::FreeSize {
+                col_off: col_off.clamp(0, MAX_CHART_CELL_OFF_EMU),
+                row_off: row_off.clamp(0, MAX_CHART_CELL_OFF_EMU),
+                width_emu: width_emu.clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU),
+                height_emu: height_emu.clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn valid(self) -> bool {
+        match self {
+            Self::CellFit => true,
+            Self::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                (0..=MAX_CHART_CELL_OFF_EMU).contains(&col_off)
+                    && (0..=MAX_CHART_CELL_OFF_EMU).contains(&row_off)
+                    && (MIN_CHART_W_EMU..=MAX_CHART_W_EMU).contains(&width_emu)
+                    && (MIN_CHART_H_EMU..=MAX_CHART_H_EMU).contains(&height_emu)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
     /// 运行期唯一标识（跨快照克隆保持不变，供后台保存回执精准关联新建图表）
@@ -1030,6 +1273,10 @@ pub struct Chart {
     pub legend: bool,
     /// 锚点（单元格坐标，含右下角 `(r1, c1, r2, c2)`）
     pub anchor: (u32, u32, u32, u32),
+    /// 定位与尺寸模式（贴合单元格 / 自由固定长宽）
+    pub placement: ChartPlacement,
+    /// 锁定纵横比（输入宽/高或拖拽缩放时保持当前宽高比）
+    pub lock_aspect: bool,
     /// 图例位置："r" 右侧 / "t" 顶部 / "b" 底部 / "l" 左侧；空表示无
     pub legend_pos: String,
     /// 图表部件路径（xl/charts/chartN.xml），空表示尚未落盘的新建图表
@@ -1092,6 +1339,8 @@ impl Default for Chart {
             series: Vec::new(),
             legend: true,
             anchor: (0, 0, 14, 8),
+            placement: ChartPlacement::CellFit,
+            lock_aspect: false,
             legend_pos: "r".into(),
             part: String::new(),
             drawing: String::new(),
@@ -1163,6 +1412,307 @@ impl Chart {
         self.y_fmt = self.y_axis.num_fmt.clone();
         self.y_min = self.y_axis.min;
         self.y_max = self.y_axis.max;
+    }
+
+    /// 判断磁盘/对端上的布局锚点是否与当前图表一致：
+    /// - `CellFit` 比较完整四元组 `anchor`；
+    /// - `FreeSize` 仅比较左上锚格 `(r1, c1)` 与 `placement`（`r2/c2` 为派生包围框）。
+    pub fn anchor_matches_layout(
+        &self,
+        anchor: (u32, u32, u32, u32),
+        placement: ChartPlacement,
+    ) -> bool {
+        if self.placement != placement {
+            return false;
+        }
+        match placement {
+            ChartPlacement::CellFit => self.anchor == anchor,
+            ChartPlacement::FreeSize { .. } => {
+                self.anchor.0 == anchor.0 && self.anchor.1 == anchor.1
+            }
+        }
+    }
+
+    /// 按给定的未缩放坐标轴计算图表像素矩形 `(x0, y0, w, h)`。
+    pub fn effective_rect_px(
+        &self,
+        cols: &crate::layout::Axis,
+        rows: &crate::layout::Axis,
+    ) -> (f32, f32, f32, f32) {
+        let (r1, c1, r2, c2) = self.anchor;
+        match self.placement {
+            ChartPlacement::CellFit => {
+                let x0 = cols.pos(c1);
+                let y0 = rows.pos(r1);
+                let x1 = cols.pos(c2);
+                let y1 = rows.pos(r2);
+                (x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+            }
+            ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                let x0 = cols.pos(c1) + (col_off as f32) / (EMU_PER_PX as f32);
+                let y0 = rows.pos(r1) + (row_off as f32) / (EMU_PER_PX as f32);
+                let w = (width_emu as f32 / EMU_PER_PX as f32).max(1.0);
+                let h = (height_emu as f32 / EMU_PER_PX as f32).max(1.0);
+                (x0, y0, w, h)
+            }
+        }
+    }
+
+    /// 计算图表在工作表上的实际物理尺寸（EMU，已跳过隐藏列/行）。
+    pub fn size_emu_on_sheet(&self, sheet: &Sheet) -> (i64, i64) {
+        match self.placement {
+            ChartPlacement::FreeSize {
+                width_emu,
+                height_emu,
+                ..
+            } => (
+                width_emu.clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU),
+                height_emu.clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU),
+            ),
+            ChartPlacement::CellFit => {
+                let (r1, c1, r2, c2) = self.anchor;
+                let w_px = visible_axis_span_px(
+                    &sheet.cols,
+                    sheet.hidden_cols.intervals(),
+                    &[],
+                    c1,
+                    c2,
+                );
+                let h_px = visible_axis_span_px(
+                    &sheet.rows,
+                    sheet.hidden_rows.intervals(),
+                    sheet.hidden_rows_user.intervals(),
+                    r1,
+                    r2,
+                );
+                (
+                    ChartPlacement::px_to_emu(w_px.max(1.0)).clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU),
+                    ChartPlacement::px_to_emu(h_px.max(1.0)).clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU),
+                )
+            }
+        }
+    }
+
+    /// 计算图表在工作表上的实际像素尺寸（未缩放逻辑像素）。
+    pub fn size_px_on_sheet(&self, sheet: &Sheet) -> (f64, f64) {
+        let (w, h) = self.size_emu_on_sheet(sheet);
+        (ChartPlacement::emu_to_px(w), ChartPlacement::emu_to_px(h))
+    }
+
+    /// 计算图表覆盖的单元格外接矩形 `(r1, c1, r2, c2)`（用于打印分页与范围估算，已计入隐藏行列）。
+    pub fn bounding_cells_on_sheet(&self, sheet: &Sheet) -> (u32, u32, u32, u32) {
+        let (r1, c1, r2, c2) = self.anchor;
+        match self.placement {
+            ChartPlacement::CellFit => (r1, c1, r2.max(r1.saturating_add(1)), c2.max(c1.saturating_add(1))),
+            ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                let dx = (col_off.max(0) as f64 + width_emu.max(MIN_CHART_W_EMU) as f64) / EMU_PER_PX as f64;
+                let dy = (row_off.max(0) as f64 + height_emu.max(MIN_CHART_H_EMU) as f64) / EMU_PER_PX as f64;
+                let end_c = advance_visible_axis(
+                    &sheet.cols,
+                    sheet.hidden_cols.intervals(),
+                    &[],
+                    c1,
+                    dx,
+                    16_383,
+                )
+                .max(c1.saturating_add(1))
+                .min(16_383);
+                let end_r = advance_visible_axis(
+                    &sheet.rows,
+                    sheet.hidden_rows.intervals(),
+                    sheet.hidden_rows_user.intervals(),
+                    r1,
+                    dy,
+                    1_048_575,
+                )
+                .max(r1.saturating_add(1))
+                .min(1_048_575);
+                (r1, c1, end_r, end_c)
+            }
+        }
+    }
+
+    /// 按当前工作表列宽/行高同步 `FreeSize` 图表的派生右下角包围格 `(r2, c2)`。
+    pub fn sync_free_anchor_span_on_sheet(&mut self, sheet: &Sheet) {
+        if self.placement.is_free() {
+            self.anchor = self.bounding_cells_on_sheet(sheet);
+        }
+    }
+
+    /// 切换为自由尺寸模式（保持当前视觉宽×高零跳变）。返回是否产生实际变更。
+    pub fn switch_to_free_size_on_sheet(&mut self, sheet: &Sheet) -> bool {
+        if self.placement.is_free() {
+            return false;
+        }
+        let (w_emu, h_emu) = self.size_emu_on_sheet(sheet);
+        self.placement = ChartPlacement::FreeSize {
+            col_off: 0,
+            row_off: 0,
+            width_emu: w_emu,
+            height_emu: h_emu,
+        }
+        .normalized();
+        self.sync_free_anchor_span_on_sheet(sheet);
+        true
+    }
+
+    /// 切换为贴合单元格模式（将四边吸附到最近可见单元格网格线）。返回是否产生实际变更。
+    pub fn switch_to_cell_fit_on_sheet(&mut self, sheet: &Sheet) -> bool {
+        let next_anchor = self.nearest_grid_cells_on_sheet(sheet);
+        if self.placement.is_cell_fit() && self.anchor == next_anchor {
+            return false;
+        }
+        self.anchor = next_anchor;
+        self.placement = ChartPlacement::CellFit;
+        true
+    }
+
+    /// 一次性将自由尺寸图表的四边对齐到最近的单元格网格线，并继续保持自由尺寸模式。
+    pub fn snap_free_to_grid_on_sheet(&mut self, sheet: &Sheet) -> bool {
+        let (r1, c1, r2, c2) = self.nearest_grid_cells_on_sheet(sheet);
+        let w_px = visible_axis_span_px(&sheet.cols, sheet.hidden_cols.intervals(), &[], c1, c2);
+        let h_px = visible_axis_span_px(
+            &sheet.rows,
+            sheet.hidden_rows.intervals(),
+            sheet.hidden_rows_user.intervals(),
+            r1,
+            r2,
+        );
+        let next_placement = ChartPlacement::FreeSize {
+            col_off: 0,
+            row_off: 0,
+            width_emu: ChartPlacement::px_to_emu(w_px.max(1.0)),
+            height_emu: ChartPlacement::px_to_emu(h_px.max(1.0)),
+        }
+        .normalized();
+        let next_anchor = (r1, c1, r2, c2);
+        if self.anchor == next_anchor && self.placement == next_placement {
+            return false;
+        }
+        self.anchor = next_anchor;
+        self.placement = next_placement;
+        self.sync_free_anchor_span_on_sheet(sheet);
+        true
+    }
+
+    /// 精确设置图表物理尺寸（EMU）；若当前为贴合单元格模式，自动切换为自由尺寸以精确生效。
+    pub fn set_free_size_emu_on_sheet(
+        &mut self,
+        sheet: &Sheet,
+        width_emu: i64,
+        height_emu: i64,
+    ) -> bool {
+        let (col_off, row_off) = match self.placement {
+            ChartPlacement::FreeSize {
+                col_off, row_off, ..
+            } => (col_off, row_off),
+            ChartPlacement::CellFit => (0, 0),
+        };
+        let next = ChartPlacement::FreeSize {
+            col_off,
+            row_off,
+            width_emu,
+            height_emu,
+        }
+        .normalized();
+        if self.placement == next {
+            return false;
+        }
+        self.placement = next;
+        self.sync_free_anchor_span_on_sheet(sheet);
+        true
+    }
+
+    /// 按指定目标纵横比 `num:den` 调整图表尺寸（保持当前宽度并按比例计算高度，自动切至自由尺寸）。
+    pub fn apply_aspect_ratio_on_sheet(&mut self, sheet: &Sheet, num: u32, den: u32) -> bool {
+        if num == 0 || den == 0 {
+            return false;
+        }
+        let (cur_w, _) = self.size_emu_on_sheet(sheet);
+        let ratio = num as f64 / den as f64;
+        let mut target_w = cur_w.clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU);
+        let mut target_h = (target_w as f64 / ratio).round() as i64;
+        if target_h < MIN_CHART_H_EMU {
+            target_h = MIN_CHART_H_EMU;
+            target_w = (target_h as f64 * ratio).round() as i64;
+        } else if target_h > MAX_CHART_H_EMU {
+            target_h = MAX_CHART_H_EMU;
+            target_w = (target_h as f64 * ratio).round() as i64;
+        }
+        target_w = target_w.clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU);
+        target_h = target_h.clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU);
+        self.set_free_size_emu_on_sheet(sheet, target_w, target_h)
+    }
+
+    fn nearest_grid_cells_on_sheet(&self, sheet: &Sheet) -> (u32, u32, u32, u32) {
+        let (r1, c1, r2, c2) = self.anchor;
+        match self.placement {
+            ChartPlacement::CellFit => (
+                r1.min(1_048_574),
+                c1.min(16_382),
+                r2.max(r1.saturating_add(1)).min(1_048_575),
+                c2.max(c1.saturating_add(1)).min(16_383),
+            ),
+            ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                let c_off_px = col_off.max(0) as f64 / EMU_PER_PX as f64;
+                let r_off_px = row_off.max(0) as f64 / EMU_PER_PX as f64;
+                let w_px = width_emu.max(MIN_CHART_W_EMU) as f64 / EMU_PER_PX as f64;
+                let h_px = height_emu.max(MIN_CHART_H_EMU) as f64 / EMU_PER_PX as f64;
+
+                let nc1 = snap_visible_axis_edge(
+                    &sheet.cols,
+                    sheet.hidden_cols.intervals(),
+                    &[],
+                    c1,
+                    c_off_px,
+                    16_382,
+                );
+                let nr1 = snap_visible_axis_edge(
+                    &sheet.rows,
+                    sheet.hidden_rows.intervals(),
+                    sheet.hidden_rows_user.intervals(),
+                    r1,
+                    r_off_px,
+                    1_048_574,
+                );
+                let nc2 = snap_visible_axis_edge(
+                    &sheet.cols,
+                    sheet.hidden_cols.intervals(),
+                    &[],
+                    c1,
+                    c_off_px + w_px,
+                    16_383,
+                )
+                .max(nc1.saturating_add(1))
+                .min(16_383);
+                let nr2 = snap_visible_axis_edge(
+                    &sheet.rows,
+                    sheet.hidden_rows.intervals(),
+                    sheet.hidden_rows_user.intervals(),
+                    r1,
+                    r_off_px + h_px,
+                    1_048_575,
+                )
+                .max(nr1.saturating_add(1))
+                .min(1_048_575);
+                (nr1, nc1, nr2, nc2)
+            }
+        }
     }
 
     /// 是否有任何可见系列挂在次坐标轴上
@@ -1253,6 +1803,47 @@ impl Chart {
         sorted.sort_unstable();
         sorted.dedup();
         sorted.len()
+    }
+
+    /// 为缺失工作表前缀的图表引用补齐源工作表名（用于跨表复制/粘贴或移动图表时不丢数据源链接）。
+    pub fn qualify_unqualified_refs_with_sheet(&mut self, sheet_name: &str) {
+        if sheet_name.is_empty() {
+            return;
+        }
+        let quoted = format!("'{}'!", sheet_name.replace('\'', "''"));
+        let qualify = |raw: &mut String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let (wrapped, inner) = if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2 {
+                (true, &trimmed[1..trimmed.len() - 1])
+            } else {
+                (false, trimmed)
+            };
+            let mut changed = false;
+            let mut parts: Vec<String> = Vec::new();
+            for seg in inner.split(',') {
+                let s = seg.trim();
+                if s.is_empty() || s.contains('!') {
+                    parts.push(s.to_owned());
+                } else {
+                    changed = true;
+                    parts.push(format!("{quoted}{s}"));
+                }
+            }
+            if changed {
+                let joined = parts.join(",");
+                *raw = if wrapped { format!("({joined})") } else { joined };
+            }
+        };
+        qualify(&mut self.source_range);
+        for s in &mut self.series {
+            qualify(&mut s.name_ref);
+            qualify(&mut s.cat_ref);
+            qualify(&mut s.val_ref);
+            qualify(&mut s.size_ref);
+        }
     }
 
     /// 筛选后是否仍有至少一个可见系列和可见类别（用于画布提示「已筛选隐藏全部数据」）。
@@ -1392,6 +1983,8 @@ impl Chart {
             series: self.series.iter().map(Series::clone_without_data).collect(),
             legend: self.legend,
             anchor: self.anchor,
+            placement: self.placement,
+            lock_aspect: self.lock_aspect,
             legend_pos: self.legend_pos.clone(),
             part: self.part.clone(),
             drawing: self.drawing.clone(),
@@ -1484,6 +2077,11 @@ impl Chart {
         self.style.plot_vis_only.hash(&mut h);
         self.style.blank_policy.hash(&mut h);
         self.style.switch_row_col.hash(&mut h);
+        self.style.bg_color.hash(&mut h);
+        self.style.border_color.hash(&mut h);
+        self.style.no_border.hash(&mut h);
+        self.style.effective_border_width_px().to_bits().hash(&mut h);
+        self.style.effective_font_scale_pct().hash(&mut h);
         hash_axis(&self.x_axis, &mut h);
         hash_axis(&self.y_axis, &mut h);
         hash_axis(&self.y2_axis, &mut h);
@@ -1811,7 +2409,7 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
         None => crate::xlsx::read_zip_text(zip, &drawing_path)?.into(),
     };
 
-    let anchors = parse_drawing_anchors(&drawing_xml);
+    let anchors = parse_drawing_anchors_full(&drawing_xml);
     if anchors.is_empty() {
         return Ok(Vec::new());
     }
@@ -1869,7 +2467,10 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
     }
     let mut out = Vec::new();
     let frames = crate::chart_write::chart_frame_layouts(&drawing_xml);
-    for (n, (anchor, rid)) in anchors.into_iter().enumerate() {
+    for (n, parsed_anchor) in anchors.into_iter().enumerate() {
+        let anchor = parsed_anchor.anchor;
+        let placement = parsed_anchor.placement;
+        let rid = parsed_anchor.rid;
         let (cp, is_ex) = chart_targets
             .get(&rid)
             .cloned()
@@ -1912,7 +2513,11 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
             ..Chart::default()
         });
         ch.anchor = anchor;
-        (ch.rotation,ch.picture_depth) = frames.get(n).copied().unwrap_or((0,usize::MAX));
+        ch.placement = placement;
+        let (rot, depth, lock_aspect) = frames.get(n).copied().unwrap_or((0, usize::MAX, false));
+        ch.rotation = rot;
+        ch.picture_depth = depth;
+        ch.lock_aspect = lock_aspect;
         ch.part = cp;
         ch.drawing = drawing_path.clone();
         ch.is_chartex = is_ex;
@@ -2023,8 +2628,162 @@ fn find_rel_target(xml: &str, type_suffix: &str) -> Option<String> {
     None
 }
 
-/// twoCellAnchor / oneCellAnchor：取 from 的 col/row、to 的 col/row 与内部 chart 的 r:id
-pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), String)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedChartAnchor {
+    pub anchor: (u32, u32, u32, u32),
+    pub placement: ChartPlacement,
+    pub rid: String,
+}
+
+fn next_hidden_end(idx: u32, h1: &[(u32, u32)], h2: &[(u32, u32)]) -> Option<u32> {
+    let find = |iv: &[(u32, u32)]| -> Option<u32> {
+        let p = iv.partition_point(|&(lo, _)| lo <= idx);
+        (p > 0 && idx <= iv[p - 1].1).then_some(iv[p - 1].1)
+    };
+    match (find(h1), find(h2)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn next_hidden_start_after(idx: u32, h1: &[(u32, u32)], h2: &[(u32, u32)]) -> Option<u32> {
+    let find = |iv: &[(u32, u32)]| -> Option<u32> {
+        let p = iv.partition_point(|&(lo, _)| lo <= idx);
+        iv.get(p).map(|&(lo, _)| lo)
+    };
+    match (find(h1), find(h2)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn visible_axis_span_px(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    start: u32,
+    end: u32,
+) -> f64 {
+    if end <= start {
+        return 0.0;
+    }
+    if h1.is_empty() && h2.is_empty() {
+        return (axis.pos(end) - axis.pos(start)).max(0.0) as f64;
+    }
+    let mut cur = start;
+    let mut sum = 0.0f64;
+    while cur < end {
+        if let Some(hi) = next_hidden_end(cur, h1, h2) {
+            cur = hi.saturating_add(1);
+            continue;
+        }
+        let seg_end = next_hidden_start_after(cur, h1, h2).map_or(end, |lo| lo.min(end));
+        if seg_end > cur {
+            sum += (axis.pos(seg_end) - axis.pos(cur)).max(0.0) as f64;
+            cur = seg_end;
+        } else {
+            break;
+        }
+    }
+    sum
+}
+
+fn advance_visible_axis(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    start: u32,
+    delta_px: f64,
+    max_idx: u32,
+) -> u32 {
+    if delta_px <= 0.0 || start >= max_idx {
+        return start.min(max_idx);
+    }
+    if h1.is_empty() && h2.is_empty() {
+        let target = axis.pos(start) + delta_px as f32;
+        let idx = axis.index_at(target).min(max_idx);
+        return if target > axis.pos(idx) + 0.5 {
+            idx.saturating_add(1).min(max_idx)
+        } else {
+            idx
+        };
+    }
+    let mut cur = start;
+    let mut rem = delta_px;
+    while cur < max_idx && rem > 0.5 {
+        if let Some(hi) = next_hidden_end(cur, h1, h2) {
+            cur = hi.saturating_add(1);
+            continue;
+        }
+        let seg_end = next_hidden_start_after(cur, h1, h2).map_or(max_idx, |lo| lo.min(max_idx));
+        let seg_px = (axis.pos(seg_end) - axis.pos(cur)).max(0.0) as f64;
+        if rem <= seg_px {
+            let target = axis.pos(cur) + rem as f32;
+            let idx = axis.index_at(target).min(seg_end);
+            return if target > axis.pos(idx) + 0.5 {
+                idx.saturating_add(1).min(max_idx)
+            } else {
+                idx
+            };
+        }
+        rem -= seg_px;
+        cur = seg_end;
+    }
+    cur.min(max_idx)
+}
+
+fn snap_visible_axis_edge(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    start: u32,
+    delta_px: f64,
+    max_idx: u32,
+) -> u32 {
+    if delta_px <= 0.0 || start >= max_idx {
+        return start.min(max_idx);
+    }
+    if h1.is_empty() && h2.is_empty() {
+        let target = axis.pos(start) + delta_px as f32;
+        let idx = axis.index_at(target).min(max_idx);
+        let size = axis.size(idx).max(0.0);
+        let into = (target - axis.pos(idx)).max(0.0);
+        return if idx < max_idx && size > 0.0 && into > size * 0.5 {
+            idx.saturating_add(1)
+        } else {
+            idx
+        };
+    }
+    let mut cur = start;
+    let mut rem = delta_px;
+    while cur < max_idx && rem > 0.0 {
+        if let Some(hi) = next_hidden_end(cur, h1, h2) {
+            cur = hi.saturating_add(1);
+            continue;
+        }
+        let seg_end = next_hidden_start_after(cur, h1, h2).map_or(max_idx, |lo| lo.min(max_idx));
+        let seg_px = (axis.pos(seg_end) - axis.pos(cur)).max(0.0) as f64;
+        if rem <= seg_px {
+            let target = axis.pos(cur) + rem as f32;
+            let idx = axis.index_at(target).min(seg_end);
+            let size = axis.size(idx).max(0.0);
+            let into = (target - axis.pos(idx)).max(0.0);
+            return if idx < max_idx && size > 0.0 && into > size * 0.5 {
+                idx.saturating_add(1)
+            } else {
+                idx
+            };
+        }
+        rem -= seg_px;
+        cur = seg_end;
+    }
+    cur.min(max_idx)
+}
+
+/// twoCellAnchor / oneCellAnchor / absoluteAnchor：解析单元格锚点、自由尺寸与图表 r:id
+pub(crate) fn parse_drawing_anchors_full(xml: &str) -> Vec<ParsedChartAnchor> {
     if !xml.contains("chart") {
         return Vec::new();
     }
@@ -2061,16 +2820,92 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
             .unwrap_or(chunk_rest.len());
         let chunk = &chunk_rest[..end_pos];
 
-        let (fc, fr) = extract_cell(chunk, "from").unwrap_or((0, 0));
-        let (tc, tr) = match extract_cell(chunk, "to") {
-            Some(v) => v,
-            None => {
-                let cx = extract_ext(chunk, "cx").unwrap_or(4_000_000) as f32 / 9525.0;
-                let cy = extract_ext(chunk, "cy").unwrap_or(2_000_000) as f32 / 9525.0;
-                let dcol = (cx / 104.0).round().max(1.0) as u32;
-                let drow = (cy / 22.0).round().max(1.0) as u32;
-                (fc.saturating_add(dcol), fr.saturating_add(drow))
+        let is_one_cell = chunk.starts_with("<xdr:oneCellAnchor") || chunk.starts_with("<oneCellAnchor");
+        let is_absolute = chunk.starts_with("<xdr:absoluteAnchor") || chunk.starts_with("<absoluteAnchor");
+        let header = chunk
+            .find("<xdr:graphicFrame")
+            .or_else(|| chunk.find("<graphicFrame"))
+            .map_or(chunk, |i| &chunk[..i]);
+
+        let (anchor, placement) = if is_one_cell {
+            let (fc, fr, f_col_off, f_row_off) = extract_marker(header, "from").unwrap_or((0, 0, 0, 0));
+            let ext = extract_tag_slice(header, "ext").unwrap_or("");
+            let cx = extract_ext(ext, "cx").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_W_EMU);
+            let cy = extract_ext(ext, "cy").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_H_EMU);
+            let placement = ChartPlacement::FreeSize {
+                col_off: f_col_off,
+                row_off: f_row_off,
+                width_emu: cx,
+                height_emu: cy,
             }
+            .normalized();
+            let (w_emu, h_emu) = match placement {
+                ChartPlacement::FreeSize {
+                    width_emu,
+                    height_emu,
+                    ..
+                } => (width_emu, height_emu),
+                ChartPlacement::CellFit => (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU),
+            };
+            let dcol = ((w_emu as f64 / EMU_PER_PX as f64) / crate::layout::DEFAULT_COL_W as f64)
+                .round()
+                .max(1.0) as u32;
+            let drow = ((h_emu as f64 / EMU_PER_PX as f64) / crate::layout::DEFAULT_ROW_H as f64)
+                .round()
+                .max(1.0) as u32;
+            let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
+            let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
+            ((fr, fc, tr, tc), placement)
+        } else if is_absolute {
+            let pos = extract_tag_slice(header, "pos").unwrap_or("");
+            let px_x = (extract_ext(pos, "x").unwrap_or(0).max(0) as f64) / EMU_PER_PX as f64;
+            let px_y = (extract_ext(pos, "y").unwrap_or(0).max(0) as f64) / EMU_PER_PX as f64;
+            let def_cw = crate::layout::DEFAULT_COL_W as f64;
+            let def_rh = crate::layout::DEFAULT_ROW_H as f64;
+            let fc = ((px_x / def_cw).floor() as u32).min(16_382);
+            let fr = ((px_y / def_rh).floor() as u32).min(1_048_574);
+            let col_off = ((px_x - fc as f64 * def_cw).max(0.0) * EMU_PER_PX as f64).round() as i64;
+            let row_off = ((px_y - fr as f64 * def_rh).max(0.0) * EMU_PER_PX as f64).round() as i64;
+            let ext = extract_tag_slice(header, "ext").unwrap_or("");
+            let cx = extract_ext(ext, "cx").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_W_EMU);
+            let cy = extract_ext(ext, "cy").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_H_EMU);
+            let placement = ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu: cx,
+                height_emu: cy,
+            }
+            .normalized();
+            let (w_emu, h_emu) = match placement {
+                ChartPlacement::FreeSize {
+                    width_emu,
+                    height_emu,
+                    ..
+                } => (width_emu, height_emu),
+                ChartPlacement::CellFit => (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU),
+            };
+            let dcol = ((w_emu as f64 / EMU_PER_PX as f64) / def_cw).round().max(1.0) as u32;
+            let drow = ((h_emu as f64 / EMU_PER_PX as f64) / def_rh).round().max(1.0) as u32;
+            let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
+            let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
+            ((fr, fc, tr, tc), placement)
+        } else {
+            let (fc, fr, _, _) = extract_marker(header, "from").unwrap_or((0, 0, 0, 0));
+            let (tc, tr, _, _) = match extract_marker(header, "to") {
+                Some(v) => v,
+                None => {
+                    let ext = extract_tag_slice(header, "ext").unwrap_or("");
+                    let cx = extract_ext(ext, "cx").unwrap_or(DEFAULT_FREE_CHART_W_EMU) as f32 / 9525.0;
+                    let cy = extract_ext(ext, "cy").unwrap_or(DEFAULT_FREE_CHART_H_EMU) as f32 / 9525.0;
+                    let dcol = (cx / crate::layout::DEFAULT_COL_W).round().max(1.0) as u32;
+                    let drow = (cy / crate::layout::DEFAULT_ROW_H).round().max(1.0) as u32;
+                    (fc.saturating_add(dcol), fr.saturating_add(drow), 0, 0)
+                }
+            };
+            (
+                (fr, fc, tr.max(fr.saturating_add(1)), tc.max(fc.saturating_add(1))),
+                ChartPlacement::CellFit,
+            )
         };
         if let Some(rid) = extract_attr(chunk, "r:id") {
             // 只认图表锚点，避免把图片/文本框的 r:id 当成图表
@@ -2079,7 +2914,11 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
                 || chunk.contains(":chart")
                 || chunk.contains("<chart ")
             {
-                out.push(((fr, fc, tr.max(fr.saturating_add(1)), tc.max(fc.saturating_add(1))), rid));
+                out.push(ParsedChartAnchor {
+                    anchor,
+                    placement,
+                    rid,
+                });
             }
         }
         rest = &chunk_rest[end_pos.max(1)..];
@@ -2090,7 +2929,15 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
     out
 }
 
-fn extract_cell(chunk: &str, tag: &str) -> Option<(u32, u32)> {
+/// twoCellAnchor / oneCellAnchor：取 from 的 col/row、to 的 col/row 与内部 chart 的 r:id
+pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), String)> {
+    parse_drawing_anchors_full(xml)
+        .into_iter()
+        .map(|a| (a.anchor, a.rid))
+        .collect()
+}
+
+fn extract_marker(chunk: &str, tag: &str) -> Option<(u32, u32, i64, i64)> {
     let open = ["<xdr:", "<"].iter().find_map(|p| {
         let pat = format!("{p}{tag}>");
         chunk.find(&pat).map(|i| (i, pat.clone()))
@@ -2102,10 +2949,39 @@ fn extract_cell(chunk: &str, tag: &str) -> Option<(u32, u32)> {
     let body = &chunk[start..close];
     let col = tag_value(body, "col")?;
     let row = tag_value(body, "row")?;
-    Some((col, row))
+    let col_off = tag_value_i64(body, "colOff").unwrap_or(0);
+    let row_off = tag_value_i64(body, "rowOff").unwrap_or(0);
+    Some((col, row, col_off, row_off))
+}
+
+fn extract_tag_slice<'a>(chunk: &'a str, tag: &str) -> Option<&'a str> {
+    for pre in ["<xdr:", "<"] {
+        let pat = format!("{pre}{tag}");
+        if let Some(i) = chunk.find(&pat) {
+            let after = i + pat.len();
+            if chunk
+                .as_bytes()
+                .get(after)
+                .is_some_and(|&b| matches!(b, b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n'))
+            {
+                let end = chunk[i..].find('>')? + i + 1;
+                return Some(&chunk[i..end]);
+            }
+        }
+    }
+    None
 }
 
 fn tag_value(body: &str, tag: &str) -> Option<u32> {
+    let pat = ["<xdr:", "<"]
+        .iter()
+        .find_map(|p| body.find(&format!("{p}{tag}>")).map(|i| (i, p.to_string())))?;
+    let start = pat.0 + pat.1.len() + tag.len() + 1;
+    let end = body[start..].find('<')? + start;
+    body[start..end].trim().parse().ok()
+}
+
+fn tag_value_i64(body: &str, tag: &str) -> Option<i64> {
     let pat = ["<xdr:", "<"]
         .iter()
         .find_map(|p| body.find(&format!("{p}{tag}>")).map(|i| (i, p.to_string())))?;
@@ -2687,6 +3563,65 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
         ch.y2_axis = y2.clone();
     }
 
+    // 3. 解析图表整体卡片 <c:chartSpace>/<c:spPr>（填充与外框轮廓，兼容 Excel/WPS 标准 OOXML）
+    if let Some(doc) = &parsed_doc {
+        let root = doc.root_element();
+        if root.tag_name().name() == "chartSpace"
+            && let Some(sp_pr) = root.children().find(|n| n.is_element() && n.tag_name().name() == "spPr")
+        {
+            for child in sp_pr.children().filter(|n| n.is_element()) {
+                match child.tag_name().name() {
+                    "noFill" => {
+                        ch.style.transparent_bg = true;
+                        ch.style.bg_color = None;
+                    }
+                    "solidFill" => {
+                        if let Some(rgb) = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                            .and_then(|n| n.attribute("val"))
+                            .and_then(parse_rgb_hex)
+                        {
+                            ch.style.bg_color = Some(rgb);
+                            ch.style.transparent_bg = false;
+                        }
+                    }
+                    "ln" => {
+                        if child.children().any(|n| n.is_element() && n.tag_name().name() == "noFill") {
+                            ch.style.no_border = true;
+                            ch.style.border_color = None;
+                            ch.style.border_width_pt = 0.0;
+                        } else {
+                            if let Some(w_pt) = child
+                                .attribute("w")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .filter(|&emu| emu > 0.0)
+                                .map(|emu| (emu / 12700.0) as f32)
+                            {
+                                ch.style.border_width_pt =
+                                    (w_pt.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+                                ch.style.no_border = false;
+                            }
+                            if let Some(rgb) = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "solidFill")
+                                .and_then(|sf| {
+                                    sf.children()
+                                        .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                                })
+                                .and_then(|n| n.attribute("val"))
+                                .and_then(parse_rgb_hex)
+                            {
+                                ch.style.border_color = Some(rgb);
+                                ch.style.no_border = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
@@ -2716,6 +3651,37 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
     }
     if let Some(v) = extract_attr(body, "transparentBg") {
         ch.style.transparent_bg = v == "1";
+        if ch.style.transparent_bg {
+            ch.style.bg_color = None;
+        }
+    }
+    if let Some(v) = extract_attr(body, "bgColor").and_then(|s| parse_rgb_hex(&s)) {
+        ch.style.bg_color = Some(v);
+        ch.style.transparent_bg = false;
+    }
+    if let Some(v) = extract_attr(body, "noBorder") {
+        ch.style.no_border = v == "1";
+        if ch.style.no_border {
+            ch.style.border_color = None;
+            ch.style.border_width_pt = 0.0;
+        }
+    }
+    if let Some(v) = extract_attr(body, "borderColor").and_then(|s| parse_rgb_hex(&s)) {
+        ch.style.border_color = Some(v);
+        ch.style.no_border = false;
+    }
+    if let Some(v) = extract_attr(body, "borderW")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        ch.style.border_width_pt = (v.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+        ch.style.no_border = false;
+    }
+    if let Some(v) = extract_attr(body, "fontScale")
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&v| v > 0)
+    {
+        ch.style.font_scale_pct = if v == 100 { 0 } else { v.clamp(75, 150) };
     }
     if let Some(v) = extract_attr(body, "switchRowCol") {
         ch.style.switch_row_col = v == "1";
@@ -4606,6 +5572,313 @@ mod tests {
         ch_oob.hidden_categories = vec![0, 2, 10, 99];
         refresh_chart_from_sheets(&mut ch_oob, &wb.sheets, 0, Some(&wb.styles), wb.date_system);
         assert_eq!(ch_oob.hidden_categories, vec![0, 2], "refresh must clamp indices >= category_count");
+    }
+
+    #[test]
+    fn chart_free_size_and_cell_fit_geometry_column_resize_structural_shift_and_xlsx_roundtrip() {
+        use crate::model::{Cell, Value, Workbook};
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("月份"), formula: None });
+            sh.set(0, 1, Cell { value: Value::text("收入"), formula: None });
+            for i in 1..=4u32 {
+                sh.set(i, 0, Cell { value: Value::text(format!("{i}月")), formula: None });
+                sh.set(i, 1, Cell { value: Value::Number(100.0 * i as f64), formula: None });
+            }
+        }
+        let ch = crate::chart_engine::build_smart_chart(
+            wb.sheet(0),
+            &wb.sheet(0).name,
+            (0, 0, 4, 1),
+            "月度收入",
+            ChartKind::Column,
+            false,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        // 1) 新建智能图表默认采用自由尺寸（精确 16:9，560×315 px = 14.82×8.33 cm）
+        assert_eq!(ch.placement, ChartPlacement::default_free());
+        assert!(!ch.lock_aspect);
+        assert_eq!(
+            ch.size_emu_on_sheet(wb.sheet(0)),
+            (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU)
+        );
+        {
+            let sh = wb.sheet_mut(0);
+            sh.charts.push(ch);
+            sh.charts_dirty = true;
+        }
+
+        // 2) 调整图表下方单元格列宽与行高，自由尺寸图表宽高保持严格不变
+        {
+            let sh = wb.sheet_mut(0);
+            sh.cols.set(3, 180.0);
+            sh.cols.set(4, 210.0);
+            sh.rows.set(2, 64.0);
+            let c = &sh.charts[0];
+            assert_eq!(
+                c.size_emu_on_sheet(sh),
+                (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU)
+            );
+            let (_, _, w_px, h_px) = c.effective_rect_px(&sh.cols, &sh.rows);
+            assert!((w_px - 560.0).abs() < 0.01);
+            assert!((h_px - 315.0).abs() < 0.01);
+        }
+
+        // 3) 精确按厘米设置尺寸（12.50 × 8.00 cm）+ 亚格偏移 + 锁定纵横比，并验证行列结构位移不拉伸自由尺寸
+        let w_125 = ChartPlacement::cm_to_emu(12.5);
+        let h_80 = ChartPlacement::cm_to_emu(8.0);
+        {
+            let sh = wb.sheet_mut(0);
+            let mut updated = sh.charts[0].clone();
+            updated.anchor = (3, 4, 18, 10);
+            updated.placement = ChartPlacement::FreeSize {
+                col_off: 190_500, // 20 px
+                row_off: 95_250,  // 10 px
+                width_emu: w_125,
+                height_emu: h_80,
+            };
+            updated.lock_aspect = true;
+            updated.sync_free_anchor_span_on_sheet(sh);
+            sh.charts[0] = updated;
+            sh.charts_dirty = true;
+        }
+        // 在图表上方第 1 行插入 2 行：左上锚格向下刚性平移 2 行，尺寸与偏移严格不变
+        wb.sheet_mut(0).insert_rows(1, 2);
+        {
+            let c = &wb.sheet(0).charts[0];
+            assert_eq!(c.anchor.0, 5);
+            assert_eq!(c.anchor.1, 4);
+            assert_eq!(
+                c.placement,
+                ChartPlacement::FreeSize {
+                    col_off: 190_500,
+                    row_off: 95_250,
+                    width_emu: w_125,
+                    height_emu: h_80,
+                }
+            );
+        }
+        // 在图表内部第 8 行插入 3 行：自由尺寸图表既不漂移起点也不被拉长
+        wb.sheet_mut(0).insert_rows(8, 3);
+        {
+            let c = &wb.sheet(0).charts[0];
+            assert_eq!(c.anchor.0, 5);
+            assert_eq!(
+                c.placement,
+                ChartPlacement::FreeSize {
+                    col_off: 190_500,
+                    row_off: 95_250,
+                    width_emu: w_125,
+                    height_emu: h_80,
+                }
+            );
+        }
+
+        // 4) 保存为 .xlsx 并检查 OOXML oneCellAnchor 与 noChangeAspect="1"，重开逐字段无损还原
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart_free_size_roundtrip.xlsx");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let drawing_xml = crate::xlsx::read_zip_text(&mut zip, "xl/drawings/drawing1.xml").unwrap();
+            assert!(
+                drawing_xml.contains("<xdr:oneCellAnchor>"),
+                "FreeSize chart must write standard OOXML oneCellAnchor: {drawing_xml}"
+            );
+            assert!(
+                drawing_xml.contains(&format!("cx=\"{w_125}\" cy=\"{h_80}\"")),
+                "FreeSize chart must store exact EMU dimensions: {drawing_xml}"
+            );
+            assert!(
+                drawing_xml.contains("noChangeAspect=\"1\""),
+                "lock_aspect must write graphicFrameLocks noChangeAspect=1: {drawing_xml}"
+            );
+        }
+        let mut reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheet(0).charts.len(), 1);
+        let rc = &reopened.sheet(0).charts[0];
+        assert_eq!(rc.anchor.0, 5);
+        assert_eq!(rc.anchor.1, 4);
+        assert_eq!(
+            rc.placement,
+            ChartPlacement::FreeSize {
+                col_off: 190_500,
+                row_off: 95_250,
+                width_emu: w_125,
+                height_emu: h_80,
+            }
+        );
+        assert!(rc.lock_aspect);
+
+        // 5) 验证打印分页与矢量绘制能够正确包含自由尺寸图表且不受列宽改变影响
+        let layout = crate::print::paginate(reopened.sheet(0), &reopened.sheet(0).page);
+        assert!(!layout.pages.is_empty());
+        let page_out = crate::print::page_ops(&reopened, 0, &layout, 0);
+        assert!(!page_out.rects.is_empty(), "FreeSize chart must emit vector rects in print output");
+
+        // 6) 切换为贴合单元格模式（CellFit）并解锁纵横比，保存重开后应变为 twoCellAnchor 且随列宽伸缩
+        {
+            let sh = reopened.sheet_mut(0);
+            let mut switched = sh.charts[0].clone();
+            assert!(switched.switch_to_cell_fit_on_sheet(sh));
+            switched.lock_aspect = false;
+            sh.charts[0] = switched;
+            sh.charts_dirty = true;
+        }
+        crate::xlsx::save_atomic(&path, &reopened).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let drawing_xml = crate::xlsx::read_zip_text(&mut zip, "xl/drawings/drawing1.xml").unwrap();
+            assert!(
+                drawing_xml.contains("<xdr:twoCellAnchor"),
+                "CellFit chart must rewrite to twoCellAnchor: {drawing_xml}"
+            );
+            assert!(
+                !drawing_xml.contains("noChangeAspect=\"1\""),
+                "unlocking lock_aspect must clear noChangeAspect=1: {drawing_xml}"
+            );
+        }
+        let mut reopened_fit = crate::xlsx::load(&path).unwrap();
+        let fit_c = &reopened_fit.sheet(0).charts[0];
+        assert_eq!(fit_c.placement, ChartPlacement::CellFit);
+        assert!(!fit_c.lock_aspect);
+        let (fit_w_before, _) = fit_c.size_emu_on_sheet(reopened_fit.sheet(0));
+        let col_inside = fit_c.anchor.1;
+        reopened_fit.sheet_mut(0).cols.set(col_inside, 260.0);
+        let (fit_w_after, _) = reopened_fit.sheet(0).charts[0].size_emu_on_sheet(reopened_fit.sheet(0));
+        assert!(
+            fit_w_after > fit_w_before,
+            "CellFit chart must stretch when underlying column widens: before={fit_w_before} after={fit_w_after}"
+        );
+    }
+
+    #[test]
+    fn chart_card_fill_outline_font_scale_ooxml_svg_print_and_cross_sheet_ref_roundtrip() {
+        use crate::{Cell, Value, Workbook};
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "Q1'Sales Data".into();
+            for (c, h) in ["月", "营收", "利润"].iter().enumerate() {
+                sh.set(
+                    0,
+                    c as u32,
+                    Cell {
+                        value: Value::Text((*h).into()),
+                        formula: None,
+                    },
+                );
+            }
+            for (r, (m, rev, prof)) in [("1月", 120.0, 32.0), ("2月", 180.0, 48.0), ("3月", 210.0, 65.0)]
+                .iter()
+                .enumerate()
+            {
+                sh.set(r as u32 + 1, 0, Cell { value: Value::Text((*m).into()), formula: None });
+                sh.set(r as u32 + 1, 1, Cell { value: Value::Number(*rev), formula: None });
+                sh.set(r as u32 + 1, 2, Cell { value: Value::Number(*prof), formula: None });
+            }
+        }
+        let mut ch = crate::chart_engine::build_smart_chart(
+            wb.sheet(0),
+            &wb.sheet(0).name,
+            (0, 0, 3, 2),
+            "季度看板",
+            ChartKind::Column,
+            false,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        let base_hash = ch.content_hash();
+
+        // 1) 自定义深色填充 + 自定义蓝色粗轮廓 + 130% 大屏字号
+        ch.style.bg_color = Some([15, 23, 42]);
+        ch.style.border_color = Some([37, 99, 235]);
+        ch.style.border_width_pt = 2.25;
+        ch.style.font_scale_pct = 130;
+        assert_ne!(ch.content_hash(), base_hash, "custom fill/border/font_scale must change content_hash");
+
+        // 深色卡片填充须自动适配高对比度浅色文字
+        let mut th = crate::chart_engine::theme_spec(ch.style.theme);
+        assert!(!th.is_dark);
+        crate::chart_engine::apply_custom_style_to_theme(&mut th, &ch.style);
+        assert!(th.is_dark, "dark bg_color must adapt theme to light foreground ink");
+        assert_eq!(th.bg, [15, 23, 42]);
+        assert_eq!(th.border, [37, 99, 235]);
+        assert!(th.title_fg[0] > 200);
+
+        // SVG 与打印向量输出均应反映自定义底色、轮廓线宽与缩放字号
+        let svg = crate::chart_svg::render_chart_svg(&ch, 560.0, 315.0, wb.date_system);
+        assert!(svg.contains("fill=\"#0F172A\""), "SVG must render custom bg_color: {svg}");
+        assert!(svg.contains("stroke=\"#2563EB\""), "SVG must render custom border_color: {svg}");
+        assert!(svg.contains("stroke-width=\"3.00\""), "SVG must render 2.25pt (=3.00px) stroke: {svg}");
+        assert!(svg.contains("font-size=\"19.5\""), "SVG title must scale by 130% (15*1.3=19.5): {svg}");
+
+        let mut print_ops = crate::print::Out::default();
+        crate::print::draw_chart_in_bounds(&ch, (0.0, 0.0, 420.0, 236.0), false, &mut print_ops);
+        assert!(print_ops.rects.iter().any(|r| r.4 == [15, 23, 42]), "print must emit custom bg rect");
+        assert!(
+            print_ops.lines.iter().any(|l| l.5 == [37, 99, 235] && (l.4 - 2.25).abs() < 0.05),
+            "print must emit custom border stroke & width"
+        );
+
+        // 2) OOXML 标准 <c:chartSpace>/<c:spPr> 与 .xlsx 保存重开完整往返
+        let xml = crate::chart_write::chart_xml_for_test(&ch);
+        assert!(xml.contains("<c:spPr><a:solidFill><a:srgbClr val=\"0F172A\"/></a:solidFill><a:ln w=\"28575\"><a:solidFill><a:srgbClr val=\"2563EB\"/></a:solidFill></a:ln></c:spPr>"), "unexpected spPr XML: {xml}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "cellan_chart_surface_rt_{}_{}",
+            std::process::id(),
+            ChartUid::next().raw()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("surface_roundtrip.xlsx");
+        wb.sheet_mut(0).charts.push(ch);
+        wb.sheet_mut(0).charts_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let rc = &reopened.sheet(0).charts[0];
+        assert_eq!(rc.style.bg_color, Some([15, 23, 42]));
+        assert_eq!(rc.style.border_color, Some([37, 99, 235]));
+        assert!((rc.style.border_width_pt - 2.25).abs() < 0.02);
+        assert_eq!(rc.style.effective_font_scale_pct(), 130);
+        assert!(!rc.style.transparent_bg && !rc.style.no_border);
+
+        // 3) 兼容解析外部 Excel/WPS 生成的纯标准 <c:chartSpace><c:spPr>（无 <cellan:meta>）
+        let ext_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:val><c:numLit><c:pt idx="0"><c:v>10</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart>
+              <c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>
+            </c:chartSpace>"#;
+        let parsed_ext = parse_chart(ext_xml).expect("parse external spPr chart");
+        assert!(parsed_ext.style.transparent_bg, "external <a:noFill/> must set transparent_bg");
+        assert!(parsed_ext.style.no_border, "external <a:ln><a:noFill/></a:ln> must set no_border");
+
+        // 4) 跨表引用补齐（含单引号转义与逗号多区引用，已有表名前缀保持不动）
+        let mut ref_ch = Chart::default();
+        ref_ch.source_range = "$A$1:$C$4".into();
+        ref_ch.series.push(Series {
+            name_ref: "$B$1".into(),
+            cat_ref: "($A$2:$A$3,$A$4:$A$4)".into(),
+            val_ref: "OtherSheet!$B$2:$B$4".into(),
+            ..Series::default()
+        });
+        ref_ch.qualify_unqualified_refs_with_sheet("Q1'Sales Data");
+        assert_eq!(ref_ch.source_range, "'Q1''Sales Data'!$A$1:$C$4");
+        assert_eq!(ref_ch.series[0].name_ref, "'Q1''Sales Data'!$B$1");
+        assert_eq!(
+            ref_ch.series[0].cat_ref,
+            "('Q1''Sales Data'!$A$2:$A$3,'Q1''Sales Data'!$A$4:$A$4)"
+        );
+        assert_eq!(ref_ch.series[0].val_ref, "OtherSheet!$B$2:$B$4");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

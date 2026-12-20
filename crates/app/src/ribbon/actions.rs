@@ -555,6 +555,11 @@ impl SheetApp {
                     .chart_at_sel()
                     .is_some_and(|c| c.series.iter().any(|s| !s.trendlines.is_empty()));
             }
+            "ChartToggleFitToCells" => {
+                let ch = self.chart_at_sel();
+                st.checked = ch.is_some_and(|c| c.placement.is_cell_fit());
+                st.enabled = ch.is_some();
+            }
             "SparkTypeLine" => {
                 if let Some(sp) = self.spark_at_sel() {
                     st.checked = sp.kind == sheetcore::sparkline::SparkKind::Line;
@@ -2368,6 +2373,9 @@ impl SheetApp {
             }
             "ChartSwitchRowCol" => self.switch_selected_chart_row_col(),
             "ChartCycleTheme" => self.cycle_selected_chart_theme(),
+            "ChartToggleFitToCells" => {
+                self.toggle_selected_chart_fit_to_cells();
+            }
             "ChartFilter" => self.open_chart_filter_for_selected(ctx),
             "ChartToggleLabels" => self.toggle_selected_chart_labels(),
             "ChartToggleTrendline" => self.toggle_selected_chart_trendline(),

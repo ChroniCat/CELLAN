@@ -226,7 +226,9 @@ impl LabelPlacer {
         if text.is_empty() || self.placed.len() >= self.max_labels {
             return false;
         }
-        let galley = cv.painter.layout_no_wrap(text, font_id, color);
+        let mut scaled_font = font_id;
+        scaled_font.size = (scaled_font.size * cv.font_scale).clamp(7.0, 36.0);
+        let galley = cv.painter.layout_no_wrap(text, scaled_font, color);
         let size = galley.size();
         let mut rect = anchor.anchor_size(pos, size);
         if bounds.width() >= size.x {
@@ -549,12 +551,14 @@ fn effective_chart_theme(chart: &Chart) -> ChartThemeSpec {
 }
 
 fn effective_chart_theme_on(chart: &Chart, dark_canvas: bool) -> ChartThemeSpec {
-    effective_chart_theme_for_surface(
+    let mut th = effective_chart_theme_for_surface(
         chart.style.theme,
         chart.style.transparent_bg,
         crate::theme::palette(),
         dark_canvas,
-    )
+    );
+    sheetcore::chart_engine::apply_custom_style_to_theme(&mut th, &chart.style);
+    th
 }
 
 #[inline]
@@ -661,6 +665,7 @@ fn truncate_to_width(
 struct ChartCanvas<'a> {
     painter: &'a egui::Painter,
     shapes: Vec<egui::Shape>,
+    font_scale: f32,
 }
 
 impl<'a> ChartCanvas<'a> {
@@ -769,7 +774,9 @@ impl<'a> ChartCanvas<'a> {
         font_id: FontId,
         color: Color32,
     ) -> Rect {
-        let galley = self.painter.layout_no_wrap(text.to_string(), font_id, color);
+        let mut scaled_font = font_id;
+        scaled_font.size = (scaled_font.size * self.font_scale).clamp(7.0, 36.0);
+        let galley = self.painter.layout_no_wrap(text.to_string(), scaled_font, color);
         let rect = anchor.anchor_size(pos, galley.size());
         self.shapes
             .push(egui::Shape::galley(rect.min, galley, color));
@@ -1890,6 +1897,7 @@ pub fn build_chart_shapes_for_surface(
     let mut cv = ChartCanvas {
         painter,
         shapes: Vec::with_capacity(64),
+        font_scale: chart.style.effective_font_scale(),
     };
     if chart.rotation.rem_euclid(360 * 60_000) == 0 {
         paint_chart_into(&mut cv, rect, chart, sys, dark_canvas);
@@ -1960,7 +1968,14 @@ fn paint_chart_into(
             }
         }
         cv.rect_filled(rect, cr, rgb(th.bg));
-        cv.rect_stroke(rect, cr, Stroke::new(1.0_f32, rgb(th.border)), egui::StrokeKind::Inside);
+    }
+    let show_border = !chart.style.no_border
+        && (!chart.style.transparent_bg
+            || chart.style.border_color.is_some()
+            || chart.style.border_width_pt > 0.0);
+    if show_border {
+        let bw = chart.style.effective_border_width_px();
+        cv.rect_stroke(rect, cr, Stroke::new(bw, rgb(th.border)), egui::StrokeKind::Inside);
     }
 
     if matches!(chart.kind, ChartKind::Unknown) {
@@ -7375,6 +7390,7 @@ fn get_or_build_plot_layers(
     let mut cv = ChartCanvas {
         painter,
         shapes: Vec::with_capacity(64),
+        font_scale: chart.style.effective_font_scale(),
     };
     match chart.kind {
         ChartKind::Pie | ChartKind::Doughnut => {
@@ -8663,7 +8679,7 @@ mod tests {
             assert!(scatter_hit(&layout, &chart, pp).is_none());
             chart.series[1].hidden = false;
             let focused_batch = |chart: &Chart| {
-                let mut cv = ChartCanvas { painter: &painter, shapes: Vec::new() };
+                let mut cv = ChartCanvas { painter: &painter, shapes: Vec::new(), font_scale: chart.style.effective_font_scale() };
                 let focus = SeriesFocus { target: HoverFocusTarget::Series(1), t: 1.0 };
                 paint_scatter_bubble(
                     &mut cv, &layout, chart, &effective_chart_theme(chart),

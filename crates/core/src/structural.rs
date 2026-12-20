@@ -1415,7 +1415,27 @@ impl Sheet {
             let mut changed = false;
             for ch in &mut self.charts {
                 let (r1, c1, r2, c2) = ch.anchor;
-                let next = if let Some(nr) = transform.map_rect((r1, c1, r2, c2)) {
+                let next = if ch.placement.is_free() {
+                    if rows {
+                        let nr1 = transform
+                            .map_cell(r1, c1)
+                            .map(|(r, _)| r)
+                            .unwrap_or_else(|| map_anchor_fallback(r1));
+                        let nr2 = nr1
+                            .saturating_add(r2.saturating_sub(r1).max(1))
+                            .min(crate::sync::MAX_ROWS - 1);
+                        (nr1, c1, nr2, c2)
+                    } else {
+                        let nc1 = transform
+                            .map_cell(r1, c1)
+                            .map(|(_, c)| c)
+                            .unwrap_or_else(|| map_anchor_fallback(c1));
+                        let nc2 = nc1
+                            .saturating_add(c2.saturating_sub(c1).max(1))
+                            .min(crate::sync::MAX_COLS - 1);
+                        (r1, nc1, r2, nc2)
+                    }
+                } else if let Some(nr) = transform.map_rect((r1, c1, r2, c2)) {
                     nr
                 } else if rows {
                     let nr1 = map_anchor_fallback(r1);
@@ -2421,7 +2441,21 @@ impl Sheet {
             let mut changed = false;
             for ch in &mut self.charts {
                 let (r1, c1, r2, c2) = ch.anchor;
-                let next = if rows {
+                let next = if ch.placement.is_free() {
+                    if rows {
+                        let nr1 = map_anchor_point(r1);
+                        let nr2 = nr1
+                            .saturating_add(r2.saturating_sub(r1).max(1))
+                            .min(max_idx);
+                        (nr1, c1, nr2, c2)
+                    } else {
+                        let nc1 = map_anchor_point(c1);
+                        let nc2 = nc1
+                            .saturating_add(c2.saturating_sub(c1).max(1))
+                            .min(max_idx);
+                        (r1, nc1, r2, nc2)
+                    }
+                } else if rows {
                     let nr1 = map_anchor_point(r1);
                     let nr2 = map_anchor_point(r2).max(nr1);
                     (nr1, c1, nr2, c2)
@@ -4165,7 +4199,12 @@ impl Sheet {
             for ch in &mut self.charts {
                 let (r1, c1, r2, c2) = ch.anchor;
                 let nr1 = map_anchor_point(r1);
-                let nr2 = map_anchor_point(r2).max(nr1);
+                let nr2 = if ch.placement.is_free() {
+                    nr1.saturating_add(r2.saturating_sub(r1).max(1))
+                        .min(crate::sync::MAX_ROWS - 1)
+                } else {
+                    map_anchor_point(r2).max(nr1)
+                };
                 let next = (nr1, c1, nr2, c2);
                 if next != ch.anchor {
                     ch.anchor = next;

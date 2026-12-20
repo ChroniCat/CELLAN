@@ -1307,8 +1307,12 @@ impl SheetApp {
             }
         }
 
-        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）；命中形状右键菜单时让路
-        if !secondary_in_head && self.interaction.tb_ctx_menu.is_none() && resp.secondary_clicked() {
+        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）；命中图表或形状右键菜单时让路
+        if !secondary_in_head
+            && self.interaction.chart_ctx_menu.is_none()
+            && self.interaction.tb_ctx_menu.is_none()
+            && resp.secondary_clicked()
+        {
             if self.editing.is_some() && !self.finish_pending_edit() {
                 return true;
             }
