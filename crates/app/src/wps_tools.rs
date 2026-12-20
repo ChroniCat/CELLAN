@@ -91,6 +91,14 @@ impl SheetApp {
         };
     }
 
+    /// 切换聚光灯高亮方式（行和列 / 仅高亮行 / 仅高亮列）并自动开启，持久化到 UiPrefs
+    pub(crate) fn set_spotlight_mode(&mut self, mode: crate::spotlight::SpotlightMode) {
+        self.app.prefs.spotlight_mode = mode as u8;
+        self.app.prefs.spotlight = true;
+        self.app.prefs.save();
+        self.status = format!("聚光灯已切换为：{}", mode.label());
+    }
+
     /// 拆分窗格开关：与冻结窗格互斥
     pub(crate) fn toggle_split_panes(&mut self) {
         self.workspace.split_grids.remove(&(self.doc_uid, self.wb.sheet(self.sheet_idx).identity));

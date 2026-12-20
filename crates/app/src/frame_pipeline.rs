@@ -4708,6 +4708,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     let show_start = host.ctx().workspace.show_start;
     let mut stat_popup_payload: Option<(u8, StatNumberSep, StatusStatsSnapshot)> = None;
     let mut appearance_anchor: Option<Rect> = None;
+    let mut spotlight_anchor: Option<Rect> = None;
     egui::TopBottomPanel::bottom("statusbar")
         .show_separator_line(false)
         .exact_height(if show_start {
@@ -4936,6 +4937,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     };
                     let theme_response = theme_response.on_hover_text(theme_tip);
                     if theme_response.clicked() {
+                        crate::spotlight::close_popover(ui.ctx());
                         toggle_status_appearance_popover(ui.ctx(), tr_rect);
                     } else if theme_response.secondary_clicked() {
                         close_status_appearance_popover(ui.ctx());
@@ -5018,23 +5020,53 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     ui.painter().rect_filled(sep_v, 0.0, status_pal.chrome_separator());
                     ui.add_space(4.0);
                     let spot_on = host.ctx().app.prefs.spotlight;
+                    let spot_pop_open = crate::spotlight::is_popover_open(ui.ctx());
+                    let spot_indicator =
+                        crate::spotlight::indicator_color(&host.ctx().app.prefs, status_pal);
+                    let has_custom_spot = host.ctx().app.prefs.spotlight_color.is_some();
                     let compact = bar.width() < 1120.0 || tools_rect.width() < 740.0;
                     let spot_lbl = crate::i18n::pick("聚光灯", "Spotlight");
-                    let spot_w = if compact {
+                    let main_w = if compact {
                         22.0
                     } else if crate::i18n::is_en() {
                         72.0
                     } else {
                         58.0
                     };
-                    let (sb_r, sb_resp) = ui.allocate_exact_size(
-                        Vec2::new(spot_w, 18.0),
+                    let arrow_w = 14.0;
+                    let (pill_r, _) = ui.allocate_exact_size(
+                        Vec2::new(main_w + arrow_w, 18.0),
+                        Sense::hover(),
+                    );
+                    spotlight_anchor = Some(pill_r);
+                    let sb_r = Rect::from_min_size(pill_r.min, Vec2::new(main_w, 18.0));
+                    let arrow_r = Rect::from_min_size(
+                        egui::pos2(sb_r.right(), pill_r.top()),
+                        Vec2::new(arrow_w, 18.0),
+                    );
+                    let sb_resp = ui.interact(
+                        sb_r,
+                        egui::Id::new("status_spotlight_toggle"),
                         Sense::click(),
                     );
+                    let arrow_resp = ui.interact(
+                        arrow_r,
+                        egui::Id::new("status_spotlight_settings"),
+                        Sense::click(),
+                    );
+                    let pair_hov = sb_resp.hovered() || arrow_resp.hovered();
+                    if pair_hov {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     let spot_hov = ui_kit::anim_hover(
                         ui.ctx(),
                         sb_resp.id.with("hov"),
-                        !spot_on && sb_resp.hovered(),
+                        !spot_on && !spot_pop_open && sb_resp.hovered(),
+                    );
+                    let arrow_hov = ui_kit::anim_hover(
+                        ui.ctx(),
+                        arrow_resp.id.with("hov"),
+                        !spot_pop_open && arrow_resp.hovered(),
                     );
                     let spot_t = ui_kit::anim_toggle(ui.ctx(), sb_resp.id.with("on"), spot_on);
                     let spot_bg = ui_kit::lerp_color(
@@ -5047,29 +5079,77 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         spot_t,
                     );
                     if spot_bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(sb_r, 4.0, spot_bg);
+                        ui.painter().rect_filled(
+                            sb_r,
+                            egui::CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
+                            spot_bg,
+                        );
+                    }
+                    let arrow_bg = if spot_pop_open {
+                        status_pal.accent_tint
+                    } else if arrow_hov > 0.01 {
+                        ui_kit::lerp_color(
+                            Color32::TRANSPARENT,
+                            status_pal.hover_on_page,
+                            arrow_hov,
+                        )
+                    } else if spot_on {
+                        status_pal.accent_tint
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if arrow_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(
+                            arrow_r,
+                            egui::CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 },
+                            arrow_bg,
+                        );
+                    }
+                    if pair_hov || spot_pop_open {
+                        let sep_col = if spot_pop_open {
+                            status_pal.accent.gamma_multiply(0.45)
+                        } else {
+                            status_pal.chrome_separator()
+                        };
+                        ui.painter().rect_stroke(
+                            pill_r,
+                            4.0,
+                            Stroke::new(1.0_f32, sep_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(arrow_r.left(), pill_r.top() + 3.0),
+                                egui::pos2(arrow_r.left(), pill_r.bottom() - 3.0),
+                            ],
+                            Stroke::new(1.0_f32, sep_col),
+                        );
                     }
                     let spot_col = ui_kit::lerp_color(
                         ui_kit::lerp_color(status_pal.text_weak, status_pal.text, spot_hov),
                         status_pal.accent,
                         spot_t,
                     );
-                    ui_icons::draw(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            egui::pos2(
-                                if compact {
-                                    sb_r.center().x
-                                } else {
-                                    sb_r.left() + 10.0
-                                },
-                                sb_r.center().y,
-                            ),
-                            Vec2::splat(12.0),
+                    let icon_rect = Rect::from_center_size(
+                        egui::pos2(
+                            if compact {
+                                sb_r.center().x
+                            } else {
+                                sb_r.left() + 10.0
+                            },
+                            sb_r.center().y - if has_custom_spot || spot_on { 1.0 } else { 0.0 },
                         ),
-                        Icon::Spotlight,
-                        spot_col,
+                        Vec2::splat(12.0),
                     );
+                    ui_icons::draw(ui.painter(), icon_rect, Icon::Spotlight, spot_col);
+                    if has_custom_spot || spot_on {
+                        let bar_rect = Rect::from_min_size(
+                            egui::pos2(icon_rect.left(), sb_r.bottom() - 2.5),
+                            Vec2::new(icon_rect.width(), 2.0),
+                        );
+                        ui.painter().rect_filled(bar_rect, 1.0, spot_indicator);
+                    }
+                    ui_kit::focus_ring(ui, &sb_resp, sb_r, 4.0);
                     ui_kit::a11y_name(&sb_resp, spot_lbl, true, Some(spot_on));
                     if !compact {
                         ui.painter().text(
@@ -5080,14 +5160,49 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             spot_col,
                         );
                     }
-                    if sb_resp
-                        .on_hover_text(crate::i18n::pick(
-                            "阅读聚光灯：高亮当前行与当前列",
-                            "Reading Spotlight: highlight active row and column",
-                        ))
-                        .clicked()
-                    {
+                    // 右侧小三角：点击展开聚光灯颜色与样式浮层
+                    let ac = arrow_r.center();
+                    let arrow_ink = if spot_pop_open {
+                        status_pal.accent
+                    } else if arrow_resp.hovered() || spot_on {
+                        status_pal.text
+                    } else {
+                        status_pal.text_weak
+                    };
+                    let dy = if spot_pop_open { -2.0 } else { 2.0 };
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            ac + Vec2::new(-3.0, -dy * 0.5),
+                            ac + Vec2::new(0.0, dy),
+                            ac + Vec2::new(3.0, -dy * 0.5),
+                        ],
+                        Stroke::new(1.3_f32, arrow_ink),
+                    ));
+                    ui_kit::focus_ring(ui, &arrow_resp, arrow_r, 4.0);
+                    ui_kit::a11y_name(
+                        &arrow_resp,
+                        crate::i18n::pick("聚光灯设置", "Spotlight Settings"),
+                        true,
+                        Some(spot_pop_open),
+                    );
+                    let sb_resp = sb_resp.on_hover_text(crate::i18n::pick(
+                        "阅读聚光灯：高亮选中行与列（点击开关，点击右侧箭头或右键自定义颜色与样式）",
+                        "Reading Spotlight: highlight selected rows and columns (click to toggle, arrow or right-click to customize)",
+                    ));
+                    let arrow_resp = arrow_resp.on_hover_text(crate::i18n::pick(
+                        "聚光灯颜色、高亮方式与浓度设置",
+                        "Spotlight color, highlight mode, and opacity settings",
+                    ));
+                    if sb_resp.clicked() {
                         host.toggle_spotlight();
+                    } else if sb_resp.secondary_clicked() || arrow_resp.clicked() {
+                        close_status_appearance_popover(ui.ctx());
+                        crate::spotlight::toggle_popover(
+                            ui.ctx(),
+                            pill_r,
+                            crate::spotlight::PopoverPlacement::AboveRight,
+                            crate::spotlight::PopoverSource::StatusBar,
+                        );
                     }
                     host.draw_audit_status_pill(ui);
                     host.draw_backup_status_pill(ui);
@@ -5615,6 +5730,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     if show_start {
         close_status_stats_popup(ctx);
         close_status_appearance_popover(ctx);
+        crate::spotlight::close_popover(ctx);
     } else if let Some((mut stat_mask, mut stat_sep, stat_snapshot)) = stat_popup_payload {
         let popup_active = draw_status_stats_popup(
             ctx,
@@ -5643,6 +5759,15 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             &mut host.ctx_mut().app.prefs,
         );
         if appearance_active {
+            host.ctx_mut().chrome.dialog_modal = true;
+        }
+        let spotlight_active = crate::spotlight::draw_popover(
+            ctx,
+            status_pal,
+            spotlight_anchor,
+            &mut host.ctx_mut().app.prefs,
+        );
+        if spotlight_active {
             host.ctx_mut().chrome.dialog_modal = true;
         }
     }

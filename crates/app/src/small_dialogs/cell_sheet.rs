@@ -1781,6 +1781,206 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     }
 }
 
+/// 若纯文本单元格本身是独立的 `http://` / `https://` 网址（无空白、含合法主机名），返回规范化后的地址。
+pub(crate) fn standalone_web_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 10 || s.len() > 4096 || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let has_web_scheme = s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || s.as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+    if !has_web_scheme {
+        return None;
+    }
+    let parsed = url::Url::parse(s).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// 格式化超链接用于编辑框预填与网格悬停提示的展示地址（保留外部地址 + `#location` 锚点）。
+pub(crate) fn hyperlink_display_address(link: &sheetcore::hyperlinks::Hyperlink) -> String {
+    let target = link.target.trim();
+    let location = link.location.trim();
+    if target.is_empty() {
+        if location.is_empty() {
+            String::new()
+        } else if location.starts_with('#') {
+            location.to_string()
+        } else {
+            format!("#{location}")
+        }
+    } else if target.starts_with('#') {
+        target.to_string()
+    } else if !location.is_empty() && !target.contains('#') {
+        format!("{target}#{}", location.trim_start_matches('#'))
+    } else {
+        target.to_string()
+    }
+}
+
+#[inline]
+pub(crate) fn is_internal_hyperlink(link: &sheetcore::hyperlinks::Hyperlink) -> bool {
+    let target = link.target.trim();
+    (target.is_empty() && !link.location.trim().is_empty()) || target.starts_with('#')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedHyperlink {
+    Internal(String),
+    External(String),
+}
+
+/// 解析超链接目标：
+/// - 仅当 `target` 为空（且 `location` 非空）或 `target` 以 `#` 开头时作为工作簿内部跳转；
+/// - 外部网页链接若同时携带 `location`（如 OOXML/BIFF8 拆分的 `#fragment` / SPA 哈希路由），
+///   重新拼回 `target#location`；
+/// - 相对本地文件路径优先按当前工作簿所在目录解析。
+pub(crate) fn resolve_hyperlink_target(
+    link: &sheetcore::hyperlinks::Hyperlink,
+    wb_path: Option<&std::path::Path>,
+) -> Option<ResolvedHyperlink> {
+    let target = link.target.trim();
+    let location = link.location.trim();
+    if target.is_empty() {
+        return (!location.is_empty()).then(|| ResolvedHyperlink::Internal(location.to_string()));
+    }
+    if target.starts_with('#') {
+        return Some(ResolvedHyperlink::Internal(target.to_string()));
+    }
+    if target.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+        return None;
+    }
+    let normalized = if target
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
+    {
+        format!("https://{target}")
+    } else {
+        target.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    let is_web = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("mailto:");
+    if is_web {
+        let full = if !location.is_empty() && !normalized.contains('#') {
+            format!("{normalized}#{}", location.trim_start_matches('#'))
+        } else {
+            normalized
+        };
+        return Some(ResolvedHyperlink::External(full));
+    }
+    if lower.starts_with("file://")
+        || normalized.starts_with("\\\\")
+        || normalized.starts_with('/')
+        || std::path::Path::new(&normalized).is_absolute()
+    {
+        return Some(ResolvedHyperlink::External(normalized));
+    }
+    if let Some(base_dir) = wb_path.and_then(|p| p.parent()) {
+        let joined = base_dir.join(&normalized);
+        return Some(ResolvedHyperlink::External(joined.to_string_lossy().into_owned()));
+    }
+    Some(ResolvedHyperlink::External(normalized))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LAUNCHED_HYPERLINKS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_launched_hyperlinks() -> Vec<String> {
+    TEST_LAUNCHED_HYPERLINKS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
+#[cfg(all(windows, not(test)))]
+fn shell_execute_open(target: &str) -> isize {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain([0]).collect();
+    // SAFETY: Standard Win32 STA COM init + ShellExecuteW with NUL-terminated UTF-16 buffers on a dedicated worker thread.
+    unsafe {
+        let hr = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let rc = ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+        if hr >= 0 {
+            CoUninitialize();
+        }
+        rc
+    }
+}
+
+fn launch_external_target(target: String) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        TEST_LAUNCHED_HYPERLINKS.with(|slot| slot.borrow_mut().push(target));
+        return Ok(());
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        std::thread::Builder::new()
+            .name("cellan-open-link".into())
+            .spawn(move || {
+                let rc = shell_execute_open(&target);
+                if rc <= 32 {
+                    let _ = std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", &target])
+                        .spawn();
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(opener)
+            .arg(&target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// 打开超链接编辑框并预填已有地址、显示文字与悬停提示（ScreenTip）。
 pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
     let ctx = host.ctx_mut();
@@ -1788,17 +1988,10 @@ pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
     let si = *ctx.sheet_idx;
     let text = ctx.wb.display_cell(si, r, c);
     let sh = ctx.wb.sheet(si);
-    let (url, tooltip) = if let Some(link) = sh.hyperlinks.get(&(r, c)) {
-        let u = if !link.location.is_empty() {
-            if link.location.starts_with('#') {
-                link.location.clone()
-            } else {
-                format!("#{}", link.location)
-            }
-        } else {
-            link.target.clone()
-        };
-        (u, link.tooltip.clone())
+    let (url, tooltip) = if let Some((_, link)) = sheetcore::hyperlinks::lookup(&sh.hyperlinks, r, c) {
+        (hyperlink_display_address(link), link.tooltip.clone())
+    } else if let Some(u) = standalone_web_url(&text) {
+        (u, String::new())
     } else {
         (String::new(), String::new())
     };
@@ -1815,7 +2008,11 @@ pub(crate) fn formula_hyperlink_target(
 ) -> Option<String> {
     let raw = wb.sheet(sheet_idx).formula_of(r, c)?;
     let s = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
-    let rest = if s.len() >= 9 && s[..9].eq_ignore_ascii_case("HYPERLINK") {
+    let rest = if s
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"HYPERLINK"))
+    {
         s[9..].trim_start()
     } else {
         return None;
@@ -1866,74 +2063,85 @@ pub(crate) fn formula_hyperlink_target(
     }
 }
 
-/// 打开超链接：外部地址交给系统默认程序，内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4`。
+/// 打开超链接：外部地址交给系统默认程序（Windows 走原生 `ShellExecuteW`），
+/// 内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4`。
+/// 返回 `true` 表示发生了工作簿内部跳转，`false` 表示外部链接或无效链接。
 pub(crate) fn open_hyperlink<H: CellSheetHost>(
     host: &mut H,
     link: &sheetcore::hyperlinks::Hyperlink,
-) {
-    let internal_loc = if !link.location.is_empty() {
-        Some(link.location.as_str())
-    } else if link.target.starts_with('#') {
-        Some(link.target.as_str())
-    } else {
-        None
+) -> bool {
+    let wb_path = host.ctx_mut().wb.path.clone();
+    let Some(resolved) = resolve_hyperlink_target(link, wb_path.as_deref()) else {
+        return false;
     };
-    if let Some(raw_loc) = internal_loc {
-        let loc = raw_loc.trim().trim_start_matches('#');
-        let (sheet_part, cell_part) = match loc.rsplit_once('!') {
-            Some((sh, a1)) => (
-                Some(sh.trim().trim_matches('\'').replace("''", "'")),
-                a1.trim(),
-            ),
-            None => (None, loc.trim()),
-        };
-        if let Some(sheet_name) = sheet_part {
-            let switch_target = {
-                let ctx = host.ctx_mut();
-                ctx.wb
-                    .sheets
-                    .iter()
-                    .position(|s| s.name.eq_ignore_ascii_case(&sheet_name))
-                    .filter(|&i| i != *ctx.sheet_idx)
+    match resolved {
+        ResolvedHyperlink::Internal(raw_loc) => {
+            let loc = raw_loc.trim().trim_start_matches('#');
+            let (sheet_part, cell_part) = match loc.rsplit_once('!') {
+                Some((sh, a1)) => (
+                    Some(sh.trim().trim_matches('\'').replace("''", "'")),
+                    a1.trim(),
+                ),
+                None => (None, loc.trim()),
             };
-            if let Some(i) = switch_target {
-                if !host.switch_sheet_view(i) {
-                    return;
+            if let Some(sheet_name) = sheet_part {
+                let switch_target = {
+                    let ctx = host.ctx_mut();
+                    ctx.wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(&sheet_name))
+                        .filter(|&i| i != *ctx.sheet_idx)
+                };
+                if let Some(i) = switch_target {
+                    if !host.switch_sheet_view(i) {
+                        return false;
+                    }
                 }
             }
-        }
-        let first_cell = cell_part
-            .split(':')
-            .next()
-            .unwrap_or(cell_part)
-            .replace('$', "");
-        if let Some((r, c)) = parse_a1_ref(&first_cell) {
-            let en = crate::i18n::is_en();
-            {
-                let ctx = host.ctx_mut();
-                *ctx.sel = (r, c);
-                *ctx.sel_end = (r, c);
-                *ctx.status = if en {
-                    format!("Jumped to {}", cell_name(r, c))
-                } else {
-                    format!("已跳转到 {}", cell_name(r, c))
-                };
+            let first_cell = cell_part
+                .split(':')
+                .next()
+                .unwrap_or(cell_part)
+                .replace('$', "");
+            if let Some((r, c)) = parse_a1_ref(&first_cell) {
+                let en = crate::i18n::is_en();
+                {
+                    let ctx = host.ctx_mut();
+                    *ctx.sel = (r, c);
+                    *ctx.sel_end = (r, c);
+                    *ctx.status = if en {
+                        format!("Jumped to {}", cell_name(r, c))
+                    } else {
+                        format!("已跳转到 {}", cell_name(r, c))
+                    };
+                }
+                host.ensure_visible();
+                return true;
             }
-            host.ensure_visible();
+            false
         }
-        return;
+        ResolvedHyperlink::External(target) => {
+            let en = crate::i18n::is_en();
+            match launch_external_target(target.clone()) {
+                Ok(()) => {
+                    *host.ctx_mut().status = if en {
+                        format!("Opened {target}")
+                    } else {
+                        format!("已打开 {target}")
+                    };
+                }
+                Err(err) => {
+                    *host.ctx_mut().status = if en {
+                        format!("Failed to open {target}: {err}")
+                    } else {
+                        format!("无法打开链接 {target}：{err}")
+                    };
+                }
+            }
+            false
+        }
     }
-    if link.target.is_empty() {
-        return;
-    }
-    let _ = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &link.target])
-        .spawn();
-    *host.ctx_mut().status = if crate::i18n::is_en() {
-        format!("Opened {}", link.target)
-    } else {
-        format!("已打开 {}", link.target)
-    };
 }
 
 /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）。
@@ -3579,6 +3787,82 @@ mod tests {
         assert_eq!(
             formula_hyperlink_target(&wb, 0, 0, 0).as_deref(),
             Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn resolve_hyperlink_target_preserves_external_fragment_and_relative_paths() {
+        let external_with_frag = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "https://designer-manage.hollantex.net/".into(),
+            location: "/alerts?tab=1".into(),
+            ..Default::default()
+        };
+        assert!(!is_internal_hyperlink(&external_with_frag));
+        assert_eq!(
+            resolve_hyperlink_target(&external_with_frag, None),
+            Some(ResolvedHyperlink::External(
+                "https://designer-manage.hollantex.net/#/alerts?tab=1".into()
+            ))
+        );
+        assert_eq!(
+            hyperlink_display_address(&external_with_frag),
+            "https://designer-manage.hollantex.net/#/alerts?tab=1"
+        );
+
+        let www_link = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "www.chinamoney.com.cn/chinese/".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&www_link, None),
+            Some(ResolvedHyperlink::External(
+                "https://www.chinamoney.com.cn/chinese/".into()
+            ))
+        );
+
+        let internal_link = sheetcore::hyperlinks::Hyperlink {
+            external: false,
+            location: "Sheet2!C5".into(),
+            ..Default::default()
+        };
+        assert!(is_internal_hyperlink(&internal_link));
+        assert_eq!(
+            resolve_hyperlink_target(&internal_link, None),
+            Some(ResolvedHyperlink::Internal("Sheet2!C5".into()))
+        );
+
+        let rel_file = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "invoice.pdf".into(),
+            ..Default::default()
+        };
+        let wb_path = std::path::PathBuf::from(r"D:\finance\2026\ledger.xlsx");
+        assert_eq!(
+            resolve_hyperlink_target(&rel_file, Some(&wb_path)),
+            Some(ResolvedHyperlink::External(
+                wb_path.parent().unwrap().join("invoice.pdf").to_string_lossy().into_owned()
+            ))
+        );
+
+        assert_eq!(
+            standalone_web_url("  https://docs.qq.com/sheet/DT2FubU5JRWNuVmNp?tab=t8okpu  ").as_deref(),
+            Some("https://docs.qq.com/sheet/DT2FubU5JRWNuVmNp?tab=t8okpu")
+        );
+        assert_eq!(standalone_web_url("https://"), None);
+        assert_eq!(standalone_web_url("https://example.com some note"), None);
+        assert_eq!(standalone_web_url("sy10"), None);
+        // Multi-byte UTF-8 CJK text must never panic on ASCII prefix checks
+        assert_eq!(standalone_web_url("汇总右键菜单测试字符串"), None);
+        let cjk_rel = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "财务报表汇总.xlsx".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&cjk_rel, None),
+            Some(ResolvedHyperlink::External("财务报表汇总.xlsx".into()))
         );
     }
 }

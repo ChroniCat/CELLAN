@@ -1076,7 +1076,15 @@
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <toggleButton id="ViewSplitPanes" label="拆分窗格" imageMso="SplitPanes" screentip="在当前格位置拆分四象限滚动窗格" onAction="SplitPanes" sizeString="86"/>
-            <toggleButton id="ToggleSpotlight" label="聚光灯" imageMso="Spotlight" screentip="阅读模式高亮当前行与当前列" onAction="ToggleSpotlight" sizeString="86"/>
+            <splitButton id="SpotlightSplit" sizeString="86" arrowWidth="16">
+              <toggleButton id="ToggleSpotlight" label="聚光灯" imageMso="Spotlight" screentip="阅读模式高亮选中行与列；点击箭头自定义颜色与样式" onAction="ToggleSpotlight" sizeString="70"/>
+              <menu id="SpotlightMenu">
+                <button id="SpotlightSettings" label="聚光灯颜色与样式…" imageMso="Spotlight" onAction="SpotlightSettings"/>
+                <button id="SpotlightModeCrosshair" label="聚光灯：行和列" onAction="SpotlightModeCrosshair"/>
+                <button id="SpotlightModeRows" label="聚光灯：仅高亮行" onAction="SpotlightModeRows"/>
+                <button id="SpotlightModeCols" label="聚光灯：仅高亮列" onAction="SpotlightModeCols"/>
+              </menu>
+            </splitButton>
             <toggleButton id="CompareSync" label="同步滚动" imageMso="SyncScroll" screentip="两边滚动保持同步" onAction="CompareSync" sizeString="86" keytip="VS"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">

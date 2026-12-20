@@ -43,6 +43,12 @@ pub struct UiPrefs {
     pub user_name: String,
     /// WPS 聚光灯（阅读模式）开关
     pub spotlight: bool,
+    /// 聚光灯高亮方式：0 行和列（十字交叉）/ 1 仅高亮行 / 2 仅高亮列
+    pub spotlight_mode: u8,
+    /// 聚光灯自定义 RGB 颜色；`None` 表示跟随当前主题强调色
+    pub spotlight_color: Option<[u8; 3]>,
+    /// 聚光灯不透明度百分比：`0` 表示自动随主题适配，显式值范围 `5..=50`
+    pub spotlight_opacity: u8,
     /// 自动将已提交的编辑写回已有文件。
     pub autosave: bool,
     /// 默认开启后台自动恢复草稿（写入独立恢复区，含未命名工作簿，不覆盖原文件）。
@@ -113,6 +119,9 @@ impl Default for UiPrefs {
             stat_num_sep: 0,
             user_name: String::new(),
             spotlight: false,
+            spotlight_mode: 0,
+            spotlight_color: None,
+            spotlight_opacity: 0,
             autosave: false,
             autorecover: true,
             autorecover_secs: 60,
@@ -155,6 +164,17 @@ pub fn normalize_gpu_backend(raw: &str) -> Option<&'static str> {
         "glow" => Some("glow"),
         _ => None,
     }
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
 }
 
 fn sanitize_ini_value(raw: &str) -> String {
@@ -435,6 +455,19 @@ impl UiPrefs {
                 }
                 "user_name" => me.user_name = v.to_string(),
                 "spotlight" => me.spotlight = v == "1",
+                "spotlight_mode" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.spotlight_mode = if n <= 2 { n } else { 0 };
+                    }
+                }
+                "spotlight_color" => {
+                    me.spotlight_color = parse_hex_rgb(v);
+                }
+                "spotlight_opacity" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.spotlight_opacity = if n == 0 { 0 } else { n.clamp(5, 50) };
+                    }
+                }
                 "autosave" => me.autosave = v == "1",
                 "autorecover" => me.autorecover = v == "1",
                 "local_history" => me.local_history = v == "1",
@@ -602,6 +635,21 @@ impl UiPrefs {
         } else {
             "mica_backdrop=0\n"
         });
+        text.push_str(&format!(
+            "spotlight_mode={}\n",
+            if self.spotlight_mode <= 2 { self.spotlight_mode } else { 0 }
+        ));
+        if let Some(rgb) = self.spotlight_color {
+            text.push_str(&format!("spotlight_color={:02X}{:02X}{:02X}\n", rgb[0], rgb[1], rgb[2]));
+        } else {
+            text.push_str("spotlight_color=\n");
+        }
+        let op = if self.spotlight_opacity == 0 {
+            0
+        } else {
+            self.spotlight_opacity.clamp(5, 50)
+        };
+        text.push_str(&format!("spotlight_opacity={op}\n"));
         let _ = std::fs::write(p, text);
     }
 
@@ -636,6 +684,9 @@ mod tests {
             stat_num_sep: 1,
             user_name: "张三".into(),
             spotlight: true,
+            spotlight_mode: 1,
+            spotlight_color: Some([0x22, 0xC5, 0x5E]),
+            spotlight_opacity: 24,
             autosave: true,
             local_history: false,
             gpu_backend: "wgpu".into(),
@@ -652,6 +703,9 @@ mod tests {
         assert_eq!(got.stat_num_sep, 1);
         assert_eq!(got.user_name, "张三");
         assert!(got.spotlight);
+        assert_eq!(got.spotlight_mode, 1);
+        assert_eq!(got.spotlight_color, Some([0x22, 0xC5, 0x5E]));
+        assert_eq!(got.spotlight_opacity, 24);
         assert!(got.autosave);
         assert!(!got.local_history);
         assert_eq!(got.gpu_backend, "wgpu");

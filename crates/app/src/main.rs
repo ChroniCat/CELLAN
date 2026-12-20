@@ -101,6 +101,7 @@ mod diagnostic_cache;
 mod filter_choices;
 mod selection_index;
 mod selection_stats;
+mod spotlight;
 #[cfg(test)]
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
 mod fill_seq;
@@ -10205,8 +10206,16 @@ impl SheetApp {
     }
 
     /// 打开超链接：外部地址交给系统默认程序，内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4`
-    fn open_hyperlink(&mut self, link: &sheetcore::hyperlinks::Hyperlink) {
-        small_dialogs::cell_sheet::open_hyperlink(self, link);
+    fn open_hyperlink(&mut self, link: &sheetcore::hyperlinks::Hyperlink) -> bool {
+        small_dialogs::cell_sheet::open_hyperlink(self, link)
+    }
+
+    /// 打开当前活动单元格上的超链接（右键菜单入口）
+    pub(crate) fn open_hyperlink_at_sel(&mut self) {
+        let anchor = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if let Some(link) = self.hyperlink_at_cell(anchor) {
+            self.open_hyperlink(&link);
+        }
     }
 
     /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）
@@ -14147,6 +14156,9 @@ impl SheetApp {
             unmerge_ok: self.selection_has_merge() && !blocked,
             del_note_ok: self.selection_has_comment() && !blocked,
             del_dv_ok: self.selection_has_dv() && !blocked,
+            open_link_ok: self
+                .hyperlink_at_cell(self.merge_anchor_at(self.sel.0, self.sel.1))
+                .is_some(),
             del_link_ok: self.selection_has_hyperlink() && !blocked,
             del_obj_ok: self.selection_has_pictures_or_textboxes() && !blocked,
             is_native_pivot,
@@ -19597,6 +19609,7 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::RequestSort { col, asc } => self.request_sort(col, asc),
             Op::RequestMultiSort => { self.request_multi_sort(); }
             Op::OpenFormatDialog => self.open_format_dialog(),
+            Op::OpenHyperlinkAtSel => self.open_hyperlink_at_sel(),
             Op::OpenHyperlinkDialog => { self.open_hyperlink_dialog(); }
             Op::ToggleMerge(m) => self.toggle_merge(m),
             Op::OpenNoteEditor => self.open_note_editor(Some(ctx)),

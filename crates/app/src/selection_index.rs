@@ -309,6 +309,9 @@ pub(crate) struct SelectionIndex {
     all_sorted_raw: Vec<CellRect>,
     extra_row_intervals: Vec<(u32, u32)>,
     extra_col_intervals: Vec<(u32, u32)>,
+    extra_spotlight_row_intervals: Option<Vec<(u32, u32)>>,
+    extra_spotlight_col_intervals: Option<Vec<(u32, u32)>>,
+    extra_whole_col_intervals: Vec<(u32, u32)>,
     total_area: u64,
     known_disjoint: bool,
     fingerprint: u64,
@@ -349,6 +352,9 @@ impl SelectionIndex {
                 all_sorted_raw,
                 extra_row_intervals: Vec::new(),
                 extra_col_intervals: Vec::new(),
+                extra_spotlight_row_intervals: None,
+                extra_spotlight_col_intervals: None,
+                extra_whole_col_intervals: Vec::new(),
                 total_area,
                 known_disjoint: true,
                 fingerprint,
@@ -407,6 +413,44 @@ impl SelectionIndex {
             merge_intervals(raw_cols)
         };
 
+        let is_whole_col = |r: CellRect| r.0 == 0 && r.2 >= sheetcore::sync::MAX_ROWS - 1;
+        let is_whole_row = |r: CellRect| r.1 == 0 && r.3 >= sheetcore::sync::MAX_COLS - 1;
+        let has_whole_col = extra_exp_vec.iter().copied().any(is_whole_col);
+        let has_whole_row = extra_exp_vec.iter().copied().any(is_whole_row);
+        let extra_spotlight_row_intervals = if has_whole_col {
+            let raw: Vec<(u32, u32)> = extra_exp_vec
+                .iter()
+                .copied()
+                .filter(|&r| !is_whole_col(r))
+                .map(|r| (r.0, r.2))
+                .collect();
+            Some(merge_intervals(raw))
+        } else {
+            None
+        };
+        let extra_spotlight_col_intervals = if has_whole_row {
+            let raw: Vec<(u32, u32)> = extra_exp_vec
+                .iter()
+                .copied()
+                .filter(|&r| !is_whole_row(r))
+                .map(|r| (r.1, r.3))
+                .collect();
+            Some(merge_intervals(raw))
+        } else {
+            None
+        };
+        let extra_whole_col_intervals = if has_whole_col {
+            let raw: Vec<(u32, u32)> = extra_exp_vec
+                .iter()
+                .copied()
+                .filter(|&r| is_whole_col(r) && !is_whole_row(r))
+                .map(|r| (r.1, r.3))
+                .collect();
+            merge_intervals(raw)
+        } else {
+            Vec::new()
+        };
+
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.sheet_id.hash(&mut h);
         primary_expanded.hash(&mut h);
@@ -424,6 +468,9 @@ impl SelectionIndex {
             all_sorted_raw,
             extra_row_intervals,
             extra_col_intervals,
+            extra_spotlight_row_intervals,
+            extra_spotlight_col_intervals,
+            extra_whole_col_intervals,
             total_area,
             known_disjoint,
             fingerprint,
@@ -463,6 +510,25 @@ impl SelectionIndex {
     #[inline]
     pub(crate) fn extra_col_intervals(&self) -> &[(u32, u32)] {
         &self.extra_col_intervals
+    }
+
+    #[inline]
+    pub(crate) fn spotlight_extra_row_intervals(&self) -> &[(u32, u32)] {
+        self.extra_spotlight_row_intervals
+            .as_deref()
+            .unwrap_or(&self.extra_row_intervals)
+    }
+
+    #[inline]
+    pub(crate) fn spotlight_extra_col_intervals(&self) -> &[(u32, u32)] {
+        self.extra_spotlight_col_intervals
+            .as_deref()
+            .unwrap_or(&self.extra_col_intervals)
+    }
+
+    #[inline]
+    pub(crate) fn extra_whole_col_intervals(&self) -> &[(u32, u32)] {
+        &self.extra_whole_col_intervals
     }
 
     #[inline]
@@ -614,6 +680,16 @@ mod tests {
         assert_eq!(idx.rect_count(), 5870);
         assert_eq!(idx.extra_col_intervals(), &[(2, 2), (5, 5)]);
         assert_eq!(idx.extra_row_intervals(), &[(0, 1_048_575)]);
+        assert_eq!(idx.extra_whole_col_intervals(), &[(5, 5)]);
+        assert_eq!(
+            idx.spotlight_extra_row_intervals().first().copied(),
+            Some((2, 2))
+        );
+        assert!(
+            idx.spotlight_extra_row_intervals().len() == 5868,
+            "whole-col selection must not flood spotlight_extra_row_intervals"
+        );
+        assert_eq!(idx.spotlight_extra_col_intervals(), &[(2, 2), (5, 5)]);
 
         // Viewport rows 5000..=5040 + frozen row 0..=0
         let mut visited = Vec::new();

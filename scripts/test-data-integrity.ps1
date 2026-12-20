@@ -516,7 +516,11 @@ try {
         "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip",
         "tx::tests::tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards",
         "band_delete::tests::many_blocks_move_in_a_single_page_pass",
-        "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth")
+        "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth",
+        "hyperlinks::tests::lookup_handles_spanned_hyperlinks_and_case_insensitive_external_rels",
+        "xls_hyperlink::tests::decodes_url_hlink_with_display_name_location_and_tooltip",
+        "xls_hyperlink::tests::decodes_unc_and_file_moniker_hlinks",
+        "xlsx::binary::format::tests::parse_brt_hlink_decodes_external_and_internal_records")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1538,6 +1542,13 @@ try {
         "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
         "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
+        "aesthetics_settings_tests::spotlight_multi_row_multi_sel_custom_color_and_popover_e2e",
+        "spotlight::tests::spotlight_multi_row_selection_highlights_every_selected_row_without_double_alpha",
+        "spotlight::tests::spotlight_modes_rows_cols_and_2d_block_selection",
+        "spotlight::tests::spotlight_multi_area_and_5000_fragmented_extra_sel_disjoint_and_viewport_culled",
+        "spotlight::tests::spotlight_whole_row_col_and_sheet_do_not_flood_canvas",
+        "spotlight::tests::spotlight_frozen_panes_and_page_gaps_clip_cleanly_without_bleed",
+        "spotlight::tests::spotlight_color_and_opacity_resolution_respects_custom_and_theme",
         "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll",
         "ui_prefs::view_tests::backup_center_prefs_roundtrip_clamp_and_keep_legacy_ini_compat",
         "backup_center::tests::backup_center_timed_incremental_and_idle_skip_for_saved_and_untitled",
@@ -1859,6 +1870,8 @@ try {
         "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync",
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
         "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
+        "small_dialogs::cell_sheet::tests::resolve_hyperlink_target_preserves_external_fragment_and_relative_paths",
+        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select",
         "ui_kit::state_tests::guard_ime_events_preserves_ctrl_shift_arrows_and_repeats_and_unlocks_stale_composing",
         "key_dispatch::tests::post_keytips_uses_event_modifiers_and_ctrl_flag_for_jump_data_edge",
         "interaction_contract_tests::ctrl_shift_arrow_up_reaches_top_after_filter_focus_drag_press_and_ime")

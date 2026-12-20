@@ -407,7 +407,43 @@ impl SheetApp {
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                     && !(self.editing.is_some() && pointer_over_formula_help(ctx, p))
             });
-        let dragging_sel = !matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink)
+        // 超链接格普通左键按下后：拖动超出死区或长按满阈值时转为普通选中/拖选，不触发跳转（对齐 Excel / WPS）。
+        if grid_input_enabled
+            && !self.interaction.drag_cancelled_until_release
+            && ui.input(|i| i.pointer.primary_down())
+            && let GridPressMode::Hyperlink {
+                anchor,
+                ctrl: false,
+                press_time,
+                press_pos,
+            } = self.interaction.grid_press_mode
+        {
+            let now = ui.input(|i| i.time);
+            let cur_pos = resp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_interact_pos());
+            let dragged = cur_pos.is_some_and(|pos| {
+                press_pos.distance(pos) >= GRID_DRAG_SELECT_DEADZONE_PX
+            });
+            let held = now - press_time >= HYPERLINK_HOLD_SELECT_SECS;
+            if dragged || held {
+                if self.sel_blocked_at(anchor.0, anchor.1) {
+                    self.block_selection();
+                    self.clear_grid_press();
+                } else {
+                    self.select_single_cell_replace(anchor);
+                    self.interaction.grid_press = Some(anchor);
+                    self.interaction.grid_press_mode = GridPressMode::Replace { anchor };
+                    self.on_pivot_cell_clicked();
+                    ctx.request_repaint();
+                }
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                let remaining = (HYPERLINK_HOLD_SELECT_SECS - (now - press_time)).max(0.016);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
+        let dragging_sel = !matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink { .. })
             && (body_drag || (self.interaction.grid_press.is_some() && ui.input(|i| i.pointer.primary_down())));
         if grid_input_enabled
             && !self.interaction.drag_cancelled_until_release
@@ -493,7 +529,7 @@ impl SheetApp {
                                 ctx.request_repaint();
                             }
                         }
-                        GridPressMode::Hyperlink => {}
+                        GridPressMode::Hyperlink { .. } => {}
                     }
                     self.interaction.grid_press_mode = press_mode;
                 }
@@ -1340,15 +1376,22 @@ impl SheetApp {
                             Some((mr1, mc1, _, _)) => (mr1, mc1),
                             None => (r, c),
                         };
-                        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        let (shift, ctrl, now) = ui.input(|i| {
+                            (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl, i.time)
+                        });
                         let ctrl = ctrl && !painting;
-                        if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift) {
+                        if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift, painting, now, p) {
                             if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                 self.release_grid_widget_focus(ctx);
                             }
-                            if matches!(mode, GridPressMode::Hyperlink) {
+                            if matches!(mode, GridPressMode::Hyperlink { .. }) {
                                 self.interaction.grid_press = None;
                                 self.interaction.grid_press_mode = mode;
+                                if !ctrl {
+                                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                                        HYPERLINK_HOLD_SELECT_SECS,
+                                    ));
+                                }
                             } else {
                                 self.interaction.grid_press = Some(hit);
                                 self.interaction.grid_press_mode = mode;
@@ -1368,7 +1411,15 @@ impl SheetApp {
             GridPressMode::Replace { anchor } | GridPressMode::ShiftExtend { anchor } => Some(anchor),
             _ => None,
         };
-        let was_press_hyperlink = matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink);
+        let press_hyperlink = match self.interaction.grid_press_mode {
+            GridPressMode::Hyperlink {
+                anchor,
+                ctrl,
+                press_time,
+                ..
+            } => Some((anchor, ctrl, press_time)),
+            _ => None,
+        };
         let was_press_none = matches!(self.interaction.grid_press_mode, GridPressMode::None);
         let was_press_modifier = matches!(
             self.interaction.grid_press_mode,
@@ -1376,7 +1427,7 @@ impl SheetApp {
                 | GridPressMode::CtrlDeselect { .. }
                 | GridPressMode::ShiftExtend { .. }
                 | GridPressMode::CtrlShiftExtend { .. }
-                | GridPressMode::Hyperlink
+                | GridPressMode::Hyperlink { .. }
         );
         let armed_ctrl_copy = self.interaction.cell_move_armed.is_some_and(|a| a.copy);
         if ui.input(|i| i.pointer.any_released()) {
@@ -1549,34 +1600,65 @@ impl SheetApp {
                         }
                         return;
                     }
-                    // Ctrl+点击打开超链接，不移动选区。
-                    let ctrl_click = ui.input(|i| i.modifiers.command || i.modifiers.ctrl) || armed_ctrl_copy;
+                    // 单击或 Ctrl+点击打开超链接；长按/拖动选择单元格时不打开。
+                    let (ctrl_mod, shift, now) = ui.input(|i| {
+                        (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift, i.time)
+                    });
+                    let ctrl_click = ctrl_mod || armed_ctrl_copy;
                     let hit_dropdown_btn = dv_btn_rect.is_some_and(|btn| btn.contains(pos))
                         || totals_btn_rect.is_some_and(|btn| btn.contains(pos));
-                    let shift = ui.input(|i| i.modifiers.shift);
                     if hit_dropdown_btn {
                         // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
-                    } else if was_press_hyperlink {
-                        if let Some(link) = self.hyperlink_at_cell(hit) {
-                            self.open_hyperlink(&link);
+                    } else if let Some((anchor, was_ctrl, press_time)) = press_hyperlink {
+                        if !was_ctrl && now - press_time >= HYPERLINK_HOLD_SELECT_SECS {
+                            if !self.sel_blocked_at(anchor.0, anchor.1) {
+                                self.select_single_cell_replace(anchor);
+                                self.on_pivot_cell_clicked();
+                                ctx.request_repaint();
+                            }
+                        } else if hit == anchor
+                            && let Some(link) = self.hyperlink_at_cell(hit)
+                        {
+                            let jumped_internal = self.open_hyperlink(&link);
+                            if !was_ctrl
+                                && !jumped_internal
+                                && !crate::small_dialogs::cell_sheet::is_internal_hyperlink(&link)
+                                && !self.sel_blocked_at(hit.0, hit.1)
+                            {
+                                self.select_single_cell_replace(hit);
+                                self.on_pivot_cell_clicked();
+                            }
+                            ctx.request_repaint();
                         }
                     } else if was_press_none
                         && !self.interaction.drag_cancelled_until_release
                     {
                         // 单帧合成点击测试、边框/填充柄未拖动点按、或提交非公式编辑后的首次落点：
-                        // 按下帧未执行选区变更时，在松开点击这里走同一套多选/反选逻辑。
-                        if ctrl_click && !shift && self.editor.wiz_pick.is_none() {
+                        // 按下帧未执行选区变更时，在松开点击这里走同一套多选/反选与超链接逻辑。
+                        if resp.clicked() && !shift && self.editor.wiz_pick.is_none() {
                             if self.sel_blocked_at(hit.0, hit.1) {
                                 self.block_selection();
                             } else if let Some(link) = self.hyperlink_at_cell(hit) {
-                                self.open_hyperlink(&link);
-                            } else if self.apply_cell_selection_press(hit, true, false).is_some() {
-                                if self.editor.wiz_pick.is_none() {
+                                let jumped_internal = self.open_hyperlink(&link);
+                                if !ctrl_click
+                                    && !jumped_internal
+                                    && !crate::small_dialogs::cell_sheet::is_internal_hyperlink(&link)
+                                {
+                                    self.select_single_cell_replace(hit);
                                     self.on_pivot_cell_clicked();
                                 }
                                 ctx.request_repaint();
+                            } else if self
+                                .apply_cell_selection_press(hit, ctrl_click, false, false, now, pos)
+                                .is_some()
+                            {
+                                self.on_pivot_cell_clicked();
+                                ctx.request_repaint();
                             }
-                        } else if self.apply_cell_selection_press(hit, ctrl_click, shift).is_some() {
+                        } else if self
+                            .apply_cell_selection_press(hit, ctrl_click, shift, false, now, pos)
+                            .is_some()
+                        {
                             if self.editor.wiz_pick.is_none() {
                                 self.on_pivot_cell_clicked();
                             }
@@ -1682,31 +1764,71 @@ impl SheetApp {
         }
     }
 
-    fn hyperlink_at_cell(&self, hit: (u32, u32)) -> Option<sheetcore::hyperlinks::Hyperlink> {
-        self.wb
-            .sheet(self.sheet_idx)
-            .hyperlinks
-            .get(&hit)
-            .cloned()
-            .or_else(|| {
-                self.formula_hyperlink_target(hit.0, hit.1).map(|target| {
-                    let is_internal = target.starts_with('#');
-                    sheetcore::hyperlinks::Hyperlink {
-                        external: !is_internal,
-                        target: if is_internal { String::new() } else { target.clone() },
-                        location: if is_internal {
-                            target.trim_start_matches('#').to_string()
-                        } else {
-                            String::new()
-                        },
-                        ..Default::default()
-                    }
-                })
-            })
+    pub(crate) fn has_spanned_hyperlinks(&self) -> bool {
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.hyperlinks.is_empty() {
+            return false;
+        }
+        let rev = sh.hyperlinks.revision();
+        let key = (self.doc_uid, self.sheet_idx, rev);
+        if let Some((d, s, r, val)) = self.caches.cf_inputs.extra_selection_preds.borrow().spanned_hyperlinks
+            && (d, s, r) == key
+        {
+            return val;
+        }
+        let val = sheetcore::hyperlinks::has_spanned(&sh.hyperlinks);
+        self.caches.cf_inputs.extra_selection_preds.borrow_mut().spanned_hyperlinks =
+            Some((key.0, key.1, key.2, val));
+        val
+    }
+
+    pub(crate) fn hyperlink_at_cell(&self, hit: (u32, u32)) -> Option<sheetcore::hyperlinks::Hyperlink> {
+        let sh = self.wb.sheet(self.sheet_idx);
+        if let Some((_, link)) = sheetcore::hyperlinks::lookup_with_hint(
+            &sh.hyperlinks,
+            hit.0,
+            hit.1,
+            self.has_spanned_hyperlinks(),
+        ) {
+            return Some(link.clone());
+        }
+        if let Some(target) = self.formula_hyperlink_target(hit.0, hit.1) {
+            let is_internal = target.starts_with('#');
+            return Some(sheetcore::hyperlinks::Hyperlink {
+                external: !is_internal,
+                target: if is_internal { String::new() } else { target.clone() },
+                location: if is_internal {
+                    target.trim_start_matches('#').to_string()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            });
+        }
+        let cell = sh.get(hit.0, hit.1)?;
+        if cell.formula.is_none()
+            && let sheetcore::Value::Text(raw) = &cell.value
+            && let Some(url) = crate::small_dialogs::cell_sheet::standalone_web_url(raw)
+        {
+            return Some(sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: url,
+                ..Default::default()
+            });
+        }
+        None
+    }
+
+    fn select_single_cell_replace(&mut self, hit: (u32, u32)) {
+        self.doc.view.extra_sel.clear();
+        self.doc.view.bump_extra_sel_rev();
+        self.interaction.nav_rect = None;
+        self.sel = hit;
+        self.sel_end = hit;
     }
 
     /// 统一的单元格按下/点选处理：
-    /// - 普通：清空 `extra_sel`，单选 `hit`；
+    /// - 普通：超链接格进入 `Hyperlink`（短按打开，长按或拖动转为选中/拖选）；其余清空 `extra_sel` 单选 `hit`；
     /// - Shift：清空 `extra_sel`，以原锚点 `sel_end` 连续扩选到 `hit`；
     /// - Ctrl+Shift：保留 `extra_sel`，以当前活动格锚点 `sel` 连续扩选到 `hit`；
     /// - Ctrl：超链接不移选区；落在已选单元格上进入反选（扣除该格/合并块，拖动可连续反选）；
@@ -1716,14 +1838,22 @@ impl SheetApp {
         hit: (u32, u32),
         ctrl: bool,
         shift: bool,
+        painting: bool,
+        press_time: f64,
+        press_pos: egui::Pos2,
     ) -> Option<GridPressMode> {
         if ctrl && !shift {
             if self.sel_blocked_at(hit.0, hit.1) {
                 self.block_selection();
                 return None;
             }
-            if self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
-                return Some(GridPressMode::Hyperlink);
+            if !painting && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
+                return Some(GridPressMode::Hyperlink {
+                    anchor: hit,
+                    ctrl: true,
+                    press_time,
+                    press_pos,
+                });
             }
             let already_selected = self.editor.wiz_pick.is_none()
                 && self.selection_index().expanded_contains_cell(hit.0, hit.1);
@@ -1786,11 +1916,15 @@ impl SheetApp {
             self.block_selection();
             return None;
         }
-        self.doc.view.extra_sel.clear();
-        self.doc.view.bump_extra_sel_rev();
-        self.interaction.nav_rect = None;
-        self.sel = hit;
-        self.sel_end = hit;
+        if !painting && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
+            return Some(GridPressMode::Hyperlink {
+                anchor: hit,
+                ctrl: false,
+                press_time,
+                press_pos,
+            });
+        }
+        self.select_single_cell_replace(hit);
         Some(GridPressMode::Replace { anchor: hit })
     }
 
@@ -1807,6 +1941,9 @@ impl SheetApp {
         ctx.memory_mut(|m| m.stop_text_input());
     }
 }
+
+/// 在超链接单元格上按住超过该时长（秒）后转为选中单元格而不跳转（对齐 Excel / WPS 手感）。
+pub(super) const HYPERLINK_HOLD_SELECT_SECS: f64 = 0.45;
 
 /// Ctrl 反选拖动的变更守卫：扣除矩形与上次一致时返回 `false`（鼠标静止不重算/不重绘）。
 pub(super) fn ctrl_deselect_cut_changed(last_cut: &mut Option<CellRect>, cut: CellRect) -> bool {

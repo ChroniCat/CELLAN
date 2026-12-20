@@ -16,6 +16,7 @@ pub(crate) struct CellRenderCtx<'a> {
     pub(crate) net_site: Option<u32>,
     pub(crate) locks: &'a sheetcore::sync::LockTable,
     pub(crate) has_notes: bool,
+    pub(crate) has_spanned_links: bool,
     pub(crate) cf_map: &'a std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>,
     pub(crate) grid_pal: theme::ThemePalette,
     pub(crate) painter: &'a egui::Painter,
@@ -1372,7 +1373,13 @@ impl SheetApp {
         };
 
         let cell_opt = sh.get(r, c);
-        let has_link = !sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c));
+        let has_link = sheetcore::hyperlinks::lookup_with_hint(
+            &sh.hyperlinks,
+            r,
+            c,
+            rc.has_spanned_links,
+        )
+        .is_some();
         let has_rich = !sh.rich.is_empty() && sh.rich.contains_key(&(r, c));
         let mut depends_on_row_neighbors = false;
 
@@ -2083,7 +2090,13 @@ impl SheetApp {
                     && entry.spark_idx == spark_idx
                     && rich_ok
                     && entry.has_link
-                        == (!sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c)))
+                        == sheetcore::hyperlinks::lookup_with_hint(
+                            &sh.hyperlinks,
+                            r,
+                            c,
+                            rc.has_spanned_links,
+                        )
+                        .is_some()
                     && grid_render_cache::cf_overlay_opt_eq(
                         entry.cf_overlay.as_ref(),
                         rc.cf_map.get(&(r, c)),

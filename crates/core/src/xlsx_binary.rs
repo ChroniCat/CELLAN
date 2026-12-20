@@ -33,10 +33,20 @@ fn load_one_sheet<R: std::io::Read + std::io::Seek>(
     }
     let mut sh = Sheet::new(smeta.name.clone());
     sh.loading = true;
-    let entry = zip.by_name(&smeta.part).with_context(|| {
-        format!("缺少 XLSB 工作表部件 {}", smeta.part)
-    })?;
-    let has_formulas = format::load_sheet_from_stream(entry, &mut sh, style_ids, sst)?;
+    let (has_formulas, raw_links) = {
+        let entry = zip.by_name(&smeta.part).with_context(|| {
+            format!("缺少 XLSB 工作表部件 {}", smeta.part)
+        })?;
+        format::load_sheet_from_stream(entry, &mut sh, style_ids, sst)?
+    };
+    if !raw_links.is_empty() {
+        let rels = if raw_links.iter().any(|l| l.rid.is_some()) {
+            crate::hyperlinks::read_rels_from_zip(zip, &smeta.part)
+        } else {
+            std::collections::HashMap::new()
+        };
+        sh.hyperlinks = crate::hyperlinks::resolve_links(raw_links, rels).into();
+    }
     sh.loading = false;
     sh.edited = false;
     sh.hidden = smeta.hidden;

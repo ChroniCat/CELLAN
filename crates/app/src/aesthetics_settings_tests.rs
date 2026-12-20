@@ -1354,3 +1354,269 @@ fn wave2_home_templates_compact_find_bar_and_resize_hud_integration() {
         "resize HUD layout job must render numeric digits with monospace font to prevent jitter"
     );
 }
+
+#[test]
+fn spotlight_multi_row_multi_sel_custom_color_and_popover_e2e() {
+    let _env = test_env::TestEnv::new("spotlight-multi-row-color-e2e");
+    let _guard = WinChromeTestGuard;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.accent = theme::AppAccent::Cobalt as u8;
+    app.app.prefs.spotlight = false;
+    app.app.prefs.spotlight_mode = spotlight::SpotlightMode::Crosshair as u8;
+    app.app.prefs.spotlight_color = None;
+    app.app.prefs.spotlight_opacity = 0;
+    app.app.prefs.save();
+    app.app.theme_applied = None;
+    // 选中两行 B4:B5（模拟用户截图中的多行选区）
+    app.sel = (3, 1);
+    app.sel_end = (4, 1);
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 820.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+    let right_click = |pos: egui::Pos2| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let collect_filled_rects = |out: &egui::FullOutput, target: Color32| -> Vec<Rect> {
+        fn walk(shape: &egui::epaint::Shape, target: Color32, acc: &mut Vec<Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.fill == target => acc.push(r.rect),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, target, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, target, &mut acc);
+        }
+        acc
+    };
+    let assert_disjoint = |rects: &[Rect]| {
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let overlaps = a.min.x < b.max.x - 0.5
+                    && a.max.x > b.min.x + 0.5
+                    && a.min.y < b.max.y - 0.5
+                    && a.max.y > b.min.y + 0.5;
+                assert!(
+                    !overlaps,
+                    "rendered spotlight rects must never overlap (double alpha): {a:?} vs {b:?}"
+                );
+            }
+        }
+    };
+
+    let _ = step(&mut app, Vec::new());
+    let out_base = step(&mut app, Vec::new());
+    assert!(!spotlight::is_popover_open(&ctx));
+
+    // 1. 点击状态栏聚光灯右侧箭头展开设置浮层
+    let settings_btn = find_a11y_btn_center(&out_base, "聚光灯设置");
+    let _ = step(&mut app, click_events(settings_btn));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(
+        spotlight::is_popover_open(&ctx),
+        "clicking status bar spotlight chevron must open settings popover"
+    );
+
+    // 2. 选择预设色「护眼绿」(#22C55E)：自动开启聚光灯、立即落盘并在画布上以两行高度渲染
+    let mint_btn = find_a11y_btn_center(&out_pop, "聚光灯颜色 护眼绿");
+    let _ = step(&mut app, click_events(mint_btn));
+    let out_mint = step(&mut app, Vec::new());
+    assert!(app.app.prefs.spotlight);
+    assert_eq!(app.app.prefs.spotlight_color, Some([0x22, 0xC5, 0x5E]));
+    let loaded = ui_prefs::UiPrefs::load();
+    assert!(loaded.spotlight);
+    assert_eq!(loaded.spotlight_color, Some([0x22, 0xC5, 0x5E]));
+
+    let mint_fill = Color32::from_rgb(0x22, 0xC5, 0x5E).gamma_multiply(0.13);
+    let mint_rects = collect_filled_rects(&out_mint, mint_fill);
+    assert_disjoint(&mint_rects);
+    let wide_h: Vec<Rect> = mint_rects
+        .iter()
+        .copied()
+        .filter(|r| r.width() > 300.0)
+        .collect();
+    assert!(
+        !wide_h.is_empty(),
+        "expected wide horizontal spotlight band in Mint Green"
+    );
+    let row_h = app.view_axes().1.size(3);
+    assert!(
+        wide_h.iter().all(|r| r.height() >= row_h * 1.85),
+        "2-row selection B4:B5 must highlight BOTH rows (~{:.1}px), got {:?}",
+        row_h * 2.0,
+        wide_h
+    );
+    let tall_v: Vec<Rect> = mint_rects
+        .iter()
+        .copied()
+        .filter(|r| r.height() > 100.0 && r.width() < 200.0)
+        .collect();
+    assert!(
+        !tall_v.is_empty(),
+        "crosshair mode must also draw vertical spotlight band on column B"
+    );
+
+    // 3. 切换「仅高亮行」与「仅高亮列」并校验画布几何即时响应
+    let rows_only_btn = find_a11y_btn_center(&out_mint, "聚光灯方式 仅高亮行");
+    let _ = step(&mut app, click_events(rows_only_btn));
+    let out_rows = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.spotlight_mode, spotlight::SpotlightMode::Rows as u8);
+    let rows_rects = collect_filled_rects(&out_rows, mint_fill);
+    assert_disjoint(&rows_rects);
+    assert!(rows_rects.iter().any(|r| r.width() > 300.0 && r.height() >= row_h * 1.85));
+    assert!(
+        !rows_rects.iter().any(|r| r.height() > 100.0 && r.width() < 200.0),
+        "Rows-only mode must not paint vertical column spotlight bands"
+    );
+
+    let cols_only_btn = find_a11y_btn_center(&out_rows, "聚光灯方式 仅高亮列");
+    let _ = step(&mut app, click_events(cols_only_btn));
+    let out_cols = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.spotlight_mode, spotlight::SpotlightMode::Cols as u8);
+    let cols_rects = collect_filled_rects(&out_cols, mint_fill);
+    assert_disjoint(&cols_rects);
+    assert!(cols_rects.iter().any(|r| r.height() > 100.0 && r.width() < 200.0));
+    assert!(
+        !cols_rects.iter().any(|r| r.width() > 300.0),
+        "Cols-only mode must not paint horizontal row spotlight bands"
+    );
+
+    let cross_btn = find_a11y_btn_center(&out_cols, "聚光灯方式 行和列");
+    let _ = step(&mut app, click_events(cross_btn));
+    let out_cross = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.spotlight_mode, spotlight::SpotlightMode::Crosshair as u8);
+
+    // 4. 展开「自由选色」内嵌 HSV/RGB/Hex 拾色器：点击展开区不得误关闭浮层，且自定义色即时生效
+    let custom_btn = find_a11y_btn_center(&out_cross, "聚光灯自由选色");
+    let _ = step(&mut app, click_events(custom_btn));
+    let out_custom = step(&mut app, Vec::new());
+    assert!(
+        spotlight::is_popover_open(&ctx),
+        "expanding inline custom color picker must keep spotlight popover open"
+    );
+    assert!(
+        find_text_center(&out_custom, "收起自由选色").is_some(),
+        "custom color picker section must expand inline"
+    );
+    // 切到自定义非预设色 + 30% 浓度，校验渲染颜色与「恢复自动」链接
+    app.app.prefs.spotlight_color = Some([0xFF, 0x55, 0xAA]);
+    app.app.prefs.spotlight_opacity = 30;
+    app.app.prefs.save();
+    let out_pink = step(&mut app, Vec::new());
+    let pink_fill = Color32::from_rgb(0xFF, 0x55, 0xAA).gamma_multiply(0.30);
+    let pink_rects = collect_filled_rects(&out_pink, pink_fill);
+    assert_disjoint(&pink_rects);
+    assert!(
+        pink_rects.iter().any(|r| r.width() > 300.0 && r.height() >= row_h * 1.85),
+        "custom RGB color + 30% opacity must render immediately across both selected rows"
+    );
+    let reset_auto = find_a11y_btn_center(&out_pink, "聚光灯浓度恢复自动");
+    let _ = step(&mut app, click_events(reset_auto));
+    let out_reset = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.spotlight_opacity, 0);
+    assert_eq!(ui_prefs::UiPrefs::load().spotlight_opacity, 0);
+
+    // 5. 多选区 (B4:B5 + D8:D9) 联动：两条独立横向多行光带同时可见且零重叠
+    app.doc.view.extra_sel = vec![(7, 3, 8, 3)];
+    app.doc.view.extra_sel_rev = app.doc.view.extra_sel_rev.wrapping_add(1);
+    let out_multi = step(&mut app, Vec::new());
+    let pink_auto_fill = Color32::from_rgb(0xFF, 0x55, 0xAA).gamma_multiply(0.13);
+    let multi_rects = collect_filled_rects(&out_multi, pink_auto_fill);
+    assert_disjoint(&multi_rects);
+    let wide_multi: Vec<Rect> = multi_rects
+        .iter()
+        .copied()
+        .filter(|r| r.width() > 300.0 && r.height() >= row_h * 1.85)
+        .collect();
+    assert!(
+        wide_multi.len() >= 2,
+        "multi-area selection B4:B5 + D8:D9 must render distinct 2-row horizontal spotlight bands, got {:?}",
+        wide_multi
+    );
+
+    // 6. 点击「跟随主题色」重置自定义色，按 Esc 收起浮层
+    let follow_btn = find_a11y_btn_center(&out_multi, "聚光灯颜色 跟随主题色");
+    let _ = step(&mut app, click_events(follow_btn));
+    let _ = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.spotlight_color, None);
+    assert_eq!(ui_prefs::UiPrefs::load().spotlight_color, None);
+
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    assert!(
+        !spotlight::is_popover_open(&ctx),
+        "Escape must dismiss spotlight settings popover"
+    );
+
+    // 7. 右键状态栏「聚光灯」主按钮同样可打开设置浮层，左键切换开关
+    let out_closed = step(&mut app, Vec::new());
+    let spot_main = find_a11y_btn_center(&out_closed, "聚光灯");
+    let _ = step(&mut app, right_click(spot_main));
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        spotlight::is_popover_open(&ctx),
+        "right-clicking status bar Spotlight button must open settings popover"
+    );
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    let _ = step(&mut app, click_events(spot_main));
+    assert!(!app.app.prefs.spotlight, "left-clicking status bar Spotlight toggles it off");
+
+    // 8. 视图功能区「聚光灯」分体按钮箭头同样打开设置浮层
+    let view_tab_idx = app
+        .chrome
+        .ribbon
+        .tabs
+        .iter()
+        .position(|tab| tab.id == "TabView")
+        .expect("TabView must exist");
+    app.chrome.ribbon_tab = view_tab_idx;
+    let out_view = step(&mut app, Vec::new());
+    let ribbon_arrow = find_a11y_btn_center(&out_view, "聚光灯 选项");
+    let _ = step(&mut app, click_events(ribbon_arrow));
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        spotlight::is_popover_open(&ctx),
+        "clicking View tab Spotlight split arrow must open spotlight settings popover"
+    );
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    assert!(!spotlight::is_popover_open(&ctx));
+}
