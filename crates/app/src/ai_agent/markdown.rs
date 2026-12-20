@@ -153,12 +153,70 @@ fn split_lines_with_spans(input: &str) -> Vec<LineSpan<'_>> {
     lines
 }
 
+#[derive(Clone, Debug)]
+enum OpenTailCursor {
+    /// Trailing unclosed fenced code block (`tail.len() == 1`, opening fence line complete).
+    CodeBlock {
+        fence_ch: char,
+        fence_len: usize,
+        /// Byte offset inside the parsed slice (or `cached_text`) where the current
+        /// (possibly incomplete) trailing code line starts.
+        line_start_byte: usize,
+        /// Byte length of `MdBlock::CodeBlock.code` covering all complete lines before
+        /// `line_start_byte`.
+        committed_code_len: usize,
+        /// Number of complete lines folded into `code[..committed_code_len]`.
+        committed_lines: usize,
+    },
+    /// Trailing open table (`tail.len() == 1`, separator line complete).
+    Table {
+        col_count: usize,
+        /// Byte offset inside the parsed slice (or `cached_text`) where the current
+        /// (possibly incomplete) trailing row line starts.
+        line_start_byte: usize,
+        /// Number of complete rows strictly before `line_start_byte`.
+        committed_rows: usize,
+    },
+}
+
+impl OpenTailCursor {
+    fn offset_by(self, base_byte: usize) -> Self {
+        match self {
+            Self::CodeBlock {
+                fence_ch,
+                fence_len,
+                line_start_byte,
+                committed_code_len,
+                committed_lines,
+            } => Self::CodeBlock {
+                fence_ch,
+                fence_len,
+                line_start_byte: base_byte + line_start_byte,
+                committed_code_len,
+                committed_lines,
+            },
+            Self::Table {
+                col_count,
+                line_start_byte,
+                committed_rows,
+            } => Self::Table {
+                col_count,
+                line_start_byte: base_byte + line_start_byte,
+                committed_rows,
+            },
+        }
+    }
+}
+
 struct SpannedBlock {
     block: MdBlock,
     /// `input` 内消费完该块最后一行（含行尾换行符）后的字节偏移。
     end_byte: usize,
     /// 在仅向 `input` 尾部追加字节的流式场景下，该块及其与后续文本的边界是否已完全冻结。
     finalized: bool,
+    /// When this block is the trailing unclosed code block or open table at EOF,
+    /// records the byte cursor needed for O(delta) incremental line-append updates (F46).
+    open_tail: Option<OpenTailCursor>,
 }
 
 fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
@@ -182,6 +240,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
 
         // 1. 围栏代码块（``` 或 ~~~）
         if let Some((fence_ch, fence_len, lang)) = parse_fence_open(trimmed) {
+            let open_idx = i;
             i += 1;
             let mut code_lines = Vec::new();
             let mut closed = false;
@@ -196,14 +255,40 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
             }
             let end_byte = lines[i - 1].end_byte;
             let finalized = closed && i <= num_complete_lines;
+            let code = code_lines.join("\n");
+            let open_tail = if !closed && i == lines.len() && lines[open_idx].complete {
+                let total_code_lines = i - open_idx - 1;
+                let (line_start_byte, committed_lines, committed_code_len) =
+                    if total_code_lines > 0 && !lines[i - 1].complete {
+                        let committed = total_code_lines - 1;
+                        let committed_len = if committed == 0 {
+                            0
+                        } else {
+                            code.len() - lines[i - 1].text.len() - 1
+                        };
+                        (lines[i - 2].end_byte, committed, committed_len)
+                    } else {
+                        (lines[i - 1].end_byte, total_code_lines, code.len())
+                    };
+                Some(OpenTailCursor::CodeBlock {
+                    fence_ch,
+                    fence_len,
+                    line_start_byte,
+                    committed_code_len,
+                    committed_lines,
+                })
+            } else {
+                None
+            };
             blocks.push(SpannedBlock {
                 block: MdBlock::CodeBlock {
                     lang: lang.to_owned(),
-                    code: code_lines.join("\n"),
+                    code,
                     closed,
                 },
                 end_byte,
                 finalized,
+                open_tail,
             });
             continue;
         }
@@ -216,6 +301,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 block: MdBlock::Rule,
                 end_byte,
                 finalized: i <= num_complete_lines,
+                open_tail: None,
             });
             continue;
         }
@@ -231,6 +317,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 },
                 end_byte,
                 finalized: i <= num_complete_lines,
+                open_tail: None,
             });
             continue;
         }
@@ -240,12 +327,14 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
             && raw.contains('|')
             && let Some(alignments) = parse_table_separator(lines[i + 1].text)
         {
+            let sep_idx = i + 1;
             let mut headers = split_table_row(raw);
             let col_count = headers.len().max(alignments.len()).max(1);
             headers.resize(col_count, String::new());
             let mut aligns = alignments;
             aligns.resize(col_count, TableAlign::Left);
             i += 2;
+            let first_row_idx = i;
             let mut rows = Vec::new();
             while i < lines.len() {
                 let row_trim = lines[i].text.trim();
@@ -264,6 +353,21 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
             }
             let end_byte = lines[i - 1].end_byte;
             let finalized = i < lines.len() && (i + 1) <= num_complete_lines;
+            let open_tail = if i == lines.len() && lines[sep_idx].complete {
+                let (line_start_byte, committed_rows) =
+                    if i > first_row_idx && !lines[i - 1].complete {
+                        (lines[i - 2].end_byte, rows.len() - 1)
+                    } else {
+                        (lines[i - 1].end_byte, rows.len())
+                    };
+                Some(OpenTailCursor::Table {
+                    col_count,
+                    line_start_byte,
+                    committed_rows,
+                })
+            } else {
+                None
+            };
             blocks.push(SpannedBlock {
                 block: MdBlock::Table {
                     headers,
@@ -272,6 +376,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 },
                 end_byte,
                 finalized,
+                open_tail,
             });
             continue;
         }
@@ -294,6 +399,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 block: MdBlock::Blockquote(quote_lines),
                 end_byte,
                 finalized,
+                open_tail: None,
             });
             continue;
         }
@@ -327,6 +433,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 block: MdBlock::BulletList(items),
                 end_byte,
                 finalized,
+                open_tail: None,
             });
             continue;
         }
@@ -360,6 +467,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
                 block: MdBlock::OrderedList(items),
                 end_byte,
                 finalized,
+                open_tail: None,
             });
             continue;
         }
@@ -398,6 +506,7 @@ fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
             block: MdBlock::Paragraph(para_lines.join("\n")),
             end_byte,
             finalized,
+            open_tail: None,
         });
     }
 
@@ -1088,6 +1197,8 @@ struct PreparedCodeBlock {
     lang_job_normal: LayoutJob,
     lang_job_copied: LayoutJob,
     chunks: Vec<PreparedCodeChunk>,
+    /// Start byte offset of each chunk inside `MdBlock::CodeBlock.code` (F46).
+    chunk_byte_starts: Vec<usize>,
     lang_galley_normal: Option<std::sync::Arc<egui::Galley>>,
     lang_galley_copied: Option<std::sync::Arc<egui::Galley>>,
 }
@@ -1103,6 +1214,11 @@ struct PreparedTable {
     inner_w: f32,
     table_w: f32,
     col_ws: Vec<f32>,
+    /// Per-column max `display_len` across header cells plus the first
+    /// `committed_weight_rows` body rows, enabling O(delta) width checks on
+    /// streaming appends (F46).
+    committed_weights: Vec<usize>,
+    committed_weight_rows: usize,
     meta_job: LayoutJob,
     meta_galley: Option<std::sync::Arc<egui::Galley>>,
     header_cells: Vec<PreparedTableCell>,
@@ -1266,6 +1382,7 @@ struct CachedMarkdownMessage {
     finalized_end_byte: usize,
     finalized: Vec<CachedBlock>,
     tail: Vec<CachedBlock>,
+    open_tail: Option<OpenTailCursor>,
     style_sig: Option<StyleSig>,
     font_atlas: crate::grid_render_cache::FontAtlasId,
     last_frame_seq: u64,
@@ -1285,6 +1402,7 @@ impl CachedMarkdownMessage {
             finalized_end_byte: 0,
             finalized: Vec::new(),
             tail: Vec::new(),
+            open_tail: None,
             style_sig: Some(style_sig),
             font_atlas,
             last_frame_seq: frame_seq,
@@ -1322,10 +1440,13 @@ impl CachedMarkdownMessage {
     fn reparse_all_blocks(&mut self) {
         self.finalized.clear();
         self.tail.clear();
+        self.open_tail = None;
         self.finalized_end_byte = 0;
         let parsed = parse_blocks_spanned(&self.cached_text);
         let mut promoting = true;
+        let mut last_open_tail = None;
         for sb in parsed {
+            let open_tail = sb.open_tail;
             let cb = CachedBlock::new(sb.block, None);
             if promoting && sb.finalized {
                 self.finalized_end_byte = sb.end_byte;
@@ -1333,6 +1454,138 @@ impl CachedMarkdownMessage {
             } else {
                 promoting = false;
                 self.tail.push(cb);
+                last_open_tail = open_tail;
+            }
+        }
+        if self.tail.len() == 1 {
+            self.open_tail = last_open_tail;
+        }
+    }
+
+    /// Attempts an O(delta) incremental line-append update for a trailing
+    /// unclosed fenced code block or open table (F46). Returns `false` when
+    /// the delta closes a fence, breaks a table, or otherwise requires the
+    /// standard tail reparse.
+    fn try_append_open_tail(&mut self, ui: &egui::Ui, pal: ThemePalette, avail_w: f32) -> bool {
+        if self.tail.len() != 1 {
+            self.open_tail = None;
+            return false;
+        }
+        let Some(cursor) = self.open_tail.as_mut() else {
+            return false;
+        };
+        let cb = &mut self.tail[0];
+        match (cursor, &mut cb.block) {
+            (
+                OpenTailCursor::CodeBlock {
+                    fence_ch,
+                    fence_len,
+                    line_start_byte,
+                    committed_code_len,
+                    committed_lines,
+                },
+                MdBlock::CodeBlock {
+                    code,
+                    closed: false,
+                    ..
+                },
+            ) => {
+                if *line_start_byte > self.cached_text.len() || *committed_code_len > code.len() {
+                    return false;
+                }
+                let slice = &self.cached_text[*line_start_byte..];
+                if slice.is_empty() {
+                    return true;
+                }
+                let new_lines = split_lines_with_spans(slice);
+                if new_lines
+                    .iter()
+                    .any(|ls| is_fence_close(ls.text.trim(), *fence_ch, *fence_len))
+                {
+                    return false;
+                }
+                let old_committed_code_len = *committed_code_len;
+                let base_line_start = *line_start_byte;
+                code.truncate(old_committed_code_len);
+                let mut total_lines = *committed_lines;
+                for ls in &new_lines {
+                    if total_lines > 0 {
+                        code.push('\n');
+                    }
+                    code.push_str(ls.text);
+                    total_lines += 1;
+                    if ls.complete {
+                        *committed_lines = total_lines;
+                        *committed_code_len = code.len();
+                        *line_start_byte = base_line_start + ls.end_byte;
+                    }
+                }
+                if let Some(PreparedBlock::CodeBlock(prep)) = cb.prepared.as_mut() {
+                    update_code_block_incremental(prep, code, old_committed_code_len, pal);
+                }
+                cb.measured_height = None;
+                true
+            }
+            (
+                OpenTailCursor::Table {
+                    col_count,
+                    line_start_byte,
+                    committed_rows,
+                },
+                MdBlock::Table {
+                    alignments, rows, ..
+                },
+            ) => {
+                if *line_start_byte > self.cached_text.len() || *committed_rows > rows.len() {
+                    return false;
+                }
+                let slice = &self.cached_text[*line_start_byte..];
+                if slice.is_empty() {
+                    return true;
+                }
+                let new_lines = split_lines_with_spans(slice);
+                for ls in &new_lines {
+                    let row_trim = ls.text.trim();
+                    if row_trim.is_empty()
+                        || !ls.text.contains('|')
+                        || parse_fence_open(row_trim).is_some()
+                        || parse_heading(row_trim).is_some()
+                    {
+                        return false;
+                    }
+                }
+                let old_committed_rows = *committed_rows;
+                let base_line_start = *line_start_byte;
+                rows.truncate(old_committed_rows);
+                for ls in &new_lines {
+                    let mut cells = split_table_row(ls.text);
+                    cells.resize(*col_count, String::new());
+                    cells.truncate(*col_count);
+                    rows.push(cells);
+                    if ls.complete {
+                        *committed_rows += 1;
+                        *line_start_byte = base_line_start + ls.end_byte;
+                    }
+                }
+                let new_committed_rows = *committed_rows;
+                if let Some(PreparedBlock::Table(prep)) = cb.prepared.as_mut() {
+                    update_table_incremental(
+                        prep,
+                        ui.ctx(),
+                        alignments,
+                        rows,
+                        old_committed_rows,
+                        new_committed_rows,
+                        pal,
+                        avail_w,
+                    );
+                }
+                cb.measured_height = None;
+                true
+            }
+            _ => {
+                self.open_tail = None;
+                false
             }
         }
     }
@@ -1733,9 +1986,9 @@ fn prepare_ordered_list(
     }
 }
 
-fn split_code_chunks(code: &str) -> Vec<&str> {
+fn split_code_chunks_with_starts(code: &str) -> Vec<(usize, &str)> {
     if code.is_empty() {
-        return vec![""];
+        return vec![(0, "")];
     }
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -1744,16 +1997,57 @@ fn split_code_chunks(code: &str) -> Vec<&str> {
         if b == b'\n' {
             lines += 1;
             if lines >= CODE_BLOCK_CHUNK_LINES {
-                out.push(&code[start..idx]);
+                out.push((start, &code[start..idx]));
                 start = idx + 1;
                 lines = 0;
             }
         }
     }
     if start < code.len() || out.is_empty() {
-        out.push(&code[start..]);
+        out.push((start, &code[start..]));
     }
     out
+}
+
+fn update_code_block_incremental(
+    prep: &mut PreparedCodeBlock,
+    code: &str,
+    old_committed_code_len: usize,
+    pal: ThemePalette,
+) {
+    // Retain every chunk that ended strictly before the mutated tail offset.
+    // Note that a full chunk ending at `old_committed_code_len` itself may gain
+    // a following chunk if a newline is appended right after it, while any
+    // chunk strictly before `keep` is completely immutable.
+    let mut keep = prep.chunks.len().saturating_sub(1);
+    while keep > 0
+        && prep
+            .chunk_byte_starts
+            .get(keep)
+            .is_none_or(|&start| start > old_committed_code_len)
+    {
+        keep -= 1;
+    }
+    let start_byte = if keep < prep.chunk_byte_starts.len() {
+        prep.chunk_byte_starts[keep]
+    } else {
+        0
+    };
+    prep.chunks.truncate(keep);
+    prep.chunk_byte_starts.truncate(keep);
+    if keep > 0 && start_byte >= code.len() {
+        return;
+    }
+    let tail_slice = &code[start_byte..];
+    for (rel_start, slice) in split_code_chunks_with_starts(tail_slice) {
+        let job = build_code_chunk_job(slice, pal);
+        prep.chunks.push(PreparedCodeChunk {
+            text: slice.to_owned(),
+            job,
+            galley: None,
+        });
+        prep.chunk_byte_starts.push(start_byte + rel_start);
+    }
 }
 
 fn build_code_chunk_job(chunk: &str, pal: ThemePalette) -> LayoutJob {
@@ -1823,11 +2117,13 @@ fn prepare_code_block(
         (lang_job_normal, lang_job_copied, None, None, None)
     };
 
-    let raw_chunks = split_code_chunks(code);
+    let raw_chunks = split_code_chunks_with_starts(code);
     let mut chunks = Vec::with_capacity(raw_chunks.len());
+    let mut chunk_byte_starts = Vec::with_capacity(raw_chunks.len());
     let mut old_iter = prev_chunks.into_iter().flatten();
     let mut matching_prefix = true;
-    for slice in raw_chunks {
+    for (byte_start, slice) in raw_chunks {
+        chunk_byte_starts.push(byte_start);
         if matching_prefix
             && let Some(old_chunk) = old_iter.next()
             && old_chunk.text == slice
@@ -1848,11 +2144,192 @@ fn prepare_code_block(
         lang_job_normal,
         lang_job_copied,
         chunks,
+        chunk_byte_starts,
         lang_galley_normal,
         lang_galley_copied,
     }
 }
 
+fn compute_table_col_ws(
+    weights: &[usize],
+    inner_w: f32,
+    prev_layout: Option<(f32, &[f32])>,
+) -> (Vec<f32>, f32) {
+    let ncols = weights.len().max(1);
+    let total_weight: f32 = weights.iter().map(|&w| w as f32).sum::<f32>().max(1.0);
+    const MIN_COL_W: f32 = 68.0;
+    let min_total = MIN_COL_W * ncols as f32;
+    let target_w = inner_w.max(min_total);
+    let mut col_ws: Vec<f32> = weights
+        .iter()
+        .map(|&w| (target_w * (w as f32 / total_weight)).max(MIN_COL_W))
+        .collect();
+    let sum_w: f32 = col_ws.iter().sum();
+    if sum_w > target_w && min_total <= inner_w {
+        let surplus: f32 = col_ws.iter().map(|&w| (w - MIN_COL_W).max(0.0)).sum();
+        let excess = sum_w - target_w;
+        if surplus > 0.0 {
+            let keep = ((surplus - excess) / surplus).clamp(0.0, 1.0);
+            for w in &mut col_ws {
+                *w = MIN_COL_W + (*w - MIN_COL_W).max(0.0) * keep;
+            }
+        }
+    }
+    if min_total <= inner_w {
+        // 避免浮点舍入误差让刚好放得下的表格多出 0.1px 横向滚动条
+        let sum_after: f32 = col_ws.iter().sum();
+        if sum_after > inner_w - 0.5
+            && let Some(max_col) = col_ws.iter_mut().max_by(|a, b| a.total_cmp(b))
+        {
+            *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
+        }
+    }
+    // Stabilize streaming column widths: keep previous `col_ws` when `inner_w`
+    // and column count are unchanged and column shifts stay within hysteresis
+    // (`max(24px, 8% of inner_w)`), avoiding O(R^2) galley/height invalidation
+    // as rows append one by one during streaming.
+    if let Some((old_inner_w, old_ws)) = prev_layout
+        && (old_inner_w - inner_w).abs() < 0.5
+        && old_ws.len() == col_ws.len()
+    {
+        let threshold = (inner_w * 0.08).max(TABLE_COL_W_HYSTERESIS_PX);
+        let max_delta = old_ws
+            .iter()
+            .zip(&col_ws)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        if max_delta < threshold {
+            col_ws = old_ws.to_vec();
+        }
+    }
+    let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
+        inner_w
+    } else {
+        f32::INFINITY
+    });
+    (col_ws, table_w)
+}
+
+fn build_table_meta_job(row_count: usize, ncols: usize, inner_w: f32, pal: ThemePalette) -> LayoutJob {
+    let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
+    let table_meta = if crate::i18n::is_en() {
+        format!("Table · {} rows × {} cols", row_count, ncols)
+    } else {
+        format!("表格 · {} 行 × {} 列", row_count, ncols)
+    };
+    let meta_max_w = (inner_w - copy_w - 19.0).max(24.0);
+    record_layout_job_build();
+    let mut meta_job =
+        LayoutJob::simple_singleline(table_meta, FontId::proportional(11.0), pal.text_weak);
+    meta_job.wrap = egui::text::TextWrapping::truncate_at_width(meta_max_w);
+    meta_job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_table_incremental(
+    prep: &mut PreparedTable,
+    ctx: &egui::Context,
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+    old_committed_rows: usize,
+    new_committed_rows: usize,
+    pal: ThemePalette,
+    avail_w: f32,
+) {
+    let ncols = prep.header_cells.len().max(1);
+    let inner_w = (avail_w - 2.0).max(80.0);
+
+    // If `committed_weights` previously folded in a trailing incomplete row
+    // (because the initial `prepare_table` saw an incomplete row), rebuild the
+    // base weights once up to `old_committed_rows`.
+    if prep.committed_weight_rows > old_committed_rows || prep.committed_weights.len() != ncols {
+        let mut base = vec![4usize; ncols];
+        for (c, cell) in prep.header_cells.iter().enumerate() {
+            base[c] = base[c].max(cell.display_len);
+        }
+        for row in prep.body_rows.iter().take(old_committed_rows) {
+            for (c, cell) in row.iter().take(ncols).enumerate() {
+                base[c] = base[c].max(cell.display_len);
+            }
+        }
+        prep.committed_weights = base;
+        prep.committed_weight_rows = old_committed_rows.min(prep.body_rows.len());
+    }
+
+    prep.body_rows.truncate(old_committed_rows);
+    prep.row_heights.truncate(old_committed_rows);
+
+    for (ri, row) in rows.iter().enumerate().skip(old_committed_rows) {
+        let mut cells = Vec::with_capacity(ncols);
+        for ci in 0..ncols {
+            let cell_txt = row.get(ci).map(String::as_str).unwrap_or("");
+            let align = alignments.get(ci).copied().unwrap_or(TableAlign::Left);
+            let cell = prepare_table_cell(ctx, cell_txt, pal, false, table_align_to_egui(align));
+            if ri < new_committed_rows {
+                prep.committed_weights[ci] = prep.committed_weights[ci].max(cell.display_len);
+            }
+            cells.push(cell);
+        }
+        prep.body_rows.push(cells);
+        prep.row_heights.push(None);
+    }
+    prep.committed_weight_rows = new_committed_rows.min(prep.body_rows.len());
+
+    let mut weights = prep.committed_weights.clone();
+    for row in prep.body_rows.iter().skip(prep.committed_weight_rows) {
+        for (c, cell) in row.iter().take(ncols).enumerate() {
+            weights[c] = weights[c].max(cell.display_len);
+        }
+    }
+
+    let (col_ws, table_w) = compute_table_col_ws(&weights, inner_w, Some((prep.inner_w, &prep.col_ws)));
+    let col_ws_changed = prep.col_ws.len() != col_ws.len()
+        || prep
+            .col_ws
+            .iter()
+            .zip(&col_ws)
+            .any(|(a, b)| a.to_bits() != b.to_bits());
+
+    if col_ws_changed {
+        prep.inner_w = inner_w;
+        prep.table_w = table_w;
+        prep.col_ws = col_ws;
+        for h in &mut prep.row_heights {
+            *h = None;
+        }
+        for (ci, cell) in prep.header_cells.iter_mut().enumerate() {
+            let next_w = (prep.col_ws[ci] - 16.0).max(20.0).max(40.0);
+            if cell.inline.job.wrap.max_width.to_bits() != next_w.to_bits() {
+                cell.inline.job.wrap.max_width = next_w;
+                cell.inline.clear_galley();
+            }
+        }
+        for row in &mut prep.body_rows {
+            for (ci, cell) in row.iter_mut().enumerate() {
+                let next_w = (prep.col_ws[ci] - 16.0).max(20.0).max(40.0);
+                if cell.inline.job.wrap.max_width.to_bits() != next_w.to_bits() {
+                    cell.inline.job.wrap.max_width = next_w;
+                    cell.inline.clear_galley();
+                }
+            }
+        }
+    } else {
+        prep.inner_w = inner_w;
+        prep.table_w = table_w;
+        for row in prep.body_rows.iter_mut().skip(old_committed_rows) {
+            for (ci, cell) in row.iter_mut().enumerate() {
+                let next_w = (prep.col_ws[ci] - 16.0).max(20.0).max(40.0);
+                if cell.inline.job.wrap.max_width.to_bits() != next_w.to_bits() {
+                    cell.inline.job.wrap.max_width = next_w;
+                    cell.inline.clear_galley();
+                }
+            }
+        }
+    }
+
+    prep.meta_job = build_table_meta_job(rows.len(), ncols, inner_w, pal);
+    prep.meta_galley = None;
+}
 #[inline]
 fn table_align_to_egui(align: TableAlign) -> egui::Align {
     match align {
@@ -1991,67 +2468,22 @@ fn prepare_table(
             weights[c] = weights[c].max(cell.display_len);
         }
     }
-    let total_weight: f32 = weights.iter().map(|&w| w as f32).sum::<f32>().max(1.0);
-    const MIN_COL_W: f32 = 68.0;
-    let min_total = MIN_COL_W * ncols as f32;
-    let target_w = inner_w.max(min_total);
-    let mut col_ws: Vec<f32> = weights
-        .iter()
-        .map(|&w| (target_w * (w as f32 / total_weight)).max(MIN_COL_W))
-        .collect();
-    let sum_w: f32 = col_ws.iter().sum();
-    if sum_w > target_w && min_total <= inner_w {
-        let surplus: f32 = col_ws.iter().map(|&w| (w - MIN_COL_W).max(0.0)).sum();
-        let excess = sum_w - target_w;
-        if surplus > 0.0 {
-            let keep = ((surplus - excess) / surplus).clamp(0.0, 1.0);
-            for w in &mut col_ws {
-                *w = MIN_COL_W + (*w - MIN_COL_W).max(0.0) * keep;
-            }
-        }
-    }
-    if min_total <= inner_w {
-        // 避免浮点舍入误差让刚好放得下的表格多出 0.1px 横向滚动条
-        let sum_after: f32 = col_ws.iter().sum();
-        if sum_after > inner_w - 0.5
-            && let Some(max_col) = col_ws.iter_mut().max_by(|a, b| a.total_cmp(b))
-        {
-            *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
-        }
-    }
-    // Stabilize streaming column widths: keep previous `col_ws` when `inner_w`
-    // and column count are unchanged and column shifts stay within hysteresis
-    // (`max(24px, 8% of inner_w)`), avoiding O(R^2) galley/height invalidation
-    // as rows append one by one during streaming.
-    let prev_col_ws = prev_layout.map(|(old_inner_w, old_ws)| {
-        if (old_inner_w - inner_w).abs() < 0.5 && old_ws.len() == col_ws.len() {
-            let threshold = (inner_w * 0.08).max(TABLE_COL_W_HYSTERESIS_PX);
-            let max_delta = old_ws
+    let prev_ws_owned = prev_layout.as_ref().map(|(_, ws)| ws.clone());
+    let (col_ws, table_w) = compute_table_col_ws(
+        &weights,
+        inner_w,
+        prev_layout
+            .as_ref()
+            .map(|(old_inner_w, old_ws)| (*old_inner_w, old_ws.as_slice())),
+    );
+
+    let col_ws_changed = prev_ws_owned.as_ref().is_none_or(|old| {
+        old.len() != col_ws.len()
+            || old
                 .iter()
                 .zip(&col_ws)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            if max_delta < threshold {
-                col_ws = old_ws.clone();
-            }
-        }
-        old_ws
+                .any(|(a, b)| a.to_bits() != b.to_bits())
     });
-    let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
-        inner_w
-    } else {
-        f32::INFINITY
-    });
-
-    let col_ws_changed = prev_col_ws
-        .as_ref()
-        .is_none_or(|old| {
-            old.len() != col_ws.len()
-                || old
-                    .iter()
-                    .zip(&col_ws)
-                    .any(|(a, b)| a.to_bits() != b.to_bits())
-        });
     if col_ws_changed {
         for h in &mut row_heights {
             *h = None;
@@ -2079,22 +2511,15 @@ fn prepare_table(
         }
     }
 
-    let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
-    let table_meta = if crate::i18n::is_en() {
-        format!("Table · {} rows × {} cols", rows.len(), ncols)
-    } else {
-        format!("表格 · {} 行 × {} 列", rows.len(), ncols)
-    };
-    let meta_max_w = (inner_w - copy_w - 19.0).max(24.0);
-    record_layout_job_build();
-    let mut meta_job =
-        LayoutJob::simple_singleline(table_meta, FontId::proportional(11.0), pal.text_weak);
-    meta_job.wrap = egui::text::TextWrapping::truncate_at_width(meta_max_w);
+    let meta_job = build_table_meta_job(rows.len(), ncols, inner_w, pal);
+    let committed_weight_rows = body_rows.len();
 
     PreparedTable {
         inner_w,
         table_w,
         col_ws,
+        committed_weights: weights,
+        committed_weight_rows,
         meta_job,
         meta_galley: None,
         header_cells,
@@ -2424,43 +2849,53 @@ pub(crate) fn render_markdown_cached_with_selection(
         } else if text.len() > entry.cached_text.len()
             && text.as_bytes().starts_with(entry.cached_text.as_bytes())
         {
-            // 流式追加：仅追加增量文本并重解析未冻结的末尾块，已冻结前缀块零开销保留
+            // 流式追加：优先对未闭合末尾代码块/表格做 O(delta) 增量行追加，
+            // 仅在围栏闭合、断表或普通块变化时回退至尾部块重解析（已冻结前缀块零开销保留）
             let delta = &text[entry.cached_text.len()..];
             entry.cached_text.push_str(delta);
             cache.total_text_bytes += delta.len();
             bytes_grew = true;
 
-            let base_byte = entry.finalized_end_byte;
-            let parsed_tail = parse_blocks_spanned(&entry.cached_text[base_byte..]);
-            let old_tail = std::mem::take(&mut entry.tail);
-            let mut old_tail_iter = old_tail.into_iter();
-            let mut promoting = true;
+            if !entry.try_append_open_tail(ui, pal, avail_w) {
+                entry.open_tail = None;
+                let base_byte = entry.finalized_end_byte;
+                let parsed_tail = parse_blocks_spanned(&entry.cached_text[base_byte..]);
+                let old_tail = std::mem::take(&mut entry.tail);
+                let mut old_tail_iter = old_tail.into_iter();
+                let mut promoting = true;
+                let mut last_open_tail = None;
 
-            for sb in parsed_tail {
-                let prev = old_tail_iter.next();
-                let cb = match prev {
-                    Some(prev_cb) if prev_cb.block == sb.block => prev_cb,
-                    Some(prev_cb) => {
-                        let prev_hint = prev_cb.prepared.map(|p| (prev_cb.block, p));
-                        let prep = prepare_block(
-                            ui,
-                            &sb.block,
-                            base_size,
-                            color,
-                            pal,
-                            avail_w,
-                            prev_hint,
-                        );
-                        CachedBlock::new(sb.block, Some(prep))
+                for sb in parsed_tail {
+                    let open_tail = sb.open_tail;
+                    let prev = old_tail_iter.next();
+                    let cb = match prev {
+                        Some(prev_cb) if prev_cb.block == sb.block => prev_cb,
+                        Some(prev_cb) => {
+                            let prev_hint = prev_cb.prepared.map(|p| (prev_cb.block, p));
+                            let prep = prepare_block(
+                                ui,
+                                &sb.block,
+                                base_size,
+                                color,
+                                pal,
+                                avail_w,
+                                prev_hint,
+                            );
+                            CachedBlock::new(sb.block, Some(prep))
+                        }
+                        None => CachedBlock::new(sb.block, None),
+                    };
+                    if promoting && sb.finalized {
+                        entry.finalized_end_byte = base_byte + sb.end_byte;
+                        entry.finalized.push(cb);
+                    } else {
+                        promoting = false;
+                        entry.tail.push(cb);
+                        last_open_tail = open_tail.map(|c| c.offset_by(base_byte));
                     }
-                    None => CachedBlock::new(sb.block, None),
-                };
-                if promoting && sb.finalized {
-                    entry.finalized_end_byte = base_byte + sb.end_byte;
-                    entry.finalized.push(cb);
-                } else {
-                    promoting = false;
-                    entry.tail.push(cb);
+                }
+                if entry.tail.len() == 1 {
+                    entry.open_tail = last_open_tail;
                 }
             }
         } else {
@@ -3762,7 +4197,10 @@ let x = 1;\n\
             });
         });
         let tc = read_test_perf_counters();
-        assert_eq!(tc.parsed_blocks_total, 1);
+        assert_eq!(
+            tc.parsed_blocks_total, 0,
+            "incremental open-table row append must not reparse the whole table block: {tc:?}"
+        );
         assert_eq!(
             tc.parse_inlines_calls, 3,
             "appending 1 row of 3 cols should only call parse_inlines 3 times (reusing header + 2 prior rows): {tc:?}"
@@ -4345,6 +4783,150 @@ let x = 1;\n\
             read_test_galley_builds() <= 4,
             "stabilized streaming table must not rebuild all 20 prior rows' galleys, got {}",
             read_test_galley_builds()
+        );
+    }
+
+    /// F46: char-by-char streaming across an unclosed code block (with CRLF,
+    /// empty lines, chunk boundary >48 lines, and closing fence) and a table
+    /// (with incomplete rows, column-width spike, mid-stream break, and resize)
+    /// must match a full `parse_blocks` at every prefix.
+    #[test]
+    fn f46_incremental_open_code_and_table_match_full_parse_char_by_char() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(420.0, 640.0))),
+            ..Default::default()
+        };
+        let mut full = String::from("```python\r\n");
+        for i in 0..54 {
+            if i == 10 {
+                full.push_str("\r\n");
+            } else {
+                full.push_str(&format!("v_{i} = {i}\n"));
+            }
+        }
+        full.push_str("```\n\n| Name | Value |\n| :--- | ---: |\n");
+        for i in 0..8 {
+            if i == 4 {
+                full.push_str("| super_long_column_label_exceeding_hysteresis_width | 999999 |\n");
+            } else {
+                full.push_str(&format!("| r{i} | {i} |\n"));
+            }
+        }
+        full.push_str("\n## Summary\nDone.\n");
+
+        let mut cache = MarkdownRenderCache::default();
+        let mut prefix = String::new();
+        let mut step = 0usize;
+        for ch in full.chars() {
+            prefix.push(ch);
+            step += 1;
+            let width = if step % 97 == 0 { 280.0 } else { 360.0 };
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    render_markdown_cached(ui, &mut cache, &prefix, 13.0, pal.text, "f46_eq", pal);
+                });
+            });
+            let expected = parse_blocks(&prefix);
+            let entry = cache.entries.values().next().expect("cached entry");
+            let actual: Vec<MdBlock> = entry
+                .finalized
+                .iter()
+                .chain(entry.tail.iter())
+                .map(|cb| cb.block.clone())
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "incremental parse diverged from full parse at step {step} (len {})",
+                prefix.len()
+            );
+            // Also check prepared code chunk slices match `split_code_chunks_with_starts`.
+            for cb in entry.finalized.iter().chain(entry.tail.iter()) {
+                if let (MdBlock::CodeBlock { code, .. }, Some(PreparedBlock::CodeBlock(prep))) =
+                    (&cb.block, &cb.prepared)
+                {
+                    let expected_chunks: Vec<&str> = split_code_chunks_with_starts(code)
+                        .into_iter()
+                        .map(|(_, s)| s)
+                        .collect();
+                    let actual_chunks: Vec<&str> =
+                        prep.chunks.iter().map(|c| c.text.as_str()).collect();
+                    assert_eq!(actual_chunks, expected_chunks);
+                }
+            }
+        }
+    }
+
+    /// F46: streaming appends inside long unclosed code blocks and open tables
+    /// do O(delta) work with zero full-tail `parse_blocks_spanned` calls.
+    #[test]
+    fn f46_streaming_unclosed_code_and_table_avoid_reparse_quadratic_work() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(420.0, 640.0))),
+            ..Default::default()
+        };
+        let mut cache = MarkdownRenderCache::default();
+
+        // 1) 120-line unclosed code block streamed one line per frame after initial seed.
+        let mut code_md = String::from("```rust\nlet seed = 0;\n");
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &code_md, 13.0, pal.text, "f46_code", pal);
+            });
+        });
+        reset_test_perf_counters();
+        for i in 1..=120 {
+            code_md.push_str(&format!("let line_{i} = {i};\n"));
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    render_markdown_cached(ui, &mut cache, &code_md, 13.0, pal.text, "f46_code", pal);
+                });
+            });
+        }
+        let code_counters = read_test_perf_counters();
+        assert_eq!(
+            code_counters.parse_blocks_calls, 0,
+            "streaming unclosed code lines must not re-run parse_blocks_spanned: {code_counters:?}"
+        );
+        // 120 appended lines across ~3 chunk boundaries => at most ~125 chunk LayoutJob builds (O(N), not O(N^2)).
+        assert!(
+            code_counters.layout_job_builds <= 130,
+            "expected O(N) chunk LayoutJob builds, got {code_counters:?}"
+        );
+
+        // 2) 100-row open table streamed one row per frame after header + seed row.
+        let mut tbl_md = String::from("| ColA | ColB |\n| --- | --- |\n| r0 | 0 |\n");
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &tbl_md, 13.0, pal.text, "f46_tbl", pal);
+            });
+        });
+        reset_test_perf_counters();
+        for i in 1..=100 {
+            tbl_md.push_str(&format!("| r{i} | {i} |\n"));
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    render_markdown_cached(ui, &mut cache, &tbl_md, 13.0, pal.text, "f46_tbl", pal);
+                });
+            });
+        }
+        let tbl_counters = read_test_perf_counters();
+        assert_eq!(
+            tbl_counters.parse_blocks_calls, 0,
+            "streaming open table rows must not re-run parse_blocks_spanned: {tbl_counters:?}"
+        );
+        // Exactly 2 cells per new row => 200 inline parses total (O(R), not O(R^2)).
+        assert_eq!(
+            tbl_counters.parse_inlines_calls, 200,
+            "each appended table row must parse only its own 2 cells: {tbl_counters:?}"
         );
     }
 }

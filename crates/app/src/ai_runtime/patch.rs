@@ -496,7 +496,47 @@ impl WorkbookPatch {
     pub fn touches_destructive_data(&self) -> bool {
         self.max_risk_hint() >= RiskLevel::DestructiveOrExternal
     }
+
+    /// Total `SetCells` edits across all ops.
+    #[must_use]
+    pub fn set_cells_edit_count(&self) -> usize {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                PatchOp::SetCells { edits, .. } => edits.len(),
+                _ => 0,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Hard size limits checked at parse, preview and commit. Preview and the
+    /// atomic commit both run in one UI frame, so an oversized patch is
+    /// rejected up front instead of being split across frames (which would
+    /// break atomic rollback and let user edits interleave).
+    pub fn check_size_limits(&self) -> Result<(), String> {
+        if self.ops.len() > MAX_PATCH_OPS {
+            return Err(format!(
+                "单个补丁最多包含 {MAX_PATCH_OPS} 项操作（当前 {} 项），请拆分为多次提交",
+                self.ops.len()
+            ));
+        }
+        let cells = self.set_cells_edit_count();
+        if cells > MAX_PATCH_SET_CELLS {
+            return Err(format!(
+                "单个补丁最多写入 {MAX_PATCH_SET_CELLS} 个单元格（当前 {cells} 个），请拆分为多次提交"
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// Maximum number of ops in one [`WorkbookPatch`].
+pub const MAX_PATCH_OPS: usize = 64;
+/// Maximum `SetCells` edits allowed in a single `PatchOp::SetCells` op.
+pub const MAX_PATCH_SET_CELLS_PER_OP: usize = 2_000;
+/// Maximum total `SetCells` edits in one [`WorkbookPatch`] (each op is
+/// separately limited to [`MAX_PATCH_SET_CELLS_PER_OP`] edits).
+pub const MAX_PATCH_SET_CELLS: usize = 20_000;
 
 /// Single before/after cell sample shown inside a confirmation diff preview.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

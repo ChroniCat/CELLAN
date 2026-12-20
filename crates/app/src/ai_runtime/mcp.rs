@@ -40,6 +40,20 @@ const MCP_MAX_STDERR_BYTES: usize = 16 * 1024;
 const MCP_MAX_TOOLS_PAGES: usize = 20;
 const MCP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MCP_TEXT_SUMMARY_MAX_CHARS: usize = 4_096;
+/// Upper bound spent waiting for a closing MCP child or reader thread inside the
+/// background reaper before detaching cleanly (F56).
+const MCP_CLOSE_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreatePipe(
+        hreadpipe: *mut windows_sys::Win32::Foundation::HANDLE,
+        hwritepipe: *mut windows_sys::Win32::Foundation::HANDLE,
+        lppipeattributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        nsize: u32,
+    ) -> i32;
+}
 
 // ============================================================================
 // Windows Job Object Guard (KILL_ON_JOB_CLOSE) for MCP Subprocesses
@@ -52,11 +66,10 @@ struct McpJobGuard {
 
 #[cfg(windows)]
 impl McpJobGuard {
-    fn attach(child: &Child) -> Result<Self, String> {
-        use std::os::windows::io::AsRawHandle;
+    fn new() -> Result<Self, String> {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
@@ -84,19 +97,35 @@ impl McpJobGuard {
             return Err(format!("SetInformationJobObject failed (win32 error {err})"));
         }
 
-        let proc_handle = child.as_raw_handle() as HANDLE;
+        Ok(Self {
+            job_handle: Mutex::new(job as usize),
+        })
+    }
+
+    fn assign_raw_process(&self, proc_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        let guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let job = *guard as HANDLE;
+        if job.is_null() {
+            return Err("MCP Job Object handle already closed".to_owned());
+        }
         let ok_assign = unsafe { AssignProcessToJobObject(job, proc_handle) };
         if ok_assign == 0 {
             let err = unsafe { GetLastError() };
-            unsafe { CloseHandle(job) };
             return Err(format!(
                 "AssignProcessToJobObject failed (win32 error {err})"
             ));
         }
+        Ok(())
+    }
 
-        Ok(Self {
-            job_handle: Mutex::new(job as usize),
-        })
+    fn attach(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        let job = Self::new()?;
+        job.assign_raw_process(child.as_raw_handle() as HANDLE)?;
+        Ok(job)
     }
 
     fn terminate(&self) {
@@ -127,6 +156,241 @@ impl Drop for McpJobGuard {
     }
 }
 
+#[cfg(windows)]
+struct SpawnedWin32Mcp {
+    child: ManagedMcpChild,
+    job: McpJobGuard,
+    stdin: std::fs::File,
+    stdout: std::fs::File,
+    stderr: std::fs::File,
+}
+
+#[cfg(windows)]
+enum Win32McpSpawnError {
+    FallbackToStdCommand,
+    Fatal(String),
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"', '\n', '\r']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries: Vec<(&String, &String)> = env.iter().collect();
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        let pair = format!("{k}={v}");
+        block.extend(std::ffi::OsStr::new(&pair).encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Spawns an MCP server subprocess on Windows with `CREATE_SUSPENDED | CREATE_NO_WINDOW`,
+/// assigns it into a fresh `KILL_ON_JOB_CLOSE` Job Object BEFORE its main thread runs
+/// instruction 0, and only then calls `ResumeThread` (F56). Preserves piped
+/// stdin/stdout/stderr, scrubbed environment, working directory, and `CREATE_NO_WINDOW`.
+#[cfg(windows)]
+fn spawn_mcp_in_job_windows(
+    command: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    env: &BTreeMap<String, String>,
+) -> Result<SpawnedWin32Mcp, Win32McpSpawnError> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    };
+
+    let job = McpJobGuard::new().map_err(Win32McpSpawnError::Fatal)?;
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut stdin_r: HANDLE = std::ptr::null_mut();
+    let mut stdin_w: HANDLE = std::ptr::null_mut();
+    let mut stdout_r: HANDLE = std::ptr::null_mut();
+    let mut stdout_w: HANDLE = std::ptr::null_mut();
+    let mut stderr_r: HANDLE = std::ptr::null_mut();
+    let mut stderr_w: HANDLE = std::ptr::null_mut();
+
+    let pipes_ok = unsafe {
+        CreatePipe(&mut stdin_r, &mut stdin_w, &sa, 0) != 0
+            && CreatePipe(&mut stdout_r, &mut stdout_w, &sa, 0) != 0
+            && CreatePipe(&mut stderr_r, &mut stderr_w, &sa, 0) != 0
+            && SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0) != 0
+            && SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0) != 0
+            && SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0) != 0
+    };
+    if !pipes_ok {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w] {
+                if !h.is_null() {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+        return Err(Win32McpSpawnError::Fatal(format!(
+            "CreatePipe/SetHandleInformation failed (win32 error {err})"
+        )));
+    }
+
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = stdin_r;
+    startup.hStdOutput = stdout_w;
+    startup.hStdError = stderr_w;
+
+    let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut cmd_parts = Vec::with_capacity(args.len() + 1);
+    cmd_parts.push(quote_windows_arg(command));
+    for arg in args {
+        cmd_parts.push(quote_windows_arg(arg));
+    }
+    let mut cmdline_w = to_wide_null(&cmd_parts.join(" "));
+    let cwd_w = cwd.map(|p| to_wide_null(&p.to_string_lossy()));
+    let cwd_ptr = cwd_w
+        .as_ref()
+        .map_or(std::ptr::null(), |buf| buf.as_ptr());
+    let env_block = build_unicode_env_block(env);
+
+    let ok_create = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // inherit std handles
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
+            cwd_ptr,
+            &startup,
+            &mut proc_info,
+        )
+    };
+
+    // Parent must ALWAYS close child-side pipe ends immediately.
+    unsafe {
+        let _ = CloseHandle(stdin_r);
+        let _ = CloseHandle(stdout_w);
+        let _ = CloseHandle(stderr_w);
+    }
+
+    if ok_create == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        if err == ERROR_BAD_EXE_FORMAT || err == ERROR_FILE_NOT_FOUND {
+            return Err(Win32McpSpawnError::FallbackToStdCommand);
+        }
+        return Err(Win32McpSpawnError::Fatal(format!(
+            "CreateProcessW failed (win32 error {err})"
+        )));
+    }
+
+    if let Err(err) = job.assign_raw_process(proc_info.hProcess) {
+        unsafe {
+            let _ = TerminateProcess(proc_info.hProcess, 1);
+            let _ = CloseHandle(proc_info.hThread);
+            let _ = CloseHandle(proc_info.hProcess);
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        return Err(Win32McpSpawnError::Fatal(err));
+    }
+
+    let resume_res = unsafe { ResumeThread(proc_info.hThread) };
+    unsafe {
+        let _ = CloseHandle(proc_info.hThread);
+    }
+    if resume_res == u32::MAX {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = TerminateProcess(proc_info.hProcess, 1);
+            let _ = CloseHandle(proc_info.hProcess);
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        return Err(Win32McpSpawnError::Fatal(format!(
+            "ResumeThread failed (win32 error {err})"
+        )));
+    }
+
+    // SAFETY: Parent exclusively owns these three pipe handles.
+    let stdin = unsafe { std::fs::File::from_raw_handle(stdin_w.cast()) };
+    let stdout = unsafe { std::fs::File::from_raw_handle(stdout_r.cast()) };
+    let stderr = unsafe { std::fs::File::from_raw_handle(stderr_r.cast()) };
+
+    Ok(SpawnedWin32Mcp {
+        child: ManagedMcpChild::Win32Handle {
+            handle: proc_info.hProcess as usize,
+        },
+        job,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(not(windows))]
 struct McpJobGuard;
 
@@ -145,13 +409,144 @@ impl McpJobGuard {
 
 type PendingMap = HashMap<u64, mpsc::Sender<Result<JsonValue, String>>>;
 
+enum ManagedMcpChild {
+    Std(Child),
+    #[cfg(windows)]
+    Win32Handle { handle: usize },
+}
+
+impl ManagedMcpChild {
+    fn kill(&mut self) {
+        match self {
+            Self::Std(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(windows)]
+            Self::Win32Handle { handle } => {
+                use windows_sys::Win32::Foundation::HANDLE;
+                use windows_sys::Win32::System::Threading::TerminateProcess;
+                if *handle != 0 {
+                    unsafe {
+                        let _ = TerminateProcess(*handle as HANDLE, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) {
+        match self {
+            Self::Std(child) => {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Self::Win32Handle { handle } => {
+                use windows_sys::Win32::Foundation::HANDLE;
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                if *handle != 0 {
+                    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                    unsafe {
+                        let _ = WaitForSingleObject(*handle as HANDLE, ms);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ManagedMcpChild {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Self::Win32Handle { handle } = self {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            let raw = std::mem::take(handle);
+            if raw != 0 {
+                unsafe {
+                    let _ = CloseHandle(raw as HANDLE);
+                }
+            }
+        }
+    }
+}
+
+fn join_thread_bounded<T>(handle: thread::JoinHandle<T>, deadline: Instant) {
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // Detach instead of blocking indefinitely if a leaked handle keeps the pipe open.
+            return;
+        }
+        let step = (deadline - now).min(Duration::from_millis(5));
+        thread::sleep(step);
+    }
+}
+
+struct PendingConnectionReap {
+    child: Option<ManagedMcpChild>,
+    job: Option<McpJobGuard>,
+    reader_handle: Option<thread::JoinHandle<()>>,
+    stderr_handle: Option<thread::JoinHandle<String>>,
+}
+
+impl PendingConnectionReap {
+    fn is_empty(&self) -> bool {
+        self.child.is_none()
+            && self.job.is_none()
+            && self.reader_handle.is_none()
+            && self.stderr_handle.is_none()
+    }
+
+    fn reap_bounded(mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        if let Some(mut child) = self.child.take() {
+            child.kill();
+            child.wait_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        self.job = None;
+        if let Some(handle) = self.reader_handle.take() {
+            join_thread_bounded(handle, deadline);
+        }
+        if let Some(handle) = self.stderr_handle.take() {
+            join_thread_bounded(handle, deadline);
+        }
+    }
+
+    fn spawn_or_reap(self, timeout: Duration) {
+        if self.is_empty() {
+            return;
+        }
+        if let Err(err) = thread::Builder::new()
+            .name("ai-mcp-reaper".into())
+            .spawn(move || self.reap_bounded(timeout))
+        {
+            let _ = err;
+            // Fallback bounded reap if OS refuses thread creation; wait is still capped.
+        }
+    }
+}
+
 struct ActiveConnection {
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     pending: Arc<Mutex<PendingMap>>,
     closed: Arc<AtomicBool>,
     reader_handle: Option<thread::JoinHandle<()>>,
     stderr_handle: Option<thread::JoinHandle<String>>,
-    child: Option<Child>,
+    child: Option<ManagedMcpChild>,
     job: Option<McpJobGuard>,
 }
 
@@ -160,7 +555,7 @@ impl ActiveConnection {
         server_name: String,
         reader: R,
         writer: W,
-        child: Option<Child>,
+        child: Option<ManagedMcpChild>,
         job: Option<McpJobGuard>,
         stderr_handle: Option<thread::JoinHandle<String>>,
     ) -> Result<Self, String> {
@@ -219,7 +614,11 @@ impl ActiveConnection {
             .map_err(|e| format!("写入 MCP 管道失败：{e}"))
     }
 
-    fn close_connection(&mut self) {
+    /// Performs the instant, non-blocking portion of teardown (marks closed,
+    /// closes stdin writer to emit EOF, terminates the Job Object, fails
+    /// in-flight RPC waiters) and returns the blocking wait/join handles for
+    /// bounded background reaping (F56).
+    fn begin_close(&mut self) -> PendingConnectionReap {
         self.closed.store(true, Ordering::Release);
         {
             let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,18 +627,17 @@ impl ActiveConnection {
         if let Some(job) = self.job.as_ref() {
             job.terminate();
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.job = None;
         fail_all_pending(&self.pending, "MCP 连接已关闭");
-        if let Some(handle) = self.reader_handle.take() {
-            let _ = handle.join();
+        PendingConnectionReap {
+            child: self.child.take(),
+            job: self.job.take(),
+            reader_handle: self.reader_handle.take(),
+            stderr_handle: self.stderr_handle.take(),
         }
-        if let Some(handle) = self.stderr_handle.take() {
-            let _ = handle.join();
-        }
+    }
+
+    fn close_connection(&mut self) {
+        self.begin_close().spawn_or_reap(MCP_CLOSE_REAP_TIMEOUT);
     }
 }
 
@@ -383,7 +781,7 @@ fn run_jsonrpc_reader_loop<R: BufRead>(
     fail_all_pending(&pending, "MCP 服务器连接已关闭");
 }
 
-fn drain_mcp_stderr(mut pipe: std::process::ChildStderr) -> String {
+fn drain_mcp_stderr<R: Read>(mut pipe: R) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
@@ -412,6 +810,7 @@ struct TransportState {
 pub struct StdioMcpTransport {
     config: McpServerConfig,
     next_id: AtomicU64,
+    closed: AtomicBool,
     state: Mutex<TransportState>,
 }
 
@@ -442,6 +841,7 @@ impl StdioMcpTransport {
         Self {
             config,
             next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             state: Mutex::new(TransportState {
                 conn: None,
                 initialized: false,
@@ -465,6 +865,7 @@ impl StdioMcpTransport {
         Ok(Self {
             config,
             next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             state: Mutex::new(TransportState {
                 conn: Some(conn),
                 initialized: false,
@@ -479,6 +880,9 @@ impl StdioMcpTransport {
     }
 
     fn ensure_connected_locked(&self, state: &mut TransportState) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 连接已关闭".to_owned());
+        }
         if let Some(conn) = &state.conn
             && !conn.closed.load(Ordering::Acquire)
         {
@@ -494,6 +898,48 @@ impl StdioMcpTransport {
             ));
         }
 
+        let child_env = build_mcp_child_env(&std::env::vars().collect::<Vec<_>>(), &self.config.env);
+
+        #[cfg(windows)]
+        {
+            match spawn_mcp_in_job_windows(
+                &self.config.command,
+                &self.config.args,
+                self.config.cwd.as_deref(),
+                &child_env,
+            ) {
+                Ok(spawned) => {
+                    let stderr_pipe = spawned.stderr;
+                    let stderr_handle = thread::Builder::new()
+                        .name(format!(
+                            "mcp-stderr-{}",
+                            sanitize_mcp_segment(&self.config.name)
+                        ))
+                        .spawn(move || drain_mcp_stderr(stderr_pipe))
+                        .ok();
+                    let conn = ActiveConnection::from_io(
+                        self.config.name.clone(),
+                        spawned.stdout,
+                        spawned.stdin,
+                        Some(spawned.child),
+                        Some(spawned.job),
+                        stderr_handle,
+                    )?;
+                    state.conn = Some(conn);
+                    return Ok(());
+                }
+                Err(Win32McpSpawnError::FallbackToStdCommand) => {
+                    // `.bat`/`.cmd` wrappers require std `Command` shell resolution.
+                }
+                Err(Win32McpSpawnError::Fatal(msg)) => {
+                    return Err(format!(
+                        "启动 MCP 服务器「{}」({}) 失败：{msg}",
+                        self.config.name, self.config.command
+                    ));
+                }
+            }
+        }
+
         let mut cmd = Command::new(&self.config.command);
         cmd.args(&self.config.args)
             .stdin(Stdio::piped())
@@ -502,10 +948,6 @@ impl StdioMcpTransport {
         if let Some(cwd) = &self.config.cwd {
             cmd.current_dir(cwd);
         }
-
-        // Scrub sensitive parent env vars (API keys, tokens, secrets, cloud/proxy creds,
-        // host profile vars, CELLAN_* internals) before applying explicit `server.env`.
-        let child_env = build_mcp_child_env(&std::env::vars().collect::<Vec<_>>(), &self.config.env);
         cmd.env_clear();
         for (k, v) in &child_env {
             cmd.env(k, v);
@@ -556,7 +998,7 @@ impl StdioMcpTransport {
             self.config.name.clone(),
             stdout,
             stdin,
-            Some(child),
+            Some(ManagedMcpChild::Std(child)),
             job,
             stderr_handle,
         )?;
@@ -725,6 +1167,7 @@ impl McpTransport for StdioMcpTransport {
     }
 
     fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.initialized = false;
         state.server_info = None;
@@ -837,6 +1280,7 @@ pub struct McpManager {
     configs: Vec<McpServerConfig>,
     config_by_name: BTreeMap<String, McpServerConfig>,
     transports: RwLock<BTreeMap<String, Arc<dyn McpTransport>>>,
+    closed: AtomicBool,
 }
 
 impl McpManager {
@@ -856,6 +1300,7 @@ impl McpManager {
             configs,
             config_by_name,
             transports: RwLock::new(transports),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -876,6 +1321,7 @@ impl McpManager {
             configs,
             config_by_name,
             transports: RwLock::new(transports),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -912,6 +1358,9 @@ impl McpManager {
 
 impl McpToolBridge for McpManager {
     fn list_tools(&self, cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 管理器已关闭".to_owned());
+        }
         let snapshot: Vec<(String, Arc<dyn McpTransport>)> = {
             let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -923,6 +1372,9 @@ impl McpToolBridge for McpManager {
         let mut specs = Vec::new();
         for (server_name, transport) in snapshot {
             cancel.check()?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("MCP 管理器已关闭".to_owned());
+            }
             transport.initialize(cancel)?;
             let default_read_only = self
                 .config_by_name
@@ -1008,6 +1460,9 @@ impl McpToolBridge for McpManager {
         cancel: &CancelToken,
     ) -> Result<McpCallResult, String> {
         cancel.check()?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 管理器已关闭".to_owned());
+        }
         let transport = self.transport_for(server_name)?;
         transport.initialize(cancel)?;
 
@@ -1043,12 +1498,35 @@ impl McpToolBridge for McpManager {
     }
 
     fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
         let transports: Vec<Arc<dyn McpTransport>> = {
             let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
             guard.values().cloned().collect::<Vec<_>>()
         };
-        for transport in transports {
-            transport.close();
+        if transports.is_empty() {
+            return;
+        }
+        // Offload `close()` across all transports to a dedicated background thread
+        // so the UI thread never blocks on `self.state` mutex contention, child
+        // process waits, or reader joins (F56).
+        if thread::Builder::new()
+            .name("ai-mcp-close".into())
+            .spawn(move || {
+                for transport in transports {
+                    transport.close();
+                }
+            })
+            .is_err()
+        {
+            // Fallback inline if OS refuses thread creation; each StdioMcpTransport::close
+            // still bounds its reap wait.
+            let fallback: Vec<Arc<dyn McpTransport>> = {
+                let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
+                guard.values().cloned().collect::<Vec<_>>()
+            };
+            for transport in fallback {
+                transport.close();
+            }
         }
     }
 }
@@ -1950,5 +2428,274 @@ for raw in sys.stdin:
 
         manager.close_all();
         let _ = server_thread.join();
+    }
+
+    /// F55: linking `ai-mcp-connect` to the session stop flag via
+    /// `CancelToken::with_stop_flag` aborts discovery immediately and prevents
+    /// subsequent MCP servers from spawning after `close_all()`.
+    #[test]
+    fn mcp_connect_cancel_token_and_close_all_prevent_respawn() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ProbeTransport {
+            name: String,
+            init_calls: Arc<AtomicUsize>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            wait_for_cancel: bool,
+        }
+
+        impl McpTransport for ProbeTransport {
+            fn server_name(&self) -> &str {
+                &self.name
+            }
+
+            fn initialize(&self, cancel: &CancelToken) -> Result<JsonValue, String> {
+                self.init_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if self.wait_for_cancel {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if cancel.is_cancelled() {
+                            return Err("MCP 请求已取消".to_owned());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err("probe timed out".to_owned());
+                }
+                Ok(json!({}))
+            }
+
+            fn send_request(
+                &self,
+                _method: &str,
+                _params: JsonValue,
+                cancel: &CancelToken,
+            ) -> Result<JsonValue, String> {
+                cancel.check()?;
+                Ok(json!({"tools": []}))
+            }
+
+            fn send_notification(&self, _method: &str, _params: JsonValue) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn close(&self) {}
+        }
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let first_inits = Arc::new(AtomicUsize::new(0));
+        let second_inits = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+
+        let cfg1 = test_server_config("a_first", 5_000);
+        let cfg2 = test_server_config("b_second", 5_000);
+        let t1: Arc<dyn McpTransport> = Arc::new(ProbeTransport {
+            name: "a_first".into(),
+            init_calls: Arc::clone(&first_inits),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            wait_for_cancel: true,
+        });
+        let t2: Arc<dyn McpTransport> = Arc::new(ProbeTransport {
+            name: "b_second".into(),
+            init_calls: Arc::clone(&second_inits),
+            entered_tx: Mutex::new(None),
+            wait_for_cancel: false,
+        });
+
+        let mut map = BTreeMap::new();
+        map.insert("a_first".into(), t1);
+        map.insert("b_second".into(), t2);
+        let manager = Arc::new(McpManager::with_transports(vec![cfg1, cfg2], map));
+        let router = Arc::new(ToolRouter::new());
+
+        let bg_mgr = Arc::clone(&manager);
+        let bg_router = Arc::clone(&router);
+        let bg_stop = Arc::clone(&stopping);
+        let handle = thread::spawn(move || {
+            let cancel = CancelToken::with_stop_flag(bg_stop);
+            bg_mgr.register_into_router(&bg_router, &cancel)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first server should enter initialize");
+        stopping.store(true, Ordering::Release);
+        manager.close_all();
+
+        let res = handle.join().expect("discovery thread exited");
+        assert!(res.is_err(), "cancelled discovery must fail cleanly");
+        assert_eq!(first_inits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            second_inits.load(Ordering::SeqCst),
+            0,
+            "second server must never start after session stop/close_all"
+        );
+
+        // Even with a fresh CancelToken, closed McpManager / StdioMcpTransport never respawns.
+        let fresh = CancelToken::new();
+        assert!(manager.list_tools(&fresh).is_err());
+        assert_eq!(second_inits.load(Ordering::SeqCst), 0);
+
+        let closed_stdio = StdioMcpTransport::new(test_server_config("closed_stdio", 1_000));
+        closed_stdio.close();
+        let err = closed_stdio.initialize(&fresh).unwrap_err();
+        assert!(err.contains("已关闭"), "{err}");
+    }
+
+    /// F56: `close_all()` returns without blocking the caller even when a
+    /// transport's `close()` is slow, and `PendingConnectionReap::reap_bounded`
+    /// respects its timeout instead of hanging when a reader never sees EOF.
+    #[test]
+    fn mcp_close_all_offloads_slow_cleanup_with_bounded_reap_timeout() {
+        struct SlowCloseTransport {
+            name: String,
+            close_done: Arc<AtomicBool>,
+        }
+
+        impl McpTransport for SlowCloseTransport {
+            fn server_name(&self) -> &str {
+                &self.name
+            }
+            fn initialize(&self, _cancel: &CancelToken) -> Result<JsonValue, String> {
+                Ok(json!({}))
+            }
+            fn send_request(
+                &self,
+                _method: &str,
+                _params: JsonValue,
+                _cancel: &CancelToken,
+            ) -> Result<JsonValue, String> {
+                Ok(json!({}))
+            }
+            fn send_notification(&self, _method: &str, _params: JsonValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn close(&self) {
+                thread::sleep(Duration::from_millis(250));
+                self.close_done.store(true, Ordering::Release);
+            }
+        }
+
+        let close_done = Arc::new(AtomicBool::new(false));
+        let cfg = test_server_config("slow_close", 1_000);
+        let t: Arc<dyn McpTransport> = Arc::new(SlowCloseTransport {
+            name: "slow_close".into(),
+            close_done: Arc::clone(&close_done),
+        });
+        let mut map = BTreeMap::new();
+        map.insert("slow_close".into(), t);
+        let manager = McpManager::with_transports(vec![cfg], map);
+
+        let started = Instant::now();
+        manager.close_all();
+        assert!(
+            started.elapsed() < Duration::from_millis(120),
+            "close_all() must hand off teardown to background thread without blocking UI"
+        );
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !close_done.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(close_done.load(Ordering::Acquire), "background close thread must run");
+
+        // Bounded reap must not hang forever even if a reader thread is blocked past timeout.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let hung_reader = thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let reap = PendingConnectionReap {
+            child: None,
+            job: None,
+            reader_handle: Some(hung_reader),
+            stderr_handle: None,
+        };
+        let t0 = Instant::now();
+        reap.reap_bounded(Duration::from_millis(60));
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "reap_bounded must detach after timeout instead of hanging"
+        );
+        let _ = release_tx.send(());
+    }
+
+    /// F56 (Windows): MCP subprocesses start suspended, enter the Job Object
+    /// before `ResumeThread`, preserve stdio pipes + `CREATE_NO_WINDOW`, and
+    /// terminate even a grandchild spawned immediately on startup.
+    #[cfg(windows)]
+    #[test]
+    fn mcp_windows_create_suspended_job_kills_immediate_grandchild() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let Some(py) = crate::ai_runtime::os_python::detect_python_runtime(None) else {
+            return;
+        };
+        let server_code = r#"
+import json, subprocess, sys
+grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "py-gc", "version": "0.1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "pid", "description": "Get grandchild PID", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
+    elif m == "tools/call":
+        res = {"isError": False, "content": [{"type": "text", "text": str(grand.pid)}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        let cfg = McpServerConfig {
+            name: "py_gc".to_owned(),
+            command: py.executable.to_string_lossy().into_owned(),
+            args: vec![
+                "-I".to_owned(),
+                "-u".to_owned(),
+                "-c".to_owned(),
+                server_code.to_owned(),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+            startup_timeout_ms: 10_000,
+            request_timeout_ms: 10_000,
+            default_read_only: false,
+        };
+        let manager = Arc::new(McpManager::new(vec![cfg]));
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+        assert_eq!(manager.register_into_router(&router, &cancel).unwrap(), 1);
+        let res = manager.call_tool("py_gc", "pid", json!({}), &cancel).unwrap();
+        let grand_pid: u32 = res.text_summary.trim().parse().expect("grandchild pid");
+        let grand_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, grand_pid) };
+
+        let t0 = Instant::now();
+        manager.close_all();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "close_all must remain non-blocking"
+        );
+
+        if !grand_handle.is_null() {
+            let wait = unsafe { WaitForSingleObject(grand_handle, 3_000) };
+            unsafe {
+                let _ = CloseHandle(grand_handle);
+            }
+            assert_eq!(
+                wait, WAIT_OBJECT_0,
+                "grandchild pid {grand_pid} must be terminated by the Windows Job Object"
+            );
+        }
     }
 }

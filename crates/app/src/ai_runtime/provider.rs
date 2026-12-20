@@ -605,30 +605,13 @@ fn private_dns_target(addresses: impl Iterator<Item = IpAddr>) -> Result<IpAddr,
 // Deterministic Canonical JSON & Prefix-Cache-Friendly Request Serialization
 // ============================================================================
 
-/// Recursively canonicalizes JSON object key ordering so serialized payloads
-/// are byte-for-byte deterministic for server-side KV prompt caching.
-#[must_use]
-pub fn canonicalize_json(value: &JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => {
-            let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            let mut out = JsonMap::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k.clone(), canonicalize_json(v));
-            }
-            JsonValue::Object(out)
-        }
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.iter().map(canonicalize_json).collect())
-        }
-        other => other.clone(),
-    }
-}
-
+/// `serde_json::Map` is a `BTreeMap` in this build (the `preserve_order`
+/// feature is off; see `json_map_iterates_in_sorted_key_order`), so plain
+/// serialization is already byte-for-byte deterministic for server-side KV
+/// prompt caching. No canonicalizing deep copy is needed.
 #[must_use]
 fn canonical_json_string(value: &JsonValue) -> String {
-    serde_json::to_string(&canonicalize_json(value)).unwrap_or_else(|_| "{}".to_owned())
+    serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn tool_output_wire_string(output: &JsonValue) -> String {
@@ -854,7 +837,7 @@ fn build_responses_request_body_with_options(
                 tool.insert("type".to_owned(), json!("function"));
                 tool.insert("name".to_owned(), json!(t.name));
                 tool.insert("description".to_owned(), json!(t.description));
-                tool.insert("parameters".to_owned(), canonicalize_json(&t.parameters));
+                tool.insert("parameters".to_owned(), t.parameters.clone());
                 if t.strict {
                     tool.insert("strict".to_owned(), json!(true));
                 }
@@ -907,7 +890,7 @@ fn build_responses_request_body_with_options(
             }
         }
     }
-    canonicalize_json(&JsonValue::Object(body))
+    JsonValue::Object(body)
 }
 
 /// Builds a request payload for OpenAI Responses API server-side compaction
@@ -931,7 +914,7 @@ pub fn build_responses_compact_body(req: &CompactionRequest) -> JsonValue {
     {
         body.insert("previous_response_id".to_owned(), json!(prev_id.trim()));
     }
-    canonicalize_json(&JsonValue::Object(body))
+    JsonValue::Object(body)
 }
 
 fn serialize_chat_messages(
@@ -1129,7 +1112,6 @@ fn serialize_text_tool_chat_messages(
                 observations.push(json!({
                     "call_id": observation["tool_call_id"],
                     "data": serde_json::from_str::<JsonValue>(data)
-                        .map(|v| canonicalize_json(&v))
                         .unwrap_or_else(|_| json!(data)),
                 }));
             }
@@ -1154,7 +1136,6 @@ fn serialize_text_tool_chat_messages(
                 "observations": [{
                     "call_id": message["tool_call_id"],
                     "data": serde_json::from_str::<JsonValue>(data)
-                        .map(|v| canonicalize_json(&v))
                         .unwrap_or_else(|_| json!(data)),
                 }],
             });
@@ -1244,7 +1225,7 @@ fn build_chat_completions_request_body_with_options(
             let mut func = JsonMap::new();
             func.insert("name".to_owned(), json!(t.name));
             func.insert("description".to_owned(), json!(t.description));
-            func.insert("parameters".to_owned(), canonicalize_json(&t.parameters));
+            func.insert("parameters".to_owned(), t.parameters.clone());
             if t.strict {
                 func.insert("strict".to_owned(), json!(true));
             }
@@ -1282,7 +1263,7 @@ fn build_chat_completions_request_body_with_options(
         );
     }
 
-    canonicalize_json(&JsonValue::Object(body))
+    JsonValue::Object(body)
 }
 
 // ============================================================================
@@ -4379,6 +4360,24 @@ mod tests {
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::thread;
+
+    /// Request bodies rely on `serde_json::Map` iterating in sorted key order
+    /// (no `preserve_order`) for prefix-cache-stable serialization. Enabling
+    /// `preserve_order` anywhere in the dependency graph must fail here.
+    #[test]
+    fn json_map_iterates_in_sorted_key_order() {
+        let mut map = JsonMap::new();
+        for key in ["zeta", "alpha", "mid", "Beta", "_x"] {
+            map.insert(key.to_owned(), json!(1));
+        }
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["Beta", "_x", "alpha", "mid", "zeta"]);
+        let nested = json!({"b": {"y": 1, "x": [ {"d": 0, "c": 0} ]}, "a": null});
+        assert_eq!(
+            canonical_json_string(&nested),
+            r#"{"a":null,"b":{"x":[{"c":0,"d":0}],"y":1}}"#
+        );
+    }
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
     const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n";

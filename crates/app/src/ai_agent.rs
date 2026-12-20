@@ -265,6 +265,201 @@ pub(super) fn summarize_tool_call_title(tool_name: &str, args: &JsonValue) -> St
     }
 }
 
+/// Pretty-prints a [`JsonValue`] identically to `serde_json::to_string_pretty`
+/// while halting traversal immediately once `max_chars` Unicode scalar values
+/// have been emitted. Avoids full-tree serialization of large tool arguments
+/// (such as 256 KiB Python scripts) on the UI thread.
+struct BoundedJsonPrettyPrinter {
+    out: String,
+    chars: usize,
+    max_chars: usize,
+    truncated: bool,
+    #[cfg(test)]
+    visited_nodes: usize,
+}
+
+impl BoundedJsonPrettyPrinter {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            out: String::with_capacity(max_chars.min(4_096)),
+            chars: 0,
+            max_chars,
+            truncated: false,
+            #[cfg(test)]
+            visited_nodes: 0,
+        }
+    }
+
+    fn with_prefix(prefix: String, prefix_chars: usize, max_chars: usize) -> Self {
+        Self {
+            out: prefix,
+            chars: prefix_chars,
+            max_chars,
+            truncated: false,
+            #[cfg(test)]
+            visited_nodes: 0,
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) -> bool {
+        if self.chars >= self.max_chars {
+            self.truncated = true;
+            return false;
+        }
+        self.out.push(ch);
+        self.chars += 1;
+        true
+    }
+
+    fn push_str(&mut self, s: &str) -> bool {
+        for ch in s.chars() {
+            if !self.push_char(ch) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_indent(&mut self, depth: usize) -> bool {
+        let spaces = depth.saturating_mul(2);
+        for _ in 0..spaces {
+            if !self.push_char(' ') {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn write_escaped_str(&mut self, s: &str) -> bool {
+        if !self.push_char('"') {
+            return false;
+        }
+        for ch in s.chars() {
+            let ok = match ch {
+                '"' => self.push_str("\\\""),
+                '\\' => self.push_str("\\\\"),
+                '\x08' => self.push_str("\\b"),
+                '\x0c' => self.push_str("\\f"),
+                '\n' => self.push_str("\\n"),
+                '\r' => self.push_str("\\r"),
+                '\t' => self.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let b = c as u8;
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let buf = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(b >> 4) as usize],
+                        HEX[(b & 0x0f) as usize],
+                    ];
+                    let esc = std::str::from_utf8(&buf).unwrap_or("");
+                    self.push_str(esc)
+                }
+                c => self.push_char(c),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        self.push_char('"')
+    }
+
+    fn write_value(&mut self, val: &JsonValue, depth: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.visited_nodes += 1;
+        }
+        match val {
+            JsonValue::Null => self.push_str("null"),
+            JsonValue::Bool(true) => self.push_str("true"),
+            JsonValue::Bool(false) => self.push_str("false"),
+            JsonValue::Number(n) => self.push_str(&n.to_string()),
+            JsonValue::String(s) => self.write_escaped_str(s),
+            JsonValue::Array(items) => {
+                if items.is_empty() {
+                    return self.push_str("[]");
+                }
+                if !self.push_str("[\n") {
+                    return false;
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 && !self.push_str(",\n") {
+                        return false;
+                    }
+                    if !self.push_indent(depth + 1) || !self.write_value(item, depth + 1) {
+                        return false;
+                    }
+                }
+                self.push_char('\n') && self.push_indent(depth) && self.push_char(']')
+            }
+            JsonValue::Object(map) => self.write_object_filtered(map, depth, |_| false),
+        }
+    }
+
+    fn write_object_filtered(
+        &mut self,
+        map: &serde_json::Map<String, JsonValue>,
+        depth: usize,
+        skip_top_key: impl Fn(&str) -> bool,
+    ) -> bool {
+        let mut any = false;
+        for (k, v) in map {
+            if depth == 0 && skip_top_key(k) {
+                continue;
+            }
+            if !any {
+                if !self.push_str("{\n") {
+                    return false;
+                }
+                any = true;
+            } else if !self.push_str(",\n") {
+                return false;
+            }
+            if !self.push_indent(depth + 1)
+                || !self.write_escaped_str(k)
+                || !self.push_str(": ")
+                || !self.write_value(v, depth + 1)
+            {
+                return false;
+            }
+        }
+        if !any {
+            return self.push_str("{}");
+        }
+        self.push_char('\n') && self.push_indent(depth) && self.push_char('}')
+    }
+
+    fn finish(mut self) -> String {
+        if self.truncated {
+            self.out
+                .push_str(&format!("\n…（已截断，超过 {} 字符）", self.max_chars));
+        }
+        self.out
+    }
+}
+
+pub(super) fn pretty_print_json_bounded(val: &JsonValue, max_chars: usize) -> String {
+    let mut printer = BoundedJsonPrettyPrinter::new(max_chars);
+    let _ = printer.write_value(val, 0);
+    printer.finish()
+}
+
+fn pretty_print_json_object_filtered_bounded(
+    map: &serde_json::Map<String, JsonValue>,
+    skip_key: impl Fn(&str) -> bool,
+    max_chars: usize,
+) -> Option<String> {
+    if !map.keys().any(|k| !skip_key(k)) {
+        return None;
+    }
+    let mut printer = BoundedJsonPrettyPrinter::new(max_chars);
+    let _ = printer.write_object_filtered(map, 0, skip_key);
+    Some(printer.finish())
+}
+
 pub(super) fn extract_tool_call_arguments(
     tool_name: &str,
     args: &JsonValue,
@@ -276,35 +471,20 @@ pub(super) fn extract_tool_call_arguments(
             .filter(|s| !s.trim().is_empty())
             .map(|s| truncate_timeline_text(s, 16_000));
         let python_meta = args.as_object().and_then(|obj| {
-            let mut rest = serde_json::Map::new();
-            for (k, v) in obj {
-                if k != "code" {
-                    rest.insert(k.clone(), v.clone());
-                }
-            }
-            if rest.is_empty() {
-                None
-            } else {
-                serde_json::to_string_pretty(&JsonValue::Object(rest))
-                    .ok()
-                    .map(|s| truncate_timeline_text(&s, 4_000))
-            }
+            pretty_print_json_object_filtered_bounded(obj, |k| k == "code", 4_000)
         });
-        let full = serde_json::to_string_pretty(args)
-            .map(|s| truncate_timeline_text(&s, 16_000))
-            .unwrap_or_default();
+        let full = pretty_print_json_bounded(args, 16_000);
         return (full, python_code, python_meta);
     }
-    let full = serde_json::to_string_pretty(args)
-        .map(|s| truncate_timeline_text(&s, 8_000))
-        .unwrap_or_default();
+    let full = pretty_print_json_bounded(args, 8_000);
     (full, None, None)
 }
 
 pub(super) fn format_tool_output_detail(output: &JsonValue) -> String {
+    const MAX_DETAIL_CHARS: usize = 8_000;
     match output {
         JsonValue::Null => String::new(),
-        JsonValue::String(s) => truncate_timeline_text(s, 8_000),
+        JsonValue::String(s) => truncate_timeline_text(s, MAX_DETAIL_CHARS),
         JsonValue::Object(map) => {
             let mut sections: Vec<String> = Vec::new();
             let mut consumed = [false; 3]; // error, hint, stdout
@@ -334,26 +514,29 @@ pub(super) fn format_tool_output_detail(output: &JsonValue) -> String {
                 sections.push(format!("stdout:\n{}", stdout.trim_end()));
                 consumed[2] = true;
             }
-            let mut rest = serde_json::Map::new();
-            for (k, v) in map {
-                if (k == "error" && consumed[0])
+            let skip_key = |k: &str| {
+                (k == "error" && consumed[0])
                     || (k == "hint" && consumed[1])
                     || (k == "stdout" && consumed[2])
-                {
-                    continue;
-                }
-                rest.insert(k.clone(), v.clone());
+            };
+            let has_rest = map.keys().any(|k| !skip_key(k));
+            let prefix = sections.join("\n\n");
+            let prefix_chars = prefix.chars().count();
+            if prefix_chars > MAX_DETAIL_CHARS {
+                return truncate_timeline_text(&prefix, MAX_DETAIL_CHARS);
             }
-            if !rest.is_empty()
-                && let Ok(pretty) = serde_json::to_string_pretty(&JsonValue::Object(rest))
-            {
-                sections.push(pretty);
+            if !has_rest {
+                return prefix;
             }
-            truncate_timeline_text(&sections.join("\n\n"), 8_000)
+            let mut printer =
+                BoundedJsonPrettyPrinter::with_prefix(prefix, prefix_chars, MAX_DETAIL_CHARS);
+            if !printer.out.is_empty() && !printer.push_str("\n\n") {
+                return printer.finish();
+            }
+            let _ = printer.write_object_filtered(map, 0, skip_key);
+            printer.finish()
         }
-        other => serde_json::to_string_pretty(other)
-            .map(|s| truncate_timeline_text(&s, 8_000))
-            .unwrap_or_default(),
+        other => pretty_print_json_bounded(other, MAX_DETAIL_CHARS),
     }
 }
 
@@ -12204,5 +12387,56 @@ mod grouped_undo_tests {
             assert!(app.ai.messages[0].error.is_some());
             assert_finalized(&mut app, 0, "resolve_ai_approval doc_switch");
         }
+    }
+
+    /// F44: bounded pretty-printer matches `serde_json::to_string_pretty` below
+    /// the cap and stops traversal immediately on huge payloads.
+    #[test]
+    fn bounded_json_pretty_printer_matches_serde_and_halts_early() {
+        let sample = json!({
+            "empty_arr": [],
+            "empty_obj": {},
+            "escaped": "a\"b\\c\n\r\t\x08\x0c\x01中文",
+            "flags": [true, false, null, -42, 3.5],
+            "nested": {"k": ["v1", "v2"]}
+        });
+        assert_eq!(
+            pretty_print_json_bounded(&sample, 4_000),
+            serde_json::to_string_pretty(&sample).unwrap()
+        );
+
+        let huge_array = JsonValue::Array((0..10_000).map(|i| json!(i)).collect());
+        let mut printer = BoundedJsonPrettyPrinter::new(120);
+        let _ = printer.write_value(&huge_array, 0);
+        assert!(printer.truncated);
+        assert!(
+            printer.visited_nodes < 64,
+            "must halt traversal at char limit, visited {} nodes",
+            printer.visited_nodes
+        );
+        let rendered = printer.finish();
+        assert!(rendered.contains("已截断"));
+
+        let huge_py = json!({
+            "code": "x = 1\n".repeat(40_000),
+            "summary": "大脚本",
+            "timeout_ms": 5000
+        });
+        let (full, code, meta) = extract_tool_call_arguments("run_python", &huge_py);
+        assert!(full.contains("已截断"));
+        assert!(full.chars().count() < 16_080);
+        assert!(code.unwrap().contains("已截断"));
+        let meta = meta.expect("non-code keys rendered");
+        assert!(!meta.contains("\"code\""));
+        assert!(meta.contains("大脚本"));
+
+        let huge_out = json!({
+            "stdout": "hello\n",
+            "rows": (0..10_000).map(|i| json!(i)).collect::<Vec<_>>()
+        });
+        let detail = format_tool_output_detail(&huge_out);
+        assert!(detail.starts_with("stdout:\nhello\n\n{"));
+        assert!(detail.contains("已截断"));
+        assert!(detail.chars().count() < 8_080);
     }
 }

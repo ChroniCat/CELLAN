@@ -634,6 +634,7 @@ struct PatchTool {
 impl PatchTool {
     fn compile_patch(&self, args: &JsonValue) -> Result<WorkbookPatch, String> {
         let mut patch = self.compile_ops(args)?;
+        patch.check_size_limits()?;
         patch.expected_revision = match args.get("expected_revision") {
             None | Some(JsonValue::Null) => None,
             Some(val) => Some(
@@ -2017,10 +2018,28 @@ fn parse_workbook_patch(args: &JsonValue) -> Result<WorkbookPatch, String> {
     if ops_arr.is_empty() {
         return Err("ops 不能为空".to_owned());
     }
+    if ops_arr.len() > super::patch::MAX_PATCH_OPS {
+        return Err(format!(
+            "单个补丁最多包含 {} 项操作（当前 {} 项），请拆分为多次提交",
+            super::patch::MAX_PATCH_OPS,
+            ops_arr.len()
+        ));
+    }
 
     let mut ops = Vec::with_capacity(ops_arr.len());
+    let mut total_set_cells = 0usize;
     for (idx, item) in ops_arr.iter().enumerate() {
         let op = parse_patch_op(item).map_err(|e| format!("ops[{}] 无效：{e}", idx))?;
+        if let PatchOp::SetCells { edits, .. } = &op {
+            total_set_cells = total_set_cells.saturating_add(edits.len());
+            if total_set_cells > super::patch::MAX_PATCH_SET_CELLS {
+                return Err(format!(
+                    "单个补丁最多写入 {} 个单元格（当前至少 {} 个），请拆分为多次提交",
+                    super::patch::MAX_PATCH_SET_CELLS,
+                    total_set_cells
+                ));
+            }
+        }
         ops.push(op);
     }
 
@@ -2074,6 +2093,13 @@ fn parse_set_cells_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
         .ok_or_else(|| "缺少必填数组参数 edits".to_owned())?;
     if raw_edits.is_empty() {
         return Err("edits 不能为空".to_owned());
+    }
+    if raw_edits.len() > super::patch::MAX_PATCH_SET_CELLS_PER_OP {
+        return Err(format!(
+            "单次 edits 数量需在 1..={} 之间（当前 {} 个）",
+            super::patch::MAX_PATCH_SET_CELLS_PER_OP,
+            raw_edits.len()
+        ));
     }
     let mut edits = Vec::with_capacity(raw_edits.len());
     for (idx, item) in raw_edits.iter().enumerate() {
@@ -3238,6 +3264,27 @@ mod tests {
         assert!(!router.get("mcp__erp__post_voucher").unwrap().is_read_only());
         assert!(!router.get("apply_workbook_patch").unwrap().is_read_only());
         assert!(!router.get("run_python").unwrap().is_read_only());
+    }
+
+    #[test]
+    fn apply_workbook_patch_rejects_oversized_patches_at_parse() {
+        use crate::ai_runtime::patch::{MAX_PATCH_OPS, MAX_PATCH_SET_CELLS};
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let tool = router.get("apply_workbook_patch").unwrap();
+        let op = |n: usize| {
+            json!({"op": "set_cells", "edits": (1..=n)
+                .map(|r| json!({"cell": format!("A{r}"), "value": 1}))
+                .collect::<Vec<_>>()})
+        };
+        let ops = |count: usize, per: usize| json!({"ops": vec![op(per); count]});
+        assert!(tool.validate_arguments(&ops(MAX_PATCH_OPS, 1)).is_ok());
+        let err = tool.validate_arguments(&ops(MAX_PATCH_OPS + 1, 1)).unwrap_err();
+        assert!(err.contains("项操作"), "{err}");
+        let full = MAX_PATCH_SET_CELLS / 2000;
+        assert!(tool.validate_arguments(&ops(full, 2000)).is_ok());
+        let err = tool.validate_arguments(&ops(full + 1, 2000)).unwrap_err();
+        assert!(err.contains("个单元格"), "{err}");
     }
 
     #[test]
