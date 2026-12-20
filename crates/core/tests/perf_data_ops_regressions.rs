@@ -8,49 +8,153 @@ use sheetcore::collate;
 use sheetcore::data_tools::{
     CompactSort, MultiSortPlan, SortKey, SortMode, plan_large_sort_multi_with_context, sort_multi,
 };
-use sheetcore::model::Value;
+use sheetcore::model::{Sheet, Value, Workbook};
 use sheetcore::pivot::{Agg, GroupBy};
 use sheetcore::pivot_engine;
 use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::pivot_parts2;
 use sheetcore::search::{self, SearchOpts, SearchOrder};
 use sheetcore::sort_filter::{self, CmpOp, Criterion, Filter, FilterColumn};
-use sheetcore::xlsx;
+use sheetcore::style::CellStyle;
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
-
-const XLSX_CORPUS: &[(&str, &str)] = &[
-    ("01_formula_engine", r"D:\CELLAN-acceptance\01_formula_engine.xlsx"),
-    ("02_rendering_layout", r"D:\CELLAN-acceptance\02_rendering_layout.xlsx"),
-    ("03_data_pivots", r"D:\CELLAN-acceptance\03_data_pivots.xlsx"),
-    ("绩效大表-5月(1)", r"D:\CELLAN-acceptance\绩效大表-5月(1).xlsx"),
-    (
-        "Excel_reference_20k",
-        r"D:\CELLAN-acceptance\CELLAN_formula_baseline_Excel2021_20326_UTF8_r1\Excel_reference.xlsx",
-    ),
-];
 
 fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// Deterministic synthetic corpus replacing hardcoded local `D:\CELLAN-acceptance` paths (F67).
+/// Builds a multi-sheet transaction + pivot workbook and a formula/search workbook entirely in memory.
+fn build_synthetic_data_ops_corpus() -> Vec<(&'static str, Workbook)> {
+    let mut wb_tx = Workbook::new_blank();
+    let date_sid = wb_tx.styles.intern(CellStyle {
+        format: "yyyy-mm-dd".into(),
+        ..CellStyle::default()
+    });
+    let num_sid = wb_tx.styles.intern(CellStyle {
+        format: "#,##0.00".into(),
+        ..CellStyle::default()
+    });
+    let rows = 20_000u32;
+    let regions = ["华东", "华北", "华南", "西南", "西北", "东北"];
+    let channels = ["直销", "渠道", "线上", "大客户"];
+    let categories = ["服务器", "存储", "网络", "办公软件", "财务服务", "安全合规"];
+    let mut data = Sheet::new("交易明细");
+    let headers = ["订单号", "日期", "区域", "渠道", "品类", "客户编码", "数量", "单价", "金额", "备注"];
+    for (c, h) in headers.iter().enumerate() {
+        data.set(0, c as u32, c_text(h));
+    }
+    for r in 1..=rows {
+        let i = r as usize;
+        data.set(r, 0, c_text(&format!("ORD-2026-{r:06}")));
+        data.set(r, 1, c_num(46023.0 + (r % 365) as f64));
+        data.set_style(r, 1, date_sid);
+        data.set(r, 2, c_text(regions[i % regions.len()]));
+        data.set(r, 3, c_text(channels[(i / 3) % channels.len()]));
+        data.set(r, 4, c_text(categories[(i / 7) % categories.len()]));
+        data.set(r, 5, c_text(&format!("CUST-{:04}", (r * 37) % 1200)));
+        let qty = ((r % 50) + 1) as f64;
+        let price = (((r * 13) % 500) + 20) as f64;
+        data.set(r, 6, c_num(qty));
+        data.set(r, 7, c_num(price));
+        data.set(r, 8, c_num(qty * price));
+        data.set_style(r, 8, num_sid);
+        data.set(
+            r,
+            9,
+            c_text(if r % 10 == 0 {
+                "2026-Alpha-Priority"
+            } else {
+                "常规批次"
+            }),
+        );
+    }
+    data.filter = Some(Filter::new(0, 0, rows, 9));
+    wb_tx.sheets[0] = data;
+    wb_tx.sheets.push(Sheet::new("透视汇总"));
+
+    let range = (0, 0, rows, 9);
+    let spec = PivotSpec2 {
+        source: range,
+        rows: vec![AxisField::plain(2), AxisField::plain(4)],
+        cols: vec![AxisField::plain(3)],
+        values: vec![
+            ValueField {
+                col: 8,
+                agg: Agg::Sum,
+                label: Some("Sum金额".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            },
+            ValueField {
+                col: 6,
+                agg: Agg::Avg,
+                label: Some("Avg数量".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            },
+        ],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut model = pivot_engine::PivotTableModel::new(
+        "SyntheticPivot20k".into(),
+        wb_tx.sheets[0].name.clone(),
+        Some(wb_tx.sheets[0].identity),
+        1,
+        (0, 0),
+        spec,
+    );
+    let computed = pivot_engine::compute_table_with_styles(&wb_tx.sheets[0], &wb_tx.styles, &model);
+    let rect = pivot_engine::write_table_styled(
+        &mut wb_tx.sheets[1],
+        &mut wb_tx.styles,
+        (0, 0),
+        &computed,
+        &model,
+    );
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    wb_tx.pivots.push(model);
+
+    let mut wb_fx = Workbook::new_blank();
+    {
+        let sh = wb_fx.sheet_mut(0);
+        sh.name = "公式台账".into();
+        for r in 0..10_000u32 {
+            sh.set(r, 0, c_text(regions[(r as usize) % regions.len()]));
+            sh.set(r, 1, c_text(&format!("202{}-INV-{r:05}", r % 7)));
+            sh.set(r, 2, c_num((r % 1000) as f64));
+            sh.set(
+                r,
+                3,
+                c_formula(format!("=SUM(C{}:C{})", r + 1, r + 1), Value::Number((r % 1000) as f64)),
+            );
+        }
+    }
+
+    vec![
+        ("synthetic_transactions_20k", wb_tx),
+        ("synthetic_formulas_10k", wb_fx),
+    ]
+}
+
 #[test]
-#[ignore]
+#[ignore = "deterministic synthetic data-ops corpus benchmark (run via scripts/test-extended-performance.ps1)"]
 fn bench_data_ops_corpus() {
     let cancel = AtomicBool::new(false);
+    let corpus = build_synthetic_data_ops_corpus();
 
     // =========================================================================
     // 1. PIVOT TABLES (Rank 1 + Rank 6)
     // =========================================================================
     println!("\n==================== 1. PIVOT TABLES (Rank 1 & Rank 6) ====================");
-    for &(label, path_str) in &[XLSX_CORPUS[2], XLSX_CORPUS[3]] {
-        let path = Path::new(path_str);
-        if !path.exists() {
+    let mut pivot_cases = 0usize;
+    for &(label, ref wb) in &corpus {
+        if wb.pivots.is_empty() {
             continue;
         }
-        let (wb, _) = xlsx::load_diag(path).expect("load_diag");
         println!("WORKBOOK {label}: {} pivots", wb.pivots.len());
         for pi in 0..wb.pivots.len() {
             let model = wb.pivots[pi].clone();
@@ -65,10 +169,13 @@ fn bench_data_ops_corpus() {
             let t0 = Instant::now();
             let c2 = pivot_engine::compute_table_with_styles(wb.sheet(src_si), &wb.styles, &model);
             let dt_c2 = ms(t0.elapsed());
+            assert_eq!(c1.grid.rows.len(), c2.grid.rows.len());
+            assert!(c1.grid.rows.len() > 5);
 
             let t0 = Instant::now();
             let prof = pivot_engine::profile_source_fields(wb.sheet(src_si), &wb.styles, model.spec.source);
             let dt_prof = ms(t0.elapsed());
+            assert!(!prof.is_empty());
 
             let sample_col = model.spec.rows.first().map(|f| f.col).unwrap_or(model.spec.source.1);
             let t0 = Instant::now();
@@ -80,11 +187,21 @@ fn bench_data_ops_corpus() {
                 &GroupBy::None,
             );
             let dt_dist = ms(t0.elapsed());
+            assert_eq!(dist.len(), 6);
 
             let t0 = Instant::now();
-            let built = pivot_parts2::build_model_wb(&wb, &model, (pi + 1) as u32, &model.name, "sheetcore")
+            let built = pivot_parts2::build_model_wb(wb, &model, (pi + 1) as u32, &model.name, "sheetcore")
                 .expect("build_model_wb");
             let dt_xml = ms(t0.elapsed());
+            let mut model_cold = model.clone();
+            model_cold.last_meta.row_kinds.clear();
+            let t0 = Instant::now();
+            let built_cold = pivot_parts2::build_model_wb(wb, &model_cold, (pi + 1) as u32, &model.name, "sheetcore")
+                .expect("build_model_wb cold");
+            let dt_xml_cold = ms(t0.elapsed());
+            assert_eq!(built.0, built_cold.0);
+            assert_eq!(built.1, built_cold.1);
+            assert_eq!(built.2, built_cold.2);
 
             let grand = c2
                 .grid
@@ -94,7 +211,7 @@ fn bench_data_ops_corpus() {
                 .map(|v| v.display())
                 .unwrap_or_default();
             println!(
-                "  [Pivot {pi}] {:?} compute={dt_c1:.2}/{dt_c2:.2}ms ({}x{}, grand={grand}) profile={dt_prof:.2}ms({}f) distinct(c{sample_col})={dt_dist:.2}ms({}) build_model_wb={dt_xml:.2}ms(def={}B,rec={}B,tbl={}B)",
+                "  [Pivot {pi}] {:?} compute={dt_c1:.2}/{dt_c2:.2}ms ({}x{}, grand={grand}) profile={dt_prof:.2}ms({}f) distinct(c{sample_col})={dt_dist:.2}ms({}) build_model_wb={dt_xml:.2}ms(cold={dt_xml_cold:.2}ms, def={}B,rec={}B,tbl={}B)",
                 model.name,
                 c1.grid.rows.len(),
                 c1.grid.rows.first().map_or(0, Vec::len),
@@ -104,432 +221,199 @@ fn bench_data_ops_corpus() {
                 built.1.len(),
                 built.2.len(),
             );
-        }
-
-        // Synthetic Pivot65k on 03_data_pivots 交易明细
-        if label == "03_data_pivots" {
-            let sh16 = wb.sheet(16);
-            let range = sh16.used_bounds().expect("used_bounds");
-            let spec = PivotSpec2 {
-                source: range,
-                rows: vec![AxisField::plain(2), AxisField::plain(4)],
-                cols: vec![AxisField::plain(3)],
-                values: vec![
-                    ValueField {
-                        col: 14,
-                        agg: Agg::Sum,
-                        label: Some("Sum14".into()),
-                        show_as: ShowAs::Normal,
-                        base: None,
-                    },
-                    ValueField {
-                        col: 15,
-                        agg: Agg::Avg,
-                        label: Some("Avg15".into()),
-                        show_as: ShowAs::Normal,
-                        base: None,
-                    },
-                ],
-                filters: Vec::new(),
-                layout: PivotLayout::default(),
-            };
-            let mut model = pivot_engine::PivotTableModel::new(
-                "Pivot65k".into(),
-                sh16.name.clone(),
-                Some(sh16.identity),
-                3,
-                (0, 0),
-                spec,
-            );
-            let t0 = Instant::now();
-            let c1 = pivot_engine::compute_table_with_styles(sh16, &wb.styles, &model);
-            let dt_c1 = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let c2 = pivot_engine::compute_table_with_styles(sh16, &wb.styles, &model);
-            let dt_c2 = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let prof = pivot_engine::profile_source_fields(sh16, &wb.styles, range);
-            let dt_prof = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let dist0 = pivot_engine::distinct_field_items_with_styles(
-                sh16,
-                Some(&wb.styles),
-                range,
-                0,
-                &GroupBy::None,
-            );
-            let dt_d0 = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let dist2 = pivot_engine::distinct_field_items_with_styles(
-                sh16,
-                Some(&wb.styles),
-                range,
-                2,
-                &GroupBy::None,
-            );
-            let dt_d2 = ms(t0.elapsed());
-            let mut wb_w = wb.clone();
-            let rect = pivot_engine::write_table_styled(
-                &mut wb_w.sheets[3],
-                &mut wb_w.styles,
-                (0, 0),
-                &c2,
-                &model,
-            );
-            model.rect = rect;
-            model.last_meta = c2.meta;
-            let t0 = Instant::now();
-            let built = pivot_parts2::build_model_wb(&wb, &model, 9, "Pivot65k", "sheetcore")
-                .expect("build_model_wb 65k");
-            let dt_xml = ms(t0.elapsed());
-            // Also time build_model_wb when last_meta is empty (cold meta)
-            let mut model_cold = model.clone();
-            model_cold.last_meta.row_kinds.clear();
-            let t0 = Instant::now();
-            let built_cold = pivot_parts2::build_model_wb(&wb, &model_cold, 9, "Pivot65k", "sheetcore")
-                .expect("build_model_wb 65k cold");
-            let dt_xml_cold = ms(t0.elapsed());
-            let grand = c2
-                .grid
-                .rows
-                .last()
-                .and_then(|r| r.last())
-                .map(|v| v.display())
-                .unwrap_or_default();
-            println!(
-                "  [Pivot65k] compute={dt_c1:.2}/{dt_c2:.2}ms ({}x{}, grand={grand}) profile={dt_prof:.2}ms({}f) distinct(c0)={dt_d0:.2}ms({}) distinct(c2)={dt_d2:.2}ms({}) build_model_wb={dt_xml:.2}ms(cold={dt_xml_cold:.2}ms, def={}B,rec={}B,cold_rec={}B)",
-                c1.grid.rows.len(),
-                c1.grid.rows.first().map_or(0, Vec::len),
-                prof.len(),
-                dist0.len(),
-                dist2.len(),
-                built.0.len(),
-                built.1.len(),
-                built_cold.1.len(),
-            );
+            pivot_cases += 1;
         }
     }
+    assert!(pivot_cases >= 1, "synthetic corpus must benchmark at least one pivot");
 
     // =========================================================================
     // 2. AUTOFILTER, SORT & COLLATE (Rank 4)
     // =========================================================================
     println!("\n==================== 2. AUTOFILTER & SORT (Rank 4) ====================");
-    for &(label, path_str) in &[XLSX_CORPUS[2], XLSX_CORPUS[3]] {
-        let path = Path::new(path_str);
-        if !path.exists() {
-            continue;
-        }
-        let (wb, _) = xlsx::load_diag(path).expect("load_diag");
-        let target_si = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, s)| s.len())
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        let sh = wb.sheet(target_si);
-        let bounds = sh.used_bounds().unwrap_or((0, 0, 10, 5));
-        let range = sh.filter.as_ref().map(|f| f.range).unwrap_or(bounds);
-        let mut text_col = range.1;
-        let mut num_col = (range.1 + 1).min(range.3);
-        let mut found_text = false;
-        let mut found_num = false;
-        for c in range.1..=range.3 {
-            let mut n_txt = 0;
-            let mut n_num = 0;
-            for r in (range.0 + 1)..=(range.0 + 30).min(range.2) {
-                match sh.value_ref(r, c).as_ref() {
-                    Value::Text(_) => n_txt += 1,
-                    Value::Number(_) => n_num += 1,
-                    _ => {}
-                }
-            }
-            if !found_text && n_txt >= 10 {
-                text_col = c;
-                found_text = true;
-            }
-            if !found_num && n_num >= 10 {
-                num_col = c;
-                found_num = true;
-            }
-        }
-        println!(
-            "\nDATA SHEET: {label} sheet[{target_si}]={:?} cells={} range={range:?} text_col={text_col} num_col={num_col}",
-            sh.name,
-            sh.len()
-        );
+    let (label, ref wb) = corpus[0];
+    let target_si = 0usize;
+    let sh = wb.sheet(target_si);
+    let bounds = sh.used_bounds().unwrap();
+    let range = sh.filter.as_ref().map(|f| f.range).unwrap_or(bounds);
+    let text_col = 2u32;
+    let num_col = 8u32;
+    println!(
+        "\nDATA SHEET: {label} sheet[{target_si}]={:?} cells={} range={range:?} text_col={text_col} num_col={num_col}",
+        sh.name,
+        sh.len()
+    );
 
-        let t0 = Instant::now();
-        let uniq_txt = sort_filter::unique_values(sh, range, text_col);
-        let dt_uniq_txt = ms(t0.elapsed());
+    let t0 = Instant::now();
+    let uniq_txt = sort_filter::unique_values(sh, range, text_col);
+    let dt_uniq_txt = ms(t0.elapsed());
+    assert_eq!(uniq_txt.len(), 6);
 
-        let t0 = Instant::now();
-        let uniq_num = sort_filter::unique_values(sh, range, num_col);
-        let dt_uniq_num = ms(t0.elapsed());
+    let t0 = Instant::now();
+    let uniq_num = sort_filter::unique_values(sh, range, num_col);
+    let dt_uniq_num = ms(t0.elapsed());
+    assert!(!uniq_num.is_empty());
 
-        let t0 = Instant::now();
-        let fc = FilterColumn::new(sh, range, text_col);
-        let (choices, _) = fc.choices();
-        let dt_fc = ms(t0.elapsed());
+    let t0 = Instant::now();
+    let fc = FilterColumn::new(sh, range, text_col);
+    let (choices, _) = fc.choices();
+    let dt_fc = ms(t0.elapsed());
+    assert_eq!(choices.len(), 6);
 
+    let t0 = Instant::now();
+    let meta_num = sort_filter::collect_column_dates_and_colors(
+        sh,
+        &wb.styles,
+        wb.date_system,
+        range,
+        1,
+    );
+    let dt_meta_num = ms(t0.elapsed());
+    assert!(!meta_num.dates.is_empty());
+
+    let mut f_allow = Filter::new(range.0, range.1, range.2, range.3);
+    let keep_set: HashSet<String> = uniq_txt.iter().take(3).cloned().collect();
+    f_allow.allows.insert(text_col, keep_set);
+    let t0 = Instant::now();
+    let hid_allow = f_allow.hidden_row_intervals(sh);
+    let dt_f_allow = ms(t0.elapsed());
+    assert!(!hid_allow.is_empty());
+
+    let t0 = Instant::now();
+    let (casc, _) = sort_filter::cascading_column_choices(
+        sh,
+        &f_allow,
+        num_col,
+        &wb.styles,
+        wb.date_system,
+    );
+    let dt_casc = ms(t0.elapsed());
+    assert!(!casc.is_empty());
+
+    let mut f_num = Filter::new(range.0, range.1, range.2, range.3);
+    f_num.criteria.insert(num_col, Criterion::new(CmpOp::Gt, "5000"));
+    let t0 = Instant::now();
+    let hid_num = f_num.hidden_row_intervals(sh);
+    let dt_f_num = ms(t0.elapsed());
+    assert!(!hid_num.is_empty());
+
+    let mut f_txt = Filter::new(range.0, range.1, range.2, range.3);
+    f_txt.criteria.insert(9, Criterion::new(CmpOp::Contains, "Alpha"));
+    let t0 = Instant::now();
+    let hid_txt = f_txt.hidden_row_intervals(sh);
+    let dt_f_txt = ms(t0.elapsed());
+    assert!(!hid_txt.is_empty());
+
+    println!(
+        "  [Filter] unique(txt)={dt_uniq_txt:.2}ms({}) unique(num)={dt_uniq_num:.2}ms({}) choices={dt_fc:.2}ms({}) dates_colors={dt_meta_num:.2}ms(dates={}) cascading={dt_casc:.2}ms({})",
+        uniq_txt.len(),
+        uniq_num.len(),
+        choices.len(),
+        meta_num.dates.len(),
+        casc.len(),
+    );
+    println!(
+        "  [Filter] apply allow={dt_f_allow:.2}ms(hid={}) num_gt={dt_f_num:.2}ms(hid={}) txt_contains={dt_f_txt:.2}ms(hid={})",
+        hid_allow.len(),
+        hid_num.len(),
+        hid_txt.len(),
+    );
+
+    let data_r1 = range.0 + 1;
+    {
+        let mut sh1 = sh.clone();
         let t0 = Instant::now();
-        let meta_num = sort_filter::collect_column_dates_and_colors(
-            sh,
-            &wb.styles,
-            wb.date_system,
-            range,
+        let plan = sort_filter::plan_large_sort_axis(
+            &sh1,
+            target_si,
+            (data_r1, range.1, range.2, range.3),
             num_col,
-        );
-        let dt_meta_num = ms(t0.elapsed());
-
-        let mut f_allow = Filter::new(range.0, range.1, range.2, range.3);
-        let keep_set: HashSet<String> = uniq_txt.iter().take(3).cloned().collect();
-        f_allow.allows.insert(text_col, keep_set);
+            true,
+            false,
+        )
+        .unwrap();
+        let dt_plan = ms(t0.elapsed());
         let t0 = Instant::now();
-        let hid_allow = f_allow.hidden_row_intervals(sh);
-        let dt_f_allow = ms(t0.elapsed());
-
-        let t0 = Instant::now();
-        let (casc, _) = sort_filter::cascading_column_choices(
-            sh,
-            &f_allow,
-            num_col,
-            &wb.styles,
-            wb.date_system,
-        );
-        let dt_casc = ms(t0.elapsed());
-
-        let mut f_num = Filter::new(range.0, range.1, range.2, range.3);
-        f_num.criteria.insert(num_col, Criterion::new(CmpOp::Gt, "100"));
-        let t0 = Instant::now();
-        let hid_num = f_num.hidden_row_intervals(sh);
-        let dt_f_num = ms(t0.elapsed());
-
-        let mut f_txt = Filter::new(range.0, range.1, range.2, range.3);
-        f_txt.criteria.insert(text_col, Criterion::new(CmpOp::Contains, "a"));
-        let t0 = Instant::now();
-        let hid_txt = f_txt.hidden_row_intervals(sh);
-        let dt_f_txt = ms(t0.elapsed());
-
-        println!(
-            "  [Filter] unique(txt)={dt_uniq_txt:.2}ms({}) unique(num)={dt_uniq_num:.2}ms({}) choices={dt_fc:.2}ms({}) dates_colors(num)={dt_meta_num:.2}ms(dates={}) cascading={dt_casc:.2}ms({})",
-            uniq_txt.len(),
-            uniq_num.len(),
-            choices.len(),
-            meta_num.dates.len(),
-            casc.len(),
-        );
-        println!(
-            "  [Filter] apply allow={dt_f_allow:.2}ms(hid={}) num_gt={dt_f_num:.2}ms(hid={}) txt_contains={dt_f_txt:.2}ms(hid={})",
-            hid_allow.len(),
-            hid_num.len(),
-            hid_txt.len(),
-        );
-
-        let data_r1 = range.0 + 1;
-        {
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            sort_filter::sort_range(&mut sh1, data_r1, range.1, range.2, range.3, num_col, true).unwrap();
-            println!(
-                "  [Sort] sort_range(num asc): {:.2}ms (first={})",
-                ms(t0.elapsed()),
-                sh1.value_ref(data_r1, num_col).display()
-            );
-        }
-        {
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            sort_filter::sort_range(&mut sh1, data_r1, range.1, range.2, range.3, text_col, true).unwrap();
-            println!(
-                "  [Sort] sort_range(txt asc): {:.2}ms (first={})",
-                ms(t0.elapsed()),
-                sh1.value_ref(data_r1, text_col).display()
-            );
-        }
-        {
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let ch = sort_filter::plan_sort_axis(
-                &sh1,
-                target_si,
-                (data_r1, range.1, range.2, range.3),
-                num_col,
-                true,
-                false,
-            )
-            .unwrap();
-            let dt_plan = ms(t0.elapsed());
-            let deltas_n = ch.deltas.len();
-            let t0 = Instant::now();
-            ch.apply(&mut sh1);
-            let dt_app = ms(t0.elapsed());
-            println!(
-                "  [Sort] plan_sort_axis(num)={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms (deltas={deltas_n}, first={})",
-                dt_plan + dt_app,
-                sh1.value_ref(data_r1, num_col).display()
-            );
-        }
-        {
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let plan = sort_filter::plan_large_sort_axis(
-                &sh1,
-                target_si,
-                (data_r1, range.1, range.2, range.3),
-                num_col,
-                true,
-                false,
-            )
-            .unwrap();
-            let dt_plan = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let kind = match plan {
-                MultiSortPlan::Compact(c) => {
-                    c.apply_to_sheet(&mut sh1);
-                    "Compact"
-                }
-                MultiSortPlan::Cells(d) => {
-                    d.apply(&mut sh1);
-                    "Cells"
-                }
-            };
-            let dt_app = ms(t0.elapsed());
-            println!(
-                "  [Sort] plan_large_sort_axis(num,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms (first={})",
-                dt_plan + dt_app,
-                sh1.value_ref(data_r1, num_col).display()
-            );
-        }
-        {
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let compact = CompactSort::plan(
-                &sh1,
-                target_si,
-                (data_r1, range.1, range.2, range.3),
-                num_col,
-                true,
-                false,
-            )
-            .unwrap();
-            let dt_plan = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let kind = if let Some(c) = compact {
+        let kind = match plan {
+            MultiSortPlan::Compact(c) => {
                 c.apply_to_sheet(&mut sh1);
                 "Compact"
-            } else {
-                "None"
-            };
-            let dt_app = ms(t0.elapsed());
-            println!("  [Sort] CompactSort::plan(num,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms", dt_plan + dt_app);
-        }
-        {
-            let keys = vec![
-                SortKey { col: text_col, asc: true, ignore_case: true, mode: SortMode::Default },
-                SortKey { col: num_col, asc: false, ignore_case: true, mode: SortMode::Default },
-            ];
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let moved = sort_multi(&mut sh1, range, &keys, true);
-            println!("  [Sort] sort_multi(Default): {:.2}ms (moved={moved})", ms(t0.elapsed()));
-        }
-        {
-            let keys = vec![
-                SortKey { col: text_col, asc: true, ignore_case: true, mode: SortMode::Pinyin },
-                SortKey { col: num_col, asc: false, ignore_case: true, mode: SortMode::Default },
-            ];
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let moved = sort_multi(&mut sh1, range, &keys, true);
-            println!("  [Sort] sort_multi(Pinyin asc): {:.2}ms (moved={moved})", ms(t0.elapsed()));
-        }
-        {
-            let keys = vec![
-                SortKey { col: text_col, asc: false, ignore_case: true, mode: SortMode::Pinyin },
-                SortKey { col: num_col, asc: true, ignore_case: true, mode: SortMode::Default },
-            ];
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let moved = sort_multi(&mut sh1, range, &keys, true);
-            println!(
-                "  [Sort] sort_multi(Pinyin desc): {:.2}ms (moved={moved}, first={})",
-                ms(t0.elapsed()),
-                sh1.value_ref(data_r1, text_col).display()
-            );
-        }
-        {
-            let keys = vec![
-                SortKey { col: text_col, asc: true, ignore_case: true, mode: SortMode::Pinyin },
-                SortKey { col: num_col, asc: false, ignore_case: true, mode: SortMode::Default },
-            ];
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let plan = plan_large_sort_multi_with_context(
-                &sh1,
-                Some(&wb.styles),
-                None,
-                target_si,
-                range,
-                &keys,
-                true,
-                false,
-            )
-            .unwrap();
-            let dt_plan = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let kind = match plan {
-                MultiSortPlan::Compact(c) => {
-                    c.apply_to_sheet(&mut sh1);
-                    "Compact"
-                }
-                MultiSortPlan::Cells(d) => {
-                    d.apply(&mut sh1);
-                    "Cells"
-                }
-            };
-            let dt_app = ms(t0.elapsed());
-            println!(
-                "  [Sort] plan_large_sort_multi(Pinyin asc,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms",
-                dt_plan + dt_app
-            );
-        }
-        {
-            let keys = vec![
-                SortKey { col: text_col, asc: false, ignore_case: true, mode: SortMode::Pinyin },
-                SortKey { col: num_col, asc: true, ignore_case: true, mode: SortMode::Default },
-            ];
-            let mut sh1 = sh.clone();
-            let t0 = Instant::now();
-            let plan = plan_large_sort_multi_with_context(
-                &sh1,
-                Some(&wb.styles),
-                None,
-                target_si,
-                range,
-                &keys,
-                true,
-                false,
-            )
-            .unwrap();
-            let dt_plan = ms(t0.elapsed());
-            let t0 = Instant::now();
-            let kind = match plan {
-                MultiSortPlan::Compact(c) => {
-                    c.apply_to_sheet(&mut sh1);
-                    "Compact"
-                }
-                MultiSortPlan::Cells(d) => {
-                    d.apply(&mut sh1);
-                    "Cells"
-                }
-            };
-            let dt_app = ms(t0.elapsed());
-            println!(
-                "  [Sort] plan_large_sort_multi(Pinyin desc,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms",
-                dt_plan + dt_app
-            );
-        }
+            }
+            MultiSortPlan::Cells(d) => {
+                d.apply(&mut sh1);
+                "Cells"
+            }
+        };
+        let dt_app = ms(t0.elapsed());
+        println!(
+            "  [Sort] plan_large_sort_axis(num,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms (first={})",
+            dt_plan + dt_app,
+            sh1.value_ref(data_r1, num_col).display()
+        );
+    }
+    {
+        let mut sh1 = sh.clone();
+        let t0 = Instant::now();
+        let compact = CompactSort::plan(
+            &sh1,
+            target_si,
+            (data_r1, range.1, range.2, range.3),
+            num_col,
+            true,
+            false,
+        )
+        .unwrap();
+        let dt_plan = ms(t0.elapsed());
+        let t0 = Instant::now();
+        let kind = if let Some(c) = compact {
+            c.apply_to_sheet(&mut sh1);
+            "Compact"
+        } else {
+            "None"
+        };
+        let dt_app = ms(t0.elapsed());
+        println!("  [Sort] CompactSort::plan(num,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms", dt_plan + dt_app);
+    }
+    {
+        let keys = vec![
+            SortKey { col: text_col, asc: true, ignore_case: true, mode: SortMode::Pinyin },
+            SortKey { col: num_col, asc: false, ignore_case: true, mode: SortMode::Default },
+        ];
+        let mut sh1 = sh.clone();
+        let t0 = Instant::now();
+        let moved = sort_multi(&mut sh1, range, &keys, true);
+        assert!(moved > 0);
+        println!("  [Sort] sort_multi(Pinyin asc): {:.2}ms (moved={moved})", ms(t0.elapsed()));
+
+        let mut sh2 = sh.clone();
+        let t0 = Instant::now();
+        let plan = plan_large_sort_multi_with_context(
+            &sh2,
+            Some(&wb.styles),
+            None,
+            target_si,
+            range,
+            &keys,
+            true,
+            false,
+        )
+        .unwrap();
+        let dt_plan = ms(t0.elapsed());
+        let t0 = Instant::now();
+        let kind = match plan {
+            MultiSortPlan::Compact(c) => {
+                c.apply_to_sheet(&mut sh2);
+                "Compact"
+            }
+            MultiSortPlan::Cells(d) => {
+                d.apply(&mut sh2);
+                "Cells"
+            }
+        };
+        let dt_app = ms(t0.elapsed());
+        println!(
+            "  [Sort] plan_large_sort_multi(Pinyin asc,{kind})={dt_plan:.2}ms + apply={dt_app:.2}ms = {:.2}ms",
+            dt_plan + dt_app
+        );
     }
 
     // Collate microbench
@@ -540,6 +424,7 @@ fn bench_data_ops_corpus() {
         for s in &ascii {
             total_bytes += collate::sort_key(s).len();
         }
+        assert!(total_bytes > 0);
         println!(
             "\n  [Collate] 65,540 ASCII sort_key: {:.2}ms (total_bytes={total_bytes})",
             ms(t0.elapsed())
@@ -565,23 +450,27 @@ fn bench_data_ops_corpus() {
             SearchOpts { use_wildcards: true, ..SearchOpts::default() },
         ),
     ];
-    for &(label, path_str) in XLSX_CORPUS {
-        let path = Path::new(path_str);
-        if !path.exists() {
-            continue;
-        }
-        let (wb, _) = xlsx::load_diag(path).expect("load_diag");
+    let mut total_search_hits = 0usize;
+    for &(label, ref wb) in &corpus {
         println!("WORKBOOK {label}:");
         for &(qname, raw, ref opts) in queries {
             let needle = search::normalize_needle(raw, opts);
             let t0 = Instant::now();
-            let hits = search::scoped_hits(&wb, None, &[], &needle, opts, SearchOrder::RowMajor, &cancel);
+            let hits = search::scoped_hits(wb, None, &[], &needle, opts, SearchOrder::RowMajor, &cancel);
             let dt = ms(t0.elapsed());
             let first = hits.first().copied();
             let last = hits.last().copied();
+            total_search_hits += hits.len();
             println!("  {qname:<28} {dt:>7.2}ms (hits={}, first={first:?}, last={last:?})", hits.len());
         }
     }
+    assert!(total_search_hits > 10_000, "synthetic corpus search must produce deterministic hits");
+    println!(
+        "PERF_EXTENDED_JSON: {{\"case\":\"bench_data_ops_corpus\",\"passed\":true,\"workbooks\":{},\"pivots\":{},\"search_hits\":{}}}",
+        corpus.len(),
+        pivot_cases,
+        total_search_hits
+    );
 }
 
 // =============================================================================

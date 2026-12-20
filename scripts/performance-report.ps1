@@ -6,7 +6,7 @@
 function Invoke-CellanPerformanceAdmission {
     param([string]$Commit, [string]$Directory, [switch]$RequireSameEnvironment)
     $ErrorActionPreference = 'Stop'
-    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-performance-report')) {
+    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report')) {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }

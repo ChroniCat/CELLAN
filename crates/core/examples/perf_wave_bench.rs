@@ -6,15 +6,24 @@
 use sheetcore::cf::{CfBlock, CfKind, CfRule, CfSheet, CfStats, Cfvo, refresh_stats};
 use sheetcore::clipboard_xmlss;
 use sheetcore::crypto::EncryptionSettings;
+use sheetcore::csv;
 use sheetcore::data_tools::CompactSort;
+use sheetcore::display;
 use sheetcore::formula::{self, deps::Deps};
 use sheetcore::merges::Merges;
+use sheetcore::page::PageSetup;
+use sheetcore::print::{self, SheetPageRenderer};
+use sheetcore::search::{self, CompiledReplace, ReplaceScratch, SearchOpts, SearchOrder};
+use sheetcore::sort_filter::{self, CmpOp, Criterion, Filter};
 use sheetcore::structural::{Structural, apply_structural_wb};
 use sheetcore::style::{CellStyle, format_value};
 use sheetcore::undo::{Action, UndoStack, capture, finish, rect_keys};
 use sheetcore::{Cell, Value, Workbook};
+use std::collections::HashSet;
 use std::hint::black_box;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 #[cfg(windows)]
@@ -822,6 +831,365 @@ fn bench_xls_read_write_30k_x5() {
     );
 }
 
+fn bench_autofilter_50k_x6() {
+    let rows = 50_000u32;
+    let cols = 6u32;
+    let regions = ["华东", "华北", "华南", "西南", "西北", "东北"];
+    let statuses = ["已审核", "待审批", "草稿", "已归档"];
+    let mut wb = Workbook::new_blank();
+    let date_sid = wb.styles.intern(CellStyle {
+        format: "yyyy-mm-dd".into(),
+        ..CellStyle::default()
+    });
+    {
+        let sh = wb.sheet_mut(0);
+        for (c, h) in ["订单号", "区域", "状态", "日期", "金额", "备注"].iter().enumerate() {
+            sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+        }
+        for r in 1..=rows {
+            let i = r as usize;
+            sh.set(r, 0, Cell { value: Value::Text(format!("AF-{r:06}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(regions[i % regions.len()].into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Text(statuses[(i / 3) % statuses.len()].into()), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(46023.0 + (r % 365) as f64), formula: None });
+            sh.set_style(r, 3, date_sid);
+            sh.set(r, 4, Cell { value: Value::Number((((r * 17) % 2_000) * 25) as f64), formula: None });
+            sh.set(
+                r,
+                5,
+                Cell {
+                    value: Value::Text(if r % 8 == 0 { "Priority-Batch".into() } else { "Normal".into() }),
+                    formula: None,
+                },
+            );
+        }
+    }
+    let sh = wb.sheet(0);
+    let range = (0, 0, rows, cols - 1);
+
+    let t_uniq = Instant::now();
+    let uniq_reg = sort_filter::unique_values(sh, range, 1);
+    let uniq_amt = sort_filter::unique_values(sh, range, 4);
+    let unique_values_ms = ms(t_uniq.elapsed());
+    assert_eq!(uniq_reg.len(), regions.len());
+    assert!(!uniq_amt.is_empty());
+
+    let mut f_allow = Filter::new(range.0, range.1, range.2, range.3);
+    let keep: HashSet<String> = uniq_reg.iter().take(2).cloned().collect();
+    f_allow.allows.insert(1, keep);
+
+    let mut f_num = Filter::new(range.0, range.1, range.2, range.3);
+    f_num.criteria.insert(4, Criterion::new(CmpOp::Gt, "25000"));
+
+    let mut f_txt = Filter::new(range.0, range.1, range.2, range.3);
+    f_txt.criteria.insert(5, Criterion::new(CmpOp::Contains, "Priority"));
+
+    let t_apply = Instant::now();
+    let h1 = f_allow.hidden_row_intervals(sh);
+    let h2 = f_num.hidden_row_intervals(sh);
+    let h3 = f_txt.hidden_row_intervals(sh);
+    let filter_apply_ms = ms(t_apply.elapsed());
+    assert!(!h1.is_empty() && !h2.is_empty() && !h3.is_empty());
+
+    let t_casc = Instant::now();
+    let (casc, _) = sort_filter::cascading_column_choices(sh, &f_allow, 2, &wb.styles, wb.date_system);
+    let cascading_choices_ms = ms(t_casc.elapsed());
+    assert_eq!(casc.len(), statuses.len());
+
+    emit(
+        "autofilter_50k_x6",
+        serde_json::json!({
+            "rows": rows,
+            "cols": cols,
+            "unique_values_ms": (unique_values_ms * 100.0).round() / 100.0,
+            "filter_apply_ms": (filter_apply_ms * 100.0).round() / 100.0,
+            "cascading_choices_ms": (cascading_choices_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
+fn bench_find_replace_50k_x6() {
+    let rows = 50_000u32;
+    let cols = 6u32;
+    let cancel = AtomicBool::new(false);
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            sh.set(r, 0, Cell { value: Value::Text(format!("SKU-2026-{r:05}").into()), formula: None });
+            sh.set(
+                r,
+                1,
+                Cell {
+                    value: Value::Text(if r % 5 == 0 { "华东分公司-ALPHA".into() } else { "华北分公司-BETA".into() }),
+                    formula: None,
+                },
+            );
+            sh.set(r, 2, Cell { value: Value::Number((r % 10_000) as f64), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(((r * 3) % 997) as f64), formula: None });
+            sh.set(
+                r,
+                4,
+                Cell {
+                    value: Value::Number((r % 10_000) as f64),
+                    formula: Some(format!("=SUM(C{}:C{})", r + 1, r + 1).into()),
+                },
+            );
+            sh.set(r, 5, Cell { value: Value::Text(format!("Batch-{}", r % 200).into()), formula: None });
+        }
+    }
+
+    let queries: &[(&str, SearchOpts)] = &[
+        ("ALPHA", SearchOpts::default()),
+        ("华东", SearchOpts::default()),
+        ("__NO_MATCH__", SearchOpts::default()),
+        ("SUM", SearchOpts { in_formula: true, ..SearchOpts::default() }),
+        ("SKU-2026-00*", SearchOpts { use_wildcards: true, ..SearchOpts::default() }),
+    ];
+    let t_search = Instant::now();
+    let mut total_hits = 0usize;
+    let mut alpha_hits = Vec::new();
+    for (idx, &(raw, ref opts)) in queries.iter().enumerate() {
+        let needle = search::normalize_needle(raw, opts);
+        let hits = search::scoped_hits(&wb, None, &[], &needle, opts, SearchOrder::RowMajor, &cancel);
+        total_hits += hits.len();
+        if idx == 0 {
+            alpha_hits = hits;
+        }
+    }
+    let search_hits_ms = ms(t_search.elapsed());
+    assert_eq!(alpha_hits.len(), (rows / 5) as usize);
+
+    let replace_opts = SearchOpts::default();
+    let replacer = CompiledReplace::new("ALPHA", "GAMMA", &replace_opts);
+    let mut scratch = ReplaceScratch::default();
+    let t_replace = Instant::now();
+    let mut replaced = 0usize;
+    for hit in &alpha_hits {
+        if let Some(cell) = wb.sheet(hit.sheet).get(hit.row, hit.col)
+            && let Value::Text(ref s) = cell.value
+            && let Some(next) = replacer.replace_if_changed(s, &mut scratch)
+        {
+            wb.sheet_mut(hit.sheet).set(
+                hit.row,
+                hit.col,
+                Cell { value: Value::Text(next.into()), formula: None },
+            );
+            replaced += 1;
+        }
+    }
+    let replace_all_ms = ms(t_replace.elapsed());
+    assert_eq!(replaced, (rows / 5) as usize);
+    assert_eq!(wb.sheet(0).value(0, 1), Value::Text("华东分公司-GAMMA".into()));
+
+    emit(
+        "find_replace_50k_x6",
+        serde_json::json!({
+            "rows": rows,
+            "cols": cols,
+            "hits": total_hits,
+            "replaced": replaced,
+            "search_hits_ms": (search_hits_ms * 100.0).round() / 100.0,
+            "replace_all_ms": (replace_all_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
+fn bench_csv_roundtrip_50k_x8() {
+    let rows = 50_000u32;
+    let cols = 8u32;
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            sh.set(r, 0, Cell { value: Value::Text(format!("ROW-{r:06}").into()), formula: None });
+            sh.set(
+                r,
+                1,
+                Cell {
+                    value: Value::Text(if r % 4 == 0 { "上海, 浦东\"新区\"".into() } else { "北京朝阳区".into() }),
+                    formula: None,
+                },
+            );
+            for c in 2..cols {
+                sh.set(r, c, Cell { value: Value::Number(((r * 13 + c * 7) % 100_000) as f64 * 0.25), formula: None });
+            }
+        }
+    }
+
+    let t_exp = Instant::now();
+    let bytes = csv::export_sheet_csv_bytes(wb.sheet(0), &wb.styles, wb.date_system, ',', csv::Encoding::Utf8, false)
+        .expect("export_sheet_csv_bytes");
+    let export_ms = ms(t_exp.elapsed());
+    assert!(bytes.len() > 1_000_000);
+
+    let t_parse = Instant::now();
+    let (decoded, enc, _lossy) = csv::decode_cow(&bytes, Some(csv::Encoding::Utf8));
+    assert_eq!(enc, csv::Encoding::Utf8);
+    let parsed = csv::records_strict(&decoded, ',').expect("records_strict");
+    let decode_parse_ms = ms(t_parse.elapsed());
+    assert_eq!(parsed.len(), rows as usize);
+    assert_eq!(parsed[0].len(), cols as usize);
+    assert_eq!(parsed[0][1], "上海, 浦东\"新区\"");
+
+    emit(
+        "csv_roundtrip_50k_x8",
+        serde_json::json!({
+            "rows": rows,
+            "cols": cols,
+            "parsed_rows": parsed.len(),
+            "export_ms": (export_ms * 100.0).round() / 100.0,
+            "decode_parse_ms": (decode_parse_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
+fn bench_print_paginate_20k_x8() {
+    let rows = 20_000u32;
+    let cols = 8u32;
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        sh.page = PageSetup {
+            fit_to_page: true,
+            fit_width: 1,
+            fit_height: 0,
+            ..PageSetup::default()
+        };
+        sh.page.row_breaks.extend((500..rows).step_by(500));
+        for c in 0..cols {
+            sh.cols.set(c, 84.0 + (c % 3) as f32 * 24.0);
+        }
+        for r in 0..rows {
+            sh.set(r, 0, Cell { value: Value::Text(format!("科目-{r:05}").into()), formula: None });
+            for c in 1..cols {
+                sh.set(r, c, Cell { value: Value::Number((r * 10 + c) as f64), formula: None });
+            }
+        }
+    }
+    let setup = print::effective_page_setup(&wb, 0);
+    let t_pag = Instant::now();
+    let layout = print::paginate(wb.sheet(0), &setup);
+    let paginate_ms = ms(t_pag.elapsed());
+    let pages = layout.pages.len();
+    assert!(pages >= 50, "expected >= 50 paginated pages, got {pages}");
+
+    let t_ops = Instant::now();
+    let mut renderer = SheetPageRenderer::new(&wb, 0);
+    let mut total_texts = 0usize;
+    for pi in 0..pages.min(10) {
+        let out = renderer.page_ops(&layout, pi, None);
+        total_texts += out.texts.len();
+    }
+    let first_10_pages_ops_ms = ms(t_ops.elapsed());
+    assert!(total_texts > 0);
+    black_box(total_texts);
+
+    emit(
+        "print_paginate_20k_x8",
+        serde_json::json!({
+            "rows": rows,
+            "cols": cols,
+            "pages": pages,
+            "paginate_ms": (paginate_ms * 100.0).round() / 100.0,
+            "first_10_pages_ops_ms": (first_10_pages_ops_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
+fn bench_pdf_export_2k_x6() {
+    let rows = 2_000u32;
+    let cols = 6u32;
+    let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+    assert!(font_path.exists(), "missing bundled subset font: {}", font_path.display());
+    let dir = tempfile::tempdir().unwrap();
+    let pdf_path = dir.path().join("wave_pdf_2k_x6.pdf");
+
+    let mut wb = Workbook::new_blank();
+    let hdr_sid = wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([235, 241, 248]),
+        ..CellStyle::default()
+    });
+    let num_sid = wb.styles.intern(CellStyle {
+        format: "#,##0.00".into(),
+        ..CellStyle::default()
+    });
+    {
+        let sh = wb.sheet_mut(0);
+        for (c, h) in ["编号", "部门", "摘要", "借方", "贷方", "余额"].iter().enumerate() {
+            sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            sh.set_style(0, c as u32, hdr_sid);
+        }
+        for r in 1..rows {
+            sh.set(r, 0, Cell { value: Value::Text(format!("V-{r:05}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(if r % 2 == 0 { "华东财务部".into() } else { "华北运营部".into() }), formula: None });
+            sh.set(r, 2, Cell { value: Value::Text(format!("月度结算凭证 #{r}").into()), formula: None });
+            for c in 3..cols {
+                sh.set(r, c, Cell { value: Value::Number((r as f64) * 12.34 + c as f64), formula: None });
+                sh.set_style(r, c, num_sid);
+            }
+        }
+    }
+
+    let t_pdf = Instant::now();
+    let pages = print::export_pdf(&wb, 0, &pdf_path, &font_path).expect("export_pdf");
+    let export_pdf_ms = ms(t_pdf.elapsed());
+    let pdf_bytes = std::fs::read(&pdf_path).expect("read exported pdf");
+    assert!(pages >= 10, "expected >= 10 PDF pages, got {pages}");
+    assert!(pdf_bytes.starts_with(b"%PDF-1."), "invalid PDF header");
+    let tail = String::from_utf8_lossy(&pdf_bytes[pdf_bytes.len().saturating_sub(64)..]);
+    assert!(tail.trim_end().ends_with("%%EOF"), "missing PDF EOF");
+    let file_mb = pdf_bytes.len() as f64 / 1_048_576.0;
+
+    emit(
+        "pdf_export_2k_x6",
+        serde_json::json!({
+            "rows": rows,
+            "cols": cols,
+            "pages": pages,
+            "file_mb": (file_mb * 100.0).round() / 100.0,
+            "export_pdf_ms": (export_pdf_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
+fn bench_autofit_measure_100k() {
+    let n = 100_000usize;
+    let samples: Vec<String> = (0..1_000usize)
+        .map(|i| match i % 4 {
+            0 => format!("华东财务共享中心-科目{:04}", i),
+            1 => format!("ORD-2026-{i:06}-EXPORT"),
+            2 => format!("{}.{:02}", 123_456 + i, i % 100),
+            _ => format!("多行摘要示例\n第二行明细编号 #{i}"),
+        })
+        .collect();
+
+    let t = Instant::now();
+    let mut sum_w = 0.0_f64;
+    for i in 0..n {
+        let s = &samples[i % samples.len()];
+        let w = if i % 4 == 3 {
+            display::excel_autofit_chars_wrapped_at_size(s, i % 2 == 0, (i % 3) as u8, true, 11.0)
+        } else {
+            display::excel_autofit_chars_styled(s, i % 2 == 0, (i % 3) as u8)
+        };
+        sum_w += w as f64;
+    }
+    let measure_ms = ms(t.elapsed());
+    assert!(sum_w > 0.0);
+    black_box(sum_w);
+
+    emit(
+        "autofit_measure_100k",
+        serde_json::json!({
+            "n": n,
+            "measure_ms": (measure_ms * 100.0).round() / 100.0,
+        }),
+    );
+}
+
 /// Stack-only CPU frequency warmup (zero heap allocations so `cell_memory_1m_num.rss_delta_mb` stays exact).
 fn warmup_cpu_clock() {
     let mut acc = 1.000_001_f64;
@@ -931,6 +1299,13 @@ fn main() {
         ("xlsx_encrypted_50k_x5", bench_xlsx_encrypted_50k_x5),
         ("xmlss_parse_sparse_100k", bench_xmlss_parse_sparse_100k),
         ("xls_read_write_30k_x5", bench_xls_read_write_30k_x5),
+        // F67 deterministic synthetic benchmarks (additive; M0 19-bench contract preserved above)
+        ("autofilter_50k_x6", bench_autofilter_50k_x6),
+        ("find_replace_50k_x6", bench_find_replace_50k_x6),
+        ("csv_roundtrip_50k_x8", bench_csv_roundtrip_50k_x8),
+        ("print_paginate_20k_x8", bench_print_paginate_20k_x8),
+        ("pdf_export_2k_x6", bench_pdf_export_2k_x6),
+        ("autofit_measure_100k", bench_autofit_measure_100k),
     ];
 
     let mut subsystems_warmed = false;
