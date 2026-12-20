@@ -34,13 +34,35 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const PNG_1X1: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
-    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
-    0x44, 0xAE, 0x42, 0x60, 0x82,
-];
+/// Deterministic real-sized PNG generator (F69): creates distinct image bytes per index so
+/// print-preview tests exercise decoding, uploading, and evicting 60 real textures instead of
+/// sharing one 69-byte 1x1 `Arc`.
+pub(crate) fn make_distinct_test_png(index: u32, width: u32, height: u32) -> Vec<u8> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
+
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let r_seed = ((index.wrapping_mul(37)) & 0xFF) as u8;
+    let g_seed = ((index.wrapping_mul(73).wrapping_add(41)) & 0xFF) as u8;
+    let b_seed = ((index.wrapping_mul(113).wrapping_add(89)) & 0xFF) as u8;
+    let stripe_period = (index % 11) + 5;
+    for y in 0..height {
+        for x in 0..width {
+            let band = (((x + y + index * 3) / stripe_period) & 1) as u8 * 48;
+            let r = r_seed.wrapping_add(((x * 255) / width.max(1)) as u8).wrapping_add(band);
+            let g = g_seed.wrapping_add(((y * 255) / height.max(1)) as u8);
+            let b = b_seed.wrapping_add((((x ^ y) + index) & 0x7F) as u8);
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
+    let mut out = Vec::with_capacity(4096);
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter);
+    enc.write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+        .expect("encode deterministic test PNG");
+    out
+}
 
 fn num_cell(v: f64) -> Cell {
     Cell {
@@ -86,11 +108,13 @@ fn draw_frame_with_pointer(
     (t.elapsed().as_secs_f64() * 1000.0, out)
 }
 
-fn p95(samples: &[f64]) -> f64 {
+/// Nearest-rank P95 aligned with `docs/performance-governance.md:59` and `shared_perf_tests.rs`:
+/// `ceil(n * 0.95)` (1-indexed), i.e. `(n * 95).div_ceil(100) - 1` (0-indexed).
+pub(crate) fn p95(samples: &[f64]) -> f64 {
     assert!(!samples.is_empty());
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((sorted.len() - 1) * 95) / 100;
+    let idx = (sorted.len() * 95).div_ceil(100) - 1;
     sorted[idx]
 }
 
@@ -803,18 +827,20 @@ fn blindspot_print_preview_60_images_lru_and_cleanup() {
     let ctx = egui::Context::default();
     let mut app = start(&ctx);
 
-    let png_arc = Arc::new(PNG_1X1.to_vec());
     {
         let sh = app.wb.sheet_mut(0);
         sh.set(0, 0, text_cell("PrintPreviewImages"));
         for i in 0..60u32 {
             let r = (i / 6) * 2;
             let c = i % 6;
+            // Distinct 256x192 PNG per picture (each owns its own Arc<Vec<u8>>).
+            let png_bytes = make_distinct_test_png(i, 256, 192);
+            debug_assert!(png_bytes.len() >= 1024);
             sh.pictures.push(Picture {
                 rect: (r, c, r + 1, c + 1),
                 off: [0; 4],
                 part: format!("xl/media/blindspot_{i}.png"),
-                data: Some(Arc::clone(&png_arc)),
+                data: Some(Arc::new(png_bytes)),
                 ext: "png".into(),
                 name: format!("Pic {i}"),
                 rot_deg: 0.0,

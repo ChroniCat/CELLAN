@@ -13,12 +13,23 @@
     [switch]$CleanTarget,
     # Rerun the Gate and performance scorecard even when they already passed for this commit.
     [switch]$ForceGate,
-    # Owner's explicit request only: skip Metrics, the Gate and the performance scorecard.
-    # The package is still built, signed and served; no performance reference is recorded.
-    [switch]$SkipAdmission
+    # Owner's explicit request only: skip the strict Gate and the performance scorecard. -SkipReason is
+    # required. The light Metrics + Fast checks still run. The package is built, signed and served,
+    # marked as not admitted in 版本.txt and the release notes. No performance reference is recorded;
+    # the version file keeps an explicit pointer to the stable release that has a scorecard.
+    [switch]$SkipAdmission,
+    [string]$SkipReason = ""
 )
 
 $ErrorActionPreference = "Stop"
+$SkipReason = (($SkipReason -replace '[\x00-\x1f\x7f]', ' ').Trim())
+if ($SkipAdmission -and [string]::IsNullOrWhiteSpace($SkipReason)) {
+    throw "-SkipAdmission requires -SkipReason '<why admission is skipped>'."
+}
+if (-not $SkipAdmission -and $SkipReason) {
+    throw "-SkipReason is only valid together with -SkipAdmission."
+}
+if ($SkipReason.Length -gt 120) { $SkipReason = $SkipReason.Substring(0, 120) }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Read-Utf8Text([string]$Path) {
@@ -350,12 +361,14 @@ $admissionEnvironment = Get-CellanAdmissionEnvironment
 $stableRelease = Get-CellanPreviousRelease $repoRoot
 $stableCommit = if ($stableRelease) { [string]$stableRelease.commit } else { '' }
 $cachedAdmission = $null
-if ($ForceGate) {
-    Write-Host "[admission] -ForceGate: running the Gate and performance scorecard again." -ForegroundColor Cyan
-} else {
-    $requiredDiffBase = if ($explicitDiffBase) { $releaseDiffBase } else { '' }
-    $cachedAdmission = Get-CellanReusableAdmission -Store $admissionStore -Repo $repoRoot -Commit $releaseCommit `
-        -Environment $admissionEnvironment -StableCommit $stableCommit -RequiredDiffBase $requiredDiffBase
+if (-not $SkipAdmission) {
+    if ($ForceGate) {
+        Write-Host "[admission] -ForceGate: running the Gate and performance scorecard again." -ForegroundColor Cyan
+    } else {
+        $requiredDiffBase = if ($explicitDiffBase) { $releaseDiffBase } else { '' }
+        $cachedAdmission = Get-CellanReusableAdmission -Store $admissionStore -Repo $repoRoot -Commit $releaseCommit `
+            -Environment $admissionEnvironment -StableCommit $stableCommit -RequiredDiffBase $requiredDiffBase
+    }
 }
 $runGate = $null -eq $cachedAdmission
 $runPerf = $runGate -or -not $cachedAdmission.PerformanceReport
@@ -381,7 +394,25 @@ if (-not $runGate) {
 }
 
 if ($SkipAdmission) {
-    Write-Warning "[admission] -SkipAdmission: Metrics, the Gate and the performance scorecard are NOT run for $releaseCommit (owner request)."
+    Write-Warning "[admission] -SkipAdmission: the Gate and the performance scorecard are NOT run for $releaseCommit (owner request: $SkipReason)."
+    $savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
+    try {
+        $env:CARGO_TARGET_DIR = $verifyTargetDir
+        Write-Host "[gate] Light admission: Metrics (-FailOnRegression) + Fast..." -ForegroundColor Cyan
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
+            -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
+        if ($LASTEXITCODE -ne 0) { throw "Release Metrics gate failed ($LASTEXITCODE)" }
+        Assert-CellanMetricsReport $metricsJson $releaseCommit
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript -Mode Fast
+        if ($LASTEXITCODE -ne 0) { throw "Fast checks failed ($LASTEXITCODE)" }
+    } finally {
+        if ($null -eq $prevCargoTargetDir) {
+            Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+        }
+        Restore-CargoBuildEnv $savedVerifyCargoEnv
+    }
 } else {
     $savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
     try {
@@ -409,7 +440,8 @@ if ($SkipAdmission) {
 
         if ($runPerf) {
             # Measure the clean release candidate before building or distributing the signed package.
-            $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
+            # publish.ps1 runs only on the main release machine: explain an environment change loudly.
+            $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory -RequireSameEnvironment
             Write-Host "[performance] $perfVerdict $perfDirectory"
             Save-ReleaseAdmission $perfReportPath
         }
@@ -559,6 +591,10 @@ $sha256Obj.Dispose()
 if (-not [string]::IsNullOrWhiteSpace($NotesFile)) {
     $Notes = Read-Utf8Text $NotesFile
 }
+if ($SkipAdmission) {
+    # Signed together with the notes, so colleagues see that this build did not pass admission.
+    $Notes = "【未过准入：$SkipReason】`n$Notes"
+}
 $cleanNotes = Normalize-Notes $Notes
 $canonical = "CELLAN-RELEASE-V1`nversion=$shortVer`nsize=$size`nsha256=$shaHex`nnotes=$cleanNotes`n"
 $canonicalBytes = $utf8NoBom.GetBytes($canonical)
@@ -591,7 +627,15 @@ try {
 
 Write-Utf8Text (Join-Path $distDir "manifest.txt") $manifestText
 $verTxtName = "$([char]0x7248)$([char]0x672C).txt"
-Write-Utf8Text (Join-Path $distDir $verTxtName) "CELLAN v$shortVer`nGit: $releaseCommit`nSHA256: $shaHex`nUpdateURL: $UpdateUrl`n"
+$versionText = "CELLAN v$shortVer`nGit: $releaseCommit`nSHA256: $shaHex`nUpdateURL: $UpdateUrl`n"
+if ($SkipAdmission) {
+    $versionText += "Admission: SKIPPED (not admitted)`nAdmissionSkipReason: $SkipReason`n"
+    # Keep the last measured stable release as the explicit comparison pointer for the next release.
+    if ($stableRelease -and [string]$stableRelease.commit -match '^[0-9a-f]{40}$') {
+        $versionText += "PerformanceStable: $($stableRelease.commit)`n"
+    }
+}
+Write-Utf8Text (Join-Path $distDir $verTxtName) $versionText
 
 $noticesSrc = Join-Path $repoRoot "packaging\THIRD_PARTY_NOTICES.txt"
 if (Test-Path $noticesSrc) {
@@ -607,7 +651,11 @@ Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$(
 if (-not $NoServe) {
     # Future comparisons use only the SHA accepted and archived in dist/CELLAN.
     if ($SkipAdmission) {
-        Write-Warning "[performance] -SkipAdmission: no performance reference recorded for $releaseCommit; stable comparisons stay unavailable until a measured release."
+        if ($stableRelease) {
+            Write-Warning "[performance] -SkipAdmission: no scorecard for $releaseCommit. The next release compares with $($stableRelease.commit) (explicit pointer in the version file)."
+        } else {
+            Write-Warning "[performance] -SkipAdmission: no scorecard for $releaseCommit and no measured stable release to carry forward; stable comparisons stay unavailable until a measured release."
+        }
     } else {
         Save-CellanReleasePerformance $repoRoot $releaseCommit $perfReportPath
     }

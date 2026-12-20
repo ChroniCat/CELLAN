@@ -1,15 +1,17 @@
 ﻿#requires -Version 5.1
 # Shared admission, comparison and archiving helpers. Dot-sourcing never runs tests.
 . (Join-Path $PSScriptRoot 'performance-inventory.ps1')
+. (Join-Path $PSScriptRoot 'blindspot-performance-results.ps1')
 
 function Invoke-CellanPerformanceAdmission {
-    param([string]$Commit, [string]$Directory)
+    param([string]$Commit, [string]$Directory, [switch]$RequireSameEnvironment)
     $ErrorActionPreference = 'Stop'
-    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-performance-report')) {
+    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report')) {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-performance.ps1') -ExpectedCommit $Commit -OutDirectory $Directory | Out-Host
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-performance.ps1') -ExpectedCommit $Commit -OutDirectory $Directory `
+        -RequireSameEnvironment:$RequireSameEnvironment | Out-Host
     if ($LASTEXITCODE) { throw "Performance admission failed. See $Directory" }
     return (Assert-CellanPerformanceAdmissionReport $Commit (Join-Path $Directory 'report.json')).verdict
 }
@@ -185,31 +187,51 @@ function Resolve-CellanVerifyTargetDir([string]$Repo) {
     return Get-CellanSharedVerifyTargetDir $Repo
 }
 
+# Bundled stable references for checkouts without a local release archive. The first is the default.
+function Get-CellanBundledStableReferences([string]$Repo) {
+    foreach ($name in 'performance-stable-v2.11.json','performance-stable-v2.5.json') {
+        $path = Join-Path $Repo "docs\$name"
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Read-CellanPerformanceReference $path }
+    }
+}
+
+function Resolve-CellanStableCommit([string]$Repo, [string]$Root, [string]$Id) {
+    $registered = Join-Path $Root "dist\performance\$Id.json"
+    if (Test-Path -LiteralPath $registered -PathType Leaf) {
+        $saved = Read-CellanPerformanceReference $registered
+        if ($saved.commit -cne $Id) { throw 'Archived performance report belongs to another commit' }
+        return $saved
+    }
+    foreach ($saved in @(Get-CellanBundledStableReferences $Repo)) {
+        if ($saved.commit -ceq $Id) { return $saved }
+    }
+}
+
 function Get-CellanPreviousRelease([string]$Repo) {
     # The official release workflow archives dist/CELLAN after acceptance.
     # Select only that SHA, never the newest development report or file timestamp.
+    # A release published with -SkipAdmission has no scorecard. publish.ps1 then records, in the same
+    # version file, the stable commit it was itself compared with ("PerformanceStable:"). Only that
+    # explicit pointer is followed; a missing pointer leaves the stable comparison unavailable.
     $root = Get-CellanPerformanceRoot $Repo
     $version = Join-Path $root 'dist\CELLAN\版本.txt'
-    $historical = Join-Path $Repo 'docs\performance-stable-v2.5.json'
-    $id = ''
-    if (Test-Path -LiteralPath $version -PathType Leaf) {
-        $info = [IO.File]::ReadAllText($version)
-        if ($info -cnotmatch '(?m)^Git: ([a-f0-9]{40})\r?$') { throw 'Missing Git commit in the release archive' }
-        $id = $Matches[1]
-        $registered = Join-Path $root "dist\performance\$id.json"
-        if (Test-Path -LiteralPath $registered -PathType Leaf) {
-            $saved = Read-CellanPerformanceReference $registered
-            if ($saved.commit -cne $id) { throw 'Archived performance report belongs to another commit' }
-            return $saved
-        }
+    if (!(Test-Path -LiteralPath $version -PathType Leaf)) {
+        $default = @(Get-CellanBundledStableReferences $Repo) | Select-Object -First 1
+        if ($default) { $default | Add-Member -NotePropertyName bundled_fallback -NotePropertyValue $true }
+        return $default
     }
-    if (Test-Path -LiteralPath $historical -PathType Leaf) {
-        $saved = Read-CellanPerformanceReference $historical
-        if (!$id) {
-            $saved | Add-Member -NotePropertyName bundled_fallback -NotePropertyValue $true
+    $info = [IO.File]::ReadAllText($version)
+    if ($info -cnotmatch '(?m)^Git: ([a-f0-9]{40})\r?$') { throw 'Missing Git commit in the release archive' }
+    $id = $Matches[1]
+    $saved = Resolve-CellanStableCommit $Repo $root $id
+    if ($saved) { return $saved }
+    if ($info -cmatch '(?m)^PerformanceStable: ([a-f0-9]{40})\r?$') {
+        $pointer = $Matches[1]
+        $saved = Resolve-CellanStableCommit $Repo $root $pointer
+        if ($saved) {
+            $saved | Add-Member -NotePropertyName carried_for -NotePropertyValue $id
             return $saved
         }
-        if ($saved.commit -ceq $id) { return $saved }
     }
 }
 
@@ -435,11 +457,45 @@ function Get-CellanMedianMetrics([object[]]$Runs) {
 }
 
 
+function Get-CellanBlindspotMetricNames {
+    foreach ($case in @(Get-CellanBlindspotRequiredCases)) {
+        foreach ($mName in $case.metrics.Keys) {
+            if (Get-CellanMetricUnit -Name $mName) {
+                'blindspot_' + $case.name + '.' + $mName
+            }
+        }
+    }
+}
+
+function Get-CellanExtendedMetricNames {
+    @(
+        'autofilter_50k_x6.unique_values_ms',
+        'autofilter_50k_x6.filter_apply_ms',
+        'autofilter_50k_x6.cascading_choices_ms',
+        'find_replace_50k_x6.search_hits_ms',
+        'find_replace_50k_x6.replace_all_ms',
+        'csv_roundtrip_50k_x8.export_ms',
+        'csv_roundtrip_50k_x8.decode_parse_ms',
+        'print_paginate_20k_x8.paginate_ms',
+        'print_paginate_20k_x8.first_10_pages_ops_ms',
+        'pdf_export_2k_x6.export_pdf_ms',
+        'autofit_measure_100k.measure_ms',
+        'app_real_single_edit_30frames.total_ms',
+        'app_real_single_edit_30frames.avg_frame_ms',
+        'app_real_single_edit_30frames.frame_p95_ms',
+        'app_real_single_edit_30frames.tess_total_ms',
+        'app_chart_scroll_real_50frames.total_ms',
+        'app_chart_scroll_real_50frames.frame_p95_ms',
+        'app_chart_scroll_real_50frames.tess_total_ms',
+        'app_autofit_cols_50k.autofit_cols_ms'
+    )
+}
+
 function Read-CellanCalibrations([string]$Path) {
     $cfg = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     if ($cfg.schema_version -ne 1 -or $cfg.rules -isnot [array]) { throw 'Invalid performance calibration file' }
     if (!$cfg.rules.Count) { return }
-    $known = @(Get-CellanRequiredMetricNames)
+    $known = @(Get-CellanRequiredMetricNames) + @(Get-CellanBlindspotMetricNames) + @(Get-CellanExtendedMetricNames)
     $seen = @{}
     foreach ($rule in $cfg.rules) {
         if ($rule.environment -cnotmatch '^[0-9a-f]{64}$' -or $rule.commit -cnotmatch '^[0-9a-f]{40}$' -or
@@ -454,15 +510,20 @@ function Read-CellanCalibrations([string]$Path) {
     }
 }
 
+# Uncalibrated metrics whose regression exceeds this in every confirmation run are SEVERE (manual review, not NO-GO).
+function Get-CellanSeverePercent { 50 }
+
 function Compare-CellanPerformance {
     param($Metrics, $Environment, $Reference, [object[]]$Runs, [string[]]$Calibrated = @())
     $same = $null -ne $Reference -and $Reference.environment.id -ceq $Environment.id
+    $severe = Get-CellanSeverePercent
     foreach ($property in $Metrics.PSObject.Properties) {
         $name = $property.Name
         $current = [double]$property.Value
         $unit = Get-CellanMetricUnit ($name.Split('.')[-1])
         if (!$unit) { throw "Unknown performance unit for $name" }
         $limit = if ($unit -eq 'mb') { 15 } else { 10 }
+        $floor = Get-CellanPerformanceFloor $unit
         $before = $null
         $change = $null
         $state = 'NO_BASELINE'
@@ -475,20 +536,20 @@ function Compare-CellanPerformance {
             }
             $before = [double]$value
             if (!$same) { $state = 'ENVIRONMENT' }
-            elseif ($before -le 0 -or ($name -like '*.rss_delta_mb' -and $current -le 0)) { $state = 'NONPOSITIVE' }
-            elseif ($unit -eq 'ms' -and $before -lt 1) { $state = 'SMALL' }
+            elseif ($unit -eq 'mb' -and ($before -le 0 -or ($name -like '*.rss_delta_mb' -and $current -le 0))) { $state = 'NONPOSITIVE' }
             else {
-                $pct = 100 * ($current - $before) / $before
-                $change = [math]::Round($pct, 3)
+                # Time metrics use max(base * 1.10, base + 1 ms), so sub-millisecond and zero baselines stay bounded.
+                if ($before -gt 0) { $change = [math]::Round(100 * ($current - $before) / $before, 3) }
                 $state = 'OK'
-                # Use a strict decimal comparison on every trial, including 1.20 -> 1.32 ms.
-                $over = @($Runs | Where-Object { Test-CellanPerformanceLimit $_.metrics.$name $before $limit })
-                if (Test-CellanPerformanceLimit $current $before $limit) {
-                    $state = 'WARN'
-                    if ($name -cin $Calibrated) {
-                        if ($Runs.Count -eq 1) { $state = 'RECHECK' }
-                        elseif ($over.Count -eq 3) { $state = 'FAIL' }
-                    }
+                # Use a strict decimal comparison on every trial, including 12.0 -> 13.2 ms.
+                $over = @($Runs | Where-Object { Test-CellanPerformanceRegression $_.metrics.$name $before $limit $floor })
+                if (Test-CellanPerformanceRegression $current $before $limit $floor) {
+                    if ($Runs.Count -eq 1) { $state = 'RECHECK' }
+                    elseif ($name -cin $Calibrated -and $over.Count -eq 3) { $state = 'FAIL' }
+                    elseif ($name -cnotin $Calibrated -and $before -gt 0 -and
+                            @($Runs | Where-Object { Test-CellanPerformanceRegression $_.metrics.$name $before $severe $floor }).Count -eq 3) {
+                        $state = 'SEVERE'
+                    } else { $state = 'WARN' }
                 } elseif ($over.Count) {
                     $state = 'TRANSIENT'
                 }
@@ -496,7 +557,7 @@ function Compare-CellanPerformance {
         }
         [pscustomobject]@{
             metric=$name; unit=$unit; baseline=$before; current=$current; change_pct=$change
-            limit_pct=$limit; state=$state
+            limit_pct=$limit; floor=$floor; state=$state
         }
     }
 }
@@ -518,16 +579,19 @@ function New-CellanPerformanceReport {
             }
         }
         $rows = @(Compare-CellanPerformance $metrics $Environment $source $Runs $enabled)
-        $warnings = @($rows | Where-Object state -in @('WARN','RECHECK','FAIL')).Count
+        $warnings = @($rows | Where-Object state -in @('WARN','RECHECK','FAIL','SEVERE')).Count
+        $severeRows = @($rows | Where-Object state -eq 'SEVERE').Count
         $transient = @($rows | Where-Object state -eq 'TRANSIENT').Count
         $incomplete = @($rows | Where-Object state -in @('NO_BASELINE','ENVIRONMENT')).Count
+        # Any same-environment outlier of a single sample is measured twice more before it is reported.
         if ($rows.state -contains 'RECHECK') { $confirm = $true }
         if ($rows.state -contains 'FAIL') { $verdict = 'NO-GO' }
         if ($verdict -eq 'GO' -and ($warnings -or $transient -or $incomplete -or $Dirty)) { $verdict = 'GO_WITH_WARNINGS' }
         $comparisons[$kind] = [ordered]@{
             bundled_fallback=($null -ne $source -and $null -ne $source.PSObject.Properties['bundled_fallback'])
-            commit=$id; compared=@($rows | Where-Object { $null -ne $_.change_pct }).Count
-            warnings=$warnings; transient=$transient; unverified=$incomplete; rows=$rows
+            carried_pointer=[string](Get-CellanOptionalValue $source 'carried_for')
+            commit=$id; compared=@($rows | Where-Object { $_.state -in @('OK','WARN','RECHECK','FAIL','SEVERE','TRANSIENT') }).Count
+            warnings=$warnings; severe=$severeRows; transient=$transient; unverified=$incomplete; rows=$rows
         }
     }
     [pscustomobject][ordered]@{
@@ -535,6 +599,74 @@ function New-CellanPerformanceReport {
         environment=$Environment; verdict=$verdict; needs_confirmation=$confirm
         metrics=$metrics; comparisons=$comparisons; runs=$Runs
     }
+}
+
+# Parts of a sample whose metrics must be measured again to confirm the first-run outliers.
+function Get-CellanMetricPart([string]$Name) {
+    if ($Name -clike 'shared.*') { return 'shared' }
+    if ($Name -clike 'blindspot_*') { return 'blindspot' }
+    return 'wave'
+}
+
+function Get-CellanRecheckParts($Report) {
+    $parts = @()
+    foreach ($kind in 'fixed','stable') {
+        foreach ($row in @($Report.comparisons[$kind].rows | Where-Object state -eq 'RECHECK')) {
+            $part = Get-CellanMetricPart $row.metric
+            if ($part -cnotin $parts) { $parts += $part }
+        }
+    }
+    @('wave','shared','blindspot' | Where-Object { $_ -cin $parts })
+}
+
+# Adds the ms/MiB measurements of the anti-blind-spot cases to the relative comparison.
+function Add-CellanBlindspotMetrics([Collections.IDictionary]$Metrics, $Blindspot) {
+    foreach ($case in @($Blindspot.cases)) {
+        foreach ($field in $case.metrics.PSObject.Properties) {
+            if (!(Get-CellanMetricUnit -Name $field.Name)) { continue }
+            $value = $field.Value
+            if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or $value -lt 0 -or
+                [double]::IsNaN($value) -or [double]::IsInfinity($value)) { throw "Invalid blindspot metric $($case.case).$($field.Name)" }
+            $Metrics.Add(('blindspot_' + $case.case + '.' + $field.Name), [double]$value)
+        }
+    }
+}
+
+# Explains why relative comparisons are void. Reference environments lack the flag list, so an id
+# mismatch with identical visible fields is attributed to build flags.
+function Get-CellanEnvironmentAlert($Current, $Fixed, $Stable) {
+    $items = @()
+    foreach ($pair in @(@('fixed', $Fixed), @('stable', $Stable))) {
+        $ref = $pair[1]
+        if ($null -eq $ref -or (Get-CellanOptionalValue $ref 'legacy_wave_only')) { continue }
+        $env = Get-CellanOptionalValue $ref 'environment'
+        if ($null -eq $env -or [string](Get-CellanOptionalValue $env 'id') -ceq [string]$Current.id) { continue }
+        $diff = @()
+        foreach ($field in 'cpu','processors','ram_gib','os','rustc','build') {
+            $before = [string](Get-CellanOptionalValue $env $field)
+            $now = [string](Get-CellanOptionalValue $Current $field)
+            if ($before -cne $now) { $diff += [pscustomobject][ordered]@{ field=$field; reference=$before; current=$now } }
+        }
+        if (!$diff.Count) { $diff += [pscustomobject][ordered]@{ field='build_flags'; reference='(hash)'; current='(hash)' } }
+        $items += [pscustomobject][ordered]@{ kind=$pair[0]; commit=[string]$ref.commit; differences=$diff }
+    }
+    if (!$items.Count) { return $null }
+    [pscustomobject][ordered]@{
+        references = $items
+        action = 'Relative comparisons are ENVIRONMENT only. Re-anchor docs/performance-fixed.json on this quiet machine (three clean runs of the published fixed commit, independent review) and recalibrate docs/performance-calibration.json for the new environment id.'
+    }
+}
+
+function Write-CellanEnvironmentAlert($Alert) {
+    Write-Host ''
+    Write-Host '================ PERFORMANCE ENVIRONMENT CHANGED ================' -ForegroundColor Yellow
+    foreach ($item in $Alert.references) {
+        Write-Host ("{0} reference {1}:" -f $item.kind, $item.commit) -ForegroundColor Yellow
+        foreach ($d in $item.differences) { Write-Host ("  {0}: '{1}' -> '{2}'" -f $d.field, $d.reference, $d.current) -ForegroundColor Yellow }
+    }
+    Write-Host $Alert.action -ForegroundColor Yellow
+    Write-Host '==================================================================' -ForegroundColor Yellow
+    Write-Host ''
 }
 
 function Format-CellanDelta($Row) {
@@ -545,6 +677,7 @@ function Format-CellanDelta($Row) {
         'SMALL' { return "$number（小于 1 ms）" }
         'NONPOSITIVE' { return "$number（无有效比率）" }
     }
+    if ($null -eq $Row.change_pct) { return ('{0}（基准为 0，上限 {1} {2}）{3}' -f $number, $Row.floor, $Row.unit, $Row.state) }
     return ('{0} ({1:+0.0##;-0.0##;0.0}%) {2}' -f $number, $Row.change_pct, $Row.state)
 }
 
@@ -554,7 +687,13 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
     $fixed = $Report.comparisons.fixed
     $stable = $Report.comparisons.stable
     $tree = if ($Report.dirty) { '有未提交修改，仅供诊断' } else { '工作树干净' }
-    $stableLabel = if ($stable.bundled_fallback) { '内置 v2.5 参考（无本机发版记录）' } else { '上一稳定版' }
+    $stableLabel = if ($stable.bundled_fallback) { '内置稳定版参考（无本机发版记录）' }
+        elseif ($stable.carried_pointer) { "上一有成绩单的稳定版（$($stable.carried_pointer.Substring(0, 8)) 未过准入，沿用指针）" }
+        else { '上一稳定版' }
+    $severeRows = @(
+        foreach ($row in @($fixed.rows | Where-Object state -eq 'SEVERE')) { [pscustomobject]@{ source='固定'; row=$row } }
+        foreach ($row in @($stable.rows | Where-Object state -eq 'SEVERE')) { [pscustomobject]@{ source='稳定'; row=$row } }
+    )
     $highlights = [ordered]@{
         'xlsx_open_save_delta_200k_x10.load_ms' = '打开 20 万行 × 10 列 XLSX'
         'xlsx_open_save_delta_200k_x10.delta_save_ms' = '增量保存同一工作簿'
@@ -583,8 +722,26 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
         "| 固定 | $($fixed.commit) | $($fixed.compared) | $($fixed.warnings) | $($fixed.transient) | $($fixed.rows.Count - $fixed.compared - $fixed.unverified) | $($fixed.unverified) |"
         "| $stableLabel | $($stable.commit) | $($stable.compared) | $($stable.warnings) | $($stable.transient) | $($stable.rows.Count - $stable.compared - $stable.unverified) | $($stable.unverified) |"
         ''
-        "共运行 $($Report.runs.Count) 轮。耗时增长超过 10% 或内存增长超过 15% 时预警。TRANSIENT 表示单轮超限，中位数正常。缺样、环境差异、无效比率和低于 1 ms 的耗时基线单列。只有已校准的同环境指标连续三轮超限才按相对退化阻断。"
+        "共运行 $($Report.runs.Count) 轮。耗时超过 max(基准 × 1.10, 基准 + 1 ms) 或内存增长超过 15% 时预警；首轮任一同环境超限项都会再测两轮取中位数。TRANSIENT 表示单轮超限，中位数正常。SEVERE 表示未校准指标三轮均退化超过 50%，须人工复核。缺样、环境差异和无效内存比率单列。只有已校准的同环境指标连续三轮超限才按相对退化阻断。"
+        if ($severeRows.Count) {
+            ''
+            '## 需人工复核的大幅退化'
+            ''
+            '| 基准来源 | 指标 | 基准 | 当前 | 变化 |'
+            '| --- | --- | ---: | ---: | ---: |'
+            foreach ($entry in $severeRows) { "| $($entry.source) | $($entry.row.metric) | $($entry.row.baseline) | $($entry.row.current) | $($entry.row.change_pct)% |" }
+        }
         ''
+        if ($Report.PSObject.Properties['environment_alert'] -and $Report.environment_alert) {
+            '## 环境变更提醒'
+            ''
+            foreach ($item in $Report.environment_alert.references) {
+                foreach ($d in $item.differences) { "- $($item.kind) $($item.commit)：$($d.field) '$($d.reference)' → '$($d.current)'" }
+            }
+            ''
+            '相对比较全部为“环境不可比”。请在安静的本机重锚固定基准并重新校准，见 docs/performance-governance.md。'
+            ''
+        }
         '## 重点操作'
         ''
         "| 操作 | 当前 ms | 固定基准与变化 | $($stableLabel)与变化 |"
@@ -604,7 +761,8 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
         '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
         foreach ($run in $Report.runs) {
             $m = $run.shared
-            "| $($run.index) | $($m.join_peak_ms) | $($m.pairs) | $($m.frames) | $($m.gt50) | $($m.frame_peak_ms) | $($m.frame_p95_ms) | $($m.converge_p95_ms) | $($m.rss_peak_mb) |"
+            $label = if ($run.PSObject.Properties['carried'] -and @($run.carried) -contains 'shared') { "$($run.index)（沿用第 1 轮）" } else { $run.index }
+            "| $label | $($m.join_peak_ms) | $($m.pairs) | $($m.frames) | $($m.gt50) | $($m.frame_peak_ms) | $($m.frame_p95_ms) | $($m.converge_p95_ms) | $($m.rss_peak_mb) |"
         }
         if ($Report.runs.Count -gt 0 -and $Report.runs[0].PSObject.Properties['blindspot'] -and $null -ne $Report.runs[0].blindspot) {
             ''
@@ -616,10 +774,11 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
             '| ---: | --- | --- | --- | --- |'
             foreach ($run in $Report.runs) {
                 if (!$run.PSObject.Properties['blindspot'] -or $null -eq $run.blindspot) { continue }
+                $bsLabel = if ($run.PSObject.Properties['carried'] -and @($run.carried) -contains 'blindspot') { "$($run.index)（沿用第 1 轮）" } else { $run.index }
                 foreach ($c in $run.blindspot.cases) {
                     $pairs = @($c.metrics.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
                     $st = if ($c.passed) { 'PASS' } else { 'FAIL' }
-                    "| $($run.index) | $($c.case) | $($c.label) | $st | $pairs |"
+                    "| $bsLabel | $($c.case) | $($c.label) | $st | $pairs |"
                 }
             }
         }

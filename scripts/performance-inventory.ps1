@@ -17,6 +17,18 @@ function Test-CellanPerformanceLimit([double]$Value, [double]$Before, [double]$L
     (ConvertTo-CellanDecimal $Value) * 100 -gt (ConvertTo-CellanDecimal $Before) * (100 + (ConvertTo-CellanDecimal $Limit))
 }
 
+# Joint regression threshold: current > max(before * (1 + limit%), before + floor).
+# The absolute floor keeps sub-millisecond and zero baselines bounded without flagging timer jitter.
+function Get-CellanPerformanceFloor([string]$Unit) {
+    if ($Unit -eq 'ms') { return 1.0 }
+    return 0.0
+}
+
+function Test-CellanPerformanceRegression([double]$Value, [double]$Before, [double]$Limit, [double]$Floor) {
+    if (!(Test-CellanPerformanceLimit $Value $Before $Limit)) { return $false }
+    (ConvertTo-CellanDecimal $Value) -gt ((ConvertTo-CellanDecimal $Before) + (ConvertTo-CellanDecimal $Floor))
+}
+
 function Get-CellanInventoryKeys {
     param($Map, $Label)
     # Live reports contain ordered dictionaries. JSON reports contain note properties.

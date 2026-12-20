@@ -2,6 +2,15 @@ name: CELLAN admission
 
 on:
   workflow_dispatch:
+    inputs:
+      ab_compare:
+        description: 'Run same-runner Base (origin/main) vs HEAD A/B performance comparison'
+        type: boolean
+        default: false
+      base_ref:
+        description: 'Base git ref for A/B comparison'
+        type: string
+        default: 'origin/main'
 
 permissions:
   contents: read
@@ -40,3 +49,6 @@ jobs:
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Verify the selected candidate branch against main
         run: ./scripts/verify-main.ps1
+      - name: Optional same-runner Base vs HEAD A/B performance comparison
+        if: ${{ inputs.ab_compare == true }}
+        run: ./scripts/test-performance-ab.ps1 -BaseRef "${{ inputs.base_ref }}" -HeadRef HEAD
