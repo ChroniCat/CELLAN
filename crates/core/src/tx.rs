@@ -4583,14 +4583,7 @@ impl WorkbookTx {
                         crate::structural::insert_rows_at_positions(wb, sheet_idx, &positions, inherit_borders);
                     }
                     Axis::Col => {
-                        for &at in positions.iter().rev() {
-                            crate::structural::apply_axis_edit(
-                                wb,
-                                sheet_idx,
-                                &Structural::InsertCols { at, n: 1 },
-                                inherit_borders,
-                            );
-                        }
+                        crate::structural::insert_cols_at_positions(wb, sheet_idx, &positions, inherit_borders);
                     }
                 }
                 wb.dirty = true;

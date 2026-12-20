@@ -369,6 +369,60 @@ impl Table {
         }
     }
 
+    /// Single-pass equivalent of applying `remap_columns` once per single-column insertion
+    /// in right-to-left order. Each `None` in `order` receives the exact name and ID it would
+    /// have received when inserted from right to left.
+    pub(crate) fn remap_columns_multi_insert(&mut self, order: &[Option<usize>]) {
+        self.remap_filter_columns(order);
+        let old_ids = self.stable_column_ids();
+        let mut used_names: std::collections::HashSet<String> =
+            self.columns.iter().cloned().collect();
+        let mut used_ids: std::collections::HashSet<u32> = old_ids.iter().copied().collect();
+        let old_len = self.columns.len();
+        let mut names = vec![String::new(); order.len()];
+        let mut ids = vec![0u32; order.len()];
+        for (slot, old) in order.iter().enumerate() {
+            if let Some(i) = *old {
+                names[slot] = self.columns[i].clone();
+                ids[slot] = old_ids[i];
+            }
+        }
+        let mut inserted_so_far = 0usize;
+        let mut next_id = 1u32;
+        for (slot, old) in order.iter().enumerate().rev() {
+            if old.is_some() {
+                continue;
+            }
+            let mut next_name = old_len + inserted_so_far + 1;
+            let name = loop {
+                let cand = format!("列{next_name}");
+                next_name += 1;
+                if used_names.insert(cand.clone()) {
+                    break cand;
+                }
+            };
+            while !used_ids.insert(next_id) {
+                next_id += 1;
+            }
+            names[slot] = name;
+            ids[slot] = next_id;
+            next_id += 1;
+            inserted_so_far += 1;
+        }
+        if self.totals_row || !self.totals_fns.is_empty() {
+            self.totals_fns = order.iter().map(|old| match old {
+                Some(i) => self.effective_totals_function(*i).to_owned(),
+                None => "none".into(),
+            }).collect();
+        }
+        self.columns = names;
+        self.column_ids = ids;
+        if !self.calculated_columns.is_empty() {
+            let kept: std::collections::HashSet<&str> = self.columns.iter().map(String::as_str).collect();
+            self.calculated_columns.retain(|name, _| kept.contains(name.as_str()));
+        }
+    }
+
     /// Legacy tables can omit trailing functions. Resolve those defaults
     /// before changing column positions or emitting the OOXML attributes.
     fn effective_totals_function(&self, index: usize) -> &str {

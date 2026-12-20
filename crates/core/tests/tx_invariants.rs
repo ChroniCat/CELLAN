@@ -2302,6 +2302,220 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
     }
 }
 
+/// F07: a multi-position column insert moves everything once. It must equal inserting
+/// one column per position from right to left, including inherited borders, table
+/// column names/IDs, the style table, undo and redo.
+#[test]
+fn multi_position_column_insert_matches_one_by_one_insertion() {
+    let edge = sheetcore::style::Border { style: 5, color: [1, 80, 96] };
+    let position_sets: [&[u32]; 5] = [
+        &[1, 3, 5, 9],
+        &[2, 2, 2, 7, 7],
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &[0, 1, 1, 4, 11],
+        &[2, 13, 14, 40],
+    ];
+    for seed in [0x51u64, 0x7ACE] {
+        for positions in position_sets {
+            let label = format!("seed={seed:#x} positions={positions:?}");
+            let mut base = build_rich_workbook(seed).wb;
+            // Bordered cells and a bordered column around the insertion points.
+            let full = base.styles.intern(CellStyle { border: [edge; 4], ..CellStyle::default() });
+            let mut half = CellStyle::default();
+            half.border[2] = edge;
+            let half = base.styles.intern(half);
+            for r in 0..8 {
+                for c in 0..14 {
+                    if (r + c) % 3 != 0 {
+                        base.sheets[0].set_style(r, c, full);
+                    }
+                }
+            }
+            base.sheets[0].set_col_style_range(3, 4, half);
+            sheetcore::formula::recalc_all_force(&mut base);
+            let before = BusinessState::capture(&base);
+            let before_styles = capture_raw_styles(&base);
+
+            let mut seq = base.clone();
+            for &at in positions.iter().rev() {
+                let op = Structural::InsertCols { at, n: 1 };
+                WorkbookTx::execute(&mut seq, TxIntent::from_structural_with_inserted_borders(0, &op), (0, 0, 0))
+                    .unwrap_or_else(|e| panic!("{label}: sequential insert at {at}: {e:?}"));
+            }
+
+            let mut multi = base.clone();
+            let mut undo = UndoStack::new();
+            let intent = TxIntent::from_multi_insert_with_inserted_borders(0, Axis::Col, positions.to_vec());
+            undo.push_tx(WorkbookTx::execute(&mut multi, intent, (0, 0, 0)).expect("multi insert"));
+
+            let trace = Trace::new("F07:MultiColumnInsert", seed);
+            let expected = BusinessState::capture(&seq);
+            assert_business_state_eq(&expected, &BusinessState::capture(&multi), &trace, 0, &label);
+            assert_eq!(capture_raw_styles(&seq), capture_raw_styles(&multi), "{label}: style ids");
+            assert_eq!(seq.styles.len(), multi.styles.len(), "{label}: style table");
+
+            undo.undo_workbook(&mut multi, allow_all).expect("undo");
+            assert_business_state_eq(&before, &BusinessState::capture(&multi), &trace, 1, &label);
+            assert_eq!(before_styles, capture_raw_styles(&multi), "{label}: undo style ids");
+            undo.redo_workbook(&mut multi, allow_all).expect("redo");
+            assert_business_state_eq(&expected, &BusinessState::capture(&multi), &trace, 2, &label);
+        }
+    }
+}
+
+/// F07 edge cases:
+/// - Ordinary worksheet AutoFilter whose shifted range coincides with a table's old range;
+/// - Table with colliding generated column names, sparse column IDs, totals_row & active filter;
+/// - Right-edge boundary `last + positions.len() == MAX_COLS` with bordered row defaults;
+/// - Large interleaved column insert (4,000 positions) in one pass.
+#[test]
+fn multi_position_column_insert_edge_cases_and_scale() {
+    let edge = sheetcore::style::Border { style: 4, color: [10, 20, 30] };
+
+    // 1. Ordinary AutoFilter shifted onto unshifted Table range must NOT be stolen into Table.
+    {
+        let mut base = Workbook::new_blank();
+        base.sheets[0].set(0, 1, Cell { value: Value::text("K"), formula: None });
+        base.sheets[0].set(1, 1, Cell { value: Value::Number(1.0), formula: None });
+        base.sheets[0].set(0, 2, Cell { value: Value::text("V"), formula: None });
+        base.sheets[0].set(1, 2, Cell { value: Value::Number(2.0), formula: None });
+        let mut af = sheetcore::sort_filter::Filter::new(0, 1, 5, 2);
+        af.allows.insert(1, ["1".to_string()].into_iter().collect());
+        base.sheets[0].filter = Some(af);
+        base.sheets[0].tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 3, 5, 4),
+            columns: vec!["A".into(), "B".into()],
+            column_ids: vec![1, 3],
+            header_row: true,
+            totals_row: true,
+            totals_fns: vec!["none".into(), "sum".into()],
+            ..Default::default()
+        });
+        let positions = vec![0, 0];
+        let mut seq = base.clone();
+        for &at in positions.iter().rev() {
+            WorkbookTx::execute(
+                &mut seq,
+                TxIntent::from_structural_with_inserted_borders(0, &Structural::InsertCols { at, n: 1 }),
+                (0, 0, 0),
+            )
+            .unwrap();
+        }
+        let mut multi = base.clone();
+        WorkbookTx::execute(
+            &mut multi,
+            TxIntent::from_multi_insert_with_inserted_borders(0, Axis::Col, positions),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let trace = Trace::new("F07:OrdinaryFilterTable", 1);
+        assert_business_state_eq(&BusinessState::capture(&seq), &BusinessState::capture(&multi), &trace, 0, "filter-table");
+        assert_eq!(multi.sheets[0].filter.as_ref().map(|f| f.range), Some((0, 3, 5, 4)));
+        assert_eq!(multi.sheets[0].tables[0].range, (0, 5, 5, 6));
+        assert!(multi.sheets[0].tables[0].filter.is_none());
+    }
+
+    // 2. Table with colliding names ("列4", "列5"), sparse IDs ([1, 3, 6]), active filter & duplicate inserts.
+    {
+        let mut base = Workbook::new_blank();
+        let mut tf = sheetcore::sort_filter::Filter::new(0, 2, 4, 4);
+        tf.allows.insert(4, ["x".to_string()].into_iter().collect());
+        base.sheets[0].tables.push(Table {
+            name: "Sales".into(),
+            display: "Sales".into(),
+            range: (0, 2, 4, 4),
+            columns: vec!["列4".into(), "列5".into(), "Amt".into()],
+            column_ids: vec![1, 3, 6],
+            header_row: true,
+            totals_row: true,
+            totals_fns: Vec::new(),
+            filter: Some(Box::new(tf)),
+            ..Default::default()
+        });
+        let positions = vec![1, 2, 3, 3, 4, 5];
+        let mut seq = base.clone();
+        for &at in positions.iter().rev() {
+            WorkbookTx::execute(
+                &mut seq,
+                TxIntent::from_structural_with_inserted_borders(0, &Structural::InsertCols { at, n: 1 }),
+                (0, 0, 0),
+            )
+            .unwrap();
+        }
+        let mut multi = base.clone();
+        WorkbookTx::execute(
+            &mut multi,
+            TxIntent::from_multi_insert_with_inserted_borders(0, Axis::Col, positions),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let trace = Trace::new("F07:TableCollidingNames", 2);
+        assert_business_state_eq(&BusinessState::capture(&seq), &BusinessState::capture(&multi), &trace, 0, "table-names");
+        assert_eq!(seq.sheets[0].tables[0].columns, multi.sheets[0].tables[0].columns);
+        assert_eq!(seq.sheets[0].tables[0].column_ids, multi.sheets[0].tables[0].column_ids);
+        assert_eq!(seq.sheets[0].tables[0].totals_fns, multi.sheets[0].tables[0].totals_fns);
+    }
+
+    // 3. Right-edge boundary `last + positions.len() == MAX_COLS` with bordered row_styles.
+    for positions in [vec![100, 16_382], vec![16_380, 16_381, 16_381]] {
+        let mut base = Workbook::new_blank();
+        let bordered = base.styles.intern(CellStyle { border: [edge; 4], ..CellStyle::default() });
+        base.sheets[0].set_row_style(2, bordered);
+        base.sheets[0].set(0, 5, Cell { value: Value::Number(42.0), formula: None });
+        base.sheets[0].set(1, 5, Cell { value: Value::Empty, formula: Some("=SUM(A1:XFD1)".into()) });
+        let mut seq = base.clone();
+        for &at in positions.iter().rev() {
+            WorkbookTx::execute(
+                &mut seq,
+                TxIntent::from_structural_with_inserted_borders(0, &Structural::InsertCols { at, n: 1 }),
+                (0, 0, 0),
+            )
+            .unwrap();
+        }
+        let mut multi = base.clone();
+        WorkbookTx::execute(
+            &mut multi,
+            TxIntent::from_multi_insert_with_inserted_borders(0, Axis::Col, positions.clone()),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let trace = Trace::new("F07:RightEdge", 3);
+        let label = format!("edge positions={positions:?}");
+        assert_business_state_eq(&BusinessState::capture(&seq), &BusinessState::capture(&multi), &trace, 0, &label);
+        assert_eq!(capture_raw_styles(&seq), capture_raw_styles(&multi), "{label}: style ids");
+    }
+
+    // 4. Large interleaved column insert (4,000 positions) executes in one pass with exact results.
+    {
+        let mut wb = Workbook::new_blank();
+        let bordered = wb.styles.intern(CellStyle { border: [edge; 4], ..CellStyle::default() });
+        for c in 0..4_001u32 {
+            wb.sheets[0].set(0, c, Cell { value: Value::Number(c as f64), formula: None });
+        }
+        wb.sheets[0].set_style(0, 1, bordered);
+        wb.sheets[0].set_style(0, 2, bordered);
+        wb.sheets[0].set(1, 0, Cell { value: Value::Empty, formula: Some("=SUM(A1:E1)".into()) });
+        let positions: Vec<u32> = (1..=4_000).collect();
+        WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_multi_insert_with_inserted_borders(0, Axis::Col, positions),
+            (0, 0, 0),
+        )
+        .expect("4000 interleaved column inserts");
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(0.0));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Empty);
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(1.0));
+        assert_eq!(wb.sheets[0].value(0, 8_000), Value::Number(4_000.0));
+        // A1:E1 (cols 0..=4) maps to cols 0..=8 (A1:I1).
+        assert_eq!(wb.sheets[0].formula_of(1, 0), Some("=SUM(A1:I1)"));
+        // Border continued between original col 1 (now col 2) and original col 2 (now col 4) at col 3.
+        assert_eq!(wb.styles.get(wb.sheets[0].style_of(0, 3)).border[2], edge);
+        assert_eq!(wb.styles.get(wb.sheets[0].style_of(0, 3)).border[3], edge);
+    }
+}
+
 /// Positional OOXML column metadata must travel with the business column.
 fn column_bindings(t: &Table) -> BTreeMap<String, (u32, String)> {
     let mut bindings = BTreeMap::new();
