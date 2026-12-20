@@ -4787,6 +4787,12 @@ pub fn sheet_tab(
 /// 本帧是否画过 ui_kit 模态对话框。命令层用它判断「模态对话框是否占着键盘」，
 /// 不用逐个枚举 50 个对话框字段——只要对话框还开着，`Dlg::show` 每帧都会打标。
 const DIALOG_SHOWN: &str = "ui_kit_dialog_shown";
+const DIALOG_BLOCKING_PASS: &str = "ui_kit_dialog_blocking_pass";
+
+fn dialog_blocking_pass_mark() -> egui::Id {
+    egui::Id::new(DIALOG_BLOCKING_PASS)
+}
+
 const DIALOG_BLOCKING: &str = "ui_kit_dialog_blocking";
 
 fn dialog_mark() -> egui::Id {
@@ -5024,10 +5030,16 @@ impl Dlg {
             node.set_role(egui::accesskit::Role::Dialog);
             node.set_label(title);
         });
+        let stacked_modal = self.block_background
+            && ctx.data(|d| {
+                d.get_temp::<(u64, egui::Id)>(dialog_blocking_pass_mark())
+                    .is_some_and(|(p, prev_id)| p == pass && prev_id != id)
+            });
         ctx.data_mut(|d| {
             d.insert_temp(dialog_mark(), true);
             if self.block_background {
                 d.insert_temp(dialog_blocking_mark(), true);
+                d.insert_temp(dialog_blocking_pass_mark(), (pass, id));
             }
         });
         let screen = ctx.screen_rect();
@@ -5071,11 +5083,30 @@ impl Dlg {
         });
         let pal = crate::theme::palette();
         let enter = if self.fade_in { anim_enter(ctx, id) } else { 1.0 };
-        // 模态遮挡：半透明深灰蓝遮罩压暗底层密集网格线，让弹窗干净浮出，并吞掉背景点击
+        // 模态遮挡：半透明深灰蓝遮罩压暗底层密集网格线，让弹窗干净浮出，并吞掉背景点击；
+        // 当子模态弹窗叠在父模态弹窗（如打印预览 → 页面设置）上方时，遮罩与子弹窗统一置于 Foreground 顶层，
+        // 并在子弹窗绘制完毕后按「遮罩 → 子弹窗」顺序一起置顶，确保本帧内子弹窗控件交互不被遮罩抢占，
+        // 同时点击父弹窗外缘绝不抬升父弹窗（下拉框与右键菜单仍在 Tooltip 层之上）。
+        let mut stacked_scrim_layer: Option<egui::LayerId> = None;
         if self.block_background {
-            let scrim = lerp_color(Color32::TRANSPARENT, pal.dialog_scrim, enter);
-            egui::Area::new(id.with("block"))
-                .order(egui::Order::Middle)
+            let base_scrim = lerp_color(Color32::TRANSPARENT, pal.dialog_scrim, enter);
+            let scrim = if stacked_modal && base_scrim.a() > 0 {
+                Color32::from_rgba_premultiplied(
+                    (f32::from(base_scrim.r()) * 0.65).round() as u8,
+                    (f32::from(base_scrim.g()) * 0.65).round() as u8,
+                    (f32::from(base_scrim.b()) * 0.65).round() as u8,
+                    (f32::from(base_scrim.a()) * 0.65).round() as u8,
+                )
+            } else {
+                base_scrim
+            };
+            let scrim_order = if stacked_modal {
+                egui::Order::Foreground
+            } else {
+                egui::Order::Middle
+            };
+            let scrim_out = egui::Area::new(id.with("block"))
+                .order(scrim_order)
                 .fixed_pos(screen.min)
                 .fade_in(false)
                 .show(ctx, |ui| {
@@ -5087,6 +5118,9 @@ impl Dlg {
                     let resp = ui.interact(r, id.with("blocki"), drag_only_sense());
                     let _ = resp;
                 });
+            if stacked_modal {
+                stacked_scrim_layer = Some(scrim_out.response.layer_id);
+            }
         }
         let max_area_h = (screen.height() - 24.0).max(420.0);
         let area_h = if h > 0.0 {
@@ -5294,6 +5328,10 @@ impl Dlg {
                 }
                 (fr.inner, esc_close)
             });
+        if let Some(scrim_layer) = stacked_scrim_layer {
+            ctx.move_to_top(scrim_layer);
+            ctx.move_to_top(out.response.layer_id);
+        }
         let esc_close = out.inner.1;
         if !self.block_background {
             let rect = out.response.rect;

@@ -1196,6 +1196,52 @@ pub(crate) struct PageSetupPaginationCache {
     pub(crate) layout: Arc<sheetcore::print::Layout>,
 }
 
+/// 页面设置「工作表」页签的表格交互式区域拾取目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageSetupPickTarget {
+    PrintArea,
+    TitleRows,
+    TitleCols,
+}
+
+/// 页面设置折起拾取模式状态（类似 WPS/Excel RefEdit 浮条）。
+#[derive(Clone, Debug)]
+pub(crate) struct PageSetupPickState {
+    pub(crate) target: PageSetupPickTarget,
+    pub(crate) orig_sel: (u32, u32),
+    pub(crate) orig_sel_end: (u32, u32),
+    pub(crate) pick_time: f64,
+    pub(crate) saw_grid_press: bool,
+    pub(crate) last_sel: (u32, u32),
+    pub(crate) last_sel_end: (u32, u32),
+    pub(crate) return_tab: u8,
+}
+
+/// 页面设置对话框内部编辑态（范围文本草稿、页边距单位、页眉页脚三区草稿、分页符输入与区域拾取）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageSetupUiState {
+    pub(crate) synced: bool,
+    pub(crate) print_area_text: String,
+    pub(crate) title_rows_text: String,
+    pub(crate) title_cols_text: String,
+    pub(crate) print_area_err: Option<String>,
+    pub(crate) title_rows_err: Option<String>,
+    pub(crate) title_cols_err: Option<String>,
+    pub(crate) margin_unit_cm: bool,
+    pub(crate) hf_slot: u8,
+    pub(crate) hf_active_zone: u8,
+    pub(crate) hf_header: [String; 3],
+    pub(crate) hf_footer: [String; 3],
+    pub(crate) hf_first_header: [String; 3],
+    pub(crate) hf_first_footer: [String; 3],
+    pub(crate) hf_even_header: [String; 3],
+    pub(crate) hf_even_footer: [String; 3],
+    pub(crate) add_row_break: u32,
+    pub(crate) add_col_break_text: String,
+    pub(crate) output_expanded: bool,
+    pub(crate) picking: Option<PageSetupPickState>,
+}
+
 /// 8b. 页面设置与打印预览对话框状态（含分页缓存，消除打开期间每帧重复 `paginate()`）。
 pub(crate) struct PageSetupDialogState {
     pub(crate) page_setup_open: bool,
@@ -1212,6 +1258,7 @@ pub(crate) struct PageSetupDialogState {
     pub(crate) preview_zoom: f32,
     pub(crate) hf_dlg: bool,
     pub(crate) pagination_cache: Option<PageSetupPaginationCache>,
+    pub(crate) ui: PageSetupUiState,
     #[cfg(test)]
     pub(crate) pagination_recompute_count: u64,
 }
@@ -1436,6 +1483,7 @@ impl DialogsState {
 
         self.page_setup.page_setup_open = false;
         self.page_setup.pagination_cache = None;
+        self.page_setup.ui = PageSetupUiState::default();
         self.page_setup.hf_dlg = false;
         self.page_setup.print_preview = false;
 
