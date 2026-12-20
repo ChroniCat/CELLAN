@@ -14,6 +14,7 @@ pub(crate) use headers::OutlineMetrics;
 #[cfg(test)]
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
+pub(crate) mod scroll_bounds;
 use headers::GridLines;
 mod gestures;
 mod cells;
@@ -248,7 +249,7 @@ pub(crate) struct HeaderDeselectSnapshot {
 }
 
 const PAGE_GAP: f32 = 26.0;
-const PAGE_PAD: f32 = 18.0;
+pub(crate) const PAGE_PAD: f32 = 18.0;
 
 /// Geometry and clipping shared by all layers of a single grid pane.
 struct GridSurface<'a, 'axis> {
@@ -656,9 +657,8 @@ impl SheetApp {
         let (_, rows) = self.view_axes();
         let view = self.interaction.last_view;
         let view_h = (view.y - HEAD_H).max(1.0);
-        let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
         let mut sy = self.doc.view.scroll.y;
-        let total_h = {
+        let (sh_id, fy, frozen_h, visual_bounds) = {
             let sh = self.wb.sheet(self.sheet_idx);
             self.caches.cf_inputs.activate_sheet_for_doc(
                 sh.identity,
@@ -672,14 +672,64 @@ impl SheetApp {
                 &mut self.caches.cf_cache,
                 &mut self.caches.cf_stats_gen,
             );
-            self.caches.cf_inputs.merges.ensure(sh, self.doc_gen, self.workspace.wb_epoch);
-            let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
-            let merge_r2 = self.caches.cf_inputs.merges.max_row();
-            let sel_r2 = self.sel.0.max(self.sel_end.0);
-            let view_r2 = rows.index_at((sy + view_h).max(0.0));
-            let eff_rows = (used_r2.max(merge_r2).max(sel_r2).max(view_r2) + 32).clamp(80, 1_048_576);
-            rows.pos(eff_rows).max(view_h + 1.0)
+            self.caches
+                .cf_inputs
+                .merges
+                .ensure(sh, self.doc_gen, self.workspace.wb_epoch);
+            let merges_max = (!sh.merges.is_empty()).then(|| {
+                (
+                    self.caches.cf_inputs.merges.max_row(),
+                    self.caches.cf_inputs.merges.max_col(),
+                )
+            });
+            let (fy, _) = structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+            let frozen_h = rows.pos(fy);
+            let vb = scroll_bounds::cached_sheet_visual_bounds(
+                ui.ctx(),
+                self.doc_uid,
+                self.doc_gen,
+                self.workspace.wb_epoch,
+                &self.wb,
+                self.sheet_idx,
+                merges_max,
+            );
+            (sh.identity, fy, frozen_h, vb)
         };
+        self.interaction.wheel_soft_stop.sync_sheet(sh_id);
+        let page_total_h = (self.doc.view.view_mode != 0).then(|| {
+            self.caches
+                .page_geometry
+                .as_ref()
+                .filter(|(k, _, _)| k.0 == sh_id && k.4 == self.doc.view.view_mode)
+                .map(|(_, _, g)| g.total_h + PAGE_PAD)
+        }).flatten();
+        let make_vbounds = |cur_sy: f32| -> scroll_bounds::AxisScrollBounds {
+            if let Some(pg_h) = page_total_h {
+                let body_view = view_h.max(1.0);
+                let content_total = pg_h.max(body_view);
+                let content_max = (content_total - body_view).max(0.0);
+                scroll_bounds::AxisScrollBounds {
+                    body_view,
+                    content_total,
+                    content_max_scroll: content_max,
+                    scrollbar_total: content_total.max(cur_sy + body_view),
+                    hard_max_scroll: content_max,
+                    has_content: true,
+                }
+            } else {
+                scroll_bounds::compute_vertical_scroll_bounds(
+                    &rows,
+                    visual_bounds,
+                    self.sel,
+                    self.sel_end,
+                    view_h,
+                    frozen_h,
+                    cur_sy,
+                )
+            }
+        };
+        let mut sb_res = ScrollbarResult::default();
+        let mut final_bounds = make_vbounds(sy);
         egui::SidePanel::right("grid_vsb")
             .exact_width(SB)
             .frame(egui::Frame::NONE.fill(theme::palette().status_bg))
@@ -707,16 +757,74 @@ impl SheetApp {
                             })
                         });
                     if hover_vsb {
-                        let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
+                        let (ctrl, d, now_secs) =
+                            ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta, ip.time));
                         if !ctrl && d.y.abs() > 0.1 {
-                            sy = (sy - d.y).clamp(0.0, hard_max_y);
+                            let b = make_vbounds(sy);
+                            sy = if page_total_h.is_some() {
+                                (sy - d.y).clamp(0.0, b.hard_max_scroll)
+                            } else {
+                                scroll_bounds::apply_wheel_soft_boundary(
+                                    sy,
+                                    -d.y,
+                                    b.content_max_scroll,
+                                    b.hard_max_scroll,
+                                    b.has_content,
+                                    now_secs,
+                                    &mut self.interaction.wheel_soft_stop.y,
+                                )
+                            };
+                            self.interaction.scroll_target = None;
                             ui.ctx().request_repaint();
                         }
                     }
                 }
-                scrollbar(ui, "vsb", track, false, &mut sy, total_h, view_h);
+                final_bounds = make_vbounds(sy);
+                let sh = self.wb.sheet(self.sheet_idx);
+                let tip_ctx = ui.ctx().clone();
+                let doc_uid = self.doc_uid;
+                let mut tip = |scroll_px: f32, fine: bool| {
+                    let prefix = (!sh.hidden_rows.is_empty())
+                        .then(|| scroll_bounds::cached_hidden_prefix(&tip_ctx, doc_uid, sh));
+                    scroll_bounds::format_vertical_drag_tooltip(
+                        sh,
+                        &rows,
+                        frozen_h,
+                        fy,
+                        scroll_px,
+                        visual_bounds,
+                        prefix.as_deref(),
+                        fine,
+                    )
+                };
+                let drag_tooltip: Option<&mut dyn FnMut(f32, bool) -> String> =
+                    if self.doc.view.view_mode == 0 && page_total_h.is_none() {
+                        Some(&mut tip)
+                    } else {
+                        None
+                    };
+                sb_res = scrollbar_ex(
+                    ui,
+                    "vsb",
+                    track,
+                    false,
+                    &mut sy,
+                    final_bounds.scrollbar_total,
+                    final_bounds.body_view,
+                    ScrollbarOptions {
+                        hard_max: Some(final_bounds.hard_max_scroll),
+                        drag_tooltip,
+                    },
+                );
             });
-        self.doc.view.scroll.y = sy.clamp(0.0, hard_max_y);
+        let clamped_sy = sy.clamp(0.0, final_bounds.hard_max_scroll);
+        self.doc.view.scroll.y = clamped_sy;
+        if sb_res.changed || sb_res.dragging {
+            self.interaction.scroll_target = None;
+            self.interaction
+                .wheel_soft_stop
+                .on_external_scroll(false, clamped_sy, final_bounds.content_max_scroll);
+        }
     }
 
     /// 解析当前生效的网格画布调色板（支持深色模式下开启「保留亮色表格纸张」`paper_canvas_in_dark`）。
@@ -987,7 +1095,15 @@ impl SheetApp {
             && !over_formula_help
             && !over_comment_callout
         {
-            let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
+            let (ctrl, shift, d, hover_pos, now_secs) = ui.input(|i| {
+                (
+                    i.modifiers.command,
+                    i.modifiers.shift,
+                    i.raw_scroll_delta,
+                    i.pointer.hover_pos(),
+                    i.time,
+                )
+            });
             if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
                 let scale_y = if self.app.wheel_scroll_lines == u32::MAX {
                     (avail.y * 0.85) / 50.0
@@ -1010,25 +1126,139 @@ impl SheetApp {
                 );
                 let in_split_top = is_split && fy > 0 && hover_pos.is_some_and(|p| p.y >= origin.y + hh && p.y < origin.y + hh + frozen_h);
                 let in_split_left = is_split && fx > 0 && hover_pos.is_some_and(|p| p.x >= origin.x + pre_head_w && p.x < origin.x + pre_head_w + frozen_w);
+
+                let sh_id = self.wb.sheet(self.sheet_idx).identity;
+                self.interaction.wheel_soft_stop.sync_sheet(sh_id);
+                let vb = (!page_mode).then(|| {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    self.caches
+                        .cf_inputs
+                        .merges
+                        .ensure(sh, self.doc_gen, self.workspace.wb_epoch);
+                    let merges_max = (!sh.merges.is_empty()).then(|| {
+                        (
+                            self.caches.cf_inputs.merges.max_row(),
+                            self.caches.cf_inputs.merges.max_col(),
+                        )
+                    });
+                    scroll_bounds::cached_sheet_visual_bounds(
+                        ctx,
+                        self.doc_uid,
+                        self.doc_gen,
+                        self.workspace.wb_epoch,
+                        &self.wb,
+                        self.sheet_idx,
+                        merges_max,
+                    )
+                });
+                let eff_frozen_w = if is_split { 0.0 } else { frozen_w };
+                let eff_frozen_h = if is_split { 0.0 } else { frozen_h };
+                let wheel_view_w = (avail.x - pre_head_w).max(1.0);
+                let wheel_view_h = (avail.y - hh).max(1.0);
+                let apply_main_x = |cur_x: f32, dx: f32, soft: &mut scroll_bounds::WheelSoftStopAxis| -> f32 {
+                    if let Some(bounds) = vb {
+                        let hb = scroll_bounds::compute_horizontal_scroll_bounds(
+                            &cols,
+                            bounds,
+                            self.sel,
+                            self.sel_end,
+                            wheel_view_w,
+                            eff_frozen_w,
+                            cur_x,
+                        );
+                        scroll_bounds::apply_wheel_soft_boundary(
+                            cur_x,
+                            dx,
+                            hb.content_max_scroll,
+                            hb.hard_max_scroll,
+                            hb.has_content,
+                            now_secs,
+                            soft,
+                        )
+                    } else {
+                        (cur_x + dx).max(0.0)
+                    }
+                };
+                let apply_main_y = |cur_y: f32, dy: f32, soft: &mut scroll_bounds::WheelSoftStopAxis| -> f32 {
+                    if let Some(bounds) = vb {
+                        let v_b = scroll_bounds::compute_vertical_scroll_bounds(
+                            &rows,
+                            bounds,
+                            self.sel,
+                            self.sel_end,
+                            wheel_view_h,
+                            eff_frozen_h,
+                            cur_y,
+                        );
+                        scroll_bounds::apply_wheel_soft_boundary(
+                            cur_y,
+                            dy,
+                            v_b.content_max_scroll,
+                            v_b.hard_max_scroll,
+                            v_b.has_content,
+                            now_secs,
+                            soft,
+                        )
+                    } else {
+                        (cur_y + dy).max(0.0)
+                    }
+                };
+
                 if in_split_top || in_split_left {
                     if in_split_left {
                         self.doc.view.split_scroll.x = (self.doc.view.split_scroll.x + delta.x).max(0.0);
                     } else if delta.x.abs() > 0.01 {
-                        self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
+                        self.doc.view.scroll.x = apply_main_x(
+                            self.doc.view.scroll.x,
+                            delta.x,
+                            &mut self.interaction.wheel_soft_stop.x,
+                        );
                         self.interaction.scroll_target = None;
                     }
                     if in_split_top {
                         self.doc.view.split_scroll.y = (self.doc.view.split_scroll.y + delta.y).max(0.0);
                     } else if delta.y.abs() > 0.01 {
-                        self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
+                        self.doc.view.scroll.y = apply_main_y(
+                            self.doc.view.scroll.y,
+                            delta.y,
+                            &mut self.interaction.wheel_soft_stop.y,
+                        );
                         self.interaction.scroll_target = None;
                     }
                 } else if self.app.prefs.smooth_scroll && !cfg!(test) && !debug_flags::is_set("SC_DUMP") {
                     let base = self.interaction.scroll_target.unwrap_or(self.doc.view.scroll);
-                    self.interaction.scroll_target = Some(Vec2::new((base.x + delta.x).max(0.0), (base.y + delta.y).max(0.0)));
+                    let next_x = if delta.x.abs() > 0.01 {
+                        apply_main_x(base.x, delta.x, &mut self.interaction.wheel_soft_stop.x)
+                    } else {
+                        base.x
+                    };
+                    let next_y = if delta.y.abs() > 0.01 {
+                        apply_main_y(base.y, delta.y, &mut self.interaction.wheel_soft_stop.y)
+                    } else {
+                        base.y
+                    };
+                    self.interaction.scroll_target = Some(Vec2::new(next_x, next_y));
                 } else {
                     self.interaction.scroll_target = None;
-                    self.doc.view.scroll = Vec2::new((self.doc.view.scroll.x + delta.x).max(0.0), (self.doc.view.scroll.y + delta.y).max(0.0));
+                    let next_x = if delta.x.abs() > 0.01 {
+                        apply_main_x(
+                            self.doc.view.scroll.x,
+                            delta.x,
+                            &mut self.interaction.wheel_soft_stop.x,
+                        )
+                    } else {
+                        self.doc.view.scroll.x
+                    };
+                    let next_y = if delta.y.abs() > 0.01 {
+                        apply_main_y(
+                            self.doc.view.scroll.y,
+                            delta.y,
+                            &mut self.interaction.wheel_soft_stop.y,
+                        )
+                    } else {
+                        self.doc.view.scroll.y
+                    };
+                    self.doc.view.scroll = Vec2::new(next_x, next_y);
                 }
             }
         }

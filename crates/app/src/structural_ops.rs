@@ -1379,6 +1379,11 @@ pub(crate) fn apply_local_structural(
         }
     }
     host.audit_note_structural(None, idx, &op, (entry_id != 0).then_some(entry_id));
+    match op {
+        Structural::DeleteCols { .. } => reclaim_after_axis_delete(host, idx, true),
+        Structural::DeleteRows { .. } => reclaim_after_axis_delete(host, idx, false),
+        _ => {}
+    }
     let ctx = host.ctx_mut();
     *ctx.status = if ctx.net.is_some() {
         format!("{label}（已提交协作队列）")
@@ -1486,6 +1491,7 @@ pub(crate) fn delete_rows_range(host: &mut impl StructuralOpsHost, r1: u32, r2: 
     let pivots_before = host.ctx_mut().wb.pivots.len();
     match host.execute_delete_row_intervals(idx, intervals, label.clone()) {
         Ok(true) => {
+            reclaim_after_axis_delete(host, idx, false);
             let ctx = host.ctx_mut();
             let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
             *ctx.status = format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）");
@@ -1603,6 +1609,7 @@ pub(crate) fn delete_axis_intervals(
         let pivots_before = host.ctx_mut().wb.pivots.len();
         match host.execute_delete_row_intervals(idx, vis_intervals, label.clone()) {
             Ok(true) => {
+                reclaim_after_axis_delete(host, idx, false);
                 let ctx = host.ctx_mut();
                 let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
                 *ctx.status = if had_filter_hidden {
@@ -1671,6 +1678,7 @@ pub(crate) fn delete_axis_intervals(
         (idx, sel.0, sel.1),
     ) {
         Ok((_entry_id, effects)) => {
+            reclaim_after_axis_delete(host, idx, true);
             let ctx = host.ctx_mut();
             let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
             *ctx.status = format!("{label}（可 Ctrl+Z 撤销）");
@@ -1687,6 +1695,98 @@ pub(crate) fn delete_axis_intervals(
         Err(TxError::NoOp) => {}
         Err(err) => {
             *host.ctx_mut().status = err.message().into();
+        }
+    }
+}
+
+/// 删除行/列成功后立即回收滚动边界与悬空选区：
+/// - 若选区（如选中 `K:Z`、`K:XFD`、`500:1048576` 删尾部空白列/行）超出删除后的有效视觉内容边界，
+///   收敛选区至有效边界末端，防止选区继续撑大滚动条；
+/// - 若当前滚动位置滞留在新的内容最大滚动范围之外，立即收回并清空平滑滚动目标。
+fn reclaim_after_axis_delete(host: &mut impl StructuralOpsHost, idx: usize, is_col: bool) {
+    let (cols, rows) = host.view_axes();
+    let ctx = host.ctx_mut();
+    if *ctx.sheet_idx != idx {
+        return;
+    }
+    let bounds = crate::grid::scroll_bounds::compute_sheet_visual_bounds(ctx.wb, idx, None);
+    let sh = ctx.wb.sheet(idx);
+    let (fy, fx) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+    if is_col {
+        let new_c2 = if bounds.has_content { bounds.max_col } else { 0 };
+        if ctx.sel.1 > new_c2 || ctx.sel_end.1 > new_c2 {
+            let was_whole_cols = (ctx.sel.0 == 0 && ctx.sel_end.0 >= MAX_ROWS - 1)
+                || (ctx.sel_end.0 == 0 && ctx.sel.0 >= MAX_ROWS - 1);
+            ctx.sel.1 = ctx.sel.1.min(new_c2);
+            ctx.sel_end.1 = ctx.sel_end.1.min(new_c2);
+            if was_whole_cols {
+                ctx.sel.0 = 0;
+                ctx.sel_end.0 = 0;
+            }
+        }
+        if ctx
+            .view
+            .extra_sel
+            .iter()
+            .any(|&(_, c1, _, c2)| c1 > new_c2 || c2 > new_c2)
+        {
+            ctx.view.extra_sel.clear();
+            ctx.view.bump_extra_sel_rev();
+        }
+        if ctx.view.view_mode == 0 {
+            let view_w = (ctx.last_view.x - crate::HEAD_W).max(1.0);
+            let hb = crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
+                &cols,
+                bounds,
+                *ctx.sel,
+                *ctx.sel_end,
+                view_w,
+                cols.pos(fx),
+                ctx.view.scroll.x,
+            );
+            let max_x = if bounds.has_content { hb.content_max_scroll } else { 0.0 };
+            if ctx.view.scroll.x > max_x {
+                ctx.view.scroll.x = max_x;
+                *ctx.scroll_target = None;
+            }
+        }
+    } else {
+        let new_r2 = if bounds.has_content { bounds.max_row } else { 0 };
+        if ctx.sel.0 > new_r2 || ctx.sel_end.0 > new_r2 {
+            let was_whole_rows = (ctx.sel.1 == 0 && ctx.sel_end.1 >= MAX_COLS - 1)
+                || (ctx.sel_end.1 == 0 && ctx.sel.1 >= MAX_COLS - 1);
+            ctx.sel.0 = ctx.sel.0.min(new_r2);
+            ctx.sel_end.0 = ctx.sel_end.0.min(new_r2);
+            if was_whole_rows {
+                ctx.sel.1 = 0;
+                ctx.sel_end.1 = 0;
+            }
+        }
+        if ctx
+            .view
+            .extra_sel
+            .iter()
+            .any(|&(r1, _, r2, _)| r1 > new_r2 || r2 > new_r2)
+        {
+            ctx.view.extra_sel.clear();
+            ctx.view.bump_extra_sel_rev();
+        }
+        if ctx.view.view_mode == 0 {
+            let view_h = (ctx.last_view.y - crate::HEAD_H).max(1.0);
+            let vb = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+                &rows,
+                bounds,
+                *ctx.sel,
+                *ctx.sel_end,
+                view_h,
+                rows.pos(fy),
+                ctx.view.scroll.y,
+            );
+            let max_y = if bounds.has_content { vb.content_max_scroll } else { 0.0 };
+            if ctx.view.scroll.y > max_y {
+                ctx.view.scroll.y = max_y;
+                *ctx.scroll_target = None;
+            }
         }
     }
 }

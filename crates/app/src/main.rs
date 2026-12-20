@@ -2792,6 +2792,7 @@ impl SheetApp {
                 last_grid_hit: None,
                 last_sel_cell_rect: None,
                 scroll_target: None,
+                wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState::default(),
                 paint_scale: 1.0,
             },
             chrome: ChromeState {
@@ -16401,6 +16402,34 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn save(&mut self, force_dialog: bool) { SheetApp::save(self, force_dialog); }
 }
 
+/// 滚动条扩展选项：支持末尾箭头按需步进外扩，以及拖拽期间的实时行列悬浮提示。
+#[derive(Default)]
+pub(crate) struct ScrollbarOptions<'a> {
+    /// 已在内容边缘时点击右/下箭头允许继续步进到的硬上限（例如 16,384 列 / 1,048,576 行）。
+    pub(crate) hard_max: Option<f32>,
+    /// 拖拽滑块期间生成实时悬浮提示文本的回调 `(当前滚动像素, 是否处于 Shift 精细模式)`。
+    pub(crate) drag_tooltip: Option<&'a mut dyn FnMut(f32, bool) -> String>,
+}
+
+/// 滚动条交互结果。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScrollbarResult {
+    pub(crate) changed: bool,
+    pub(crate) dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollbarDragLatch {
+    latched_total: f32,
+    anchor_along: f32,
+    anchor_thumb_pos: f32,
+    last_along: f32,
+    shift_active: bool,
+}
+
+/// `Shift` 精细拖拽速度缩放因子（1/5 速）。
+const SCROLLBAR_FINE_SCRUB_SCALE: f32 = 0.2;
+
 /// 现代极简胶囊滚动条：默认纤细胶囊，悬停时平滑舒展并浮现微弱折线箭头，保留拖拽锁存、窄窗防崩溃与高对比度强可见性。
 fn scrollbar(
     ui: &mut egui::Ui,
@@ -16411,11 +16440,34 @@ fn scrollbar(
     total: f32,
     view: f32,
 ) {
+    let _ = scrollbar_ex(
+        ui,
+        id,
+        rect,
+        horizontal,
+        scroll,
+        total,
+        view,
+        ScrollbarOptions::default(),
+    );
+}
+
+/// 带 `Shift` 1/5 精细拖拽、实时行列浮层提示与边缘箭头按需扩展的现代胶囊滚动条。
+pub(crate) fn scrollbar_ex(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: Rect,
+    horizontal: bool,
+    scroll: &mut f32,
+    total: f32,
+    view: f32,
+    mut opts: ScrollbarOptions<'_>,
+) -> ScrollbarResult {
     if rect.width() < 12.0 || rect.height() < 12.0 {
-        return;
+        return ScrollbarResult::default();
     }
     let sb_id = egui::Id::new(("scrollbar", id));
-    let latch_id = sb_id.with("latch");
+    let latch_id = sb_id.with("latch_v2");
     let resp = ui.interact(rect, sb_id, Sense::click_and_drag());
     let pal = theme::palette();
     let is_hc = pal.theme == theme::AppTheme::HighContrast;
@@ -16497,13 +16549,13 @@ fn scrollbar(
     };
     let span = if horizontal { inner.width() } else { inner.height() };
     if span <= 8.0 {
-        return;
+        return ScrollbarResult::default();
     }
-    // 拖拽期间锁存按下时的 `total`（防止滑过 `used_r2` 后 `eff_rows` 逐帧外扩导致滑块反向漂移）
+    // 拖拽期间锁存按下时的 `total`（防止滑块在往返拖拽中因外部总长回缩而反向漂移）
     let eff_total = if resp.dragged() && !resp.drag_started() {
         ui.ctx()
-            .data(|d| d.get_temp::<(f32, f32)>(latch_id))
-            .map(|(_, latched_total)| latched_total)
+            .data(|d| d.get_temp::<ScrollbarDragLatch>(latch_id))
+            .map(|l| l.latched_total)
             .unwrap_or(total)
     } else {
         total
@@ -16516,27 +16568,131 @@ fn scrollbar(
     } else {
         (span * frac).max(24.0).min(span)
     };
-    let t = if max_scroll > 0.0 {
-        (*scroll / max_scroll).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let cross_max = (if horizontal { inner.height() } else { inner.width() } - 2.0).max(4.0);
     let (rest_thick, hov_thick) = if is_hc { (7.0_f32, 9.0_f32) } else { (4.5_f32, 8.0_f32) };
     let thick = egui::lerp(rest_thick..=hov_thick, hov_t).min(cross_max);
     let base = if horizontal { inner.left() } else { inner.top() };
-    let pos = base + t * (span - thumb_len);
-    let thumb = if horizontal {
-        Rect::from_min_size(
-            egui::pos2(pos, inner.center().y - thick * 0.5),
-            Vec2::new(thumb_len, thick),
-        )
-    } else {
-        Rect::from_min_size(
-            egui::pos2(inner.center().x - thick * 0.5, pos),
-            Vec2::new(thick, thumb_len),
-        )
+    let travel = (span - thumb_len).max(0.0);
+    let denom = travel.max(1.0);
+    let make_thumb = |scroll_val: f32| -> (f32, Rect) {
+        let cur_t = if max_scroll > 0.0 {
+            (scroll_val / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p_along = base + cur_t * travel;
+        let r = if horizontal {
+            Rect::from_min_size(
+                egui::pos2(p_along, inner.center().y - thick * 0.5),
+                Vec2::new(thumb_len, thick),
+            )
+        } else {
+            Rect::from_min_size(
+                egui::pos2(inner.center().x - thick * 0.5, p_along),
+                Vec2::new(thick, thumb_len),
+            )
+        };
+        (p_along, r)
     };
+    let (pos, mut thumb) = make_thumb(*scroll);
+    let mut changed = false;
+    let shift_now = ui.ctx().input(|i| i.modifiers.shift);
+
+    if resp.drag_started() {
+        let press = ui
+            .ctx()
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| resp.interact_pointer_pos());
+        let press_along = press
+            .map(|pt| if horizontal { pt.x } else { pt.y })
+            .unwrap_or(pos + thumb_len * 0.5);
+        let start_thumb_pos = if press_along >= pos && press_along <= pos + thumb_len {
+            pos
+        } else {
+            (press_along - thumb_len * 0.5).clamp(base, base + travel)
+        };
+        let latch = ScrollbarDragLatch {
+            latched_total: total,
+            anchor_along: press_along,
+            anchor_thumb_pos: start_thumb_pos,
+            last_along: press_along,
+            shift_active: shift_now,
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(latch_id, latch));
+    }
+    if resp.dragged() {
+        if let Some(pt) = resp.interact_pointer_pos() {
+            let along = if horizontal { pt.x } else { pt.y };
+            let mut latch = ui
+                .ctx()
+                .data(|d| d.get_temp::<ScrollbarDragLatch>(latch_id))
+                .unwrap_or(ScrollbarDragLatch {
+                    latched_total: eff_total,
+                    anchor_along: along,
+                    anchor_thumb_pos: pos,
+                    last_along: along,
+                    shift_active: shift_now,
+                });
+            if shift_now != latch.shift_active {
+                let old_scale = if latch.shift_active {
+                    SCROLLBAR_FINE_SCRUB_SCALE
+                } else {
+                    1.0
+                };
+                let cur_thumb = (latch.anchor_thumb_pos
+                    + (latch.last_along - latch.anchor_along) * old_scale)
+                    .clamp(base, base + travel);
+                latch.anchor_along = latch.last_along;
+                latch.anchor_thumb_pos = cur_thumb;
+                latch.shift_active = shift_now;
+            }
+            let scale = if latch.shift_active {
+                SCROLLBAR_FINE_SCRUB_SCALE
+            } else {
+                1.0
+            };
+            let raw_thumb = latch.anchor_thumb_pos + (along - latch.anchor_along) * scale;
+            latch.last_along = along;
+            ui.ctx().data_mut(|d| d.insert_temp(latch_id, latch));
+            let new_t = ((raw_thumb - base) / denom).clamp(0.0, 1.0);
+            let next_scroll = new_t * max_scroll;
+            if (next_scroll - *scroll).abs() > 1e-4 {
+                changed = true;
+            }
+            *scroll = next_scroll;
+            thumb = make_thumb(*scroll).1;
+        }
+    } else {
+        if resp.drag_stopped() {
+            ui.ctx()
+                .data_mut(|d| d.remove_temp::<ScrollbarDragLatch>(latch_id));
+        }
+        if resp.clicked() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                let step = if horizontal { 144.0 } else { 57.0 };
+                let prev = *scroll;
+                if a1.contains(pt) {
+                    *scroll = (*scroll - step).max(0.0);
+                } else if a2.contains(pt) {
+                    let limit = if *scroll >= max_scroll - 1.0 {
+                        opts.hard_max.unwrap_or(max_scroll).max(max_scroll)
+                    } else {
+                        max_scroll
+                    };
+                    *scroll = (*scroll + step).min(limit);
+                } else {
+                    let along = if horizontal { pt.x } else { pt.y };
+                    let click_t = ((along - base - thumb_len / 2.0) / denom).clamp(0.0, 1.0);
+                    *scroll = click_t * max_scroll;
+                }
+                if (*scroll - prev).abs() > 1e-4 {
+                    changed = true;
+                }
+                thumb = make_thumb(*scroll).1;
+            }
+        }
+    }
+
     let thumb_hot = hover_pt.is_some_and(|pt| thumb.expand(2.5).contains(pt));
     let thumb_hov_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_thumb_hov"), thumb_hot);
     let thumb_col = if is_hc {
@@ -16563,56 +16719,24 @@ fn scrollbar(
             egui::StrokeKind::Inside,
         );
     }
-    if resp.drag_started() {
-        let press = ui
-            .ctx()
-            .input(|i| i.pointer.press_origin())
-            .or_else(|| resp.interact_pointer_pos());
-        let grab_off = match press {
-            Some(pt) => {
-                let along = if horizontal { pt.x } else { pt.y };
-                if along >= pos && along <= pos + thumb_len {
-                    along - pos
-                } else {
-                    thumb_len * 0.5
-                }
-            }
-            None => thumb_len * 0.5,
-        };
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(latch_id, (grab_off, total)));
+
+    if resp.dragged()
+        && let Some(tooltip_fn) = opts.drag_tooltip.as_deref_mut()
+    {
+        let label = tooltip_fn(*scroll, shift_now);
+        grid::scroll_bounds::paint_scrollbar_drag_tooltip(
+            ui.ctx(),
+            sb_id,
+            horizontal,
+            rect,
+            thumb,
+            &label,
+        );
     }
-    if resp.dragged() {
-        if let Some(pt) = resp.interact_pointer_pos() {
-            let grab_off = ui
-                .ctx()
-                .data(|d| d.get_temp::<(f32, f32)>(latch_id))
-                .map(|(off, _)| off)
-                .unwrap_or(thumb_len * 0.5);
-            let along = if horizontal { pt.x } else { pt.y };
-            let denom = (span - thumb_len).max(1.0);
-            let t = ((along - base - grab_off) / denom).clamp(0.0, 1.0);
-            *scroll = t * max_scroll;
-        }
-    } else {
-        if resp.drag_stopped() {
-            ui.ctx().data_mut(|d| d.remove_temp::<(f32, f32)>(latch_id));
-        }
-        if resp.clicked() {
-            if let Some(pt) = resp.interact_pointer_pos() {
-                let step = if horizontal { 144.0 } else { 57.0 };
-                if a1.contains(pt) {
-                    *scroll = (*scroll - step).max(0.0);
-                } else if a2.contains(pt) {
-                    *scroll = (*scroll + step).min(max_scroll);
-                } else {
-                    let along = if horizontal { pt.x } else { pt.y };
-                    let denom = (span - thumb_len).max(1.0);
-                    let t = ((along - base - thumb_len / 2.0) / denom).clamp(0.0, 1.0);
-                    *scroll = t * max_scroll;
-                }
-            }
-        }
+
+    ScrollbarResult {
+        changed,
+        dragging: resp.dragged(),
     }
 }
 

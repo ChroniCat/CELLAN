@@ -4360,6 +4360,13 @@ impl Sheet {
         self.cells.used_bounds()
     }
 
+    /// 视觉有效已用区域 (r1, c1, r2, c2)，0-based：
+    /// 裁剪尾部/首部仅含空白字面文本（`Value::Text(s)` 且 `s.trim().is_empty()` 且无公式）的幽灵空格，
+    /// 供滚动条有效边界与删空列/行回收使用；不改变 `used_bounds()` 语义。
+    pub fn visual_used_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        self.cells.visual_used_bounds()
+    }
+
     /// 单列连续访问（范围求值的快路径）
     pub fn column_span(&self, r1: u32, r2: u32, c: u32) -> Vec<Cow<'_, Cell>> {
         self.cells.column_span(r1, r2, c)
