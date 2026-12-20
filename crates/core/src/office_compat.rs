@@ -294,10 +294,10 @@ fn inspect_empty_wps_custom_xml(
         if !name.starts_with("customxml/") || member.size() > 256 * 1024 {
             continue;
         }
-        let mut data = String::new();
-        if member.read_to_string(&mut data).is_err() {
+        // F04：条目头可伪造，按实际解压量封顶
+        let Ok(data) = crate::fixups::read_zip_entry_string_limited(&mut member, 256 * 1024) else {
             continue;
-        }
+        };
         let Ok(doc) = roxmltree::Document::parse(&data) else {
             continue;
         };
@@ -386,8 +386,8 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
             }
             if name.ends_with(".rels") {
                 ensure!(member.size() < 16 * 1024 * 1024, "关系文件过大");
-                let mut data = String::new();
-                member.read_to_string(&mut data)?;
+                let data = crate::fixups::read_zip_entry_string_limited(&mut member, 16 * 1024 * 1024 - 1)
+                    .context("关系文件过大或无法读取")?;
                 let doc = roxmltree::Document::parse(&data)?;
                 for n in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
                     let ty = n.attribute("Type").unwrap_or_default();

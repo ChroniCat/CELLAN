@@ -105,14 +105,41 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         return Ok(original());
     }
     let mut extra_removed: Vec<String> = wb.pivots_removed_parts.clone();
+    let mut session_groups: HashMap<String, Vec<(String, u64)>> = HashMap::new();
     for p in &wb.pivots {
-        if p.needs_rebuild(wb)
-            && let Some(part) = &p.imported_part
+        if p.needs_rebuild(wb) {
+            if let Some(part) = &p.imported_part {
+                extra_removed.push(part.clone());
+            }
+        } else if let (Some(table_part), Some(cache_part)) =
+            (p.imported_part.as_deref(), p.imported_cache.as_deref())
         {
-            extra_removed.push(part.clone());
+            let table_norm = table_part.trim_start_matches('/').to_owned();
+            let cache_norm = cache_part.trim_start_matches('/').to_owned();
+            if !table_norm.is_empty() && !cache_norm.is_empty() {
+                let sig = crate::pivot_parts2::pivot_content_sig(p, wb);
+                session_groups
+                    .entry(cache_norm)
+                    .or_default()
+                    .push((table_norm, sig));
+            }
         }
     }
-    let owned = super::pivots::strip_plan(base, wb.pivot_session.token(), &extra_removed)?;
+    let session = wb.pivot_session.token();
+    let mut retained_session_caches: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+    for (cache_part, members) in session_groups {
+        let refs: Vec<(&str, u64)> = members.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        let group_sig = crate::pivot_parts2::cache_group_sig(&refs);
+        let expected_marker = format!("sheetcore:{session}:{group_sig:016x}");
+        let expected_tables: HashSet<String> = members.into_iter().map(|(t, _)| t).collect();
+        retained_session_caches.insert(cache_part, (expected_marker, expected_tables));
+    }
+    let owned = super::pivots::strip_plan(
+        base,
+        session,
+        &extra_removed,
+        &retained_session_caches,
+    )?;
     // Single ZIP open on `base` to inspect workbook manifest & relationships (instead of 2-3 separate opens).
     let (xml, rels_from_base, part_names_from_base, targets) = {
         let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(

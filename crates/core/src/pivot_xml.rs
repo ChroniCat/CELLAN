@@ -13,7 +13,7 @@ pub(crate) mod number_formats;
 
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, XmlVersion, events::{BytesStart, Event}};
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{collections::{HashMap, HashSet}, path::Path};
 
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -294,14 +294,15 @@ impl AttachmentPlan {
                 crate::patch::stage_read_part(path, part)
                     .with_context(|| format!("缺少部件 {part}"))
             } else {
-                let mut bytes = Vec::new();
-                disk_zip
+                let mut entry = disk_zip
                     .as_mut()
                     .unwrap()
                     .by_name(part)
-                    .with_context(|| format!("缺少部件 {part}"))?
-                    .read_to_end(&mut bytes)?;
-                Ok(bytes)
+                    .with_context(|| format!("缺少部件 {part}"))?;
+                Ok(crate::fixups::read_zip_entry_limited(
+                    &mut entry,
+                    crate::fixups::open_part_cap(part),
+                )?)
             }
         }
         let workbook = read_part(path, staged, &mut disk_zip, "xl/workbook.xml")?;
@@ -400,7 +401,8 @@ impl AttachmentPlan {
             table_rid, sheet_part, workbook, workbook_rels, sheet_rels, types })
     }
 }
-/// 把缓存三件套写进包，并注册 workbook/sheet 关系与内容类型。
+/// 把缓存与透视表部件写进包，并注册 workbook/sheet 关系与内容类型。
+/// 当 `records` 为 `None`（`saveData="0"`）时不写出 `pivotCacheRecords*.xml` 及其关系与内容类型覆盖。
 #[allow(clippy::too_many_arguments)]
 fn write_parts(
     path: &Path,
@@ -408,21 +410,13 @@ fn write_parts(
     cache_id: u32,
     table_idx: u32,
     def: String,
-    records: String,
+    records: Option<String>,
     def_table: String,
     styles: Option<(String, Vec<u8>)>,
 ) -> Result<u32> {
     // ---------- 写 zip ----------
     let cache_part = format!("xl/pivotCache/pivotCacheDefinition{cache_id}.xml");
     let table_part = format!("xl/pivotTables/pivotTable{table_idx}.xml");
-    let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
-    let cache_conn = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords\" Target=\"pivotCacheRecords{cache_id}.xml\"/>\
-</Relationships>"
-    );
-    let records_part = format!("xl/pivotCache/pivotCacheRecords{cache_id}.xml");
 
     // A PivotTable is an implicit worksheet relationship, not a worksheet XML
     // child. Its own relationship to the cache is also required by OPC.
@@ -435,7 +429,15 @@ fn write_parts(
     let sheet_rels = add_relationship(&plan.sheet_rels, &plan.table_rid,
         "pivotTable", &relative_target(&plan.sheet_part, &table_part))?;
     let mut types = plan.types.clone();
-    for (part, kind) in [(&cache_part, "pivotCacheDefinition"), (&records_part, "pivotCacheRecords"), (&table_part, "pivotTable")] {
+    let mut override_parts: Vec<(&str, &str)> = vec![
+        (cache_part.as_str(), "pivotCacheDefinition"),
+        (table_part.as_str(), "pivotTable"),
+    ];
+    let records_part = format!("xl/pivotCache/pivotCacheRecords{cache_id}.xml");
+    if records.is_some() {
+        override_parts.insert(1, (records_part.as_str(), "pivotCacheRecords"));
+    }
+    for (part, kind) in override_parts {
         let mut tag = BytesStart::new("Override");
         tag.push_attribute(("xmlns", "http://schemas.openxmlformats.org/package/2006/content-types"));
         tag.push_attribute(("PartName", format!("/{part}").as_str()));
@@ -443,15 +445,501 @@ fn write_parts(
         types = append_element(&types, "Types", &[tag])?;
     }
     let mut entries = vec![
-        (cache_part, def.into_bytes()), (records_part, records.into_bytes()),
-        (cache_rels, cache_conn.into_bytes()), (table_part.clone(), def_table.into_bytes()),
+        (cache_part, def.into_bytes()),
+        (table_part.clone(), def_table.into_bytes()),
         (rels_path(&table_part), table_conn.into_bytes()),
         ("xl/workbook.xml".into(), workbook), ("xl/_rels/workbook.xml.rels".into(), workbook_rels),
         (rels_path(&plan.sheet_part), sheet_rels), ("[Content_Types].xml".into(), types),
     ];
+    if let Some(records_xml) = records {
+        let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
+        let cache_conn = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords\" Target=\"pivotCacheRecords{cache_id}.xml\"/>\
+</Relationships>"
+        );
+        entries.push((records_part, records_xml.into_bytes()));
+        entries.push((cache_rels, cache_conn.into_bytes()));
+    }
     entries.extend(styles);
     crate::patch::append_entries(path, &entries)?;
     Ok(cache_id)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttachedPivot {
+    pub(crate) table_part: String,
+    pub(crate) cache_part: String,
+}
+
+fn validate_pivot_model(model: &crate::pivot_engine::PivotTableModel) -> Result<()> {
+    let valid_rect = |(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2 && r2 < 1_048_576 && c2 < 16_384;
+    ensure!(valid_rect(model.spec.source), "透视表源区域无效");
+    ensure!(valid_rect(model.rect), "透视表输出区域无效");
+    let valid_field = |col| col >= model.spec.source.1 && col <= model.spec.source.3;
+    ensure!(
+        model.spec.rows.iter().all(|f| valid_field(f.col))
+            && model.spec.cols.iter().all(|f| valid_field(f.col))
+            && model.spec.values.iter().all(|f| valid_field(f.col))
+            && model.spec.filters.iter().all(|f| valid_field(f.col)),
+        "透视表字段超出源区域"
+    );
+    Ok(())
+}
+
+fn apply_named_source_override(
+    wb: &crate::model::Workbook,
+    model: &crate::pivot_engine::PivotTableModel,
+    def: &mut String,
+) -> Result<()> {
+    if let Some(source_name) = &model.source_name {
+        let si = wb.sheets.iter().position(|s| s.name == model.source_sheet);
+        if crate::pivot_parse::named_pivot_source(wb, si, source_name)
+            .is_some_and(|(source_si, rect)| Some(source_si) == si && rect == model.spec.source)
+        {
+            let parsed = roxmltree::Document::parse(def)?;
+            if let Some(node) = parsed
+                .descendants()
+                .find(|n| n.has_tag_name("worksheetSource"))
+            {
+                let range = node.range();
+                let tag = format!(
+                    r#"<worksheetSource name="{}" sheet="{}"/>"#,
+                    esc(source_name),
+                    esc(&model.source_sheet)
+                );
+                def.replace_range(range, &tag);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将共享同一源缓存的一组 [`crate::pivot_engine::PivotTableModel`] 一次写入单份 `pivotCacheDefinition`
+/// （及可选 `pivotCacheRecords`）与 N 份 `pivotTable` 部件（F10），并用确定性组签名标记 `refreshedBy`。
+pub(crate) fn attach_shared_group_for_session_wb(
+    path: &Path,
+    wb: &crate::model::Workbook,
+    models: &[(usize, &crate::pivot_engine::PivotTableModel)],
+    session: &str,
+) -> Result<Vec<(usize, AttachedPivot)>> {
+    if models.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &(_, model) in models {
+        validate_pivot_model(model)?;
+        ensure!(
+            model.target_sheet < wb.sheets.len(),
+            "透视表目标工作表不存在"
+        );
+    }
+    let host = models
+        .iter()
+        .map(|&(_, m)| m)
+        .max_by_key(|m| (m.options.calc_fields.len(), m.options.slicers.len()))
+        .unwrap();
+    let peers: Vec<&crate::pivot_engine::PivotTableModel> =
+        models.iter().map(|&(_, m)| m).collect();
+    let prepared = crate::pivot_parts2::build_shared_cache(wb, host, &peers)?;
+
+    let staged = crate::patch::stage_active_for(path);
+    let mut disk_zip = if staged {
+        None
+    } else {
+        Some(zip::ZipArchive::new(std::fs::File::open(path)?)?)
+    };
+    let parts: HashSet<String> = if staged {
+        crate::patch::stage_entries(path).into_iter().collect()
+    } else {
+        let zip = disk_zip.as_mut().unwrap();
+        (0..zip.len())
+            .map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned()))
+            .collect::<std::result::Result<_, _>>()?
+    };
+    fn read_part(
+        path: &Path,
+        staged: bool,
+        disk_zip: &mut Option<zip::ZipArchive<std::fs::File>>,
+        part: &str,
+    ) -> Result<Vec<u8>> {
+        if staged {
+            crate::patch::stage_read_part(path, part)
+                .with_context(|| format!("缺少部件 {part}"))
+        } else {
+            let mut entry = disk_zip
+                .as_mut()
+                .unwrap()
+                .by_name(part)
+                .with_context(|| format!("缺少部件 {part}"))?;
+            Ok(crate::fixups::read_zip_entry_limited(
+                &mut entry,
+                crate::fixups::open_part_cap(part),
+            )?)
+        }
+    }
+    let workbook = read_part(path, staged, &mut disk_zip, "xl/workbook.xml")?;
+    let workbook_rels = read_part(path, staged, &mut disk_zip, "xl/_rels/workbook.xml.rels")?;
+    let types = read_part(path, staged, &mut disk_zip, "[Content_Types].xml")?;
+    root_is(&workbook, "workbook")?;
+    root_is(&types, "Types")?;
+    let workbook_ids = relationship_ids(&workbook_rels)?;
+    let wb_tags = tags(&workbook)?;
+    let wb_rel_tags = tags(&workbook_rels)?;
+
+    let mut reserved = parts.clone();
+    let mut table_parts = HashSet::new();
+    for (_, e) in tags(&types)? {
+        if e.local_name().as_ref() != "Override" {
+            continue;
+        }
+        if let Some(part) = attr(&e, "PartName")? {
+            let part = resolve_target("", &part)?;
+            reserved.insert(part.clone());
+            if attr(&e, "ContentType")?.is_some_and(|t| t.ends_with(".pivotTable+xml")) {
+                table_parts.insert(part);
+            }
+        }
+    }
+    for part in &parts {
+        if !part.ends_with(".rels") {
+            continue;
+        }
+        let owner = if part == "_rels/.rels" {
+            String::new()
+        } else if let Some((dir, file)) = part.rsplit_once("/_rels/") {
+            format!("{dir}/{}", file.trim_end_matches(".rels"))
+        } else if let Some(file) = part.strip_prefix("_rels/") {
+            file.trim_end_matches(".rels").to_owned()
+        } else {
+            continue;
+        };
+        for (_, e) in tags(&read_part(path, staged, &mut disk_zip, part)?)? {
+            if e.local_name().as_ref() != "Relationship"
+                || attr(&e, "TargetMode")?.as_deref() == Some("External")
+            {
+                continue;
+            }
+            if let Some(target) = attr(&e, "Target")? {
+                reserved.insert(resolve_target(&owner, &target)?);
+            }
+        }
+    }
+    let mut cache_ids = HashSet::new();
+    for (_, e) in &wb_tags {
+        if e.local_name().as_ref() == "pivotCache" {
+            cache_ids.insert(
+                attr(e, "cacheId")?
+                    .context("透视缓存缺少编号")?
+                    .parse::<u32>()?,
+            );
+        }
+    }
+    let mut table_names = HashSet::new();
+    for part in &parts {
+        if !table_parts.contains(part)
+            && !(part.starts_with("xl/pivotTables/") && part.ends_with(".xml"))
+        {
+            continue;
+        }
+        for (_, e) in tags(&read_part(path, staged, &mut disk_zip, part)?)? {
+            if e.local_name().as_ref() != "pivotTableDefinition" {
+                continue;
+            }
+            if let Some(id) = attr(&e, "cacheId")? {
+                cache_ids.insert(id.parse::<u32>()?);
+            }
+            if let Some(name) = attr(&e, "name")? {
+                table_names.insert(name.to_lowercase());
+            }
+        }
+    }
+
+    let cache_id = available_id(|id| {
+        !cache_ids.contains(&id)
+            && [
+                format!("xl/pivotCache/pivotCacheDefinition{id}.xml"),
+                format!("xl/pivotCache/pivotCacheRecords{id}.xml"),
+                format!("xl/pivotCache/_rels/pivotCacheDefinition{id}.xml.rels"),
+                format!("xl/pivotCache/_rels/pivotCacheRecords{id}.xml.rels"),
+            ]
+            .iter()
+            .all(|part| !reserved.contains(part))
+    })?;
+    let cache_rid = format!(
+        "rIdPivotCache{}",
+        available_id(|id| !workbook_ids.contains(&format!("rIdPivotCache{id}")))?
+    );
+    let cache_part = format!("xl/pivotCache/pivotCacheDefinition{cache_id}.xml");
+
+    struct PlannedTable<'a> {
+        model_idx: usize,
+        model: &'a crate::pivot_engine::PivotTableModel,
+        table_part: String,
+        table_name: String,
+        sheet_part: String,
+        table_rid: String,
+    }
+    let mut sheet_state: HashMap<String, (Vec<u8>, HashSet<String>)> = HashMap::new();
+    let mut sheet_part_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut planned: Vec<PlannedTable<'_>> = Vec::with_capacity(models.len());
+
+    for &(model_idx, model) in models {
+        let sheet_part = if let Some(sp) = sheet_part_by_idx.get(&model.target_sheet) {
+            sp.clone()
+        } else {
+            let sheet_name = &wb.sheets[model.target_sheet].name;
+            let sheet_tag = wb_tags
+                .iter()
+                .find(|(_, e)| {
+                    e.local_name().as_ref() == "sheet"
+                        && attr(e, "name").ok().flatten().as_deref() == Some(sheet_name.as_str())
+                })
+                .with_context(|| format!("找不到工作表 {sheet_name}"))?
+                .1
+                .clone();
+            let sheet_rid = sheet_tag
+                .attributes()
+                .find_map(|a| {
+                    let a = a.ok()?;
+                    a.key
+                        .as_ref()
+                        .ends_with(":id")
+                        .then(|| {
+                            a.normalized_value(XmlVersion::Implicit1_0)
+                                .ok()
+                                .map(|s| s.into_owned())
+                        })
+                        .flatten()
+                })
+                .context("工作表缺少关系 Id")?;
+            let sheet_rel = wb_rel_tags
+                .iter()
+                .find(|(_, e)| attr(e, "Id").ok().flatten().as_ref() == Some(&sheet_rid))
+                .context("找不到工作表关系")?
+                .1
+                .clone();
+            ensure!(
+                attr(&sheet_rel, "Type")?.is_some_and(|t| t.ends_with("/worksheet"))
+                    && attr(&sheet_rel, "TargetMode")?.as_deref() != Some("External"),
+                "工作表关系无效"
+            );
+            let sp = resolve_target(
+                "xl/workbook.xml",
+                &attr(&sheet_rel, "Target")?.context("工作表关系缺少目标")?,
+            )?;
+            if staged {
+                if let Some(Some(body)) = crate::patch::staged_at(path, &sp) {
+                    root_is_reader(std::io::Cursor::new(body), "worksheet")?;
+                } else {
+                    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+                    let entry = zip
+                        .by_name(&sp)
+                        .with_context(|| format!("缺少部件 {sp}"))?;
+                    root_is_reader(std::io::BufReader::new(entry), "worksheet")?;
+                }
+            } else {
+                let entry = disk_zip
+                    .as_mut()
+                    .unwrap()
+                    .by_name(&sp)
+                    .with_context(|| format!("缺少部件 {sp}"))?;
+                root_is_reader(std::io::BufReader::new(entry), "worksheet")?;
+            }
+            let srels_part = rels_path(&sp);
+            let srels = if parts.contains(&srels_part) {
+                read_part(path, staged, &mut disk_zip, &srels_part)?
+            } else {
+                format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes()
+            };
+            let sids = relationship_ids(&srels)?;
+            sheet_state.insert(sp.clone(), (srels, sids));
+            sheet_part_by_idx.insert(model.target_sheet, sp.clone());
+            sp
+        };
+        let table_idx = available_id(|id| {
+            !reserved.contains(&format!("xl/pivotTables/pivotTable{id}.xml"))
+                && !reserved.contains(&format!("xl/pivotTables/_rels/pivotTable{id}.xml.rels"))
+                && !table_names.contains(&format!("数据透视表{id}"))
+        })?;
+        let table_part = format!("xl/pivotTables/pivotTable{table_idx}.xml");
+        reserved.insert(table_part.clone());
+        reserved.insert(rels_path(&table_part));
+        let default_name = format!("数据透视表{table_idx}");
+        let table_name = if model.name.trim().is_empty() {
+            default_name
+        } else {
+            model.name.clone()
+        };
+        table_names.insert(table_name.to_lowercase());
+        let (_, sids) = sheet_state.get_mut(&sheet_part).unwrap();
+        let table_rid = format!(
+            "rIdPivotTable{}",
+            available_id(|id| !sids.contains(&format!("rIdPivotTable{id}")))?
+        );
+        sids.insert(table_rid.clone());
+        planned.push(PlannedTable {
+            model_idx,
+            model,
+            table_part,
+            table_name,
+            sheet_part,
+            table_rid,
+        });
+    }
+    drop(disk_zip);
+
+    let mut all_val_ext = Vec::new();
+    for item in &planned {
+        all_val_ext.extend(item.model.options.val_ext.iter().cloned());
+    }
+    let formats = number_formats::bind(path, &workbook_rels, &all_val_ext)?;
+
+    let member_sigs: Vec<(&str, u64)> = planned
+        .iter()
+        .map(|item| {
+            (
+                item.table_part.as_str(),
+                crate::pivot_parts2::pivot_content_sig(item.model, wb),
+            )
+        })
+        .collect();
+    let group_sig = crate::pivot_parts2::cache_group_sig(&member_sigs);
+    let refreshed_by = format!("sheetcore:{session}:{group_sig:016x}");
+    let mut def = prepared.build_cache_def_xml(wb, &refreshed_by);
+    apply_named_source_override(wb, host, &mut def)?;
+
+    let table_conn = format!(
+        "<Relationships xmlns=\"{PACKAGE_REL_NS}\"><Relationship Id=\"rId1\" Type=\"{REL_NS}/pivotCacheDefinition\" Target=\"../pivotCache/pivotCacheDefinition{cache_id}.xml\"/></Relationships>"
+    );
+    let workbook = add_cache_registration(&workbook, cache_id, &cache_rid)?;
+    let workbook_rels = add_relationship(
+        &workbook_rels,
+        &cache_rid,
+        "pivotCacheDefinition",
+        &format!("pivotCache/pivotCacheDefinition{cache_id}.xml"),
+    )?;
+    let mut types = types;
+    let records_part = format!("xl/pivotCache/pivotCacheRecords{cache_id}.xml");
+    let mut override_parts: Vec<(String, &str)> = vec![(cache_part.clone(), "pivotCacheDefinition")];
+    if prepared.records_xml.is_some() {
+        override_parts.push((records_part.clone(), "pivotCacheRecords"));
+    }
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(planned.len() * 2 + 8);
+    entries.push((cache_part.clone(), def.into_bytes()));
+    if let Some(records_xml) = &prepared.records_xml {
+        let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
+        let cache_conn = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords\" Target=\"pivotCacheRecords{cache_id}.xml\"/>\
+</Relationships>"
+        );
+        entries.push((records_part, records_xml.as_bytes().to_vec()));
+        entries.push((cache_rels, cache_conn.into_bytes()));
+    }
+
+    let mut fmt_offset = 0usize;
+    let mut attached = Vec::with_capacity(planned.len());
+    for item in &planned {
+        let n_val = item.model.options.val_ext.len();
+        let item_formats: &[Option<u32>] = if formats.ids.is_empty() {
+            &[]
+        } else {
+            &formats.ids[fmt_offset..fmt_offset + n_val]
+        };
+        fmt_offset += n_val;
+        let def_table = crate::pivot_parts2::build_table_xml_from_cache(
+            wb,
+            item.model,
+            &prepared,
+            cache_id,
+            &item.table_name,
+            item_formats,
+        )?;
+        entries.push((item.table_part.clone(), def_table.into_bytes()));
+        entries.push((rels_path(&item.table_part), table_conn.as_bytes().to_vec()));
+        override_parts.push((item.table_part.clone(), "pivotTable"));
+        let (srels, _) = sheet_state.get_mut(&item.sheet_part).unwrap();
+        *srels = add_relationship(
+            srels,
+            &item.table_rid,
+            "pivotTable",
+            &relative_target(&item.sheet_part, &item.table_part),
+        )?;
+        attached.push((
+            item.model_idx,
+            AttachedPivot {
+                table_part: item.table_part.clone(),
+                cache_part: cache_part.clone(),
+            },
+        ));
+    }
+    for (part, kind) in &override_parts {
+        let mut tag = BytesStart::new("Override");
+        tag.push_attribute((
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/content-types",
+        ));
+        tag.push_attribute(("PartName", format!("/{part}").as_str()));
+        tag.push_attribute((
+            "ContentType",
+            format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml")
+                .as_str(),
+        ));
+        types = append_element(&types, "Types", &[tag])?;
+    }
+    entries.push(("xl/workbook.xml".into(), workbook));
+    entries.push(("xl/_rels/workbook.xml.rels".into(), workbook_rels));
+    for (sheet_part, (srels, _)) in sheet_state {
+        entries.push((rels_path(&sheet_part), srels));
+    }
+    entries.push(("[Content_Types].xml".into(), types));
+    entries.extend(formats.replacement);
+    crate::patch::append_entries(path, &entries)?;
+
+    let slicer_models: Vec<&crate::pivot_engine::PivotTableModel> = planned
+        .iter()
+        .filter(|item| !item.model.options.slicers.is_empty())
+        .map(|item| item.model)
+        .collect();
+    if !slicer_models.is_empty() {
+        let was_staged = crate::patch::stage_active_for(path);
+        if was_staged {
+            crate::patch::commit_stage(path)?;
+        }
+        let mut res = Ok(());
+        for model in slicer_models {
+            if let Err(err) = crate::pivot_parse::controls::save(path, wb, model, cache_id) {
+                res = Err(err);
+                break;
+            }
+        }
+        if was_staged {
+            crate::patch::begin_stage_for(path);
+        }
+        res?;
+    }
+    Ok(attached)
+}
+
+/// Update `refreshedBy` on an already-written `pivotCacheDefinition*.xml` part (e.g. after
+/// `controls::share` redirects another pivot table onto this cache).
+pub(crate) fn update_cache_refreshed_by(
+    path: &Path,
+    cache_part: &str,
+    refreshed_by: &str,
+) -> Result<()> {
+    let Some(bytes) = crate::xlsx::read_part(path, cache_part) else {
+        return Ok(());
+    };
+    let text = std::str::from_utf8(&bytes)?;
+    let updated = set_attr(text, "refreshedBy", &esc(refreshed_by));
+    if updated != text {
+        crate::patch::append_entries(path, &[(cache_part.to_owned(), updated.into_bytes())])?;
+    }
+    Ok(())
 }
 
 /// 将一等公民 [`crate::pivot_engine::PivotTableModel`] 挂入已保存的 `.xlsx`（默认 `"sheetcore"` 来源标记）。
@@ -479,17 +967,7 @@ fn attach_model_impl(
     model: &crate::pivot_engine::PivotTableModel,
     refreshed_by: &str,
 ) -> Result<u32> {
-    let valid_rect = |(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2 && r2 < 1_048_576 && c2 < 16_384;
-    ensure!(valid_rect(model.spec.source), "透视表源区域无效");
-    ensure!(valid_rect(model.rect), "透视表输出区域无效");
-    let valid_field = |col| col >= model.spec.source.1 && col <= model.spec.source.3;
-    ensure!(
-        model.spec.rows.iter().all(|f| valid_field(f.col))
-            && model.spec.cols.iter().all(|f| valid_field(f.col))
-            && model.spec.values.iter().all(|f| valid_field(f.col))
-            && model.spec.filters.iter().all(|f| valid_field(f.col)),
-        "透视表字段超出源区域"
-    );
+    validate_pivot_model(model)?;
     let target_sheet = wb
         .sheets
         .get(model.target_sheet)
@@ -511,26 +989,7 @@ fn attach_model_impl(
         refreshed_by,
         &formats.ids,
     )?;
-    if let Some(source_name) = &model.source_name {
-        let si = wb.sheets.iter().position(|s| s.name == model.source_sheet);
-        if crate::pivot_parse::named_pivot_source(wb, si, source_name)
-            .is_some_and(|(source_si, rect)| Some(source_si) == si && rect == model.spec.source)
-        {
-            let parsed = roxmltree::Document::parse(&def)?;
-            if let Some(node) = parsed
-                .descendants()
-                .find(|n| n.has_tag_name("worksheetSource"))
-            {
-                let range = node.range();
-                let tag = format!(
-                    r#"<worksheetSource name="{}" sheet="{}"/>"#,
-                    esc(source_name),
-                    esc(&model.source_sheet)
-                );
-                def.replace_range(range, &tag);
-            }
-        }
-    }
+    apply_named_source_override(wb, model, &mut def)?;
     write_parts(path, &plan, cache_id, table_idx, def, records, def_table, formats.replacement)?;
     if !model.options.slicers.is_empty() {
         let was_staged = crate::patch::stage_active_for(path);
@@ -554,7 +1013,6 @@ fn read_selected_parts(
     path: &Path,
     select: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
-    use std::io::Read;
     if crate::patch::stage_active_for(path) {
         let mut parts = Vec::new();
         for name in crate::patch::stage_entries(path) {
@@ -571,8 +1029,11 @@ fn read_selected_parts(
     let names: Vec<_> = zip.file_names().filter(|name| select(name)).map(str::to_owned).collect();
     let mut parts = Vec::new();
     for name in names {
-        let mut body = Vec::new();
-        zip.by_name(&name)?.read_to_end(&mut body)?;
+        let mut entry = zip.by_name(&name)?;
+        let body = crate::fixups::read_zip_entry_limited(
+            &mut entry,
+            crate::fixups::open_part_cap(&name),
+        )?;
         parts.push((name, body));
     }
     Ok(parts)
@@ -746,9 +1207,14 @@ fn add_calculated_fields_inner(
     if calc.is_empty() {
         return Ok(0);
     }
-    let entries = read_selected_parts(path, |name| pivot_field_part(name) || (sheet.is_some() && (name == "xl/workbook.xml" || name.ends_with(".rels"))))?;
+    let entries = read_selected_parts(path, |name| {
+        pivot_field_part(name)
+            || name.starts_with("xl/pivotTables/_rels/")
+            || (sheet.is_some() && (name == "xl/workbook.xml" || name.ends_with(".rels")))
+    })?;
     let targets = sheet.map(|sh| sheet_cache_targets(&entries, sh));
     let mut changed = Vec::new();
+    let mut cache_added: HashMap<String, usize> = HashMap::new();
     for (name, buf) in &entries {
         if !name.contains("pivotCacheDefinition") || !name.ends_with(".xml") {
             continue;
@@ -765,20 +1231,33 @@ fn add_calculated_fields_inner(
         let old_count: usize = text[count_start..count_start + count_len].parse().unwrap_or(0);
         let Some(close) = text.find("</cacheFields>") else { continue };
         let mut add = String::new();
+        let mut added_n = 0usize;
         for (n, f) in calc {
+            let needle = format!("<cacheField name=\"{}\"", esc(n));
+            if text[open..close].contains(&needle) {
+                continue;
+            }
             add.push_str(&format!(
                 "<cacheField name=\"{}\" numFmtId=\"0\" formula=\"{}\" databaseField=\"0\"/>",
                 esc(n),
                 esc(f)
             ));
+            added_n += 1;
         }
+        if added_n == 0 {
+            continue;
+        }
+        cache_added.insert(name.clone(), added_n);
         let mut out = String::with_capacity(text.len() + add.len());
         out.push_str(&text[..count_start]);
-        out.push_str(&(old_count + calc.len()).to_string());
+        out.push_str(&(old_count + added_n).to_string());
         out.push_str(&text[count_start + count_len..close]);
         out.push_str(&add);
         out.push_str(&text[close..]);
         changed.push((name.clone(), out.into_bytes()));
+    }
+    if cache_added.is_empty() {
+        return Ok(0);
     }
     // 透视表定义里的 pivotFields 条数必须与缓存字段数一致，否则 Excel 打不开（报「不能取得 Open 属性」）
     for (name, buf) in &entries {
@@ -790,6 +1269,33 @@ fn add_calculated_fields_inner(
                 continue;
             }
         }
+        let rels_name = rels_path(name);
+        let table_added = entries
+            .iter()
+            .find(|(p, _)| p == &rels_name)
+            .and_then(|(_, b)| tags(b).ok())
+            .and_then(|rel_tags| {
+                rel_tags.into_iter().find_map(|(_, e)| {
+                    if e.local_name().as_ref() == "Relationship"
+                        && attr(&e, "Type")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| t.ends_with("/pivotCacheDefinition"))
+                    {
+                        attr(&e, "Target")
+                            .ok()
+                            .flatten()
+                            .and_then(|t| resolve_target(name, &t).ok())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .map(|cache_part| cache_added.get(&cache_part).copied().unwrap_or(0))
+            .unwrap_or(calc.len());
+        if table_added == 0 {
+            continue;
+        }
         let Ok(text) = std::str::from_utf8(buf) else { continue };
         let Some(open) = text.find("<pivotFields count=\"") else { continue };
         let cs = open + "<pivotFields count=\"".len();
@@ -797,12 +1303,12 @@ fn add_calculated_fields_inner(
         let old: usize = text[cs..cs + cl].parse().unwrap_or(0);
         let Some(close) = text.find("</pivotFields>") else { continue };
         let mut ins = String::new();
-        for _ in 0..calc.len() {
+        for _ in 0..table_added {
             ins.push_str("<pivotField compact=\"0\" outline=\"0\" showAll=\"0\"/>");
         }
         let mut out = String::with_capacity(text.len() + ins.len());
         out.push_str(&text[..cs]);
-        out.push_str(&(old + calc.len()).to_string());
+        out.push_str(&(old + table_added).to_string());
         out.push_str(&text[cs + cl..close]);
         out.push_str(&ins);
         out.push_str(&text[close..]);
@@ -920,4 +1426,421 @@ fn set_attr(xml: &str, name: &str, val: &str) -> String {
         }
     }
     xml.to_string()
+}
+
+#[cfg(test)]
+mod f10_tests {
+    use super::*;
+    use crate::model::{Cell, Value, Workbook};
+    use crate::pivot::{Agg, GroupBy};
+    use crate::pivot_engine::{PivotTableModel, compute_table_with_styles, write_table_styled};
+    use crate::pivot_multi::{AxisField, PivotSpec2, ValueField};
+    use std::io::Read;
+
+    fn temp_xlsx(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cellan-f10-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("book.xlsx")
+    }
+
+    fn set_val(sh: &mut crate::model::Sheet, r: u32, c: u32, value: Value) {
+        sh.set(r, c, Cell { value, formula: None });
+    }
+
+    fn make_sales_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.name = "Sales".into();
+        let rows: &[(&str, &str, f64)] = &[
+            ("North", "Fruit", 10.0),
+            ("South", "Fruit", 20.0),
+            ("North", "Veg", 30.0),
+            ("South", "Veg", 40.0),
+        ];
+        set_val(sh, 0, 0, Value::Text("Region".into()));
+        set_val(sh, 0, 1, Value::Text("Category".into()));
+        set_val(sh, 0, 2, Value::Text("Amount".into()));
+        for (i, (r, c, v)) in rows.iter().enumerate() {
+            let row = (i + 1) as u32;
+            set_val(sh, row, 0, Value::Text((*r).into()));
+            set_val(sh, row, 1, Value::Text((*c).into()));
+            set_val(sh, row, 2, Value::Number(*v));
+        }
+        wb
+    }
+
+    fn attach_live_pivot(
+        wb: &mut Workbook,
+        name: &str,
+        row_col: u32,
+        agg: Agg,
+        anchor: (u32, u32),
+        save_data: bool,
+    ) {
+        let src_id = wb.sheets[0].identity;
+        let spec = PivotSpec2 {
+            source: (0, 0, 4, 2),
+            rows: vec![AxisField {
+                col: row_col,
+                group: GroupBy::None,
+            }],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 2,
+                agg,
+                label: None,
+                show_as: Default::default(),
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: Default::default(),
+        };
+        let mut model = PivotTableModel::new(
+            name.into(),
+            "Sales".into(),
+            Some(src_id),
+            0,
+            anchor,
+            spec,
+        );
+        model.options.save_data = save_data;
+        let computed = compute_table_with_styles(&wb.sheets[0], &wb.styles, &model);
+        let src_rev = wb.sheets[0].cell_revision();
+        let rect = write_table_styled(
+            &mut wb.sheets[0],
+            &mut wb.styles,
+            anchor,
+            &computed,
+            &model,
+        );
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        model.last_meta.rect = rect;
+        model.last_meta.record_written_styles(&wb.sheets[0]);
+        model.last_source_rev = src_rev;
+        wb.pivots.push(model);
+    }
+
+    fn zip_part_names(path: &Path) -> Vec<String> {
+        let f = std::fs::File::open(path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut names = Vec::with_capacity(z.len());
+        for i in 0..z.len() {
+            names.push(z.by_index_raw(i).unwrap().name().to_owned());
+        }
+        names.sort();
+        names
+    }
+
+    fn zip_read_bytes(path: &Path, name: &str) -> Vec<u8> {
+        let f = std::fs::File::open(path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut e = z.by_name(name).unwrap();
+        let mut buf = Vec::new();
+        e.read_to_end(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn f10_new_pivot_double_save_reopen_preserves_parts_and_skips_second_rebuild() {
+        let path = temp_xlsx("double-save");
+        let mut wb = make_sales_wb();
+        attach_live_pivot(&mut wb, "Pivot1", 0, Agg::Sum, (0, 5), true);
+        assert!(wb.pivots[0].modified);
+        assert!(wb.pivots[0].imported_part.is_none());
+
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        assert!(
+            !wb.pivots[0].modified,
+            "Save 1 receipt must clear pivot.modified"
+        );
+        let table_part = wb.pivots[0]
+            .imported_part
+            .clone()
+            .expect("Save 1 receipt must record imported_part");
+        let cache_part = wb.pivots[0]
+            .imported_cache
+            .clone()
+            .expect("Save 1 receipt must record imported_cache");
+        let def1 = zip_read_bytes(&path, &cache_part);
+        let tbl1 = zip_read_bytes(&path, &table_part);
+        let rec1 = zip_read_bytes(&path, "xl/pivotCache/pivotCacheRecords1.xml");
+        let def1_text = std::str::from_utf8(&def1).unwrap();
+        let expected_prefix = format!("refreshedBy=\"sheetcore:{}:", wb.pivot_session.token());
+        assert!(
+            def1_text.contains(&expected_prefix),
+            "cache refreshedBy must carry session signature: {def1_text}"
+        );
+
+        // Second save after editing an unrelated cell must retain session pivot parts verbatim.
+        set_val(&mut wb.sheets[0], 0, 25, Value::Text("note".into()));
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(
+            r2.used_cell_delta,
+            "Save 2 after unrelated cell edit should use cell delta without rebuilding pivot"
+        );
+        r2.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        assert!(!wb.pivots[0].modified);
+        assert_eq!(wb.pivots[0].imported_part.as_deref(), Some(table_part.as_str()));
+        assert_eq!(wb.pivots[0].imported_cache.as_deref(), Some(cache_part.as_str()));
+        assert_eq!(zip_read_bytes(&path, &cache_part), def1);
+        assert_eq!(zip_read_bytes(&path, &table_part), tbl1);
+        assert_eq!(zip_read_bytes(&path, "xl/pivotCache/pivotCacheRecords1.xml"), rec1);
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots.len(), 1);
+        assert!(!reopened.pivots[0].modified);
+        assert_eq!(reopened.pivots[0].spec.values[0].agg, Agg::Sum);
+        assert_eq!(reopened.sheets[0].value(0, 25), Value::Text("note".into()));
+    }
+
+    #[test]
+    fn f10_shared_source_pivots_deduplicate_cache_and_clean_cross_session_redundancy() {
+        let path = temp_xlsx("shared-cache");
+        let mut wb = make_sales_wb();
+        attach_live_pivot(&mut wb, "PivotRegion", 0, Agg::Sum, (0, 5), true);
+        attach_live_pivot(&mut wb, "PivotCategory", 1, Agg::Count, (10, 5), true);
+
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let names = zip_part_names(&path);
+        let defs: Vec<_> = names
+            .iter()
+            .filter(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
+            .collect();
+        let recs: Vec<_> = names
+            .iter()
+            .filter(|n| n.starts_with("xl/pivotCache/pivotCacheRecords") && n.ends_with(".xml"))
+            .collect();
+        let tbls: Vec<_> = names
+            .iter()
+            .filter(|n| n.starts_with("xl/pivotTables/pivotTable") && n.ends_with(".xml"))
+            .collect();
+        assert_eq!(defs.len(), 1, "two same-source pivots must share 1 cache definition: {defs:?}");
+        assert_eq!(recs.len(), 1, "two same-source pivots must share 1 cache records: {recs:?}");
+        assert_eq!(tbls.len(), 2, "must write both pivotTable parts: {tbls:?}");
+        assert_eq!(wb.pivots[0].imported_cache, wb.pivots[1].imported_cache);
+        assert!(!wb.pivots[0].modified && !wb.pivots[1].modified);
+
+        // Save 2 keeps the shared cache intact.
+        set_val(&mut wb.sheets[0], 0, 20, Value::Number(7.0));
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta);
+        r2.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        // Inject an unreferenced cross-session redundant sheetcore cache and reopen as a fresh session.
+        let orphan_def = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" refreshedBy=\"sheetcore:stale-prior-session\" recordCount=\"0\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:C5\" sheet=\"Sales\"/></cacheSource><cacheFields count=\"0\"/></pivotCacheDefinition>";
+        let wb_xml = zip_read_bytes(&path, "xl/workbook.xml");
+        let wb_rels = zip_read_bytes(&path, "xl/_rels/workbook.xml.rels");
+        let ct_xml = zip_read_bytes(&path, "[Content_Types].xml");
+        let wb_xml2 = add_cache_registration(&wb_xml, 99, "rIdPivotCache99").unwrap();
+        let wb_rels2 = add_relationship(
+            &wb_rels,
+            "rIdPivotCache99",
+            "pivotCacheDefinition",
+            "pivotCache/pivotCacheDefinition99.xml",
+        )
+        .unwrap();
+        let mut ov = BytesStart::new("Override");
+        ov.push_attribute(("xmlns", "http://schemas.openxmlformats.org/package/2006/content-types"));
+        ov.push_attribute(("PartName", "/xl/pivotCache/pivotCacheDefinition99.xml"));
+        ov.push_attribute((
+            "ContentType",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml",
+        ));
+        let ct_xml2 = append_element(&ct_xml, "Types", &[ov]).unwrap();
+        crate::patch::append_entries(
+            &path,
+            &[
+                ("xl/pivotCache/pivotCacheDefinition99.xml".into(), orphan_def.to_vec()),
+                ("xl/workbook.xml".into(), wb_xml2),
+                ("xl/_rels/workbook.xml.rels".into(), wb_rels2),
+                ("[Content_Types].xml".into(), ct_xml2),
+            ],
+        )
+        .unwrap();
+
+        let mut reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots.len(), 2);
+        assert_eq!(reopened.pivots[0].imported_cache, reopened.pivots[1].imported_cache);
+        set_val(&mut reopened.sheets[0], 1, 20, Value::Number(9.0));
+        let r3 = crate::xlsx::save_atomic_with_receipt(&path, &reopened).unwrap();
+        r3.adopt_document(&mut reopened, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let after_names = zip_part_names(&path);
+        assert!(
+            !after_names.iter().any(|n| n.contains("pivotCacheDefinition99")),
+            "cross-session unreferenced sheetcore cache must be cleaned up: {after_names:?}"
+        );
+        let live_defs: Vec<_> = after_names
+            .iter()
+            .filter(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
+            .collect();
+        assert_eq!(live_defs.len(), 1);
+    }
+
+    #[test]
+    fn f10_undo_after_save_strips_session_parts_and_restores_prior_pivot() {
+        // (a) Create pivot -> Save 1 -> Undo creation -> Save 2 must remove all pivot parts.
+        let path_a = temp_xlsx("undo-create");
+        let mut wb = make_sales_wb();
+        attach_live_pivot(&mut wb, "PivotUndoCreate", 0, Agg::Sum, (0, 5), true);
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path_a, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path_a, true);
+        assert!(!wb.pivots[0].modified);
+
+        // Undo creation: model is gone and pivots_removed_parts is empty (brand-new pivot had no pre-existing part).
+        wb.pivots.clear();
+        wb.pivots_removed_parts.clear();
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path_a, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path_a, true);
+        crate::xlsx::verify_saved_package(&path_a).unwrap();
+        let names_a = zip_part_names(&path_a);
+        assert!(
+            !names_a.iter().any(|n| n.starts_with("xl/pivot")),
+            "undoing pivot creation after Save 1 must strip session pivot parts: {names_a:?}"
+        );
+        assert!(crate::xlsx::load(&path_a).unwrap().pivots.is_empty());
+
+        // (b) Imported pivot (Sum) -> edit to Count -> Save 1 -> Undo back to pre-Save-1 snapshot
+        //     (which still has modified=false & same imported_part!) -> Save 2 must restore Sum!
+        let path_b = temp_xlsx("undo-imported");
+        let mut seed = make_sales_wb();
+        attach_live_pivot(&mut seed, "PivotImported", 0, Agg::Sum, (0, 5), true);
+        crate::xlsx::save_atomic(&path_b, &seed).unwrap();
+
+        let mut loaded = crate::xlsx::load(&path_b).unwrap();
+        assert_eq!(loaded.pivots.len(), 1);
+        assert!(!loaded.pivots[0].modified);
+        let pre_edit_snapshot = loaded.pivots[0].clone();
+
+        loaded.pivots[0].spec.values[0].agg = Agg::Count;
+        loaded.pivots[0].modified = true;
+        let rb1 = crate::xlsx::save_atomic_with_receipt(&path_b, &loaded).unwrap();
+        rb1.adopt_document(&mut loaded, &path_b, true);
+        assert!(!loaded.pivots[0].modified);
+        assert_eq!(crate::xlsx::load(&path_b).unwrap().pivots[0].spec.values[0].agg, Agg::Count);
+
+        // Undo back to pre-Save-1 snapshot (`modified == false`, same `imported_part`).
+        loaded.pivots[0] = pre_edit_snapshot;
+        let rb2 = crate::xlsx::save_atomic_with_receipt(&path_b, &loaded).unwrap();
+        rb2.adopt_document(&mut loaded, &path_b, true);
+        crate::xlsx::verify_saved_package(&path_b).unwrap();
+        let reopened_b = crate::xlsx::load(&path_b).unwrap();
+        assert_eq!(reopened_b.pivots.len(), 1);
+        assert_eq!(
+            reopened_b.pivots[0].spec.values[0].agg,
+            Agg::Sum,
+            "undoing edit back to pre-Save-1 snapshot must rebuild Sum rather than keeping Save 1 Count"
+        );
+
+        // (c) Session-created pivot: Save 1 (Sum) -> edit Max -> Save 2 -> Undo back to post-Save-1 -> Save 3.
+        let path_c = temp_xlsx("undo-session");
+        let mut wbc = make_sales_wb();
+        attach_live_pivot(&mut wbc, "PivotSession", 0, Agg::Sum, (0, 5), true);
+        let rc1 = crate::xlsx::save_atomic_with_receipt(&path_c, &wbc).unwrap();
+        rc1.adopt_document(&mut wbc, &path_c, true);
+        let post_save1 = wbc.pivots[0].clone();
+        assert!(!post_save1.modified);
+
+        wbc.pivots[0].spec.values[0].agg = Agg::Max;
+        wbc.pivots[0].modified = true;
+        let rc2 = crate::xlsx::save_atomic_with_receipt(&path_c, &wbc).unwrap();
+        rc2.adopt_document(&mut wbc, &path_c, true);
+        assert_eq!(crate::xlsx::load(&path_c).unwrap().pivots[0].spec.values[0].agg, Agg::Max);
+
+        wbc.pivots[0] = post_save1;
+        let rc3 = crate::xlsx::save_atomic_with_receipt(&path_c, &wbc).unwrap();
+        rc3.adopt_document(&mut wbc, &path_c, true);
+        crate::xlsx::verify_saved_package(&path_c).unwrap();
+        let reopened_c = crate::xlsx::load(&path_c).unwrap();
+        assert_eq!(reopened_c.pivots.len(), 1);
+        assert_eq!(reopened_c.pivots[0].spec.values[0].agg, Agg::Sum);
+    }
+
+    #[test]
+    fn f10_save_data_false_skips_records_part_and_roundtrips() {
+        let path = temp_xlsx("save-data-false");
+        let mut wb = make_sales_wb();
+        attach_live_pivot(&mut wb, "PivotNoData", 0, Agg::Sum, (0, 5), false);
+
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let names = zip_part_names(&path);
+        assert!(
+            !names.iter().any(|n| n.contains("pivotCacheRecords")),
+            "save_data=false must not emit pivotCacheRecords parts: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("xl/pivotCache/_rels/")),
+            "save_data=false must not emit pivotCacheDefinition.rels: {names:?}"
+        );
+        let cache_part = wb.pivots[0].imported_cache.as_deref().unwrap();
+        let def_bytes = zip_read_bytes(&path, cache_part);
+        let def_xml = std::str::from_utf8(&def_bytes).unwrap();
+        assert!(def_xml.contains("saveData=\"0\""), "missing saveData=0: {def_xml}");
+        assert!(def_xml.contains("recordCount=\"0\""), "missing recordCount=0: {def_xml}");
+        assert!(!def_xml.contains("r:id="), "save_data=false cache def must omit r:id: {def_xml}");
+
+        // Second save preserves saveData="0" without creating records.
+        set_val(&mut wb.sheets[0], 0, 22, Value::Number(123.0));
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta);
+        r2.adopt_document(&mut wb, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        assert!(!zip_part_names(&path).iter().any(|n| n.contains("pivotCacheRecords")));
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots.len(), 1);
+        assert!(!reopened.pivots[0].options.save_data);
+    }
+
+    #[test]
+    fn f10_concurrent_pivot_edit_during_save_keeps_modified_true() {
+        let path = temp_xlsx("concurrent-edit");
+        let mut live = make_sales_wb();
+        attach_live_pivot(&mut live, "PivotRace", 0, Agg::Sum, (0, 5), true);
+        let snapshot = live.clone();
+
+        // Background worker saves `snapshot` (Agg::Sum).
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &snapshot).unwrap();
+
+        // Meanwhile live document edits pivot to Agg::Avg before receipt adoption.
+        live.pivots[0].spec.values[0].agg = Agg::Avg;
+        live.pivots[0].modified = true;
+
+        r1.adopt_document(&mut live, &path, true);
+        assert!(live.pivots[0].imported_part.is_some());
+        assert!(live.pivots[0].imported_cache.is_some());
+        assert!(
+            live.pivots[0].modified,
+            "concurrent pivot edit during background save must keep modified=true"
+        );
+        assert!(live.dirty, "concurrent pivot edit must keep wb.dirty=true");
+
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &live).unwrap();
+        r2.adopt_document(&mut live, &path, true);
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        assert!(!live.pivots[0].modified);
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots.len(), 1);
+        assert_eq!(reopened.pivots[0].spec.values[0].agg, Agg::Avg);
+    }
 }

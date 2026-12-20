@@ -3085,9 +3085,12 @@ impl<'a> FreshSst<'a> {
         let existed_in_zip = zip
             .as_ref()
             .is_some_and(|z| z.index_for_name(SST_PART).is_some());
-        let mut xml = String::new();
+        // F25：已有 SST 只索引本次需要的串（借用 `needed_seen` 的 `&str`，零 `String` 克隆）；
+        // 现有正文在确认确有追加后才拷入输出，`!appended_any` 时完全跳过整份复制。
+        let mut existing_body: Option<(String, String, std::ops::Range<usize>)> = None;
+        let mut tail = String::new();
         let mut next_idx: u32 = 0;
-        let mut existing_plain: FxHashMap<String, u32> = FxHashMap::default();
+        let mut existing_plain: FxHashMap<&'a str, u32> = FxHashMap::default();
         let mut sst_prefix = String::new();
         let mut root_close = String::from("</sst>");
 
@@ -3208,9 +3211,11 @@ impl<'a> FreshSst<'a> {
                         if depth == 2 {
                             in_plain_t = false;
                         } else if depth == 1 {
-                            if cur_si_plain && cur_si_saw_t {
-                                let decoded = decode_xstring(&cur_t_buf).into_owned();
-                                existing_plain.entry(decoded).or_insert(cur_si_idx);
+                            if cur_si_plain && cur_si_saw_t && existing_plain.len() < needed_seen.len() {
+                                let decoded = decode_xstring(&cur_t_buf);
+                                if let Some(&needed) = needed_seen.get(decoded.as_ref()) {
+                                    existing_plain.entry(needed).or_insert(cur_si_idx);
+                                }
                             }
                             cur_si_plain = false;
                             cur_si_saw_t = false;
@@ -3224,17 +3229,12 @@ impl<'a> FreshSst<'a> {
                 }
             }
             ensure!(saw_root && depth == 0, "共享字符串缺少根标签");
-            xml.reserve(existing.len() + all_needed.len() * 32);
-            xml.push_str(&clean_open);
-            if !empty_root {
-                let close = close_pos.context("共享字符串缺少闭合标签")?;
-                xml.push_str(&existing[root_end..close]);
-            }
-        } else {
-            xml.reserve(160 + all_needed.len() * 32);
-            xml.push_str(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
-            );
+            let body = if empty_root {
+                0..0
+            } else {
+                root_end..close_pos.context("共享字符串缺少闭合标签")?
+            };
+            existing_body = Some((existing, clean_open, body));
         }
 
         let mut indices: FxHashMap<&'a str, u32> = FxHashMap::default();
@@ -3249,6 +3249,7 @@ impl<'a> FreshSst<'a> {
             next_idx = next_idx.checked_add(1).context("共享字符串索引溢出")?;
             indices.insert(s, idx);
             appended_any = true;
+            let xml = &mut tail;
             let preserve = s.starts_with(char::is_whitespace)
                 || s.ends_with(char::is_whitespace)
                 || s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'));
@@ -3297,6 +3298,22 @@ impl<'a> FreshSst<'a> {
 
         let modified = !existed_in_zip || appended_any;
         let final_xml = if modified {
+            let mut xml = String::new();
+            match existing_body.take() {
+                Some((existing, clean_open, body)) => {
+                    xml.reserve(clean_open.len() + body.len() + tail.len() + root_close.len());
+                    xml.push_str(&clean_open);
+                    xml.push_str(&existing[body]);
+                    drop(existing);
+                }
+                None => {
+                    xml.reserve(160 + tail.len() + root_close.len());
+                    xml.push_str(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+                    );
+                }
+            }
+            xml.push_str(&tail);
             xml.push_str(&root_close);
             xml.into_bytes()
         } else {
@@ -8537,8 +8554,10 @@ pub(super) fn rebuild_from_base(
                     let mut entry = local_zip
                         .by_name(part)
                         .with_context(|| format!("读取基准工作表失败: {part}"))?;
-                    let mut raw = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-                    entry.read_to_end(&mut raw)?;
+                    let raw = crate::fixups::read_zip_entry_limited(
+                        &mut entry,
+                        crate::fixups::MAX_SHEET_PART_BYTES,
+                    )?;
                     let base_xml = super::patch_xml_text(&raw, part)?;
                     let (rz, sig, meta) = build_ref(part, sheet, &base_xml)?;
                     Ok((part.clone(), sheet.identity, rz, sig, meta))
@@ -9851,5 +9870,67 @@ mod tests {
         let mut got2 = Vec::new();
         za2.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_end(&mut got2).unwrap();
         assert_eq!(got2, expected);
+    }
+
+    #[test]
+    fn f25_fresh_sst_skips_copy_when_all_needed_exist_and_appends_only_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("f25_sst.xlsx");
+        let mut sst_xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2004\" uniqueCount=\"2004\">",
+        );
+        // Index 0: rich text (must not be matched as plain)
+        sst_xml.push_str("<si><r><t>rich-only</t></r></si>");
+        // Index 1: leading-space preserved plain string
+        sst_xml.push_str("<si><t xml:space=\"preserve\"> lead</t></si>");
+        // Index 2: escaped _x000D_ plain string
+        sst_xml.push_str("<si><t>line1_x000D_line2</t></si>");
+        // Index 3..2003: thousands of unrelated strings that must not be cloned into existing_plain
+        for i in 0..2000u32 {
+            sst_xml.push_str(&format!("<si><t>unrelated_{i}</t></si>"));
+        }
+        // Index 2003: target plain string at the very tail
+        sst_xml.push_str("<si><t>tail-hit</t></si></sst>");
+
+        {
+            let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(SST_PART, opts).unwrap();
+            zw.write_all(sst_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Case 1: All needed strings already exist in SST_PART -> modified == false, xml empty (zero copy).
+        let mut s_hit = Sheet::new("S1");
+        s_hit.set(0, 0, Cell { value: Value::Text(" lead".into()), formula: None });
+        s_hit.set(1, 0, Cell { value: Value::Text("line1\rline2".into()), formula: None });
+        s_hit.set(2, 0, Cell { value: Value::Text("tail-hit".into()), formula: None });
+        let mut za = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let built = FreshSst::build(Some(&mut za), &[("xl/worksheets/sheet1.xml", &s_hit)])
+            .unwrap()
+            .expect("small sheet should produce FreshSst");
+        assert!(!built.modified, "all needed strings already existed in SST");
+        assert!(built.xml.is_empty(), "unmodified SST must skip copying existing XML");
+        assert_eq!(built.xml.capacity(), 0, "unmodified SST must allocate 0 output bytes");
+        assert_eq!(built.indices.get(" lead"), Some(&1));
+        assert_eq!(built.indices.get("line1\rline2"), Some(&2));
+        assert_eq!(built.indices.get("tail-hit"), Some(&2003));
+
+        // Case 2: Mix of existing + missing (including same text as rich-only at index 0) -> appends only missing.
+        let mut s_mix = s_hit.clone();
+        s_mix.set(3, 0, Cell { value: Value::Text("rich-only".into()), formula: None });
+        s_mix.set(4, 0, Cell { value: Value::Text(" brand-new ".into()), formula: None });
+        let built2 = FreshSst::build(Some(&mut za), &[("xl/worksheets/sheet1.xml", &s_mix)])
+            .unwrap()
+            .expect("mixed sheet should produce FreshSst");
+        assert!(built2.modified);
+        assert_eq!(built2.indices.get(" lead"), Some(&1));
+        assert_eq!(built2.indices.get("tail-hit"), Some(&2003));
+        assert_eq!(built2.indices.get("rich-only"), Some(&2004));
+        assert_eq!(built2.indices.get(" brand-new "), Some(&2005));
+        let out_str = String::from_utf8(built2.xml).unwrap();
+        assert!(!out_str.contains("count=\"2004\""), "count attr must be stripped when appending");
+        assert!(out_str.contains("<si><t>unrelated_1999</t></si>"));
+        assert!(out_str.ends_with("<si><t>rich-only</t></si><si><t xml:space=\"preserve\"> brand-new </t></si></sst>"));
     }
 }

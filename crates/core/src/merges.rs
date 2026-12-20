@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 /// 一张表除单元格之外的版式信息
@@ -73,9 +72,11 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
 
     // 1) workbook.xml：表名与 r:id 的顺序
     let mut order: Vec<(String, String)> = Vec::new(); // (name, r:id)
-    if let Ok(mut f) = zip.by_name("xl/workbook.xml") {
-        let mut xml = String::new();
-        let _ = f.read_to_string(&mut xml);
+    if let Some(xml) = crate::fixups::read_zip_part_string_limited(
+        &mut zip,
+        "xl/workbook.xml",
+        crate::fixups::MAX_META_PART_BYTES,
+    ) {
         let mut r = Reader::from_str(&xml);
         loop {
             match r.read_event() {
@@ -104,9 +105,11 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
 
     // 2) rels：r:id → 目标文件
     let mut targets: HashMap<String, String> = HashMap::new();
-    if let Ok(mut f) = zip.by_name("xl/_rels/workbook.xml.rels") {
-        let mut xml = String::new();
-        let _ = f.read_to_string(&mut xml);
+    if let Some(xml) = crate::fixups::read_zip_part_string_limited(
+        &mut zip,
+        "xl/_rels/workbook.xml.rels",
+        crate::fixups::MAX_META_PART_BYTES,
+    ) {
         let mut r = Reader::from_str(&xml);
         loop {
             match r.read_event() {
@@ -136,8 +139,12 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
     // dxf 格式表（styles.xml，全局一份，挂到每张表上）
     let mut dxfs: Vec<crate::cf::Dxf> = Vec::new();
     let mut styles_xml = String::new();
-    if let Ok(mut f) = zip.by_name("xl/styles.xml") {
-        let _ = f.read_to_string(&mut styles_xml);
+    if let Some(s) = crate::fixups::read_zip_part_string_limited(
+        &mut zip,
+        "xl/styles.xml",
+        crate::fixups::MAX_META_PART_BYTES,
+    ) {
+        styles_xml = s;
         dxfs = crate::cf::parse_dxfs(&styles_xml);
     }
 
@@ -152,9 +159,11 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
         } else {
             format!("xl/{target}")
         };
-        let Ok(mut f) = zip.by_name(&entry) else { continue };
-        let mut xml = String::new();
-        let _ = f.read_to_string(&mut xml);
+        let Some(xml) = crate::fixups::read_zip_part_string_limited(
+            &mut zip,
+            &entry,
+            crate::fixups::MAX_SHEET_PART_BYTES,
+        ) else { continue };
         let lay = sheet_layout(&xml, &dxfs, crate::cf::dxfs_unsupported(&styles_xml));
         if !lay.merges.is_empty()
             || lay.col_default.is_some()

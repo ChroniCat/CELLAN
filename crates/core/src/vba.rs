@@ -4,7 +4,6 @@
 //! 非宏版本）。所以保存后用这里把宏部件塞回去，并把内容类型与关系补上。
 
 use anyhow::Result;
-use std::io::Read;
 use std::path::Path;
 
 const VBA_PART: &str = "xl/vbaProject.bin";
@@ -17,10 +16,7 @@ const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vb
 pub fn read_vba(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
-    let mut f = zip.by_name(VBA_PART).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    crate::fixups::read_zip_part_limited(&mut zip, VBA_PART, crate::fixups::MAX_SHEET_PART_BYTES)
 }
 
 /// 保存后把宏塞回文件

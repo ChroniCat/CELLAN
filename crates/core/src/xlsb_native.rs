@@ -247,10 +247,10 @@ impl Shared {
 
 fn read<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, part: &str) -> Result<Vec<u8>> {
     let mut entry = zip.by_name(part)?;
-    let cap = usize::try_from(entry.size()).unwrap_or(0).min(64 * 1024 * 1024);
-    let mut data = Vec::with_capacity(cap);
-    entry.read_to_end(&mut data)?;
-    Ok(data)
+    Ok(crate::fixups::read_zip_entry_limited(
+        &mut entry,
+        crate::fixups::open_part_cap(part),
+    )?)
 }
 
 #[inline]

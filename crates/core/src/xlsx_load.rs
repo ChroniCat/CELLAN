@@ -555,7 +555,7 @@ impl Default for ParsedRawXf {
 /// Replaces the 6-pass `calamine` fake-ZIP + `style_theme` + `style_ext` + `cf::dxfs` pipeline.
 #[derive(Clone, Debug)]
 pub(super) struct ParsedStylesBook {
-    theme_palette: Vec<[u8; 3]>,
+    pub(super) theme_palette: Vec<[u8; 3]>,
     calamine_theme: Vec<[u8; 3]>,
     indexed_palette: [[u8; 3]; 64],
     num_fmts: HashMap<u32, String>,
@@ -1312,16 +1312,20 @@ impl ParsedStylesBook {
         }
         ensure!(depth == 0, "xl/styles.xml 未正常闭合");
         if saw_dxf && dxfs_end > dxfs_start {
-            book.dxfs = crate::cf::parse_dxfs(&styles_xml[dxfs_start..dxfs_end]);
+            book.dxfs = crate::cf::parse_dxfs_with_palettes(
+                &styles_xml[dxfs_start..dxfs_end],
+                &book.theme_palette,
+                &book.indexed_palette,
+            );
         }
         Ok(book)
     }
 }
 
-pub(super) fn parse_styles_from_zip<R: Read + Seek>(
+pub(super) fn read_theme_xml_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
-) -> Result<ParsedStylesBook> {
-    let theme_xml = if let Some(idx) = zip.index_for_name("xl/theme/theme1.xml") {
+) -> Option<String> {
+    if let Some(idx) = zip.index_for_name("xl/theme/theme1.xml") {
         zip.by_index(idx).ok().and_then(|mut f| {
             crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
         })
@@ -1335,7 +1339,13 @@ pub(super) fn parse_styles_from_zip<R: Read + Seek>(
                 crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
             })
         })
-    };
+    }
+}
+
+pub(super) fn parse_styles_from_zip<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<ParsedStylesBook> {
+    let theme_xml = read_theme_xml_from_zip(zip);
     let styles_xml = if zip.index_for_name("xl/styles.xml").is_some() {
         xml_part(zip, "xl/styles.xml")?
     } else {

@@ -284,11 +284,7 @@ fn read_zip_part<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut entry = zip.by_name(name).ok()?;
-    let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-    entry.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))
 }
 
 fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {

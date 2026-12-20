@@ -58,6 +58,45 @@ pub(crate) fn read_zip_entry_string_limited<R: Read>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// 按名读取已打开包内的部件（带解压上限）；缺失、超限或读失败均返回 `None`（调用方跳过该部件）。
+pub(crate) fn read_zip_part_limited<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    cap: u64,
+) -> Option<Vec<u8>> {
+    let mut entry = zip.by_name(name).ok()?;
+    read_zip_entry_limited(&mut entry, cap).ok()
+}
+
+/// [`read_zip_part_limited`] 的 UTF-8 文本版。
+pub(crate) fn read_zip_part_string_limited<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    let mut entry = zip.by_name(name).ok()?;
+    read_zip_entry_string_limited(&mut entry, cap).ok()
+}
+
+/// 打开路径上按部件选择上限：承载数据的透视缓存/透视表、批注与外部链接缓存沿用 512 MiB，
+/// 其余元信息部件 64 MiB。
+pub(crate) fn open_part_cap(name: &str) -> u64 {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("xl/worksheets/") && !lower.contains("/_rels/")
+        || lower == "xl/sharedstrings.xml"
+        || lower == "xl/sharedstrings.bin"
+        || lower.contains("pivotcachedefinition")
+        || lower.contains("pivotcacherecords")
+        || lower.starts_with("xl/pivottables/") && !lower.contains("/_rels/")
+        || lower.starts_with("xl/externallinks/") && !lower.contains("/_rels/")
+        || (lower.contains("comments") || lower.contains("threadedcomment")) && !lower.ends_with(".rels")
+    {
+        MAX_SHEET_PART_BYTES
+    } else {
+        MAX_META_PART_BYTES
+    }
+}
+
 /// 只读磁盘上的包，不看暂存（用于读"基准文件"，那是另一个文件）
 pub fn read_part_file(path: &Path, name: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
@@ -1940,4 +1979,137 @@ pub fn normalise_workbook_ct(path: &std::path::Path, macro_enabled: bool) -> any
     }
     crate::patch::append_entry(path, "[Content_Types].xml", out.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod f04_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn build_high_ratio_zip(entry_name: &str, repeated_byte: u8, uncompressed_len: usize) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(entry_name, opts).unwrap();
+            let block = vec![repeated_byte; 64 * 1024];
+            let mut rem = uncompressed_len;
+            while rem > 0 {
+                let n = rem.min(block.len());
+                zw.write_all(&block[..n]).unwrap();
+                rem -= n;
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn spoof_zip_uncompressed_size(zip_bytes: &mut [u8], fake_size: u32) {
+        // Patch local file header (PK\x03\x04, uncompressed size at +22..+26)
+        // and central directory header (PK\x01\x02, uncompressed size at +24..+28).
+        let le = fake_size.to_le_bytes();
+        let mut i = 0;
+        while i + 30 <= zip_bytes.len() {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+                zip_bytes[i + 22..i + 26].copy_from_slice(&le);
+            } else if &zip_bytes[i..i + 4] == b"PK\x01\x02" && i + 46 <= zip_bytes.len() {
+                zip_bytes[i + 24..i + 28].copy_from_slice(&le);
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn f04_read_zip_entry_limited_rejects_high_ratio_and_spoofed_header_bomb() {
+        // 4 MiB of repeated ASCII spaces compresses to ~4 KiB (~1000:1 Deflate ratio).
+        let raw = build_high_ratio_zip("customXml/item1.xml", b' ', 4 * 1024 * 1024);
+        assert!(raw.len() < 32 * 1024, "fixture must be high compression ratio, got {} B", raw.len());
+
+        // 1. Honest header exceeding cap is rejected before decompressing.
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+        let mut entry = zip.by_name("customXml/item1.xml").unwrap();
+        let err = read_zip_entry_limited(&mut entry, 64 * 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(entry);
+        assert!(read_zip_part_string_limited(&mut zip, "customXml/item1.xml", 64 * 1024).is_none());
+
+        // 2. Spoofed ZIP header claiming uncompressed size = 16 bytes while actual Deflate
+        //    stream expands to 4 MiB must still stop at cap + 1 and return InvalidData.
+        let mut spoofed = raw;
+        spoof_zip_uncompressed_size(&mut spoofed, 16);
+        let mut zip2 = zip::ZipArchive::new(std::io::Cursor::new(&spoofed)).unwrap();
+        let mut entry2 = zip2.by_name("customXml/item1.xml").unwrap();
+        assert_eq!(entry2.size(), 16, "header size should be spoofed");
+        let err2 = read_zip_entry_limited(&mut entry2, 64 * 1024).unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn f04_open_skips_oversized_high_ratio_auxiliary_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f04_bomb_aux.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Text("ok-cell".into()),
+                formula: None,
+            },
+        );
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        // Inject high-compression-ratio (>64 MiB uncompressed, ~65 KiB compressed) auxiliary parts
+        // into the saved .xlsx: customXml/item1.xml (audit), docProps/custom.xml (audit/sources),
+        // and xl/tables/table1.xml (table loader).
+        let orig = std::fs::read(&path).unwrap();
+        let bomb_path = dir.path().join("f04_bomb_aux_injected.xlsx");
+        {
+            let mut src = zip::ZipArchive::new(std::io::Cursor::new(&orig)).unwrap();
+            let mut dst = zip::ZipWriter::new(std::fs::File::create(&bomb_path).unwrap());
+            for i in 0..src.len() {
+                let entry = src.by_index(i).unwrap();
+                if entry.name() == "docProps/custom.xml" {
+                    continue;
+                }
+                dst.raw_copy_file(entry).unwrap();
+            }
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let over_cap = (MAX_META_PART_BYTES as usize) + 64 * 1024;
+            let block = vec![b' '; 64 * 1024];
+            for name in ["customXml/item1.xml", "docProps/custom.xml"] {
+                dst.start_file(name, opts).unwrap();
+                let mut rem = over_cap;
+                while rem > 0 {
+                    let n = rem.min(block.len());
+                    dst.write_all(&block[..n]).unwrap();
+                    rem -= n;
+                }
+            }
+            dst.finish().unwrap();
+        }
+        let file_len = std::fs::metadata(&bomb_path).unwrap().len();
+        assert!(
+            file_len < 512 * 1024,
+            "injected workbook should stay small (<512 KiB) via high compression ratio, got {file_len}"
+        );
+
+        let loaded = crate::xlsx::load(&bomb_path).expect("oversized auxiliary parts must not fail/abort open");
+        assert_eq!(
+            loaded.sheets[0].value(0, 0),
+            crate::model::Value::Text("ok-cell".into())
+        );
+        assert!(loaded.audit.log.is_none());
+        assert!(loaded.audit.stripped_marker.is_none());
+        assert!(crate::pic::read_part(&bomb_path, "customXml/item1.xml").is_none());
+    }
+
+    #[test]
+    fn f04_audit_decode_base64_rejects_oversized_payload() {
+        let huge = "A".repeat(48 * 1024 * 1024 + 4);
+        let err = crate::audit::AuditLog::decode_base64(&huge).unwrap_err();
+        assert!(err.to_string().contains("上限"), "unexpected error: {err:#}");
+    }
 }

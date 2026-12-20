@@ -529,21 +529,26 @@ pub(crate) fn save(
     let extended_id = 1_000_000_000u32
         .checked_add(cache_id)
         .context("缓存编号溢出")?;
-    let ext = format!(
-        r#"<ext xmlns="{MAIN}" uri="{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}"><x14:pivotCacheDefinition xmlns:x14="{X14}" pivotCacheId="{extended_id}"/></ext>"#
-    );
-    if roxmltree::Document::parse(&cache_def)?
-        .root_element()
-        .children()
-        .any(|n| n.has_tag_name("extLst"))
-    {
-        insert(&mut cache_def, "extLst", &ext)?;
-    } else {
-        insert(
-            &mut cache_def,
-            "pivotCacheDefinition",
-            &format!(r#"<extLst xmlns="{MAIN}">{ext}</extLst>"#),
-        )?;
+    let has_pivot_cache_ext = roxmltree::Document::parse(&cache_def)?
+        .descendants()
+        .any(|n| n.has_tag_name((X14, "pivotCacheDefinition")));
+    if !has_pivot_cache_ext {
+        let ext = format!(
+            r#"<ext xmlns="{MAIN}" uri="{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}"><x14:pivotCacheDefinition xmlns:x14="{X14}" pivotCacheId="{extended_id}"/></ext>"#
+        );
+        if roxmltree::Document::parse(&cache_def)?
+            .root_element()
+            .children()
+            .any(|n| n.has_tag_name("extLst"))
+        {
+            insert(&mut cache_def, "extLst", &ext)?;
+        } else {
+            insert(
+                &mut cache_def,
+                "pivotCacheDefinition",
+                &format!(r#"<extLst xmlns="{MAIN}">{ext}</extLst>"#),
+            )?;
+        }
     }
     let source = wb
         .sheets
@@ -948,7 +953,11 @@ fn omit(xml: &str, test: impl Fn(roxmltree::Node) -> bool) -> Result<String> {
     Ok(out)
 }
 /// Remove object parts/anchors owned by controls actually deleted from a supported pivot.
-pub(crate) fn prune(path: &Path, wb: &Workbook) -> Result<()> {
+pub(crate) fn prune(
+    path: &Path,
+    wb: &Workbook,
+    extra_removed_base: Option<(&Path, &std::collections::HashSet<String>)>,
+) -> Result<()> {
     use std::collections::HashSet;
     let mut changed: HashSet<String> = wb
         .pivots
@@ -958,6 +967,20 @@ pub(crate) fn prune(path: &Path, wb: &Workbook) -> Result<()> {
         .collect();
     if let Some(base) = &wb.path {
         for part in &wb.pivots_removed_parts {
+            if let Some(data) = crate::fixups::read_part_file(base, part)
+                && let Ok(s) = std::str::from_utf8(&data)
+                && let Ok(d) = roxmltree::Document::parse(s)
+                && let Some(name) = d.root_element().attribute("name")
+            {
+                changed.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some((base, removed_parts)) = extra_removed_base {
+        for part in removed_parts {
+            if !part.starts_with("xl/pivotTables/") || !part.ends_with(".xml") {
+                continue;
+            }
             if let Some(data) = crate::fixups::read_part_file(base, part)
                 && let Ok(s) = std::str::from_utf8(&data)
                 && let Ok(d) = roxmltree::Document::parse(s)
@@ -1123,7 +1146,9 @@ pub(crate) fn prune(path: &Path, wb: &Workbook) -> Result<()> {
 }
 
 /// Excel permits distinct PivotTables to share a slicer only when they also share a PivotCache.
-pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
+/// Returns `(table_part, canonical_cache_part)` pairs for any tables whose cache was redirected,
+/// and removes any secondary caches that became unreferenced after redirection.
+pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>> {
     let mut groups: BTreeMap<(&str, &str, (u32, u32, u32, u32)), Vec<&PivotTableModel>> =
         BTreeMap::new();
     for p in &wb.pivots {
@@ -1138,7 +1163,7 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
     }
     groups.retain(|_, g| g.len() > 1);
     if groups.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let mut pkg = Parts {
@@ -1166,6 +1191,8 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
             }
         }
     }
+    let mut remapped: Vec<(String, String)> = Vec::new();
+    let mut redirected_caches: std::collections::HashSet<String> = std::collections::HashSet::new();
     for group in groups.values() {
         let first = group
             .iter()
@@ -1176,6 +1203,8 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
         for p in group {
             let (part, _, cache) = tables.get(&p.name).context("共享报表不存在")?;
             if cache != canonical {
+                redirected_caches.insert(cache.clone());
+                remapped.push((part.clone(), canonical.clone()));
                 let mut x = pkg.read(part).context("缺少透视表")?;
                 let d = roxmltree::Document::parse(&x)?;
                 let a = d
@@ -1221,6 +1250,85 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
             }
         }
     }
+    let mut removed_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !redirected_caches.is_empty() {
+        let remap_map: HashMap<&str, &str> = remapped
+            .iter()
+            .map(|(t, c)| (t.as_str(), c.as_str()))
+            .collect();
+        let still_used: std::collections::HashSet<&str> = tables
+            .values()
+            .map(|(tpart, _, orig_cache)| {
+                remap_map
+                    .get(tpart.as_str())
+                    .copied()
+                    .unwrap_or(orig_cache.as_str())
+            })
+            .collect();
+        let orphan_caches: Vec<String> = redirected_caches
+            .into_iter()
+            .filter(|c| !still_used.contains(c.as_str()))
+            .collect();
+        if !orphan_caches.is_empty() {
+            let mut removed_wb_rids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (rid, kind, target) in pkg.rels(WB) {
+                if kind.ends_with("/pivotCacheDefinition") && orphan_caches.contains(&target) {
+                    removed_wb_rids.insert(rid);
+                }
+            }
+            let all_live_record_targets: std::collections::HashSet<String> = pkg
+                .rels(WB)
+                .into_iter()
+                .filter(|(_, k, t)| {
+                    k.ends_with("/pivotCacheDefinition") && !orphan_caches.contains(t)
+                })
+                .flat_map(|(_, _, cache_part)| {
+                    pkg.rels(&cache_part)
+                        .into_iter()
+                        .filter(|(_, k, _)| k.ends_with("/pivotCacheRecords"))
+                        .map(|(_, _, r)| r)
+                })
+                .collect();
+            for cache in &orphan_caches {
+                for (_, kind, rec) in pkg.rels(cache) {
+                    if kind.ends_with("/pivotCacheRecords") && !all_live_record_targets.contains(&rec) {
+                        removed_parts.insert(rec.clone());
+                        removed_parts.insert(rels_path(&rec));
+                    }
+                }
+                removed_parts.insert(cache.clone());
+                removed_parts.insert(rels_path(cache));
+            }
+            if !removed_wb_rids.is_empty() {
+                if let Some(wb_xml) = pkg.read(WB) {
+                    let clean_wb = omit(&wb_xml, |n| {
+                        n.has_tag_name("pivotCache")
+                            && n.attribute((REL, "id"))
+                                .is_some_and(|rid| removed_wb_rids.contains(rid))
+                    })?;
+                    pkg.put(WB, clean_wb);
+                }
+                let wb_rels_part = rels_path(WB);
+                if let Some(wb_rels_xml) = pkg.read(&wb_rels_part) {
+                    let clean_rels = omit(&wb_rels_xml, |n| {
+                        n.has_tag_name("Relationship") && removed_wb_rids.contains(attr(n, "Id"))
+                    })?;
+                    pkg.put(&wb_rels_part, clean_rels);
+                }
+            }
+            let types = "[Content_Types].xml";
+            if let Some(tx) = pkg.read(types) {
+                let clean_types = omit(&tx, |n| {
+                    n.has_tag_name("Override")
+                        && removed_parts.contains(attr(n, "PartName").trim_start_matches('/'))
+                })?;
+                if clean_types != tx {
+                    pkg.put(types, clean_types);
+                }
+            }
+        }
+    }
     let output = pkg
         .writes
         .into_iter()
@@ -1230,5 +1338,8 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<()> {
     if !output.is_empty() {
         crate::patch::append_entries(path, &output)?;
     }
-    Ok(())
+    if !removed_parts.is_empty() {
+        crate::patch::remove_entries(path, &removed_parts.into_iter().collect::<Vec<_>>())?;
+    }
+    Ok(remapped)
 }

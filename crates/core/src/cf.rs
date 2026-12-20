@@ -4081,9 +4081,17 @@ pub fn parse_dxfs(xml: &str) -> Vec<Dxf> {
 
 /// 解析 xl/styles.xml 里的 <dxfs>（完整解析 rgb / theme+tint / indexed 含自定义调色板）
 pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -> Vec<Dxf> {
-    let mut out = Vec::new();
     let indexed_palette = crate::style_theme::parse_indexed_palette(xml);
-    let palette = &theme.palette;
+    parse_dxfs_with_palettes(xml, &theme.palette, &indexed_palette)
+}
+
+/// 解析 `<dxfs>` 片段，直接复用调用方已解析的主题调色板与自定义索引调色板（避免二次扫描 `styles.xml`）。
+pub(crate) fn parse_dxfs_with_palettes(
+    xml: &str,
+    palette: &[[u8; 3]],
+    indexed_palette: &[[u8; 3]; 64],
+) -> Vec<Dxf> {
+    let mut out = Vec::new();
     let mut r = Reader::from_str(xml);
     let mut in_dxfs = false;
     let mut cur: Option<Dxf> = None;
