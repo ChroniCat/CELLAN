@@ -3682,7 +3682,7 @@ pub struct Calc<'a> {
     /// 区域缓存已占用的值数量，防止把逐行累积的区间全缓存下来
     cache_vals: usize,
     count_indexes: functions::CountIndexes,
-    cache_order: std::collections::BTreeSet<(u64, RangeKey)>,
+    cache_order: std::collections::BinaryHeap<std::cmp::Reverse<(u64, RangeKey)>>,
     cache_clock: u64,
     criteria_cache: FxHashMap<CriteriaKey, FValue>,
     grouped_criteria: [functions::GroupedCriteria; 2],
@@ -18215,24 +18215,47 @@ impl<'a> Calc<'a> {
 
     fn cache_get(&mut self, key: RangeKey) -> Option<std::sync::Arc<Vec<FValue>>> {
         let (values, last) = self.range_cache.get_mut(&key)?;
-        self.cache_order.remove(&(*last, key));
         self.cache_clock += 1;
         *last = self.cache_clock;
-        self.cache_order.insert((*last, key));
         Some(values.clone())
     }
 
     fn cache_put(&mut self, key: RangeKey, vals: std::sync::Arc<Vec<FValue>>) -> std::sync::Arc<Vec<FValue>> {
         const LIMIT: usize = 4_000_000;
-        if self.requested.is_some() || vals.len() > LIMIT { return vals; }
-        if let Some(existing) = self.cache_get(key) { return existing; }
-        while self.cache_vals + vals.len() > LIMIT {
-            let Some((_, oldest)) = self.cache_order.pop_first() else { break };
-            self.cache_vals -= self.range_cache.remove(&oldest).unwrap().0.len();
+        self.cache_put_with_limit(key, vals, LIMIT)
+    }
+
+    fn cache_put_with_limit(
+        &mut self,
+        key: RangeKey,
+        vals: std::sync::Arc<Vec<FValue>>,
+        limit: usize,
+    ) -> std::sync::Arc<Vec<FValue>> {
+        if self.requested.is_some() || vals.len() > limit {
+            return vals;
+        }
+        if let Some(existing) = self.cache_get(key) {
+            return existing;
+        }
+        while self.cache_vals + vals.len() > limit {
+            let Some(std::cmp::Reverse((stamp, oldest))) = self.cache_order.pop() else {
+                break;
+            };
+            let Some((entry_vals, current_stamp)) = self.range_cache.get(&oldest) else {
+                continue;
+            };
+            if *current_stamp != stamp {
+                // Entry was promoted by an O(1) `cache_get` hit; lazily re-heap with its fresh clock.
+                self.cache_order.push(std::cmp::Reverse((*current_stamp, oldest)));
+                continue;
+            }
+            let len = entry_vals.len();
+            self.range_cache.remove(&oldest);
+            self.cache_vals -= len;
         }
         self.cache_clock += 1;
         self.cache_vals += vals.len();
-        self.cache_order.insert((self.cache_clock, key));
+        self.cache_order.push(std::cmp::Reverse((self.cache_clock, key)));
         self.range_cache.insert(key, (vals.clone(), self.cache_clock));
         vals
     }

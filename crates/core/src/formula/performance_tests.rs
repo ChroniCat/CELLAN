@@ -570,12 +570,52 @@ fn deep_range_of_independent_formulas_is_materialized_in_linear_reads() {
 fn range_cache_hit_promotes_the_entry() {
     let wb = Workbook::new_blank();
     let mut calc = Calc::new(&wb);
-    let keys = [(0, 0, 0, 2, 0), (0, 1, 0, 2, 0)];
-    for key in keys {
-        calc.cache_put(key, Default::default());
-    }
+    let keys = [(0, 0, 0, 2, 0), (0, 1, 0, 2, 0), (0, 2, 0, 2, 0)];
+    let two = std::sync::Arc::new(vec![FValue::Empty; 2]);
+    calc.cache_put_with_limit(keys[0], two.clone(), 4);
+    calc.cache_put_with_limit(keys[1], two.clone(), 4);
     calc.cache_get(keys[0]).unwrap();
-    assert_eq!(calc.cache_order.first().unwrap().1, keys[1]);
+    // O(1) hit promotion updates last_used without duplicating heap entries.
+    assert!(calc.range_cache[&keys[0]].1 > calc.range_cache[&keys[1]].1);
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
+    // Overflowing the budget lazily re-heaps `keys[0]` and evicts the older `keys[1]`.
+    calc.cache_put_with_limit(keys[2], two, 4);
+    assert!(calc.range_cache.contains_key(&keys[0]));
+    assert!(!calc.range_cache.contains_key(&keys[1]));
+    assert!(calc.range_cache.contains_key(&keys[2]));
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
+}
+
+/// F16: sustained churn across thousands of small ranges keeps exact LRU promotion
+/// and bounded lazy-heap size (`cache_order.len() == range_cache.len()`), avoiding O(n²) scans.
+#[test]
+fn range_cache_lazy_heap_churn_preserves_lru_and_bounds_heap() {
+    let wb = Workbook::new_blank();
+    let mut calc = Calc::new(&wb);
+    let ten = std::sync::Arc::new(vec![FValue::Empty; 10]);
+    let limit = 10_000; // 1,000 entries of 10 values each
+    let hot_count = 50i64;
+    for c in 0..hot_count {
+        calc.cache_put_with_limit((0, 0, c, 9, c), ten.clone(), limit);
+    }
+    for i in hot_count..10_000i64 {
+        if i % 500 == 0 {
+            for c in 0..hot_count {
+                assert!(calc.cache_get((0, 0, c, 9, c)).is_some());
+            }
+        }
+        calc.cache_put_with_limit((0, 0, i, 9, i), ten.clone(), limit);
+    }
+    for c in 0..hot_count {
+        assert!(
+            calc.range_cache.contains_key(&(0, 0, c, 9, c)),
+            "promoted hot range col {c} was unexpectedly evicted"
+        );
+    }
+    let exact_vals: usize = calc.range_cache.values().map(|(v, _)| v.len()).sum();
+    assert_eq!(calc.cache_vals, exact_vals);
+    assert!(calc.cache_vals <= limit);
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
 }
 
 #[test]
