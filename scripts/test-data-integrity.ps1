@@ -1956,6 +1956,8 @@ try {
         "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync",
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
         "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
+        "wps_regression_tests::autosum_filtered_generates_subtotal_across_ribbon_shortcuts_and_variants",
+        "wps_regression_tests::autosum_filtered_multicell_protection_undo_roundtrip_and_collab",
         "small_dialogs::cell_sheet::tests::resolve_hyperlink_target_preserves_external_fragment_and_relative_paths",
         "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select",
         "ui_kit::state_tests::guard_ime_events_preserves_ctrl_shift_arrows_and_repeats_and_unlocks_stale_composing",

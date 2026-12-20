@@ -2197,7 +2197,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/structural_ops.rs", 5),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/wps_menus.rs", 22),
-    ("crates/app/src/wps_tools.rs", 17),
+    ("crates/app/src/wps_tools.rs", 15),
 ];
 
 /// 裸输入框已全部迁入 ui_kit。保留原棘轮接口，禁止新增额度。

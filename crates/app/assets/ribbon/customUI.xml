@@ -743,13 +743,18 @@
       <tab id="TabFormulas" label="公式" keytip="M">
         <group id="GroupFunctionLibrary" label="函数库">
           <button id="InsertFunction" label="插入函数" size="large" sizeString="58" imageMso="Fx" onAction="InsertFunction"/>
-          <menu id="AutoSumMenu2" label="自动求和" size="large" sizeString="58" imageMso="Sum" keytip="U">
-            <button id="SumFn" label="求和 (SUM)" onAction="InsertFn:SUM"/>
-            <button id="AvgFn" label="平均值 (AVERAGE)" onAction="InsertFn:AVERAGE"/>
-            <button id="CountFn" label="计数 (COUNT)" onAction="InsertFn:COUNT"/>
-            <button id="MaxFn" label="最大值 (MAX)" onAction="InsertFn:MAX"/>
-            <button id="MinFn" label="最小值 (MIN)" onAction="InsertFn:MIN"/>
-          </menu>
+          <splitButton id="AutoSumSplit2" label="自动求和" size="large" sizeString="58" imageMso="Sum" keytip="U">
+            <button id="AutoSum2" label="自动求和" imageMso="Sum" screentip="对上方连续数字求和" onAction="AutoSum" keytip="U"/>
+            <menu id="AutoSumMenu2">
+              <button id="SumFn" label="求和" imageMso="Sum" onAction="AutoSum"/>
+              <button id="AvgFn" label="平均值" onAction="AutoAverage"/>
+              <button id="CountFn" label="计数" onAction="AutoCount"/>
+              <button id="MaxFn" label="最大值" onAction="AutoMax"/>
+              <button id="MinFn" label="最小值" onAction="AutoMin"/>
+              <menuSeparator id="AutoSumSep2"/>
+              <button id="MoreFnItem2" label="其他函数…" imageMso="Fx" onAction="InsertFunction"/>
+            </menu>
+          </splitButton>
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <box boxStyle="horizontal">
               <menu id="RecentFnMenu" label="最近使用的函数" imageMso="FnBook" sizeString="122" keytip="R">
