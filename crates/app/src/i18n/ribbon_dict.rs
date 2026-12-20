@@ -837,6 +837,8 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("切换行/列", "Switch Row/Column"),
     ("一键互换分类轴与数据系列方向", "Swap data series between rows and columns"),
     ("元素与分析", "Elements & Analytics"),
+    ("图表筛选", "Chart Filters"),
+    ("按系列或类别筛选当前图表数据", "Filter chart data by series or categories"),
     ("数据标签", "Data Labels"),
     ("显示或隐藏数值数据标签", "Show or hide value data labels"),
     ("回归趋势线", "Trendline"),

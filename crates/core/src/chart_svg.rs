@@ -79,6 +79,8 @@ fn dash_attr(d: LineDash) -> &'static str {
 
 /// 将任意图表导出为独立高清矢量 SVG 字符串
 pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem) -> String {
+    let chart_cow = chart.effective_for_display();
+    let chart = chart_cow.as_ref();
     let w = width.max(240.0);
     let h = height.max(180.0);
     let th = theme_spec(chart.style.theme);

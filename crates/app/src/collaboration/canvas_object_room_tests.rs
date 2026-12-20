@@ -1361,3 +1361,90 @@ fn collab_goto_objects_mixed_delete_is_one_room_step_with_undo_redo_and_save() {
     guest_a.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_canvas_chart_filter_sync_undo_redo_and_xlsx_roundtrip() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-chart-filter");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("chart_filter_room.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    {
+        let sh = seed_wb.sheet_mut(0);
+        sh.set(0, 2, cell_text("成本"));
+        sh.set(1, 2, cell_num(70.0));
+        sh.set(2, 2, cell_num(95.0));
+        sh.set(3, 2, cell_num(110.0));
+    }
+    let ch = sheetcore::chart_engine::build_smart_chart(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 2),
+        "经营趋势",
+        ChartKind::Line,
+        false,
+        Some(&seed_wb.styles),
+        seed_wb.date_system,
+    );
+    {
+        let sh = seed_wb.sheet_mut(0);
+        sh.charts.push(ch);
+        sh.charts_dirty = true;
+    }
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "guest joins chart filter room", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot && p[1].wb.sheet(0).charts.len() == 1
+    });
+
+    // Guest applies category + series + name-mode filter via real ChartFilterDraft entrypoint.
+    guest.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+    let mut draft = crate::chart_ui::ChartFilterDraft::from_chart(&guest.wb.sheet(0).charts[0]);
+    draft.series_checked[1] = false;
+    draft.set_cat_hidden(1, true);
+    draft.cat_name_mode = sheetcore::charts::ChartNameSource::None;
+    assert!(guest.apply_chart_filter_draft(0, &draft));
+    poll_until(&mut [&mut host, &mut guest], "chart filter converges to host and guest", |p| {
+        p.iter().all(|a| {
+            let c = &a.wb.sheet(0).charts[0];
+            c.hidden_categories == vec![1]
+                && c.series[1].hidden
+                && !c.series[0].hidden
+                && c.cat_name_mode == sheetcore::charts::ChartNameSource::None
+        })
+    });
+
+    // Undo and Redo converge cleanly across the room.
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "undo clears chart filter across room", |p| {
+        p.iter().all(|a| !a.wb.sheet(0).charts[0].has_any_filter())
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "redo reapplies chart filter across room", |p| {
+        p.iter().all(|a| {
+            let c = &a.wb.sheet(0).charts[0];
+            c.hidden_categories == vec![1]
+                && c.series[1].hidden
+                && c.cat_name_mode == sheetcore::charts::ChartNameSource::None
+        })
+    });
+
+    // Delegated save persists chart filter to disk and reloads cleanly.
+    guest.save(false);
+    poll_until(&mut [&mut host, &mut guest], "delegated save writes chart filter", |p| {
+        !p[0].wb.dirty && !p[1].wb.dirty
+    });
+    let reopened = sheetcore::xlsx::load(&shared_path).unwrap();
+    let rc = &reopened.sheet(0).charts[0];
+    assert_eq!(rc.hidden_categories, vec![1]);
+    assert!(rc.series[1].hidden);
+    assert_eq!(rc.cat_name_mode, sheetcore::charts::ChartNameSource::None);
+
+    guest.leave_session();
+    host.leave_session();
+}

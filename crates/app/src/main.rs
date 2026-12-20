@@ -12663,6 +12663,10 @@ impl SheetApp {
             (&self.chart_studio.inline_title_modal, next.chart()),
             (Some((modal_ci, _, _)), Some(next_ci)) if *modal_ci == next_ci
         );
+        let keep_chart_popover = matches!(
+            (&self.chart_studio.active_popover, next.chart()),
+            (Some(pop), Some(next_ci)) if pop.chart_idx == next_ci
+        );
         if let Some(prev_ci) = self.interaction.selected_chart()
             && next.chart() != Some(prev_ci)
         {
@@ -12670,10 +12674,15 @@ impl SheetApp {
             if !keep_chart_title {
                 self.chart_studio.inline_title_modal = None;
             }
+            if !keep_chart_popover {
+                self.chart_studio.active_popover = None;
+            }
             // 调整层级也会改变下标。图表之间切换时由编辑器按实际对象身份决定是否重载。
             if next.chart().is_none() {
                 self.chart_studio.clear_source_editor();
             }
+        } else if !keep_chart_popover {
+            self.chart_studio.active_popover = None;
         }
         if let Some(prev_ti) = self.interaction.selected_shape()
             && next.shape_primary() != Some(prev_ti)
@@ -12748,6 +12757,17 @@ impl SheetApp {
         {
             self.chart_studio.inline_title_modal = None;
         }
+        if self
+            .chart_studio
+            .active_popover
+            .as_ref()
+            .is_some_and(|pop| {
+                pop.chart_idx >= ch_len
+                    || sh.charts.get(pop.chart_idx).is_none_or(|c| c.uid.raw() != pop.chart_uid)
+            })
+        {
+            self.chart_studio.active_popover = None;
+        }
         let stale = match self.interaction.canvas_focus() {
             CanvasFocus::Grid => None,
             CanvasFocus::Chart(ci) => (*ci >= ch_len).then_some(CanvasFocus::Grid),
@@ -12807,6 +12827,7 @@ impl SheetApp {
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.active_popover = None;
         self.clear_canvas_focus();
     }
 
@@ -14526,6 +14547,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         // 再调用本方法；若先调用 `close_non_ai_sidebar` 触发 flush，会把旧文档快照误写入新工作簿撤销栈并置脏 `wb.dirty`。
         self.chart_studio.pending_undo = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.active_popover = None;
+        self.chart_studio.last_selected_chart_rect = None;
+        self.chart_studio.last_side_bar_rect = None;
         self.chart_studio.clear_source_editor();
         self.dialogs.collab_chart_app.shape_studio_pending_undo = None;
         if let Some(slot) = self.app.non_ai_sidebar()
@@ -15598,6 +15622,7 @@ impl SheetApp {
             || self.pivot_ui.report_connections_dialog.is_some()
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
             || self.chart_studio.wizard.is_some()
+            || self.chart_studio.active_popover.is_some()
             || self.dialogs.collab_chart_app.chart_edit.is_some()
             || self.dialogs.collab_chart_app.chart_mgr
             || self.doc.compare.compare.is_some()
@@ -15730,6 +15755,7 @@ impl SheetApp {
             | ((self.pivot_ui.slicer_settings_dialog.is_some() as u64) << 33)
             | ((self.pivot_ui.report_connections_dialog.is_some() as u64) << 34)
             | ((self.pivot_ui.slicer_picker_pivot_id.is_some() as u64) << 35)
+            | ((self.chart_studio.active_popover.is_some() as u64) << 36)
             | ((self.chart_studio.wizard.is_some() as u64) << 37)
             | ((self.dialogs.collab_chart_app.chart_edit.is_some() as u64) << 38)
             | ((self.dialogs.collab_chart_app.chart_mgr as u64) << 39)
@@ -16125,6 +16151,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.show_wps_data_tools(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
+        self.draw_chart_popover(ctx);
         self.show_compare_window(ctx);
         self.show_workbook_windows(ctx);
         self.draw_modern_chart_manager(ctx);

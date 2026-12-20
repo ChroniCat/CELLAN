@@ -1202,6 +1202,7 @@
           </group>
           <group id="GroupChartAnalytics" label="元素与分析">
             <box boxStyle="vertical">
+              <toggleButton id="ChartFilter" label="图表筛选" imageMso="Filter" screentip="按系列或类别筛选当前图表数据" onAction="ChartFilter" sizeString="96"/>
               <toggleButton id="ChartToggleLabels" label="数据标签" imageMso="ShowComment" screentip="显示或隐藏数值数据标签" onAction="ChartToggleLabels" sizeString="96"/>
               <toggleButton id="ChartToggleTrendline" label="回归趋势线" imageMso="SparkLine" screentip="快速添加/移除线性回归趋势线（显示公式与 R²）" onAction="ChartToggleTrendline" sizeString="96"/>
             </box>

@@ -677,6 +677,9 @@ fn cellan_ext_xml(ch: &Chart) -> String {
         || !ch.style.show_card_shadow
         || ch.style.transparent_bg
         || ch.style.switch_row_col
+        || !ch.hidden_categories.is_empty()
+        || !ch.series_name_mode.is_auto()
+        || !ch.cat_name_mode.is_auto()
         || ch.series.iter().any(|s| s.stepped || s.hidden);
     if !needs_ext {
         return String::new();
@@ -727,6 +730,18 @@ fn cellan_ext_xml(ch: &Chart) -> String {
     if ch.series.iter().any(|s| s.hidden) {
         let mask: Vec<&str> = ch.series.iter().map(|s| b(s.hidden)).collect();
         meta.push_str(&format!(" hiddenMask=\"{}\"", mask.join(",")));
+    }
+    if !ch.hidden_categories.is_empty() {
+        let encoded = crate::charts::encode_hidden_categories_attr(&ch.hidden_categories);
+        if !encoded.is_empty() {
+            meta.push_str(&format!(" hiddenCats=\"{encoded}\""));
+        }
+    }
+    if !ch.series_name_mode.is_auto() {
+        meta.push_str(&format!(" serNameMode=\"{}\"", ch.series_name_mode.code()));
+    }
+    if !ch.cat_name_mode.is_auto() {
+        meta.push_str(&format!(" catNameMode=\"{}\"", ch.cat_name_mode.code()));
     }
     meta.push('>');
     for rl in &ch.ref_lines {

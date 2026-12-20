@@ -1980,6 +1980,10 @@ fn paint_chart_into(
     }
 
     let content_hash = chart.content_hash();
+    let has_unfiltered_data = !chart.series.is_empty();
+    let all_filtered_out = has_unfiltered_data && !chart.has_visible_data_after_filter();
+    let disp_cow = chart.effective_for_display();
+    let chart = disp_cow.as_ref();
     let layout = compute_chart_layout_in_hashed(Some(cv.painter), rect, chart, sys, content_hash, dark_canvas);
     let ctx = cv.painter.ctx();
 
@@ -2146,6 +2150,17 @@ fn paint_chart_into(
 
     let plot = layout.plot;
     if plot.width() < 24.0 || plot.height() < 20.0 {
+        return;
+    }
+
+    if all_filtered_out {
+        cv.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::pick("当前筛选条件下无可见数据", "No visible data under current filter"),
+            FontId::proportional(12.0),
+            rgb(th.muted_fg),
+        );
         return;
     }
 
@@ -5814,12 +5829,34 @@ fn paint_pie(
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartSidePopoverKind {
+    Elements,
+    Styles,
+    Filter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChartSideControlsState {
+    /// 当前打开的悬浮子面板（用于高亮对应右侧竖排按钮）
+    pub active_popover: Option<ChartSidePopoverKind>,
+    /// 右侧 Chart Studio 侧栏是否已打开（用于高亮设置按钮）
+    pub studio_open: bool,
+    /// 是否隐藏顶部与右侧悬浮条（存在其它模态框或只读模式时隐藏）
+    pub hide_floating_bars: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ChartQuickAction {
     CycleTheme,
     SwitchRowCol,
     ToggleLabels,
     ToggleTrendline,
     OpenStudio,
+    OpenElements,
+    OpenStyles,
+    OpenFilter,
+    ToggleStudio,
     ExportSvg,
     CopyPicture,
     Rotate,
@@ -5834,6 +5871,10 @@ pub struct ChartInteractionOut {
     pub toggled_legend_series: Option<usize>,
     pub isolated_legend_series: Option<usize>,
     pub quick_action: Option<ChartQuickAction>,
+    /// 触发右侧快捷浮钮时的屏幕区域，供弹出面板紧贴浮钮锚定
+    pub quick_action_anchor: Option<Rect>,
+    /// 本帧右侧竖排快捷条的屏幕总矩形（用于外部点击关闭时排除浮钮条）
+    pub side_bar_rect: Option<Rect>,
     pub title_double_clicked: bool,
     pub hovered: bool,
 }
@@ -5901,13 +5942,68 @@ pub fn paint_chart_interactive_overlay_for_surface_cached(
     dark_canvas: bool,
     cache_key: Option<(u64, u64, u64, u64)>,
 ) -> ChartInteractionOut {
+    paint_chart_interactive_overlay_for_surface_with_controls(
+        painter,
+        rect,
+        chart,
+        pointer_pos,
+        clicked_pos,
+        double_clicked_pos,
+        selected,
+        sys,
+        dark_canvas,
+        cache_key,
+        ChartSideControlsState::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chart_interactive_overlay_for_surface_with_controls(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    pointer_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    double_clicked_pos: Option<Pos2>,
+    selected: bool,
+    sys: DateSystem,
+    dark_canvas: bool,
+    cache_key: Option<(u64, u64, u64, u64)>,
+    side_controls: ChartSideControlsState,
+) -> ChartInteractionOut {
     let mut bar_hovered = false;
     let mut bar_action = None;
-    if selected && rect.width() >= 60.0 && rect.height() >= 45.0 && !matches!(chart.kind, ChartKind::Unknown) {
-        (bar_hovered, bar_action) =
-            paint_chart_quick_bar(painter, rect, chart, pointer_pos, clicked_pos);
+    let mut action_anchor: Option<Rect> = None;
+    let mut side_bar_rect: Option<Rect> = None;
+    if selected
+        && !side_controls.hide_floating_bars
+        && rect.width() >= 60.0
+        && rect.height() >= 45.0
+        && !matches!(chart.kind, ChartKind::Unknown)
+    {
+        if side_controls.active_popover.is_none() {
+            (bar_hovered, bar_action) =
+                paint_chart_quick_bar(painter, rect, chart, pointer_pos, clicked_pos);
+        }
+        let (side_hov, side_act, side_anchor, strip_rect) = paint_chart_side_buttons(
+            painter,
+            rect,
+            chart,
+            pointer_pos,
+            clicked_pos,
+            side_controls,
+        );
+        side_bar_rect = strip_rect;
+        if side_hov {
+            bar_hovered = true;
+        }
+        if let Some(act) = side_act {
+            bar_action = Some(act);
+            action_anchor = side_anchor;
+        }
     }
-    let suppress_tooltip = bar_hovered || bar_action.is_some();
+    let suppress_tooltip =
+        bar_hovered || bar_action.is_some() || side_controls.active_popover.is_some();
     let mut result = if chart.rotation.rem_euclid(360 * 60_000) == 0 {
         paint_chart_overlay_local(
             painter,
@@ -5953,7 +6049,9 @@ pub fn paint_chart_interactive_overlay_for_surface_cached(
     }
     if let Some(act) = bar_action {
         result.quick_action = Some(act);
+        result.quick_action_anchor = action_anchor;
     }
+    result.side_bar_rect = side_bar_rect;
     result
 }
 
@@ -5967,12 +6065,10 @@ fn paint_chart_quick_bar(
     clicked_pos: Option<Pos2>,
 ) -> (bool, Option<ChartQuickAction>) {
     let tr = crate::i18n::pick;
-    let pills: &[(&str, ChartQuickAction)] = &[
-        (tr("主题", "Theme"), ChartQuickAction::CycleTheme),
+    let pills_editable: &[(&str, ChartQuickAction)] = &[
         (tr("行列", "Switch"), ChartQuickAction::SwitchRowCol),
         (tr("标签", "Labels"), ChartQuickAction::ToggleLabels),
         (tr("趋势", "Trend"), ChartQuickAction::ToggleTrendline),
-        (tr("设计", "Studio"), ChartQuickAction::OpenStudio),
         (tr("图片", "Copy PNG"), ChartQuickAction::CopyPicture),
         (tr("旋转", "Rotate"), ChartQuickAction::Rotate),
         (tr("置顶", "Front"), ChartQuickAction::BringToFront),
@@ -5981,6 +6077,20 @@ fn paint_chart_quick_bar(
         (tr("复制", "Duplicate"), ChartQuickAction::Duplicate),
         (tr("删除", "Delete"), ChartQuickAction::Delete),
     ];
+    let pills_chartex: &[(&str, ChartQuickAction)] = &[
+        (tr("图片", "Copy PNG"), ChartQuickAction::CopyPicture),
+        (tr("旋转", "Rotate"), ChartQuickAction::Rotate),
+        (tr("置顶", "Front"), ChartQuickAction::BringToFront),
+        (tr("置底", "Back"), ChartQuickAction::SendToBack),
+        ("SVG", ChartQuickAction::ExportSvg),
+        (tr("复制", "Duplicate"), ChartQuickAction::Duplicate),
+        (tr("删除", "Delete"), ChartQuickAction::Delete),
+    ];
+    let pills = if chart.is_chartex {
+        pills_chartex
+    } else {
+        pills_editable
+    };
     let pill_font = crate::ui_kit::medium_in(painter.ctx(), 11.0);
     let pill_h = 22.0f32;
     let pad_x = 3.0f32;
@@ -6118,6 +6228,283 @@ fn paint_chart_quick_bar(
             }
         });
     (hovered, action)
+}
+
+#[derive(Clone, Copy)]
+enum ChartSideIcon {
+    Elements,
+    Styles,
+    Filter,
+    Settings,
+}
+
+fn paint_chart_side_icon(
+    p: &egui::Painter,
+    center: Pos2,
+    icon: ChartSideIcon,
+    fg: Color32,
+    accent: Color32,
+    filtered: bool,
+) {
+    let st = Stroke::new(1.35_f32, fg);
+    match icon {
+        ChartSideIcon::Elements => {
+            // 图表元素卡片框 + 三根迷你柱 + 右上小加号
+            let box_r = Rect::from_center_size(center, Vec2::new(13.0, 12.0));
+            p.rect_stroke(box_r, 2.0, st, egui::StrokeKind::Inside);
+            let base_y = box_r.bottom() - 2.2;
+            p.line_segment(
+                [Pos2::new(box_r.left() + 3.2, base_y), Pos2::new(box_r.left() + 3.2, base_y - 3.6)],
+                Stroke::new(1.6_f32, fg),
+            );
+            p.line_segment(
+                [Pos2::new(box_r.center().x, base_y), Pos2::new(box_r.center().x, base_y - 6.2)],
+                Stroke::new(1.6_f32, fg),
+            );
+            p.line_segment(
+                [Pos2::new(box_r.right() - 3.2, base_y), Pos2::new(box_r.right() - 3.2, base_y - 4.6)],
+                Stroke::new(1.6_f32, fg),
+            );
+        }
+        ChartSideIcon::Styles => {
+            // 倾斜画笔：右上笔杆 + 左下笔尖
+            p.line_segment(
+                [center + Vec2::new(5.2, -5.2), center + Vec2::new(-0.6, 0.6)],
+                Stroke::new(2.0_f32, fg),
+            );
+            p.line_segment(
+                [center + Vec2::new(-1.5, -0.3), center + Vec2::new(0.7, 1.9)],
+                Stroke::new(1.3_f32, fg),
+            );
+            let tip = vec![
+                center + Vec2::new(-1.4, 0.4),
+                center + Vec2::new(0.4, 2.2),
+                center + Vec2::new(-1.8, 4.9),
+                center + Vec2::new(-5.2, 5.4),
+                center + Vec2::new(-4.3, 2.3),
+            ];
+            p.add(egui::Shape::convex_polygon(tip, fg, Stroke::NONE));
+        }
+        ChartSideIcon::Filter => {
+            // 漏斗筛选图标
+            let funnel = vec![
+                center + Vec2::new(-5.8, -5.2),
+                center + Vec2::new(5.8, -5.2),
+                center + Vec2::new(1.5, 0.4),
+                center + Vec2::new(1.5, 5.2),
+                center + Vec2::new(-1.5, 3.8),
+                center + Vec2::new(-1.5, 0.4),
+            ];
+            if filtered {
+                p.add(egui::Shape::closed_line(funnel.clone(), Stroke::new(1.4_f32, fg)));
+                // 上半漏斗半透明填充强调已筛选
+                let bowl = vec![
+                    center + Vec2::new(-4.8, -4.4),
+                    center + Vec2::new(4.8, -4.4),
+                    center + Vec2::new(1.2, 0.2),
+                    center + Vec2::new(-1.2, 0.2),
+                ];
+                p.add(egui::Shape::convex_polygon(
+                    bowl,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72),
+                    Stroke::NONE,
+                ));
+            } else {
+                p.add(egui::Shape::closed_line(funnel, Stroke::new(1.35_f32, fg)));
+            }
+        }
+        ChartSideIcon::Settings => {
+            // 齿轮图标：8 齿 + 中心圆环
+            p.circle_stroke(center, 3.6, st);
+            p.circle_stroke(center, 1.4, Stroke::new(1.1_f32, fg));
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = Vec2::new(ang.cos(), ang.sin());
+                p.line_segment(
+                    [center + dir * 4.2, center + dir * 6.0],
+                    Stroke::new(1.5_f32, fg),
+                );
+            }
+        }
+    }
+}
+
+/// 图表右上外侧竖排快捷浮钮条（图表元素 / 图表样式 / 图表筛选器 / 图表设置）。
+/// 右侧空间不足时自动翻至图表左上外侧，避免超出视口。
+fn paint_chart_side_buttons(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    pointer_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    state: ChartSideControlsState,
+) -> (bool, Option<ChartQuickAction>, Option<Rect>, Option<Rect>) {
+    let tr = crate::i18n::pick;
+    let has_filter = chart.has_any_filter();
+    let hidden_series_n = chart.series.iter().filter(|s| s.hidden).count();
+    let hidden_cats_n = chart.active_hidden_category_count();
+    let filter_tip = if has_filter {
+        if crate::i18n::is_en() {
+            format!(
+                "Chart Filters (active: {hidden_series_n} hidden series, {hidden_cats_n} hidden categories)"
+            )
+        } else {
+            format!(
+                "图表筛选器（已隐藏 {hidden_series_n} 个系列、{hidden_cats_n} 个类别）"
+            )
+        }
+    } else {
+        tr("图表筛选器", "Chart Filters").to_owned()
+    };
+
+    let items: Vec<(ChartSideIcon, ChartQuickAction, String, bool)> = if chart.is_chartex {
+        vec![(
+            ChartSideIcon::Settings,
+            ChartQuickAction::ToggleStudio,
+            tr("图表设置", "Chart Settings").to_owned(),
+            state.studio_open,
+        )]
+    } else {
+        vec![
+            (
+                ChartSideIcon::Elements,
+                ChartQuickAction::OpenElements,
+                tr("图表元素", "Chart Elements").to_owned(),
+                state.active_popover == Some(ChartSidePopoverKind::Elements),
+            ),
+            (
+                ChartSideIcon::Styles,
+                ChartQuickAction::OpenStyles,
+                tr("图表样式", "Chart Styles").to_owned(),
+                state.active_popover == Some(ChartSidePopoverKind::Styles),
+            ),
+            (
+                ChartSideIcon::Filter,
+                ChartQuickAction::OpenFilter,
+                filter_tip,
+                state.active_popover == Some(ChartSidePopoverKind::Filter),
+            ),
+            (
+                ChartSideIcon::Settings,
+                ChartQuickAction::ToggleStudio,
+                tr("图表设置", "Chart Settings").to_owned(),
+                state.studio_open,
+            ),
+        ]
+    };
+
+    let btn_sz = 28.0f32;
+    let gap = 5.0f32;
+    let strip_h = btn_sz * items.len() as f32 + gap * items.len().saturating_sub(1) as f32;
+    let screen = painter.ctx().screen_rect().shrink(4.0);
+    let preferred_x = rect.max.x + 6.0;
+    let strip_x = if preferred_x + btn_sz <= screen.right() {
+        preferred_x
+    } else {
+        let left_x = rect.min.x - 6.0 - btn_sz;
+        if left_x >= screen.left() {
+            left_x
+        } else {
+            (screen.right() - btn_sz).max(screen.left())
+        }
+    };
+    let strip_y = rect
+        .min
+        .y
+        .clamp(screen.top(), (screen.bottom() - strip_h).max(screen.top()));
+    let strip_pos = Pos2::new(strip_x, strip_y);
+    let strip_rect = Rect::from_min_size(strip_pos, Vec2::new(btn_sz, strip_h));
+
+    let mut hovered = false;
+    let mut action: Option<ChartQuickAction> = None;
+    let mut anchor: Option<Rect> = None;
+
+    egui::Area::new(egui::Id::new(("chart_side_buttons", chart.uid.raw())))
+        .order(egui::Order::Foreground)
+        .fixed_pos(strip_pos)
+        .interactable(true)
+        .show(painter.ctx(), |ui| {
+            let (area_r, bg_resp) =
+                ui.allocate_exact_size(Vec2::new(btn_sz, strip_h), Sense::hover());
+            if bg_resp.hovered() {
+                hovered = true;
+            }
+            let p = ui.painter();
+            let pal = crate::theme::palette();
+            let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+            let shadow = crate::ui_kit::card_shadow(pal, 8, 2);
+
+            for (idx, (icon, act, tip, active)) in items.iter().enumerate() {
+                let btn_r = Rect::from_min_size(
+                    Pos2::new(area_r.min.x, area_r.min.y + idx as f32 * (btn_sz + gap)),
+                    Vec2::splat(btn_sz),
+                );
+                let resp = ui
+                    .interact(btn_r, ui.id().with(("side_btn", *act as usize)), Sense::click())
+                    .on_hover_text(tip.as_str());
+                let hov = resp.hovered() || pointer_pos.is_some_and(|pt| btn_r.contains(pt));
+                let is_filter_badge = matches!(icon, ChartSideIcon::Filter) && has_filter;
+
+                if shadow != egui::epaint::Shadow::NONE {
+                    p.add(shadow.as_shape(btn_r, 5.0));
+                }
+                let (bg, border, stroke_w, fg) = if *active {
+                    (
+                        pal.accent_tint,
+                        pal.accent,
+                        1.5_f32,
+                        if is_hc { pal.text } else { pal.accent },
+                    )
+                } else if hov {
+                    (
+                        pal.hover,
+                        if is_hc { pal.accent } else { pal.accent_border() },
+                        if is_hc { 1.5_f32 } else { 1.1_f32 },
+                        if is_hc { pal.text } else { pal.accent },
+                    )
+                } else if is_filter_badge {
+                    (
+                        pal.accent_tint,
+                        pal.accent_border(),
+                        1.1_f32,
+                        if is_hc { pal.text } else { pal.accent },
+                    )
+                } else {
+                    (
+                        pal.dialog_bg,
+                        pal.card_border,
+                        if is_hc { 1.5_f32 } else { 1.0_f32 },
+                        pal.text,
+                    )
+                };
+                p.rect_filled(btn_r, 5.0, bg);
+                p.rect_stroke(
+                    btn_r,
+                    5.0,
+                    Stroke::new(stroke_w, border),
+                    egui::StrokeKind::Inside,
+                );
+                paint_chart_side_icon(p, btn_r.center(), *icon, fg, pal.accent, is_filter_badge);
+                if is_filter_badge {
+                    p.circle_filled(
+                        Pos2::new(btn_r.right() - 5.0, btn_r.top() + 5.0),
+                        2.3,
+                        pal.accent,
+                    );
+                }
+                crate::ui_kit::a11y_name(&resp, tip, true, Some(*active || is_filter_badge));
+                if hov {
+                    hovered = true;
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() || clicked_pos.is_some_and(|pt| btn_r.contains(pt)) {
+                    action = Some(*act);
+                    anchor = Some(strip_rect);
+                }
+            }
+        });
+
+    (hovered, action, anchor, Some(strip_rect))
 }
 
 fn chart_supports_series_focus(chart: &Chart) -> bool {
@@ -7313,6 +7700,16 @@ fn cheap_chart_meta_fp(chart: &Chart) -> u64 {
     chart.legend_pos.hash(&mut h);
     chart.show_labels.hash(&mut h);
     chart.style.theme.hash(&mut h);
+    chart.series_name_mode.hash(&mut h);
+    chart.cat_name_mode.hash(&mut h);
+    chart.hidden_categories.len().hash(&mut h);
+    chart.hidden_categories.as_ptr().hash(&mut h);
+    if let Some(&first) = chart.hidden_categories.first() {
+        first.hash(&mut h);
+    }
+    if let Some(&last) = chart.hidden_categories.last() {
+        last.hash(&mut h);
+    }
     chart.series.len().hash(&mut h);
     for s in &chart.series {
         s.hidden.hash(&mut h);
@@ -7411,6 +7808,8 @@ fn paint_chart_overlay_local(
     }
 
     let content_hash = cached_overlay_content_hash(chart, cache_key);
+    let disp_cow = chart.effective_for_display();
+    let chart = disp_cow.as_ref();
     let layout = compute_chart_layout_in_hashed(Some(painter), rect, chart, sys, content_hash, dark_canvas);
     let th = effective_chart_theme_on(chart, dark_canvas);
     let supports_focus = chart_supports_series_focus(chart);

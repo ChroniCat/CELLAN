@@ -14,9 +14,9 @@ use sheetcore::chart_engine::{
     pie_labels_use_callout, series_rgb, switch_row_column, ChartRecommendation, SelectionProfile,
 };
 use sheetcore::charts::{
-    AxisConfig, BlankPolicy, Chart, ChartKind, ChartThemeId, ErrorBar, ErrorBarDir, ErrorBarKind,
-    LineDash, MarkerStyle, RefLineAxis, RefLineMode, ReferenceLine, Series, Trendline,
-    TrendlineKind,
+    AxisConfig, BlankPolicy, Chart, ChartKind, ChartNameSource, ChartThemeId, ErrorBar,
+    ErrorBarDir, ErrorBarKind, LineDash, MarkerStyle, RefLineAxis, RefLineMode, ReferenceLine,
+    Series, Trendline, TrendlineKind,
 };
 use sheetcore::model::SharedList;
 use sheetcore::undo::ChartUndoEdit;
@@ -93,6 +93,134 @@ struct ChartManagerRow {
     is_chartex: bool,
 }
 
+/// 图表筛选器草稿状态（支持多选勾选、全选/半选三态、名称页签切换，点「应用」后一次提交可撤销）
+#[derive(Clone, Debug)]
+pub(crate) struct ChartFilterDraft {
+    /// 0 = 数值（系列与类别筛选），1 = 名称（系列/类别名称自动或无）
+    pub tab: u8,
+    pub series_expanded: bool,
+    pub cats_expanded: bool,
+    pub search_query: String,
+    /// 各系列勾选态（true = 显示，false = 隐藏），长度与 chart.series 对齐
+    pub series_checked: Vec<bool>,
+    /// 隐藏的 0-based 类别下标（保持升序去重）
+    pub hidden_categories: Vec<usize>,
+    pub series_name_mode: ChartNameSource,
+    pub cat_name_mode: ChartNameSource,
+}
+
+impl ChartFilterDraft {
+    pub(crate) fn from_chart(ch: &Chart) -> Self {
+        let cat_count = ch.category_count();
+        let mut hidden_categories: Vec<usize> = ch
+            .hidden_categories
+            .iter()
+            .copied()
+            .filter(|&i| i < cat_count)
+            .collect();
+        hidden_categories.sort_unstable();
+        hidden_categories.dedup();
+        Self {
+            tab: 0,
+            series_expanded: true,
+            cats_expanded: true,
+            search_query: String::new(),
+            series_checked: ch.series.iter().map(|s| !s.hidden).collect(),
+            hidden_categories,
+            series_name_mode: ch.series_name_mode,
+            cat_name_mode: ch.cat_name_mode,
+        }
+    }
+
+    pub(crate) fn is_cat_hidden(&self, idx: usize) -> bool {
+        self.hidden_categories.binary_search(&idx).is_ok()
+    }
+
+    pub(crate) fn set_cat_hidden(&mut self, idx: usize, hidden: bool) {
+        match (self.hidden_categories.binary_search(&idx), hidden) {
+            (Ok(pos), false) => {
+                self.hidden_categories.remove(pos);
+            }
+            (Err(pos), true) => {
+                self.hidden_categories.insert(pos, idx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn normalize_for_chart(&mut self, ch: &Chart) {
+        if self.series_checked.len() < ch.series.len() {
+            for s in &ch.series[self.series_checked.len()..] {
+                self.series_checked.push(!s.hidden);
+            }
+        } else if self.series_checked.len() > ch.series.len() {
+            self.series_checked.truncate(ch.series.len());
+        }
+        let cat_count = ch.category_count();
+        self.hidden_categories.retain(|&i| i < cat_count);
+        self.hidden_categories.sort_unstable();
+        self.hidden_categories.dedup();
+    }
+
+    pub(crate) fn differs_from(&self, ch: &Chart) -> bool {
+        if self.series_name_mode != ch.series_name_mode || self.cat_name_mode != ch.cat_name_mode {
+            return true;
+        }
+        if ch
+            .series
+            .iter()
+            .enumerate()
+            .any(|(i, s)| self.series_checked.get(i).copied().unwrap_or(!s.hidden) == s.hidden)
+        {
+            return true;
+        }
+        let cat_count = ch.category_count();
+        let mut cur_hidden: Vec<usize> = ch
+            .hidden_categories
+            .iter()
+            .copied()
+            .filter(|&i| i < cat_count)
+            .collect();
+        cur_hidden.sort_unstable();
+        cur_hidden.dedup();
+        let mut next_hidden: Vec<usize> = self
+            .hidden_categories
+            .iter()
+            .copied()
+            .filter(|&i| i < cat_count)
+            .collect();
+        next_hidden.sort_unstable();
+        next_hidden.dedup();
+        cur_hidden != next_hidden
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ChartPopoverBody {
+    Elements,
+    Styles,
+    Filter(ChartFilterDraft),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChartPopoverState {
+    pub chart_idx: usize,
+    pub chart_uid: u64,
+    pub anchor_rect: Rect,
+    pub opened_pass: u64,
+    pub body: ChartPopoverBody,
+}
+
+impl ChartPopoverState {
+    pub(crate) fn kind(&self) -> chart_view::ChartSidePopoverKind {
+        match self.body {
+            ChartPopoverBody::Elements => chart_view::ChartSidePopoverKind::Elements,
+            ChartPopoverBody::Styles => chart_view::ChartSidePopoverKind::Styles,
+            ChartPopoverBody::Filter(_) => chart_view::ChartSidePopoverKind::Filter,
+        }
+    }
+}
+
 pub(crate) struct ChartStudioState {
     pub wizard: Option<ChartCreateWizard>,
     pub active_tab: ChartStudioTab,
@@ -122,6 +250,13 @@ pub(crate) struct ChartStudioState {
     pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
     /// 大图表异步 SVG 导出后台回传通道
     pub bg_svg_export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    /// 图表右侧竖排快捷按钮弹出的悬浮面板（图表元素 / 图表样式 / 图表筛选器）
+    pub active_popover: Option<ChartPopoverState>,
+    /// 最近一帧选中图表的屏幕矩形与右侧竖排浮钮条矩形
+    pub last_selected_chart_rect: Option<Rect>,
+    pub last_side_bar_rect: Option<Rect>,
+    /// 最近一帧画布渲染的 egui pass 编号（防同帧点击立即误关浮窗）
+    pub last_ui_pass: u64,
 }
 
 impl ChartStudioState {
@@ -161,6 +296,10 @@ impl Default for ChartStudioState {
             refresh_eval_count: 0,
             pending_undo: None,
             bg_svg_export_rx: None,
+            active_popover: None,
+            last_selected_chart_rect: None,
+            last_side_bar_rect: None,
+            last_ui_pass: 0,
         }
     }
 }
@@ -1937,6 +2076,39 @@ impl SheetApp {
                     self.toggle_selected_chart_trendline()
                 }
                 chart_view::ChartQuickAction::OpenStudio => self.open_chart_studio_for_selected(),
+                chart_view::ChartQuickAction::OpenElements => {
+                    self.open_or_toggle_chart_popover(
+                        ci,
+                        chart_view::ChartSidePopoverKind::Elements,
+                        out.quick_action_anchor,
+                    );
+                }
+                chart_view::ChartQuickAction::OpenStyles => {
+                    self.open_or_toggle_chart_popover(
+                        ci,
+                        chart_view::ChartSidePopoverKind::Styles,
+                        out.quick_action_anchor,
+                    );
+                }
+                chart_view::ChartQuickAction::OpenFilter => {
+                    self.open_or_toggle_chart_popover(
+                        ci,
+                        chart_view::ChartSidePopoverKind::Filter,
+                        out.quick_action_anchor,
+                    );
+                }
+                chart_view::ChartQuickAction::ToggleStudio => {
+                    use crate::app_state::{CloseReason, RightSidebarSlot};
+                    self.chart_studio.active_popover = None;
+                    if self.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio) {
+                        self.close_non_ai_sidebar(
+                            RightSidebarSlot::ChartStudio,
+                            CloseReason::UserDismiss,
+                        );
+                    } else {
+                        self.open_chart_studio_for_selected();
+                    }
+                }
                 chart_view::ChartQuickAction::CopyPicture => self.copy_chart_as_picture(ci),
                 chart_view::ChartQuickAction::Rotate => {
                     self.mutate_chart_at(ci, "旋转图表", |ch| {
@@ -2964,6 +3136,7 @@ impl SheetApp {
                             }
                         }
                         ch.source_range = rebuilt.source_range;
+                        ch.hidden_categories.clear();
                         true
                     }) {
                         self.status = if en {
@@ -3482,6 +3655,51 @@ impl SheetApp {
                 self.chart_studio.selected_series = snap.series.len();
             }
         });
+
+        if snap.has_any_filter() {
+            let pal_f = crate::theme::palette();
+            let hidden_s = snap.series.iter().filter(|s| s.hidden).count();
+            let hidden_c = snap.active_hidden_category_count();
+            let name_override = !snap.series_name_mode.is_auto() || !snap.cat_name_mode.is_auto();
+            ui.add_space(6.0);
+            ui_kit::dialog_card_frame(pal_f)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let summary = if en {
+                        if name_override {
+                            format!(
+                                "Chart filter active ({hidden_s} hidden series, {hidden_c} hidden categories, custom name mode)"
+                            )
+                        } else {
+                            format!(
+                                "Chart filter active ({hidden_s} hidden series, {hidden_c} hidden categories)"
+                            )
+                        }
+                    } else if name_override {
+                        format!("已启用图表筛选（隐藏 {hidden_s} 个系列、{hidden_c} 个类别，已调名称模式）")
+                    } else {
+                        format!("已启用图表筛选（隐藏 {hidden_s} 个系列、{hidden_c} 个类别）")
+                    };
+                    ui.label(egui::RichText::new(summary).size(11.0).color(pal_f.accent));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui_kit::compact_button(ui, pick("编辑筛选…", "Edit Filter…")).clicked()
+                        {
+                            self.chart_studio.last_ui_pass = ui.ctx().cumulative_pass_nr();
+                            self.open_or_toggle_chart_popover(
+                                ci,
+                                chart_view::ChartSidePopoverKind::Filter,
+                                None,
+                            );
+                        }
+                        if ui_kit::compact_button(ui, pick("清除筛选", "Clear Filter")).clicked()
+                        {
+                            self.clear_chart_filter_at(ci);
+                        }
+                    });
+                });
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -4941,6 +5159,390 @@ impl SheetApp {
     }
 
     // =========================================================================
+    // 3b. 图表右侧悬浮快捷面板（图表元素 / 图表样式 / 图表筛选器）
+    // =========================================================================
+
+    pub(crate) fn open_or_toggle_chart_popover(
+        &mut self,
+        ci: usize,
+        kind: chart_view::ChartSidePopoverKind,
+        anchor_rect: Option<Rect>,
+    ) -> bool {
+        if let Some(cur) = self.chart_studio.active_popover.as_ref()
+            && cur.chart_idx == ci
+            && cur.kind() == kind
+        {
+            self.chart_studio.active_popover = None;
+            return false;
+        }
+        let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci).cloned() else {
+            return false;
+        };
+        if let Some(reason) = self.chart_content_readonly_reason(ci) {
+            self.set_status_warn(reason);
+            return false;
+        }
+        let action_label = match kind {
+            chart_view::ChartSidePopoverKind::Elements => "设置图表元素",
+            chart_view::ChartSidePopoverKind::Styles => "设置图表样式",
+            chart_view::ChartSidePopoverKind::Filter => "筛选图表数据",
+        };
+        if !self.chart_edit_allowed(ci, action_label) {
+            return false;
+        }
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        let body = match kind {
+            chart_view::ChartSidePopoverKind::Elements => ChartPopoverBody::Elements,
+            chart_view::ChartSidePopoverKind::Styles => ChartPopoverBody::Styles,
+            chart_view::ChartSidePopoverKind::Filter => {
+                ChartPopoverBody::Filter(ChartFilterDraft::from_chart(&ch))
+            }
+        };
+        let resolved_anchor = anchor_rect
+            .or(self.chart_studio.last_side_bar_rect)
+            .or(self.chart_studio.last_selected_chart_rect)
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::new(140.0, 120.0), Vec2::new(28.0, 124.0)));
+        self.chart_studio.active_popover = Some(ChartPopoverState {
+            chart_idx: ci,
+            chart_uid: ch.uid.raw(),
+            anchor_rect: resolved_anchor,
+            opened_pass: self.chart_studio.last_ui_pass,
+            body,
+        });
+        true
+    }
+
+    pub(crate) fn open_chart_filter_for_selected(&mut self, ctx: &egui::Context) {
+        self.chart_studio.last_ui_pass = ctx.cumulative_pass_nr();
+        if let Some(ci) = self.interaction.selected_chart() {
+            self.open_or_toggle_chart_popover(ci, chart_view::ChartSidePopoverKind::Filter, None);
+        }
+    }
+
+    /// 按草稿提交图表筛选（系列显隐、隐藏类别下标、名称模式），无变化时严格空操作。
+    pub(crate) fn apply_chart_filter_draft(&mut self, ci: usize, draft: &ChartFilterDraft) -> bool {
+        let ok = self.mutate_chart_at(ci, "筛选图表数据", |ch| {
+            if !draft.differs_from(ch) {
+                return false;
+            }
+            for (i, s) in ch.series.iter_mut().enumerate() {
+                if let Some(&checked) = draft.series_checked.get(i) {
+                    s.hidden = !checked;
+                }
+            }
+            let cat_count = ch.category_count();
+            ch.hidden_categories = draft
+                .hidden_categories
+                .iter()
+                .copied()
+                .filter(|&i| i < cat_count)
+                .collect();
+            ch.normalize_filters();
+            ch.series_name_mode = draft.series_name_mode;
+            ch.cat_name_mode = draft.cat_name_mode;
+            true
+        });
+        if ok {
+            self.status = pick("已应用图表筛选（Ctrl+Z 可撤销）", "Chart filter applied (Ctrl+Z to undo)").into();
+        }
+        ok
+    }
+
+    /// 一键清除指定图表的全部筛选（恢复所有系列、类别与自动名称模式），无筛选时严格空操作。
+    pub(crate) fn clear_chart_filter_at(&mut self, ci: usize) -> bool {
+        let ok = self.mutate_chart_at(ci, "清除图表筛选", |ch| {
+            if !ch.has_any_filter() {
+                return false;
+            }
+            for s in &mut ch.series {
+                s.hidden = false;
+            }
+            ch.hidden_categories.clear();
+            ch.series_name_mode = ChartNameSource::Auto;
+            ch.cat_name_mode = ChartNameSource::Auto;
+            true
+        });
+        if ok {
+            if let Some(pop) = self.chart_studio.active_popover.as_mut()
+                && pop.chart_idx == ci
+                && let ChartPopoverBody::Filter(draft) = &mut pop.body
+                && let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci)
+            {
+                let tab = draft.tab;
+                *draft = ChartFilterDraft::from_chart(ch);
+                draft.tab = tab;
+            }
+            self.status = pick("已清除图表筛选", "Chart filter cleared").into();
+        }
+        ok
+    }
+
+    pub(crate) fn draw_chart_popover(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.chart_studio.active_popover.take() else {
+            return;
+        };
+        let sh_charts = &self.wb.sheet(self.sheet_idx).charts;
+        let Some(ch_live) = sh_charts.get(st.chart_idx) else {
+            return;
+        };
+        if ch_live.uid.raw() != st.chart_uid || self.interaction.selected_chart() != Some(st.chart_idx) {
+            return;
+        }
+        let ch_snap = ch_live.clone();
+        let ci = st.chart_idx;
+        let en = is_en();
+        let pal = crate::theme::palette();
+        let date_sys = self.wb.date_system;
+
+        // 实时跟踪右侧竖排浮钮条位置，滚动表格后浮窗仍紧贴浮钮
+        if let Some(sr) = self.chart_studio.last_side_bar_rect {
+            st.anchor_rect = sr;
+        }
+
+        let bounds = ctx.screen_rect().shrink(6.0);
+        let pop_w = match st.body {
+            ChartPopoverBody::Filter(_) => if en { 286.0_f32 } else { 268.0_f32 },
+            ChartPopoverBody::Styles => if en { 296.0_f32 } else { 280.0_f32 },
+            ChartPopoverBody::Elements => if en { 236.0_f32 } else { 216.0_f32 },
+        }
+        .min((bounds.width() - 8.0).max(180.0));
+        let list_h = (bounds.height() - 160.0).clamp(180.0, 304.0);
+        let est_h = match st.body {
+            ChartPopoverBody::Filter(_) => (list_h + 116.0).min(bounds.height()),
+            ChartPopoverBody::Styles => 296.0_f32,
+            ChartPopoverBody::Elements => 264.0_f32,
+        }
+        .min((bounds.height() - 8.0).max(160.0));
+
+        let right_x = st.anchor_rect.right() + 6.0;
+        let pop_x = if right_x + pop_w <= bounds.right() {
+            right_x
+        } else {
+            let left_anchor = self
+                .chart_studio
+                .last_selected_chart_rect
+                .map_or(st.anchor_rect.left(), |cr| cr.left().min(st.anchor_rect.left()));
+            let left_x = left_anchor - 6.0 - pop_w;
+            if left_x >= bounds.left() {
+                left_x
+            } else {
+                (bounds.right() - pop_w).max(bounds.left())
+            }
+        };
+        let pop_y = st
+            .anchor_rect
+            .top()
+            .clamp(bounds.top(), (bounds.bottom() - est_h).max(bounds.top()));
+
+        let search_id = egui::Id::new(("chart_filter_search", st.chart_uid));
+        let mut close_popover = false;
+        let mut apply_filter = false;
+        let mut open_studio_tab: Option<ChartStudioTab> = None;
+        let mut open_title_editor = false;
+        let mut elem_toggle: Option<u8> = None;
+        let mut elem_legend_pos: Option<&'static str> = None;
+        let mut style_theme: Option<ChartThemeId> = None;
+        let mut style_toggle: Option<u8> = None;
+
+        let area_resp = egui::Area::new(egui::Id::new("chart_side_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pop_x, pop_y))
+            .constrain_to(bounds)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui_kit::popup_frame(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w);
+                        match &mut st.body {
+                            ChartPopoverBody::Filter(draft) => {
+                                draft.normalize_for_chart(&ch_snap);
+                                draw_chart_filter_popover_body(
+                                    ui,
+                                    &ch_snap,
+                                    st.chart_uid,
+                                    search_id,
+                                    date_sys,
+                                    list_h,
+                                    draft,
+                                    &mut apply_filter,
+                                    &mut open_studio_tab,
+                                );
+                            }
+                            ChartPopoverBody::Elements => {
+                                draw_chart_elements_popover_body(
+                                    ui,
+                                    &ch_snap,
+                                    pal,
+                                    &mut elem_toggle,
+                                    &mut elem_legend_pos,
+                                    &mut open_title_editor,
+                                    &mut open_studio_tab,
+                                );
+                            }
+                            ChartPopoverBody::Styles => {
+                                draw_chart_styles_popover_body(
+                                    ui,
+                                    &ch_snap,
+                                    pal,
+                                    &mut style_theme,
+                                    &mut style_toggle,
+                                    &mut open_studio_tab,
+                                );
+                            }
+                        }
+                    });
+            });
+
+        let popup_rect = area_resp.response.rect;
+        let search_busy = ui_kit::text_edit_ime_busy(ctx, search_id)
+            || ui_kit::text_edit_context_menu_open(ctx, search_id);
+        if !search_busy
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            close_popover = true;
+        }
+        let same_pass = ctx.cumulative_pass_nr() == st.opened_pass;
+        if !same_pass
+            && !search_busy
+            && ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !popup_rect.contains(p)
+                            && !self
+                                .chart_studio
+                                .last_side_bar_rect
+                                .is_some_and(|sr| sr.contains(p))
+                    })
+            })
+        {
+            close_popover = true;
+        }
+
+        if apply_filter
+            && let ChartPopoverBody::Filter(draft) = &mut st.body
+        {
+            self.apply_chart_filter_draft(ci, draft);
+        }
+
+        if let Some(op) = elem_toggle {
+            match op {
+                1 => {
+                    // 切换图表标题
+                    let had_title = !ch_snap.title.is_empty();
+                    let default_title = pick("图表标题", "Chart Title").to_owned();
+                    self.mutate_chart_at(ci, "切换图表标题", |ch| {
+                        if had_title {
+                            ch.title.clear();
+                        } else {
+                            ch.title = default_title;
+                        }
+                        true
+                    });
+                }
+                2 => {
+                    // 切换坐标轴显隐
+                    let any_visible = !ch_snap.x_axis.hidden || !ch_snap.y_axis.hidden;
+                    self.mutate_chart_at(ci, "切换坐标轴", |ch| {
+                        ch.x_axis.hidden = any_visible;
+                        ch.y_axis.hidden = any_visible;
+                        true
+                    });
+                }
+                3 => {
+                    // 切换主要网格线
+                    let next = !ch_snap.y_axis.show_major_grid;
+                    self.mutate_chart_at(ci, "切换主要网格线", |ch| {
+                        ch.y_axis.show_major_grid = next;
+                        true
+                    });
+                }
+                4 => self.toggle_selected_chart_labels(),
+                5 => {
+                    // 切换图例
+                    let next = !ch_snap.legend;
+                    self.mutate_chart_at(ci, "切换图表图例", |ch| {
+                        ch.legend = next;
+                        if next && ch.legend_pos.is_empty() {
+                            ch.legend_pos = "r".into();
+                        }
+                        true
+                    });
+                }
+                6 => self.toggle_selected_chart_trendline(),
+                7 => {
+                    // 切换极值标注
+                    let next = !ch_snap.analytics.highlight_extrema;
+                    self.mutate_chart_at(ci, "切换极值标注", |ch| {
+                        ch.analytics.highlight_extrema = next;
+                        true
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(pos_code) = elem_legend_pos {
+            self.mutate_chart_at(ci, "调整图例位置", |ch| {
+                if ch.legend_pos == pos_code && ch.legend {
+                    return false;
+                }
+                ch.legend = true;
+                ch.legend_pos = pos_code.to_owned();
+                true
+            });
+        }
+        if let Some(tid) = style_theme {
+            self.mutate_chart_at(ci, "切换图表主题", |ch| {
+                if ch.style.theme == tid {
+                    return false;
+                }
+                ch.style.theme = tid;
+                true
+            });
+        }
+        if let Some(op) = style_toggle {
+            match op {
+                1 => {
+                    let next = !ch_snap.style.show_card_shadow;
+                    self.mutate_chart_at(ci, "切换卡片投影", |ch| {
+                        ch.style.show_card_shadow = next;
+                        true
+                    });
+                }
+                2 => {
+                    let next = !ch_snap.style.transparent_bg;
+                    self.mutate_chart_at(ci, "切换透明背景", |ch| {
+                        ch.style.transparent_bg = next;
+                        true
+                    });
+                }
+                3 => {
+                    let next = !ch_snap.style.rounded_bars;
+                    self.mutate_chart_at(ci, "切换柱体圆角", |ch| {
+                        ch.style.rounded_bars = next;
+                        true
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if open_title_editor {
+            self.chart_studio.inline_title_modal =
+                Some((ci, ch_snap.title.clone(), ch_snap.subtitle.clone()));
+            return;
+        }
+        if let Some(tab) = open_studio_tab {
+            self.chart_studio.active_tab = tab;
+            self.open_chart_studio_for_selected();
+            return;
+        }
+        if !close_popover {
+            self.chart_studio.active_popover = Some(st);
+        }
+    }
+
+    // =========================================================================
     // 4. 升级版全内存可撤销图表管理器（支持 22 种图型与 SVG 导出）
     // =========================================================================
     pub(crate) fn draw_modern_chart_manager(&mut self, ctx: &egui::Context) {
@@ -5169,6 +5771,709 @@ impl SheetApp {
             self.dialogs.collab_chart_app.chart_mgr = false;
         }
     }
+}
+
+fn draw_disclosure_header(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    count_badge: Option<&str>,
+    expanded: bool,
+    row_h: f32,
+) -> bool {
+    let pal = crate::theme::palette();
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), row_h),
+        Sense::hover(),
+    );
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, 3.0, pal.hover);
+    }
+    let p = ui.painter();
+    let cx = rect.left() + 8.0;
+    let cy = rect.center().y;
+    let tri = if expanded {
+        vec![
+            Pos2::new(cx - 3.5, cy - 2.0),
+            Pos2::new(cx + 3.5, cy - 2.0),
+            Pos2::new(cx, cy + 2.5),
+        ]
+    } else {
+        vec![
+            Pos2::new(cx - 2.0, cy - 3.5),
+            Pos2::new(cx + 2.5, cy),
+            Pos2::new(cx - 2.0, cy + 3.5),
+        ]
+    };
+    p.add(egui::Shape::convex_polygon(tri, pal.text_weak, Stroke::NONE));
+    p.text(
+        Pos2::new(rect.left() + 17.0, cy),
+        egui::Align2::LEFT_CENTER,
+        title,
+        ui_kit::medium_in(ui.ctx(), 12.0),
+        pal.text,
+    );
+    if let Some(badge) = count_badge
+        && !badge.is_empty()
+    {
+        p.text(
+            Pos2::new(rect.right() - 6.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            badge,
+            FontId::proportional(11.0),
+            pal.accent,
+        );
+    }
+    ui_kit::focus_ring(ui, &resp, rect, 3.0);
+    ui_kit::a11y_name(&resp, title, true, Some(expanded));
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_chart_filter_popover_body(
+    ui: &mut egui::Ui,
+    ch: &Chart,
+    chart_uid: u64,
+    search_id: egui::Id,
+    date_sys: sheetcore::model::DateSystem,
+    list_h: f32,
+    draft: &mut ChartFilterDraft,
+    apply_filter: &mut bool,
+    open_studio_tab: &mut Option<ChartStudioTab>,
+) {
+    let en = is_en();
+    let pal = crate::theme::palette();
+
+    ui_kit::dialog_tabs(
+        ui,
+        &mut draft.tab,
+        &[pick("数值", "Values"), pick("名称", "Names")],
+    );
+    ui.add_space(6.0);
+
+    let row_h = 24.0_f32;
+    let cat_count = ch.category_count();
+
+    if draft.tab == 0 {
+        if ch.series.is_empty() {
+            ui.add_space(16.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(pick("当前图表暂无可筛选数据", "No data available to filter"))
+                        .size(12.0)
+                        .color(pal.text_weak),
+                );
+            });
+            ui.add_space(16.0);
+        } else {
+            if cat_count > 12 {
+                let avail_w = ui.available_width();
+                ui_kit::singleline_edit_with_id(ui, search_id, &mut draft.search_query, |te| {
+                    te.desired_width(avail_w)
+                        .hint_text(pick("搜索类别…", "Search categories…"))
+                });
+                ui.add_space(4.0);
+            }
+
+            let q = draft.search_query.trim().to_lowercase();
+            let matched_cats: Option<Vec<usize>> = if q.is_empty() {
+                None
+            } else {
+                Some(
+                    (0..cat_count)
+                        .filter(|&k| ch.category_label_at(k, date_sys).to_lowercase().contains(&q))
+                        .collect(),
+                )
+            };
+
+            let ser_count = ch.series.len();
+            let ser_vis_count = draft.series_checked.iter().filter(|&&c| c).count();
+            let ser_all_checked = ser_count > 0 && ser_vis_count == ser_count;
+            let ser_mixed = ser_vis_count > 0 && ser_vis_count < ser_count;
+            let ser_badge = (ser_vis_count < ser_count).then(|| format!("{ser_vis_count}/{ser_count}"));
+
+            let view_cat_len = matched_cats.as_ref().map_or(cat_count, Vec::len);
+            let hidden_in_view = match &matched_cats {
+                None => draft.hidden_categories.iter().filter(|&&i| i < cat_count).count(),
+                Some(v) => v.iter().filter(|&&i| draft.is_cat_hidden(i)).count(),
+            };
+            let cat_all_checked = view_cat_len > 0 && hidden_in_view == 0;
+            let cat_mixed = hidden_in_view > 0 && hidden_in_view < view_cat_len;
+            let total_hidden_cats = draft.hidden_categories.iter().filter(|&&i| i < cat_count).count();
+            let cat_badge = (total_hidden_cats > 0)
+                .then(|| format!("{}/{}", cat_count.saturating_sub(total_hidden_cats), cat_count));
+
+            // 统一虚拟化行索引映射：单滚动条同时承载「系列」与「类别」，万级类别保持 O(视口行数) 布局
+            let ser_body_rows = if draft.series_expanded { 1 + ser_count } else { 0 };
+            let r_ser_end = 1 + ser_body_rows;
+            let has_cat_section = cat_count > 0;
+            let r_spacer = r_ser_end;
+            let r_cat_header = if has_cat_section { r_spacer + 1 } else { r_ser_end };
+            let cat_body_rows = if has_cat_section && draft.cats_expanded {
+                if view_cat_len > 0 { 1 + view_cat_len } else { 1 }
+            } else {
+                0
+            };
+            let total_rows = if has_cat_section {
+                r_cat_header + 1 + cat_body_rows
+            } else {
+                r_ser_end
+            };
+
+            let hover_only_ser = Some(ui_kit::ChecklistHoverAction {
+                label: pick("仅此项", "Only"),
+                tooltip: pick("仅显示此系列", "Show only this series"),
+            });
+            let hover_only_cat = Some(ui_kit::ChecklistHoverAction {
+                label: pick("仅此项", "Only"),
+                tooltip: pick("仅显示此类别", "Show only this category"),
+            });
+
+            egui::ScrollArea::vertical()
+                .id_salt(("chart_filter_values_scroll", chart_uid))
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row_idx in row_range {
+                        if row_idx == 0 {
+                            if draw_disclosure_header(
+                                ui,
+                                ("cf_hdr_ser", chart_uid),
+                                pick("系列", "Series"),
+                                ser_badge.as_deref(),
+                                draft.series_expanded,
+                                row_h,
+                            ) {
+                                draft.series_expanded = !draft.series_expanded;
+                            }
+                        } else if row_idx < r_ser_end {
+                            let local = row_idx - 1;
+                            if local == 0 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(12.0);
+                                    if ui_kit::checklist_row(
+                                        ui,
+                                        pick("(全选)", "(Select All)"),
+                                        ser_all_checked,
+                                        ser_mixed,
+                                        row_h,
+                                    ) {
+                                        let next = !ser_all_checked;
+                                        for c in &mut draft.series_checked {
+                                            *c = next;
+                                        }
+                                    }
+                                });
+                            } else {
+                                let si = local - 1;
+                                if let Some(s) = ch.series.get(si) {
+                                    let checked = draft.series_checked.get(si).copied().unwrap_or(true);
+                                    let label = if s.name.is_empty() {
+                                        if en {
+                                            format!("Series {}", si + 1)
+                                        } else {
+                                            format!("系列 {}", si + 1)
+                                        }
+                                    } else {
+                                        s.name.clone()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add_space(12.0);
+                                        let (dot_r, _) =
+                                            ui.allocate_exact_size(Vec2::new(8.0, row_h), Sense::hover());
+                                        let sc = series_rgb(ch, si);
+                                        let dot_col = if checked {
+                                            Color32::from_rgb(sc[0], sc[1], sc[2])
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(sc[0], sc[1], sc[2], 96)
+                                        };
+                                        ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
+                                        let res = ui_kit::checklist_row_with_hover_action(
+                                            ui,
+                                            ("cf_ser", chart_uid, si),
+                                            &label,
+                                            None,
+                                            checked,
+                                            false,
+                                            row_h,
+                                            hover_only_ser,
+                                        );
+                                        if res.action_clicked {
+                                            for (i, c) in draft.series_checked.iter_mut().enumerate() {
+                                                *c = i == si;
+                                            }
+                                        } else if res.toggled
+                                            && let Some(slot) = draft.series_checked.get_mut(si)
+                                        {
+                                            *slot = !checked;
+                                        }
+                                    });
+                                }
+                            }
+                        } else if has_cat_section && row_idx == r_spacer {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(80.0), row_h),
+                                Sense::hover(),
+                            );
+                            let y = r.center().y;
+                            ui.painter().line_segment(
+                                [Pos2::new(r.left() + 4.0, y), Pos2::new(r.right() - 4.0, y)],
+                                Stroke::new(1.0_f32, pal.chrome_separator()),
+                            );
+                        } else if has_cat_section && row_idx == r_cat_header {
+                            if draw_disclosure_header(
+                                ui,
+                                ("cf_hdr_cat", chart_uid),
+                                pick("类别", "Categories"),
+                                cat_badge.as_deref(),
+                                draft.cats_expanded,
+                                row_h,
+                            ) {
+                                draft.cats_expanded = !draft.cats_expanded;
+                            }
+                        } else if has_cat_section && row_idx > r_cat_header {
+                            let local = row_idx - r_cat_header - 1;
+                            if view_cat_len == 0 {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        egui::RichText::new(pick("无匹配类别", "No matching categories"))
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                            } else if local == 0 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(12.0);
+                                    if ui_kit::checklist_row(
+                                        ui,
+                                        pick("(全选)", "(Select All)"),
+                                        cat_all_checked,
+                                        cat_mixed,
+                                        row_h,
+                                    ) {
+                                        let hide_target = cat_all_checked;
+                                        match &matched_cats {
+                                            None => {
+                                                if hide_target {
+                                                    draft.hidden_categories = (0..cat_count).collect();
+                                                } else {
+                                                    draft.hidden_categories.clear();
+                                                }
+                                            }
+                                            Some(v) => {
+                                                for &ci_cat in v {
+                                                    draft.set_cat_hidden(ci_cat, hide_target);
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            } else {
+                                let pos = local - 1;
+                                let cat_idx = match &matched_cats {
+                                    None => pos,
+                                    Some(v) => v[pos],
+                                };
+                                let checked = !draft.is_cat_hidden(cat_idx);
+                                let raw_lbl = ch.category_label_at(cat_idx, date_sys);
+                                let disp_lbl = if raw_lbl.trim().is_empty() {
+                                    pick("(空白)", "(Blank)").to_owned()
+                                } else {
+                                    raw_lbl
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(12.0);
+                                    let res = ui_kit::checklist_row_with_hover_action(
+                                        ui,
+                                        ("cf_cat", chart_uid, cat_idx),
+                                        &disp_lbl,
+                                        None,
+                                        checked,
+                                        false,
+                                        row_h,
+                                        hover_only_cat,
+                                    );
+                                    if res.action_clicked {
+                                        draft.hidden_categories =
+                                            (0..cat_count).filter(|&k| k != cat_idx).collect();
+                                    } else if res.toggled {
+                                        draft.set_cat_hidden(cat_idx, checked);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+        }
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt(("chart_filter_names_scroll", chart_uid))
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui_kit::dialog_section_title(ui, pick("系列名称", "Series Names"));
+                ui.add_space(2.0);
+                ui.radio_value(
+                    &mut draft.series_name_mode,
+                    ChartNameSource::Auto,
+                    pick("自动（使用源数据名称）", "Automatic (from source)"),
+                );
+                ui.radio_value(
+                    &mut draft.series_name_mode,
+                    ChartNameSource::None,
+                    pick("无（显示为系列 1、2…）", "None (show as Series 1, 2…)"),
+                );
+                if !ch.series.is_empty() {
+                    ui.add_space(4.0);
+                    let muted = !draft.series_name_mode.is_auto();
+                    for (si, s) in ch.series.iter().take(6).enumerate() {
+                        let sname = if s.name.is_empty() {
+                            if en {
+                                format!("Series {}", si + 1)
+                            } else {
+                                format!("系列 {}", si + 1)
+                            }
+                        } else {
+                            s.name.clone()
+                        };
+                        let detail = if s.name_ref.is_empty() {
+                            sname
+                        } else {
+                            format!("{sname}  ({})", s.name_ref)
+                        };
+                        ui.label(
+                            egui::RichText::new(detail)
+                                .size(11.0)
+                                .color(if muted { pal.text_muted } else { pal.text_weak }),
+                        );
+                    }
+                    if ch.series.len() > 6 {
+                        ui.label(
+                            egui::RichText::new(if en {
+                                format!("… {} series total", ch.series.len())
+                            } else {
+                                format!("… 共 {} 个系列", ch.series.len())
+                            })
+                            .size(11.0)
+                            .color(pal.text_muted),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui_kit::dialog_section_title(ui, pick("类别名称", "Category Names"));
+                ui.add_space(2.0);
+                ui.radio_value(
+                    &mut draft.cat_name_mode,
+                    ChartNameSource::Auto,
+                    pick("自动（使用源数据类别）", "Automatic (from source)"),
+                );
+                ui.radio_value(
+                    &mut draft.cat_name_mode,
+                    ChartNameSource::None,
+                    pick("无（显示为序号 1、2…）", "None (show as 1, 2…)"),
+                );
+                let cat_ref_disp = ch
+                    .series
+                    .iter()
+                    .find_map(|s| (!s.cat_ref.is_empty()).then_some(s.cat_ref.as_str()));
+                ui.add_space(4.0);
+                let muted_cat = !draft.cat_name_mode.is_auto();
+                ui.label(
+                    egui::RichText::new(match cat_ref_disp {
+                        Some(r) => r.to_owned(),
+                        None => pick("（内联类别 / 序号）", "(Inline categories / indices)").to_owned(),
+                    })
+                    .size(11.0)
+                    .color(if muted_cat { pal.text_muted } else { pal.text_weak }),
+                );
+            });
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(5.0);
+    ui.horizontal(|ui| {
+        let can_apply = draft.differs_from(ch);
+        ui.add_enabled_ui(can_apply, |ui| {
+            if ui_kit::compact_primary_button(ui, pick("应用", "Apply")).clicked() {
+                *apply_filter = true;
+            }
+        });
+        let has_draft_filter = !draft.hidden_categories.is_empty()
+            || draft.series_checked.iter().any(|&c| !c)
+            || !draft.series_name_mode.is_auto()
+            || !draft.cat_name_mode.is_auto();
+        if has_draft_filter && ui_kit::compact_button(ui, pick("重置", "Reset")).clicked() {
+            for c in &mut draft.series_checked {
+                *c = true;
+            }
+            draft.hidden_categories.clear();
+            draft.series_name_mode = ChartNameSource::Auto;
+            draft.cat_name_mode = ChartNameSource::Auto;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui_kit::link_button(ui, pick("选择数据…", "Select Data…")).clicked() {
+                *open_studio_tab = Some(ChartStudioTab::Data);
+            }
+        });
+    });
+}
+
+fn draw_chart_elements_popover_body(
+    ui: &mut egui::Ui,
+    ch: &Chart,
+    _pal: crate::theme::ThemePalette,
+    elem_toggle: &mut Option<u8>,
+    elem_legend_pos: &mut Option<&'static str>,
+    open_title_editor: &mut bool,
+    open_studio_tab: &mut Option<ChartStudioTab>,
+) {
+    ui_kit::dialog_section_title(ui, pick("图表元素", "Chart Elements"));
+    ui.add_space(4.0);
+
+    let caps = chart_label_capabilities(ch);
+    let supports_labels = caps.supports_value
+        || caps.supports_category
+        || caps.supports_series
+        || caps.supports_percent;
+    let is_cart = ch.kind.is_cartesian();
+    let supports_trend = is_cart
+        && !matches!(
+            ch.kind,
+            ChartKind::Waterfall | ChartKind::Histogram | ChartKind::BoxWhisker
+        );
+    let supports_extrema = matches!(
+        ch.kind,
+        ChartKind::Column
+            | ChartKind::ColumnStacked
+            | ChartKind::Bar
+            | ChartKind::BarStacked
+            | ChartKind::Line
+            | ChartKind::LineStacked
+            | ChartKind::Area
+            | ChartKind::Combo
+    );
+
+    ui.horizontal(|ui| {
+        let mut has_title = !ch.title.is_empty();
+        if ui
+            .checkbox(&mut has_title, pick("图表标题", "Chart Title"))
+            .changed()
+        {
+            *elem_toggle = Some(1);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui_kit::compact_button(ui, pick("编辑", "Edit")).clicked() {
+                *open_title_editor = true;
+            }
+        });
+    });
+
+    if is_cart {
+        let mut show_axes = !ch.x_axis.hidden || !ch.y_axis.hidden;
+        if ui.checkbox(&mut show_axes, pick("坐标轴", "Axes")).changed() {
+            *elem_toggle = Some(2);
+        }
+        let mut show_grid = ch.y_axis.show_major_grid;
+        if ui
+            .checkbox(&mut show_grid, pick("主要网格线", "Major Gridlines"))
+            .changed()
+        {
+            *elem_toggle = Some(3);
+        }
+    }
+
+    if supports_labels {
+        let mut show_lbl = chart_has_visible_data_labels(ch);
+        if ui
+            .checkbox(&mut show_lbl, pick("数据标签", "Data Labels"))
+            .changed()
+        {
+            *elem_toggle = Some(4);
+        }
+    }
+
+    if caps.supports_legend {
+        let mut show_leg = ch.legend;
+        if ui.checkbox(&mut show_leg, pick("图例", "Legend")).changed() {
+            *elem_toggle = Some(5);
+        }
+        if ch.legend {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                let cur_pos = if ch.legend_pos.is_empty() {
+                    "r"
+                } else {
+                    ch.legend_pos.as_str()
+                };
+                for (code, lbl) in [
+                    ("r", pick("右", "R")),
+                    ("b", pick("下", "B")),
+                    ("t", pick("上", "T")),
+                    ("l", pick("左", "L")),
+                ] {
+                    if ui_kit::dialog_chip(ui, cur_pos == code, lbl, false, 20.0, "").clicked() {
+                        *elem_legend_pos = Some(code);
+                    }
+                }
+            });
+        }
+    }
+
+    if supports_trend {
+        let mut has_tl = ch.series.iter().any(|s| !s.trendlines.is_empty());
+        if ui
+            .checkbox(&mut has_tl, pick("回归趋势线", "Trendline"))
+            .changed()
+        {
+            *elem_toggle = Some(6);
+        }
+    }
+
+    if supports_extrema {
+        let mut extrema = ch.analytics.highlight_extrema;
+        if ui
+            .checkbox(&mut extrema, pick("极值标注", "Highlight Extrema"))
+            .changed()
+        {
+            *elem_toggle = Some(7);
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui_kit::link_button(ui, pick("更多元素设置…", "More Element Options…")).clicked() {
+            *open_studio_tab = Some(ChartStudioTab::Labels);
+        }
+    });
+}
+
+fn draw_chart_styles_popover_body(
+    ui: &mut egui::Ui,
+    ch: &Chart,
+    pal: crate::theme::ThemePalette,
+    style_theme: &mut Option<ChartThemeId>,
+    style_toggle: &mut Option<u8>,
+    open_studio_tab: &mut Option<ChartStudioTab>,
+) {
+    ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Styles"));
+    ui.add_space(4.0);
+    let swatch_w = ((ui.available_width() - 6.0) * 0.5).clamp(112.0, 148.0);
+    ui.horizontal_wrapped(|ui| {
+        for &tid in ChartThemeId::all() {
+            let spec = chart_view::effective_chart_theme_for_id(tid, false);
+            let sel = ch.style.theme == tid;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(swatch_w, 26.0), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let p = ui.painter();
+            p.rect_filled(r, 4.0, rgb(spec.bg));
+            p.rect_stroke(
+                r,
+                4.0,
+                if sel {
+                    Stroke::new(1.8_f32, pal.accent)
+                } else if resp.hovered() {
+                    Stroke::new(1.2_f32, pal.accent_border())
+                } else {
+                    Stroke::new(1.0_f32, rgb(spec.border))
+                },
+                egui::StrokeKind::Inside,
+            );
+            for k in 0..4 {
+                p.circle_filled(
+                    Pos2::new(r.min.x + 10.0 + k as f32 * 9.0, r.center().y),
+                    3.5,
+                    rgb(spec.palette[k]),
+                );
+            }
+            let lbl = chart_theme_label(tid);
+            let mut tjob = egui::text::LayoutJob::simple_singleline(
+                lbl.to_owned(),
+                if sel {
+                    ui_kit::medium_in(ui.ctx(), 11.0)
+                } else {
+                    FontId::proportional(11.0)
+                },
+                rgb(spec.title_fg),
+            );
+            tjob.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 50.0).max(20.0));
+            let tg = p.layout_job(tjob);
+            let elided = tg.elided;
+            p.galley(
+                Pos2::new(r.min.x + 46.0, r.center().y - tg.size().y * 0.5),
+                tg,
+                rgb(spec.title_fg),
+            );
+            ui_kit::focus_ring(ui, &resp, r, 4.0);
+            ui_kit::a11y_name(&resp, lbl, true, Some(sel));
+            let resp = if elided { resp.on_hover_text(lbl) } else { resp };
+            if resp.clicked() && !sel {
+                *style_theme = Some(tid);
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    let mut shadow = ch.style.show_card_shadow;
+    if ui
+        .checkbox(&mut shadow, pick("卡片柔和投影", "Soft card shadow"))
+        .changed()
+    {
+        *style_toggle = Some(1);
+    }
+    let mut trans = ch.style.transparent_bg;
+    if ui
+        .checkbox(&mut trans, pick("透明卡片背景", "Transparent background"))
+        .changed()
+    {
+        *style_toggle = Some(2);
+    }
+    if matches!(
+        ch.kind,
+        ChartKind::Column
+            | ChartKind::ColumnStacked
+            | ChartKind::ColumnStacked100
+            | ChartKind::Bar
+            | ChartKind::BarStacked
+            | ChartKind::BarStacked100
+            | ChartKind::Combo
+            | ChartKind::Waterfall
+    ) {
+        let mut rounded = ch.style.rounded_bars;
+        if ui
+            .checkbox(&mut rounded, pick("柱体微圆角", "Rounded bar corners"))
+            .changed()
+        {
+            *style_toggle = Some(3);
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui_kit::link_button(ui, pick("更多样式设置…", "More Style Options…")).clicked() {
+            *open_studio_tab = Some(ChartStudioTab::Style);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -6277,5 +7582,424 @@ mod tests {
             app.chart_studio.wizard.is_some(),
             "clicking empty state CTA must open the smart chart wizard"
         );
+    }
+
+    fn collect_text_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => collect_text_rects(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn settle_popover(
+        ctx: &egui::Context,
+        app: &mut SheetApp,
+        raw: &egui::RawInput,
+    ) -> egui::FullOutput {
+        let _ = ctx.run(raw.clone(), |ctx| app.draw_chart_popover(ctx));
+        ctx.run(raw.clone(), |ctx| app.draw_chart_popover(ctx))
+    }
+
+    fn click_point_in_popover(
+        ctx: &egui::Context,
+        app: &mut SheetApp,
+        raw: &egui::RawInput,
+        pos: Pos2,
+    ) -> egui::FullOutput {
+        let mut ev_move = raw.clone();
+        ev_move.events = vec![egui::Event::PointerMoved(pos)];
+        let _ = ctx.run(ev_move, |ctx| app.draw_chart_popover(ctx));
+        for pressed in [true, false] {
+            let mut ev = raw.clone();
+            ev.events = vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let _ = ctx.run(ev, |ctx| app.draw_chart_popover(ctx));
+        }
+        ctx.run(raw.clone(), |ctx| app.draw_chart_popover(ctx))
+    }
+
+    #[test]
+    fn chart_filter_popover_side_buttons_values_names_apply_undo_redo_and_select_data() {
+        let _env = crate::test_env::TestEnv::new("chart-filter-popover-e2e");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+
+        // 插入一张多系列多月折线图（4 个月 × 2 个系列）
+        let ch = build_smart_chart(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).name,
+            (0, 0, 4, 2),
+            "月度收入",
+            ChartKind::Line,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        let ci = app.insert_chart_in_memory(ch).expect("insert chart");
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        app.close_non_ai_sidebar(
+            crate::app_state::RightSidebarSlot::ChartStudio,
+            crate::app_state::CloseReason::Preempted,
+        );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let chart_rect = Rect::from_min_size(Pos2::new(80.0, 120.0), Vec2::new(420.0, 260.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        // 1. 渲染选中态图表悬浮控制，确认右侧竖排 4 枚浮钮出现且第 3 枚（漏斗筛选）可点击触发 OpenFilter
+        let mut side_strip = None;
+        for _ in 0..2 {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("test_chart_layer"),
+                ));
+                let out = chart_view::paint_chart_interactive_overlay_for_surface_with_controls(
+                    &p,
+                    chart_rect,
+                    &app.wb.sheet(0).charts[ci],
+                    None,
+                    None,
+                    None,
+                    true,
+                    app.wb.date_system,
+                    false,
+                    None,
+                    chart_view::ChartSideControlsState::default(),
+                );
+                side_strip = out.side_bar_rect;
+            });
+        }
+        let strip = side_strip.expect("right-side vertical floating strip must be positioned");
+        assert!(strip.left() > chart_rect.right(), "side strip should dock outside right edge");
+        // 第 3 枚按钮（图表筛选器）中心：offset = 2 * (28 + 5) + 14 = 80px
+        let filter_btn_pos = Pos2::new(strip.center().x, strip.top() + 80.0);
+        let mut triggered_out = None;
+        let click_seq = [
+            vec![egui::Event::PointerMoved(filter_btn_pos)],
+            vec![egui::Event::PointerButton {
+                pos: filter_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: filter_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        for events in click_seq {
+            let mut ev = raw.clone();
+            ev.events = events;
+            let _ = ctx.run(ev, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("test_chart_layer"),
+                ));
+                let out = chart_view::paint_chart_interactive_overlay_for_surface_with_controls(
+                    &p,
+                    chart_rect,
+                    &app.wb.sheet(0).charts[ci],
+                    Some(filter_btn_pos),
+                    None,
+                    None,
+                    true,
+                    app.wb.date_system,
+                    false,
+                    None,
+                    chart_view::ChartSideControlsState::default(),
+                );
+                if out.quick_action.is_some() {
+                    triggered_out = Some(out);
+                }
+            });
+        }
+        let out = triggered_out.expect("clicking funnel side button must trigger OpenFilter");
+        assert_eq!(out.quick_action, Some(chart_view::ChartQuickAction::OpenFilter));
+        app.chart_studio.last_ui_pass = ctx.cumulative_pass_nr();
+        app.chart_studio.last_side_bar_rect = Some(strip);
+        app.apply_chart_interaction(ci, out);
+        assert!(app.chart_studio.active_popover.is_some());
+        assert!(app.ctl_state("ChartFilter").checked);
+
+        // 2. 渲染筛选弹窗并检查「数值 / 名称 / 系列 / 类别 / 应用 / 选择数据…」真实文本
+        let frame_out = settle_popover(&ctx, &mut app, &raw);
+        let mut texts = Vec::new();
+        for cs in &frame_out.shapes {
+            collect_text_rects(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        for needle in ["数值", "名称", "系列", "类别", "(全选)", "应用", "选择数据…"] {
+            assert!(
+                texts.iter().any(|(t, _)| t == needle),
+                "Chart Filter popover must render {needle}; got {texts:?}"
+            );
+        }
+
+        // 3. 在真实 UI 上点击取消勾选第 2 个类别（Q2 / 2月）与第 4 个类别（Q4 / 4月）
+        let cat1 = app.wb.sheet(0).charts[ci].category_label_at(1, app.wb.date_system);
+        let cat3 = app.wb.sheet(0).charts[ci].category_label_at(3, app.wb.date_system);
+        let pos_cat1 = texts
+            .iter()
+            .find(|(t, _)| *t == cat1)
+            .expect("cat1 visible")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_cat1);
+        let pos_cat3 = texts
+            .iter()
+            .find(|(t, _)| *t == cat3)
+            .expect("cat3 visible")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_cat3);
+
+        // 切至「名称」页签并切换系列名称为「无」
+        let pos_names_tab = texts
+            .iter()
+            .find(|(t, _)| t == "名称")
+            .expect("Names tab")
+            .1
+            .center();
+        let names_out = click_point_in_popover(&ctx, &mut app, &raw, pos_names_tab);
+        let mut names_texts = Vec::new();
+        for cs in &names_out.shapes {
+            collect_text_rects(std::slice::from_ref(&cs.shape), &mut names_texts);
+        }
+        let pos_ser_none = names_texts
+            .iter()
+            .find(|(t, _)| t.starts_with("无（显示为系列"))
+            .expect("series none radio")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_ser_none);
+
+        // 4. 点击「应用」提交筛选并校验渲染指纹、撤销、重做与空操作保护
+        let fp_before = crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        let undo_len_before = app.undo.depth().0;
+        let pos_apply = names_texts
+            .iter()
+            .find(|(t, _)| t == "应用")
+            .expect("Apply button")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_apply);
+
+        assert_eq!(app.wb.sheet(0).charts[ci].hidden_categories, vec![1, 3]);
+        assert_eq!(
+            app.wb.sheet(0).charts[ci].series_name_mode,
+            ChartNameSource::None
+        );
+        assert_eq!(app.undo.depth().0, undo_len_before + 1, "Apply must produce exactly 1 undo step");
+        let fp_after = crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(fp_before, fp_after, "render cache fingerprint must change after filtering");
+
+        // 再次用相同草稿提交必须是严格空操作
+        let gen_after_apply = app.doc_gen;
+        let same_draft = ChartFilterDraft::from_chart(&app.wb.sheet(0).charts[ci]);
+        assert!(!app.apply_chart_filter_draft(ci, &same_draft));
+        assert_eq!(app.undo.depth().0, undo_len_before + 1);
+        assert_eq!(app.doc_gen, gen_after_apply);
+
+        // 撤销与重做
+        app.apply_undo(false);
+        assert!(app.wb.sheet(0).charts[ci].hidden_categories.is_empty());
+        assert_eq!(app.wb.sheet(0).charts[ci].series_name_mode, ChartNameSource::Auto);
+        app.apply_undo(true);
+        assert_eq!(app.wb.sheet(0).charts[ci].hidden_categories, vec![1, 3]);
+        assert_eq!(app.wb.sheet(0).charts[ci].series_name_mode, ChartNameSource::None);
+
+        // 5. 点击「选择数据…」关闭筛选浮窗并打开 Chart Studio 的「数据」页签
+        let pos_select_data = names_texts
+            .iter()
+            .find(|(t, _)| t == "选择数据…")
+            .expect("Select Data link")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_select_data);
+        assert!(app.chart_studio.active_popover.is_none());
+        assert!(app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ChartStudio));
+        assert_eq!(app.chart_studio.active_tab, ChartStudioTab::Data);
+
+        // 6. 功能区 ChartFilter 命令可以打开/关闭筛选器
+        app.ribbon_action("ChartFilter", &ctx);
+        assert!(app.chart_studio.active_popover.is_some());
+        app.ribbon_action("ChartFilter", &ctx);
+        assert!(app.chart_studio.active_popover.is_none());
+    }
+
+    #[test]
+    fn chart_filter_popover_rejects_protected_chartex_and_virtualizes_large_categories() {
+        let _env = crate::test_env::TestEnv::new("chart-filter-guards-large");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+
+        // 构造含 20,000 个类别的图表验证虚拟化列表渲染不卡顿且仅布局视口行
+        let big_chart = Chart {
+            kind: ChartKind::Line,
+            title: "20k 点趋势".into(),
+            series: vec![Series {
+                name: "汇率".into(),
+                cats: (0..20_000).map(|i| format!("D-{i:05}")).collect(),
+                vals: (0..20_000).map(|i| 1.0 + (i % 100) as f64 * 0.01).collect(),
+                ..Series::default()
+            }],
+            ..Chart::default()
+        };
+        let ci = app.insert_chart_in_memory(big_chart).expect("insert big chart");
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        assert!(app.open_or_toggle_chart_popover(ci, chart_view::ChartSidePopoverKind::Filter, None));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let out = settle_popover(&ctx, &mut app, &raw);
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_text_rects(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        // 仅应渲染可视视口附近少量文本图元，而非全部 20,000 条
+        assert!(
+            texts.len() < 120,
+            "20k-category filter popover must virtualize rows, got {} text shapes",
+            texts.len()
+        );
+        assert!(texts.iter().any(|(t, _)| t == "D-00000"));
+
+        // Esc 关闭浮窗并保持图表焦点
+        let mut esc_raw = raw.clone();
+        esc_raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(esc_raw, |ctx| app.draw_chart_popover(ctx));
+        assert!(app.chart_studio.active_popover.is_none());
+        assert_eq!(app.interaction.selected_chart(), Some(ci));
+
+        // 工作表保护禁止编辑对象时，打开与提交筛选均须拒绝且零副作用
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.sheet = true;
+        prot.objects = true;
+        prot.perms.edit_objects = false;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        let undo_before = app.undo.depth().0;
+        let gen_before = app.doc_gen;
+        assert!(!app.open_or_toggle_chart_popover(
+            ci,
+            chart_view::ChartSidePopoverKind::Filter,
+            None
+        ));
+        let mut draft = ChartFilterDraft::from_chart(&app.wb.sheet(0).charts[ci]);
+        draft.set_cat_hidden(0, true);
+        assert!(!app.apply_chart_filter_draft(ci, &draft));
+        assert!(app.wb.sheet(0).charts[ci].hidden_categories.is_empty());
+        assert_eq!(app.undo.depth().0, undo_before);
+        assert_eq!(app.doc_gen, gen_before);
+        app.wb.sheet_mut(0).protection = None;
+
+        // 外部 chartEx 只读图表同样拒绝筛选修改且零副作用
+        app.wb.sheet_mut(0).charts[ci].is_chartex = true;
+        assert!(!app.open_or_toggle_chart_popover(
+            ci,
+            chart_view::ChartSidePopoverKind::Filter,
+            None
+        ));
+        assert!(!app.apply_chart_filter_draft(ci, &draft));
+        assert!(app.wb.sheet(0).charts[ci].hidden_categories.is_empty());
+        assert_eq!(app.undo.depth().0, undo_before);
+    }
+
+    #[test]
+    fn chart_side_elements_and_styles_popovers_respect_capabilities_and_undo() {
+        let _env = crate::test_env::TestEnv::new("chart-side-elem-style");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+
+        let pie = build_smart_chart(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).name,
+            (0, 0, 4, 1),
+            "占比分布",
+            ChartKind::Pie,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        let ci = app.insert_chart_in_memory(pie).expect("insert pie");
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        // 饼图的「图表元素」面板不得暴露无意义的坐标轴/网格线/趋势线开关
+        assert!(app.open_or_toggle_chart_popover(
+            ci,
+            chart_view::ChartSidePopoverKind::Elements,
+            None
+        ));
+        let elem_out = settle_popover(&ctx, &mut app, &raw);
+        let mut elem_texts = Vec::new();
+        for cs in &elem_out.shapes {
+            collect_text_rects(std::slice::from_ref(&cs.shape), &mut elem_texts);
+        }
+        assert!(elem_texts.iter().any(|(t, _)| t == "图表标题"));
+        assert!(elem_texts.iter().any(|(t, _)| t == "数据标签"));
+        assert!(elem_texts.iter().any(|(t, _)| t == "图例"));
+        assert!(
+            !elem_texts.iter().any(|(t, _)| matches!(t.as_str(), "坐标轴" | "主要网格线" | "回归趋势线")),
+            "Pie chart elements popover must hide non-cartesian controls: {elem_texts:?}"
+        );
+
+        // 切到「图表样式」面板并点击切换主题，验证生效与撤销
+        assert!(app.open_or_toggle_chart_popover(
+            ci,
+            chart_view::ChartSidePopoverKind::Styles,
+            None
+        ));
+        let style_out = settle_popover(&ctx, &mut app, &raw);
+        let mut style_texts = Vec::new();
+        for cs in &style_out.shapes {
+            collect_text_rects(std::slice::from_ref(&cs.shape), &mut style_texts);
+        }
+        let pos_fin = style_texts
+            .iter()
+            .find(|(t, _)| t == "金融研报")
+            .expect("Financial theme swatch")
+            .1
+            .center();
+        let _ = click_point_in_popover(&ctx, &mut app, &raw, pos_fin);
+        assert_eq!(app.wb.sheet(0).charts[ci].style.theme, ChartThemeId::Financial);
+        app.apply_undo(false);
+        assert_eq!(app.wb.sheet(0).charts[ci].style.theme, ChartThemeId::CellanModern);
     }
 }

@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::cell_images::CellImage;
 use crate::cell_shift_patch::{ShiftValue, valid_rect};
 use crate::charts::{
-    AnalyticsOpts, AxisConfig, Chart, ChartKind, ChartStyleOpts, ChartUid, ErrorBar, ErrorBarKind,
-    LabelOpts, RefLineMode, ReferenceLine, Trendline, refresh_chart_from_sheets,
+    AnalyticsOpts, AxisConfig, Chart, ChartKind, ChartNameSource, ChartStyleOpts, ChartUid,
+    ErrorBar, ErrorBarKind, LabelOpts, RefLineMode, ReferenceLine, Trendline,
+    refresh_chart_from_sheets,
 };
 use crate::model::{Cell, CellRef, Sheet, Value, Workbook};
 use crate::pic::Picture;
@@ -797,12 +798,21 @@ pub struct PortableChart {
     pub ref_lines: Vec<ReferenceLine>,
     #[serde(default)]
     pub analytics: AnalyticsOpts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_categories: Vec<usize>,
+    #[serde(default, skip_serializing_if = "ChartNameSource::is_auto")]
+    pub series_name_mode: ChartNameSource,
+    #[serde(default, skip_serializing_if = "ChartNameSource::is_auto")]
+    pub cat_name_mode: ChartNameSource,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_chartex: bool,
 }
 
 impl PortableChart {
     pub fn from_chart(ch: &Chart) -> Self {
+        let mut hidden_categories = ch.hidden_categories.clone();
+        hidden_categories.sort_unstable();
+        hidden_categories.dedup();
         Self {
             rotation: ch.rotation,
             picture_depth: depth_to_opt(ch.picture_depth),
@@ -835,6 +845,9 @@ impl PortableChart {
             y2_axis: canon_axis_config(&ch.y2_axis),
             ref_lines: ch.ref_lines.iter().map(canon_ref_line).collect(),
             analytics: ch.analytics.clone(),
+            hidden_categories,
+            series_name_mode: ch.series_name_mode,
+            cat_name_mode: ch.cat_name_mode,
             is_chartex: ch.is_chartex,
         }
     }
@@ -894,6 +907,14 @@ impl PortableChart {
             y2_axis: canon_axis_config(&self.y2_axis),
             ref_lines: self.ref_lines.iter().map(canon_ref_line).collect(),
             analytics: self.analytics.clone(),
+            hidden_categories: {
+                let mut v = self.hidden_categories.clone();
+                v.sort_unstable();
+                v.dedup();
+                v
+            },
+            series_name_mode: self.series_name_mode,
+            cat_name_mode: self.cat_name_mode,
             content_dirty,
             is_chartex: self.is_chartex,
         }
@@ -923,6 +944,12 @@ impl PortableChart {
             && self.ref_lines.len() <= MAX_CHART_REF_LINES
             && self.ref_lines.iter().all(valid_ref_line)
             && valid_analytics_opts(&self.analytics)
+            && self.hidden_categories.len() <= MAX_CHART_POINTS_PER_SERIES
+            && self.hidden_categories.windows(2).all(|w| w[0] < w[1])
+            && self
+                .hidden_categories
+                .last()
+                .is_none_or(|&last| last < 1_048_576)
     }
 
     /// Returns `true` when two `PortableChart` snapshots have identical chart-part
@@ -950,6 +977,9 @@ impl PortableChart {
             && self.y2_axis == other.y2_axis
             && self.ref_lines == other.ref_lines
             && self.analytics == other.analytics
+            && self.hidden_categories == other.hidden_categories
+            && self.series_name_mode == other.series_name_mode
+            && self.cat_name_mode == other.cat_name_mode
             && self.is_chartex == other.is_chartex
             && self.series.len() == other.series.len()
             && self
@@ -3804,5 +3834,64 @@ mod tests {
         // Position-only move preserves existing cached vals without forcing full recalc.
         assert_eq!(replica.sheets[0].charts[0].series[0].vals.len(), 2_000);
         assert_eq!(replica.sheets[0].charts[0].anchor, (2, 4, 12, 10));
+    }
+
+    #[test]
+    fn canvas_chart_filter_wire_roundtrip_validation_and_cas() {
+        let mut wb = make_wb();
+        let ch = Chart {
+            kind: ChartKind::Line,
+            title: "FX".into(),
+            anchor: (0, 2, 10, 8),
+            series: vec![Series {
+                name: "汇率".into(),
+                cats: vec!["1月".into(), "2月".into(), "3月".into(), "4月".into()],
+                vals: vec![1.1, 1.2, 1.3, 1.4],
+                ..Series::default()
+            }],
+            ..Chart::default()
+        };
+        wb.sheets[0].charts.push(ch);
+
+        // Unfiltered PortableChart omits new optional fields for backward wire compatibility.
+        let plain = PortableChart::from_chart(&wb.sheets[0].charts[0]);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("hidden_categories"));
+        assert!(!plain_json.contains("series_name_mode"));
+        assert!(!plain_json.contains("cat_name_mode"));
+        assert!(plain.valid());
+
+        // Filtered chart round-trips cleanly through CanvasObjectsPatch + JSON.
+        let mut after = wb.sheets[0].charts.to_vec();
+        after[0].hidden_categories = vec![3, 1];
+        after[0].series_name_mode = ChartNameSource::None;
+        after[0].cat_name_mode = ChartNameSource::None;
+        let patch =
+            CanvasObjectsPatch::prepare_charts(&wb, 0, &after, &[], "筛选图表数据").unwrap();
+        assert!(patch.wire_valid());
+        let wire = serde_json::to_string(&patch).unwrap();
+        let decoded: CanvasObjectsPatch = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+
+        let mut peer = wb.clone();
+        assert!(decoded.apply(&mut peer, true));
+        assert_eq!(peer.sheets[0].charts[0].hidden_categories, vec![1, 3]);
+        assert_eq!(peer.sheets[0].charts[0].series_name_mode, ChartNameSource::None);
+        assert_eq!(peer.sheets[0].charts[0].cat_name_mode, ChartNameSource::None);
+        assert!(decoded.apply(&mut peer, false));
+        assert!(peer.sheets[0].charts[0].hidden_categories.is_empty());
+        assert_eq!(peer.sheets[0].charts[0].series_name_mode, ChartNameSource::Auto);
+        assert_eq!(peer.sheets[0].charts[0].cat_name_mode, ChartNameSource::Auto);
+
+        // Reject unsorted, duplicate, or out-of-range hidden_categories on wire.
+        let mut bad_unsorted = plain.clone();
+        bad_unsorted.hidden_categories = vec![3, 1];
+        assert!(!bad_unsorted.valid());
+        let mut bad_dup = plain.clone();
+        bad_dup.hidden_categories = vec![2, 2];
+        assert!(!bad_dup.valid());
+        let mut bad_oob = plain;
+        bad_oob.hidden_categories = vec![1_048_576];
+        assert!(!bad_oob.valid());
     }
 }
