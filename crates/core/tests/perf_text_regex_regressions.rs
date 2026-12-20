@@ -504,3 +504,74 @@ fn text_building_chains_and_functions_stop_at_cell_limit_with_value_error() {
         }
     }
 }
+
+/// F18: wildcard lookup/criteria/database functions preserve case-insensitive matching
+/// for uppercase patterns and Greek final-sigma (`Σ` <-> `ς`) across linear and indexed paths.
+#[test]
+fn wildcard_lookups_countif_and_db_preserve_sigma_and_uppercase_semantics() {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+
+    // Header row for D* database tests on A1:B101 (100 data rows triggers indexed lookup span >= 64).
+    sh.set(0, 0, txt("Key"));
+    sh.set(0, 1, txt("Val"));
+    for r in 1..=100u32 {
+        sh.set(r, 0, txt(&format!("filler_{r}")));
+        sh.set(r, 1, Cell { value: Value::Number(r as f64), formula: None });
+    }
+    // Place special targets both in early (linear small slice A2:B10) and late (indexed A2:B101) rows.
+    sh.set(2, 0, txt("σοφος_first"));
+    sh.set(2, 1, Cell { value: Value::Number(10.0), formula: None });
+    sh.set(3, 0, txt("ΣΟΦΟΣ"));
+    sh.set(3, 1, Cell { value: Value::Number(20.0), formula: None });
+    sh.set(4, 0, txt("äöü_item"));
+    sh.set(4, 1, Cell { value: Value::Number(30.0), formula: None });
+    sh.set(5, 0, txt("σοφος*"));
+    sh.set(5, 1, Cell { value: Value::Number(40.0), formula: None });
+    sh.set(6, 0, txt("alpha_mid_end"));
+    sh.set(6, 1, Cell { value: Value::Number(50.0), formula: None });
+    sh.set(80, 0, txt("σοφος_last"));
+    sh.set(80, 1, Cell { value: Value::Number(800.0), formula: None });
+    sh.set(81, 0, txt("ΣΟΦΟΣ_END"));
+    sh.set(81, 1, Cell { value: Value::Number(810.0), formula: None });
+    sh.set(82, 0, txt("москва_2026"));
+    sh.set(82, 1, Cell { value: Value::Number(820.0), formula: None });
+
+    // Criteria tables for DSUM/DCOUNT on D1:D2 (Sigma prefix) and E1:E2 (uppercase Unicode prefix).
+    sh.set(0, 3, txt("Key"));
+    sh.set(1, 3, txt("ΣΟΦΟΣ"));
+    sh.set(0, 4, txt("Key"));
+    sh.set(1, 4, txt("ÄÖÜ"));
+
+    // Small linear slice (A2:B10) — exercises linear loops in XLOOKUP/XMATCH/VLOOKUP/MATCH.
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A10,B2:B10,"miss",2,-1)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ~*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XMATCH("*ς",A2:A10,2,1)"#), FValue::number(3.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ÄÖÜ*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(30.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ALPHA*END",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(50.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ*",A2:B10,2,FALSE)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ~*",A2:B10,2,FALSE)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ÄÖÜ*",A2:B10,2,FALSE)"#), FValue::number(30.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("Σ?ΦΟΣ",A2:A10,0)"#), FValue::number(3.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("ALPHA*END",A2:A10,0)"#), FValue::number(6.0));
+
+    // Large indexed slice (A2:B101, span >= 64) — exercises `find_wildcard_fast` & `LookupMap::find_wildcard`.
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A101,B2:B101,"miss",2,1)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A101,B2:B101,"miss",2,-1)"#), FValue::number(810.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("*ΟΣ_LAST",A2:A101,B2:B101,"miss",2,1)"#), FValue::number(800.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ*END",A2:B101,2,FALSE)"#), FValue::number(810.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("МОСКВА*2026",A2:B101,2,FALSE)"#), FValue::number(820.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("Σ?ΦΟΣ",A2:A101,0)"#), FValue::number(3.0));
+
+    // COUNTIF / SUMIF with Greek sigma and uppercase patterns.
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"ΣΟΦΟΣ*")"#), FValue::number(5.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=SUMIF(A2:A101,"ΣΟΦΟΣ*",B2:B101)"#), FValue::number(1680.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"*ΟΣ")"#), FValue::number(1.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"МОСКВА*")"#), FValue::number(1.0));
+
+    // DCOUNT / DSUM (`CompiledDbMatcher`) with Greek sigma and uppercase prefix criteria.
+    assert_eq!(eval_formula(&wb, 0, "=DCOUNT(A1:B101,2,D1:D2)"), FValue::number(5.0));
+    assert_eq!(eval_formula(&wb, 0, "=DSUM(A1:B101,2,D1:D2)"), FValue::number(1680.0));
+    assert_eq!(eval_formula(&wb, 0, "=DSUM(A1:B101,2,E1:E2)"), FValue::number(30.0));
+}

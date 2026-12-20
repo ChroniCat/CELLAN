@@ -3811,3 +3811,38 @@ fn shared_calc_caches_range_budget_and_per_entry_eviction() {
         "all 63 newer entries must remain cached (no whole-shard clear)"
     );
 }
+
+/// F18: `wildcard_match_ci` uses independent `Cow`s for Greek `'Σ'` and keeps full
+/// case-insensitive semantics for un-lowercased uppercase patterns.
+#[test]
+fn wildcard_match_ci_sigma_and_uppercase_patterns() {
+    use std::borrow::Cow;
+
+    // `prepare_wildcard_pat` borrows when no 'Σ' is present and owns lowered text when 'Σ' is present.
+    assert!(matches!(functions::prepare_wildcard_pat("ABC*DEF"), Cow::Borrowed("ABC*DEF")));
+    assert!(matches!(functions::prepare_wildcard_pat("ÄÖÜ*"), Cow::Borrowed("ÄÖÜ*")));
+    let sigma_pat = functions::prepare_wildcard_pat("ΣΟΦΟΣ*");
+    assert!(matches!(sigma_pat, Cow::Owned(_)));
+    assert_eq!(sigma_pat.as_ref(), "σοφος*");
+
+    // 'Σ' only in pattern, only in text, and in both: final-sigma context preserved.
+    assert!(functions::wildcard_match_ci("ΣΟΦΟΣ*", "σοφος_123"));
+    assert!(functions::wildcard_match_ci("*ΟΣ", "σοφος"));
+    assert!(functions::wildcard_match_ci("σοφος", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("*ς", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("Σ?ΦΟΣ", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("*ΟΣ", "ΣΟΦΟΣ"));
+    assert!(!functions::wildcard_match_ci("ΣΟΦΟΣ", "σοφοσ"));
+
+    // Un-lowercased uppercase ASCII and Unicode patterns still match case-insensitively.
+    assert!(functions::wildcard_match_ci("ABC*DEF", "abc_123_def"));
+    assert!(functions::wildcard_match_ci("ΜΗΛ*", "μηλο"));
+    assert!(functions::wildcard_match_ci("ÄÖÜ?ß", "äöüXß"));
+    assert!(functions::wildcard_match_ci("МОСКВА*2026", "москва_q1_2026"));
+
+    // Escaped wildcards with 'Σ' and uppercase letters.
+    assert!(functions::wildcard_match_ci("ΣΟΦΟΣ~*", "σοφος*"));
+    assert!(!functions::wildcard_match_ci("ΣΟΦΟΣ~*", "σοφος123"));
+    assert!(functions::wildcard_match_ci("ABC~?DEF", "abc?def"));
+    assert!(!functions::wildcard_match_ci("ABC~?DEF", "abcXdef"));
+}

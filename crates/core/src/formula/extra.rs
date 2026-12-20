@@ -4978,11 +4978,14 @@ impl CompiledDbMatcher {
                     return Self::Crit(super::functions::Crit::parse(s));
                 }
                 let trailing_tildes = s.chars().rev().take_while(|&c| c == '~').count();
-                let pat = if trailing_tildes % 2 == 1 {
+                let mut pat = if trailing_tildes % 2 == 1 {
                     format!("{s}~*")
                 } else {
                     format!("{s}*")
                 };
+                if pat.contains('Σ') {
+                    pat = pat.to_lowercase();
+                }
                 Self::PrefixWild(pat)
             }
             FValue::Bool(b) => Self::Bool(*b),

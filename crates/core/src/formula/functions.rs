@@ -1991,18 +1991,35 @@ impl Crit {
     }
 }
 
+/// Pre-normalize a wildcard pattern once before a multi-row scan so `wildcard_match_ci`
+/// never re-allocates per row when `pat` contains Greek `'Σ'`, while keeping ASCII and
+/// non-sigma patterns zero-allocation.
+#[inline]
+pub(crate) fn prepare_wildcard_pat(pat: &str) -> std::borrow::Cow<'_, str> {
+    if pat.contains('Σ') {
+        std::borrow::Cow::Owned(pat.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(pat)
+    }
+}
+
 /// 统一零分配、线性双指针大小写不敏感通配符匹配：支持 `*`、`?` 与 `~` 转义，
 /// 无 `Vec<char>` 堆分配，无多重 `*` 指数级回溯，且保持希腊词尾 `Σ -> ς` 上下文语义。
 pub(crate) fn wildcard_match_ci(pat: &str, s: &str) -> bool {
     if s.is_ascii() && pat.is_ascii() {
         return wildcard_ascii_ci(s.as_bytes(), pat.as_bytes());
     }
-    if s.contains('Σ') || pat.contains('Σ') {
-        let s_low = s.to_lowercase();
-        let p_low = pat.to_lowercase();
-        return wildcard_unicode_ci(&s_low, &p_low);
-    }
-    wildcard_unicode_ci(s, pat)
+    let s_cow: std::borrow::Cow<'_, str> = if s.contains('Σ') {
+        std::borrow::Cow::Owned(s.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    let p_cow: std::borrow::Cow<'_, str> = if pat.contains('Σ') {
+        std::borrow::Cow::Owned(pat.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(pat)
+    };
+    wildcard_unicode_ci(&s_cow, &p_cow)
 }
 
 fn wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
@@ -2517,13 +2534,21 @@ pub(super) fn xlookup_search(
     }
 
     let forward = search_mode >= 0;
+    let wild_pat = if match_mode == 2 {
+        match needle {
+            FValue::Text(b) => Some(prepare_wildcard_pat(b)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut best: Option<(usize, &FValue)> = None;
     for step in 0..len {
         let i = if forward { step } else { len - 1 - step };
         let Some(cell) = data.get(i * stride) else { continue };
         if match_mode == 2 {
-            let hit = match (cell, needle) {
-                (FValue::Text(a), FValue::Text(b)) => wildcard_match_ci(b, a),
+            let hit = match (cell, wild_pat.as_deref()) {
+                (FValue::Text(a), Some(p)) => wildcard_match_ci(p, a),
                 _ => matches!(xlookup_cmp(cell, needle), Ok(Ordering::Equal)),
             };
             if hit {
@@ -4443,6 +4468,16 @@ pub(super) fn call_by_id_in(
                             Some(Some(ref lit)) => map.get_first_text_str(lit),
                             _ => map.get_first_legacy(eff_key),
                         }
+                    } else if let Some(wild_pat) = match eff_key {
+                        FValue::Text(t) if is_wildcard(t) => Some(prepare_wildcard_pat(t)),
+                        _ => None,
+                    } {
+                        (0..n).find(|&i| {
+                            matches!(
+                                data.get(i * stride),
+                                Some(FValue::Text(a)) if wildcard_match_ci(&wild_pat, a)
+                            )
+                        })
                     } else {
                         (0..n).find(|&i| {
                             legacy_exact_eq(data.get(i * stride).unwrap_or(&FValue::Empty), needle)
@@ -4526,6 +4561,19 @@ pub(super) fn call_by_id_in(
                         return hit
                             .map(|i| FValue::number((i + 1) as f64))
                             .ok_or(ErrKind::Na);
+                    }
+                    if let Some(wild_pat) = match eff_key {
+                        FValue::Text(t) if is_wildcard(t) => Some(prepare_wildcard_pat(t)),
+                        _ => None,
+                    } {
+                        for (i, v) in vals_slice.iter().enumerate() {
+                            if let FValue::Text(a) = v
+                                && wildcard_match_ci(&wild_pat, a)
+                            {
+                                return Ok(FValue::number((i + 1) as f64));
+                            }
+                        }
+                        return Err(ErrKind::Na);
                     }
                     for (i, v) in vals_slice.iter().enumerate() {
                         if legacy_exact_eq(v, needle) {

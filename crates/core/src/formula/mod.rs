@@ -18682,18 +18682,19 @@ impl<'a> Calc<'a> {
         };
         let n = if vertical { s_rows } else { s_cols };
         let stride = if vertical { s_cols.max(1) } else { 1 };
+        let pat_norm = functions::prepare_wildcard_pat(pat);
         let hit = if reverse {
             (0..n).rev().find(|&i| {
                 matches!(
                     data.get(i * stride),
-                    Some(FValue::Text(a)) if functions::wildcard_match_ci(pat, a)
+                    Some(FValue::Text(a)) if functions::wildcard_match_ci(&pat_norm, a)
                 )
             })
         } else {
             (0..n).find(|&i| {
                 matches!(
                     data.get(i * stride),
-                    Some(FValue::Text(a)) if functions::wildcard_match_ci(pat, a)
+                    Some(FValue::Text(a)) if functions::wildcard_match_ci(&pat_norm, a)
                 )
             })
         };
