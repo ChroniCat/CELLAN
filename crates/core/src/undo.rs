@@ -530,6 +530,7 @@ struct RowHeightSidecar {
     sheet: usize,
     sheet_id: u64,
     changes: Vec<RowHeightChange>,
+    hidden_rows_user: Vec<(u32, bool, bool)>,
 }
 
 struct EntryStamp {
@@ -582,31 +583,57 @@ impl EntryStamp {
         &self,
         wb: &mut Workbook,
         redo: bool,
-    ) -> Option<(usize, crate::sync::SheetMetaKind)> {
-        let sidecar = self.row_heights.as_deref()?;
-        let sh = wb.sheets.get_mut(sidecar.sheet)?;
-        if sh.identity != sidecar.sheet_id || sidecar.changes.is_empty() {
-            return None;
+    ) -> Vec<(usize, crate::sync::SheetMetaKind)> {
+        let mut syncs = Vec::new();
+        let Some(sidecar) = self.row_heights.as_deref() else {
+            return syncs;
+        };
+        let Some(sh) = wb.sheets.get_mut(sidecar.sheet) else {
+            return syncs;
+        };
+        if sh.identity != sidecar.sheet_id {
+            return syncs;
         }
-        let def = sh.rows.default_size();
-        let mut items = Vec::with_capacity(sidecar.changes.len());
-        for ch in &sidecar.changes {
-            let target = if redo { ch.after } else { ch.before };
-            let h = target.unwrap_or(def);
-            items.push((ch.row, h));
-        }
-        sh.rows.set_many(items.iter().copied());
-        for ch in &sidecar.changes {
-            let target_auto = if redo { ch.after_auto } else { ch.before_auto };
-            if target_auto && sh.rows.custom_size_at(ch.row).is_some() {
-                sh.auto_row_heights.insert(ch.row);
-            } else {
-                sh.auto_row_heights.remove(&ch.row);
+        let mut dirty = false;
+        if !sidecar.changes.is_empty() {
+            let def = sh.rows.default_size();
+            let mut items = Vec::with_capacity(sidecar.changes.len());
+            for ch in &sidecar.changes {
+                let target = if redo { ch.after } else { ch.before };
+                let h = target.unwrap_or(def);
+                items.push((ch.row, h));
             }
+            sh.rows.set_many(items.iter().copied());
+            for ch in &sidecar.changes {
+                let target_auto = if redo { ch.after_auto } else { ch.before_auto };
+                if target_auto && sh.rows.custom_size_at(ch.row).is_some() {
+                    sh.auto_row_heights.insert(ch.row);
+                } else {
+                    sh.auto_row_heights.remove(&ch.row);
+                }
+            }
+            dirty = true;
+            syncs.push((sidecar.sheet, crate::sync::SheetMetaKind::RowHeights(items)));
         }
-        sh.layout_dirty = true;
-        sh.bump_display_style_revision();
-        Some((sidecar.sheet, crate::sync::SheetMetaKind::RowHeights(items)))
+        if !sidecar.hidden_rows_user.is_empty() {
+            let mut items = Vec::with_capacity(sidecar.hidden_rows_user.len());
+            for &(row, before, after) in &sidecar.hidden_rows_user {
+                let hide = if redo { after } else { before };
+                if hide {
+                    sh.hidden_rows_user.insert(row);
+                } else {
+                    sh.hidden_rows_user.remove(&row);
+                }
+                items.push((row, hide));
+            }
+            dirty = true;
+            syncs.push((sidecar.sheet, crate::sync::SheetMetaKind::HiddenRows(items)));
+        }
+        if dirty {
+            sh.layout_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        syncs
     }
 }
 
@@ -10457,6 +10484,62 @@ impl UndoStack {
                     sheet,
                     sheet_id,
                     changes,
+                    hidden_rows_user: Vec::new(),
+                }));
+            }
+        }
+        self.trim_history(HISTORY_PAYLOAD_BUDGET);
+        true
+    }
+
+    /// Attach manual hidden-row (`hidden_rows_user`) permutations (e.g. from Remove Duplicates)
+    /// to a freshly committed history entry so Undo/Redo restores both cells and row visibility together.
+    pub fn attach_hidden_rows_user(
+        &mut self,
+        entry_id: u64,
+        sheet: usize,
+        sheet_id: u64,
+        hidden_rows_user: Vec<(u32, bool, bool)>,
+    ) -> bool {
+        if hidden_rows_user.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.done.last_mut() else {
+            return false;
+        };
+        if entry.id() != entry_id {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        if hidden_rows_user
+            .iter()
+            .any(|&(row, before, after)| row >= crate::sync::MAX_ROWS || before == after || !seen.insert(row))
+        {
+            return false;
+        }
+        let stamp = entry.stamp_mut();
+        match &mut stamp.row_heights {
+            Some(existing) if existing.sheet == sheet && existing.sheet_id == sheet_id => {
+                let extra = hidden_rows_user.len() * size_of::<(u32, bool, bool)>();
+                for (row, before, after) in hidden_rows_user {
+                    if let Some(prev) = existing.hidden_rows_user.iter_mut().find(|p| p.0 == row) {
+                        prev.2 = after;
+                    } else {
+                        existing.hidden_rows_user.push((row, before, after));
+                    }
+                }
+                existing.hidden_rows_user.retain(|&(_, b, a)| b != a);
+                stamp.payload_bytes += extra;
+            }
+            Some(_) => return false,
+            None => {
+                stamp.payload_bytes += size_of::<RowHeightSidecar>()
+                    + hidden_rows_user.capacity() * size_of::<(u32, bool, bool)>();
+                stamp.row_heights = Some(Box::new(RowHeightSidecar {
+                    sheet,
+                    sheet_id,
+                    changes: Vec::new(),
+                    hidden_rows_user,
                 }));
             }
         }
@@ -11761,9 +11844,7 @@ impl UndoStack {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, false);
                     entry.stamp().replay_image(wb, false);
-                    if let Some(meta) = entry.stamp().replay_row_heights(wb, false) {
-                        self.last_meta_sync.push(meta);
-                    }
+                    self.last_meta_sync.extend(entry.stamp().replay_row_heights(wb, false));
                 } else {
                     entry.stamp_mut().link_source = None;
                 }
@@ -11882,9 +11963,7 @@ impl UndoStack {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, true);
                     entry.stamp().replay_image(wb, true);
-                    if let Some(meta) = entry.stamp().replay_row_heights(wb, true) {
-                        self.last_meta_sync.push(meta);
-                    }
+                    self.last_meta_sync.extend(entry.stamp().replay_row_heights(wb, true));
                 } else {
                     entry.stamp_mut().link_source = None;
                 }

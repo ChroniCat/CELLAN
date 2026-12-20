@@ -198,6 +198,14 @@ impl SheetApp {
                 .into();
                 return;
             }
+            if !self.wb.sheet(self.sheet_idx).hidden_rows.is_empty() {
+                self.status = crate::i18n::pick(
+                    "目标工作表存在筛选隐藏行，不支持整列粘贴，请取消筛选或复制具体数据区域",
+                    "Cannot paste whole columns onto a sheet with filter-hidden rows; clear the filter or copy a bounded range",
+                )
+                .into();
+                return;
+            }
             let (r, dest) = self.sel;
             let cols_fit = r == 0
                 && sc1 <= sc2
@@ -1778,9 +1786,21 @@ impl SheetApp {
             let _ = self.certify_delegated_edit(!touched.is_empty());
         }
         if committed.is_some() && h > 0 && w > 0 {
-            let r2 = r.saturating_add(h.saturating_sub(1) as u32);
             let c2 = c.saturating_add(w.saturating_sub(1) as u32);
-            self.sync_rect_for_wrap((r, c, r2, c2), committed);
+            if let Some(ref vis_rows) = dst_rows {
+                if (vis_rows.len() as u64).saturating_mul(u64::from(w)) <= 65_536 {
+                    let mut cells = Vec::with_capacity(vis_rows.len() * (w as usize));
+                    for &rr in vis_rows {
+                        for cc in c..=c2 {
+                            cells.push((rr, cc));
+                        }
+                    }
+                    let _ = self.sync_edited_cells_for_wrap(&cells, None, committed);
+                }
+            } else {
+                let r2 = target_last_row;
+                self.sync_rect_for_wrap((r, c, r2, c2), committed);
+            }
         }
         self.editor.last_paste = badge;
         self.status = format!("已粘贴 {h} 行 × {w} 列");
@@ -2225,41 +2245,17 @@ impl SheetApp {
             return Vec::new();
         }
         let (sr1, sc1, _, _) = clip.rect;
-        let map_row_start = |r: u32| -> Option<u32> {
-            match clip.source_rows.as_deref() {
-                Some(rows) => {
-                    let i = rows.partition_point(|&x| x < r);
-                    (i < rows.len()).then_some(i as u32)
-                }
-                None => r.checked_sub(sr1),
-            }
-        };
-        let map_row_end = |r: u32| -> Option<u32> {
-            match clip.source_rows.as_deref() {
-                Some(rows) => rows.partition_point(|&x| x <= r).checked_sub(1).map(|i| i as u32),
-                None => r.checked_sub(sr1),
-            }
-        };
-        let map_col_start = |c: u32| -> Option<u32> {
-            match clip.source_cols.as_deref() {
-                Some(cols) => {
-                    let i = cols.partition_point(|&x| x < c);
-                    (i < cols.len()).then_some(i as u32)
-                }
-                None => c.checked_sub(sc1),
-            }
-        };
-        let map_col_end = |c: u32| -> Option<u32> {
-            match clip.source_cols.as_deref() {
-                Some(cols) => cols.partition_point(|&x| x <= c).checked_sub(1).map(|i| i as u32),
-                None => c.checked_sub(sc1),
-            }
-        };
+        // `copy.rs` (`compact_selection_merges` & `filtered_merges`) ALREADY stores `clip.merges`
+        // in compacted dense coordinates offset by `clip.rect` origin `(sr1, sc1)`.
+        // Do NOT re-compact through `source_rows`/`source_cols` a second time.
         let mut out = Vec::with_capacity(clip.merges.len());
         for &(a, b, c, d) in &clip.merges {
-            if let (Some(ra), Some(cb), Some(rc), Some(cd)) =
-                (map_row_start(a), map_col_start(b), map_row_end(c), map_col_end(d))
-                && ra <= rc
+            if let (Some(ra), Some(cb), Some(rc), Some(cd)) = (
+                a.checked_sub(sr1),
+                b.checked_sub(sc1),
+                c.checked_sub(sr1),
+                d.checked_sub(sc1),
+            ) && ra <= rc
                 && cb <= cd
                 && (ra < rc || cb < cd)
             {
@@ -2371,13 +2367,24 @@ impl SheetApp {
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
         let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
+        let edited_cells: Vec<(u32, u32)> = if built.intent.writes.len() <= 65_536 {
+            built.intent.writes.iter().map(|w| (w.row, w.col)).collect()
+        } else {
+            Vec::new()
+        };
+        let edited_cols: Vec<u32> = built.intent.col_widths.iter().map(|&(c, _)| c).collect();
         match self.execute_sheet_paste_edit(built.intent, &built.req, label, (si, first_pos.0, first_pos.1)) {
-            Ok(
-                crate::tx_exec::ValuesBatchOutcome::Committed(_)
-                | crate::tx_exec::ValuesBatchOutcome::QueuedInRoom,
-            ) => {
+            Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
                 if let Some(cb) = cross_book {
                     self.commit_cross_book_links(cb, before_links, was_shared_links);
+                }
+                if outcome.entry_id > 0 {
+                    if !edited_cols.is_empty() {
+                        let _ = self.sync_wrap_rows_for_cols(&edited_cols, None, Some(outcome.entry_id));
+                    }
+                    if !edited_cells.is_empty() {
+                        let _ = self.sync_edited_cells_for_wrap(&edited_cells, None, Some(outcome.entry_id));
+                    }
                 }
                 self.editor.last_paste = None;
                 let en = crate::i18n::is_en();
@@ -2403,6 +2410,10 @@ impl SheetApp {
                         }
                     }
                 };
+                true
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                self.editor.last_paste = None;
                 true
             }
             Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
@@ -2431,18 +2442,20 @@ impl SheetApp {
             sheetcore::undo::MAX_DENSE_RECT_KEYS
         };
         let si = self.sheet_idx;
-        // Column widths depend only on selected column spans, independent of row height.
+        // Column widths depend only on selected column spans, independent of row height or row visibility.
+        // Normalize all rects to row 0 with `RowFilterMode::None` so hidden `r1` or staggered-row
+        // selections (e.g. C2 + D5) match purely on columns.
         let col_rects: Vec<(u32, u32, u32, u32)> = self
             .sel_rects()
             .into_iter()
-            .map(|(r1, c1, _, c2)| (r1, c1, r1, c2))
+            .map(|(_, c1, _, c2)| (0, c1.min(c2), 0, c1.max(c2)))
             .collect();
         let target = match resolve_multi_selection_paste(
             self.wb.sheet(si),
             1,
             widths.len() as u32,
             &col_rects,
-            RowFilterMode::FilterHiddenOnly,
+            RowFilterMode::None,
             max_cells,
         ) {
             MultiPasteOutcome::Target(t) => t,
@@ -2474,9 +2487,22 @@ impl SheetApp {
                 return false;
             }
         }
-        let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
-        match self.execute_sheet_paste_edit(intent, &req, "粘贴列宽", (si, first_pos.0, first_pos.1)) {
-            Ok(_) => {
+        let edited_cols: Vec<u32> = intent.col_widths.iter().map(|&(c, _)| c).collect();
+        let focus_pos = self.sel;
+        match self.execute_sheet_paste_edit(intent, &req, "粘贴列宽", (si, focus_pos.0, focus_pos.1)) {
+            Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
+                if outcome.entry_id > 0 && !edited_cols.is_empty() {
+                    let _ = self.sync_wrap_rows_for_cols(&edited_cols, None, Some(outcome.entry_id));
+                }
+                self.editor.last_paste = None;
+                self.status = format!("已粘贴 {col_count} 列宽");
+                true
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                self.editor.last_paste = None;
+                true
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
                 self.editor.last_paste = None;
                 self.status = format!("已粘贴 {col_count} 列宽");
                 true

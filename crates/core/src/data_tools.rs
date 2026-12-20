@@ -493,6 +493,7 @@ pub struct RowChanges {
     pub permutation: Option<LinePermutation>,
     pub deltas: Vec<CellDelta>,
     pub notes: crate::undo::NoteUndoEdit,
+    pub hidden_rows_user: Vec<(u32, bool, bool)>,
     pub count: usize,
 }
 
@@ -2050,6 +2051,17 @@ impl RowChanges {
         if !self.notes.is_empty() {
             self.notes.apply_on_sheet(sheet, true);
         }
+        if !self.hidden_rows_user.is_empty() {
+            for &(row, _, after) in &self.hidden_rows_user {
+                if after {
+                    sheet.hidden_rows_user.insert(row);
+                } else {
+                    sheet.hidden_rows_user.remove(&row);
+                }
+            }
+            sheet.layout_dirty = true;
+            sheet.bump_display_style_revision();
+        }
     }
 }
 
@@ -3330,22 +3342,34 @@ impl RowHashBuckets {
     }
 }
 
-fn distinct_rows(
-    sheet: &Sheet,
-    region: (u32,u32,u32,u32),
-    cols: &[u32],
-    header: bool,
-) -> Option<((u32,u32,u32,u32),Vec<u32>)> {
-    distinct_rows_with_stats(sheet, region, cols, header).map(|(rect, keep, _)| (rect, keep))
+struct DedupPlan {
+    rect: (u32, u32, u32, u32),
+    /// `Some(vis_rows)` when active `sheet.hidden_rows` intersects `rect.0..=rect.2`;
+    /// only visible rows participate in deduplication and compact strictly within visible slots,
+    /// leaving filter-hidden rows completely untouched in place.
+    visible_rows: Option<Vec<u32>>,
+    keep: Vec<u32>,
+    #[cfg(test)]
+    overflow_buckets: usize,
 }
 
-fn distinct_rows_with_stats(
+impl DedupPlan {
+    #[inline]
+    fn removed_count(&self) -> usize {
+        match &self.visible_rows {
+            Some(vis) => vis.len().saturating_sub(self.keep.len()),
+            None => (self.rect.2 - self.rect.0 + 1) as usize - self.keep.len(),
+        }
+    }
+}
+
+fn distinct_rows_plan(
     sheet: &Sheet,
-    region: (u32,u32,u32,u32),
+    region: (u32, u32, u32, u32),
     cols: &[u32],
     header: bool,
-) -> Option<((u32,u32,u32,u32),Vec<u32>, usize)> {
-    let (mut r1,c1,r2,c2) = record_move_bounds(sheet,region)?;
+) -> Option<DedupPlan> {
+    let (mut r1, c1, r2, c2) = record_move_bounds(sheet, region)?;
     if header && r2 > r1 {
         r1 += 1;
     }
@@ -3358,10 +3382,27 @@ fn distinct_rows_with_stats(
     let mut col_seen = HashSet::with_capacity(use_cols.len());
     use_cols.retain(|c| col_seen.insert(*c));
 
+    let has_filter_hidden = sheet.hidden_rows.intersects_range(r1, r2);
+    let visible_rows: Option<Vec<u32>> = if has_filter_hidden {
+        let mut vis = Vec::new();
+        for (lo, hi) in sheet.hidden_rows.complement_in(r1, r2) {
+            vis.extend(lo..=hi);
+        }
+        if vis.is_empty() {
+            return None;
+        }
+        Some(vis)
+    } else {
+        None
+    };
+
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     let mut buckets = RowHashBuckets::new();
     let mut keep = Vec::new();
-    let area = (r2 - r1 + 1) as u64 * use_cols.len() as u64;
+    let row_count = visible_rows
+        .as_ref()
+        .map_or((r2 - r1 + 1) as u64, |v| v.len() as u64);
+    let area = row_count * use_cols.len() as u64;
     if area > 4096 && area > sheet.len() as u64 * 4 {
         let selected: HashSet<u32> = use_cols.iter().copied().collect();
         let min_sel = use_cols.iter().copied().min().unwrap_or(c1);
@@ -3371,6 +3412,9 @@ fn distinct_rows_with_stats(
         let mut sorted_cols = use_cols.clone();
         sorted_cols.sort_unstable();
         for (k, cell) in sheet.iter_rect_views((r1, min_sel, r2, max_sel)) {
+            if has_filter_hidden && sheet.hidden_rows.contains(&k.row) {
+                continue;
+            }
             if selected.contains(&k.col) {
                 let entry = row_hashes.entry(k.row).or_insert(FNV_OFFSET);
                 *entry = hash_display_field(*entry, k.col, cell.value().as_ref());
@@ -3378,18 +3422,33 @@ fn distinct_rows_with_stats(
         }
         let mut occupied_rows: Vec<(u32, u64)> = row_hashes.into_iter().collect();
         occupied_rows.sort_unstable_by_key(|&(r, _)| r);
-        // Find the first completely blank row (not in `occupied_rows`), if any, in O(occupied_rows).
+        // Find the first completely blank candidate row (not in `occupied_rows`), if any.
         let mut first_blank: Option<u32> = None;
-        let mut expected_r = r1;
-        for &(r, _) in &occupied_rows {
-            if r > expected_r {
-                first_blank = Some(expected_r);
-                break;
+        if let Some(vis) = &visible_rows {
+            let mut occ_i = 0usize;
+            for &vr in vis {
+                while occ_i < occupied_rows.len() && occupied_rows[occ_i].0 < vr {
+                    occ_i += 1;
+                }
+                if occ_i < occupied_rows.len() && occupied_rows[occ_i].0 == vr {
+                    occ_i += 1;
+                } else {
+                    first_blank = Some(vr);
+                    break;
+                }
             }
-            expected_r = r.saturating_add(1);
-        }
-        if first_blank.is_none() && expected_r <= r2 {
-            first_blank = Some(expected_r);
+        } else {
+            let mut expected_r = r1;
+            for &(r, _) in &occupied_rows {
+                if r > expected_r {
+                    first_blank = Some(expected_r);
+                    break;
+                }
+                expected_r = r.saturating_add(1);
+            }
+            if first_blank.is_none() && expected_r <= r2 {
+                first_blank = Some(expected_r);
+            }
         }
         let mut blank_emitted = false;
         for (row, h) in occupied_rows {
@@ -3425,7 +3484,7 @@ fn distinct_rows_with_stats(
             .iter()
             .map(|&c| (c, sheet.cells().col_page_slices(c, p_lo, p_hi)))
             .collect();
-        for row in r1..=r2 {
+        let mut check_row = |row: u32| {
             let pi_idx = ((row / PAGE_ROWS) - p_lo) as usize;
             let r_off = row % PAGE_ROWS;
             let mut h = FNV_OFFSET;
@@ -3441,15 +3500,258 @@ fn distinct_rows_with_stats(
             }) {
                 keep.push(row);
             }
+        };
+        if let Some(vis) = &visible_rows {
+            for &row in vis {
+                check_row(row);
+            }
+        } else {
+            for row in r1..=r2 {
+                check_row(row);
+            }
         }
     }
+    #[cfg(test)]
     let overflow_buckets = buckets.overflow.len();
-    Some(((r1, c1, r2, c2), keep, overflow_buckets))
+    Some(DedupPlan {
+        rect: (r1, c1, r2, c2),
+        visible_rows,
+        keep,
+        #[cfg(test)]
+        overflow_buckets,
+    })
+}
+
+#[cfg(test)]
+fn distinct_rows_with_stats(
+    sheet: &Sheet,
+    region: (u32,u32,u32,u32),
+    cols: &[u32],
+    header: bool,
+) -> Option<((u32,u32,u32,u32),Vec<u32>, usize)> {
+    distinct_rows_plan(sheet, region, cols, header).map(|p| (p.rect, p.keep, p.overflow_buckets))
+}
+
+/// Compute exact `hidden_rows_user` row transitions `(row, before, after)` when deduplication
+/// compacts surviving rows in `r1..=r2`. Rows outside `r1..=r2` and filter-hidden rows in
+/// `sheet.hidden_rows` remain untouched.
+fn compute_dedup_hidden_rows_user_diff(
+    sheet: &Sheet,
+    r1: u32,
+    r2: u32,
+    visible_rows: Option<&[u32]>,
+    keep: &[u32],
+) -> Vec<(u32, bool, bool)> {
+    if !sheet.hidden_rows_user.intersects_range(r1, r2) {
+        return Vec::new();
+    }
+    let has_filter_hidden = visible_rows.is_some();
+    let mut old_hidden: Vec<u32> = Vec::new();
+    for &(lo, hi) in sheet.hidden_rows_user.intervals() {
+        if hi < r1 {
+            continue;
+        }
+        if lo > r2 {
+            break;
+        }
+        for r in lo.max(r1)..=hi.min(r2) {
+            if has_filter_hidden && sheet.hidden_rows.contains(&r) {
+                continue;
+            }
+            old_hidden.push(r);
+        }
+    }
+    if old_hidden.is_empty() {
+        return Vec::new();
+    }
+    let mut new_hidden: Vec<u32> = Vec::with_capacity(old_hidden.len());
+    for &src in &old_hidden {
+        if let Ok(idx) = keep.binary_search(&src) {
+            let dst = match visible_rows {
+                Some(vis) => vis[idx],
+                None => r1 + idx as u32,
+            };
+            new_hidden.push(dst);
+        }
+    }
+    new_hidden.sort_unstable();
+    let mut diff: Vec<(u32, bool, bool)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_hidden.len() || j < new_hidden.len() {
+        match (old_hidden.get(i), new_hidden.get(j)) {
+            (Some(&a), Some(&b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(&a), Some(&b)) if a < b => {
+                diff.push((a, true, false));
+                i += 1;
+            }
+            (Some(&a), None) => {
+                diff.push((a, true, false));
+                i += 1;
+            }
+            (_, Some(&b)) => {
+                diff.push((b, false, true));
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    diff
+}
+
+fn plan_reorder_notes_visible_dedup(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    vis_rows: &[u32],
+    keep: &[u32],
+) -> crate::undo::NoteUndoEdit {
+    let mut out = crate::undo::NoteUndoEdit::default();
+    if sheet.notes.is_empty()
+        && sheet.threads.is_empty()
+        && sheet.hyperlinks.is_empty()
+        && sheet.rich.is_empty()
+    {
+        return out;
+    }
+    let (r1, c1, r2, c2) = rect;
+    let in_rect_vis = |r: u32, c: u32| {
+        r >= r1 && r <= r2 && c >= c1 && c <= c2 && !sheet.hidden_rows.contains(&r)
+    };
+    let mut inverse: HashMap<u32, u32> = HashMap::with_capacity(keep.len());
+    let mut dst_to_src: HashMap<u32, Option<u32>> = HashMap::with_capacity(vis_rows.len());
+    for (k, &dst) in vis_rows.iter().enumerate() {
+        let src = keep.get(k).copied();
+        dst_to_src.insert(dst, src);
+        if let Some(s) = src {
+            inverse.insert(s, dst);
+        }
+    }
+    out.links = crate::hyperlinks::reorder_links_mapped_rows(sheet, sheet_idx, rect, &inverse);
+    let collect_coords = |keys: Vec<(u32, u32)>| -> Vec<(u32, u32)> {
+        let mut coords = Vec::with_capacity(keys.len() * 2);
+        for (r, c) in keys {
+            coords.push((r, c));
+            if let Some(&dst_r) = inverse.get(&r) {
+                coords.push((dst_r, c));
+            }
+        }
+        coords.sort_unstable();
+        coords.dedup();
+        coords
+    };
+    if !sheet.rich.is_empty() {
+        let keys: Vec<(u32, u32)> = sheet
+            .rich
+            .keys()
+            .copied()
+            .filter(|&(r, c)| in_rect_vis(r, c))
+            .collect();
+        for (dst_r, dst_c) in collect_coords(keys) {
+            let src_r = dst_to_src.get(&dst_r).copied().flatten();
+            let before = sheet.rich.get(&(dst_r, dst_c));
+            let after = src_r.and_then(|sr| sheet.rich.get(&(sr, dst_c)));
+            if before != after {
+                out.rich
+                    .push((sheet_idx, (dst_r, dst_c), before.cloned(), after.cloned()));
+            }
+        }
+    }
+    if !sheet.notes.is_empty() {
+        let keys: Vec<(u32, u32)> = sheet
+            .notes
+            .keys()
+            .filter(|k| in_rect_vis(k.row, k.col))
+            .map(|k| (k.row, k.col))
+            .collect();
+        for (dst_r, dst_c) in collect_coords(keys) {
+            let dst_key = crate::model::CellRef::new(dst_r, dst_c);
+            let before = sheet.notes.get(&dst_key).cloned();
+            let src_r = dst_to_src.get(&dst_r).copied().flatten();
+            let after = src_r.and_then(|sr| {
+                sheet
+                    .notes
+                    .get(&crate::model::CellRef::new(sr, dst_c))
+                    .cloned()
+                    .map(|mut n| {
+                        n.r = dst_r;
+                        n.c = dst_c;
+                        n
+                    })
+            });
+            if before != after {
+                out.notes.push((sheet_idx, (dst_r, dst_c), before, after));
+            }
+        }
+    }
+    if !sheet.threads.is_empty() {
+        let keys: Vec<(u32, u32)> = sheet
+            .threads
+            .keys()
+            .filter(|k| in_rect_vis(k.row, k.col))
+            .map(|k| (k.row, k.col))
+            .collect();
+        for (dst_r, dst_c) in collect_coords(keys) {
+            let dst_key = crate::model::CellRef::new(dst_r, dst_c);
+            let before = sheet.threads.get(&dst_key).cloned();
+            let src_r = dst_to_src.get(&dst_r).copied().flatten();
+            let after = src_r.and_then(|sr| {
+                sheet
+                    .threads
+                    .get(&crate::model::CellRef::new(sr, dst_c))
+                    .cloned()
+                    .map(|mut tc| {
+                        tc.r = dst_r;
+                        tc.c = dst_c;
+                        tc
+                    })
+            });
+            if before != after {
+                out.threads.push((sheet_idx, (dst_r, dst_c), before, after));
+            }
+        }
+    }
+    out
+}
+
+fn reorder_visible_dedup_lines(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    vis_rows: &[u32],
+    keep: &[u32],
+) -> RowChanges {
+    let (r1, c1, r2, c2) = rect;
+    let removed = vis_rows.len().saturating_sub(keep.len());
+    let mut changes = RowChanges::default();
+    changes.count = removed;
+    if removed == 0 {
+        return changes;
+    }
+    let mut fill_cache = crate::refs::FillFormulas::default();
+    for (k, &dst) in vis_rows.iter().enumerate() {
+        let src = keep.get(k).copied();
+        if src == Some(dst) {
+            continue;
+        }
+        for col in c1..=c2 {
+            if let Some(d) =
+                reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
+            {
+                changes.deltas.push(d);
+            }
+        }
+    }
+    changes.notes = plan_reorder_notes_visible_dedup(sheet, sheet_idx, rect, vis_rows, keep);
+    changes.hidden_rows_user =
+        compute_dedup_hidden_rows_user_diff(sheet, r1, r2, Some(vis_rows), keep);
+    changes
 }
 
 pub fn count_duplicates(sheet: &Sheet, region: (u32, u32, u32, u32), cols: &[u32], header: bool) -> usize {
-    distinct_rows(sheet, region, cols, header)
-        .map_or(0, |((r1, _, r2, _), keep)| (r2 - r1 + 1) as usize - keep.len())
+    distinct_rows_plan(sheet, region, cols, header).map_or(0, |plan| plan.removed_count())
 }
 
 pub fn plan_remove_duplicates(
@@ -3459,10 +3761,17 @@ pub fn plan_remove_duplicates(
     cols: &[u32],
     header: bool,
 ) -> RowChanges {
-    let Some((region, keep)) = distinct_rows(sheet, region, cols, header) else {
+    let Some(plan) = distinct_rows_plan(sheet, region, cols, header) else {
         return RowChanges::default();
     };
-    reorder_lines(sheet, sheet_idx, region, keep, false, true)
+    if let Some(vis_rows) = &plan.visible_rows {
+        return reorder_visible_dedup_lines(sheet, sheet_idx, plan.rect, vis_rows, &plan.keep);
+    }
+    let (r1, _, r2, _) = plan.rect;
+    let hidden_diff = compute_dedup_hidden_rows_user_diff(sheet, r1, r2, None, &plan.keep);
+    let mut changes = reorder_lines(sheet, sheet_idx, plan.rect, plan.keep, false, true);
+    changes.hidden_rows_user = hidden_diff;
+    changes
 }
 
 /// Result summary for columnar in-place duplicate removal (`remove_duplicates_with_sample`).
@@ -3632,15 +3941,38 @@ pub fn remove_duplicates_with_sample(
     header: bool,
     max_sample: usize,
 ) -> DedupApplyReport {
-    let Some((rect, keep)) = distinct_rows(sheet, region, cols, header) else {
+    let Some(plan) = distinct_rows_plan(sheet, region, cols, header) else {
         return DedupApplyReport::default();
     };
+    let rect = plan.rect;
     let (r1, c1, r2, c2) = rect;
-    let total_rows = (r2 - r1 + 1) as usize;
-    let removed = total_rows - keep.len();
+    let removed = plan.removed_count();
     if removed == 0 {
         return DedupApplyReport::default();
     }
+    if let Some(vis_rows) = plan.visible_rows {
+        let changes = reorder_visible_dedup_lines(sheet, sheet_idx, rect, &vis_rows, &plan.keep);
+        let changed_cells = changes.deltas.len();
+        let notes_changed = !changes.notes.is_empty();
+        let hidden_changed = !changes.hidden_rows_user.is_empty();
+        let sample = if max_sample == 0 {
+            Vec::new()
+        } else {
+            changes.deltas.iter().take(max_sample).cloned().collect()
+        };
+        changes.apply(sheet);
+        if (changed_cells > 0 || notes_changed || hidden_changed) && !sheet.loading {
+            sheet.edited = true;
+        }
+        return DedupApplyReport {
+            removed_rows: removed,
+            changed_cells,
+            sample,
+            notes_changed,
+        };
+    }
+    let keep = plan.keep;
+    let hidden_diff = compute_dedup_hidden_rows_user_diff(sheet, r1, r2, None, &keep);
     let sample = collect_dedup_sample(sheet, sheet_idx, rect, &keep, max_sample);
     let p_lo = r1 / PAGE_ROWS;
     let p_hi = r2 / PAGE_ROWS;
@@ -3772,8 +4104,20 @@ pub fn remove_duplicates_with_sample(
         }
     }
     let dyn_extra = gather_dynamic_declarations_dedup(&source, sheet, rect, &keep);
+    let hidden_changed = !hidden_diff.is_empty();
+    if hidden_changed {
+        for &(row, _, after) in &hidden_diff {
+            if after {
+                sheet.hidden_rows_user.insert(row);
+            } else {
+                sheet.hidden_rows_user.remove(&row);
+            }
+        }
+        sheet.layout_dirty = true;
+        sheet.bump_display_style_revision();
+    }
     let changed_cells = cell_changed + style_only_changed + dyn_extra;
-    if (changed_cells > 0 || any_style_changed) && !sheet.loading {
+    if (changed_cells > 0 || any_style_changed || hidden_changed) && !sheet.loading {
         sheet.edited = true;
     }
     DedupApplyReport {
@@ -3946,10 +4290,22 @@ pub struct SplitPlan {
     region: (u32, u32, u32, u32),
     opts: SplitOpts,
     rows: Vec<(u32, Vec<String>)>,
+    /// 原地拆分时在 `non_empty_row_span` 行范围内、源列 `c1` 右侧实际存在内容/样式/元数据的最右列号。
+    right_shift_last_col: Option<u32>,
     /// 源列实际非空行的最小/最大行号（无非空行时为 `None`）。
     pub non_empty_row_span: Option<(u32, u32)>,
     /// 预估报告（`width` 与 `overwritten` 已计算，`written == 0`）。
     pub preview: SplitReport,
+}
+
+/// 原子分列事务载荷（供上层走 `WorkbookTx` / `SheetPasteIntent` 统一预检、撤销与协同同步）。
+#[derive(Clone, Debug)]
+pub struct SplitPastePlan {
+    pub intent: crate::tx::SheetPasteIntent,
+    pub report: SplitReport,
+    pub expanded_rect: Option<(u32, u32, u32, u32)>,
+    pub has_style_or_rich_change: bool,
+    pub has_thread_change: bool,
 }
 
 #[inline]
@@ -3958,20 +4314,137 @@ fn split_expanded_rect(
     row_span: (u32, u32),
     width: usize,
     destination: Option<(u32, u32)>,
+    right_shift_last_col: Option<u32>,
 ) -> (u32, u32, u32, u32) {
     let (r1, c1, _r2, c2) = region;
     let (min_row, max_row) = row_span;
     let (dst_r0, dst_c0) = destination.unwrap_or((r1, c1));
+    let in_place = destination.is_none() || destination == Some((r1, c1));
+    let shift = width.saturating_sub(1) as u32;
     let dst_r1 = dst_r0.saturating_add(min_row.saturating_sub(r1)).min(1_048_575);
     let dst_r2 = dst_r0.saturating_add(max_row.saturating_sub(r1)).min(1_048_575);
-    let expanded_c2 = dst_c0.saturating_add(width.max(1) as u32 - 1);
-    let dst_c2 = if destination.is_none() {
+    let expanded_c2 = dst_c0.saturating_add(shift);
+    let mut dst_c2 = if in_place {
         expanded_c2.max(c2)
     } else {
         expanded_c2
+    };
+    if in_place && shift > 0 {
+        if let Some(last) = right_shift_last_col.filter(|&l| l > c1) {
+            dst_c2 = dst_c2.max(last.saturating_add(shift));
+        }
     }
-    .min(16_383);
+    dst_c2 = dst_c2.min(16_383);
     (dst_r1, dst_c0, dst_r2.max(dst_r1), dst_c2.max(dst_c0))
+}
+
+/// 稀疏扫描行区间 `min_row..=max_row` 内位于源列 `c1` 右侧（`col > c1`）的最右已占列号
+/// （综合单元格、显式样式、富文本、批注、线程批注与超链接，并跳过筛选隐藏行）。
+fn right_shift_last_col_in_rows(
+    sheet: &Sheet,
+    min_row: u32,
+    max_row: u32,
+    c1: u32,
+) -> Option<u32> {
+    if min_row > max_row || c1 >= 16_383 {
+        return None;
+    }
+    let has_hidden = sheet.hidden_rows.intersects_range(min_row, max_row);
+    let mut last: Option<u32> = None;
+    let p_lo = min_row / PAGE_ROWS;
+    let p_hi = max_row / PAGE_ROWS;
+    for (pi, page) in sheet.cells().iter_pages_in(p_lo, p_hi) {
+        let base = pi * PAGE_ROWS;
+        let lo = min_row.saturating_sub(base);
+        let hi = (max_row - base).min(PAGE_ROWS - 1);
+        for (col, slab) in page.cols.iter_entries_in(c1 + 1, 16_383) {
+            if last.is_some_and(|m| col <= m) {
+                continue;
+            }
+            let mask = slab.row_mask();
+            let start_w = (lo / 64) as usize;
+            let end_w = (hi / 64) as usize;
+            'words: for w in start_w..=end_w {
+                let mut bits = mask[w];
+                if w == start_w && lo % 64 != 0 {
+                    bits &= !((1u64 << (lo % 64)) - 1);
+                }
+                if w == end_w && hi % 64 != 63 {
+                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                }
+                while bits != 0 {
+                    let ro = w as u32 * 64 + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    if has_hidden && sheet.hidden_rows.contains(&(base + ro)) {
+                        continue;
+                    }
+                    last = Some(last.map_or(col, |m| m.max(col)));
+                    break 'words;
+                }
+            }
+        }
+    }
+    let mut bump = |col: u32| {
+        if col > c1 {
+            last = Some(last.map_or(col, |m| m.max(col)));
+        }
+    };
+    if !sheet.styles.is_empty() {
+        for (k, _) in sheet.styles.iter_rect((min_row, c1 + 1, max_row, 16_383)) {
+            if has_hidden && sheet.hidden_rows.contains(&k.row) {
+                continue;
+            }
+            bump(k.col);
+        }
+    }
+    if !sheet.rich.is_empty() {
+        for &(r, c) in sheet.rich.keys() {
+            if r >= min_row
+                && r <= max_row
+                && c > c1
+                && (!has_hidden || !sheet.hidden_rows.contains(&r))
+            {
+                bump(c);
+            }
+        }
+    }
+    if !sheet.notes.is_empty() {
+        for k in sheet.notes.keys() {
+            if k.row >= min_row
+                && k.row <= max_row
+                && k.col > c1
+                && (!has_hidden || !sheet.hidden_rows.contains(&k.row))
+            {
+                bump(k.col);
+            }
+        }
+    }
+    if !sheet.threads.is_empty() {
+        for k in sheet.threads.keys() {
+            if k.row >= min_row
+                && k.row <= max_row
+                && k.col > c1
+                && (!has_hidden || !sheet.hidden_rows.contains(&k.row))
+            {
+                bump(k.col);
+            }
+        }
+    }
+    if !sheet.hyperlinks.is_empty() {
+        for (&pos, link) in &sheet.hyperlinks {
+            let (lr1, _lc1, lr2, lc2) = link.rect(pos);
+            if lr1 <= max_row && lr2 >= min_row && lc2 > c1 {
+                let ov_r1 = lr1.max(min_row);
+                let ov_r2 = lr2.min(max_row);
+                let any_vis =
+                    !has_hidden || (ov_r1..=ov_r2).any(|r| !sheet.hidden_rows.contains(&r));
+                if any_vis {
+                    bump(lc2);
+                }
+            }
+        }
+    }
+    last
 }
 
 #[inline]
@@ -3981,7 +4454,13 @@ fn split_rect_cells(rect: (u32, u32, u32, u32)) -> u64 {
 }
 
 #[inline]
-fn slab_first_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
+fn slab_first_non_empty_in(
+    slab: &ColSlab,
+    base: u32,
+    lo: u32,
+    hi: u32,
+    hidden_rows: Option<&crate::layout::HiddenIndices>,
+) -> Option<u32> {
     let mask = slab.row_mask();
     let start_w = (lo / 64) as usize;
     let end_w = (hi / 64) as usize;
@@ -3996,6 +4475,9 @@ fn slab_first_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
         while bits != 0 {
             let ro = w as u32 * 64 + bits.trailing_zeros();
             bits &= bits - 1;
+            if hidden_rows.is_some_and(|hr| hr.contains(&(base + ro))) {
+                continue;
+            }
             if matches!(slab, ColSlab::Numbers(_))
                 || slab
                     .get_view(ro)
@@ -4009,7 +4491,13 @@ fn slab_first_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
 }
 
 #[inline]
-fn slab_last_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
+fn slab_last_non_empty_in(
+    slab: &ColSlab,
+    base: u32,
+    lo: u32,
+    hi: u32,
+    hidden_rows: Option<&crate::layout::HiddenIndices>,
+) -> Option<u32> {
     let mask = slab.row_mask();
     let start_w = (lo / 64) as usize;
     let end_w = (hi / 64) as usize;
@@ -4025,6 +4513,9 @@ fn slab_last_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
             let bit = 63 - bits.leading_zeros();
             let ro = w as u32 * 64 + bit;
             bits &= !(1u64 << bit);
+            if hidden_rows.is_some_and(|hr| hr.contains(&(base + ro))) {
+                continue;
+            }
             if matches!(slab, ColSlab::Numbers(_))
                 || slab
                     .get_view(ro)
@@ -4037,7 +4528,7 @@ fn slab_last_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
     None
 }
 
-/// 快速 O(pages) 从两端探测列 `c1` 在 `r1..=r2` 内的首个与末个非空显示值行号。
+/// 快速 O(pages) 从两端探测列 `c1` 在 `r1..=r2` 内的首个与末个非空可见显示值行号。
 /// 无非空单元格时返回 `None`，避免对整列稀疏选区误拒，也能在微秒级拦截百万满行选区。
 pub fn split_column_non_empty_bounds(
     sheet: &Sheet,
@@ -4048,6 +4539,10 @@ pub fn split_column_non_empty_bounds(
     if r1 > r2 {
         return None;
     }
+    let hidden = sheet
+        .hidden_rows
+        .intersects_range(r1, r2)
+        .then_some(&sheet.hidden_rows);
     let p_lo = r1 / PAGE_ROWS;
     let p_hi = r2 / PAGE_ROWS;
     let mut col_pages: Vec<(u32, &ColSlab)> = Vec::new();
@@ -4064,7 +4559,7 @@ pub fn split_column_non_empty_bounds(
         let base = pi * PAGE_ROWS;
         let lo = r1.saturating_sub(base);
         let hi = (r2 - base).min(PAGE_ROWS - 1);
-        if let Some(ro) = slab_first_non_empty_in(slab, lo, hi) {
+        if let Some(ro) = slab_first_non_empty_in(slab, base, lo, hi, hidden) {
             first_row = Some(base + ro);
             break;
         }
@@ -4078,7 +4573,7 @@ pub fn split_column_non_empty_bounds(
         }
         let lo = r1.saturating_sub(base);
         let hi = (r2 - base).min(PAGE_ROWS - 1);
-        if let Some(ro) = slab_last_non_empty_in(slab, lo, hi) {
+        if let Some(ro) = slab_last_non_empty_in(slab, base, lo, hi, hidden) {
             last = base + ro;
             break;
         }
@@ -4087,7 +4582,8 @@ pub fn split_column_non_empty_bounds(
 }
 
 impl SplitPlan {
-    /// 返回本次分列实际展开后的目标矩形 `(dst_r1, dst_c1, dst_r2, dst_c2)`。
+    /// 返回本次分列实际受影响的目标矩形 `(dst_r1, dst_c1, dst_r2, dst_c2)`
+    /// （原地拆分时覆盖所有被整体右移的列 `c1..=last + shift`）。
     pub fn expanded_rect(&self) -> Option<(u32, u32, u32, u32)> {
         let span = self.non_empty_row_span?;
         Some(split_expanded_rect(
@@ -4095,10 +4591,13 @@ impl SplitPlan {
             span,
             self.preview.width,
             self.opts.destination,
+            self.right_shift_last_col,
         ))
     }
 
     /// 直接把已规划好的拆分结果写回工作表，不再重复拆分源列文本。
+    /// 原地右移前先清空原占格与原样式，并同步原子右移 `rich` / `notes` / `threads` / `hyperlinks`，
+    /// 同时跳过筛选隐藏行，杜绝残留重复数据或孤儿元数据。
     pub fn apply(self, sheet: &mut Sheet) -> SplitReport {
         let (r1, c1, _r2, c2) = self.region;
         let mut report = self.preview;
@@ -4110,27 +4609,236 @@ impl SplitPlan {
         let (dst_r0, dst_c0) = self.opts.destination.unwrap_or((r1, c1));
         let in_place = self.opts.destination.is_none() || self.opts.destination == Some((r1, c1));
         let shift = report.width.saturating_sub(1) as u32;
+        let has_hidden_src = sheet.hidden_rows.intersects_range(min_row, max_row);
         // 仅原地拆分时把右侧原有列整体右移腾位置；指定了独立目标单元格时直接写目标区域
         if in_place && shift > 0 {
-            let last = sheet.used_bounds().map(|b| b.3).unwrap_or(c2).max(c2);
-            if c1 + 1 <= last {
-                let mut to_shift: Vec<(u32, u32, Cell, u16)> = sheet
-                    .iter_rect_views((min_row, c1 + 1, max_row, last))
-                    .map(|(k, v)| (k.row, k.col, v.to_cell(), sheet.style_of(k.row, k.col)))
+            let last = right_shift_last_col_in_rows(sheet, min_row, max_row, c1)
+                .into_iter()
+                .chain(self.right_shift_last_col)
+                .chain((c2 > c1).then_some(c2))
+                .max();
+            if let Some(last) = last
+                && c1 + 1 <= last
+            {
+                let shift_rect = (min_row, c1 + 1, max_row, last);
+                let shifted_cells: Vec<(u32, u32, Cell, u16, bool)> = sheet
+                    .iter_rect_views(shift_rect)
+                    .filter(|(k, _)| !has_hidden_src || !sheet.hidden_rows.contains(&k.row))
+                    .map(|(k, v)| {
+                        (
+                            k.row,
+                            k.col,
+                            v.to_cell(),
+                            sheet.style_of(k.row, k.col),
+                            sheet.is_declared_dynamic_formula(k.row, k.col),
+                        )
+                    })
                     .collect();
-                to_shift.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                for (rr, cc, cell, st) in to_shift {
+                let shifted_explicit_styles: Vec<(u32, u32, u16)> = if sheet.styles.is_empty() {
+                    Vec::new()
+                } else {
+                    sheet
+                        .styles
+                        .iter_rect(shift_rect)
+                        .filter(|(k, _)| !has_hidden_src || !sheet.hidden_rows.contains(&k.row))
+                        .map(|(k, sid)| (k.row, k.col, sid))
+                        .collect()
+                };
+                let shifted_rich: Vec<(u32, u32, Vec<crate::richtext::RichRun>)> =
+                    if sheet.rich.is_empty() {
+                        Vec::new()
+                    } else {
+                        sheet
+                            .rich
+                            .iter()
+                            .filter(|&(&(rr, cc), _)| {
+                                rr >= min_row
+                                    && rr <= max_row
+                                    && cc > c1
+                                    && cc <= last
+                                    && (!has_hidden_src || !sheet.hidden_rows.contains(&rr))
+                            })
+                            .map(|(&(rr, cc), runs)| (rr, cc, runs.clone()))
+                            .collect()
+                    };
+                let shifted_notes: Vec<(u32, u32, crate::notes::Note)> =
+                    if sheet.notes.is_empty() {
+                        Vec::new()
+                    } else {
+                        sheet
+                            .notes
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.row >= min_row
+                                    && k.row <= max_row
+                                    && k.col > c1
+                                    && k.col <= last
+                                    && (!has_hidden_src || !sheet.hidden_rows.contains(&k.row))
+                            })
+                            .map(|(k, note)| (k.row, k.col, note.clone()))
+                            .collect()
+                    };
+                let shifted_threads: Vec<(u32, u32, crate::notes::ThreadedComment)> =
+                    if sheet.threads.is_empty() {
+                        Vec::new()
+                    } else {
+                        sheet
+                            .threads
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.row >= min_row
+                                    && k.row <= max_row
+                                    && k.col > c1
+                                    && k.col <= last
+                                    && (!has_hidden_src || !sheet.hidden_rows.contains(&k.row))
+                            })
+                            .map(|(k, tc)| (k.row, k.col, tc.clone()))
+                            .collect()
+                    };
+
+                // 1) 先清空所有将被右移腾空的源单元、显式样式与元数据，防止短行或空行残留重复副本。
+                for &(rr, cc, _, _, dyn_decl) in &shifted_cells {
+                    sheet.remove(rr, cc);
+                    if dyn_decl {
+                        sheet.set_dynamic_formula_declaration(rr, cc, false);
+                    }
+                }
+                for &(rr, cc, _) in &shifted_explicit_styles {
+                    let inherited = sheet
+                        .row_styles
+                        .get(&rr)
+                        .copied()
+                        .or_else(|| sheet.col_styles.get(&cc).copied())
+                        .unwrap_or(0);
+                    sheet.set_style(rr, cc, inherited);
+                }
+                if !shifted_rich.is_empty() {
+                    for &(rr, cc, _) in &shifted_rich {
+                        sheet.rich.remove(&(rr, cc));
+                    }
+                    sheet.rich_dirty = true;
+                    sheet.bump_display_style_revision();
+                }
+                if !shifted_notes.is_empty() {
+                    for &(rr, cc, _) in &shifted_notes {
+                        sheet.notes.remove(&crate::model::CellRef::new(rr, cc));
+                    }
+                    sheet.notes_dirty = true;
+                    sheet.bump_display_style_revision();
+                }
+                if !shifted_threads.is_empty() {
+                    for &(rr, cc, _) in &shifted_threads {
+                        sheet.threads.remove(&crate::model::CellRef::new(rr, cc));
+                    }
+                    sheet.threads_dirty = true;
+                    sheet.bump_display_style_revision();
+                }
+
+                // 2) 写出右移后的单元格、显式样式与元数据。
+                for (rr, cc, sid) in shifted_explicit_styles {
                     let dst_c = cc.saturating_add(shift);
                     if dst_c < 16_384 {
-                        sheet.set(rr, dst_c, cell);
-                        sheet.set_style(rr, dst_c, st);
+                        sheet.set_style(rr, dst_c, sid);
+                    }
+                }
+                for (rr, cc, cell, st, dyn_decl) in shifted_cells {
+                    let dst_c = cc.saturating_add(shift);
+                    if dst_c < 16_384 {
+                        sheet.set_with_dynamic_declaration(rr, dst_c, cell, dyn_decl);
+                        if st != 0 || sheet.style_of(rr, dst_c) != st {
+                            sheet.set_style(rr, dst_c, st);
+                        }
+                    }
+                }
+                for (rr, cc, runs) in shifted_rich {
+                    let dst_c = cc.saturating_add(shift);
+                    if dst_c < 16_384 {
+                        sheet.rich.insert((rr, dst_c), runs);
+                    }
+                }
+                for (rr, cc, mut note) in shifted_notes {
+                    let dst_c = cc.saturating_add(shift);
+                    if dst_c < 16_384 {
+                        note.c = dst_c;
+                        sheet.notes.insert(crate::model::CellRef::new(rr, dst_c), note);
+                    }
+                }
+                for (rr, cc, mut tc) in shifted_threads {
+                    let dst_c = cc.saturating_add(shift);
+                    if dst_c < 16_384 {
+                        tc.c = dst_c;
+                        sheet.threads.insert(crate::model::CellRef::new(rr, dst_c), tc);
+                    }
+                }
+
+                // 3) 原子右移与 `shift_rect` 相交的超链接（支持单格与跨格超链接，并避开筛选隐藏行）。
+                if !sheet.hyperlinks.is_empty() {
+                    let vis_row_bands: Vec<(u32, u32)> = if has_hidden_src {
+                        sheet.hidden_rows.complement_in(min_row, max_row)
+                    } else {
+                        vec![(min_row, max_row)]
+                    };
+                    let mut remove_keys: Vec<(u32, u32)> = Vec::new();
+                    let mut add_entries: Vec<((u32, u32), crate::hyperlinks::Hyperlink)> = Vec::new();
+                    for (&pos, link) in &sheet.hyperlinks {
+                        let src_rect = link.rect(pos);
+                        if src_rect.0 > max_row
+                            || src_rect.2 < min_row
+                            || src_rect.3 <= c1
+                            || src_rect.1 > last
+                        {
+                            continue;
+                        }
+                        let mut overlaps: Vec<(u32, u32, u32, u32)> = Vec::new();
+                        let ov_c1 = src_rect.1.max(c1 + 1);
+                        let ov_c2 = src_rect.3.min(last);
+                        for &(br1, br2) in &vis_row_bands {
+                            let or1 = src_rect.0.max(br1);
+                            let or2 = src_rect.2.min(br2);
+                            if or1 <= or2 {
+                                overlaps.push((or1, ov_c1, or2, ov_c2));
+                            }
+                        }
+                        if overlaps.is_empty() {
+                            continue;
+                        }
+                        remove_keys.push(pos);
+                        let mut rem = vec![src_rect];
+                        for &ov in &overlaps {
+                            rem = crate::cf::subtract_rect(&rem, ov);
+                        }
+                        for (pr1, pc1, pr2, pc2) in rem {
+                            let mut part = link.clone();
+                            part.span = (pr2 - pr1, pc2 - pc1);
+                            add_entries.push(((pr1, pc1), part));
+                        }
+                        for (or1, oc1, or2, oc2) in overlaps {
+                            let sc1 = oc1.saturating_add(shift);
+                            if sc1 < 16_384 {
+                                let sc2 = oc2.saturating_add(shift).min(16_383);
+                                let mut moved = link.clone();
+                                moved.span = (or2 - or1, sc2 - sc1);
+                                add_entries.push(((or1, sc1), moved));
+                            }
+                        }
+                    }
+                    if !remove_keys.is_empty() {
+                        for k in remove_keys {
+                            sheet.hyperlinks.remove(&k);
+                        }
+                        for (k, v) in add_entries {
+                            sheet.hyperlinks.insert(k, v);
+                        }
+                        sheet.hyperlinks_dirty = true;
+                        sheet.bump_display_style_revision();
                     }
                 }
             }
         }
+        let has_hidden_dst = !sheet.hidden_rows.is_empty();
         for (r, fields) in &self.rows {
             let dr = dst_r0.saturating_add(*r - r1);
-            if dr >= 1_048_576 {
+            if dr >= 1_048_576 || (has_hidden_dst && sheet.hidden_rows.contains(&dr)) {
                 continue;
             }
             let mut out_c = dst_c0;
@@ -4162,17 +4870,177 @@ impl SplitPlan {
                 if is_date {
                     report.date_cells.push((dr, out_c));
                 }
-                sheet.set(dr, out_c, Cell { value: v, formula: None });
+                let new_cell = Cell { value: v, formula: None };
+                let keep_rich = sheet.rich.get(&(dr, out_c)).is_some_and(|runs| {
+                    matches!(&new_cell.value, Value::Text(t) if crate::richtext::runs_text(runs) == t.as_ref())
+                });
+                if !keep_rich && sheet.rich.remove(&(dr, out_c)).is_some() {
+                    sheet.rich_dirty = true;
+                    sheet.bump_display_style_revision();
+                }
+                sheet.set_with_dynamic_declaration(dr, out_c, new_cell, false);
                 report.written += 1;
                 out_c += 1;
             }
         }
         report
     }
+
+    /// 在 CoW 副本上暂存分列并构造声明式 [`crate::tx::SheetPasteIntent`]，
+    /// 供应用层统一走 `execute_sheet_paste_edit` 实现保护预检、单步原子撤销/重做、重算与协作同步。
+    pub fn into_sheet_paste_intent(self, before: &Sheet, sheet_idx: usize) -> SplitPastePlan {
+        let expanded_rect = self.expanded_rect();
+        let mut staged = before.clone();
+        let report = self.apply(&mut staged);
+
+        let date_set: HashSet<(u32, u32)> = report.date_cells.iter().copied().collect();
+        let mut coords: Vec<(u32, u32)> = Vec::new();
+        for k in before.changed_cells(&staged).chain(staged.changed_cells(before)) {
+            coords.push((k.row, k.col));
+        }
+        for k in before
+            .styles
+            .changed_keys(&staged.styles)
+            .chain(staged.styles.changed_keys(&before.styles))
+        {
+            coords.push((k.row, k.col));
+        }
+        for k in before
+            .dynamic_formula_declarations()
+            .symmetric_difference(staged.dynamic_formula_declarations())
+        {
+            coords.push((k.row, k.col));
+        }
+        coords.extend(report.date_cells.iter().copied());
+        if before.rich != staged.rich {
+            for &pos in before.rich.keys().chain(staged.rich.keys()) {
+                if before.rich.get(&pos) != staged.rich.get(&pos) {
+                    coords.push(pos);
+                }
+            }
+        }
+        coords.sort_unstable();
+        coords.dedup();
+
+        let mut intent = crate::tx::SheetPasteIntent::new(sheet_idx);
+        let date_style = crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        };
+        let mut has_style_or_rich_change = false;
+        intent.writes.reserve(coords.len());
+        for (r, c) in coords {
+            let b_cell = before.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+            let a_cell = staged.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+            let b_dyn = before.is_declared_dynamic_formula(r, c);
+            let a_dyn = staged.is_declared_dynamic_formula(r, c);
+            let cell = if b_cell != a_cell || !b_cell.same_input(&a_cell) || b_dyn != a_dyn {
+                Some(a_cell)
+            } else {
+                None
+            };
+            let dynamic = (b_dyn != a_dyn).then_some(a_dyn);
+            let style = if date_set.contains(&(r, c)) {
+                has_style_or_rich_change = true;
+                Some(crate::tx::PasteStyleWrite::Style {
+                    style: date_style.clone(),
+                    quote_prefix: false,
+                })
+            } else {
+                let b_st = before.style_of(r, c);
+                let a_st = staged.style_of(r, c);
+                if b_st != a_st {
+                    has_style_or_rich_change = true;
+                    Some(crate::tx::PasteStyleWrite::Id(a_st))
+                } else {
+                    None
+                }
+            };
+            let rich = if before.rich.get(&(r, c)) != staged.rich.get(&(r, c)) {
+                has_style_or_rich_change = true;
+                match staged.rich.get(&(r, c)) {
+                    Some(runs) => crate::tx::PasteRichWrite::Set(runs.clone()),
+                    None => crate::tx::PasteRichWrite::Clear,
+                }
+            } else {
+                crate::tx::PasteRichWrite::Preserve
+            };
+            if cell.is_some()
+                || style.is_some()
+                || dynamic.is_some()
+                || !matches!(rich, crate::tx::PasteRichWrite::Preserve)
+            {
+                intent.writes.push(crate::tx::PasteCellWrite {
+                    row: r,
+                    col: c,
+                    cell,
+                    style,
+                    dynamic,
+                    rich,
+                });
+            }
+        }
+        if before.notes != staged.notes {
+            let mut keys: Vec<(u32, u32)> = before
+                .notes
+                .keys()
+                .chain(staged.notes.keys())
+                .map(|k| (k.row, k.col))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for (r, c) in keys {
+                let k = crate::model::CellRef::new(r, c);
+                if before.notes.get(&k) != staged.notes.get(&k) {
+                    intent.notes.push(((r, c), staged.notes.get(&k).cloned()));
+                }
+            }
+        }
+        let mut has_thread_change = false;
+        if before.threads != staged.threads {
+            let mut keys: Vec<(u32, u32)> = before
+                .threads
+                .keys()
+                .chain(staged.threads.keys())
+                .map(|k| (k.row, k.col))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for (r, c) in keys {
+                let k = crate::model::CellRef::new(r, c);
+                if before.threads.get(&k) != staged.threads.get(&k) {
+                    has_thread_change = true;
+                    intent.threads.push(((r, c), staged.threads.get(&k).cloned()));
+                }
+            }
+        }
+        if before.hyperlinks != staged.hyperlinks {
+            let mut keys: Vec<(u32, u32)> = before
+                .hyperlinks
+                .keys()
+                .chain(staged.hyperlinks.keys())
+                .copied()
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for pos in keys {
+                if before.hyperlinks.get(&pos) != staged.hyperlinks.get(&pos) {
+                    intent.hyperlinks.push((pos, staged.hyperlinks.get(&pos).cloned()));
+                }
+            }
+        }
+        SplitPastePlan {
+            intent,
+            report,
+            expanded_rect,
+            has_style_or_rich_change,
+            has_thread_change,
+        }
+    }
 }
 
 /// 规划分列（只读扫描一次）：
-/// - 若提供 `max_output_cells`：先以 O(pages) 探测源列实际非空行跨度做前置快检，
+/// - 若提供 `max_output_cells`：先以 O(pages) 探测源列实际非空可见行跨度做前置快检，
 ///   并在逐行拆分循环中流式维护 `min_row..=max_row` 与 `max_cols`，一旦展开后单元格数超过上限
 ///   立即提前中止返回 `Err(SplitLimitExceeded)`，绝不拆完百万行后再拒绝。
 /// - 未超限时同时统计覆盖格数并返回可直接 `apply` 的 [`SplitPlan`]。
@@ -4189,9 +5057,16 @@ pub fn plan_text_to_columns(
             region,
             opts: opts.clone(),
             rows: Vec::new(),
+            right_shift_last_col: None,
             non_empty_row_span: None,
             preview: SplitReport::default(),
         });
+    };
+    let in_place = opts.destination.is_none() || opts.destination == Some((r1, c1));
+    let right_shift_last_col = if in_place {
+        right_shift_last_col_in_rows(sheet, first_non_empty, last_non_empty, c1)
+    } else {
+        None
     };
     if let Some(limit) = max_output_cells {
         let min_rect = split_expanded_rect(
@@ -4199,6 +5074,7 @@ pub fn plan_text_to_columns(
             (first_non_empty, last_non_empty),
             1,
             opts.destination,
+            right_shift_last_col,
         );
         let min_cells = split_rect_cells(min_rect);
         if min_cells > limit {
@@ -4210,11 +5086,15 @@ pub fn plan_text_to_columns(
         }
     }
 
+    let has_hidden_src = sheet.hidden_rows.intersects_range(first_non_empty, last_non_empty);
     let mut report = SplitReport::default();
     let mut rows: Vec<(u32, Vec<String>)> = Vec::new();
     let mut min_row: Option<u32> = None;
     let mut max_row: u32 = first_non_empty;
     for (k, cell) in sheet.iter_rect_views((first_non_empty, c1, last_non_empty, c1)) {
+        if has_hidden_src && sheet.hidden_rows.contains(&k.row) {
+            continue;
+        }
         let fields = cell.value().with_display_str(|text| {
             if text.is_empty() {
                 None
@@ -4244,12 +5124,14 @@ pub fn plan_text_to_columns(
                 (cur_min, max_row),
                 report.width,
                 opts.destination,
+                right_shift_last_col,
             ));
             let known_end_cells = split_rect_cells(split_expanded_rect(
                 region,
                 (cur_min, last_non_empty),
                 report.width,
                 opts.destination,
+                right_shift_last_col,
             ));
             let est = cur_cells.max(known_end_cells);
             if est > limit {
@@ -4264,15 +5146,29 @@ pub fn plan_text_to_columns(
 
     let non_empty_row_span = min_row.map(|lo| (lo, max_row));
     let (dst_r0, dst_c0) = opts.destination.unwrap_or((r1, c1));
-    let in_place = opts.destination.is_none() || opts.destination == Some((r1, c1));
     let skip_n = if in_place { 1 } else { 0 };
+    let has_hidden_dst = !sheet.hidden_rows.is_empty();
     for (r, fields) in &rows {
         let dr = dst_r0.saturating_add(*r - r1);
-        if dr >= 1_048_576 {
+        if dr >= 1_048_576 || (has_hidden_dst && sheet.hidden_rows.contains(&dr)) {
             continue;
         }
-        for (i, _) in fields.iter().enumerate().skip(skip_n) {
-            let c = dst_c0.saturating_add(i as u32);
+        let mut kept_idx = 0usize;
+        for (i, _) in fields.iter().enumerate() {
+            let mode = opts
+                .col_modes
+                .as_ref()
+                .and_then(|m| m.get(i).copied())
+                .unwrap_or(ColMode::General);
+            if mode == ColMode::Skip {
+                continue;
+            }
+            let out_idx = kept_idx;
+            kept_idx += 1;
+            if out_idx < skip_n {
+                continue;
+            }
+            let c = dst_c0.saturating_add(out_idx as u32);
             if c >= 16_384 {
                 break;
             }
@@ -4289,6 +5185,7 @@ pub fn plan_text_to_columns(
         region,
         opts: opts.clone(),
         rows,
+        right_shift_last_col,
         non_empty_row_span,
         preview: report,
     })
@@ -5059,7 +5956,8 @@ mod wave5_data_tools_tests {
         )
         .expect("sparse column must not be falsely rejected by far cell in another column");
         assert_eq!(plan.non_empty_row_span, Some((0, 4)));
-        assert_eq!(plan.expanded_rect(), Some((0, 0, 4, 1)));
+        // Col 1 ("Note0..4") shifts right by 1 to col 2 -> expanded bounding box covers cols 0..=2.
+        assert_eq!(plan.expanded_rect(), Some((0, 0, 4, 2)));
         assert_eq!(plan.preview.width, 2);
         assert_eq!(plan.preview.overwritten, 5);
 
@@ -5265,5 +6163,293 @@ mod wave5_data_tools_tests {
                 ("2".into(), "b".into()),
             ]
         );
+    }
+
+    #[test]
+    fn text_to_columns_shifts_metadata_clears_vacated_cells_expands_rect_and_skips_hidden_rows() {
+        use crate::hyperlinks::Hyperlink;
+        use crate::model::{CellRef, Workbook};
+        use crate::notes::{Note, ThreadEntry, ThreadedComment};
+        use crate::richtext::RichRun;
+        use crate::tx::{TxIntent, WorkbookTx};
+        use crate::undo::UndoStack;
+
+        let mut wb = Workbook::new_blank();
+        let bold_sid = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let italic_sid = wb.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        let rich_a1 = vec![
+            RichRun { bold: true, ..RichRun::plain("a,") },
+            RichRun::plain("b,c"),
+        ];
+        let rich_b1 = vec![
+            RichRun { bold: true, ..RichRun::plain("Keep") },
+            RichRun::plain("B1"),
+        ];
+        let note_b1 = Note { r: 0, c: 1, text: "note-b1".into(), author: "alice".into() };
+        let thread_b2 = ThreadedComment {
+            r: 1,
+            c: 1,
+            resolved: false,
+            entries: vec![ThreadEntry {
+                id: "t1".into(),
+                author: "bob".into(),
+                timestamp: "2026-12-20T00:00:00Z".into(),
+                text: "thread-b2".into(),
+            }],
+        };
+        let link_c1 = Hyperlink {
+            target: "https://example.com/c1".into(),
+            external: true,
+            span: (0, 0),
+            ..Default::default()
+        };
+        let link_b_span = Hyperlink {
+            target: "https://example.com/span".into(),
+            external: true,
+            span: (1, 0), // covers B2:B3 (rows 1..=2, col 1)
+            ..Default::default()
+        };
+        let note_hidden = Note { r: 4, c: 1, text: "hidden-note".into(), author: "carol".into() };
+        let link_hidden = Hyperlink {
+            target: "https://example.com/hidden".into(),
+            external: true,
+            span: (0, 0),
+            ..Default::default()
+        };
+        {
+            let sh = &mut wb.sheets[0];
+            // Row 0: splits into 3 cols ("a", "b", "c") -> shift = 2
+            sh.set(0, 0, Cell { value: Value::Text("a,b,c".into()), formula: None });
+            sh.rich.insert((0, 0), rich_a1.clone());
+            sh.set(0, 1, Cell { value: Value::Text("KeepB1".into()), formula: None });
+            sh.set_style(0, 1, bold_sid);
+            sh.rich.insert((0, 1), rich_b1.clone());
+            sh.notes.insert(CellRef::new(0, 1), note_b1.clone());
+            sh.set_with_dynamic_declaration(
+                0,
+                2,
+                Cell { value: Value::Number(9.0), formula: Some("=9".into()) },
+                true,
+            );
+            sh.set_style(0, 2, italic_sid);
+            sh.hyperlinks.insert((0, 2), link_c1.clone());
+
+            // Row 1: shorter row ("solo", 1 col) -> B2 MUST move to D2 and vacate B2 (no duplicate!)
+            sh.set(1, 0, Cell { value: Value::Text("solo".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Text("KeepB2".into()), formula: None });
+            sh.set_style(1, 1, bold_sid);
+            sh.threads.insert(CellRef::new(1, 1), thread_b2.clone());
+            sh.hyperlinks.insert((1, 1), link_b_span.clone());
+
+            // Row 2: empty col A, non-empty col B -> B3 MUST move to D3 and vacate B3!
+            sh.set(2, 1, Cell { value: Value::Text("KeepB3".into()), formula: None });
+
+            // Row 3: 2 cols ("x", "y")
+            sh.set(3, 0, Cell { value: Value::Text("x,y".into()), formula: None });
+
+            // Row 4: filter-hidden row -> MUST NOT be split, shifted, or modified!
+            sh.set(4, 0, Cell { value: Value::Text("h1,h2,h3".into()), formula: None });
+            sh.set(4, 1, Cell { value: Value::Text("HiddenB5".into()), formula: None });
+            sh.notes.insert(CellRef::new(4, 1), note_hidden.clone());
+            sh.hyperlinks.insert((4, 1), link_hidden.clone());
+            sh.hidden_rows.insert(4);
+        }
+
+        let opts = SplitOpts::default();
+        let plan = plan_text_to_columns(&wb.sheets[0], (0, 0, 4, 0), &opts, Some(MAX_SPLIT_OUTPUT_CELLS))
+            .expect("split plan succeeds");
+        assert_eq!(plan.non_empty_row_span, Some((0, 3)), "filter-hidden row 4 skipped");
+        // Max col in rows 0..=3 is col 2, shift = 2 -> expanded bounding box must cover col 0..=4!
+        assert_eq!(plan.expanded_rect(), Some((0, 0, 3, 4)));
+
+        // Direct `apply` on a clone matches `into_sheet_paste_intent` executed via `WorkbookTx`.
+        let mut direct_sh = wb.sheets[0].clone();
+        plan.clone().apply(&mut direct_sh);
+
+        let before_wb = wb.clone();
+        let split_paste = plan.into_sheet_paste_intent(&wb.sheets[0], 0);
+        assert!(split_paste.has_style_or_rich_change);
+        assert!(split_paste.has_thread_change);
+
+        let mut undo = UndoStack::new();
+        let commit = WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::SheetPaste(Box::new(split_paste.intent)),
+            Some("分列".into()),
+            (0, 0, 0),
+        )
+        .expect("tx executes");
+        undo.push_tx(commit);
+
+        for (label, sh) in [("direct", &direct_sh), ("tx", &wb.sheets[0])] {
+            // Row 0 split + shifted B1->D1, C1->E1
+            assert_eq!(sh.value(0, 0), Value::Text("a".into()), "{label}");
+            assert_eq!(sh.value(0, 1), Value::Text("b".into()), "{label}");
+            assert_eq!(sh.value(0, 2), Value::Text("c".into()), "{label}");
+            assert_eq!(sh.value(0, 3), Value::Text("KeepB1".into()), "{label}");
+            assert_eq!(sh.style_of(0, 3), bold_sid, "{label}");
+            assert!(!sh.rich.contains_key(&(0, 0)), "{label}: stale A1 rich cleared");
+            assert!(!sh.rich.contains_key(&(0, 1)), "{label}: vacated B1 rich cleared");
+            assert_eq!(sh.rich.get(&(0, 3)), Some(&rich_b1), "{label}: B1 rich shifted to D1");
+            assert!(!sh.notes.contains_key(&CellRef::new(0, 1)), "{label}: B1 note moved");
+            assert_eq!(sh.notes.get(&CellRef::new(0, 3)).map(|n| (n.r, n.c, n.text.as_str())), Some((0, 3, "note-b1")), "{label}");
+            assert_eq!(sh.value(0, 4), Value::Number(9.0), "{label}");
+            assert_eq!(sh.style_of(0, 4), italic_sid, "{label}");
+            assert!(sh.is_declared_dynamic_formula(0, 4), "{label}: dyn decl shifted to E1");
+            assert!(!sh.is_declared_dynamic_formula(0, 2), "{label}: vacated C1 dyn decl cleared");
+            assert!(!sh.hyperlinks.contains_key(&(0, 2)), "{label}: C1 link moved");
+            assert_eq!(sh.hyperlinks.get(&(0, 4)), Some(&link_c1), "{label}: C1 link shifted to E1");
+
+            // Row 1 shorter row: NO duplicate KeepB2 left in B2!
+            assert_eq!(sh.value(1, 0), Value::Text("solo".into()), "{label}");
+            assert_eq!(sh.value(1, 1), Value::Empty, "{label}: B2 MUST be vacated");
+            assert_eq!(sh.style_of(1, 1), 0, "{label}: B2 style MUST be cleared");
+            assert_eq!(sh.value(1, 2), Value::Empty, "{label}");
+            assert_eq!(sh.value(1, 3), Value::Text("KeepB2".into()), "{label}");
+            assert_eq!(sh.style_of(1, 3), bold_sid, "{label}");
+            assert!(!sh.threads.contains_key(&CellRef::new(1, 1)), "{label}: B2 thread moved");
+            assert_eq!(sh.threads.get(&CellRef::new(1, 3)).map(|t| (t.r, t.c, t.entries[0].text.as_str())), Some((1, 3, "thread-b2")), "{label}");
+
+            // Row 2 empty col A: B3 moved to D3 and vacated!
+            assert_eq!(sh.value(2, 1), Value::Empty, "{label}: B3 vacated");
+            assert_eq!(sh.value(2, 3), Value::Text("KeepB3".into()), "{label}");
+            assert!(!sh.hyperlinks.contains_key(&(1, 1)), "{label}: B2:B3 span link moved");
+            assert_eq!(sh.hyperlinks.get(&(1, 3)), Some(&link_b_span), "{label}: B2:B3 span link shifted to D2:D3");
+
+            // Row 3: 2 cols -> C4 empty
+            assert_eq!(sh.value(3, 0), Value::Text("x".into()), "{label}");
+            assert_eq!(sh.value(3, 1), Value::Text("y".into()), "{label}");
+            assert_eq!(sh.value(3, 2), Value::Empty, "{label}");
+
+            // Row 4 filter-hidden: 100% untouched!
+            assert_eq!(sh.value(4, 0), Value::Text("h1,h2,h3".into()), "{label}");
+            assert_eq!(sh.value(4, 1), Value::Text("HiddenB5".into()), "{label}");
+            assert_eq!(sh.notes.get(&CellRef::new(4, 1)), Some(&note_hidden), "{label}");
+            assert_eq!(sh.hyperlinks.get(&(4, 1)), Some(&link_hidden), "{label}");
+        }
+
+        // 1-step Undo restores every cell, style, dynamic declaration, rich, note, thread, and hyperlink!
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Text("a,b,c".into()));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Text("KeepB1".into()));
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Empty);
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Text("KeepB2".into()));
+        assert_eq!(wb.sheets[0].value(1, 3), Value::Empty);
+        assert_eq!(wb.sheets[0].rich, before_wb.sheets[0].rich);
+        assert_eq!(wb.sheets[0].notes, before_wb.sheets[0].notes);
+        assert_eq!(wb.sheets[0].threads, before_wb.sheets[0].threads);
+        assert_eq!(wb.sheets[0].hyperlinks, before_wb.sheets[0].hyperlinks);
+        assert!(wb.sheets[0].is_declared_dynamic_formula(0, 2));
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(0, 4));
+
+        // Redo restores the split + shifted metadata cleanly!
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Text("KeepB1".into()));
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Empty);
+        assert_eq!(wb.sheets[0].rich.get(&(0, 3)), Some(&rich_b1));
+        assert_eq!(wb.sheets[0].notes.get(&CellRef::new(0, 3)).map(|n| n.text.as_str()), Some("note-b1"));
+        assert_eq!(wb.sheets[0].threads.get(&CellRef::new(1, 3)).map(|t| t.entries[0].text.as_str()), Some("thread-b2"));
+        assert_eq!(wb.sheets[0].hyperlinks.get(&(0, 4)), Some(&link_c1));
+        assert_eq!(wb.sheets[0].hyperlinks.get(&(1, 3)), Some(&link_b_span));
+    }
+
+    #[test]
+    fn remove_duplicates_preserves_filter_hidden_rows_and_permutes_hidden_rows_user() {
+        use crate::hyperlinks::Hyperlink;
+        use crate::model::CellRef;
+        use crate::notes::Note;
+
+        // 1) Active filter (`hidden_rows`) + manual hide (`hidden_rows_user`) + notes/links.
+        let mut sh = Sheet::new("FilteredDedup");
+        let rows_seed: &[(u32, &str, f64)] = &[
+            (0, "Key", 0.0), // Header
+            (1, "A", 1.0),   // visible
+            (2, "A", 2.0),   // FILTER-HIDDEN: must NOT be deleted or compared!
+            (3, "A", 3.0),   // visible duplicate of row 1 -> removed
+            (4, "B", 4.0),   // visible, manually hidden in hidden_rows_user -> moves to row 3
+            (5, "B", 5.0),   // FILTER-HIDDEN: must NOT be deleted or moved!
+            (6, "C", 6.0),   // visible -> moves to row 4
+        ];
+        for &(r, k, v) in rows_seed {
+            sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(v), formula: None });
+        }
+        sh.hidden_rows.insert(2);
+        sh.hidden_rows.insert(5);
+        sh.hidden_rows_user.insert(4); // manually hidden row 4 ("B", 4)
+        sh.hidden_rows_user.insert(10); // outside region -> stays untouched
+        let hidden_note = Note { r: 2, c: 0, text: "keep-filter-hidden".into(), author: "u".into() };
+        let b_note = Note { r: 4, c: 0, text: "note-b".into(), author: "u".into() };
+        let hidden_link = Hyperlink { target: "https://hidden.example".into(), external: true, ..Default::default() };
+        let c_link = Hyperlink { target: "https://c.example".into(), external: true, ..Default::default() };
+        sh.notes.insert(CellRef::new(2, 0), hidden_note.clone());
+        sh.notes.insert(CellRef::new(4, 0), b_note);
+        sh.hyperlinks.insert((2, 0), hidden_link.clone());
+        sh.hyperlinks.insert((6, 0), c_link.clone());
+
+        let rect = (0, 0, 6, 1);
+        assert_eq!(count_duplicates(&sh, rect, &[0], true), 1, "only visible row 3 is a duplicate");
+
+        let mut via_plan = sh.clone();
+        let changes = plan_remove_duplicates(&via_plan, 0, rect, &[0], true);
+        assert_eq!(changes.count, 1);
+        changes.apply(&mut via_plan);
+
+        let mut via_sample = sh.clone();
+        let rep = remove_duplicates_with_sample(&mut via_sample, 0, rect, &[0], true, 10);
+        assert_eq!(rep.removed_rows, 1);
+
+        for (label, s) in [("plan", &via_plan), ("sample", &via_sample)] {
+            // Visible rows compacted strictly within visible slots [1, 3, 4, 6]:
+            assert_eq!((s.value(1, 0), s.value(1, 1)), (Value::Text("A".into()), Value::Number(1.0)), "{label}");
+            assert_eq!((s.value(3, 0), s.value(3, 1)), (Value::Text("B".into()), Value::Number(4.0)), "{label}");
+            assert_eq!((s.value(4, 0), s.value(4, 1)), (Value::Text("C".into()), Value::Number(6.0)), "{label}");
+            assert_eq!((s.value(6, 0), s.value(6, 1)), (Value::Empty, Value::Empty), "{label}: cleared tail");
+
+            // Filter-hidden rows 2 & 5 completely untouched in place!
+            assert_eq!((s.value(2, 0), s.value(2, 1)), (Value::Text("A".into()), Value::Number(2.0)), "{label}");
+            assert_eq!((s.value(5, 0), s.value(5, 1)), (Value::Text("B".into()), Value::Number(5.0)), "{label}");
+            assert!(s.hidden_rows.contains(&2) && s.hidden_rows.contains(&5), "{label}");
+            assert_eq!(s.notes.get(&CellRef::new(2, 0)), Some(&hidden_note), "{label}");
+            assert_eq!(s.hyperlinks.get(&(2, 0)), Some(&hidden_link), "{label}");
+
+            // Metadata on surviving visible rows moved with them!
+            assert_eq!(s.notes.get(&CellRef::new(3, 0)).map(|n| (n.r, n.text.as_str())), Some((3, "note-b")), "{label}");
+            assert!(!s.notes.contains_key(&CellRef::new(4, 0)), "{label}");
+            assert_eq!(s.hyperlinks.get(&(4, 0)), Some(&c_link), "{label}");
+            assert!(!s.hyperlinks.contains_key(&(6, 0)), "{label}");
+
+            // `hidden_rows_user` permuted cleanly: row 4 ("B") moved to row 3; row 4 now visible; row 10 untouched!
+            assert!(s.hidden_rows_user.contains(&3), "{label}: B's manual hide followed it to row 3");
+            assert!(!s.hidden_rows_user.contains(&4), "{label}: C at row 4 must not inherit B's manual hide");
+            assert!(s.hidden_rows_user.contains(&10), "{label}: outside manual hide untouched");
+        }
+
+        // 2) Unfiltered dedup where a manually hidden row is itself deleted as duplicate + another survives:
+        let mut sh2 = Sheet::new("UnfilteredManualHide");
+        for (r, k) in [(0u32, "K"), (1, "A"), (2, "A"), (3, "B"), (4, "C")] {
+            sh2.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+        }
+        sh2.hidden_rows_user.insert(2); // duplicate row 2 (removed)
+        sh2.hidden_rows_user.insert(4); // surviving row 4 ("C") -> moves to row 3
+        let mut sh2_plan = sh2.clone();
+        plan_remove_duplicates(&sh2_plan, 0, (0, 0, 4, 0), &[0], true).apply(&mut sh2_plan);
+        let rep2 = remove_duplicates_with_sample(&mut sh2, 0, (0, 0, 4, 0), &[0], true, 10);
+        assert_eq!(rep2.removed_rows, 1);
+        for (label, s) in [("unfiltered_plan", &sh2_plan), ("unfiltered_sample", &sh2)] {
+            assert_eq!(s.value(1, 0), Value::Text("A".into()), "{label}");
+            assert_eq!(s.value(2, 0), Value::Text("B".into()), "{label}");
+            assert_eq!(s.value(3, 0), Value::Text("C".into()), "{label}");
+            assert_eq!(s.value(4, 0), Value::Empty, "{label}");
+            assert!(!s.hidden_rows_user.contains(&2), "{label}: removed dup's hide cleared");
+            assert!(s.hidden_rows_user.contains(&3), "{label}: C's hide moved from 4 to 3");
+            assert!(!s.hidden_rows_user.contains(&4), "{label}: cleared tail not hidden");
+        }
     }
 }

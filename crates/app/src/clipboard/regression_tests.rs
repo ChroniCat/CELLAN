@@ -6794,3 +6794,506 @@ fn multi_select_paste_fragmented_scale_cow_threshold_and_oversized_cap() {
     assert_eq!(app.undo.depth(), undo_before);
     assert_eq!(app.wb.sheet(0).value(0, 10), Value::Empty);
 }
+
+#[test]
+fn multi_select_paste_preserves_compacted_merges_from_filtered_and_multi_copy() {
+    let _env = TestEnv::new("multi-select-compact-merges");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    // 1) Filtered copy with hidden rows 1..=5: visible rows are [0, 6], horizontal merge on row 6 (A7:B7).
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("HdrA".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("HdrB".into()), formula: None });
+        for r in 1..=5u32 {
+            sh.hidden_rows.insert(r);
+            sh.set(r, 0, number(r as f64));
+        }
+        sh.set(6, 0, Cell { value: Value::Text("MergedVis".into()), formula: None });
+        sh.merges.push((6, 0, 6, 1));
+    }
+    app.sel = (0, 0);
+    app.sel_end = (6, 1);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp1 = app.clipboard.clip_stamp.clone();
+    {
+        let clip = app.clipboard.clip.as_ref().expect("filtered clip");
+        assert_eq!(clip.source_rows.as_deref(), Some(&[0, 6][..]));
+        // `compact_clip_merges` must yield `(1, 0, 1, 1)`, NOT drop it via double partition_point!
+        assert_eq!(SheetApp::compact_clip_merges(clip), vec![(1, 0, 1, 1)]);
+    }
+
+    // Paste onto 2 disjoint 2x2 blocks on sheet 1 (`C1:D2` + `F1:G2`).
+    app.wb.sheets.push(Sheet::new("Dst"));
+    app.switch_sheet_view(1);
+    app.sel = (0, 2);
+    app.sel_end = (1, 3);
+    app.doc.view.extra_sel = vec![(0, 5, 1, 6)];
+    app.clip_paste(false, stamp1);
+    assert_eq!(app.wb.sheet(1).value(1, 2), Value::Text("MergedVis".into()));
+    assert_eq!(app.wb.sheet(1).value(1, 5), Value::Text("MergedVis".into()));
+    assert!(app.wb.sheet(1).merges.contains(&(1, 2, 1, 3)), "merges={:?}", app.wb.sheet(1).merges);
+    assert!(app.wb.sheet(1).merges.contains(&(1, 5, 1, 6)), "merges={:?}", app.wb.sheet(1).merges);
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(1).merges.is_empty());
+    assert!(app.apply_undo(true));
+    assert!(app.wb.sheet(1).merges.contains(&(1, 2, 1, 3)));
+    assert!(app.wb.sheet(1).merges.contains(&(1, 5, 1, 6)));
+
+    // 2) Multi-selection copy across non-contiguous columns (A1:B1 + E1:F1 where E1:F1 is merged)
+    //    pasted into a multi-selection preserves the compacted merge at offset col 2..=3!
+    app.switch_sheet_view(0);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+    app.wb.sheet_mut(0).merges.clear();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 4, Cell { value: Value::Text("RightMerge".into()), formula: None });
+        sh.merges.push((0, 4, 0, 5));
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.doc.view.extra_sel = vec![(0, 4, 0, 5)];
+    app.clip_copy(false, &ctx);
+    let stamp2 = app.clipboard.clip_stamp.clone();
+    {
+        let clip = app.clipboard.clip.as_ref().expect("multi-sel clip");
+        assert_eq!(clip.source_cols.as_deref(), Some(&[0, 1, 4, 5][..]));
+        assert_eq!(SheetApp::compact_clip_merges(clip), vec![(0, 2, 0, 3)]);
+    }
+    app.switch_sheet_view(1);
+    app.sel = (5, 0);
+    app.sel_end = (5, 3);
+    app.doc.view.extra_sel = vec![(8, 0, 8, 3)];
+    app.clip_paste(false, stamp2);
+    assert!(app.wb.sheet(1).merges.contains(&(5, 2, 5, 3)), "merges={:?}", app.wb.sheet(1).merges);
+    assert!(app.wb.sheet(1).merges.contains(&(8, 2, 8, 3)), "merges={:?}", app.wb.sheet(1).merges);
+}
+
+#[test]
+fn paste_col_widths_single_selection_uses_source_col_and_skips_hidden_cols() {
+    let _env = TestEnv::new("paste-col-widths-source-col-hidden");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(1.0));
+        sh.set(0, 3, number(2.0));
+        sh.cols.set(0, 125.0);
+        sh.cols.set(1, 55.0); // unselected column B — MUST NOT be copied!
+        sh.cols.set(3, 215.0);
+        sh.cols.set(6, 77.0); // destination hidden column G — MUST NOT be overwritten!
+        sh.hidden_cols.insert(6);
+    }
+
+    // Copy non-contiguous multi-selection A1 + D1 -> `clip.source_cols = Some([0, 3])`.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel = vec![(0, 3, 0, 3)];
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    // Single-selection Paste Special -> Column Widths at F1 (col 5), where col G (6) is hidden.
+    app.sel = (0, 5);
+    app.sel_end = (0, 5);
+    app.doc.view.extra_sel.clear();
+    app.dialogs.cell_sheet.ps_kind = 5;
+    app.paste_special_apply_text(&ctx, stamp);
+
+    let sh = app.wb.sheet(0);
+    assert!((sh.cols.size(5) - 125.0).abs() < 0.5, "col F width={}", sh.cols.size(5));
+    assert!((sh.cols.size(6) - 77.0).abs() < 0.5, "hidden col G must stay untouched: {}", sh.cols.size(6));
+    assert!((sh.cols.size(7) - 215.0).abs() < 0.5, "col H must get col D width 215, got {}", sh.cols.size(7));
+
+    // 1-step Undo restores both F and H while keeping G untouched.
+    assert!(app.apply_undo(false));
+    let sh = app.wb.sheet(0);
+    assert!((sh.cols.size(5) - 125.0).abs() > 1.0);
+    assert!((sh.cols.size(6) - 77.0).abs() < 0.5);
+    assert!((sh.cols.size(7) - 215.0).abs() > 1.0);
+}
+
+#[test]
+fn wrap_row_height_syncs_across_filtered_paste_multi_paste_special_and_replace() {
+    use sheetcore::style::CellStyle;
+
+    let _env = TestEnv::new("wrap-row-height-paste-and-replace");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let wrap_sid = app.wb.styles.intern(CellStyle {
+        wrap: true,
+        ..Default::default()
+    });
+    let long_txt = "这是一段用于验证自动换行行高同步的长文本内容需要折成多行显示超过默认行高";
+    let def_h = app.wb.sheet(0).rows.default_size();
+
+    // (a) Filtered single-selection paste across >4096 hidden rows (rows 1..=5000 hidden -> dst_rows = [0, 5001]).
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cols.set(0, 70.0);
+        sh.cols.set(3, 70.0);
+        sh.set(0, 0, Cell { value: Value::Text("短".into()), formula: None });
+        sh.set_style(0, 0, wrap_sid);
+        sh.set(1, 0, Cell { value: Value::Text(long_txt.into()), formula: None });
+        sh.set_style(1, 0, wrap_sid);
+    }
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    let stamp_a = app.clipboard.clip_stamp.clone();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.hidden_rows.insert_range(1, 5000);
+    }
+    app.sel = (0, 3);
+    app.sel_end = (0, 3);
+    app.clip_paste(false, stamp_a);
+    assert_eq!(app.wb.sheet(0).value(5001, 3), Value::Text(long_txt.into()));
+    assert!(
+        app.wb.sheet(0).rows.size(5001) > def_h + 4.0,
+        "filtered paste target row 5001 must grow for wrap: h={}",
+        app.wb.sheet(0).rows.size(5001)
+    );
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(5001) - def_h).abs() < 0.5, "1-step undo restores row 5001 height");
+    app.wb.sheet_mut(0).hidden_rows.clear();
+
+    // (b) Multi-selection paste (`paste_multi_selection_exec`) + multi-selection Paste Column Widths.
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp_b = app.clipboard.clip_stamp.clone();
+    app.wb.sheet_mut(0).cols.set(4, 70.0);
+    app.wb.sheet_mut(0).cols.set(5, 70.0);
+    app.sel = (10, 4);
+    app.sel_end = (10, 4);
+    app.doc.view.extra_sel = vec![(12, 5, 12, 5)];
+    app.clip_paste(false, stamp_b);
+    assert!(app.wb.sheet(0).rows.size(10) > def_h + 4.0, "multi-paste row 10 grew");
+    assert!(app.wb.sheet(0).rows.size(12) > def_h + 4.0, "multi-paste row 12 grew");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(10) - def_h).abs() < 0.5);
+    assert!((app.wb.sheet(0).rows.size(12) - def_h).abs() < 0.5);
+
+    // Narrow column width pasted onto multi-selection (cols 6 & 8) expands wrapped rows!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cols.set(9, 48.0); // narrow source column J
+        sh.cols.set(6, 360.0);
+        sh.cols.set(8, 360.0);
+        sh.set(14, 6, Cell { value: Value::Text(long_txt.into()), formula: None });
+        sh.set_style(14, 6, wrap_sid);
+        sh.set(15, 8, Cell { value: Value::Text(long_txt.into()), formula: None });
+        sh.set_style(15, 8, wrap_sid);
+    }
+    app.sel = (0, 9);
+    app.sel_end = (0, 9);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp_w = app.clipboard.clip_stamp.clone();
+    app.sel = (14, 6);
+    app.sel_end = (14, 6);
+    app.doc.view.extra_sel = vec![(15, 8, 15, 8)];
+    app.dialogs.cell_sheet.ps_kind = 5;
+    app.paste_special_apply_text(&ctx, stamp_w.clone());
+    assert!(app.wb.sheet(0).rows.size(14) > def_h + 4.0, "multi col-width paste grew row 14");
+    assert!(app.wb.sheet(0).rows.size(15) > def_h + 4.0, "multi col-width paste grew row 15");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(14) - def_h).abs() < 0.5);
+    assert!((app.wb.sheet(0).rows.size(15) - def_h).abs() < 0.5);
+
+    // (c) Single-selection Paste Special: Values (ps_kind=1), Formats (ps_kind=3), Column Widths (ps_kind=5).
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cols.set(10, 70.0);
+        sh.set_style(20, 10, wrap_sid);
+        sh.set(21, 10, Cell { value: Value::Text(long_txt.into()), formula: None }); // unwrapped initially
+    }
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp_long = app.clipboard.clip_stamp.clone();
+    // Paste Special Values into pre-wrapped cell (20, 10)
+    app.sel = (20, 10);
+    app.sel_end = (20, 10);
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.paste_special_apply_text(&ctx, stamp_long.clone());
+    assert!(app.wb.sheet(0).rows.size(20) > def_h + 4.0, "paste special values grew row 20");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(20) - def_h).abs() < 0.5);
+
+    // Paste Special Formats (wrap=true) onto existing long text at (21, 10)
+    app.sel = (21, 10);
+    app.sel_end = (21, 10);
+    app.dialogs.cell_sheet.ps_kind = 3;
+    app.paste_special_apply_text(&ctx, stamp_long);
+    assert!(app.wb.sheet(0).rows.size(21) > def_h + 4.0, "paste special formats grew row 21");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(21) - def_h).abs() < 0.5);
+
+    // Single-selection Paste Special Column Widths (ps_kind=5) narrowing col 6 expands row 14!
+    app.sel = (0, 9);
+    app.sel_end = (0, 9);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp_w_single = app.clipboard.clip_stamp.clone();
+    app.sel = (14, 6);
+    app.sel_end = (14, 6);
+    app.dialogs.cell_sheet.ps_kind = 5;
+    app.paste_special_apply_text(&ctx, stamp_w_single);
+    assert!(app.wb.sheet(0).rows.size(14) > def_h + 4.0, "single col-width paste grew row 14");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(14) - def_h).abs() < 0.5);
+
+    // (d) Single Replace (`replace_current`) and Replace All (`start_replace_scan`) sync wrap heights + shrink back!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cols.set(11, 70.0);
+        sh.set(30, 11, Cell { value: Value::Text("TOK".into()), formula: None });
+        sh.set_style(30, 11, wrap_sid);
+        sh.set(31, 11, Cell { value: Value::Text("BATCH_TOK".into()), formula: None });
+        sh.set_style(31, 11, wrap_sid);
+        sh.set(32, 11, Cell { value: Value::Text("BATCH_TOK".into()), formula: None });
+        sh.set_style(32, 11, wrap_sid);
+    }
+    app.sel = (30, 11);
+    app.sel_end = (30, 11);
+    app.find.find = "TOK".into();
+    app.find.replace = long_txt.into();
+    app.find.whole_cell = true;
+    app.find.in_formula = false;
+    app.find.in_comments = false;
+    app.replace_current();
+    assert!(app.wb.sheet(0).rows.size(30) > def_h + 4.0, "single replace grew row 30");
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).rows.size(30) - def_h).abs() < 0.5, "undo single replace restored row 30 height");
+
+    app.find.find = "BATCH_TOK".into();
+    app.find.replace = long_txt.into();
+    app.find.whole_cell = false;
+    app.find.scope = 0;
+    app.start_replace_scan();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.find_jobs.find_scan.is_some() {
+        app.poll_find_scan();
+        assert!(std::time::Instant::now() < deadline, "replace_all timed out");
+        std::thread::yield_now();
+    }
+    assert!(app.wb.sheet(0).rows.size(31) > def_h + 4.0, "replace_all grew row 31");
+    assert!(app.wb.sheet(0).rows.size(32) > def_h + 4.0, "replace_all grew row 32");
+    // Replace long text back with short text -> auto-height shrinks back down!
+    app.find.find = long_txt.into();
+    app.find.replace = "OK".into();
+    app.start_replace_scan();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.find_jobs.find_scan.is_some() {
+        app.poll_find_scan();
+        assert!(std::time::Instant::now() < deadline, "shrink replace_all timed out");
+        std::thread::yield_now();
+    }
+    assert!((app.wb.sheet(0).rows.size(31) - def_h).abs() < 0.5, "replace_all shrank row 31 back");
+    assert!((app.wb.sheet(0).rows.size(32) - def_h).abs() < 0.5, "replace_all shrank row 32 back");
+    // Undo restores the tall wrapped heights!
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).rows.size(31) > def_h + 4.0);
+    assert!(app.wb.sheet(0).rows.size(32) > def_h + 4.0);
+}
+
+#[test]
+fn multi_select_paste_col_widths_staggered_hidden_r1_queued_links_and_skip_blanks_merges() {
+    use crate::data_reorder::sort_apps_with_baseline;
+    use sheetcore::transfer::{
+        CellTransferPolicy, MultiPasteOutcome, RowFilterMode, TransferOpKind,
+        resolve_multi_selection_paste,
+    };
+
+    let env = TestEnv::new("multi-select-paste-edge-47");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    // (a) `paste_multi_selection_col_widths`: staggered rows (`C2` + `D5`) AND filter-hidden `r1` succeed!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cols.set(0, 130.0);
+        sh.cols.set(1, 190.0);
+        sh.set(0, 0, number(1.0));
+        sh.set(0, 1, number(2.0));
+        sh.hidden_rows.insert(1); // r1 of C2 (row 1) is filter-hidden!
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp_w = app.clipboard.clip_stamp.clone();
+
+    app.sel = (1, 2); // C2 (row 1 is filter-hidden!)
+    app.sel_end = (1, 2);
+    app.doc.view.extra_sel = vec![(4, 3, 4, 3)]; // D5 (staggered row 4!)
+    app.dialogs.cell_sheet.ps_kind = 5;
+    app.paste_special_apply_text(&ctx, stamp_w);
+    assert!((app.wb.sheet(0).cols.size(2) - 130.0).abs() < 0.5, "status={}", app.status);
+    assert!((app.wb.sheet(0).cols.size(3) - 190.0).abs() < 0.5, "status={}", app.status);
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).cols.size(2) - 130.0).abs() > 1.0);
+    assert!((app.wb.sheet(0).cols.size(3) - 190.0).abs() > 1.0);
+
+    // (b) `paste_multi_selection_exec` on `QueuedInRoom` (guest before Host confirms) must NOT
+    //     commit cross-book external links prematurely or overwrite waiting status with "已粘贴"!
+    let (mut _host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    let mut ext_book = sheetcore::Workbook::new_blank();
+    ext_book.path = Some(std::path::PathBuf::from("C:/temp/other-book.xlsx"));
+    ext_book.sheets[0].name = "SrcSheet".into();
+    ext_book.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: Some("=SrcSheet!B1".into()) });
+    ext_book.sheets[0].notes.insert(
+        sheetcore::CellRef::new(0, 0),
+        sheetcore::notes::Note { r: 0, c: 0, author: "x".into(), text: "force-compound".into() },
+    );
+    let range = crate::office_clipboard::delayed::Range::new(&ext_book, 0, (0, 0, 0, 0));
+    let target = crate::clipboard::cross_book::CrossBookTargetView {
+        doc_uid: guest.doc_uid,
+        path: guest.wb.path.as_deref(),
+        title: guest.wb.title(),
+        links: &guest.wb.links,
+        tabs: &guest.workspace.tabs,
+        xlink_tab_uids: &guest.app.xlink_tab_uids,
+        xlink_resolved: &guest.app.xlink_resolved,
+    };
+    let mut cross_book = crate::clipboard::cross_book::CrossBookPasteSession::for_deferred(
+        target,
+        Some(guest.doc_uid.wrapping_add(1)),
+        &range,
+    )
+    .expect("cross-book session");
+    let matrix = vec![vec![(
+        Cell { value: Value::Number(7.0), formula: Some("=SrcSheet!B1".into()) },
+        0u16,
+    )]];
+    let coords = vec![vec![(0u32, 0u32)]];
+    let clip_notes = vec![(
+        0u32,
+        0u32,
+        sheetcore::notes::Note { r: 0, c: 0, author: "x".into(), text: "force-compound".into() },
+    )];
+    let source = crate::clipboard::multi_paste::MultiPasteSource {
+        sheet: 0,
+        policy: CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+        matrix: &matrix,
+        pre_transpose_tile: (1, 1),
+        source_styles: &guest.wb.styles.clone(),
+        styles_already_in_wb: true,
+        coords: Some(&coords),
+        xmlss_formulas: false,
+        ps_op: 0,
+        transpose: false,
+        skip_blanks: false,
+        handle_merges: false,
+        compact_merges: &[],
+        clear_added_merge_interiors: false,
+        dynamic_anchors: None,
+        copied_runs: None,
+        clip_cf: None,
+        clip_dv: None,
+        clip_notes: &clip_notes,
+        clip_threads: &[],
+        comments_only_notes: None,
+        comments_only_threads: None,
+        src_col_widths: &[],
+    };
+    guest.sel = (2, 0);
+    guest.sel_end = (2, 0);
+    guest.doc.view.extra_sel = vec![(4, 0, 4, 0)];
+    let links_before = guest.wb.links.clone();
+    // Make sure cross_book actually registers a staged external link when rewriting `=SrcSheet!B1`.
+    let rewritten = cross_book.translate_and_rewrite(
+        "=SrcSheet!B1",
+        0,
+        0,
+        "Sheet1",
+        &mut sheetcore::refs::FillFormulas::default(),
+    );
+    assert!(rewritten.contains('['), "expected external link rewrite: {rewritten}");
+    let ok = guest.paste_multi_selection_exec(
+        source,
+        Some(cross_book),
+        "粘贴",
+        "已粘贴到",
+        "Pasted",
+    );
+    assert!(ok, "queued room paste returns true");
+    assert_eq!(
+        guest.wb.links, links_before,
+        "QueuedInRoom must NOT prematurely commit cross-book links before Host confirmation"
+    );
+    assert!(
+        guest.status.contains("等待主持人") || guest.status.contains("排队"),
+        "QueuedInRoom must NOT overwrite waiting status with applied success: {}",
+        guest.status
+    );
+
+    // (c) `build_multi_paste` with `skip_blanks == true && handle_merges == true`:
+    //     blank-skipped cells must NOT reject as PartialMerge or break existing destination merges!
+    let mut wb = sheetcore::Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(1, 2, Cell { value: Value::Text("KeepMerge".into()), formula: None });
+        sh.merges.push((1, 2, 1, 3)); // C2:D2 merged!
+        sh.set(1, 5, Cell { value: Value::Text("FullMerge".into()), formula: None });
+        sh.merges.push((1, 5, 1, 5)); // trivial, make F2:G2 merged:
+        sh.merges.pop();
+        sh.merges.push((1, 5, 1, 6)); // F2:G2 merged!
+    }
+    // 2x1 source: row 0 = 42, row 1 = Blank.
+    let src_matrix = vec![
+        vec![(number(42.0), 0u16)],
+        vec![(Cell::default(), 0u16)],
+    ];
+    let target = match resolve_multi_selection_paste(
+        wb.sheet(0),
+        2,
+        1,
+        &[(0, 2, 1, 2), (0, 5, 1, 5)], // C1:C2 (hits left half of C2:D2 on blank row 1!) + F1:F2 (hits F2:G2 on blank row 1!)
+        RowFilterMode::FilterHiddenOnly,
+        10_000,
+    ) {
+        MultiPasteOutcome::Target(t) => t,
+        other => panic!("expected target, got {other:?}"),
+    };
+    let src = crate::clipboard::multi_paste::MultiPasteSource {
+        sheet: 0,
+        policy: CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+        matrix: &src_matrix,
+        pre_transpose_tile: (2, 1),
+        source_styles: &wb.styles,
+        styles_already_in_wb: true,
+        coords: None,
+        xmlss_formulas: false,
+        ps_op: 0,
+        transpose: false,
+        skip_blanks: true,
+        handle_merges: true,
+        compact_merges: &[],
+        clear_added_merge_interiors: false,
+        dynamic_anchors: None,
+        copied_runs: None,
+        clip_cf: None,
+        clip_dv: None,
+        clip_notes: &[],
+        clip_threads: &[],
+        comments_only_notes: None,
+        comments_only_threads: None,
+        src_col_widths: &[],
+    };
+    let built = crate::clipboard::multi_paste::build_multi_paste(&wb, &src, &target, None)
+        .expect("blank-skipped row overlapping C2:D2 and F2:G2 must NOT trigger PartialMerge");
+    assert!(built.intent.merges.is_none(), "existing destination merges must stay intact");
+    assert_eq!(built.written_cells, 2, "only non-blank row 0 cells (C1 and F1) written");
+    assert_eq!(built.req.content_cells, vec![(0, 2), (0, 5)]);
+}

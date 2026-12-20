@@ -535,3 +535,208 @@ fn run_split_fast_rejects_oversized_and_allows_sparse_whole_column_and_applies_o
     assert_eq!(app_sparse.wb.sheet(0).value(0, 0), Value::Text("甲,100".into()));
     assert_eq!(app_sparse.wb.sheet(0).value(0, 1), Value::Empty);
 }
+
+#[test]
+fn run_split_shifts_metadata_enforces_expanded_protection_rejects_filtered_and_undoes() {
+    use sheetcore::hyperlinks::Hyperlink;
+    use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let _env = TestEnv::new("run-split-metadata-protection-filter");
+    let ctx = eframe::egui::Context::default();
+    let dlg = crate::DataDlg {
+        tab: 1,
+        delim: ",".into(),
+        quote: true,
+        detect_types: true,
+        ..Default::default()
+    };
+
+    // 1) Protected sheet where col A and col B are unlocked, but col C (right-shifted destination!)
+    //    is LOCKED -> `run_split` MUST reject atomically with zero mutation!
+    let mut app_prot = SheetApp::new_with_context(&ctx, None);
+    let unlocked = app_prot.wb.styles.intern(CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    {
+        let sh = app_prot.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh.set_style(0, 0, unlocked);
+        sh.set(0, 1, Cell { value: Value::Text("ShiftMe".into()), formula: None });
+        sh.set_style(0, 1, unlocked);
+        // Col C (0, 2) stays default locked!
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            perms: ProtPerms { format_cells: true, ..ProtPerms::default() },
+            ..SheetProtection::default()
+        });
+    }
+    app_prot.wb.dirty = false;
+    app_prot.sel = (0, 0);
+    app_prot.sel_end = (0, 0);
+    app_prot.run_split(&dlg);
+    assert!(app_prot.status.contains("受保护") || app_prot.status.contains("锁定"), "status={}", app_prot.status);
+    assert_eq!(app_prot.wb.sheet(0).value(0, 0), Value::Text("a,b".into()));
+    assert_eq!(app_prot.wb.sheet(0).value(0, 1), Value::Text("ShiftMe".into()));
+    assert_eq!(app_prot.wb.sheet(0).value(0, 2), Value::Empty);
+    assert!(!app_prot.wb.dirty);
+    assert_eq!(app_prot.undo.depth(), (0, 0));
+
+    // 2) Active filter `hidden_rows` intersecting selection -> rejected cleanly without mutation!
+    let mut app_filt = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app_filt.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("c,d".into()), formula: None });
+        sh.hidden_rows.insert(1);
+    }
+    app_filt.wb.dirty = false;
+    app_filt.sel = (0, 0);
+    app_filt.sel_end = (1, 0);
+    app_filt.run_split(&dlg);
+    assert!(app_filt.status.contains("筛选"), "status={}", app_filt.status);
+    assert_eq!(app_filt.wb.sheet(0).value(0, 0), Value::Text("a,b".into()));
+    assert_eq!(app_filt.wb.sheet(0).value(1, 0), Value::Text("c,d".into()));
+    assert!(!app_filt.wb.dirty);
+    assert_eq!(app_filt.undo.depth(), (0, 0));
+
+    // 3) Full roundtrip: shift values + styles + rich + notes + threads + hyperlinks, clear vacated
+    //    source cells on shorter rows (zero duplicates), 1-step Undo & Redo!
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let rich_b1 = vec![RichRun { bold: true, ..RichRun::plain("KeepB1") }];
+    let note_b1 = Note { r: 0, c: 1, text: "memo-b1".into(), author: "u".into() };
+    let thread_b2 = ThreadedComment {
+        r: 1,
+        c: 1,
+        resolved: false,
+        entries: vec![ThreadEntry {
+            id: "id1".into(),
+            author: "u".into(),
+            timestamp: "2026-12-20T00:00:00Z".into(),
+            text: "th-b2".into(),
+        }],
+    };
+    let link_b2 = Hyperlink { target: "https://cellan.example".into(), external: true, ..Default::default() };
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("甲,乙,2026-03-05".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("KeepB1".into()), formula: None });
+        sh.rich.insert((0, 1), rich_b1.clone());
+        sh.notes.insert(sheetcore::CellRef::new(0, 1), note_b1.clone());
+        sh.set(1, 0, Cell { value: Value::Text("单列".into()), formula: None });
+        sh.set(1, 1, Cell { value: Value::Text("KeepB2".into()), formula: None });
+        sh.threads.insert(sheetcore::CellRef::new(1, 1), thread_b2.clone());
+        sh.hyperlinks.insert((1, 1), link_b2.clone());
+    }
+    let before_notes = app.wb.sheet(0).notes.clone();
+    let before_threads = app.wb.sheet(0).threads.clone();
+    let before_links = app.wb.sheet(0).hyperlinks.clone();
+    let before_rich = app.wb.sheet(0).rich.clone();
+
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.run_split(&dlg); // 1st click: overwrite confirm
+    assert!(app.status.contains("覆盖"), "status={}", app.status);
+    app.run_split(&dlg); // 2nd click: execute
+    assert!(app.status.contains("已分成 3 列"), "status={}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("KeepB1".into()));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "vacated B2 MUST NOT duplicate KeepB2");
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Text("KeepB2".into()));
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 3)), Some(&rich_b1));
+    assert_eq!(app.wb.sheet(0).notes.get(&sheetcore::CellRef::new(0, 3)).map(|n| n.text.as_str()), Some("memo-b1"));
+    assert_eq!(app.wb.sheet(0).threads.get(&sheetcore::CellRef::new(1, 3)).map(|t| t.entries[0].text.as_str()), Some("th-b2"));
+    assert_eq!(app.wb.sheet(0).hyperlinks.get(&(1, 3)), Some(&link_b2));
+    assert_eq!(app.undo.depth(), (1, 0));
+
+    // 1-step Undo restores cells, styles, rich, notes, threads, and hyperlinks!
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("甲,乙,2026-03-05".into()));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("KeepB1".into()));
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("KeepB2".into()));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Empty);
+    assert_eq!(app.wb.sheet(0).rich, before_rich);
+    assert_eq!(app.wb.sheet(0).notes, before_notes);
+    assert_eq!(app.wb.sheet(0).threads, before_threads);
+    assert_eq!(app.wb.sheet(0).hyperlinks, before_links);
+
+    // 1-step Redo restores the split + shifted metadata!
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("KeepB1".into()));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 3)), Some(&rich_b1));
+    assert_eq!(app.wb.sheet(0).hyperlinks.get(&(1, 3)), Some(&link_b2));
+}
+
+#[test]
+fn dedup_and_subtotal_app_respect_filters_and_undo_hidden_rows_user() {
+    let _env = TestEnv::new("dedup-subtotal-filters-and-undo");
+    let ctx = eframe::egui::Context::default();
+
+    // 1) Small sync dedup: preserves filter-hidden row, compacts visible rows, permutes `hidden_rows_user` + Undo/Redo!
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        for (r, k, v) in [
+            (0u32, "Key", 0.0),
+            (1, "A", 1.0),
+            (2, "A", 2.0), // filter-hidden
+            (3, "A", 3.0), // visible duplicate
+            (4, "B", 4.0), // visible, manually hidden in hidden_rows_user
+            (5, "C", 5.0), // visible
+        ] {
+            sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+            sh.set(r, 1, number(v));
+        }
+        sh.hidden_rows.insert(2);
+        sh.hidden_rows_user.insert(4);
+    }
+    app.apply_dedup((0, 0, 5, 1), true, &[0]);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(1.0));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(2.0), "filter-hidden row 2 untouched");
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("B".into()));
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("C".into()));
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&3), "B's manual hide moved from 4 to 3");
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&4));
+
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("A".into()));
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("B".into()));
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&3), "undo restores hidden_rows_user");
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&4));
+
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("B".into()));
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&3), "redo re-applies hidden_rows_user");
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&4));
+
+    // 2) Subtotal on filtered range (`hidden_rows` or active `Filter`) rejects cleanly in app without mutation!
+    let mut sub_app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = sub_app.wb.sheet_mut(0);
+        for (r, k, v) in [(0u32, "Cat", 0.0), (1, "A", 10.0), (2, "A", 20.0), (3, "B", 30.0)] {
+            sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+            sh.set(r, 1, number(v));
+        }
+        sh.hidden_rows.insert(2);
+    }
+    sub_app.wb.dirty = false;
+    let err = sub_app
+        .subtotal_run_opts(
+            "A1:B4",
+            "A",
+            "B",
+            sheetcore::subtotal::SubFn::Sum,
+            sheetcore::subtotal::SubtotalOpts::default(),
+        )
+        .unwrap_err();
+    assert!(err.contains("筛选"), "err={err}");
+    assert!(sub_app.status.contains("筛选"), "status={}", sub_app.status);
+    assert!(!sub_app.wb.dirty);
+    assert_eq!(sub_app.undo.depth(), (0, 0));
+    assert_eq!(sub_app.wb.sheet(0).value(2, 1), Value::Number(20.0));
+}

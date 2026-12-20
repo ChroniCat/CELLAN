@@ -187,6 +187,26 @@ pub fn try_subtotal_workbook_opts(
         .map(|plan| plan.report)
 }
 
+/// 活动筛选或筛选隐藏行与分类汇总区域冲突时的拒绝提示（与 Excel 一致）。
+pub const FILTER_CONFLICT: &str = "分类汇总区域包含活动筛选或筛选隐藏行，请先取消筛选后再执行";
+
+/// 判断分类汇总目标区域是否与工作表活动筛选条件或筛选/分级隐藏行相交。
+pub fn region_intersects_active_filter(sh: &Sheet, region: (u32, u32, u32, u32)) -> bool {
+    let (r1, c1, r2, c2) = region;
+    if sh.hidden_rows.intersects_range(r1, r2) {
+        return true;
+    }
+    if let Some(f) = &sh.filter
+        && f.has_any_active()
+    {
+        let (fr1, fc1, fr2, fc2) = f.range;
+        if fr1 <= r2 && r1 <= fr2 && fc1 <= c2 && c1 <= fc2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn try_subtotal_workbook_opts_plan(
     wb: &mut Workbook,
     sheet_idx: usize,
@@ -202,6 +222,9 @@ pub(crate) fn try_subtotal_workbook_opts_plan(
     let (r1, c1, mut r2, c2) = region;
     if r2 <= r1 || key_col < c1 || key_col > c2 {
         return Ok(SubtotalPlan::default());
+    }
+    if region_intersects_active_filter(&wb.sheets[sheet_idx], region) {
+        return Err(FILTER_CONFLICT);
     }
     const LAST_ROW: u32 = 1_048_575;
     const OVERFLOW: &str = "分类汇总会将数据或格式移出工作表的最后一行";
@@ -586,10 +609,12 @@ mod tests {
         let mut wb = Workbook::new_blank();
         wb.sheets[0] = sheet_with(&[("A", 4.0), ("B", 9.0), ("B", 3.0)]);
         let sheet = &mut wb.sheets[0];
-        sheet.hidden_rows.insert(2);
         sheet.dv.push(crate::dv::DataValidation { ranges: vec![(0, 1, 1_048_575, 1)], ..Default::default() });
         sheet.set(3, 1, Cell { value: Value::Empty, formula: Some("=1+SUBTOTAL(9,B2:B2)".into()) });
         try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap();
+        // Filter out the moved B/9 row (originally row 2, now row 3) AFTER applying subtotals;
+        // the grand total SUBTOTAL(9, ...) must exclude both the filtered row and nested SUBTOTAL().
+        wb.sheets[0].hidden_rows.insert(3);
         crate::formula::recalc_all(&mut wb);
         assert!(wb.sheets[0].hidden_rows.contains(&3));
         assert_eq!(wb.sheets[0].dv[0].ranges, [(0, 1, 1_048_575, 1)]);
@@ -897,5 +922,57 @@ mod tests {
         assert_eq!(wb.sheets[0].value(5, 0), Value::Number(77.0));
         assert!((wb.sheets[0].rows.size(1) - 42.0).abs() < 1e-3);
         assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=S!A6"));
+    }
+
+    #[test]
+    fn subtotal_rejects_active_autofilter_and_hidden_rows_without_mutating() {
+        use crate::room_tx::{SubtotalIntent, SubtotalPatch};
+        use crate::sort_filter::Filter;
+        use crate::tx::{TxError, TxIntent, WorkbookTx};
+
+        // 1) Active AutoFilter intersecting target range -> rejected cleanly across all paths.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sheet_with(&[("A", 10.0), ("A", 20.0), ("B", 30.0)]);
+        let mut f = Filter::new(0, 0, 3, 1);
+        f.allows.insert(0, ["A".to_string()].into_iter().collect());
+        wb.sheets[0].filter = Some(f);
+        let snap = wb.sheets[0].clone();
+
+        let err = try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap_err();
+        assert_eq!(err, FILTER_CONFLICT);
+        assert_eq!(wb.sheets[0].value(2, 1), snap.value(2, 1));
+        assert_eq!(wb.sheets[0].row_levels, snap.row_levels);
+
+        let intent = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 3, 1),
+            key_col: 0,
+            value_cols: vec![1],
+            func: SubFn::Sum,
+            opts: SubtotalOpts::default(),
+        };
+        assert_eq!(SubtotalPatch::prepare(&wb, &intent).unwrap_err(), FILTER_CONFLICT);
+        assert_eq!(
+            WorkbookTx::execute_with_label(&mut wb, TxIntent::from_subtotal(intent.clone()), None, (0, 0, 0))
+                .unwrap_err(),
+            TxError::WriteBlocked
+        );
+
+        // 2) In-place `hidden_rows` (Advanced Filter / outline) without `Filter` struct -> rejected cleanly!
+        wb.sheets[0].filter = None;
+        wb.sheets[0].hidden_rows.insert(2);
+        let err2 = try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap_err();
+        assert_eq!(err2, FILTER_CONFLICT);
+        assert_eq!(SubtotalPatch::prepare(&wb, &intent).unwrap_err(), FILTER_CONFLICT);
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Number(20.0));
+
+        // 3) Hidden rows OUTSIDE target range (e.g. row 10) + inactive AutoFilter arrows -> ALLOWED!
+        wb.sheets[0].hidden_rows.clear();
+        wb.sheets[0].hidden_rows.insert(10);
+        wb.sheets[0].filter = Some(Filter::new(0, 0, 3, 1)); // arrows only, !has_any_active()
+        let rep = try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum)
+            .expect("inactive filter and non-overlapping hidden_rows must allow subtotal");
+        assert_eq!(rep.groups, 2);
+        assert_eq!(rep.rows, 3);
     }
 }

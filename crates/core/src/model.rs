@@ -3381,6 +3381,7 @@ impl Sheet {
             && self.row_styles == source.row_styles && self.col_styles == source.col_styles
             && self.merges == source.merges && self.arrays == source.arrays && self.spilled == source.spilled
             && self.notes == source.notes && self.threads == source.threads && self.hyperlinks == source.hyperlinks && self.rich == source.rich
+            && self.hidden_rows == source.hidden_rows && self.hidden_rows_user == source.hidden_rows_user
     }
 
     /// CSV writes cells, while a sort also depends on cached values and formats.
@@ -3554,6 +3555,11 @@ impl Sheet {
             for k in old.symmetric_difference(new) {
                 self.set_dynamic_formula_declaration(k.row, k.col, new.contains(k));
             }
+        }
+        if result.layout_dirty && self.hidden_rows_user != result.hidden_rows_user {
+            std::mem::swap(&mut self.hidden_rows_user, &mut result.hidden_rows_user);
+            self.layout_dirty = true;
+            self.bump_display_style_revision();
         }
     }
 

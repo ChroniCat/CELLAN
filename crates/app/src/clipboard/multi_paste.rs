@@ -365,10 +365,63 @@ pub(super) fn build_multi_paste(
     intent.clear_added_merge_interiors = source.clear_added_merge_interiors;
 
     let cuts = target.disjoint_physical_rects();
+    let blank_cell = Cell::default();
 
     // 1. Plan merges before cells (so partial merges & conflicts fail cleanly before any work).
+    // When `skip_blanks && handle_merges`, blank-skipped destination cells must not break or
+    // partially intersect existing destination merges; only non-skipped cells (and active source
+    // merges whose anchors are non-blank) participate in merge planning.
+    let mut active_merge_coords: Vec<(u32, u32)> = Vec::new();
     let (merge_change, final_merges) = if source.handle_merges && policy.writes_merges() {
-        plan_multi_merges(sh, &cuts, target, source.compact_merges, (base_h, base_w))?
+        if source.skip_blanks {
+            let active_compact_merges: Vec<Rect> = source
+                .compact_merges
+                .iter()
+                .copied()
+                .filter(|&(mr1, mc1, _, _)| {
+                    source
+                        .matrix
+                        .get(mr1 as usize)
+                        .and_then(|row| row.get(mc1 as usize))
+                        .is_some_and(|(c, _)| !c.is_blank())
+                })
+                .collect();
+            let mut non_skipped: Vec<(u32, u32)> = Vec::new();
+            target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
+                let is_blank = source
+                    .matrix
+                    .get(src_i as usize)
+                    .and_then(|row| row.get(src_j as usize))
+                    .map_or(true, |(c, _)| c.is_blank());
+                if !is_blank {
+                    non_skipped.push((rr, cc));
+                }
+            });
+            if !active_compact_merges.is_empty() {
+                for (mr1, mc1, mr2, mc2) in
+                    target.map_source_merges(&active_compact_merges, (base_h, base_w))
+                {
+                    for rr in mr1..=mr2 {
+                        for cc in mc1..=mc2 {
+                            non_skipped.push((rr, cc));
+                            active_merge_coords.push((rr, cc));
+                        }
+                    }
+                }
+            }
+            non_skipped.sort_unstable();
+            non_skipped.dedup();
+            let merge_cuts = coords_to_row_bands(&non_skipped);
+            plan_multi_merges(
+                sh,
+                &merge_cuts,
+                target,
+                &active_compact_merges,
+                (base_h, base_w),
+            )?
+        } else {
+            plan_multi_merges(sh, &cuts, target, source.compact_merges, (base_h, base_w))?
+        }
     } else {
         (None, sh.merges.to_vec())
     };
@@ -431,7 +484,6 @@ pub(super) fn build_multi_paste(
 
     let target_sheet_name = sh.name.as_str();
     let mut fill_cache = sheetcore::refs::FillFormulas::default();
-    let blank_cell = Cell::default();
     let mut any_style_changed = false;
     let mut any_rich_changed = false;
     let mut any_cell_written = false;
@@ -831,6 +883,11 @@ pub(super) fn build_multi_paste(
     let touched_col_runs = cols_to_runs(&touched_cols);
 
     // 7. Build exact `AccessRequirements` (content vs format permissions independent).
+    if merges_changed && !active_merge_coords.is_empty() {
+        target_coords.extend(active_merge_coords);
+        target_coords.sort_unstable();
+        target_coords.dedup();
+    }
     let mut req = AccessRequirements::for_sheet(si);
     if policy.op == TransferOpKind::PasteFormats {
         req.format_cell_coords = target_coords;

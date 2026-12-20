@@ -293,6 +293,8 @@ pub struct SheetPasteIntent {
     pub notes: Vec<((u32, u32), Option<crate::notes::Note>)>,
     /// Per-cell threaded comment updates `(coord, after_thread)`.
     pub threads: Vec<((u32, u32), Option<crate::notes::ThreadedComment>)>,
+    /// Per-cell hyperlink updates `(coord, after_link)`.
+    pub hyperlinks: Vec<((u32, u32), Option<crate::hyperlinks::Hyperlink>)>,
     /// Target column width updates `(col, new_width)`.
     pub col_widths: Vec<(u32, f32)>,
 }
@@ -308,19 +310,21 @@ impl SheetPasteIntent {
             dv: None,
             notes: Vec::new(),
             threads: Vec::new(),
+            hyperlinks: Vec::new(),
             col_widths: Vec::new(),
         }
     }
 
     /// Returns `true` when this paste touches only plain cell contents, already-interned styles,
     /// and optionally uniform target rich-text stripping (no merges, CF, DV, notes, threads,
-    /// copied rich runs, dynamic declarations, deferred style values, or column widths).
+    /// hyperlinks, copied rich runs, dynamic declarations, deferred style values, or column widths).
     pub fn is_simple_cell_batch(&self) -> bool {
         if self.merges.is_some()
             || self.cf.is_some()
             || self.dv.is_some()
             || !self.notes.is_empty()
             || !self.threads.is_empty()
+            || !self.hyperlinks.is_empty()
             || !self.col_widths.is_empty()
         {
             return false;
@@ -3324,6 +3328,10 @@ impl WorkbookTx {
                         .iter()
                         .any(|&((r, c), _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
                     || paste
+                        .hyperlinks
+                        .iter()
+                        .any(|&((r, c), _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
+                    || paste
                         .col_widths
                         .iter()
                         .any(|&(col, w)| col >= crate::sync::MAX_COLS || !w.is_finite() || w < 0.0)
@@ -3579,6 +3587,11 @@ impl WorkbookTx {
             }
             return Err(TxError::WriteBlocked);
         }
+        if matches!(intent, SubtotalIntent::Apply { .. })
+            && crate::subtotal::region_intersects_active_filter(sh, region)
+        {
+            return Err(TxError::WriteBlocked);
+        }
         let old_rows = crate::subtotal::find_subtotal_summary_rows(
             sh,
             region.0 + 1,
@@ -3638,7 +3651,13 @@ impl WorkbookTx {
                 let plan = crate::subtotal::try_subtotal_workbook_opts_plan(
                     wb, sheet_idx, *region, *key_col, value_cols, *func, *opts,
                 )
-                .map_err(|_| TxError::Conflict(CellShiftConflict::Overflow))?;
+                .map_err(|e| {
+                    if e == crate::subtotal::FILTER_CONFLICT {
+                        TxError::WriteBlocked
+                    } else {
+                        TxError::Conflict(CellShiftConflict::Overflow)
+                    }
+                })?;
                 if plan.report.groups == 0 {
                     return Err(TxError::NoOp);
                 }
@@ -6036,6 +6055,24 @@ impl WorkbookTx {
             }
             if threads_changed {
                 sh.threads_dirty = true;
+                sh.bump_display_style_revision();
+            }
+            let mut links_changed = false;
+            for ((r, c), link_opt) in intent.hyperlinks {
+                if sh.hyperlinks.get(&(r, c)) != link_opt.as_ref() {
+                    match link_opt {
+                        Some(link) => {
+                            sh.hyperlinks.insert((r, c), link);
+                        }
+                        None => {
+                            sh.hyperlinks.remove(&(r, c));
+                        }
+                    }
+                    links_changed = true;
+                }
+            }
+            if links_changed {
+                sh.hyperlinks_dirty = true;
                 sh.bump_display_style_revision();
             }
         }
