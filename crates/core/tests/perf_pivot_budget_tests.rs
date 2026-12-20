@@ -672,7 +672,7 @@ fn pivot_distinct_field_items_single_pass_equivalence() {
                 distinct_field_item_counts(&sh, Some(&styles), src, col, &group, 100_000);
             let legacy_date = is_date_formatted_col(&sh, &styles, src, col);
 
-            assert_eq!(summary.items, legacy_items, "items mismatch col={col} group={group:?}");
+            assert_eq!(summary.items.as_ref(), legacy_items.as_slice(), "items mismatch col={col} group={group:?}");
             assert_eq!(
                 summary.item_counts, legacy_counts,
                 "counts mismatch col={col} group={group:?}"
@@ -718,10 +718,10 @@ fn capture_and_build_rect_deltas_fast_respects_explicit_style_zero_over_inherite
     let naive = naive_capture_rect(&sh, rect);
 
     // Every populated key in naive must match snap
-    let snap_map: HashMap<(u32, u32), (Cell, u16)> = snap
-        .iter()
-        .map(|(&pos, (c, st))| (pos, (c.clone(), *st)))
-        .collect();
+    let mut snap_map: HashMap<(u32, u32), (Cell, u16)> = HashMap::new();
+    snap.for_each_occupied(|r, c, cell, st| {
+        snap_map.insert((r, c), (cell, st));
+    });
     assert_eq!(snap_map.len(), naive.len());
     for (pos, (nc, nst)) in &naive {
         let (sc, sst) = snap_map.get(pos).expect("missing pos in snap");

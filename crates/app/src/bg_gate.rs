@@ -196,7 +196,7 @@ mod tests {
                 }
             }
         }
-        let allowed: &[(&str, usize)] = &[("csv_import.rs", 4), ("recalc_sched.rs", 1)];
+        let allowed: &[(&str, usize)] = &[("recalc_sched.rs", 1)];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
