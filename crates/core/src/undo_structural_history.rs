@@ -55,6 +55,7 @@ impl Snapshots {
             side.target.source_cells = None;
             side.target.saved_cells = None;
             side.target.shared_lookup = Default::default();
+            side.after_scan = None;
         }
         bytes
     }

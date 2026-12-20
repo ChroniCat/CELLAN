@@ -8723,6 +8723,7 @@ pub struct StructureSnapshot {
     movement: Option<crate::refs::AxisMove>,
     sources: Vec<crate::external::Source>,
     reference_uses: structure_refs::Uses,
+    after_scan: Option<Box<structure_refs::AfterScanHint>>,
     foreign: Vec<ForeignReferences>,
     extra_sheets: Vec<(usize, Sheet)>,
     names: Vec<(String, Option<usize>, String)>,
@@ -8782,7 +8783,8 @@ pub(crate) fn snapshot_axis_permute(wb: &Workbook, sheet: usize, movement: crate
 
 fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift, movement: Option<crate::refs::AxisMove>) -> StructureSnapshot {
     let target = wb.sheets[sheet].clone();
-    let (reference_uses, foreign) = structure_refs::collect_with_foreign(wb, sheet, &shift, movement);
+    let (reference_uses, foreign, after_scan) =
+        structure_refs::collect_with_foreign_and_after_hint(wb, sheet, &shift, movement);
     StructureSnapshot {
         sheet,
         target,
@@ -8791,6 +8793,7 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         movement,
         sources: wb.sources.clone(),
         reference_uses,
+        after_scan,
         foreign,
         extra_sheets: Vec::new(),
         names: wb.names.clone(),
@@ -8930,38 +8933,49 @@ impl StructureSnapshot {
         }
         shift.delete = !shift.delete;
         let movement = self.movement.map(crate::refs::AxisMove::inverse);
+        let foreign: Vec<ForeignReferences> = self.foreign.iter().map(|scope| {
+            let sheet = &wb.sheets[scope.sheet];
+            ForeignReferences {
+                sheet: scope.sheet,
+                identity: sheet.identity,
+                cells: scope
+                    .cells
+                    .iter()
+                    .map(|(key, _, _)| {
+                        let state = sheet.input_state(key.row, key.col);
+                        (
+                            *key,
+                            state.input.map(|c| c.into_owned()).unwrap_or_default(),
+                            state.declared_dynamic,
+                        )
+                    })
+                    .collect(),
+                cf: scope.cf.as_ref().map(|_| sheet.cf.clone()),
+                dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
+                charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
+                sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
+                hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
+            }
+        }).collect();
+        let reference_uses = structure_refs::collect_after_merged(
+            wb,
+            self.sheet,
+            &self.shift,
+            &shift,
+            movement,
+            &foreign,
+            self.after_scan.as_deref(),
+        );
         Self {
             sheet: self.sheet,
             target: wb.sheets[self.sheet].clone(),
             compact: None,
-            reference_uses: structure_refs::collect(wb, self.sheet, &shift, movement),
+            reference_uses,
+            after_scan: None,
             movement,
             sources: wb.sources.clone(),
             shift,
-            foreign: self.foreign.iter().map(|scope| {
-                let sheet = &wb.sheets[scope.sheet];
-                ForeignReferences {
-                    sheet: scope.sheet,
-                    identity: sheet.identity,
-                    cells: scope
-                        .cells
-                        .iter()
-                        .map(|(key, _, _)| {
-                            let state = sheet.input_state(key.row, key.col);
-                            (
-                                *key,
-                                state.input.map(|c| c.into_owned()).unwrap_or_default(),
-                                state.declared_dynamic,
-                            )
-                        })
-                        .collect(),
-                    cf: scope.cf.as_ref().map(|_| sheet.cf.clone()),
-                    dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
-                    charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
-                    sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
-                    hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
-                }
-            }).collect(),
+            foreign,
             extra_sheets: self
                 .extra_sheets
                 .iter()
