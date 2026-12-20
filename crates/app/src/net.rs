@@ -8,7 +8,7 @@ use sheetcore::sync::{AxisStylePatch, AxisStyleSpanPatch, BaselineBook, Cursor, 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -695,6 +695,12 @@ const LIVE_FRAME_CHANNEL_CAP: usize = 2048;
 const LIVE_FRAME_HARD_CAP: usize = 32_768;
 const LIVE_FRAME_HARD_BYTES: usize = 64 * 1024 * 1024;
 const LIVE_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum sustained drain rate (bytes/sec) required once a live peer spills past `soft_cap` (F31).
+/// Catches trickle peers that send 1 tiny frame every 19s to reset `last_write_progress`.
+const LIVE_MIN_DRAIN_BYTES_PER_SEC: usize = 4 * 1024;
+/// Room-wide unique-payload outbound memory budget across all peers (F31).
+/// Shared `Arc` payloads are counted once regardless of how many peers hold a reference.
+const GLOBAL_OUTBOUND_HARD_BYTES: usize = 256 * 1024 * 1024;
 const WRITE_DENY_OP_CHUNK: usize = 2_048;
 const HOST_DISPATCH_BACKPRESSURE_HIGH_BYTES: usize = 32 * 1024 * 1024;
 const HOST_DISPATCH_BACKPRESSURE_LOW_BYTES: usize = 16 * 1024 * 1024;
@@ -711,8 +717,231 @@ fn live_frame_estimated_bytes(frame: &LiveFrame) -> usize {
         LiveFrame::Line(s) => s.len().saturating_add(64),
         LiveFrame::Compact(raw) => raw.len().saturating_add(64),
         LiveFrame::Prepared(p) => p.payload_len().saturating_add(64),
-        LiveFrame::Sort(_) | LiveFrame::Correction(_) => 4_096,
+        LiveFrame::Sort(batch) => batch.estimated_wire_bytes().saturating_add(64),
+        LiveFrame::Correction(corr) => corr.estimated_wire_bytes().saturating_add(64),
         LiveFrame::Flush(_) | LiveFrame::PumpCursors | LiveFrame::PumpUpdate => 64,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OutboundPayloadKey {
+    Prepared(usize),
+    Sort(usize),
+    Correction(usize),
+}
+
+#[inline]
+fn live_frame_payload_key(frame: &LiveFrame) -> Option<OutboundPayloadKey> {
+    match frame {
+        LiveFrame::Prepared(p) => Some(OutboundPayloadKey::Prepared(Arc::as_ptr(p) as usize)),
+        LiveFrame::Sort(b) => Some(OutboundPayloadKey::Sort(Arc::as_ptr(b) as usize)),
+        LiveFrame::Correction(c) => Some(OutboundPayloadKey::Correction(Arc::as_ptr(c) as usize)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct GlobalOutboundLedger {
+    /// Active shared `Arc` payloads across all peer queues: key -> (refcount, unique_bytes).
+    shared: HashMap<OutboundPayloadKey, (usize, usize)>,
+    /// Unique outbound bytes across all peers (shared `Arc` counted once + owned frames).
+    total_unique_bytes: usize,
+}
+
+#[derive(Clone)]
+struct EvictablePeer {
+    queue: PeerLiveQueue,
+    overflowed: Arc<AtomicBool>,
+    peer_stream: Option<std::sync::Weak<TcpStream>>,
+    cursor_mailbox: net_cursor::PeerCursorMailbox,
+    low_prio_update: LowPrioUpdateQueue,
+}
+
+impl EvictablePeer {
+    fn from_sender(sender: &LiveSender) -> Self {
+        Self {
+            queue: sender.queue.clone(),
+            overflowed: sender.overflowed.clone(),
+            peer_stream: sender.peer_stream.as_ref().map(Arc::downgrade),
+            cursor_mailbox: sender.cursor_mailbox.clone(),
+            low_prio_update: sender.low_prio_update.clone(),
+        }
+    }
+
+    fn force_overflow_disconnect(&self) {
+        if !self.overflowed.swap(true, Ordering::AcqRel) {
+            self.queue.abort();
+            if let Some(stream) = self.peer_stream.as_ref().and_then(|w| w.upgrade()) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            self.cursor_mailbox.close();
+            let (lock, cvar) = &*self.low_prio_update;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            g.0.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Room-wide outbound memory ledger accounting by unique payload bytes (F31).
+///
+/// Lock order: `PeerLiveQueue.state` -> `GlobalOutboundBudget.ledger` (leaf lock).
+/// `GlobalOutboundBudget.peers` is an independent leaf lock never acquired under `state`/`ledger`.
+#[derive(Clone)]
+struct GlobalOutboundBudget {
+    hard_bytes: usize,
+    ledger: Arc<Mutex<GlobalOutboundLedger>>,
+    total_bytes: Arc<AtomicUsize>,
+    peers: Arc<Mutex<Vec<(u64, EvictablePeer)>>>,
+    next_peer_id: Arc<AtomicU64>,
+}
+
+struct GlobalPeerGuard {
+    budget: GlobalOutboundBudget,
+    peer_id: u64,
+}
+
+impl Drop for GlobalPeerGuard {
+    fn drop(&mut self) {
+        self.budget.unregister_peer(self.peer_id);
+    }
+}
+
+impl GlobalOutboundBudget {
+    fn new(hard_bytes: usize) -> Self {
+        Self {
+            hard_bytes: hard_bytes.max(1024),
+            ledger: Arc::new(Mutex::new(GlobalOutboundLedger::default())),
+            total_bytes: Arc::new(AtomicUsize::new(0)),
+            peers: Arc::new(Mutex::new(Vec::new())),
+            next_peer_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    #[inline]
+    fn total_unique_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    fn record_enqueue(&self, key: Option<OutboundPayloadKey>, bytes: usize) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => {
+                let is_first = {
+                    let entry = g.shared.entry(k).or_insert((0, bytes));
+                    let first = entry.0 == 0;
+                    if first {
+                        entry.1 = bytes;
+                    }
+                    entry.0 = entry.0.saturating_add(1);
+                    first
+                };
+                if is_first {
+                    g.total_unique_bytes = g.total_unique_bytes.saturating_add(bytes);
+                }
+            }
+            None => {
+                g.total_unique_bytes = g.total_unique_bytes.saturating_add(bytes);
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn record_release(&self, key: Option<OutboundPayloadKey>, bytes: usize) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => {
+                if let Some((refs, stored_bytes)) = g.shared.get_mut(&k) {
+                    if *refs <= 1 {
+                        let b = *stored_bytes;
+                        g.shared.remove(&k);
+                        g.total_unique_bytes = g.total_unique_bytes.saturating_sub(b);
+                    } else {
+                        *refs -= 1;
+                    }
+                }
+            }
+            None => {
+                g.total_unique_bytes = g.total_unique_bytes.saturating_sub(bytes);
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn record_release_batch(
+        &self,
+        items: impl IntoIterator<Item = (Option<OutboundPayloadKey>, usize)>,
+    ) {
+        let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, bytes) in items {
+            match key {
+                Some(k) => {
+                    if let Some((refs, stored_bytes)) = g.shared.get_mut(&k) {
+                        if *refs <= 1 {
+                            let b = *stored_bytes;
+                            g.shared.remove(&k);
+                            g.total_unique_bytes = g.total_unique_bytes.saturating_sub(b);
+                        } else {
+                            *refs -= 1;
+                        }
+                    }
+                }
+                None => {
+                    g.total_unique_bytes = g.total_unique_bytes.saturating_sub(bytes);
+                }
+            }
+        }
+        self.total_bytes
+            .store(g.total_unique_bytes, Ordering::Release);
+    }
+
+    fn register_peer(&self, sender: &LiveSender) -> GlobalPeerGuard {
+        let id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+        let entry = EvictablePeer::from_sender(sender);
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.retain(|(_, p)| !p.queue.is_closed());
+        peers.push((id, entry));
+        GlobalPeerGuard {
+            budget: self.clone(),
+            peer_id: id,
+        }
+    }
+
+    fn unregister_peer(&self, peer_id: u64) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.retain(|(id, _)| *id != peer_id);
+    }
+
+    fn evict_slowest_until_under_budget(&self) {
+        if self.total_unique_bytes() <= self.hard_bytes {
+            return;
+        }
+        let mut candidates: Vec<EvictablePeer> = {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers.retain(|(_, p)| !p.queue.is_closed());
+            peers.iter().map(|(_, p)| p.clone()).collect()
+        };
+        while self.total_unique_bytes() > self.hard_bytes {
+            let mut victim_idx: Option<usize> = None;
+            let mut best_score: Option<(usize, Duration, Duration)> = None;
+            for (idx, peer) in candidates.iter().enumerate() {
+                let Some(score) = peer.queue.eviction_score() else {
+                    continue;
+                };
+                if best_score.map_or(true, |best| score > best) {
+                    best_score = Some(score);
+                    victim_idx = Some(idx);
+                }
+            }
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let victim = candidates.swap_remove(idx);
+            victim.force_overflow_disconnect();
+        }
     }
 }
 
@@ -722,18 +951,49 @@ struct PeerLiveQueueInner {
     /// Causal data frames (`Watermark`, `Flush`, `SortCommitted`, `WriteDeny`, cells/styles)
     /// ALWAYS stay in `queue`.
     priority: std::collections::VecDeque<(LiveFrame, usize)>,
-    queue: std::collections::VecDeque<(LiveFrame, usize)>,
+    queue: std::collections::VecDeque<(LiveFrame, usize, std::time::Instant)>,
     queued_bytes: usize,
     closed: bool,
     in_intro: bool,
+    intro_finished_at: std::time::Instant,
     last_write_progress: std::time::Instant,
+    drain_window_start: std::time::Instant,
+    drain_window_bytes: usize,
     cursor_wake_pending: bool,
     update_wake_pending: bool,
+    budget: Option<GlobalOutboundBudget>,
+}
+
+impl PeerLiveQueueInner {
+    fn release_all_budget_entries(&self) {
+        if let Some(budget) = &self.budget {
+            if !self.priority.is_empty() || !self.queue.is_empty() {
+                budget.record_release_batch(
+                    self.priority
+                        .iter()
+                        .map(|(f, est)| (live_frame_payload_key(f), *est))
+                        .chain(
+                            self.queue
+                                .iter()
+                                .map(|(f, est, _)| (live_frame_payload_key(f), *est)),
+                        ),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PeerLiveQueueInner {
+    fn drop(&mut self) {
+        self.release_all_budget_entries();
+    }
 }
 
 #[derive(Clone)]
 struct PeerLiveQueue {
     state: Arc<(Mutex<PeerLiveQueueInner>, std::sync::Condvar)>,
+    closed_flag: Arc<AtomicBool>,
+    budget: Option<GlobalOutboundBudget>,
     soft_cap: usize,
     hard_cap: usize,
     hard_bytes: usize,
@@ -753,8 +1013,20 @@ impl PeerLiveQueue {
         stall_timeout: Duration,
         in_intro: bool,
     ) -> Self {
+        Self::new_with_budget(soft_cap, hard_cap, hard_bytes, stall_timeout, in_intro, None)
+    }
+
+    fn new_with_budget(
+        soft_cap: usize,
+        hard_cap: usize,
+        hard_bytes: usize,
+        stall_timeout: Duration,
+        in_intro: bool,
+        budget: Option<GlobalOutboundBudget>,
+    ) -> Self {
         let soft_cap = soft_cap.max(1);
         let hard_cap = hard_cap.max(soft_cap);
+        let now = std::time::Instant::now();
         Self {
             state: Arc::new((
                 Mutex::new(PeerLiveQueueInner {
@@ -763,12 +1035,18 @@ impl PeerLiveQueue {
                     queued_bytes: 0,
                     closed: false,
                     in_intro,
-                    last_write_progress: std::time::Instant::now(),
+                    intro_finished_at: now,
+                    last_write_progress: now,
+                    drain_window_start: now,
+                    drain_window_bytes: 0,
                     cursor_wake_pending: false,
                     update_wake_pending: false,
+                    budget: budget.clone(),
                 }),
                 std::sync::Condvar::new(),
             )),
+            closed_flag: Arc::new(AtomicBool::new(false)),
+            budget,
             soft_cap,
             hard_cap,
             hard_bytes: hard_bytes.max(1024),
@@ -776,25 +1054,83 @@ impl PeerLiveQueue {
         }
     }
 
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn min_drain_bytes_for(&self, elapsed: Duration) -> usize {
+        if self.stall_timeout.is_zero() || elapsed.is_zero() {
+            return 0;
+        }
+        let ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let required = (ms.saturating_mul(LIVE_MIN_DRAIN_BYTES_PER_SEC as u64) / 1000) as usize;
+        required.max(1)
+    }
+
+    fn eviction_score(&self) -> Option<(usize, Duration, Duration)> {
+        let (lock, _) = &*self.state;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.queued_bytes == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let oldest_age = g
+            .queue
+            .front()
+            .map(|(_, _, enq)| now.saturating_duration_since((*enq).max(g.intro_finished_at)))
+            .unwrap_or_default();
+        let idle_write = now.saturating_duration_since(g.last_write_progress);
+        Some((g.queued_bytes, oldest_age, idle_write))
+    }
+
     fn try_push(&self, frame: LiveFrame) -> Result<(), PeerPushError> {
         let est = live_frame_estimated_bytes(&frame);
+        let payload_key = live_frame_payload_key(&frame);
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
             return Err(PeerPushError::Closed);
         }
         let total_len = g.priority.len().saturating_add(g.queue.len());
-        if total_len >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
+        let allow_single_large_sort =
+            g.queued_bytes == 0 && matches!(frame, LiveFrame::Sort(_) | LiveFrame::Correction(_));
+        if total_len >= self.hard_cap
+            || (!allow_single_large_sort && g.queued_bytes.saturating_add(est) > self.hard_bytes)
+        {
             return Err(PeerPushError::Overflow);
         }
+        let now = std::time::Instant::now();
         if g.queue.len() >= self.soft_cap && !g.in_intro {
-            let stalled = g.last_write_progress.elapsed() >= self.stall_timeout;
-            if stalled {
+            let no_progress =
+                now.saturating_duration_since(g.last_write_progress) >= self.stall_timeout;
+            let oldest_age = g
+                .queue
+                .front()
+                .map(|(_, _, enq)| now.saturating_duration_since((*enq).max(g.intro_finished_at)))
+                .unwrap_or_default();
+            let head_too_old = oldest_age >= self.stall_timeout.saturating_mul(2);
+            let window_elapsed = now.saturating_duration_since(g.drain_window_start);
+            let low_drain_rate = window_elapsed >= self.stall_timeout
+                && g.drain_window_bytes < self.min_drain_bytes_for(window_elapsed);
+            if no_progress || head_too_old || low_drain_rate {
                 return Err(PeerPushError::Overflow);
             }
         }
+        if g.queue.is_empty() {
+            g.last_write_progress = now;
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        } else if g.queue.len() + 1 == self.soft_cap {
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(payload_key, est);
+        }
         g.queued_bytes = g.queued_bytes.saturating_add(est);
-        g.queue.push_back((frame, est));
+        g.queue.push_back((frame, est, now));
         cvar.notify_one();
         Ok(())
     }
@@ -803,6 +1139,7 @@ impl PeerLiveQueue {
     /// peer's priority lane so it preempts backlogged bulk frames without waiting behind them (F05).
     fn try_push_priority(&self, frame: LiveFrame) -> Result<(), PeerPushError> {
         let est = live_frame_estimated_bytes(&frame);
+        let payload_key = live_frame_payload_key(&frame);
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
@@ -811,6 +1148,9 @@ impl PeerLiveQueue {
         let total_len = g.priority.len().saturating_add(g.queue.len());
         if total_len >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
             return Err(PeerPushError::Overflow);
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(payload_key, est);
         }
         g.queued_bytes = g.queued_bytes.saturating_add(est);
         g.priority.push_back((frame, est));
@@ -844,8 +1184,12 @@ impl PeerLiveQueue {
         } else {
             LiveFrame::PumpUpdate
         };
+        if let Some(budget) = &g.budget {
+            budget.record_enqueue(None, 64);
+        }
+        let now = std::time::Instant::now();
         g.queued_bytes = g.queued_bytes.saturating_add(64);
-        g.queue.push_back((frame, 64));
+        g.queue.push_back((frame, 64, now));
         cvar.notify_one();
         true
     }
@@ -859,8 +1203,15 @@ impl PeerLiveQueue {
         let (frame, est) = g
             .priority
             .pop_front()
-            .or_else(|| g.queue.pop_front())?;
+            .or_else(|| g.queue.pop_front().map(|(f, e, _)| (f, e)))?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
+        if g.queue.len() < self.soft_cap {
+            g.drain_window_start = std::time::Instant::now();
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_release(live_frame_payload_key(&frame), est);
+        }
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
             LiveFrame::PumpUpdate => g.update_wake_pending = false,
@@ -875,8 +1226,15 @@ impl PeerLiveQueue {
         let (frame, est) = g
             .priority
             .pop_front()
-            .or_else(|| g.queue.pop_front())?;
+            .or_else(|| g.queue.pop_front().map(|(f, e, _)| (f, e)))?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
+        if g.queue.len() < self.soft_cap {
+            g.drain_window_start = std::time::Instant::now();
+            g.drain_window_bytes = 0;
+        }
+        if let Some(budget) = &g.budget {
+            budget.record_release(live_frame_payload_key(&frame), est);
+        }
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
             LiveFrame::PumpUpdate => g.update_wake_pending = false,
@@ -885,23 +1243,42 @@ impl PeerLiveQueue {
         Some(frame)
     }
 
-    fn note_write_progress(&self) {
+    fn note_write_progress_bytes(&self, bytes: usize) {
         let (lock, _) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).last_write_progress =
-            std::time::Instant::now();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        g.last_write_progress = now;
+        if !g.in_intro && g.queue.len() >= self.soft_cap {
+            g.drain_window_bytes = g.drain_window_bytes.saturating_add(bytes);
+            let elapsed = now.saturating_duration_since(g.drain_window_start);
+            if elapsed >= self.stall_timeout
+                && g.drain_window_bytes >= self.min_drain_bytes_for(elapsed)
+            {
+                g.drain_window_start = now;
+                g.drain_window_bytes = 0;
+            }
+        } else {
+            g.drain_window_start = now;
+            g.drain_window_bytes = 0;
+        }
     }
 
     fn finish_intro(&self) {
         let (lock, _) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
         g.in_intro = false;
-        g.last_write_progress = std::time::Instant::now();
+        g.intro_finished_at = now;
+        g.last_write_progress = now;
+        g.drain_window_start = now;
+        g.drain_window_bytes = 0;
     }
 
     fn close_graceful(&self) {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
         cvar.notify_all();
     }
 
@@ -909,6 +1286,8 @@ impl PeerLiveQueue {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
+        g.release_all_budget_entries();
         g.priority.clear();
         g.queue.clear();
         g.queued_bytes = 0;
@@ -1007,22 +1386,36 @@ impl LiveSender {
         self.handle_push_result(self.queue.try_push_priority(frame))
     }
 
+    fn force_overflow_disconnect(&self) {
+        if !self.overflowed.swap(true, Ordering::AcqRel) {
+            self.queue.abort();
+            if let Some(stream) = &self.peer_stream {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            self.cursor_mailbox.close();
+            let (lock, cvar) = &*self.low_prio_update;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            g.0.clear();
+            cvar.notify_all();
+        }
+    }
+
     fn handle_push_result(&self, res: Result<(), PeerPushError>) -> Result<(), ()> {
         match res {
-            Ok(()) => Ok(()),
-            Err(PeerPushError::Overflow) => {
-                if !self.overflowed.swap(true, Ordering::AcqRel) {
-                    self.queue.abort();
-                    if let Some(stream) = &self.peer_stream {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(()) => {
+                if let Some(budget) = &self.queue.budget {
+                    if budget.total_unique_bytes() > budget.hard_bytes {
+                        budget.evict_slowest_until_under_budget();
+                        if self.overflowed.load(Ordering::Acquire) {
+                            return Err(());
+                        }
                     }
-                    self.cursor_mailbox.close();
-                    let (lock, cvar) = &*self.low_prio_update;
-                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    g.1 = true;
-                    g.0.clear();
-                    cvar.notify_all();
                 }
+                Ok(())
+            }
+            Err(PeerPushError::Overflow) => {
+                self.force_overflow_disconnect();
                 Err(())
             }
             Err(PeerPushError::Closed) => Err(()),
@@ -1624,19 +2017,8 @@ fn cmd_estimated_bytes(cmd: &Cmd) -> usize {
                 patch_json.len().saturating_add(128)
             }
             RoomChange::HostPivotSync { .. } => 16_384,
-            RoomChange::Sort(batch) => batch
-                .ops
-                .len()
-                .saturating_mul(128)
-                .saturating_add(batch.styles.len().saturating_mul(16))
-                .saturating_add(256),
-            RoomChange::Correction(corr) => corr
-                .batch
-                .ops
-                .len()
-                .saturating_mul(128)
-                .saturating_add(corr.batch.styles.len().saturating_mul(16))
-                .saturating_add(256),
+            RoomChange::Sort(batch) => batch.estimated_wire_bytes().saturating_add(64),
+            RoomChange::Correction(corr) => corr.estimated_wire_bytes().saturating_add(64),
             RoomChange::AxisStyleSpans { patch, .. } => patch
                 .total_indices()
                 .min(65_536)
@@ -1704,6 +2086,13 @@ pub(crate) struct SortCorrection {
 }
 
 impl SortCorrection {
+    pub(crate) fn estimated_wire_bytes(&self) -> usize {
+        self.batch
+            .estimated_wire_bytes()
+            .saturating_add(self.edits.len().saturating_mul(64))
+            .saturating_add(256)
+    }
+
     fn capture(
         batch: Arc<SortBatch>,
         baseline: &SharedBaseline,
@@ -12831,6 +13220,7 @@ fn host_initialized(
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let host_dispatch = net_cursor::HostDispatchQueue::<Cmd>::new();
     let host_dispatch_for_self = host_dispatch.clone();
+    let global_outbound_budget = GlobalOutboundBudget::new(GLOBAL_OUTBOUND_HARD_BYTES);
     let host_snapshot_cache = net_snapshot_cache::HostSnapshotCache::new();
     let host_snapshot_cache_for_self = host_snapshot_cache.clone();
     let host_relay_queue = UpdateRelayQueue::new();
@@ -13130,6 +13520,7 @@ fn host_initialized(
         let before_sort_commit = before_sort_commit.clone();
         let cmd = cmd_tx.clone();
         let host_dispatch_outer = host_dispatch.clone();
+        let global_outbound_budget_outer = global_outbound_budget.clone();
         let snapshot_cache_outer = host_snapshot_cache.clone();
         let relay_queue_outer = host_relay_queue.clone();
         #[cfg(test)]
@@ -13229,6 +13620,7 @@ fn host_initialized(
                 let before_sort_commit = before_sort_commit.clone();
                 let cmd = cmd.clone();
                 let host_dispatch = host_dispatch_outer.clone();
+                let global_outbound_budget = global_outbound_budget_outer.clone();
                 let snapshot_cache = snapshot_cache_outer.clone();
                 let relay_queue = relay_queue_outer.clone();
                 #[cfg(test)]
@@ -13294,12 +13686,13 @@ fn host_initialized(
                     let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
                     let output = Arc::new(Mutex::new(HostOutput::new(write_half, sess.fork_sender())));
                     let reader = BufReader::with_capacity(64 * 1024, &*stream);
-                    let live_queue = PeerLiveQueue::new(
+                    let live_queue = PeerLiveQueue::new_with_budget(
                         LIVE_FRAME_CHANNEL_CAP,
                         LIVE_FRAME_HARD_CAP,
                         LIVE_FRAME_HARD_BYTES,
                         LIVE_WRITE_STALL_TIMEOUT,
                         true,
+                        Some(global_outbound_budget.clone()),
                     );
                     let _live_queue_guard = PeerLiveQueueCloseGuard(live_queue.clone());
                     let rx_queue = live_queue.clone();
@@ -13309,6 +13702,7 @@ fn host_initialized(
                         peer_compact_flag.clone(),
                         Some(Arc::clone(&stream)),
                     );
+                    let _global_budget_peer = global_outbound_budget.register_peer(&tx);
                     let (ack_tx, ack_rx) = channel::<(u64,SortResponse)>();
                     let can_sort = Arc::new(AtomicBool::new(false));
                     let write_sort = can_sort.clone();
@@ -13357,6 +13751,11 @@ fn host_initialized(
                         while let Some(item) = pending_intro.take() {
                             let next = intro_rx.try_recv().ok();
                             let flush_now = next.is_none();
+                            let intro_bytes = match &item {
+                                IntroFrame::Line(s) => s.len().saturating_add(64),
+                                IntroFrame::Prepared(p) => p.payload_len().saturating_add(64),
+                                IntroFrame::Compact(raw) => raw.len().saturating_add(64),
+                            };
                             let ok = match item {
                                 IntroFrame::Line(s) => send_line_opt(s, flush_now),
                                 IntroFrame::Prepared(prepared) => {
@@ -13372,7 +13771,7 @@ fn host_initialized(
                                 intro_ok = false;
                                 break;
                             }
-                            rx_queue.note_write_progress();
+                            rx_queue.note_write_progress_bytes(intro_bytes);
                             pending_intro = next.or_else(|| intro_rx.recv().ok());
                         }
                         rx_queue.finish_intro();
@@ -13387,12 +13786,13 @@ fn host_initialized(
                         let mut cursor_batch: Vec<Arc<sheetcore::wire::PreparedPayload>> = Vec::new();
                         let drain_cursors = |batch: &mut Vec<Arc<sheetcore::wire::PreparedPayload>>,
                                              flush_end: bool|
-                         -> bool {
+                         -> Option<usize> {
                             batch.clear();
                             writer_cursor_mailbox.drain(batch);
                             if batch.is_empty() {
-                                return true;
+                                return Some(0);
                             }
+                            let mut total_bytes = 0usize;
                             let last_idx = batch.len() - 1;
                             let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                             for (idx, payload) in batch.iter().enumerate() {
@@ -13400,10 +13800,11 @@ fn host_initialized(
                                     .write_prepared_opt(payload, flush_end && idx == last_idx)
                                     .is_err()
                                 {
-                                    return false;
+                                    return None;
                                 }
+                                total_bytes = total_bytes.saturating_add(payload.payload_len());
                             }
-                            true
+                            Some(total_bytes)
                         };
 
                         if intro_ok {
@@ -13416,6 +13817,12 @@ fn host_initialized(
                                     let flush_now = peek.is_none()
                                         && writer_cursor_mailbox.is_empty()
                                         && low_prio_q.0.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
+                                    let frame_bytes = match &frame {
+                                        LiveFrame::Flush(_)
+                                        | LiveFrame::PumpCursors
+                                        | LiveFrame::PumpUpdate => 0,
+                                        other => live_frame_estimated_bytes(other),
+                                    };
                                     let ok = match frame {
                                         LiveFrame::Line(line) => send_line_opt(line, flush_now),
                                         LiveFrame::Compact(raw) => {
@@ -13550,7 +13957,7 @@ fn host_initialized(
                                                     .unwrap_or_else(|e| e.into_inner())
                                                     .0
                                                     .is_empty();
-                                            drain_cursors(&mut cursor_batch, flush_cursors)
+                                            drain_cursors(&mut cursor_batch, flush_cursors).is_some()
                                         }
                                         LiveFrame::PumpUpdate => true,
                                     };
@@ -13558,7 +13965,7 @@ fn host_initialized(
                                         batch_ok = false;
                                         break;
                                     }
-                                    rx_queue.note_write_progress();
+                                    rx_queue.note_write_progress_bytes(frame_bytes);
                                     cur = peek;
                                 }
                                 if !batch_ok {
@@ -13571,10 +13978,12 @@ fn host_initialized(
                                         .unwrap_or_else(|e| e.into_inner())
                                         .0
                                         .is_empty();
-                                    if !drain_cursors(&mut cursor_batch, flush_cursors) {
+                                    let Some(cursor_bytes) =
+                                        drain_cursors(&mut cursor_batch, flush_cursors)
+                                    else {
                                         break;
-                                    }
-                                    rx_queue.note_write_progress();
+                                    };
+                                    rx_queue.note_write_progress_bytes(cursor_bytes);
                                 }
                                 // 高优通道已排空：穿插发送低优 P2P 更新分片，每发 1 片立即检查是否有新实时协作帧到达
                                 let mut slice_ok = true;
@@ -13597,6 +14006,7 @@ fn host_initialized(
                                         let _ = write_out.lock().unwrap_or_else(|e| e.into_inner()).writer.flush();
                                         break;
                                     };
+                                    let slice_bytes = slice.payload_len();
                                     let ok = {
                                         let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                                         out.write_prepared_opt(&slice, queue_empty).is_ok()
@@ -13605,7 +14015,7 @@ fn host_initialized(
                                         slice_ok = false;
                                         break;
                                     }
-                                    rx_queue.note_write_progress();
+                                    rx_queue.note_write_progress_bytes(slice_bytes);
                                     if queue_empty {
                                         break;
                                     }
@@ -26917,5 +27327,181 @@ mod perf_regression_tests {
                 ack_ts: 0,
             }),
         )));
+    }
+
+    #[test]
+    fn f31_global_outbound_budget_counts_shared_arc_once_and_evicts_slowest_peer() {
+        // 1. 20 healthy peers sharing the same Arc<PreparedPayload> count its bytes ONCE,
+        //    never multiplying by peer count and never falsely evicting healthy peers.
+        let shared = sheetcore::wire::prepare_payload(&"x".repeat(12 * 1024), false);
+        let expected_once = shared.payload_len() + 64;
+        let budget = GlobalOutboundBudget::new(expected_once + 4096);
+        let mut peers = Vec::new();
+        let mut guards = Vec::new();
+        for _ in 0..20 {
+            let q = PeerLiveQueue::new_with_budget(
+                4,
+                32,
+                1024 * 1024,
+                Duration::from_secs(10),
+                false,
+                Some(budget.clone()),
+            );
+            let (sender, _lp) = LiveSender::new(q, Arc::new(AtomicBool::new(true)));
+            guards.push(budget.register_peer(&sender));
+            assert!(sender.send_prepared(Arc::clone(&shared)).is_ok());
+            peers.push(sender);
+        }
+        assert_eq!(
+            budget.total_unique_bytes(),
+            expected_once,
+            "shared Arc<PreparedPayload> across 20 peers must be accounted ONCE"
+        );
+        assert!(
+            peers.iter().all(|p| !p.overflowed.load(Ordering::Acquire)),
+            "no healthy peer may be evicted when unique bytes stay within budget"
+        );
+        // Draining 19 peers keeps the unique bytes until the last peer drains it.
+        for p in &peers[..19] {
+            assert!(p.queue.try_recv().is_some());
+        }
+        assert_eq!(budget.total_unique_bytes(), expected_once);
+        assert!(peers[19].queue.try_recv().is_some());
+        assert_eq!(budget.total_unique_bytes(), 0);
+        drop(guards);
+        drop(peers);
+
+        // 2. When distinct stalled windows exceed the global budget, evict ONLY the
+        //    most-backlogged / oldest peer while keeping the fast peer alive.
+        let p_slow_1 = sheetcore::wire::prepare_payload(&"A".repeat(10 * 1024), false);
+        let p_slow_2 = sheetcore::wire::prepare_payload(&"B".repeat(10 * 1024), false);
+        let p_fast = sheetcore::wire::prepare_payload(&"C".repeat(10 * 1024), false);
+        let unit = p_slow_1.payload_len() + 64;
+        let budget2 = GlobalOutboundBudget::new(unit * 2 + 512);
+
+        let q_slow = PeerLiveQueue::new_with_budget(
+            4,
+            32,
+            1024 * 1024,
+            Duration::from_secs(10),
+            false,
+            Some(budget2.clone()),
+        );
+        let (slow_peer, _lp1) = LiveSender::new(q_slow, Arc::new(AtomicBool::new(true)));
+        let _g_slow = budget2.register_peer(&slow_peer);
+
+        let q_fast = PeerLiveQueue::new_with_budget(
+            4,
+            32,
+            1024 * 1024,
+            Duration::from_secs(10),
+            false,
+            Some(budget2.clone()),
+        );
+        let (fast_peer, _lp2) = LiveSender::new(q_fast, Arc::new(AtomicBool::new(true)));
+        let _g_fast = budget2.register_peer(&fast_peer);
+
+        assert!(slow_peer.send_prepared(p_slow_1).is_ok());
+        assert!(slow_peer.send_prepared(p_slow_2).is_ok());
+        std::thread::sleep(Duration::from_millis(15));
+        // Pushing to fast_peer trips the 2-unit global budget; slow_peer (2 units, older)
+        // must be evicted while fast_peer (1 unit, newer) succeeds and stays connected.
+        assert!(
+            fast_peer.send_prepared(p_fast).is_ok(),
+            "healthy fast peer must survive global budget eviction of slow peer"
+        );
+        assert!(
+            slow_peer.overflowed.load(Ordering::Acquire) && slow_peer.queue.is_closed(),
+            "slowest / most-backlogged peer must be evicted first"
+        );
+        assert!(
+            !fast_peer.overflowed.load(Ordering::Acquire) && !fast_peer.queue.is_closed(),
+            "fast peer must remain open"
+        );
+        assert!(budget2.total_unique_bytes() <= budget2.hard_bytes);
+        // Dropping remaining queue without explicit abort must still release all ledger bytes.
+        drop(_g_fast);
+        drop(fast_peer);
+        assert_eq!(budget2.total_unique_bytes(), 0);
+    }
+
+    #[test]
+    fn f31_trickle_stall_caught_by_oldest_frame_age_and_sort_size_is_actual() {
+        // 1. SortBatch / LiveFrame::Sort uses actual payload size (not hardcoded 4,096 B)
+        //    and does NOT materialize lazy SortStyles.
+        let mut ops = Vec::with_capacity(200);
+        let mut styles = crate::net_sort::SortStyles::new();
+        let mut s = sheetcore::style::CellStyle::default();
+        s.bold = true;
+        let pidx = styles.intern_style(s);
+        for row in 0..200u32 {
+            ops.push(Arc::new(Op {
+                sheet: 0,
+                row,
+                col: 0,
+                value: ValueWire::Text("payload-cell-value-0123456789".into()),
+                formula: Some("=SUM(B1:B10)".into()),
+                ts: row as u64 + 1,
+                site: 1,
+            }));
+            styles.push_indexed(row, 0, pidx);
+        }
+        let plan = sheetcore::sync::SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: "Sheet1".into(),
+            region: (0, 0, 199, 0),
+            horizontal: false,
+            order: (0..200u32).rev().collect(),
+            first_ts: 1,
+            site: 1,
+            digest: [0u8; 32],
+        };
+        let batch = Arc::new(SortBatch::new(plan, ops, styles));
+        let est = live_frame_estimated_bytes(&LiveFrame::Sort(Arc::clone(&batch)));
+        assert!(
+            est > 20_000,
+            "SortBatch estimate must reflect real op+style payload size, got {est}"
+        );
+        assert!(
+            !batch.styles.is_materialized(),
+            "estimated_wire_bytes must not materialize lazy SortStyles"
+        );
+
+        // 2. Trickle peer resetting last_write_progress with tiny bytes (< 4 KiB/s) is caught.
+        let q_trickle = PeerLiveQueue::new(2, 32, 1024 * 1024, Duration::from_millis(25), false);
+        for i in 0..4 {
+            assert!(q_trickle.try_push(LiveFrame::Line(format!("t{i}"))).is_ok());
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        // Reset last_write_progress with only 16 bytes (well below 4 KiB/s).
+        q_trickle.note_write_progress_bytes(16);
+        std::thread::sleep(Duration::from_millis(18));
+        // last_write_progress elapsed (~18 ms) < 25 ms, yet 30 ms window had only 16 B.
+        assert!(
+            matches!(
+                q_trickle.try_push(LiveFrame::Line("t-over".into())),
+                Err(PeerPushError::Overflow)
+            ),
+            "trickle peer below min drain rate must be rejected even when last_write_progress resets"
+        );
+
+        // 3. Peer whose head bulk frame never drains past 2 * stall_timeout is caught
+        //    even if non-bulk writes keep last_write_progress and byte rate high.
+        let q_head = PeerLiveQueue::new(2, 32, 1024 * 1024, Duration::from_millis(20), false);
+        for i in 0..4 {
+            assert!(q_head.try_push(LiveFrame::Line(format!("h{i}"))).is_ok());
+        }
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(10));
+            q_head.note_write_progress_bytes(16 * 1024);
+        }
+        assert!(
+            matches!(
+                q_head.try_push(LiveFrame::Line("h-over".into())),
+                Err(PeerPushError::Overflow)
+            ),
+            "stuck head frame older than 2*stall_timeout must overflow"
+        );
     }
 }
