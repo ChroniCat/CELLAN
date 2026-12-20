@@ -83,6 +83,74 @@ fn sheet_filter_is_active(sh: &sheetcore::Sheet, f: &sheetcore::sort_filter::Fil
             && sh.hidden_rows.intersects_range(f.range.0 + 1, f.range.2))
 }
 
+fn sheet_has_active_filter(sh: &sheetcore::Sheet) -> bool {
+    !sh.hidden_rows.is_empty() || sh.filters().any(|f| f.has_any_active())
+}
+
+fn col_has_non_blank(sh: &sheetcore::Sheet, r1: u32, r2: u32, col: u32) -> bool {
+    r1 <= r2 && sh.iter_rect_views((r1, col, r2, col)).any(|(_, v)| !v.is_blank())
+}
+
+/// Find the closest active filter strictly above `r` covering `col` whose data rows
+/// contain at least one non-blank cell, returning `(data_top, data_bot)` with `data_bot < r`.
+fn active_filter_data_range_above(
+    sh: &sheetcore::Sheet,
+    r: u32,
+    col: u32,
+) -> Option<(u32, u32)> {
+    if r == 0 {
+        return None;
+    }
+    let ur2 = sh.used_bounds().map(|(_, _, ur2, _)| ur2);
+    let mut best: Option<(u32, u32)> = None;
+    for f in sh.filters() {
+        if !sheet_filter_is_active(sh, f)
+            || !(f.range.1..=f.range.3).contains(&col)
+            || f.range.0 >= r
+        {
+            continue;
+        }
+        let data_top = f.range.0.saturating_add(1);
+        if data_top >= r {
+            continue;
+        }
+        let bot = if f.range.0 < f.range.2 && f.range.2 < r {
+            if !col_has_non_blank(sh, data_top, f.range.2, col) {
+                continue;
+            }
+            f.range.2
+        } else {
+            // Whole-column filter (e.g. A1:D1048576) or single-row header filter (A5:D5):
+            // never include `r` itself; stop at the last non-blank cell in `col` above `r`
+            // plus any immediately trailing filter-hidden rows before `r`.
+            let scan_hi = ur2.map_or(r - 1, |u| u.min(r - 1));
+            let Some(last) = (data_top <= scan_hi)
+                .then(|| {
+                    sh.iter_rect_views((data_top, col, scan_hi, col))
+                        .filter(|(_, v)| !v.is_blank())
+                        .map(|(cr, _)| cr.row)
+                        .max()
+                })
+                .flatten()
+            else {
+                continue;
+            };
+            let after = last + 1;
+            if after < r && sh.hidden_rows.contains(&after) {
+                hidden_interval_containing(&sh.hidden_rows, after)
+                    .map(|(_, hi)| hi.min(r - 1))
+                    .unwrap_or(last)
+            } else {
+                last
+            }
+        };
+        if best.is_none_or(|(_, prev_bot)| bot > prev_bot) {
+            best = Some((data_top, bot));
+        }
+    }
+    best
+}
+
 fn vertical_range_uses_subtotal(sh: &sheetcore::Sheet, r1: u32, r2: u32, col: u32) -> bool {
     if !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(r1, r2) {
         return true;
@@ -303,43 +371,107 @@ fn probe_auto_func_vertical_skip_blank(
     if r == 0 {
         return None;
     }
-    let (ur1, _, ur2, _) = sh.used_bounds()?;
-    let hi = (r - 1).min(ur2);
-    if ur1 > hi {
-        return None;
-    }
-    let found_bot = sh
-        .iter_rect_views((ur1, c, hi, c))
-        .filter(|(cr, v)| {
-            value_is_numeric_candidate(v.value().as_ref(), v.formula().is_some())
-                && !is_table_or_filter_header_for_col(sh, cr.row, c, r)
-        })
-        .map(|(cr, _)| cr.row)
-        .max()?;
-    if let Some(f) = sh.filters().find(|f| {
-        sheet_filter_is_active(sh, f)
-            && (f.range.1..=f.range.3).contains(&c)
-            && f.range.0 < found_bot
-            && found_bot <= f.range.2
+    // Table Totals Row fallback even if the table column currently holds non-numeric values.
+    if let Some(t) = sh.tables.iter().find(|t| {
+        t.totals_row && r == t.range.2 && (t.range.1..=t.range.3).contains(&c)
     }) {
-        let bot = if f.range.2 < r {
-            f.range.2
-        } else {
-            // Filter range extends past `r` (e.g. whole-column AutoFilter A1:D1048576):
-            // never include `r` itself, while keeping any trailing hidden rows directly after `found_bot`.
-            let after = found_bot + 1;
-            if after < r && sh.hidden_rows.contains(&after) {
-                hidden_interval_containing(&sh.hidden_rows, after)
-                    .map(|(_, hi)| hi.min(r - 1))
-                    .unwrap_or(found_bot)
-            } else {
-                found_bot
-            }
-        };
-        return Some((f.range.0 + 1, c, bot, c));
+        let data_top = t.range.0 + u32::from(t.header_row);
+        let data_bot = t.range.2.saturating_sub(1);
+        if data_top <= data_bot && col_has_non_blank(sh, data_top, data_bot, c) {
+            return Some((data_top, c, data_bot, c));
+        }
     }
-    let top = scan_vertical_top(sh, found_bot, c, found_bot);
-    Some((top, c, found_bot, c))
+    let filter_above = active_filter_data_range_above(sh, r, c);
+    let found_num = sh.used_bounds().and_then(|(ur1, _, ur2, _)| {
+        let hi = (r - 1).min(ur2);
+        (ur1 <= hi)
+            .then(|| {
+                sh.iter_rect_views((ur1, c, hi, c))
+                    .filter(|(cr, v)| {
+                        value_is_numeric_candidate(v.value().as_ref(), v.formula().is_some())
+                            && !is_table_or_filter_header_for_col(sh, cr.row, c, r)
+                    })
+                    .map(|(cr, _)| cr.row)
+                    .max()
+            })
+            .flatten()
+    });
+    match (filter_above, found_num) {
+        // Active filter sits below any unrelated numbers above the table (or column has only
+        // text / text-stored numbers like "240×160"): select the active filter's data span.
+        (Some((ft, fb)), Some(nb)) if nb <= fb => Some((ft, c, fb, c)),
+        (Some((ft, fb)), None) => Some((ft, c, fb, c)),
+        // Numeric block sits closer to `r` than any active filter above (or no filter above).
+        (_, Some(found_bot)) => {
+            let top = scan_vertical_top(sh, found_bot, c, found_bot);
+            Some((top, c, found_bot, c))
+        }
+        // In-place Advanced Filter (no `Filter` struct, only `hidden_rows` above `r`) on a
+        // column containing non-blank text / text-stored numbers.
+        (None, None) if !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(0, r - 1) => {
+            let (ur1, _, ur2, _) = sh.used_bounds()?;
+            let hi = (r - 1).min(ur2);
+            if ur1 > hi {
+                return None;
+            }
+            let found_bot = sh
+                .iter_rect_views((ur1, c, hi, c))
+                .filter(|(cr, v)| {
+                    !v.is_blank() && !is_table_or_filter_header_for_col(sh, cr.row, c, r)
+                })
+                .map(|(cr, _)| cr.row)
+                .max()?;
+            let bot = {
+                let after = found_bot + 1;
+                if after < r && sh.hidden_rows.contains(&after) {
+                    hidden_interval_containing(&sh.hidden_rows, after)
+                        .map(|(_, hi_h)| hi_h.min(r - 1))
+                        .unwrap_or(found_bot)
+                } else {
+                    found_bot
+                }
+            };
+            if !sh.hidden_rows.intersects_range(ur1, bot) {
+                return None;
+            }
+            let mut top = found_bot;
+            while top > ur1 {
+                let prev = top - 1;
+                if is_table_or_filter_header_for_col(sh, prev, c, bot) {
+                    break;
+                }
+                if sh.get(prev, c).is_some_and(|x| !x.is_blank()) {
+                    top = prev;
+                    continue;
+                }
+                if sh.hidden_rows.contains(&prev) {
+                    let Some((lo, _)) = hidden_interval_containing(&sh.hidden_rows, prev) else {
+                        break;
+                    };
+                    if let Some(hit) = sh
+                        .iter_rect_views((lo, c, prev, c))
+                        .filter(|(_, v)| !v.is_blank())
+                        .map(|(cr, _)| cr.row)
+                        .max()
+                    {
+                        top = hit;
+                        continue;
+                    }
+                    if let Some(above) = lo.checked_sub(1)
+                        && above >= ur1
+                        && !is_table_or_filter_header_for_col(sh, above, c, bot)
+                        && sh.get(above, c).is_some_and(|x| !x.is_blank())
+                    {
+                        top = above;
+                        continue;
+                    }
+                }
+                break;
+            }
+            Some((top, c, bot, c))
+        }
+        (None, None) => None,
+    }
 }
 
 fn probe_auto_func_single(
@@ -1155,7 +1287,7 @@ impl SheetApp {
 
         // 单格：先向上探连续数值/筛选数据区，空则向左探，再空则越过空行上探
         let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
-        let (formula, preview) = {
+        let (formula, preview, empty_is_subtotal) = {
             let sheet = self.wb.sheet(self.sheet_idx);
             if let Some((rect, is_vertical)) = probe_auto_func_single(sheet, r, c) {
                 let code = if is_vertical {
@@ -1164,9 +1296,14 @@ impl SheetApp {
                     None
                 };
                 let (f, ref_span) = format_auto_func_formula(func, rect, code);
-                (f, Some((rect, ref_span)))
+                (f, Some((rect, ref_span)), false)
+            } else if let Some(code) = sheet_has_active_filter(sheet)
+                .then(|| auto_func_subtotal_code(func))
+                .flatten()
+            {
+                (format!("=SUBTOTAL({code},)"), None, true)
             } else {
-                (format!("={func}()"), None)
+                (format!("={func}()"), None, false)
             }
         };
         // 再次点击同一汇总命令直接确认提交（与 Excel / WPS 连续点击自动求和一致）
@@ -1202,8 +1339,12 @@ impl SheetApp {
             } else {
                 ed.caret = empty_caret;
                 ed.caret_override = Some(empty_caret);
+                ed.mode = crate::EditMode::Point;
                 self.editor.pick_rect = None;
-                self.status = format!("请输入 {func} 参数区域并按 Enter");
+                self.status = format!(
+                    "请输入 {} 参数区域并按 Enter",
+                    if empty_is_subtotal { "SUBTOTAL" } else { func }
+                );
             }
         }
     }

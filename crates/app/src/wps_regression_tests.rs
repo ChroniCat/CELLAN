@@ -9312,6 +9312,87 @@ fn autosum_filtered_generates_subtotal_across_ribbon_shortcuts_and_variants() {
         assert!(a.commit_edit(None));
         assert_eq!(a.wb.sheet(0).value(4, 1), Value::Number(400.0));
     }
+
+    // 8) WPS-style smart filtered probing across blank rows & non-numeric/text-formatted columns:
+    //    Filtered table A5:D11 (rows 8-9 hidden by active filter on C5), B6:B11 holds text "240×160",
+    //    unrelated number in B2 above table, blank rows B12:B13 -> clicking B12 or B14 must still
+    //    select B6:B11 with =SUBTOTAL(9,B6:B11) (never =SUM() and never skipping past A5:D11 to B2).
+    {
+        let mut a = wps_app(&ctx);
+        {
+            let sh = a.wb.sheet_mut(0);
+            sh.set(1, 1, Cell { value: Value::Number(999.0), formula: None }); // unrelated number above table
+            sh.set(4, 0, Cell { value: Value::Text("对象".into()), formula: None });
+            sh.set(4, 1, Cell { value: Value::Text("原始像素".into()), formula: None });
+            sh.set(4, 2, Cell { value: Value::Text("显示尺寸".into()), formula: None });
+            sh.set(4, 3, Cell { value: Value::Text("检查项".into()), formula: None });
+            for (r, obj, orig, disp, chk) in [
+                (5u32, "IMG01", "240×160", "240×160", "原始大小"),
+                (6, "IMG02", "240×160", "360×240", "放大比例"),
+                (7, "IMG03", "240×160", "120×80", "隐藏1"),
+                (8, "IMG04", "240×160", "120×80", "隐藏2"),
+                (9, "透明PNG", "240×160", "240×160", "Alpha叠加"),
+                (10, "锚点偏移", "240×160", "240×160", "非零像素偏移"),
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(obj.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(orig.into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Text(disp.into()), formula: None });
+                sh.set(r, 3, Cell { value: Value::Text(chk.into()), formula: None });
+            }
+            let mut f = sheetcore::sort_filter::Filter::new(4, 0, 10, 3);
+            f.allows.insert(2, HashSet::from(["240×160".to_string(), "360×240".to_string()]));
+            sh.hidden_rows = f.hidden_rows(sh).into();
+            sh.filter = Some(f);
+            assert!(sh.hidden_rows.contains(&7) && sh.hidden_rows.contains(&8));
+        }
+        // Directly below filtered column (B12) and two blank rows below (B14)
+        a.sel = (11, 1);
+        a.sel_end = (11, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B6:B11)");
+        a.cancel_edit();
+
+        a.sel = (13, 1);
+        a.sel_end = (13, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B6:B11)");
+        assert_eq!(a.editor.pick_rect, Some((5, 1, 10, 1)));
+        a.ribbon_action("AutoSum", &ctx);
+        assert!(a.editing.is_none());
+        assert_eq!(a.wb.sheet(0).formula_of(13, 1), Some("=SUBTOTAL(9,B6:B11)"));
+        assert_eq!(a.wb.sheet(0).value(13, 1), Value::Number(0.0));
+
+        // Single-row imported header AutoFilter (<autoFilter ref="A5:D5"/>) also probes B6:B11 at B14.
+        a.wb.sheet_mut(0).remove(13, 1);
+        a.wb.sheet_mut(0).filter.as_mut().unwrap().range = (4, 0, 4, 3);
+        a.sel = (13, 1);
+        a.sel_end = (13, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B6:B11)");
+        a.cancel_edit();
+
+        // Completely empty column outside filter (E14) on an actively filtered sheet falls back
+        // to =SUBTOTAL(9,) with caret ready for range picking (never =SUM()).
+        a.sel = (13, 4);
+        a.sel_end = (13, 4);
+        a.ribbon_action("AutoSum", &ctx);
+        {
+            let ed = a.editing.as_ref().expect("筛选态空列自动求和应进入 SUBTOTAL 参数输入态");
+            assert_eq!(ed.buf, "=SUBTOTAL(9,)");
+            assert_eq!(ed.caret, 12);
+        }
+        a.insert_pick_reference(5, 2);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,C6)");
+        a.cancel_edit();
+
+        // Once filter is cleared, empty column E14 reverts to standard =SUM().
+        a.ribbon_action("FilterClear", &ctx);
+        a.sel = (13, 4);
+        a.sel_end = (13, 4);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUM()");
+        a.cancel_edit();
+    }
 }
 
 #[test]
