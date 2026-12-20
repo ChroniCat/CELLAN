@@ -6452,4 +6452,65 @@ mod wave5_data_tools_tests {
             assert!(!s.hidden_rows_user.contains(&4), "{label}: cleared tail not hidden");
         }
     }
+
+    #[test]
+    fn async_reorder_snapshot_checks_in_range_hidden_rows_and_rebases_outside_hidden_rows_user() {
+        let mut live = Sheet::new("AsyncDedupRebase");
+        for &(r, k, v) in &[
+            (2u32, "Key", 0.0),
+            (3, "A", 1.0),
+            (4, "A", 2.0), // filter-hidden
+            (5, "A", 3.0), // visible dup
+            (6, "B", 4.0), // manually hidden -> moves to row 5
+        ] {
+            live.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+            live.set(r, 1, Cell { value: Value::Number(v), formula: None });
+        }
+        live.hidden_rows.insert(4);
+        live.hidden_rows_user.insert(0);  // outside (< r1)
+        live.hidden_rows_user.insert(6);  // inside
+        live.hidden_rows_user.insert(20); // outside (> r2)
+
+        let rect = (2, 0, 6, 1);
+        let source = live.reorder_snapshot();
+        assert_eq!(source.hidden_rows, live.hidden_rows, "reorder_snapshot must preserve hidden_rows");
+        assert_eq!(source.hidden_rows_user, live.hidden_rows_user, "reorder_snapshot must preserve hidden_rows_user");
+
+        // 1) In-range AutoFilter (`hidden_rows`) change invalidates `same_sort_region`.
+        let mut filter_changed = live.clone();
+        filter_changed.hidden_rows.insert(5);
+        assert!(!filter_changed.same_sort_region(&source, rect));
+
+        // 2) In-range manual hide (`hidden_rows_user`) change invalidates `same_sort_region`.
+        let mut manual_changed = live.clone();
+        manual_changed.hidden_rows_user.insert(3);
+        assert!(!manual_changed.same_sort_region(&source, rect));
+
+        // 3) Outside-range `hidden_rows` and `hidden_rows_user` changes keep `same_sort_region` valid
+        //    and `rebase_reorder_changes` + `take_reorder_changes` preserves them!
+        let mut prepared = source.clone();
+        let rep = remove_duplicates_with_sample(&mut prepared, 0, rect, &[0], true, 16);
+        assert_eq!(rep.removed_rows, 1);
+        assert!(prepared.hidden_rows_user.contains(&5));
+        assert!(!prepared.hidden_rows_user.contains(&6));
+
+        live.hidden_rows.insert(15);      // outside filter change
+        live.hidden_rows_user.remove(&0); // outside unhide
+        live.hidden_rows_user.insert(1);  // outside new hide (< r1)
+        live.hidden_rows_user.insert(25); // outside new hide (> r2)
+        assert!(live.same_sort_region(&source, rect));
+
+        live.rebase_reorder_changes(&source, &mut prepared, rect);
+        live.take_reorder_changes(&mut prepared);
+
+        assert_eq!(live.value(4, 1), Value::Number(2.0), "filter-hidden row 4 preserved");
+        assert_eq!(live.value(5, 0), Value::Text("B".into()));
+        assert_eq!(live.value(6, 0), Value::Empty);
+        assert!(live.hidden_rows_user.contains(&5), "in-range permuted hide applied");
+        assert!(!live.hidden_rows_user.contains(&6), "old in-range hide cleared");
+        assert!(!live.hidden_rows_user.contains(&0), "concurrent outside unhide preserved");
+        assert!(live.hidden_rows_user.contains(&1), "concurrent outside hide (< r1) preserved");
+        assert!(live.hidden_rows_user.contains(&20), "existing outside hide preserved");
+        assert!(live.hidden_rows_user.contains(&25), "concurrent outside hide (> r2) preserved");
+    }
 }

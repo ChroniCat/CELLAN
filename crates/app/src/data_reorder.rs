@@ -982,6 +982,11 @@ pub(crate) enum ReorderResult {
     Rejected,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LAST_REORDER_RESULT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) struct Pending {
     sheet: usize,
     target: super::sheet_edit_target::SheetEditTarget,
@@ -1587,7 +1592,9 @@ impl SheetApp {
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count)
                 }
                 PreparedChanges::Cells(changes) => {
-                    let changed = !changes.deltas.is_empty() || !changes.notes.is_empty();
+                    let changed = !changes.deltas.is_empty()
+                        || !changes.notes.is_empty()
+                        || !changes.hidden_rows_user.is_empty();
                     self.finish_reorder(&pending.operation, Ok(changes), Some(&mut prepared), focus);
                     if !changed {
                         ReorderResult::Unchanged
@@ -1610,27 +1617,29 @@ impl SheetApp {
                     self.status = operation.completed(moved_lines);
                     if total == 0 && batch.is_none() {
                         if source.hidden_rows_user != prepared.hidden_rows_user {
-                            let items: Vec<(u32, bool)> =
-                                diff_hidden_rows_user_in_range(
-                                    &source.hidden_rows_user,
-                                    &prepared.hidden_rows_user,
-                                    pending.rect.0,
-                                    pending.rect.2,
-                                )
-                                .into_iter()
-                                .map(|(r, _, after)| (r, after))
-                                .collect();
+                            let hidden_diff = diff_hidden_rows_user_in_range(
+                                &source.hidden_rows_user,
+                                &prepared.hidden_rows_user,
+                                pending.rect.0,
+                                pending.rect.2,
+                            );
                             crate::recalc_sched::dispose_large_value((source, prepared));
-                            if !items.is_empty() {
-                                let _ = self.commit_peer_eq_meta(
+                            if !hidden_diff.is_empty() {
+                                self.commit_reorder_hidden_rows_only(
                                     pending.sheet,
                                     operation.label(),
-                                    sheetcore::sync::SheetMetaKind::HiddenRows(items),
+                                    focus,
+                                    hidden_diff,
                                 );
+                                let applied = !self.undo.ids_since(checkpoint).is_empty();
                                 return self.settle_reorder(
                                     &pending,
-                                    ReorderResult::Applied,
-                                    Some(checkpoint),
+                                    if applied {
+                                        ReorderResult::Applied
+                                    } else {
+                                        ReorderResult::Rejected
+                                    },
+                                    applied.then_some(checkpoint),
                                 );
                             }
                             return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
@@ -1712,6 +1721,15 @@ impl SheetApp {
     // This scheduler runs outside the AI event pump. Settle on the same UI
     // stack as the operation, before a later edit can appear in its receipt.
     fn settle_reorder(&mut self, pending: &Pending, outcome: ReorderResult, checkpoint: Option<u64>) {
+        #[cfg(test)]
+        LAST_REORDER_RESULT.with(|slot| {
+            slot.set(Some(match &outcome {
+                ReorderResult::Applied => 1,
+                ReorderResult::Unchanged => 2,
+                ReorderResult::Queued(_) => 3,
+                ReorderResult::Rejected => 4,
+            }));
+        });
         if let Some(ticket) = pending.ai_ticket.as_ref().and_then(|weak| weak.upgrade()) {
             let ids = match (&outcome, checkpoint) {
                 (ReorderResult::Applied, Some(mark)) => self.undo.ids_since(mark),
@@ -1923,18 +1941,58 @@ impl SheetApp {
             if let Some(ts) = ts { self.undo.track_sort(ts,None); }
             self.tasks.last_edit = Some(std::time::Instant::now());
         } else if !changes.hidden_rows_user.is_empty() {
-            let items: Vec<(u32, bool)> = changes
-                .hidden_rows_user
-                .iter()
-                .map(|&(r, _, after)| (r, after))
-                .collect();
-            let _ = self.commit_peer_eq_meta(
+            self.commit_reorder_hidden_rows_only(
                 focus.0,
                 operation.label(),
-                sheetcore::sync::SheetMetaKind::HiddenRows(items),
+                focus,
+                changes.hidden_rows_user,
             );
         }
         self.status = message;
+    }
+
+    fn commit_reorder_hidden_rows_only(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        focus: (usize, u32, u32),
+        diffs: Vec<(u32, bool, bool)>,
+    ) {
+        if diffs.is_empty() {
+            return;
+        }
+        if let Some(p) = self.wb.sheet(sheet).protection.as_ref()
+            && !p.can(sheetcore::protection::ProtOp::FormatRows)
+        {
+            self.status = "工作表受保护：不允许隐藏或取消隐藏行".into();
+            return;
+        }
+        let mut candidate = self.wb.sheet(sheet).hidden_rows_user.clone();
+        for &(r, _, after) in &diffs {
+            if after {
+                candidate.insert(r);
+            } else {
+                candidate.remove(&r);
+            }
+        }
+        if candidate == self.wb.sheet(sheet).hidden_rows_user {
+            return;
+        }
+        self.wb.apply_hidden_rows_user(sheet, candidate);
+        let sync_items: Vec<(u32, bool)> = diffs.iter().map(|&(r, _, after)| (r, after)).collect();
+        let recalc = self.visibility_scope_for_sheet(sheet);
+        let _ = self.commit_meta_tx(
+            label,
+            focus,
+            sheetcore::undo::MetaEdit {
+                sheet,
+                hidden_rows_user: diffs,
+                ..Default::default()
+            },
+            recalc,
+            true,
+            vec![(sheet, sheetcore::sync::SheetMetaKind::HiddenRows(sync_items))],
+        );
     }
 }
 

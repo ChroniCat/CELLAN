@@ -740,3 +740,139 @@ fn dedup_and_subtotal_app_respect_filters_and_undo_hidden_rows_user() {
     assert_eq!(sub_app.undo.depth(), (0, 0));
     assert_eq!(sub_app.wb.sheet(0).value(2, 1), Value::Number(20.0));
 }
+
+#[test]
+fn async_dedup_rejects_in_range_filter_change_rebases_outside_manual_hide_and_applies_hidden_only() {
+    let _env = TestEnv::new("async-dedup-hidden-rebase");
+    let ctx = eframe::egui::Context::default();
+    let seed_async = |app: &mut SheetApp| {
+        let sh = app.wb.sheet_mut(0);
+        for &(r, k, v) in &[
+            (2u32, "Key", 0.0),
+            (3, "A", 1.0),
+            (4, "A", 2.0), // filter-hidden
+            (5, "A", 3.0), // visible duplicate
+            (6, "B", 4.0), // visible, manually hidden -> moves to row 5
+        ] {
+            sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+            sh.set(r, 1, number(v));
+        }
+        // Push width so rect (2, 0, 50, 512) exceeds ASYNC_REORDER_CELLS (20_000).
+        sh.set(50, 512, number(999.0));
+        sh.hidden_rows.insert(4);
+        sh.hidden_rows_user.insert(0);  // outside (< r1)
+        sh.hidden_rows_user.insert(6);  // inside
+        sh.hidden_rows_user.insert(60); // outside (> r2)
+    };
+    let rect = (2, 0, 50, 512);
+    let drain = |app: &mut SheetApp| -> u8 {
+        super::LAST_REORDER_RESULT.with(|s| s.set(None));
+        let wait = std::time::Instant::now();
+        while app.tasks.reorder.is_some() {
+            app.poll_reorder();
+            assert!(wait.elapsed().as_secs() < 10, "timeout: {}", app.status);
+            std::thread::yield_now();
+        }
+        super::LAST_REORDER_RESULT.with(|s| s.get().expect("reorder settled"))
+    };
+
+    // 1) In-range AutoFilter (`hidden_rows`) change while async dedup runs must REJECT.
+    let mut app_filter = SheetApp::new_with_context(&ctx, None);
+    seed_async(&mut app_filter);
+    app_filter.apply_dedup(rect, true, &[0]);
+    assert!(app_filter.tasks.reorder.is_some(), "expected async dedup path");
+    app_filter.wb.sheet_mut(0).hidden_rows.insert(5);
+    assert_eq!(drain(&mut app_filter), 4, "in-range hidden_rows change must settle as Rejected");
+    assert_eq!(app_filter.wb.sheet(0).value(5, 1), Value::Number(3.0));
+    assert!(app_filter.wb.sheet(0).hidden_rows_user.contains(&6));
+    assert_eq!(app_filter.undo.depth(), (0, 0));
+
+    // 2) In-range manual hide (`hidden_rows_user`) change while async dedup runs must REJECT.
+    let mut app_manual = SheetApp::new_with_context(&ctx, None);
+    seed_async(&mut app_manual);
+    app_manual.apply_dedup(rect, true, &[0]);
+    assert!(app_manual.tasks.reorder.is_some(), "expected async dedup path");
+    app_manual.wb.sheet_mut(0).hidden_rows_user.insert(3);
+    assert_eq!(drain(&mut app_manual), 4, "in-range hidden_rows_user change must settle as Rejected");
+    assert_eq!(app_manual.wb.sheet(0).value(5, 1), Value::Number(3.0));
+    assert_eq!(app_manual.undo.depth(), (0, 0));
+
+    // 3) Concurrent outside-range manual hides/unhides during async dedup must REBASE and survive Undo!
+    let mut app_rebase = SheetApp::new_with_context(&ctx, None);
+    seed_async(&mut app_rebase);
+    app_rebase.apply_dedup(rect, true, &[0]);
+    assert!(app_rebase.tasks.reorder.is_some(), "expected async dedup path");
+    {
+        let sh = app_rebase.wb.sheet_mut(0);
+        sh.hidden_rows_user.remove(&0); // outside unhide (< r1)
+        sh.hidden_rows_user.insert(1);  // outside hide (< r1)
+        sh.hidden_rows_user.insert(70); // outside hide (> r2)
+    }
+    assert_eq!(drain(&mut app_rebase), 1, "outside-range changes must rebase and settle as Applied");
+    {
+        let sh = app_rebase.wb.sheet(0);
+        assert_eq!(sh.value(4, 1), Value::Number(2.0), "filter-hidden row 4 untouched");
+        assert_eq!(sh.value(5, 0), Value::Text("B".into()));
+        assert_eq!(sh.value(6, 0), Value::Empty);
+        assert!(sh.hidden_rows_user.contains(&5), "B's hide followed it to row 5");
+        assert!(!sh.hidden_rows_user.contains(&6), "old row 6 hide cleared");
+        assert!(!sh.hidden_rows_user.contains(&0), "concurrent outside unhide preserved");
+        assert!(sh.hidden_rows_user.contains(&1), "concurrent outside hide (< r1) preserved");
+        assert!(sh.hidden_rows_user.contains(&60), "existing outside hide preserved");
+        assert!(sh.hidden_rows_user.contains(&70), "concurrent outside hide (> r2) preserved");
+    }
+    app_rebase.do_undo(false);
+    {
+        let sh = app_rebase.wb.sheet(0);
+        assert_eq!(sh.value(5, 0), Value::Text("A".into()));
+        assert_eq!(sh.value(6, 0), Value::Text("B".into()));
+        assert!(!sh.hidden_rows_user.contains(&5), "undo restores in-range hidden_rows_user");
+        assert!(sh.hidden_rows_user.contains(&6));
+        assert!(!sh.hidden_rows_user.contains(&0), "undo keeps concurrent outside unhide");
+        assert!(sh.hidden_rows_user.contains(&1), "undo keeps concurrent outside hide (< r1)");
+        assert!(sh.hidden_rows_user.contains(&60), "undo keeps existing outside hide");
+        assert!(sh.hidden_rows_user.contains(&70), "undo keeps concurrent outside hide (> r2)");
+    }
+
+    // 4) `poll_reorder` on `PreparedChanges::Cells` with ONLY `hidden_rows_user` changes must settle as Applied.
+    let mut app_cells = SheetApp::new_with_context(&ctx, None);
+    app_cells.wb.sheet_mut(0).hidden_rows_user.insert(2);
+    let source = app_cells.wb.sheet(0).reorder_snapshot();
+    let mut prepared = source.clone();
+    prepared.hidden_rows_user.remove(&2);
+    prepared.hidden_rows_user.insert(1);
+    prepared.layout_dirty = true;
+    let changes = sheetcore::data_tools::RowChanges {
+        deltas: Vec::new(),
+        notes: sheetcore::undo::NoteUndoEdit::default(),
+        hidden_rows_user: vec![(1, false, true), (2, true, false)],
+        count: 1,
+        permutation: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok((source, prepared, super::PreparedChanges::Cells(changes))))
+        .unwrap();
+    let gate = crate::bg_gate::CoordGate::sheet(app_cells.doc_uid, &app_cells.wb, 0).unwrap();
+    app_cells.tasks.reorder = Some(super::Pending {
+        sheet: 0,
+        target: crate::sheet_edit_target::SheetEditTarget::current(&app_cells, app_cells.sel),
+        gate,
+        rect: (0, 0, 3, 0),
+        declared_header: false,
+        conditional_format_gen: None,
+        ai_ticket: None,
+        operation: std::sync::Arc::new(super::Operation::Dedup {
+            cols: vec![0],
+            header: false,
+            total_data_rows: 4,
+        }),
+        rx,
+    });
+    assert_eq!(drain(&mut app_cells), 1, "hidden_rows_user-only Cells reorder must settle as Applied");
+    assert!(app_cells.wb.sheet(0).hidden_rows_user.contains(&1));
+    assert!(!app_cells.wb.sheet(0).hidden_rows_user.contains(&2));
+    assert_eq!(app_cells.undo.depth(), (1, 0));
+    app_cells.do_undo(false);
+    assert!(!app_cells.wb.sheet(0).hidden_rows_user.contains(&1));
+    assert!(app_cells.wb.sheet(0).hidden_rows_user.contains(&2));
+}
