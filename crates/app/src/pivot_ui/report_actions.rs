@@ -234,6 +234,7 @@ impl SheetApp {
             self.wb.sheets[src].set_style(row, col, 0);
         });
         source_cells.for_each_occupied(|row, col, mut moved, style| {
+            let style = &style;
             let (nr, nc) = (r + (row - from.0), c + (col - from.1));
             if let Some(f) = moved.formula.as_deref() {
                 moved.formula = Some(movement.moved_formula(f).into());
@@ -244,7 +245,7 @@ impl SheetApp {
                 moved,
                 dynamic.contains(&(row, col)),
             );
-            self.wb.sheets[dst].set_style(nr, nc, style);
+            self.wb.sheets[dst].set_style(nr, nc, *style);
         });
         for (col, width) in widths {
             if let Some(width) = width {

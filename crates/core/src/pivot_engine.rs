@@ -14564,6 +14564,35 @@ pub fn build_rect_changed_coords_fast(
     coords
 }
 
+impl crate::model::Workbook {
+    /// 采用后台预构建的透视表目标工作表与样式表，返回被替换的旧工作表（供调用方后台释放）。
+    pub fn adopt_prepared_pivot_sheet(
+        &mut self,
+        target_sheet: usize,
+        target_after: Sheet,
+        styles_after: StyleTable,
+    ) -> Sheet {
+        self.styles = styles_after;
+        std::mem::replace(&mut self.sheets[target_sheet], target_after)
+    }
+
+    /// 清除旧透视表占用的单元格与样式并写入新透视报表，统一封装目标表与样式表的协同变更。
+    pub fn replace_pivot_report_rect<F>(
+        &mut self,
+        target_sheet: usize,
+        old_rect: (u32, u32, u32, u32),
+        write_fn: F,
+    ) -> (u32, u32, u32, u32)
+    where
+        F: FnOnce(&mut Sheet, &mut StyleTable) -> (u32, u32, u32, u32),
+    {
+        let sh = &mut self.sheets[target_sheet];
+        sh.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
+        sh.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
+        write_fn(&mut self.sheets[target_sheet], &mut self.styles)
+    }
+}
+
 // =========================================================================
 // 6. 双击下钻明细（提取构成任意汇总格的全部源数据明细行）
 // =========================================================================

@@ -902,6 +902,7 @@ pub(crate) struct PivotUiState {
     /// 切片器拖动开始前的 `wb.pivots` 快照，松手后记入单步 Undo
     pub slicer_drag_before: Option<Vec<PivotTableModel>>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
+    ready_bg_writeback: Option<BgPreparedWriteback>,
     bg_filter_pages_rx: Option<std::sync::mpsc::Receiver<filter_pages::BgFilterPagesDone>>,
     ready_bg_filter_pages: Option<filter_pages::ReadyBgFilterPages>,
     bg_drill_rx: Option<std::sync::mpsc::Receiver<BgDrillDownDone>>,
@@ -1050,6 +1051,9 @@ impl PivotUiState {
         self.clear_distinct_items_cache();
         self.timeline_cache.clear();
         self.slicer_keep_cache.clear();
+        if let Some(wb_prep) = self.ready_bg_writeback.take() {
+            crate::recalc_sched::dispose_large_value(wb_prep);
+        }
         if let Some(rx) = self.bg_filter_pages_rx.take() {
             crate::recalc_sched::dispose_large_value(rx);
         }
@@ -2303,7 +2307,10 @@ impl SheetApp {
                     }
                     None
                 };
-                self.commit_computed_pivot_inner(
+                if let Some(prev) = std::mem::replace(&mut self.pivot_ui.ready_bg_writeback, prepared) {
+                    crate::recalc_sched::dispose_large_value(prev);
+                }
+                self.commit_computed_pivot(
                     done.pivot_id,
                     done.source_rev,
                     done.source_rect,
@@ -2311,7 +2318,6 @@ impl SheetApp {
                     &done.label,
                     done.record_undo,
                     pivots_before,
-                    prepared,
                 );
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2344,35 +2350,18 @@ impl SheetApp {
         record_undo: bool,
         pivots_before: Vec<PivotTableModel>,
     ) -> bool {
-        self.commit_computed_pivot_inner(
-            pivot_id,
-            src_rev,
-            src_rect,
-            computed,
-            label,
-            record_undo,
-            pivots_before,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_computed_pivot_inner(
-        &mut self,
-        pivot_id: u64,
-        src_rev: u64,
-        src_rect: (u32, u32, u32, u32),
-        computed: ComputedPivot,
-        label: &str,
-        record_undo: bool,
-        pivots_before: Vec<PivotTableModel>,
-        prepared: Option<BgPreparedWriteback>,
-    ) -> bool {
+        let prepared = self.pivot_ui.ready_bg_writeback.take();
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             return false;
         };
         let target_sheet = self.wb.pivots[pidx].target_sheet;
         if target_sheet >= self.wb.sheets.len() {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             return false;
         }
         let anchor = self.wb.pivots[pidx].anchor;
@@ -2383,18 +2372,27 @@ impl SheetApp {
         let est_new = pivot_output_rect(model, &computed);
         let dirty_rect = union_rect(old_rect, est_new);
         if let Err(reason) = self.check_pivot_write(target_sheet, dirty_rect) {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             self.status = reason;
             self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         let same_sheet_source = (self.source_sheet_index_of(model) == Some(target_sheet)).then_some(src_rect);
         if same_sheet_source.is_some_and(|src| rect_overlaps(src, est_new)) {
+            if let Some(stale) = prepared {
+                crate::recalc_sched::dispose_large_value(stale);
+            }
             self.status = format!("透视表「{}」刷新已停止：透视表输出覆盖了源数据", model.name);
             self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         for added in sheetcore::cf::subtract_rect(&[est_new], old_rect) {
             if let Err(reason) = validate_output(&self.wb, target_sheet, added, same_sheet_source, Some(model)) {
+                if let Some(stale) = prepared {
+                    crate::recalc_sched::dispose_large_value(stale);
+                }
                 self.status = format!("透视表「{}」刷新已停止：{reason}", model.name);
                 self.restore_pivot_refresh_models(pivots_before);
                 return false;
@@ -2420,9 +2418,10 @@ impl SheetApp {
             #[cfg(test)]
             BG_PIVOT_PREPARED_ADOPTED.with(|c| c.set(c.get() + 1));
             self.wb.pivots[pidx].options.cell_style_overrides = p.overrides;
-            let old_sheet = std::mem::replace(&mut self.wb.sheets[target_sheet], p.target_after);
+            let old_sheet =
+                self.wb
+                    .adopt_prepared_pivot_sheet(target_sheet, p.target_after, p.styles_after);
             crate::recalc_sched::dispose_large_value(old_sheet);
-            self.wb.styles = p.styles_after;
             (p.new_rect, p.full_r, p.diff, true)
         } else {
             if let Some(stale) = prepared {
@@ -2439,17 +2438,13 @@ impl SheetApp {
             self.wb.pivots[pidx]
                 .snapshot_user_style_overrides(&self.wb.sheets[target_sheet], &self.wb.styles);
 
-            // 清除旧透视表占用的单元格与样式（页级批量清除，避免升序逐格拆解 Uniform 样式页）
-            {
-                let sh = &mut self.wb.sheets[target_sheet];
-                sh.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
-                sh.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
-            }
-
+            // 清除旧透视表占用的单元格与样式并写入新透视报表
             let model_clone = self.wb.pivots[pidx].clone_for_write();
-            let new_rect = Self::write_pivot_report(
-                &mut self.wb.sheets[target_sheet], &mut self.wb.styles, &model_clone, &computed,
-            );
+            let new_rect =
+                self.wb
+                    .replace_pivot_report_rect(target_sheet, old_rect, |sh, styles| {
+                        Self::write_pivot_report(sh, styles, &model_clone, &computed)
+                    });
             let full_r = union_rect(dirty_rect, new_rect);
             let diff = if need_full_deltas {
                 #[cfg(test)]

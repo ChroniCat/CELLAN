@@ -1292,7 +1292,7 @@ impl SheetApp {
                                                         "Loading items…",
                                                     )
                                                 })
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(pal.text_weak),
                                             );
                                             return;
@@ -1303,7 +1303,7 @@ impl SheetApp {
                                                     "正在更新…",
                                                     "Updating…",
                                                 ))
-                                                .size(10.5)
+                                                .size(11.0)
                                                 .color(pal.text_weak),
                                             );
                                         }
