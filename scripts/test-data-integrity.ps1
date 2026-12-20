@@ -1874,7 +1874,10 @@ try {
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
         "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
         "small_dialogs::cell_sheet::tests::resolve_hyperlink_target_preserves_external_fragment_and_relative_paths",
-        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select")
+        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select",
+        "structural_ops::tests::insert_sheet_after_inserts_immediately_after_target_with_undo_and_guards",
+        "edit_regression_tests::insert_sheet_after_tab_ribbon_shortcut_undo_protection_and_xlsx_roundtrip",
+        "data_reorder::cell_shift_room_tests::collab_insert_sheet_after_middle_tab_preserves_peer_views_undo_cas_and_roundtrip")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

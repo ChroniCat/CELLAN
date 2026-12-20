@@ -1702,7 +1702,7 @@ pub(crate) enum CtxHostOp {
     ClearOutline,
     HeadCopyStat { is_col: bool, bit: u8 },
     HeadStatFormula { target: HeadStatTarget, func: HeadStatFunc },
-    AddSheet,
+    InsertSheetAfter(usize),
     DeleteSheet(usize),
     DuplicateSheet(usize),
     HideCurrentSheet,
@@ -2209,7 +2209,7 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::HeadStatFormula(target, func) => {
             host.exec_op(CtxHostOp::HeadStatFormula { target, func }, ctx)
         }
-        CtxAct::InsertSheet => host.exec_op(CtxHostOp::AddSheet, ctx),
+        CtxAct::InsertSheet => host.exec_op(CtxHostOp::InsertSheetAfter(idx), ctx),
         CtxAct::DeleteSheet => host.exec_op(CtxHostOp::DeleteSheet(idx), ctx),
         CtxAct::RenameSheet => {
             let c = host.ctx_mut();
@@ -2714,6 +2714,9 @@ mod tests {
                 sheetcore::structural::Structural::InsertRows { at: 1, n: 3 }
             ))
         );
+
+        run_ctx_menu_action(&mut host, CtxAct::InsertSheet, 2, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::InsertSheetAfter(2)));
 
         run_ctx_menu_action(&mut host, CtxAct::TabColor(Some([192, 0, 0])), 1, &ctx);
         assert_eq!(host.wb.sheets[1].tab_color, Some([192, 0, 0]));

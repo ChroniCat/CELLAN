@@ -6943,6 +6943,10 @@ impl SheetApp {
         structural_ops::add_sheet(self);
     }
 
+    fn insert_sheet_after(&mut self, after_idx: usize) {
+        structural_ops::insert_sheet_after(self, after_idx);
+    }
+
     fn delete_sheet(&mut self, idx: usize) {
         structural_ops::delete_sheet(self, idx);
     }
@@ -8454,7 +8458,8 @@ impl SheetApp {
                 return;
             }
             PreModalAction::AddSheet => {
-                self.add_sheet();
+                let idx = self.sheet_idx;
+                self.insert_sheet_after(idx);
                 return;
             }
             PreModalAction::OpenCellContextMenu => {
@@ -19592,7 +19597,7 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::ClearOutline => self.clear_outline(),
             Op::HeadCopyStat { is_col, bit } => self.copy_head_stat(ctx, is_col, bit),
             Op::HeadStatFormula { target, func } => self.apply_head_stat_formula(target, func),
-            Op::AddSheet => self.add_sheet(),
+            Op::InsertSheetAfter(i) => self.insert_sheet_after(i),
             Op::DeleteSheet(i) => self.delete_sheet(i),
             Op::DuplicateSheet(i) => self.duplicate_sheet(i),
             Op::HideCurrentSheet => self.hide_current_sheet(),

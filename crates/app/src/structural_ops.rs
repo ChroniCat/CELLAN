@@ -2768,6 +2768,17 @@ pub(crate) fn set_sheet_name(host: &mut impl StructuralOpsHost, idx: usize, name
     }
 }
 
+fn next_default_sheet_name(wb: &Workbook) -> String {
+    let n = wb.sheets.len() + 1;
+    let mut name = format!("Sheet{n}");
+    let mut k = n;
+    while wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+        k += 1;
+        name = format!("Sheet{k}");
+    }
+    name
+}
+
 pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
     if !can_change_sheets(host) {
         return;
@@ -2775,13 +2786,7 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
     let (prev_focus, name, was_collab) = {
         let ctx = host.ctx_mut();
         let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
-        let n = ctx.wb.sheets.len() + 1;
-        let mut name = format!("Sheet{n}");
-        let mut k = n;
-        while ctx.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-            k += 1;
-            name = format!("Sheet{k}");
-        }
+        let name = next_default_sheet_name(ctx.wb);
         (prev_focus, name, ctx.net.is_some())
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
@@ -2791,6 +2796,37 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
         Ok(_) => {
             if !was_collab {
                 *host.ctx_mut().status = format!("已新建 {name}");
+            }
+        }
+        Err(TxError::CollabRejected) => {}
+        Err(_) => {
+            *host.ctx_mut().status = "无法创建工作表：名称无效或已存在".into();
+        }
+    }
+}
+
+/// 在指定工作表之后插入空白工作表（插入到 `after_idx + 1`，支持撤销/重做与局域网协作）。
+pub(crate) fn insert_sheet_after(host: &mut impl StructuralOpsHost, after_idx: usize) {
+    if after_idx >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
+        return;
+    }
+    let (prev_focus, name, insert_at, was_collab) = {
+        let ctx = host.ctx_mut();
+        if after_idx >= ctx.wb.sheets.len() {
+            return;
+        }
+        let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
+        let name = next_default_sheet_name(ctx.wb);
+        (prev_focus, name, after_idx + 1, ctx.net.is_some())
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Insert {
+        index: insert_at,
+        sheet: Sheet::new(&name),
+    });
+    match host.execute_local_tx(intent, Some("插入工作表".into()), prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                *host.ctx_mut().status = format!("已插入 {name}");
             }
         }
         Err(TxError::CollabRejected) => {}
@@ -7211,6 +7247,57 @@ mod tests {
         assert_eq!(host.wb.sheets.len(), 3);
         assert!(apply_undo(&mut host, false));
         assert_eq!(host.wb.sheets.len(), 4);
+    }
+
+    #[test]
+    fn insert_sheet_after_inserts_immediately_after_target_with_undo_and_guards() {
+        let mut host = MockStructuralHost::new();
+        host.wb.sheets[0].name = "Alpha".into();
+        host.wb.sheets[1].name = "Beta".into();
+        host.wb.sheets.push(Sheet::new("Gamma"));
+        host.sheet_idx = 2;
+        host.sel = (4, 2);
+        host.sel_end = (4, 2);
+
+        // Insert after sheet 0 (Alpha) while active sheet is Gamma (2) -> inserts at index 1.
+        insert_sheet_after(&mut host, 0);
+        let names = |h: &MockStructuralHost| -> Vec<String> {
+            h.wb.sheets.iter().map(|s| s.name.clone()).collect()
+        };
+        assert_eq!(names(&host), vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
+        assert_eq!(host.sheet_idx, 1);
+        assert_eq!(host.status, "已插入 Sheet4");
+
+        // Undo removes index 1 and restores previous focus on Gamma (index 2, cell (4, 2)).
+        assert!(apply_undo(&mut host, false));
+        assert_eq!(names(&host), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(host.sheet_idx, 2);
+        assert_eq!(host.sel, (4, 2));
+
+        // Redo re-inserts Sheet4 at index 1 and activates it.
+        assert!(apply_undo(&mut host, true));
+        assert_eq!(names(&host), vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
+        assert_eq!(host.sheet_idx, 1);
+
+        // Insert after the last sheet appends at len.
+        insert_sheet_after(&mut host, 3);
+        assert_eq!(names(&host), vec!["Alpha", "Sheet4", "Beta", "Gamma", "Sheet5"]);
+        assert_eq!(host.sheet_idx, 4);
+
+        // Out-of-range target index is a clean no-op.
+        let depth_before = host.undo.depth();
+        insert_sheet_after(&mut host, 99);
+        assert_eq!(host.wb.sheets.len(), 5);
+        assert_eq!(host.undo.depth(), depth_before);
+
+        // Workbook structure protection rejects cleanly without mutating workbook or history.
+        host.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        insert_sheet_after(&mut host, 0);
+        assert_eq!(host.wb.sheets.len(), 5);
+        assert_eq!(host.undo.depth(), depth_before);
     }
 
     #[test]
