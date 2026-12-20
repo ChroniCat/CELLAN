@@ -424,7 +424,7 @@ pub(super) fn plan_auto_flash_fill_ctx(
     )
 }
 
-fn is_summary_label(text: &str) -> bool {
+pub(crate) fn is_summary_label(text: &str) -> bool {
     // Most business rows contain none of the summary markers. Avoid five
     // reverse substring searches and an ASCII lowercase allocation on each.
     if !text.contains('计')

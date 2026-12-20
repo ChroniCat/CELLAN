@@ -613,12 +613,25 @@ impl Choices {
         self.checked_rows_in_shown = self.checked_rows_total;
     }
 
+    pub(super) fn has_bulk_draft(&self) -> bool {
+        self.bulk_draft.is_some()
+    }
+
+    pub(super) fn clear_drafts_for_color_switch(&mut self) {
+        self.bulk_draft = None;
+        self.default_override = None;
+        self.toggled.clear();
+        self.search_unchecked.clear();
+        self.search_unchecked_rows = 0;
+    }
+
     pub(super) fn draw(
         &mut self,
         ui: &mut egui::Ui,
         height: f32,
         search: &str,
         changes: &mut Arc<HashMap<String, bool>>,
+        interacted: &mut bool,
     ) -> Option<usize> {
         self.sync_search(search);
         let visible_len = self.shown_len();
@@ -642,6 +655,7 @@ impl Choices {
         };
         let top = ui.next_widget_position().y;
         if let Some(action) = choice_header(ui, label, Some(&count), all, selected > 0 && !all) {
+            *interacted = true;
             self.apply_choice_action(action, changes);
         }
         let body_height = (height - (ui.next_widget_position().y - top)).max(0.0);
@@ -681,8 +695,10 @@ impl Choices {
                             Some(only_action),
                         );
                         if row_res.action_clicked {
+                            *interacted = true;
                             only_clicked_idx = Some(i);
                         } else if row_res.toggled {
+                            *interacted = true;
                             let next = !on;
                             let c = u64::from(cnt);
                             if search_active {
@@ -1725,6 +1741,21 @@ impl FilterPopup {
         )
     }
 
+    fn resolve_effective_range(
+        sheet: &Sheet,
+        wb: Option<(&sheetcore::Workbook, usize)>,
+        range: (u32, u32, u32, u32),
+        source_table: Option<&str>,
+    ) -> (u32, u32, u32, u32) {
+        if source_table.is_some() {
+            return range;
+        }
+        match wb {
+            Some((book, si)) => book.expanded_ordinary_autofilter_range(si, range),
+            None => sheetcore::sort_filter::expanded_ordinary_autofilter_range(sheet, range, &[]),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_for_range_in(
         sheet: &Sheet,
@@ -1741,7 +1772,14 @@ impl FilterPopup {
             return None;
         }
         let filter = sheet.filter_for_range(range)?;
-        let column = FilterColumn::new(sheet, range, col);
+        let source_table = Self::table_name_for_range(sheet, range).map(str::to_owned);
+        let effective_range =
+            Self::resolve_effective_range(sheet, wb, range, source_table.as_deref());
+        let has_user_hidden = effective_range.2 > effective_range.0
+            && sheet
+                .hidden_rows_user
+                .intersects_range(effective_range.0 + 1, effective_range.2);
+        let column = FilterColumn::new(sheet, effective_range, col);
         let allows = filter.allows.get(&col).cloned().map(Arc::new);
         let mut popup = Self {
             col,
@@ -1751,7 +1789,10 @@ impl FilterPopup {
             },
             loading: None,
             source: (sheet.identity, sheet.cell_revision(), doc_gen, range),
-            source_table: Self::table_name_for_range(sheet, range).map(str::to_owned),
+            effective_range,
+            hidden_rows_user_rev: sheet.hidden_rows_user.revision(),
+            selection_touched: false,
+            source_table,
             column_snapshot: column,
             initial_allows: allows.clone(),
             changed_choices: Arc::default(),
@@ -1772,8 +1813,9 @@ impl FilterPopup {
             date_draft: DateDraft::default(),
             date_mode: false,
             color_open: false,
-            use_cascading: range.2.saturating_sub(range.0) <= 100_000
-                || filter.has_active_except_col(col),
+            use_cascading: effective_range.2.saturating_sub(effective_range.0) <= 100_000
+                || filter.has_active_except_col(col)
+                || has_user_hidden,
         };
         popup.prepare_styled_choices_in(sheet, filter, styles, sys, wb);
         Some(popup)
@@ -1789,7 +1831,16 @@ impl FilterPopup {
     ) {
         let popup = self;
         let col = popup.col;
-        let range = filter.range;
+        let range = popup.effective_range;
+        let effective_filter_owned;
+        let filter = if filter.range == range {
+            filter
+        } else {
+            let mut f = filter.clone();
+            f.range = range;
+            effective_filter_owned = f;
+            &effective_filter_owned
+        };
         let wake = popup.list.wake.clone();
         popup.remember_date_draft();
         popup.meta = None;
@@ -1921,6 +1972,7 @@ impl FilterPopup {
                 let (meta_tx, meta_rx) = std::sync::mpsc::channel();
                 crate::bg_gate::spawn_named("cellan-filter-choices", move || {
                     let other = snap_filter.without_col(col);
+                    let first_row = range.0.saturating_add(1);
                     let (list_opt, meta) = if let Some((ref book, si)) = snap_wb {
                         let sh = book.sheet(si);
                         let other_hidden = if other.has_any_active() {
@@ -1928,6 +1980,12 @@ impl FilterPopup {
                         } else {
                             None
                         };
+                        let effective_hidden = sheetcore::sort_filter::merge_hidden_with_user_hidden(
+                            other_hidden,
+                            &sh.hidden_rows_user,
+                            first_row,
+                            range.2,
+                        );
                         std::thread::scope(|s| {
                             let h_meta = s.spawn(|| {
                                 sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden_in_workbook(
@@ -1935,7 +1993,7 @@ impl FilterPopup {
                                     si,
                                     range,
                                     col,
-                                    other_hidden.as_ref(),
+                                    effective_hidden.as_ref(),
                                 )
                             });
                             let list = build_cascading(
@@ -1944,7 +2002,7 @@ impl FilterPopup {
                                 col,
                                 &book.styles,
                                 book.date_system,
-                                other_hidden.as_ref(),
+                                effective_hidden.as_ref(),
                                 allows_bg.as_deref(),
                                 wake_bg.clone(),
                                 &cancel_bg,
@@ -1958,6 +2016,12 @@ impl FilterPopup {
                         } else {
                             None
                         };
+                        let effective_hidden = sheetcore::sort_filter::merge_hidden_with_user_hidden(
+                            other_hidden,
+                            &sh.hidden_rows_user,
+                            first_row,
+                            range.2,
+                        );
                         std::thread::scope(|s| {
                             let h_meta = s.spawn(|| {
                                 sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden(
@@ -1966,7 +2030,7 @@ impl FilterPopup {
                                     sys,
                                     range,
                                     col,
-                                    other_hidden.as_ref(),
+                                    effective_hidden.as_ref(),
                                 )
                             });
                             let list = build_cascading(
@@ -1975,7 +2039,7 @@ impl FilterPopup {
                                 col,
                                 &snap_styles,
                                 sys,
-                                other_hidden.as_ref(),
+                                effective_hidden.as_ref(),
                                 allows_bg.as_deref(),
                                 wake_bg.clone(),
                                 &cancel_bg,
@@ -2008,13 +2072,19 @@ impl FilterPopup {
                 } else {
                     None
                 };
+                let effective_hidden = sheetcore::sort_filter::merge_hidden_with_user_hidden(
+                    other_hidden,
+                    &sheet.hidden_rows_user,
+                    range.0.saturating_add(1),
+                    range.2,
+                );
                 if let Some(mut list) = build_cascading(
                     sheet,
                     range,
                     col,
                     styles,
                     sys,
-                    other_hidden.as_ref(),
+                    effective_hidden.as_ref(),
                     allows.as_deref(),
                     wake,
                     &popup.cancel_load,
@@ -2081,7 +2151,10 @@ impl FilterPopup {
     ) -> Option<Self> {
         let filter = sheet.filters().find(|f| (f.range.1..=f.range.3).contains(&col))?;
         let range = filter.range;
-        let column = FilterColumn::new(sheet, range, col);
+        let source_table = Self::table_name_for_range(sheet, range).map(str::to_owned);
+        let effective_range =
+            Self::resolve_effective_range(sheet, None, range, source_table.as_deref());
+        let column = FilterColumn::new(sheet, effective_range, col);
         let mut popup = Self {
             col,
             list: Choices {
@@ -2090,7 +2163,10 @@ impl FilterPopup {
             },
             loading: None,
             source: (sheet.identity, sheet.cell_revision(), doc_gen, range),
-            source_table: Self::table_name_for_range(sheet, range).map(str::to_owned),
+            effective_range,
+            hidden_rows_user_rev: sheet.hidden_rows_user.revision(),
+            selection_touched: false,
+            source_table,
             column_snapshot: column,
             initial_allows: filter.allows.get(&col).cloned().map(Arc::new),
             changed_choices: Arc::default(),
@@ -2162,17 +2238,34 @@ impl FilterPopup {
         {
             return false;
         }
-        if revision == sheet.cell_revision() && generation == doc_gen {
+        let user_hidden_rev = sheet.hidden_rows_user.revision();
+        if revision == sheet.cell_revision()
+            && generation == doc_gen
+            && self.hidden_rows_user_rev == user_hidden_rev
+        {
             return true;
         }
+        let new_effective =
+            Self::resolve_effective_range(sheet, wb, range, self.source_table.as_deref());
+        let effective_changed = self.effective_range != new_effective;
+        let user_hidden_changed = self.hidden_rows_user_rev != user_hidden_rev;
         self.source.1 = sheet.cell_revision();
         self.source.2 = doc_gen;
-        let updated = FilterColumn::new(sheet, range, self.col);
+        self.effective_range = new_effective;
+        self.hidden_rows_user_rev = user_hidden_rev;
+        let updated = FilterColumn::new(sheet, new_effective, self.col);
         let allowed = filter.allows.get(&self.col);
-        // 级联列表依赖其他列的单元格、样式和筛选条件，不能只比较当前列的页。
+        // 级联列表依赖其他列的单元格、样式、手动隐藏行和筛选条件，不能只比较当前列的页。
         let other_active = filter.has_active_except_col(self.col);
+        let has_user_hidden = new_effective.2 > new_effective.0
+            && sheet
+                .hidden_rows_user
+                .intersects_range(new_effective.0 + 1, new_effective.2);
         if !self.use_cascading
             && !other_active
+            && !has_user_hidden
+            && !effective_changed
+            && !user_hidden_changed
             && sheet.cf.blocks.is_empty()
             && self.column_snapshot.same_pages(&updated)
             && self.initial_allows.as_deref() == allowed
@@ -2181,7 +2274,9 @@ impl FilterPopup {
         }
         self.column_snapshot = updated;
         self.initial_allows = allowed.cloned().map(Arc::new);
-        self.use_cascading = range.2.saturating_sub(range.0) <= 100_000 || other_active;
+        self.use_cascading = new_effective.2.saturating_sub(new_effective.0) <= 100_000
+            || other_active
+            || has_user_hidden;
         self.prepare_styled_choices_in(sheet, filter, styles, sys, wb);
         true
     }
@@ -2196,7 +2291,7 @@ impl FilterPopup {
         let wake = self.list.wake.clone();
         let cancel = self.cancel_load.clone();
         let prepare = move || Choices::prepare(column, allows.as_deref(), &changes, bulk_draft, &cancel);
-        let range = self.source.3;
+        let range = self.effective_range;
         if range.2.saturating_sub(range.0) <= 2048 {
             if let Some(mut list) = prepare() {
                 list.wake = wake;
@@ -4983,5 +5078,453 @@ mod tests {
             .position(|&c| c == Some(orange))
             .expect("background meta must include CF orange");
         assert_eq!(meta_big.fill_color_counts[orange_idx], 21);
+    }
+
+    #[test]
+    fn autofilter_duplicates_expands_contiguous_rows_aligns_user_hidden_and_clears_same_col_color() {
+        let env = crate::test_env::TestEnv::new("autofilter_dup_three_root_causes");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        fn find_text_rect(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Rect>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+            let mut found = None;
+            for clipped in &out.shapes {
+                find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+        let a11y_contains = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            let upd = out.platform_output.accesskit_update.as_ref()?;
+            upd.nodes
+                .iter()
+                .filter(|(_, n)| n.label().is_some_and(|l| l.contains(needle)))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .next()
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let click = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+        };
+        let open_popup = |app: &mut SheetApp, col: u32| -> egui::FullOutput {
+            let range = app.wb.sheet(0).ordinary_filter().unwrap().range;
+            app.dialogs.data.filter_popup = FilterPopup::open_for_range_in_workbook(
+                &app.wb,
+                0,
+                app.doc_gen,
+                range,
+                col,
+                egui::pos2(60.0, 60.0),
+                Some(ctx.clone()),
+            );
+            let _ = run(app, vec![]);
+            run(app, vec![])
+        };
+
+        // ========== Scenario A: Contiguous appended rows below ordinary AutoFilter ==========
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(1, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for (r, code, amt) in [
+                (2u32, "宝纺-BH849", 100.0),
+                (3, "宝纺-BH849", 200.0),
+                (4, "三和-TH062", 300.0),
+                (5, "华雅-CE2473", 400.0),
+                // Newly appended contiguous single rows directly below filter.range.2 (5)
+                (6, "宝纺-BH910", 500.0),
+                (7, "宝纺-BH911", 600.0),
+                (8, "宝纺-BH912", 700.0),
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+            }
+            sh.set(9, 0, Cell { value: Value::Text("合计".into()), formula: None });
+            sh.set(
+                9,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SUBTOTAL(109,B3:B9)".into()),
+                },
+            );
+            // Blank row 10 + unrelated note at row 11
+            sh.set(11, 0, Cell { value: Value::Text("备注".into()), formula: None });
+            sh.filter = Some(Filter::new(1, 0, 5, 1));
+        }
+        app.recalc_all_and_deps_adaptive();
+        app.wb.dirty = false;
+        assert_eq!(app.wb.sheet(0).value(9, 1), Value::Number(2800.0));
+
+        // M6 no-op: opening popup on unfiltered sheet and clicking 确定 without changing anything
+        // leaves filter.range, undo depth, and dirty untouched.
+        let out_noop = open_popup(&mut app, 0);
+        assert_eq!(
+            app.dialogs.data.filter_popup.as_ref().unwrap().effective_range,
+            (1, 0, 8, 1),
+            "effective_range must include rows 6..=8 and exclude SUBTOTAL row 9 and row 11"
+        );
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().unwrap().list.total_rows, 7);
+        let ok_noop = locate(&out_noop, "确定").expect("确定 button");
+        let _ = click(&mut app, ok_noop.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 5, 1));
+        assert_eq!(app.undo.depth().0, 0);
+        assert!(!app.wb.dirty);
+
+        // M6 protection refusal: ProtOp::AutoFilter denied must not expand range or mutate sheet.
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        let out_prot = open_popup(&mut app, 0);
+        let dup_prot = locate(&out_prot, "重复项").expect("重复项 under protection");
+        let out_prot2 = click(&mut app, dup_prot.center());
+        let ok_prot = locate(&out_prot2, "确定").expect("确定 under protection");
+        let _ = click(&mut app, ok_prot.center());
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 5, 1));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        assert_eq!(app.undo.depth().0, 0);
+        app.wb.sheet_mut(0).protection = None;
+
+        // Real flow: click 重复项 + 确定 -> appended single rows 6..=8 are hidden, 0 singles copied!
+        let out = open_popup(&mut app, 0);
+        let dup_rect = locate(&out, "重复项").expect("重复项 pill");
+        let out2 = click(&mut app, dup_rect.center());
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().unwrap().list.preview_apply_rows(), 2);
+        let ok_rect = locate(&out2, "确定").expect("确定 button");
+        let _ = click(&mut app, ok_rect.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.ordinary_filter().unwrap().range, (1, 0, 8, 1));
+            assert_eq!(
+                (2..=8).filter(|r| !sh.hidden_rows.contains(r)).collect::<Vec<_>>(),
+                vec![2, 3]
+            );
+            assert!(!sh.hidden_rows.contains(&9), "trailing SUBTOTAL row must remain visible");
+            assert_eq!(sh.value(9, 1), Value::Number(300.0));
+        }
+        // Full-column Ctrl+C (excluding row 9 & 11 by copying A2:A9, and also verify row 2..=8 copy)
+        app.sel = (1, 0);
+        app.sel_end = (8, 0);
+        app.clip_copy(false, &ctx);
+        let copied: Vec<String> = app
+            .clipboard
+            .clip
+            .as_ref()
+            .unwrap()
+            .cells
+            .iter()
+            .map(|row| row[0].0.value.display())
+            .collect();
+        assert_eq!(copied, vec!["柜号", "宝纺-BH849", "宝纺-BH849"]);
+
+        // XLSX save & reload roundtrip preserves expanded <autoFilter ref="A2:B9"/> and hidden rows.
+        let rt_path = env.path("expanded_dup_roundtrip.xlsx");
+        sheetcore::xlsx::save_atomic(&rt_path, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&rt_path).unwrap();
+        assert_eq!(reloaded.sheet(0).ordinary_filter().unwrap().range, (1, 0, 8, 1));
+        assert_eq!(reloaded.sheet(0).hidden_rows, app.wb.sheet(0).hidden_rows);
+
+        // Undo restores original (1,0,5,1) and empty hidden_rows; Redo restores (1,0,8,1).
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 5, 1));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 8, 1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&6));
+
+        // Right-click filter_by_cell_value on a newly appended row below filter.range.2 works!
+        app.wb.sheet_mut(0).set(9, 0, Cell { value: Value::Text("宝纺-BH999".into()), formula: None });
+        app.wb.sheet_mut(0).set(9, 1, Cell { value: Value::Number(999.0), formula: None });
+        app.sel = (9, 0);
+        app.sel_end = (9, 0);
+        app.filter_by_cell_value();
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 9, 1));
+        assert_eq!(
+            (2..=9).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![9]
+        );
+
+        // reapply_filter absorbs another appended contiguous row and hides it cleanly.
+        app.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Text("宝纺-BH998".into()), formula: None });
+        app.wb.sheet_mut(0).set(10, 1, Cell { value: Value::Number(998.0), formula: None });
+        assert!(app.reapply_filter());
+        assert_eq!(app.wb.sheet(0).ordinary_filter().unwrap().range, (1, 0, 11, 1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&10));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&11));
+
+        // ========== Scenario B: hidden_rows_user (collapsed row outline) alignment ==========
+        let mut app_u = SheetApp::new_with_context(&ctx, None);
+        let orange = [237, 125, 49];
+        let orange_sid = app_u.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some(orange),
+            ..Default::default()
+        });
+        let date_sid = app_u.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app_u.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("日期".into()), formula: None });
+            let d1 = sheetcore::formula::functions::date_to_serial_in(
+                sheetcore::model::DateSystem::D1900, 2026, 12, 14,
+            )
+            .unwrap();
+            let d2 = sheetcore::formula::functions::date_to_serial_in(
+                sheetcore::model::DateSystem::D1900, 2026, 12, 15,
+            )
+            .unwrap();
+            for (r, code, d, colored) in [
+                (1u32, "宝纺-BH849", d1, true),
+                (2, "宝纺-BH849", d1, true),
+                (3, "宝纺-BH910", d2, true), // visible
+                (4, "宝纺-BH910", d2, true), // collapsed outline / manual hidden!
+                (5, "华雅-ONLY", d2, false), // collapsed outline / manual hidden!
+                (6, "华雅-ONLY", d2, false), // collapsed outline / manual hidden!
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                if colored {
+                    sh.set_style(r, 0, orange_sid);
+                }
+                sh.set(r, 1, Cell { value: Value::Number(d), formula: None });
+                sh.set_style(r, 1, date_sid);
+            }
+            sh.hidden_rows_user.insert_range(4, 6);
+            sh.filter = Some(Filter::new(0, 0, 6, 1));
+        }
+        let _ = open_popup(&mut app_u, 0);
+        {
+            let pop = app_u.dialogs.data.filter_popup.as_ref().unwrap();
+            // Only visible rows 1..=3 are counted: BH849 (2), BH910 (1); 华雅-ONLY excluded completely.
+            assert_eq!(pop.list.total_rows, 3);
+            let cnt_of = |name: &str| {
+                pop.list
+                    .items
+                    .iter()
+                    .position(|(v, _)| v == name)
+                    .map(|i| pop.list.counts[i])
+            };
+            assert_eq!(cnt_of("宝纺-BH849"), Some(2));
+            assert_eq!(cnt_of("宝纺-BH910"), Some(1));
+            assert_eq!(cnt_of("华雅-ONLY"), None);
+            let meta = pop.meta.as_ref().unwrap();
+            let orange_idx = meta.fill_colors.iter().position(|&c| c == Some(orange)).unwrap();
+            assert_eq!(meta.fill_color_counts[orange_idx], 3, "color count must exclude hidden_rows_user");
+        }
+        // Unhiding row 4 while popup stays open refreshes popup via hidden_rows_user_rev!
+        app_u.wb.sheet_mut(0).hidden_rows_user.remove(&4);
+        let _ = run(&mut app_u, vec![]);
+        {
+            let pop = app_u.dialogs.data.filter_popup.as_ref().unwrap();
+            let idx910 = pop.list.items.iter().position(|(v, _)| v == "宝纺-BH910").unwrap();
+            assert_eq!(pop.list.counts[idx910], 2, "unhiding row 4 must live-refresh popup count to 2");
+        }
+        // Re-hide row 4 -> count drops back to 1 -> click 重复项 + 确定 -> 0 visible singles!
+        app_u.wb.sheet_mut(0).hidden_rows_user.insert(4);
+        let out_u2 = run(&mut app_u, vec![]);
+        let dup_u = locate(&out_u2, "重复项").expect("重复项 in outline test");
+        let out_u3 = click(&mut app_u, dup_u.center());
+        let ok_u = locate(&out_u3, "确定").expect("确定 in outline test");
+        let _ = click(&mut app_u, ok_u.center());
+        {
+            let sh = app_u.wb.sheet(0);
+            let visible: Vec<u32> = (1..=6)
+                .filter(|r| !sh.hidden_rows.contains(r) && !sh.hidden_rows_user.contains(r))
+                .collect();
+            assert_eq!(visible, vec![1, 2], "BH910 must NOT leak as a visible single");
+            assert_eq!(
+                sh.hidden_rows_user.intervals(),
+                &[(4, 6)],
+                "AutoFilter must preserve hidden_rows_user"
+            );
+        }
+        // Date column meta also excludes hidden_rows_user (row 4..=6 hidden -> 2026-12-15 has count 1, not 4)
+        let _ = open_popup(&mut app_u, 1);
+        {
+            let pop_d = app_u.dialogs.data.filter_popup.as_ref().unwrap();
+            let meta_d = pop_d.meta.as_ref().unwrap();
+            assert_eq!(meta_d.date_counts.get(&(2026, 12, 14)), Some(&2));
+            assert_eq!(meta_d.date_counts.get(&(2026, 12, 15)), None, "filtered + user-hidden rows excluded");
+        }
+        app_u.dialogs.data.filter_popup = None;
+
+        // Async background worker (> 2048 rows) also excludes hidden_rows_user in both list & meta!
+        let mut big_wb = Workbook::new_blank();
+        let big_orange = big_wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some(orange),
+            ..Default::default()
+        });
+        {
+            let sh = &mut big_wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Code".into()), formula: None });
+            for r in 1..=2_100u32 {
+                let code = if r <= 2 { "DUP" } else if r <= 4 { "HALF_HIDDEN" } else { "OTHER" };
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                if r <= 4 {
+                    sh.set_style(r, 0, big_orange);
+                }
+            }
+            sh.hidden_rows_user.insert(4); // hides 1 of the 2 HALF_HIDDEN rows
+            sh.filter = Some(Filter::new(0, 0, 2_100, 0));
+        }
+        let mut big_pop = FilterPopup::open_for_range_in_workbook(
+            &big_wb,
+            0,
+            1,
+            (0, 0, 2_100, 0),
+            0,
+            egui::pos2(20.0, 20.0),
+            Some(ctx.clone()),
+        )
+        .unwrap();
+        let bg_list = big_pop
+            .loading
+            .take()
+            .expect("bg choices")
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let bg_meta = big_pop
+            .meta_loading
+            .take()
+            .expect("bg meta")
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let hh_idx = bg_list.items.iter().position(|(v, _)| v == "HALF_HIDDEN").unwrap();
+        assert_eq!(bg_list.counts[hh_idx], 1, "async worker must exclude hidden_rows_user");
+        let bg_orange_idx = bg_meta.fill_colors.iter().position(|&c| c == Some(orange)).unwrap();
+        assert_eq!(bg_meta.fill_color_counts[bg_orange_idx], 3, "async meta must exclude hidden_rows_user");
+
+        // ========== Scenario C: Same-column color filter mutual exclusion ==========
+        let mut app_c = SheetApp::new_with_context(&ctx, None);
+        let orange_c = app_c.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some(orange),
+            ..Default::default()
+        });
+        {
+            let sh = app_c.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            for (r, code, colored) in [
+                (1u32, "宝纺-BH849", true),
+                (2, "宝纺-BH849", true),
+                (3, "宝纺-BH910", true), // single row manually colored orange!
+                (4, "三和-TH062", false),
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                if colored {
+                    sh.set_style(r, 0, orange_c);
+                }
+            }
+            let mut f = Filter::new(0, 0, 4, 0);
+            f.set_col_colors(0, vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]);
+            sh.filter = Some(f);
+        }
+        app_c.recalc_filter_hidden();
+        assert_eq!(
+            (1..=4).filter(|r| !app_c.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // 1. Clicking 重复项 + 确定 clears stale same-column color_filters and hides single BH910!
+        let out_c = open_popup(&mut app_c, 0);
+        let dup_c = locate(&out_c, "重复项").expect("重复项 over color filter");
+        let out_c2 = click(&mut app_c, dup_c.center());
+        let ok_c = locate(&out_c2, "确定").expect("确定 over color filter");
+        let _ = click(&mut app_c, ok_c.center());
+        {
+            let sh = app_c.wb.sheet(0);
+            let f = sh.filter.as_ref().unwrap();
+            assert!(f.color_filters.is_empty() && f.multi_color_filters.is_empty());
+            assert_eq!(
+                (1..=4).filter(|r| !sh.hidden_rows.contains(r)).collect::<Vec<_>>(),
+                vec![1, 2],
+                "stale orange color filter must not leak single row 3"
+            );
+        }
+        // Undo restores the Orange color filter cleanly.
+        app_c.do_undo(false);
+        assert_eq!(
+            app_c.wb.sheet(0).filter.as_ref().unwrap().col_colors(0),
+            vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]
+        );
+        // Redo restores the 重复项 allows filter.
+        app_c.do_undo(true);
+
+        // 2. Switching from active `allows` to Color Filter via popup clears `allows`, keeps popup open,
+        // and clicking 确定 without touching checkboxes preserves the Color Filter!
+        let _ = open_popup(&mut app_c, 0);
+        app_c.dialogs.data.filter_popup.as_mut().unwrap().color_open = true;
+        let _ = run(&mut app_c, vec![]);
+        let out_col = run(&mut app_c, vec![]);
+        let orange_pos = a11y_contains(&out_col, "#ED7D31").expect("orange swatch");
+        let _ = click(&mut app_c, orange_pos);
+        assert!(app_c.dialogs.data.filter_popup.is_some(), "popup stays open after color pick");
+        {
+            let f = app_c.wb.sheet(0).filter.as_ref().unwrap();
+            assert!(f.allows.is_empty(), "picking color filter must clear stale allows on same col");
+            assert_eq!(f.col_colors(0), vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]);
+        }
+        let out_after_col = run(&mut app_c, vec![]);
+        let ok_keep_col = locate(&out_after_col, "确定").expect("确定 to dismiss after color pick");
+        let _ = click(&mut app_c, ok_keep_col.center());
+        assert!(app_c.dialogs.data.filter_popup.is_none());
+        assert_eq!(
+            app_c.wb.sheet(0).filter.as_ref().unwrap().col_colors(0),
+            vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))],
+            "clicking 确定 without touching checkboxes must keep the picked color filter"
+        );
     }
 }

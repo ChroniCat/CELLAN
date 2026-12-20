@@ -1474,6 +1474,189 @@ fn row_has_nonempty_in(sheet: &Sheet, r: u32, lo_c: u32, hi_c: u32) -> bool {
     }
 }
 
+fn formula_calls_subtotal_or_aggregate(formula: &str) -> bool {
+    let bytes = formula.as_bytes();
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if !in_str {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            if prev_ok {
+                for kw in [b"SUBTOTAL".as_slice(), b"AGGREGATE".as_slice()] {
+                    if i + kw.len() < bytes.len()
+                        && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw)
+                    {
+                        let mut j = i + kw.len();
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'(' {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn row_is_trailing_summary_in(sheet: &Sheet, r: u32, lo_c: u32, hi_c: u32) -> bool {
+    if !sheet.cells().row_has_any_in(r, lo_c, hi_c) {
+        return false;
+    }
+    let mut leading_text_checked = false;
+    let mut leading_is_summary = false;
+    if hi_c - lo_c <= 256 {
+        for c in lo_c..=hi_c {
+            let Some(v) = sheet.get_view(r, c) else {
+                continue;
+            };
+            if v.formula()
+                .is_some_and(|f| formula_calls_subtotal_or_aggregate(f.as_ref()))
+            {
+                return true;
+            }
+            if !leading_text_checked {
+                match v.value().as_ref() {
+                    Value::Empty => {
+                        if v.formula().is_some() {
+                            leading_text_checked = true;
+                        }
+                    }
+                    Value::Text(s) if !s.trim().is_empty() => {
+                        leading_text_checked = true;
+                        leading_is_summary = crate::flashfill::is_summary_label(s.as_ref());
+                    }
+                    Value::Text(_) => {
+                        if v.formula().is_some() {
+                            leading_text_checked = true;
+                        }
+                    }
+                    _ => {
+                        leading_text_checked = true;
+                    }
+                }
+            }
+        }
+        leading_is_summary
+    } else {
+        let mut min_col = u32::MAX;
+        for (cell_ref, v) in sheet.iter_rect_views((r, lo_c, r, hi_c)) {
+            let c = cell_ref.col;
+            if v.formula()
+                .is_some_and(|f| formula_calls_subtotal_or_aggregate(f.as_ref()))
+            {
+                return true;
+            }
+            let non_empty = v.formula().is_some()
+                || match v.value().as_ref() {
+                    Value::Empty => false,
+                    Value::Text(s) => !s.trim().is_empty(),
+                    _ => true,
+                };
+            if non_empty && c < min_col {
+                min_col = c;
+                leading_is_summary = match v.value().as_ref() {
+                    Value::Text(s) => crate::flashfill::is_summary_label(s.as_ref()),
+                    _ => false,
+                };
+            }
+        }
+        leading_is_summary
+    }
+}
+
+fn row_has_nonempty_or_merge_in(sheet: &Sheet, r: u32, c1: u32, c2: u32) -> bool {
+    if row_has_nonempty_in(sheet, r, c1, c2) {
+        return true;
+    }
+    sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+        mr1 <= r && r <= mr2 && mc1 <= c2 && mc2 >= c1 && cell_is_nonempty(sheet, mr1, mc1)
+    })
+}
+
+/// For an ordinary worksheet AutoFilter (`sheet.filter`, NOT a structured `Table` filter),
+/// expand `range.2` downward across contiguous non-empty rows directly below `range.2`.
+/// Stops before any blank row, overlapping `Table` or `PivotTable`, preserves full vertical
+/// merges, and excludes trailing `SUBTOTAL` / `AGGREGATE` summary rows.
+pub fn expanded_ordinary_autofilter_range(
+    sheet: &Sheet,
+    range: (u32, u32, u32, u32),
+    pivot_rects: &[(u32, u32, u32, u32)],
+) -> (u32, u32, u32, u32) {
+    let (r1, c1, r2, c2) = range;
+    if r2 < r1 || c2 < c1 {
+        return range;
+    }
+    if sheet.tables.iter().any(|t| t.filter_range() == Some(range)) {
+        return range;
+    }
+    let mut max_row = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(0);
+    for &(mr1, mc1, mr2, mc2) in &sheet.merges {
+        if mr2 > max_row && mc1 <= c2 && mc2 >= c1 && cell_is_nonempty(sheet, mr1, mc1) {
+            max_row = mr2;
+        }
+    }
+    max_row = max_row.min(crate::sync::MAX_ROWS - 1);
+    if r2 >= max_row {
+        return range;
+    }
+
+    let mut cur = r2;
+    while cur < max_row {
+        let next = cur + 1;
+        if !row_has_nonempty_or_merge_in(sheet, next, c1, c2) {
+            break;
+        }
+        let mut candidate_end = next;
+        loop {
+            let mut extended = candidate_end;
+            for &(mr1, mc1, mr2, mc2) in &sheet.merges {
+                if mr1 <= candidate_end && mr2 > extended && mc1 <= c2 && mc2 >= c1 {
+                    extended = mr2;
+                }
+            }
+            extended = extended.min(crate::sync::MAX_ROWS - 1);
+            if extended == candidate_end {
+                break;
+            }
+            candidate_end = extended;
+        }
+        let candidate_rect = (r1, c1, candidate_end, c2);
+        if sheet.overlaps_any_table(candidate_rect)
+            || pivot_rects.iter().any(|&(pr1, pc1, pr2, pc2)| {
+                pr1 <= candidate_rect.2
+                    && pr2 >= candidate_rect.0
+                    && pc1 <= candidate_rect.3
+                    && pc2 >= candidate_rect.1
+            })
+        {
+            break;
+        }
+        cur = candidate_end;
+    }
+
+    while cur > r2 {
+        let inside_vertical_merge = sheet
+            .merges
+            .iter()
+            .any(|&(mr1, mc1, mr2, mc2)| mr1 < cur && mr2 >= cur && mc1 <= c2 && mc2 >= c1);
+        if inside_vertical_merge || !row_is_trailing_summary_in(sheet, cur, c1, c2) {
+            break;
+        }
+        cur -= 1;
+    }
+
+    (r1, c1, cur, c2)
+}
+
 pub fn first_nonempty_row_in_cols(
     sheet: &Sheet,
     r1: u32,
@@ -5859,6 +6042,32 @@ pub fn collect_column_dates_and_colors_with_hidden(
     )
 }
 
+/// Combine another-column filter hidden mask with manually hidden / collapsed outline rows
+/// (`sheet.hidden_rows_user`) within `first..=last`. Zero allocation when `user_hidden` does
+/// not intersect `first..=last`.
+pub fn merge_hidden_with_user_hidden(
+    other_hidden: Option<crate::layout::HiddenIndices>,
+    user_hidden: &crate::layout::HiddenIndices,
+    first: u32,
+    last: u32,
+) -> Option<crate::layout::HiddenIndices> {
+    if first > last || !user_hidden.intersects_range(first, last) {
+        return other_hidden;
+    }
+    let mut intervals = other_hidden
+        .map(|h| h.intervals().to_vec())
+        .unwrap_or_default();
+    let spans = user_hidden.intervals();
+    let start = spans.partition_point(|&(_, end)| end < first);
+    for &(lo, hi) in &spans[start..] {
+        if lo > last {
+            break;
+        }
+        intervals.push((lo.max(first), hi.min(last)));
+    }
+    Some(crate::layout::HiddenIndices::from_intervals(intervals))
+}
+
 /// 在已预计算 `other_hidden` 与完整工作簿上下文中扫描筛选列内的日期层级与颜色元数据。
 pub fn collect_column_dates_and_colors_with_hidden_in_workbook(
     wb: &crate::Workbook,
@@ -8721,5 +8930,175 @@ mod tests {
         f_merge.set_col_colors(2, vec![ColorFilter::Fill(Some(orange))]);
         let h_merge = f_merge.hidden_row_intervals_in_workbook(&wb_adv, 0);
         assert_eq!((1..=4).filter(|r| !h_merge.contains(r)).collect::<Vec<_>>(), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn ordinary_autofilter_expansion_and_user_hidden_merge_cover_boundaries_merges_totals_tables_and_pivots() {
+        use crate::layout::HiddenIndices;
+        use crate::model::Workbook;
+        use crate::pivot_parse::external::ExternalPivot;
+        use crate::table::Table;
+
+        // 1. Contiguous append expands downward, excludes trailing SUBTOTAL / _xlfn.AGGREGATE,
+        // ignores string literal "SUBTOTAL(", and stops at a blank row.
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(1, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for (r, code, amt) in [
+                (2u32, "A1", 10.0),
+                (3, "A1", 20.0),
+                (4, "B1", 30.0),
+                (5, "C1", 40.0), // contiguous appended row 1
+                (6, "D1", 50.0), // contiguous appended row 2 with literal string mentioning SUBTOTAL(
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+            }
+            sh.set(
+                6,
+                0,
+                Cell {
+                    value: Value::Text("SUBTOTAL(ok)".into()),
+                    formula: Some("=\"SUBTOTAL(ok)\"".into()),
+                },
+            );
+            // Trailing summary rows directly below data (SUBTOTAL, _xlfn.AGGREGATE, and static "Total"/"合计")
+            sh.set(7, 0, Cell { value: Value::Text("小计".into()), formula: None });
+            sh.set(7, 1, Cell { value: Value::Number(150.0), formula: Some("=SUBTOTAL(109,B3:B7)".into()) });
+            sh.set(8, 0, Cell { value: Value::Text("总计".into()), formula: None });
+            sh.set(8, 1, Cell { value: Value::Number(150.0), formula: Some("=_xlfn.AGGREGATE(9,5,B3:B7)".into()) });
+            sh.set(9, 0, Cell { value: Value::Text("Total".into()), formula: None });
+            sh.set(9, 1, Cell { value: Value::Number(150.0), formula: None });
+            // Row 10 is blank; row 11 is separate block below blank row
+            sh.set(11, 0, Cell { value: Value::Text("备注".into()), formula: None });
+        }
+        assert_eq!(
+            wb.expanded_ordinary_autofilter_range(0, (1, 0, 4, 1)),
+            (1, 0, 6, 1),
+            "must absorb rows 5..=6, exclude trailing SUBTOTAL/AGGREGATE/Total rows 7..=9, and not cross blank row 10"
+        );
+
+        // 2. Vertical merges below filter.range.2 are kept intact and never split mid-merge.
+        let mut sh_m = Sheet::new("Merges");
+        sh_m.set(0, 0, Cell { value: Value::Text("Code".into()), formula: None });
+        sh_m.set(1, 0, Cell { value: Value::Text("X".into()), formula: None });
+        sh_m.set(2, 0, Cell { value: Value::Text("Y".into()), formula: None });
+        sh_m.merges.push((2, 0, 4, 0)); // rows 2..=4 vertically merged; rows 3..=4 have empty slave cells
+        sh_m.set(5, 0, Cell { value: Value::Text("Z".into()), formula: None });
+        assert_eq!(
+            expanded_ordinary_autofilter_range(&sh_m, (0, 0, 1, 0), &[]),
+            (0, 0, 5, 0),
+            "vertical merge anchor on row 2 must keep rows 2..=4 intact and continue to contiguous row 5"
+        );
+
+        // 3. Structured Table filter never expands; ordinary filter stops before downstream Table or Pivot.
+        let mut wb_tp = Workbook::new_blank();
+        {
+            let sh = &mut wb_tp.sheets[0];
+            for r in 0..=8u32 {
+                sh.set(r, 0, Cell { value: Value::Text(format!("R{r}").into()), formula: None });
+            }
+            sh.tables.push(Table {
+                name: "DownTbl".into(),
+                display: "DownTbl".into(),
+                range: (5, 0, 7, 1),
+                columns: vec!["K".into(), "V".into()],
+                column_ids: vec![1, 2],
+                header_row: true,
+                ..Default::default()
+            });
+        }
+        // Table's own filter range returns unchanged even though row 8 is contiguous below it.
+        assert_eq!(
+            wb_tp.expanded_ordinary_autofilter_range(0, (5, 0, 7, 1)),
+            (5, 0, 7, 1)
+        );
+        // Ordinary filter above table expands to row 4 and stops before table starting at row 5.
+        assert_eq!(
+            wb_tp.expanded_ordinary_autofilter_range(0, (0, 0, 2, 0)),
+            (0, 0, 4, 0)
+        );
+        // External pivot starting at row 4 stops ordinary filter at row 3.
+        let sid = wb_tp.sheets[0].identity;
+        wb_tp.external_pivots.push(ExternalPivot::stub_for_test(
+            sid,
+            "PivotStub".into(),
+            "xl/pivotTables/pivotTable1.xml".into(),
+            (4, 0, 4, 0),
+        ));
+        assert_eq!(
+            wb_tp.expanded_ordinary_autofilter_range(0, (0, 0, 2, 0)),
+            (0, 0, 3, 0)
+        );
+
+        // 4. reapply_sheet_filters expands active ordinary filter across contiguous rows,
+        // while keeping inactive ordinary filter untouched (clean no-op).
+        let mut wb_re = Workbook::new_blank();
+        {
+            let sh = &mut wb_re.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Tag".into()), formula: None });
+            for (r, k, t) in [(1u32, "Keep", "X"), (2, "Drop", "X"), (3, "NewDrop", "X"), (4, "Keep", "Y")] {
+                sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(t.into()), formula: None });
+            }
+            sh.filter = Some(Filter::new(0, 0, 2, 1));
+            sh.filter_dirty = false;
+        }
+        assert_eq!(wb_re.reapply_sheet_filters(0), Some((0, false)));
+        assert_eq!(wb_re.sheets[0].filter.as_ref().unwrap().range, (0, 0, 2, 1));
+        assert!(!wb_re.sheets[0].filter_dirty);
+
+        wb_re.sheets[0]
+            .filter
+            .as_mut()
+            .unwrap()
+            .allows
+            .insert(0, ["Keep".to_owned()].into_iter().collect());
+        assert_eq!(wb_re.reapply_sheet_filters(0), Some((2, true)));
+        assert_eq!(wb_re.sheets[0].filter.as_ref().unwrap().range, (0, 0, 4, 1));
+        assert!(wb_re.sheets[0].hidden_rows.contains(&2));
+        assert!(wb_re.sheets[0].hidden_rows.contains(&3));
+        assert!(!wb_re.sheets[0].hidden_rows.contains(&1));
+        assert!(!wb_re.sheets[0].hidden_rows.contains(&4));
+
+        // 5. apply_cell_filter_for_range preserves existing other-column criteria when expanding downward.
+        wb_re.sheets[0].set(5, 0, Cell { value: Value::Text("Keep".into()), formula: None });
+        wb_re.sheets[0].set(5, 1, Cell { value: Value::Text("X".into()), formula: None });
+        let expanded = wb_re.expanded_ordinary_autofilter_range(0, (0, 0, 4, 1));
+        assert_eq!(expanded, (0, 0, 5, 1));
+        wb_re
+            .apply_cell_filter_for_range(0, expanded, None, 1, |f| {
+                f.allows.insert(1, ["X".to_owned()].into_iter().collect());
+            })
+            .expect("expand + filter col 1");
+        let f_after = wb_re.sheets[0].filter.as_ref().unwrap();
+        assert_eq!(f_after.range, (0, 0, 5, 1));
+        assert_eq!(
+            f_after.allows.get(&0),
+            Some(&["Keep".to_owned()].into_iter().collect()),
+            "other-column filter on col 0 must survive downward expansion"
+        );
+        assert!(wb_re.sheets[0].hidden_rows.contains(&4), "row 4 (Tag=Y) must be hidden");
+        assert!(!wb_re.sheets[0].hidden_rows.contains(&5), "row 5 (Keep, X) must stay visible");
+
+        // 6. merge_hidden_with_user_hidden: zero-op outside range, exact clamped union inside range.
+        let mut user_h = HiddenIndices::new();
+        user_h.insert_range(2, 4);
+        user_h.insert_range(10, 12);
+        let other_h = HiddenIndices::from_intervals([(5, 6)]);
+        assert_eq!(
+            merge_hidden_with_user_hidden(Some(other_h.clone()), &user_h, 5, 9),
+            Some(other_h.clone()),
+            "non-intersecting hidden_rows_user must return other_hidden unchanged"
+        );
+        assert_eq!(
+            merge_hidden_with_user_hidden(None, &user_h, 5, 9),
+            None
+        );
+        let merged = merge_hidden_with_user_hidden(Some(other_h), &user_h, 3, 10).unwrap();
+        assert_eq!(merged.intervals(), &[(3, 6), (10, 10)]);
     }
 }

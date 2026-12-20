@@ -1162,6 +1162,12 @@ pub(crate) struct FilterPopup {
     list: filter_choices::Choices,
     loading: Option<std::sync::mpsc::Receiver<filter_choices::Choices>>,
     source: (u64, u64, u64, (u32, u32, u32, u32)),
+    /// 实际扫描与应用的筛选范围：表格筛选与 `source.3` 一致，普通自动筛选向下自动吸收紧邻新增的非空数据行。
+    effective_range: (u32, u32, u32, u32),
+    /// 上一次刷新弹窗时的 `sheet.hidden_rows_user.revision()`，用于手动隐藏或行分级折叠变化后同步重算计数。
+    hidden_rows_user_rev: u64,
+    /// 本次打开弹窗后用户是否操作过值列表/日期树（用于在保留颜色筛选直接点「确定」关闭与切换到值筛选之间做区分）。
+    selection_touched: bool,
     /// 同一区域在协作期间可能已被另一张表格接管。
     source_table: Option<String>,
     column_snapshot: sheetcore::sort_filter::FilterColumn,

@@ -1427,10 +1427,11 @@ impl SheetApp {
         let opens_right = parent_right + 2.0 + sub_width <= bounds.right();
         let col = st.col;
         let range = st.source.3;
-        let sh = self.wb.sheet(self.sheet_idx);
         if !st.refresh_source_in_workbook(&self.wb, self.sheet_idx, self.doc_gen) {
             return;
         }
+        let effective_range = st.effective_range;
+        let sh = self.wb.sheet(self.sheet_idx);
         let Some(filter) = sh.filter_for_range(range) else { return };
         let h = self.wb.display_cell(self.sheet_idx, range.0, col);
         let col_name = if h.is_empty() { cell_name(range.0, col) } else { h };
@@ -1454,12 +1455,28 @@ impl SheetApp {
             }
         }
         if st.meta.is_none() && st.loading.is_none() && st.meta_loading.is_none() {
-            let meta = sheetcore::sort_filter::collect_column_dates_and_colors_for_filter_in_workbook(
-                &self.wb,
-                self.sheet_idx,
-                filter,
-                col,
+            let mut effective_filter = filter.clone();
+            effective_filter.range = effective_range;
+            let other = effective_filter.without_col(col);
+            let other_hidden = if other.has_any_active() {
+                Some(other.hidden_row_intervals_in_workbook(&self.wb, self.sheet_idx))
+            } else {
+                None
+            };
+            let effective_hidden = sheetcore::sort_filter::merge_hidden_with_user_hidden(
+                other_hidden,
+                &sh.hidden_rows_user,
+                effective_range.0.saturating_add(1),
+                effective_range.2,
             );
+            let meta =
+                sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden_in_workbook(
+                    &self.wb,
+                    self.sheet_idx,
+                    effective_range,
+                    col,
+                    effective_hidden.as_ref(),
+                );
             st.set_filter_meta(filter, meta);
         }
         if let Some(rx) = &st.loading {
@@ -2310,6 +2327,7 @@ impl SheetApp {
                             if let Some(action) = pending_action {
                                 match action {
                                     DateTreeUiAction::Header(action, all_checked) => {
+                                        st.selection_touched = true;
                                         st.list.apply_date_header_action(
                                             action, searching, all_checked, &mut st.date_selected,
                                         );
@@ -2321,6 +2339,7 @@ impl SheetApp {
                                         st.list.date_tree.mark_expand_changed();
                                     }
                                     DateTreeUiAction::YearToggle(yi, target) => {
+                                        st.selection_touched = true;
                                         let ynode = &st.list.date_tree.years[yi];
                                         for &(k, _) in &st.list.date_tree.visible_days[ynode.day_start..ynode.day_end] {
                                             if searching {
@@ -2338,6 +2357,7 @@ impl SheetApp {
                                         st.list.date_tree.mark_selection_changed();
                                     }
                                     DateTreeUiAction::YearOnly(yi) => {
+                                        st.selection_touched = true;
                                         let ynode = &st.list.date_tree.years[yi];
                                         let kept: std::collections::HashSet<(i32, u32, u32)> = st
                                             .list
@@ -2364,6 +2384,7 @@ impl SheetApp {
                                         st.list.date_tree.mark_expand_changed();
                                     }
                                     DateTreeUiAction::MonthToggle(yi, mi, target) => {
+                                        st.selection_touched = true;
                                         let mnode = &st.list.date_tree.years[yi].months[mi];
                                         for &(k, _) in &st.list.date_tree.visible_days[mnode.day_start..mnode.day_end] {
                                             if searching {
@@ -2381,6 +2402,7 @@ impl SheetApp {
                                         st.list.date_tree.mark_selection_changed();
                                     }
                                     DateTreeUiAction::MonthOnly(yi, mi) => {
+                                        st.selection_touched = true;
                                         let mnode = &st.list.date_tree.years[yi].months[mi];
                                         let kept: std::collections::HashSet<(i32, u32, u32)> = st
                                             .list
@@ -2393,6 +2415,7 @@ impl SheetApp {
                                         apply = true;
                                     }
                                     DateTreeUiAction::DayToggle(key, target) => {
+                                        st.selection_touched = true;
                                         if searching {
                                             if target {
                                                 st.list.date_search_unchecked.remove(&key);
@@ -2407,11 +2430,13 @@ impl SheetApp {
                                         st.list.date_tree.mark_selection_changed();
                                     }
                                     DateTreeUiAction::DayOnly(key) => {
+                                        st.selection_touched = true;
                                         date_only_req =
                                             Some((std::collections::HashSet::from([key]), false));
                                         apply = true;
                                     }
                                     DateTreeUiAction::BlankToggle(b_on) => {
+                                        st.selection_touched = true;
                                         if searching {
                                             st.list.date_search_blank_unchecked = b_on;
                                         } else {
@@ -2420,6 +2445,7 @@ impl SheetApp {
                                         st.list.date_tree.mark_selection_changed();
                                     }
                                     DateTreeUiAction::BlankOnly => {
+                                        st.selection_touched = true;
                                         date_only_req =
                                             Some((std::collections::HashSet::new(), true));
                                         apply = true;
@@ -2446,6 +2472,7 @@ impl SheetApp {
                             list_h - 2.0,
                             &st.search,
                             &mut st.changed_choices,
+                            &mut st.selection_touched,
                         ) {
                             only_item_idx = Some(idx);
                             apply = true;
@@ -3110,7 +3137,7 @@ impl SheetApp {
 
         // -------- 应用
         if let Some(asc) = sort_req {
-            self.sort_filter_range(range, col, asc);
+            self.sort_filter_range(effective_range, col, asc);
             return;
         }
         if (clear_req || top_req.is_some() || dyn_req.is_some() || color_req.is_some()
@@ -3123,6 +3150,16 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
+        let is_ordinary = st.source_table.is_none();
+        let maybe_expand_ordinary = |next: &mut sheetcore::sort_filter::Filter,
+                                     before: &sheetcore::sort_filter::Filter| {
+            if is_ordinary
+                && effective_range != range
+                && (next.has_any_active() || next != before)
+            {
+                next.range = effective_range;
+            }
+        };
         if clear_req {
             let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
                 self.dialogs.data.filter_popup = None;
@@ -3130,8 +3167,11 @@ impl SheetApp {
             };
             let before = next.clone();
             next.clear_col_all(col);
+            maybe_expand_ordinary(&mut next, &before);
+            let applied_range = next.range;
             if next != before {
-                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
+                let anchor =
+                    crate::structural_ops::capture_filter_viewport_anchor(self, Some(applied_range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3144,19 +3184,19 @@ impl SheetApp {
                     before_hidden,
                     before_filter_dirty,
                     false,
-                    range,
+                    applied_range,
                 ) {
                     return;
                 }
                 crate::structural_ops::reanchor_viewport_after_filter_change(
                     self,
                     anchor,
-                    Some(range),
+                    Some(applied_range),
                     true,
                 );
             }
             self.status = self
-                .filter_match_summary_for_range(range)
+                .filter_match_summary_for_range(applied_range)
                 .unwrap_or_else(|| {
                     if en {
                         format!("Cleared filter on column {}", col_label(col))
@@ -3178,8 +3218,13 @@ impl SheetApp {
             next.criteria.remove(&col);
             next.date_groups.remove(&col);
             next.dynamic_filters.remove(&col);
+            next.color_filters.remove(&col);
+            next.multi_color_filters.remove(&col);
+            maybe_expand_ordinary(&mut next, &before);
+            let applied_range = next.range;
             if next != before {
-                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
+                let anchor =
+                    crate::structural_ops::capture_filter_viewport_anchor(self, Some(applied_range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3192,14 +3237,18 @@ impl SheetApp {
                     before_hidden,
                     before_filter_dirty,
                     false,
-                    range,
+                    applied_range,
                 ) {
                     return;
                 }
-                crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
+                crate::structural_ops::position_viewport_after_filter_apply(
+                    self,
+                    anchor,
+                    applied_range,
+                );
             }
             self.status = self
-                .filter_match_summary_for_range(range)
+                .filter_match_summary_for_range(applied_range)
                 .unwrap_or_else(|| {
                     if en {
                         format!(
@@ -3226,8 +3275,13 @@ impl SheetApp {
             next.criteria.remove(&col);
             next.date_groups.remove(&col);
             next.top_filters.remove(&col);
+            next.color_filters.remove(&col);
+            next.multi_color_filters.remove(&col);
+            maybe_expand_ordinary(&mut next, &before);
+            let applied_range = next.range;
             if next != before {
-                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
+                let anchor =
+                    crate::structural_ops::capture_filter_viewport_anchor(self, Some(applied_range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3240,14 +3294,18 @@ impl SheetApp {
                     before_hidden,
                     before_filter_dirty,
                     false,
-                    range,
+                    applied_range,
                 ) {
                     return;
                 }
-                crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
+                crate::structural_ops::position_viewport_after_filter_apply(
+                    self,
+                    anchor,
+                    applied_range,
+                );
             }
             self.status = self
-                .filter_match_summary_for_range(range)
+                .filter_match_summary_for_range(applied_range)
                 .unwrap_or_else(|| {
                     if en {
                         format!(
@@ -3269,9 +3327,23 @@ impl SheetApp {
                 return;
             };
             let before = next.clone();
+            if !next_colors.is_empty() {
+                next.allows.remove(&col);
+                next.criteria.remove(&col);
+                next.date_groups.remove(&col);
+                next.top_filters.remove(&col);
+                next.dynamic_filters.remove(&col);
+                st.selection_touched = false;
+                st.changed_choices = std::sync::Arc::default();
+                st.list.clear_drafts_for_color_switch();
+                st.date_draft = Default::default();
+            }
             next.set_col_colors(col, next_colors);
+            maybe_expand_ordinary(&mut next, &before);
+            let applied_range = next.range;
             if next != before {
-                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
+                let anchor =
+                    crate::structural_ops::capture_filter_viewport_anchor(self, Some(applied_range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3284,34 +3356,41 @@ impl SheetApp {
                     before_hidden,
                     before_filter_dirty,
                     false,
-                    range,
+                    applied_range,
                 ) {
                     return;
                 }
+                st.source.3 = applied_range;
                 if color_count == 0 {
                     crate::structural_ops::reanchor_viewport_after_filter_change(
                         self,
                         anchor,
-                        Some(range),
+                        Some(applied_range),
                         true,
                     );
                 } else {
-                    crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
+                    crate::structural_ops::position_viewport_after_filter_apply(
+                        self,
+                        anchor,
+                        applied_range,
+                    );
                 }
             }
-            self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
-                if color_count > 0 {
-                    if en {
-                        format!("Filtered column {} by {} color(s)", col_label(col), color_count)
+            self.status = self
+                .filter_match_summary_for_range(applied_range)
+                .unwrap_or_else(|| {
+                    if color_count > 0 {
+                        if en {
+                            format!("Filtered column {} by {} color(s)", col_label(col), color_count)
+                        } else {
+                            format!("{} 列已按 {} 种颜色筛选", cell_name(0, col), color_count)
+                        }
+                    } else if en {
+                        format!("Cleared color filter on column {}", col_label(col))
                     } else {
-                        format!("{} 列已按 {} 种颜色筛选", cell_name(0, col), color_count)
+                        format!("{} 列已清除颜色筛选", cell_name(0, col))
                     }
-                } else if en {
-                    format!("Cleared color filter on column {}", col_label(col))
-                } else {
-                    format!("{} 列已清除颜色筛选", cell_name(0, col))
-                }
-            });
+                });
             // 保持筛选面板打开，方便用户连续勾选多种颜色（如 7月 + 8月）
             self.dialogs.data.filter_popup = Some(st);
             return;
@@ -3330,13 +3409,18 @@ impl SheetApp {
                     next.date_groups.remove(&col);
                     next.top_filters.remove(&col);
                     next.dynamic_filters.remove(&col);
+                    next.color_filters.remove(&col);
+                    next.multi_color_filters.remove(&col);
                 }
                 None => {
                     next.criteria.remove(&col);
                 }
             }
+            maybe_expand_ordinary(&mut next, &before);
+            let applied_range = next.range;
             if next != before {
-                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
+                let anchor =
+                    crate::structural_ops::capture_filter_viewport_anchor(self, Some(applied_range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3349,7 +3433,7 @@ impl SheetApp {
                     before_hidden,
                     before_filter_dirty,
                     false,
-                    range,
+                    applied_range,
                 ) {
                     return;
                 }
@@ -3357,15 +3441,19 @@ impl SheetApp {
                     crate::structural_ops::reanchor_viewport_after_filter_change(
                         self,
                         anchor,
-                        Some(range),
+                        Some(applied_range),
                         true,
                     );
                 } else {
-                    crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
+                    crate::structural_ops::position_viewport_after_filter_apply(
+                        self,
+                        anchor,
+                        applied_range,
+                    );
                 }
             }
             self.status = self
-                .filter_match_summary_for_range(range)
+                .filter_match_summary_for_range(applied_range)
                 .unwrap_or_else(|| {
                     if en {
                         format!("Applied custom filter to column {}", col_label(col))
@@ -3384,6 +3472,7 @@ impl SheetApp {
                     .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
                     .unwrap_or(0);
                 let query = st.search.trim().to_lowercase();
+                let date_only_active = date_only_req.is_some();
                 let (final_dates, final_include_blanks) =
                     if let Some((only_dates, only_blanks)) = date_only_req {
                         (only_dates, date_has_blanks && only_blanks)
@@ -3441,11 +3530,18 @@ impl SheetApp {
                 };
                 let all_dates_on = final_dates.len() == total_days;
                 let all_on = all_dates_on && (!date_has_blanks || final_include_blanks);
+                let replace_color =
+                    date_only_active || !all_on || !query.is_empty() || st.selection_touched;
+                let mut applied_range = range;
                 if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
                     let before = next.clone();
                     next.criteria.remove(&col);
                     next.top_filters.remove(&col);
                     next.dynamic_filters.remove(&col);
+                    if replace_color {
+                        next.color_filters.remove(&col);
+                        next.multi_color_filters.remove(&col);
+                    }
                     if all_on {
                         next.date_groups.remove(&col);
                         next.allows.remove(&col);
@@ -3475,10 +3571,12 @@ impl SheetApp {
                             next.allows.remove(&col);
                         }
                     }
+                    maybe_expand_ordinary(&mut next, &before);
+                    applied_range = next.range;
                     if next != before {
                         let anchor = crate::structural_ops::capture_filter_viewport_anchor(
                             self,
-                            Some(range),
+                            Some(applied_range),
                         );
                         let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                         let Some((before_filter, before_hidden, _)) =
@@ -3492,87 +3590,104 @@ impl SheetApp {
                             before_hidden,
                             before_filter_dirty,
                             false,
-                            range,
+                            applied_range,
                         ) {
                             return;
                         }
-                        if all_on {
+                        if all_on && replace_color {
                             crate::structural_ops::reanchor_viewport_after_filter_change(
                                 self,
                                 anchor,
-                                Some(range),
+                                Some(applied_range),
                                 true,
                             );
                         } else {
                             crate::structural_ops::position_viewport_after_filter_apply(
-                                self, anchor, range,
+                                self,
+                                anchor,
+                                applied_range,
                             );
                         }
                     }
                 }
-                self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
-                    if all_on {
-                        if en {
-                            format!("Cleared date filter on column {}", col_label(col))
-                        } else {
-                            format!("{} 列已取消日期筛选", cell_name(0, col))
-                        }
-                    } else if final_dates.is_empty() && final_include_blanks {
-                        if en {
-                            format!("Filtered column {} (blanks only)", col_label(col))
-                        } else {
-                            format!("{} 列已筛选（仅空白）", cell_name(0, col))
-                        }
-                    } else if final_include_blanks {
-                        if en {
+                self.status = self
+                    .filter_match_summary_for_range(applied_range)
+                    .unwrap_or_else(|| {
+                        if all_on {
+                            if en {
+                                format!("Cleared date filter on column {}", col_label(col))
+                            } else {
+                                format!("{} 列已取消日期筛选", cell_name(0, col))
+                            }
+                        } else if final_dates.is_empty() && final_include_blanks {
+                            if en {
+                                format!("Filtered column {} (blanks only)", col_label(col))
+                            } else {
+                                format!("{} 列已筛选（仅空白）", cell_name(0, col))
+                            }
+                        } else if final_include_blanks {
+                            if en {
+                                format!(
+                                    "Filtered column {} by date ({} date(s) and blanks)",
+                                    col_label(col),
+                                    final_dates.len()
+                                )
+                            } else {
+                                format!(
+                                    "{} 列已按日期筛选（保留 {} 个日期及空白）",
+                                    cell_name(0, col),
+                                    final_dates.len()
+                                )
+                            }
+                        } else if en {
                             format!(
-                                "Filtered column {} by date ({} date(s) and blanks)",
+                                "Filtered column {} by date ({} date(s))",
                                 col_label(col),
                                 final_dates.len()
                             )
                         } else {
                             format!(
-                                "{} 列已按日期筛选（保留 {} 个日期及空白）",
+                                "{} 列已按日期筛选（保留 {} 个日期）",
                                 cell_name(0, col),
                                 final_dates.len()
                             )
                         }
-                    } else if en {
-                        format!(
-                            "Filtered column {} by date ({} date(s))",
-                            col_label(col),
-                            final_dates.len()
-                        )
-                    } else {
-                        format!(
-                            "{} 列已按日期筛选（保留 {} 个日期）",
-                            cell_name(0, col),
-                            final_dates.len()
-                        )
-                    }
-                });
+                    });
                 return;
             }
+            let has_value_edit_draft = only_item_idx.is_some()
+                || !st.search.trim().is_empty()
+                || !st.changed_choices.is_empty()
+                || st.list.has_bulk_draft()
+                || st.selection_touched;
             let (allowed, all_on, count) = if let Some(idx) = only_item_idx {
                 std::mem::take(&mut st.list).into_only_item_for_apply(idx)
             } else {
                 std::mem::take(&mut st.list).into_allowed_set_for_apply(&st.search)
             };
+            let replace_color = !all_on || has_value_edit_draft;
+            let mut applied_range = range;
             if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
                 let before = next.clone();
                 next.criteria.remove(&col);
                 next.date_groups.remove(&col);
                 next.top_filters.remove(&col);
                 next.dynamic_filters.remove(&col);
+                if replace_color {
+                    next.color_filters.remove(&col);
+                    next.multi_color_filters.remove(&col);
+                }
                 if all_on {
                     next.allows.remove(&col);
                 } else {
                     next.allows.insert(col, allowed);
                 }
+                maybe_expand_ordinary(&mut next, &before);
+                applied_range = next.range;
                 if next != before {
                     let anchor = crate::structural_ops::capture_filter_viewport_anchor(
                         self,
-                        Some(range),
+                        Some(applied_range),
                     );
                     let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                     let Some((before_filter, before_hidden, _)) =
@@ -3586,37 +3701,41 @@ impl SheetApp {
                         before_hidden,
                         before_filter_dirty,
                         false,
-                        range,
+                        applied_range,
                     ) {
                         return;
                     }
-                    if all_on {
+                    if all_on && replace_color {
                         crate::structural_ops::reanchor_viewport_after_filter_change(
                             self,
                             anchor,
-                            Some(range),
+                            Some(applied_range),
                             true,
                         );
                     } else {
                         crate::structural_ops::position_viewport_after_filter_apply(
-                            self, anchor, range,
+                            self,
+                            anchor,
+                            applied_range,
                         );
                     }
                 }
             }
-            self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
-                if all_on {
-                    if en {
-                        format!("Cleared filter on column {}", col_label(col))
+            self.status = self
+                .filter_match_summary_for_range(applied_range)
+                .unwrap_or_else(|| {
+                    if all_on {
+                        if en {
+                            format!("Cleared filter on column {}", col_label(col))
+                        } else {
+                            format!("{} 列已取消筛选", cell_name(0, col))
+                        }
+                    } else if en {
+                        format!("Filtered column {} ({} value(s) kept)", col_label(col), count)
                     } else {
-                        format!("{} 列已取消筛选", cell_name(0, col))
+                        format!("{} 列已筛选（保留 {} 个值）", cell_name(0, col), count)
                     }
-                } else if en {
-                    format!("Filtered column {} ({} value(s) kept)", col_label(col), count)
-                } else {
-                    format!("{} 列已筛选（保留 {} 个值）", cell_name(0, col), count)
-                }
-            });
+                });
             return;
         }
         if cancel {

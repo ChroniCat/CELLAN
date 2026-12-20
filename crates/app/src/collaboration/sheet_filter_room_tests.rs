@@ -1247,3 +1247,203 @@ fn collab_sheet_filter_hover_only_this_item_converges_and_undoes_across_peers() 
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_sheet_filter_expanded_duplicates_user_hidden_and_color_clear_converge_and_undo() {
+    let env = crate::test_env::TestEnv::new("collab-sheet-filter-dup-fix");
+    let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xlsx_path = env.path("dup_collab.xlsx");
+    let orange = [237, 125, 49];
+    let mut wb = Workbook::new_blank();
+    let orange_sid = wb.styles.intern(CellStyle {
+        fill: Some(orange),
+        ..Default::default()
+    });
+    {
+        let sh = &mut wb.sheets[0];
+        sh.name = "Receivable".into();
+        sh.set(0, 0, cell_text("柜号"));
+        sh.set(0, 1, cell_text("金额"));
+        for (r, code, amt, colored) in [
+            (1u32, "宝纺-BH849", 100.0, true),
+            (2, "宝纺-BH849", 200.0, true),
+            (3, "宝纺-BH910", 300.0, true), // single (also orange)
+            (4, "三和-TH062", 400.0, false),
+            (5, "三和-TH062", 500.0, false), // manually hidden in hidden_rows_user
+        ] {
+            sh.set(r, 0, cell_text(code));
+            sh.set(r, 1, cell_num(amt));
+            if colored {
+                sh.set_style(r, 0, orange_sid);
+            }
+        }
+        sh.hidden_rows_user.insert(5);
+        sh.set(9, 0, cell_text("合计"));
+        sh.set(9, 1, cell_formula("=SUBTOTAL(109,B2:B8)"));
+        let mut f = Filter::new(0, 0, 5, 1);
+        f.set_col_colors(0, vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]);
+        sh.filter = Some(f);
+    }
+    let initial_hidden = wb.filtered_rows_for_sheet(0);
+    wb.sheets[0].hidden_rows = initial_hidden;
+    sheetcore::formula::recalc_all(&mut wb);
+    sheetcore::xlsx::save_atomic(&xlsx_path, &wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&xlsx_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "host and guest join",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].net.as_ref().unwrap().supports_sheet_filter_sync()
+        },
+    );
+
+    // Host appends two contiguous single rows (6 and 7) directly below filter.range.2 (5).
+    for (r, code, amt) in [(6u32, "宝纺-BH911", "600"), (7, "宝纺-BH912", "700")] {
+        host.sel = (r, 0);
+        host.sel_end = (r, 0);
+        host.begin_edit(Some(code.into()));
+        assert!(host.commit_edit(None));
+        host.sel = (r, 1);
+        host.sel_end = (r, 1);
+        host.begin_edit(Some(amt.into()));
+        assert!(host.commit_edit(None));
+    }
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "appended contiguous rows reach guest",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).value(6, 0) == Value::Text("宝纺-BH911".into())
+                    && a.wb.sheet(0).value(7, 0) == Value::Text("宝纺-BH912".into())
+            })
+        },
+    );
+
+    fn find_text_rect(
+        shapes: &[egui::epaint::Shape],
+        needle: &str,
+        out: &mut Option<egui::Rect>,
+    ) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.job.text == needle && out.is_none() {
+                        *out = Some(ts.visual_bounding_rect());
+                    }
+                }
+                egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                _ => {}
+            }
+        }
+    }
+    let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        let mut found = None;
+        for clipped in &out.shapes {
+            find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    };
+    let popup_ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+    let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        popup_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |c| app.filter_dialog(c),
+        )
+    };
+    let click = |app: &mut SheetApp, pos: egui::Pos2| {
+        let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    };
+
+    // Guest opens FilterPopup -> sees expanded range (0..=7) and excludes hidden_rows_user row 5,
+    // clicks 重复项 + 确定 -> clears stale color filter, expands filter.range, hides rows 3..=7!
+    let range = guest.wb.sheet(0).ordinary_filter().unwrap().range;
+    guest.dialogs.data.filter_popup = FilterPopup::open_for_range_in_workbook(
+        &guest.wb,
+        0,
+        guest.doc_gen,
+        range,
+        0,
+        egui::pos2(60.0, 60.0),
+        Some(popup_ctx.clone()),
+    );
+    let _ = run(&mut guest, vec![]);
+    let out = run(&mut guest, vec![]);
+    let dup_rect = locate(&out, "重复项").expect("重复项 pill on guest");
+    let out2 = click(&mut guest, dup_rect.center());
+    let ok_rect = locate(&out2, "确定").expect("确定 button on guest");
+    let _ = click(&mut guest, ok_rect.center());
+    assert!(guest.dialogs.data.filter_popup.is_none());
+
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "expanded duplicates filter converges on host and guest",
+        |p| {
+            p.iter().all(|a| {
+                let sh = a.wb.sheet(0);
+                let Some(f) = sh.ordinary_filter() else { return false };
+                f.range == (0, 0, 7, 1)
+                    && f.color_filters.is_empty()
+                    && f.multi_color_filters.is_empty()
+                    && !sh.hidden_rows.contains(&1)
+                    && !sh.hidden_rows.contains(&2)
+                    && (3..=7).all(|r| sh.hidden_rows.contains(&r))
+                    && sh.hidden_rows_user.contains(&5)
+                    && sh.value(9, 1) == Value::Number(300.0)
+            })
+        },
+    );
+
+    // Guest undoes -> both peers roll back to original range (0,0,5,1) and orange color filter!
+    assert!(guest.apply_undo(false));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "guest undo restores original range and color filter on both peers",
+        |p| {
+            p.iter().all(|a| {
+                let sh = a.wb.sheet(0);
+                let Some(f) = sh.ordinary_filter() else { return false };
+                f.range == (0, 0, 5, 1)
+                    && f.col_colors(0) == vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]
+                    && f.allows.is_empty()
+                    && sh.hidden_rows_user.contains(&5)
+            })
+        },
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
