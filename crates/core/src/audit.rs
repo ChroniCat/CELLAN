@@ -960,7 +960,7 @@ pub struct AuditColdArchive {
     pub author_dict: Vec<AuditAuthor>,
     pub sheet_dict: Vec<String>,
     pub rollup: AuditRollup,
-    pub commits: Vec<AuditCommit>,
+    pub commits: Vec<Arc<AuditCommit>>,
 }
 
 /// 协作联署待提交输入
@@ -1008,13 +1008,13 @@ pub struct AuditLog {
     /// 当前存活工作表名称 -> 持久化审计槽位 `sheet_idx`（跨重命名、新建同名表、保存与重开精确识别同一张表）
     pub live_sheet_slots: Vec<(String, u16)>,
     pub rollups: Vec<AuditRollup>,
-    pub commits: Vec<AuditCommit>,
+    pub commits: Vec<Arc<AuditCommit>>,
     /// 按 `(sheet_idx, row, col)` 严格升序排列的单元格最后修改溯源表
     pub blame: Vec<BlameRecord>,
     /// 是否启用严格防篡改告警（`true` 时外部软件修改/剥离触发高危红警；`false` 时按 WPS/Excel 兼容的中性外部编辑提示处理）
     pub strict_tamper_alert: bool,
     /// 最近一次压缩落盘时刚被折叠掉的详细提交（供 UI 立即导出 `.cellan-audit` 冷归档，不重复写入 `.xlsx`）
-    pub last_compacted: Option<AuditColdArchive>,
+    pub last_compacted: Option<Arc<AuditColdArchive>>,
     /// 紧凑编码字节缓存（按 128-bit 结构指纹自校验，避免 `compact_if_needed` / `verify_against_workbook` / 保存落盘重复执行 JSON + Varint + Level-6 DEFLATE）
     compact_cache: CompactBytesCache,
 }
@@ -1140,7 +1140,7 @@ struct AuditLogHeader {
     #[serde(rename = "ro", default, skip_serializing_if = "Vec::is_empty")]
     rollups: Vec<AuditRollup>,
     #[serde(rename = "cm", default, skip_serializing_if = "Vec::is_empty")]
-    commits: Vec<AuditCommit>,
+    commits: Vec<Arc<AuditCommit>>,
     #[serde(rename = "sa", default, skip_serializing_if = "std::ops::Not::not")]
     strict_tamper_alert: bool,
 }
@@ -2972,7 +2972,7 @@ impl AuditLog {
         let digest = commit.compute_hash(&log.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        log.commits.push(commit);
+        log.commits.push(Arc::new(commit));
 
         // 为现有每张工作表分配独立持久化槽位，再为非空单元格建立初始基线 Blame（若不超过上限）
         let mut blame = Vec::new();
@@ -3006,7 +3006,7 @@ impl AuditLog {
     }
 
     pub fn head(&self) -> Option<&AuditCommit> {
-        self.commits.last()
+        self.commits.last().map(Arc::as_ref)
     }
 
     /// 是否处于严格防篡改告警模式（头标记或任一已签名提交开启严格模式即为 `true`，防止未签名降级）
@@ -3477,7 +3477,7 @@ impl AuditLog {
         let digest = commit.compute_hash(&self.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        self.commits.push(commit);
+        self.commits.push(Arc::new(commit));
 
         // 4. 归并有序 Blame（内存有界、百万格批量操作 O(MAX_BLAME_ENTRIES)）
         blame_collector.finish_into(&mut self.blame, seq);
@@ -3485,7 +3485,7 @@ impl AuditLog {
         // 若超限，自动执行滚动折叠（保留链条连续性，同时产生可导出冷归档包）
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
-        Ok(self.commits.last().expect("commit just pushed"))
+        Ok(self.commits.last().map(Arc::as_ref).expect("commit just pushed"))
     }
 
     /// 流式比对 `baseline` 与 `current` 并直接生成签名提交：
@@ -3829,12 +3829,12 @@ impl AuditLog {
         let digest = commit.compute_hash(&self.doc_id);
         commit.commit_hash = hex_encode(&digest);
         commit.sig_hex = keypair.sign_digest(&digest)?;
-        self.commits.push(commit);
+        self.commits.push(Arc::new(commit));
 
         blame_collector.finish_into(&mut self.blame, seq);
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
-        Ok(Some(self.commits.last().expect("commit just pushed")))
+        Ok(Some(self.commits.last().map(Arc::as_ref).expect("commit just pushed")))
     }
 
     /// 检查提交数与压缩后字节体积是否超过硬上限；超出则将最老的一批提交折叠为带签名与 Merkle 根的 `AuditRollup`
@@ -3890,7 +3890,7 @@ impl AuditLog {
                 (self.commits.len() / 2).max(1).min(self.commits.len() - 2)
             };
 
-            let folded: Vec<AuditCommit> = self.commits.drain(0..fold_count).collect();
+            let folded: Vec<Arc<AuditCommit>> = self.commits.drain(0..fold_count).collect();
             let first = folded.first().unwrap();
             let last = folded.last().unwrap();
 
@@ -3925,14 +3925,14 @@ impl AuditLog {
             rollup.rollup_hash = hex_encode(&digest);
             rollup.sig_hex = keypair.sign_digest(&digest)?;
 
-            self.last_compacted = Some(AuditColdArchive {
+            self.last_compacted = Some(Arc::new(AuditColdArchive {
                 version: AUDIT_FORMAT_VERSION,
                 doc_id: self.doc_id.clone(),
                 author_dict: self.author_dict.clone(),
                 sheet_dict: self.sheet_dict.clone(),
                 rollup: rollup.clone(),
                 commits: folded,
-            });
+            }));
             self.rollups.push(rollup);
             compacted_any = true;
         }
@@ -4400,7 +4400,7 @@ impl AuditLog {
             }
             let mut digest = c.compute_hash(&archive.doc_id);
             if hex_encode(&digest) != c.commit_hash {
-                let mut repaired = c.clone();
+                let mut repaired = (**c).clone();
                 if repair_legacy_float_drift_commit(
                     &archive.doc_id,
                     &archive.author_dict,
@@ -4587,7 +4587,7 @@ impl AuditLog {
             #[serde(rename = "ro", skip_serializing_if = "<[_]>::is_empty")]
             rollups: &'a [AuditRollup],
             #[serde(rename = "cm", skip_serializing_if = "<[_]>::is_empty")]
-            commits: &'a [AuditCommit],
+            commits: &'a [Arc<AuditCommit>],
             #[serde(rename = "sa", skip_serializing_if = "std::ops::Not::not")]
             strict_tamper_alert: bool,
         }
@@ -4813,7 +4813,7 @@ impl AuditLog {
                 .iter()
                 .any(|ch| matches!(ch.before, AuditSnap::Num(_)) || matches!(ch.after, AuditSnap::Num(_)))
             {
-                let _ = repair_legacy_float_drift_commit(&doc_id, &self.author_dict, c);
+                let _ = repair_legacy_float_drift_commit(&doc_id, &self.author_dict, Arc::make_mut(c));
             }
         }
     }
@@ -6657,14 +6657,14 @@ mod tests {
         strict_log.strict_tamper_alert = false;
         assert!(strict_log.is_strict_tamper_alert());
         // 企图连 commit.strict_alert 一并抹除 -> 必须触发 BrokenHashChain / InvalidCommitSignature 红警
-        strict_log.commits[0].strict_alert = false;
+        Arc::make_mut(&mut strict_log.commits[0]).strict_alert = false;
         let downgrade_v = strict_log.verify_against_workbook(&wb);
         assert_eq!(downgrade_v.severity, AuditSeverity::Tampered);
         assert!(downgrade_v.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
 
         // 2. 模拟人为修改内嵌日志里的金额 -> 即使普通模式也必须报 BrokenHashChain 红警
         let mut tampered_log = log.clone();
-        tampered_log.commits[1].cells[0].after = AuditSnap::Num(100.0);
+        Arc::make_mut(&mut tampered_log.commits[1]).cells[0].after = AuditSnap::Num(100.0);
         let tam_v = tampered_log.verify_against_workbook(&wb);
         assert_eq!(tam_v.severity, AuditSeverity::Tampered);
         assert!(tam_v.should_show_top_banner());
@@ -6673,7 +6673,7 @@ mod tests {
         // 3. 模拟修改日志并重算 commit_hash 但伪造签名 -> 必须报 InvalidCommitSignature 红警
         let mut forged = tampered_log.clone();
         let new_h = forged.commits[1].compute_hash(&forged.doc_id);
-        forged.commits[1].commit_hash = hex_encode(&new_h);
+        Arc::make_mut(&mut forged.commits[1]).commit_hash = hex_encode(&new_h);
         let forge_v = forged.verify_against_workbook(&wb);
         assert_eq!(forge_v.severity, AuditSeverity::Tampered);
         assert!(forge_v.should_show_top_banner());
@@ -6721,8 +6721,8 @@ mod tests {
         let av = log.verify_cold_archive(&archive);
         assert!(av.valid, "{}", av.summary);
 
-        let mut bad_archive = archive.clone();
-        bad_archive.commits[0].action = "伪造动作".into();
+        let mut bad_archive = (*archive).clone();
+        Arc::make_mut(&mut bad_archive.commits[0]).action = "伪造动作".into();
         assert!(!log.verify_cold_archive(&bad_archive).valid);
 
         // 即使第 1 行早已被折叠进 Rollup，单元格 Blame 依然能精准查出修改人与序号！
@@ -6791,10 +6791,10 @@ mod tests {
 
         // 篡改访客联署签名 -> 必须检测失败
         let mut bad = log.clone();
-        bad.commits[1].co_signers[0].sig_hex = "00".repeat(64);
+        Arc::make_mut(&mut bad.commits[1]).co_signers[0].sig_hex = "00".repeat(64);
         let bad_h = bad.commits[1].compute_hash(&bad.doc_id);
-        bad.commits[1].commit_hash = hex_encode(&bad_h);
-        bad.commits[1].sig_hex = kp_host.sign_digest(&bad_h).unwrap();
+        Arc::make_mut(&mut bad.commits[1]).commit_hash = hex_encode(&bad_h);
+        Arc::make_mut(&mut bad.commits[1]).sig_hex = kp_host.sign_digest(&bad_h).unwrap();
         let bv = bad.verify_against_workbook(&wb);
         assert_eq!(bv.severity, AuditSeverity::Tampered);
         assert!(bv.issues.iter().any(|i| i.kind == AuditIssueKind::InvalidCoSignerSignature));
@@ -7294,7 +7294,7 @@ mod tests {
         // 模拟旧版未开启 float_roundtrip 时重开再保存：把提交 #2 的浮点按旧解析器劣化后落盘
         let mut drifted_log = log.clone();
         let mut drifted_count = 0usize;
-        for ch in &mut drifted_log.commits[1].cells {
+        for ch in &mut Arc::make_mut(&mut drifted_log.commits[1]).cells {
             if let AuditSnap::Num(v) = ch.after {
                 let legacy = legacy_serde_json_roundtrip_f64(v).unwrap();
                 if legacy.to_bits() != v.to_bits() {
@@ -7328,7 +7328,7 @@ mod tests {
 
         // 2. 真实篡改（哪怕仅改小数点后几位，或签名无效）必须 100% 拦截，绝不可被自愈逻辑放过
         let mut tampered = log.clone();
-        tampered.commits[1].cells[0].after = AuditSnap::Num(51.2481783755_f64);
+        Arc::make_mut(&mut tampered.commits[1]).cells[0].after = AuditSnap::Num(51.2481783755_f64);
         let tampered_bytes = tampered.encode_compact_bytes().unwrap();
         let tampered_dec = AuditLog::decode_compact_bytes(&tampered_bytes).unwrap();
         let tv = tampered_dec.verify_against_workbook(&wb);
@@ -7336,7 +7336,7 @@ mod tests {
         assert!(tv.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
 
         let mut bad_sig = drifted_log;
-        bad_sig.commits[1].sig_hex = "00".repeat(64);
+        Arc::make_mut(&mut bad_sig.commits[1]).sig_hex = "00".repeat(64);
         let bad_sig_bytes = bad_sig.encode_compact_bytes().unwrap();
         let bad_sig_dec = AuditLog::decode_compact_bytes(&bad_sig_bytes).unwrap();
         let bsv = bad_sig_dec.verify_against_workbook(&wb);
@@ -7390,7 +7390,7 @@ mod tests {
         // 模拟旧版导出的 1-ULP 漂移冷归档包也可密码学自愈验真
         let mut legacy_archive = decoded_archive;
         for c in &mut legacy_archive.commits {
-            for ch in &mut c.cells {
+            for ch in &mut Arc::make_mut(c).cells {
                 if let AuditSnap::Num(v) = ch.after {
                     ch.after = AuditSnap::Num(legacy_serde_json_roundtrip_f64(v).unwrap());
                 }
@@ -7786,10 +7786,10 @@ mod tests {
         log.max_embedded_bytes = 256 * 1024;
         check_eq(&log, "mut-max_embedded_bytes");
 
-        log.commits[1].action = "改名操作".into();
+        Arc::make_mut(&mut log.commits[1]).action = "改名操作".into();
         check_eq(&log, "mut-commit-action");
 
-        log.commits[1].cells[0].after = AuditSnap::Num(42.5);
+        Arc::make_mut(&mut log.commits[1]).cells[0].after = AuditSnap::Num(42.5);
         check_eq(&log, "mut-cell-snap");
 
         if let Some(b) = log.blame.first_mut() {
@@ -7943,5 +7943,51 @@ mod tests {
         assert!(clean_custom.contains("ClientTag") && clean_custom.contains("KeepMe"));
         let clean_wb = crate::xlsx::load(&clean_path).unwrap();
         assert!(verify_workbook_audit(&clean_wb).is_none());
+    }
+
+    #[test]
+    fn audit_log_clone_shares_commit_and_cold_archive_arcs() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.max_detailed_commits = 4;
+
+        for step in 1..=6u32 {
+            let base = wb.clone();
+            wb.sheets[0].set(step, 0, Cell { value: Value::Number(step as f64), formula: None });
+            let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+            log.append_commit(
+                &wb,
+                alice.clone(),
+                &kp,
+                "保存",
+                &diff,
+                &[],
+                None,
+                1_700_000_000_000 + step as u64 * 1000,
+            )
+            .unwrap();
+        }
+        assert!(!log.rollups.is_empty(), "must compact into at least one rollup");
+        let arch_before = log.last_compacted.as_ref().expect("compaction must populate last_compacted");
+        let cloned = log.clone();
+        assert_eq!(cloned.commits.len(), log.commits.len());
+        for (a, b) in log.commits.iter().zip(cloned.commits.iter()) {
+            assert!(Arc::ptr_eq(a, b), "AuditLog::clone must share Arc<AuditCommit> entries");
+        }
+        let arch_cloned = cloned.last_compacted.as_ref().expect("cloned log must retain last_compacted");
+        assert!(
+            Arc::ptr_eq(arch_before, arch_cloned),
+            "AuditLog::clone must share Option<Arc<AuditColdArchive>>"
+        );
+        // Compact binary and cold archive JSON roundtrip must remain identical.
+        let bytes = log.encode_compact_bytes().unwrap();
+        let decoded = AuditLog::decode_compact_bytes(&bytes).unwrap();
+        assert_eq!(decoded.commits, log.commits);
+        let arch_json = serde_json::to_vec(arch_before.as_ref()).unwrap();
+        let decoded_arch: AuditColdArchive = serde_json::from_slice(&arch_json).unwrap();
+        assert!(log.verify_cold_archive(&decoded_arch).valid);
     }
 }

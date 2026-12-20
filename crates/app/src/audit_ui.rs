@@ -3314,6 +3314,7 @@ impl SheetApp {
         audit_state.auto_enable_disabled = false;
 
         let had_receipt = audit_rcpt.is_some();
+        let compacted_this_save = audit_rcpt.as_ref().is_some_and(|r| r.compacted_this_save);
         let precomputed_ver = audit_rcpt
             .as_mut()
             .and_then(|r| r.precomputed_verification.take());
@@ -3426,7 +3427,7 @@ impl SheetApp {
             if let Some(n) = net.filter(|n| n.hosting) {
                 n.publish_audit_sync_arc(Arc::clone(log));
             }
-            if let Some(arch) = log.last_compacted.as_ref() {
+            if compacted_this_save && let Some(arch) = log.last_compacted.as_ref() {
                 extra_note = Some(format!(
                     "审计日志已自动滚动折叠 #{}..#{} 以控制文件体积（可在审计窗口导出冷归档包留存）",
                     arch.rollup.from_seq, arch.rollup.to_seq
@@ -7435,7 +7436,7 @@ mod tests {
         }
 
         let mut tampered_log = log.clone();
-        tampered_log.commits.last_mut().unwrap().sig_hex = "00".repeat(64);
+        Arc::make_mut(tampered_log.commits.last_mut().unwrap()).sig_hex = "00".repeat(64);
         let tampered_payload = tampered_log.encode_base64().unwrap();
 
         // Prepare guest SheetApp aligned to latest workbook state #5.
@@ -7771,6 +7772,7 @@ mod tests {
             consumed_external_gap: false,
             cleared_for_xls: false,
             committed_rev_len: 1,
+            compacted_this_save: false,
             precomputed_verification: Some(None),
         });
         drop(save_ctx);
@@ -7884,5 +7886,108 @@ mod tests {
             collected_after >= collected_before + 6,
             "shared audit verify worker must run per-job heap collection after every job"
         );
+    }
+
+    #[test]
+    fn audit_compaction_notice_fires_only_on_new_rollup_and_cold_archive_stays_exportable() {
+        let env = crate::test_env::TestEnv::new("audit-rollup-notice");
+        let path = env.path("rollup_twice.xlsx");
+        let mut init_wb = Workbook::new_blank();
+        init_wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sheetcore::xlsx::save_atomic(&path, &init_wb).unwrap();
+
+        let wait_open = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+                app.poll_open();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.tasks.open_rx.is_none(), "打开工作簿超时");
+        };
+        let wait_save = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.has_pending_save() && Instant::now() < deadline {
+                app.poll_save();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!app.has_pending_save(), "保存工作簿超时");
+        };
+
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.app.my_name = "王财务".into();
+        app.open_path(path.clone());
+        wait_open(&mut app);
+
+        app.enable_audit_for_current_workbook();
+        app.save(false);
+        wait_save(&mut app);
+
+        // Lower max_detailed_commits to 4 so the 5th commit triggers compaction.
+        {
+            let mut next = (**app.wb.audit.log.as_ref().unwrap()).clone();
+            next.max_detailed_commits = 4;
+            app.wb.audit.log = Some(Arc::new(next));
+        }
+        // Saves #2, #3, #4 stay within limit (4 commits, 0 rollups).
+        for step in 1..=3u32 {
+            app.wb.sheets[0].set(step, 0, Cell { value: Value::Number(step as f64), formula: None });
+            app.wb.dirty = true;
+            app.save(false);
+            wait_save(&mut app);
+            assert!(
+                !app.status.contains("审计日志已自动滚动折叠"),
+                "no compaction toast expected before limit at step {step}: {}",
+                app.status
+            );
+        }
+        assert_eq!(app.wb.audit.log.as_ref().unwrap().rollups.len(), 0);
+
+        // Save #5 exceeds max_detailed_commits=4 -> triggers compaction and fires toast ONCE.
+        app.wb.sheets[0].set(4, 0, Cell { value: Value::Number(4.0), formula: None });
+        app.wb.dirty = true;
+        app.save(false);
+        wait_save(&mut app);
+        let log_after_compact = app.wb.audit.log.as_ref().unwrap().clone();
+        assert_eq!(log_after_compact.rollups.len(), 1, "save #5 must add a rollup");
+        assert!(
+            app.status.contains("审计日志已自动滚动折叠"),
+            "compaction save must surface rollup notice, got: {}",
+            app.status
+        );
+        let arch1 = log_after_compact
+            .last_compacted
+            .clone()
+            .expect("last_compacted must remain populated for cold-archive export");
+        assert!(log_after_compact.verify_cold_archive(&arch1).valid);
+
+        // Save #6 does NOT add another rollup -> must NOT repeat the compaction notice,
+        // and `last_compacted` must stay shared and exportable for the rest of the session.
+        app.status.clear();
+        app.wb.sheets[0].set(5, 0, Cell { value: Value::Number(5.0), formula: None });
+        app.wb.dirty = true;
+        app.save(false);
+        wait_save(&mut app);
+        let log_after_second = app.wb.audit.log.as_ref().unwrap().clone();
+        assert_eq!(log_after_second.rollups.len(), 1, "save #6 must not add another rollup");
+        assert!(
+            !app.status.contains("审计日志已自动滚动折叠"),
+            "subsequent non-compacting save must NOT repeat old compaction toast, got: {}",
+            app.status
+        );
+        let arch2 = log_after_second
+            .last_compacted
+            .clone()
+            .expect("cold archive must still be exportable after subsequent saves");
+        assert!(
+            Arc::ptr_eq(&arch1, &arch2),
+            "subsequent save must share Arc<AuditColdArchive> without deep-cloning it"
+        );
+        let exported_json = serde_json::to_vec_pretty(arch2.as_ref()).unwrap();
+        let reimported: AuditColdArchive = serde_json::from_slice(&exported_json).unwrap();
+        assert!(
+            log_after_second.verify_cold_archive(&reimported).valid,
+            "exported cold archive must still verify cryptographically"
+        );
+        drop(env);
     }
 }

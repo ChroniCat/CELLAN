@@ -1184,7 +1184,7 @@ fn five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode() {
         .clone();
     let valid_seq = valid_log.head_seq();
     let mut forged = (*valid_log).clone();
-    forged.commits.last_mut().unwrap().sig_hex = "ff".repeat(64);
+    std::sync::Arc::make_mut(forged.commits.last_mut().unwrap()).sig_hex = "ff".repeat(64);
     let forged_b64 = forged.encode_base64().unwrap();
     apps[1].status.clear();
     apps[1].on_receive_audit_sync(&forged_b64);

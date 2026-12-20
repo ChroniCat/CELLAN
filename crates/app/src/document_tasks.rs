@@ -209,6 +209,8 @@ pub(crate) struct AuditSaveReceipt {
     pub consumed_external_gap: bool,
     pub cleared_for_xls: bool,
     pub committed_rev_len: usize,
+    /// True only when this save appended at least one new rollup during `compact_if_needed`.
+    pub compacted_this_save: bool,
     /// Pre-verified audit result computed on the background save worker (including watermark/trust
     /// persistence) so the UI thread never runs full-workbook SHA-256 / ECDSA / JSON I/O on save.
     pub precomputed_verification: Option<Option<sheetcore::audit::AuditVerification>>,
@@ -2298,6 +2300,7 @@ impl DocumentTasks {
                 consumed_external_gap: bool,
                 cleared_for_xls: bool,
                 committed_rev_len: usize,
+                compacted_this_save: bool,
                 clean_state_hash: Option<String>,
             }
             let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
@@ -2312,6 +2315,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: true,
                         committed_rev_len: ctx.committed_rev_len,
+                        compacted_this_save: false,
                         clean_state_hash: None,
                     });
                 }
@@ -2406,6 +2410,7 @@ impl DocumentTasks {
                     }
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
+                    let rollups_before = existing_log.rollups.len();
                     let committed_cell_authors_id = ctx.cell_attributions.id();
                     let cur_state_hash = precomputed_cur_state_hash.unwrap_or_else(|| {
                         #[cfg(test)]
@@ -2532,6 +2537,11 @@ impl DocumentTasks {
                             }
                         }
                     }
+                    let compacted_this_save = snapshot
+                        .audit
+                        .log
+                        .as_ref()
+                        .is_some_and(|l| l.rollups.len() > rollups_before);
                     let head_matches = snapshot
                         .audit
                         .log
@@ -2553,6 +2563,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: false,
                         committed_rev_len: ctx.committed_rev_len,
+                        compacted_this_save,
                         clean_state_hash,
                     });
                 }
@@ -2805,6 +2816,7 @@ impl DocumentTasks {
                             consumed_external_gap: meta.consumed_external_gap,
                             cleared_for_xls: meta.cleared_for_xls,
                             committed_rev_len: meta.committed_rev_len,
+                            compacted_this_save: meta.compacted_this_save,
                             precomputed_verification,
                         });
                     }
