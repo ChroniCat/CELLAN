@@ -4489,20 +4489,20 @@ struct AsyncBaseWrite {
     cancelled: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(test)]
-pub(crate) struct BlockedRetainWrite {
+#[doc(hidden)]
+pub struct BlockedRetainWrite {
     signal: std::sync::Arc<AsyncBaseWrite>,
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 impl BlockedRetainWrite {
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.signal
             .cancelled
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn finish(self, ok: bool) {
+    pub fn finish(self, ok: bool) {
         let mut guard = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = AsyncBaseState {
             done: true,
@@ -4915,7 +4915,6 @@ impl BasePackage {
         std::sync::Arc::new(Self { path, owned_temp: false, pending_write: None })
     }
 
-    #[cfg(test)]
     pub(crate) fn retained_temp_blocked_for_test(
         path: PathBuf,
     ) -> (std::sync::Arc<Self>, BlockedRetainWrite) {
@@ -5526,6 +5525,18 @@ impl Workbook {
     pub fn has_pending_package_retain(&self) -> bool {
         self.package_revision.has_pending_retain()
             || self.base_package.as_ref().is_some_and(|b| b.is_pending())
+    }
+
+    #[doc(hidden)]
+    pub fn attach_blocked_package_retain_for_test(
+        &mut self,
+        source_path: PathBuf,
+        retained_path: PathBuf,
+    ) -> BlockedRetainWrite {
+        let (pkg, gate) = BasePackage::retained_temp_blocked_for_test(retained_path);
+        self.package_revision
+            .set(Some(PackageSource::new_async(source_path, true, pkg)));
+        gate
     }
 
     /// Expected digest from the loader, writer or an accepted shared save.

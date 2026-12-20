@@ -1151,7 +1151,7 @@ fn load_rust_inner_opts<'a>(
                 .join("default_plain")
                 .with_extension(path.extension().unwrap_or_default());
             std::fs::write(&tmp, &plain)?;
-            let (mut wb, diag) = load_rust(&tmp, ctrl)?;
+            let (mut wb, diag) = load_rust_inner_opts(&tmp, ctrl, None, retain)?;
             wb.path = Some(path.to_path_buf());
             return Ok((wb, diag));
         }
@@ -5985,15 +5985,15 @@ pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
     save_atomic(path, wb)
 }
 
-/// Retain a shared read-only `ArchiveBytes` (e.g. Windows mmap) to `%TEMP%` and compute its
-/// SHA-256 digest asynchronously off the open path. Releases the mmap handle immediately when
-/// done or cancelled.
 #[cfg(test)]
 thread_local! {
     static OPEN_RETAIN_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static XLS_BG_RETAIN_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Retain a shared read-only `ArchiveBytes` (e.g. Windows mmap) to `%TEMP%` and compute its
+/// SHA-256 digest asynchronously off the open path. Releases the mmap handle immediately when
+/// done or cancelled.
 fn retain_package_async_open(
     path: &Path,
     source: std::sync::Arc<sheets::ArchiveBytes<'static>>,
@@ -13530,15 +13530,16 @@ mod tests {
         let mut seed = Workbook::new_blank();
         seed.sheets[0].set(0, 0, Cell { value: Value::Number(3.0), formula: None });
         save_atomic(&plain, &seed).unwrap();
+        XLS_BG_RETAIN_STARTS.with(|c| c.set(0));
         let (wb, _) = load_diag(&plain).unwrap();
-        if wb.biff8_source.is_none() && wb.office_source.is_none() {
-            let source = wb.package_revision.snapshot(Some(&plain)).expect("plain xls retains its baseline");
-            let digest: [u8; 32] = {
-                use sha2::{Digest, Sha256};
-                Sha256::digest(std::fs::read(&plain).unwrap()).into()
-            };
-            assert_eq!(source.wait_digest(), Some(digest));
-        }
+        assert!(wb.biff8_source.is_none() && wb.office_source.is_none());
+        assert_eq!(XLS_BG_RETAIN_STARTS.with(|c| c.get()), 1, "plain xls should start named bg retain");
+        let source = wb.package_revision.snapshot(Some(&plain)).expect("plain xls retains its baseline");
+        let digest: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(std::fs::read(&plain).unwrap()).into()
+        };
+        assert_eq!(source.wait_digest(), Some(digest));
     }
 
     #[test]
