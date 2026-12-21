@@ -3357,6 +3357,10 @@ fn stage_structural_row_ops(
     let check_wb_struct_invariants = |expected_base: &Workbook, candidate_diag: &LoadDiag| -> Result<()> {
         ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
         ensure!(
+            wb.links == expected_base.links && !wb.links_removed,
+            "工作簿的外部链接或缓存已改变，旧版 .xls 原包写回不支持修改外部链接，请另存为 .xlsx"
+        );
+        ensure!(
             wb.sheets.len() == expected_base.sheets.len()
                 && wb.date_system == expected_base.date_system
                 && wb.precision_as_displayed == expected_base.precision_as_displayed
@@ -3376,8 +3380,6 @@ fn stage_structural_row_ops(
                 && !wb.audit.strip_on_save
                 && !wb.audit.has_anomaly()
                 && wb.chart_edits.is_empty()
-                && wb.links == expected_base.links
-                && !wb.links_removed
                 && wb.sources == expected_base.sources
                 && wb.pivot_shifts == expected_base.pivot_shifts
                 && wb.pivot_calc_fields.is_empty()
@@ -3812,6 +3814,10 @@ mod pivot_storage;
 fn check_original(wb: &Workbook, base: &Workbook, diag: &LoadDiag) -> Result<()> {
     ensure!(known_diagnostics(diag), "工作表数据读取不完整");
     ensure!(
+        wb.links == base.links && !wb.links_removed,
+        "工作簿的外部链接或缓存已改变，旧版 .xls 原包写回不支持修改外部链接，请另存为 .xlsx"
+    );
+    ensure!(
         wb.sheets.len() == base.sheets.len()
             && wb.date_system == base.date_system
             && wb.precision_as_displayed == base.precision_as_displayed
@@ -3832,8 +3838,6 @@ fn check_original(wb: &Workbook, base: &Workbook, diag: &LoadDiag) -> Result<()>
             && !wb.audit.strip_on_save
             && !wb.audit.has_anomaly()
             && wb.chart_edits.is_empty()
-            && wb.links == base.links
-            && !wb.links_removed
             && wb.sources == base.sources
             && wb.pivot_shifts.is_empty()
             && wb.pivot_calc_fields.is_empty()
@@ -4961,5 +4965,144 @@ mod structural_metadata_parity_tests {
             !raw_wb.windows(b"F27-LAZY-TEXT-ALPHA".len()).any(|w| w == b"F27-LAZY-TEXT-ALPHA"),
             "overwritten text must still be scrubbed from /Workbook"
         );
+    }
+
+    #[test]
+    fn biff8_external_links_mutation_reports_explicit_save_as_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked_dv.xls");
+
+        // Build a real BIFF8 workbook with tab_color + Data Validation (so `biff8_source` is
+        // bound with `is_preserved_biff_reference_warning == false`) and an external SUPBOOK/XCT/CRN.
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].tab_color = Some([0x1F, 0x7A, 0xE0]);
+        seed.links.push(crate::xlinks::ExternalBook {
+            index: 1,
+            target: "rates.xls".into(),
+            sheets: vec!["Rates".into(), "Backup".into()],
+            ..Default::default()
+        });
+        seed.sheets[0].dv.push(DataValidation {
+            ranges: vec![(0, 0, 5, 0)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+        seed.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                formula: Some("='[rates.xls]Rates'!$A$1".into()),
+                value: Value::Number(42.0),
+            },
+        );
+        seed.sheets[0].set(
+            0,
+            1,
+            crate::model::Cell {
+                formula: None,
+                value: Value::Number(10.0),
+            },
+        );
+        seed.mark_recalc_synced();
+        crate::xls_write::write(&path, &seed).unwrap();
+
+        // Splice XCT + CRN cached value (Rates!A1 = 42.0) after the external SUPBOOK so
+        // `xls_read` loads a populated `wb.links[0].cache`.
+        let mut stream = crate::cfb::read_workbook_stream_file(&path).unwrap();
+        let mut cache = vec![0x59, 0, 4, 0, 1, 0, 0, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1];
+        cache.extend_from_slice(&42.0f64.to_le_bytes());
+        let mut offset = 0usize;
+        while offset + 4 <= stream.len() {
+            let tag = u16::from_le_bytes(stream[offset..offset + 2].try_into().unwrap());
+            let len = usize::from(u16::from_le_bytes(stream[offset + 2..offset + 4].try_into().unwrap()));
+            let body = offset + 4;
+            offset = body + len;
+            if tag == 0x0085 {
+                let start = u32::from_le_bytes(stream[body..body + 4].try_into().unwrap());
+                stream[body..body + 4].copy_from_slice(&(start + cache.len() as u32).to_le_bytes());
+            }
+            if tag == 0x01ae && len > 4 {
+                stream.splice(offset..offset, cache.iter().copied());
+                break;
+            }
+            assert_ne!(tag, 0x000a, "missing external SUPBOOK");
+        }
+        crate::ole_write::write(&path, &stream).unwrap();
+        // Attach an allowlisted sibling stream so `load_diag` binds `biff8_source` with
+        // `is_preserved_biff_reference_warning == false` (matching real Office/WPS `.xls`).
+        {
+            let mut cf = cfb::open_rw(&path).unwrap();
+            cf.create_stream("/\u{5}SummaryInformation")
+                .unwrap()
+                .write_all(&[0u8; 64])
+                .unwrap();
+            cf.flush().unwrap();
+        }
+
+        let (mut wb, diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert!(!crate::xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+        assert_eq!(wb.links.len(), 1);
+        assert_eq!(wb.links[0].sheets, vec!["Rates", "Backup"]);
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.0)));
+
+        // Unmodified links + ordinary constant edit must save cleanly in place.
+        wb.sheets[0].set(
+            0,
+            1,
+            crate::model::Cell {
+                formula: None,
+                value: Value::Number(25.0),
+            },
+        );
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("in-place save with untouched external links must succeed");
+        receipt.adopt_document(&mut wb, &path, true);
+        let baseline_bytes = std::fs::read(&path).unwrap();
+
+        // 1) Mutating external link cache/sheets must fail with explicit external-link Save As guidance.
+        let mut mutated_cache = wb.clone();
+        mutated_cache.links[0].sheets.truncate(1);
+        mutated_cache.links[0].refreshed = true;
+        let err1 = crate::xlsx::save_atomic_with_receipt(&path, &mutated_cache)
+            .expect_err("mutated external link cache must reject in-place .xls writeback");
+        let msg1 = format!("{err1:#}");
+        assert!(
+            msg1.contains("外部链接") && msg1.contains("另存为 .xlsx"),
+            "expected explicit external-link Save As message, got: {msg1}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline_bytes);
+
+        // 2) Breaking/removing links must also report the explicit external-link Save As error.
+        let mut broken = wb.clone();
+        broken.links_removed = true;
+        let err2 = crate::xlsx::save_atomic_with_receipt(&path, &broken)
+            .expect_err("links_removed must reject in-place .xls writeback");
+        let msg2 = format!("{err2:#}");
+        assert!(
+            msg2.contains("外部链接") && msg2.contains("另存为 .xlsx"),
+            "expected explicit external-link Save As message for links_removed, got: {msg2}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline_bytes);
+
+        // 3) Structural row-op save path must surface the same explicit external-link error.
+        let mut struct_mut = wb.clone();
+        crate::structural::apply_structural_wb(
+            &mut struct_mut,
+            0,
+            &crate::structural::Structural::InsertRows { at: 2, n: 1 },
+        );
+        struct_mut.links[0].refreshed = true;
+        let err3 = crate::xlsx::save_atomic_with_receipt(&path, &struct_mut)
+            .expect_err("structural row-op with mutated links must reject in-place .xls writeback");
+        let msg3 = format!("{err3:#}");
+        assert!(
+            msg3.contains("外部链接") && msg3.contains("另存为 .xlsx"),
+            "expected explicit external-link Save As message on structural path, got: {msg3}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline_bytes);
     }
 }

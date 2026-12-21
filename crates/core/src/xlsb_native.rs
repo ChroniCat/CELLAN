@@ -426,10 +426,13 @@ pub(crate) fn stage_with_meta(
     };
     ensure!(baseline.diag_clean, "存在未能完整读取的工作表");
     ensure!(
+        baseline.links == wb.links && !wb.links_removed,
+        "工作簿的外部链接或缓存已改变，原包写回不支持修改外部链接，请另存为 .xlsx"
+    );
+    ensure!(
         baseline.sheets.len() == wb.sheets.len()
             && baseline.names == wb.names
             && baseline.sources == wb.sources
-            && baseline.links == wb.links
             && baseline.pivots == wb.pivots
             && baseline.external_pivots == wb.external_pivots
             && baseline.date_system == wb.date_system

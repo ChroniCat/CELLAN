@@ -1138,7 +1138,10 @@ impl SheetApp {
             let crate::doc_session::TabSlot::Parked(doc) = tab else {
                 continue;
             };
-            if doc.core.tasks.open_rx.is_some() || doc.core.wb.links.is_empty() {
+            if doc.core.tasks.open_rx.is_some()
+                || doc.core.wb.links.is_empty()
+                || crate::doc_io::xlinks::is_offline_binary_xlinks(&doc.core.wb)
+            {
                 continue;
             }
             if doc.core.net.is_some()

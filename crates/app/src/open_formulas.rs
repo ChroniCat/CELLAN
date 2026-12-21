@@ -33,11 +33,9 @@ pub(super) fn spawn_calculation(
 }
 
 /// Resolve link policy on the private loading snapshot, never on a displayed document.
-fn prepare_open_links(mut snapshot: Workbook, preserved: bool) -> (Workbook, bool, bool) {
-    let (current, untrusted) = if snapshot.links.is_empty() {
+fn prepare_open_links(mut snapshot: Workbook, offline_binary: bool) -> (Workbook, bool, bool) {
+    let (current, untrusted) = if snapshot.links.is_empty() || offline_binary {
         (true, false)
-    } else if preserved {
-        (true, sheetcore::xlinks::has_untrusted_auto_links(&snapshot))
     } else {
         let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut snapshot);
         (report.failed.is_empty() && changed.is_empty() && skipped == 0, skipped > 0)
@@ -511,8 +509,11 @@ pub(super) fn finish_open_with_aux_xlinks(
     }));
 
     if cancelled() { return; }
-    // The external references in a retained BIFF8 file are opened offline.
-    let (wb, links_current, has_untrusted_xlinks) = prepare_open_links(wb, preserved_references);
+    // Retained BIFF8/XLSB files keep their original binary container and cannot rewrite
+    // `SUPBOOK`/`XCT`/`CRN` external-link caches on in-place save; keep their links offline.
+    let offline_binary = preserved_references
+        || crate::doc_io::xlinks::is_offline_binary_xlinks(&wb);
+    let (wb, links_current, has_untrusted_xlinks) = prepare_open_links(wb, offline_binary);
     if let Some(flag) = untrusted_xlinks.as_ref() {
         flag.store(
             if has_untrusted_xlinks { 2 } else { 1 },

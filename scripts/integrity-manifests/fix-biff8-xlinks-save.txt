@@ -1,0 +1,4 @@
+# Retained BIFF8/XLSB external-link offline preservation & explicit Save As guidance.
+core-lib xlsx::biff8::structural_metadata_parity_tests::biff8_external_links_mutation_reports_explicit_save_as_error
+app-bin open_formula_tests::biff8_compat_xls_with_sibling_external_link_opens_offline_and_saves_in_place
+app-bin doc_io::xlinks::tests::biff8_offline_links_block_open_tab_sync_watch_refresh_and_cross_tab_prop_until_save_as_xlsx

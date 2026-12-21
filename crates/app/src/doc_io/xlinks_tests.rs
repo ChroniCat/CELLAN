@@ -1199,3 +1199,127 @@ fn cross_book_collab_book_b_protection_external_links_and_non_cell_sync() {
     });
     if let Some(n) = dep_guest.net.take() { n.shutdown(); }
 }
+
+#[test]
+fn biff8_offline_links_block_open_tab_sync_watch_refresh_and_cross_tab_prop_until_save_as_xlsx() {
+    use sheetcore::tx::{SheetTabIntent, TxIntent};
+
+    let env = crate::test_env::TestEnv::new("biff8-offline-xlinks-guards");
+    let main_xls = env.path("货柜跟踪表.xls");
+    let sibling_xls = env.path("汇总附表.xls");
+
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    // Tab 0: retained BIFF8 `.xls` workbook with embedded CRN link cache.
+    app.wb.path = Some(main_xls.clone());
+    app.wb.biff8_source = Some([0x5A; 32]);
+    let mut initial_cache = sheetcore::xlinks::ExternalCache::new();
+    initial_cache.insert((0, 0, 0), Value::Number(42.0));
+    app.wb.links.push(ExternalBook {
+        index: 1,
+        part: String::new(),
+        target: "汇总附表.xls".into(),
+        abs: None,
+        sheets: vec!["按客户".into(), "按供应商".into()],
+        defined_names: Vec::new(),
+        cache: initial_cache,
+        refreshed: false,
+    });
+    app.wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            formula: Some("=[1]按客户!A1".into()),
+            value: Value::Number(42.0),
+        },
+    );
+    let initial_links = app.wb.links.clone();
+
+    // Tab 1: same-named sibling workbook open in the same window with a different value and sheet list.
+    app.open_in_new_tab(PathBuf::new());
+    app.wb.path = Some(sibling_xls.clone());
+    app.wb.sheets[0].name = "按客户".into();
+    app.wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(999.0),
+            formula: None,
+        },
+    );
+
+    // 1) Renaming a sheet in Tab 1 must NOT propagate into parked retained BIFF8 Tab 0!
+    app.execute_local_tx(
+        TxIntent::SheetTab(SheetTabIntent::Rename {
+            index: 0,
+            name: "按客户_改名".into(),
+        }),
+        Some("重命名工作表".into()),
+        (0, 0, 0),
+    )
+    .expect("rename sibling sheet");
+    {
+        let crate::doc_session::TabSlot::Parked(doc0) = &app.workspace.tabs[0] else {
+            panic!("tab 0 must be parked");
+        };
+        assert_eq!(doc0.core.wb.links, initial_links, "parked BIFF8 links must stay untouched");
+        assert_eq!(
+            doc0.core.wb.sheets[0].formula_of(0, 0),
+            Some("=[1]按客户!A1"),
+            "parked BIFF8 formula must not be rewritten by open sibling sheet rename"
+        );
+    }
+    // Revert sibling sheet name back to "按客户" so later Save As `.xlsx` test matches it cleanly.
+    app.execute_local_tx(
+        TxIntent::SheetTab(SheetTabIntent::Rename {
+            index: 0,
+            name: "按客户".into(),
+        }),
+        Some("恢复工作表名".into()),
+        (0, 0, 0),
+    )
+    .expect("restore sibling sheet name");
+
+    // 2) Switch back to Tab 0 (retained BIFF8 `.xls`): switch_tab calls sync_xlinks_from_open_tabs;
+    //    `wb.links` must remain bit-for-bit identical.
+    app.switch_tab(0);
+    assert_eq!(app.wb.links, initial_links);
+    assert!(sync_xlinks_from_open_tabs_inline(&mut *app).is_empty());
+    assert!(sync_xlinks_from_open_tabs(&mut *app, Some(&ctx)).is_empty());
+    assert_eq!(app.wb.links, initial_links);
+
+    // 3) Re-editing an existing external formula must NOT fill `abs` / mutate `target` on BIFF8.
+    let added = register_external_books_for_formula(&mut *app, "=[汇总附表.xls]按客户!A1+1");
+    assert_eq!(added, 0);
+    assert_eq!(app.wb.links, initial_links);
+    sync_external_links_after_formula_write(&mut *app);
+    assert!(app.app.xlink_bg_rx.is_none());
+    assert_eq!(app.wb.links, initial_links);
+
+    // 4) Manual refresh must refuse cleanly without mutating links or spawning a watch.
+    request_refresh(&mut *app, &ctx, None);
+    assert!(app.app.xlink_bg_rx.is_none());
+    assert_eq!(app.wb.links, initial_links);
+    assert!(
+        app.status.contains(".xlsx"),
+        "expected Save As .xlsx status hint on manual BIFF8 refresh, got: {}",
+        app.status
+    );
+
+    // 5) Persistent background polling must stay idle (0 watches) and keep links untouched.
+    app.app.xlink_last_check = None;
+    poll_auto_xlinks(&mut *app, &ctx);
+    assert!(app.app.xlink_bg_rx.is_none());
+    assert_eq!(app.wb.links, initial_links);
+
+    // 6) Once saved as `.xlsx` (`biff8_source = None`), open-tab live sync resumes normally!
+    app.wb.biff8_source = None;
+    app.wb.path = Some(env.path("货柜跟踪表.xlsx"));
+    let synced = sync_xlinks_from_open_tabs(&mut *app, Some(&ctx));
+    assert_eq!(synced.len(), 1, "after Save As .xlsx, open-tab link sync must resume");
+    assert_eq!(app.wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(999.0)));
+    assert!(app.wb.links[0].refreshed);
+}

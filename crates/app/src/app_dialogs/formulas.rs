@@ -786,6 +786,11 @@ impl SheetApp {
         let mut open_source: Option<PathBuf> = None;
         let mut switch_open_tab: Option<usize> = None;
         let uid = self.doc_uid;
+        let offline_binary = crate::doc_io::xlinks::is_offline_binary_xlinks(&self.wb);
+        let offline_tip = tr(
+            "旧版 .xls/.xlsb 原包模式保持外部链接缓存离线以确保可原位保存；请先「另存为 .xlsx」后再刷新、更改源或断开链接",
+            "Legacy .xls/.xlsb preserve mode keeps external link caches offline so in-place saves succeed; Save As .xlsx first to update, change, or break links.",
+        );
         let win_w = if en { 720.0_f32 } else { 640.0_f32 };
         ui_kit::window(ctx, tr("外部链接", "External Links"), win_w)
             .open(&mut open)
@@ -868,7 +873,21 @@ impl SheetApp {
                                             } else {
                                                 l.sheets.join("、")
                                             });
-                                            let (status_txt, status_col, status_tip) = if open_tab.is_some() {
+                                            let (status_txt, status_col, status_tip) = if offline_binary {
+                                                (
+                                                    if !l.cache.is_empty() {
+                                                        if en {
+                                                            format!("Offline cache ({} cells)", l.cache.len())
+                                                        } else {
+                                                            format!("离线缓存（{} 格）", l.cache.len())
+                                                        }
+                                                    } else {
+                                                        tr("离线引用", "Offline link").to_string()
+                                                    },
+                                                    pal.warn_fg,
+                                                    offline_tip,
+                                                )
+                                            } else if open_tab.is_some() {
                                                 (
                                                     if en {
                                                         format!("Live ({} cells)", l.cache.len())
@@ -919,15 +938,18 @@ impl SheetApp {
                                             };
                                             ui.label(egui::RichText::new(status_txt).color(status_col))
                                                 .on_hover_text(status_tip);
-                                            if ui_kit::compact_button(ui, tr("立即同步", "Update"))
-                                                .on_hover_text(tr(
-                                                    "立即强制重读源文件并重算",
-                                                    "Reload source file and recalculate now",
-                                                ))
-                                                .clicked()
-                                            {
-                                                refresh = Some(Some(l.index));
-                                            }
+                                            ui.add_enabled_ui(!offline_binary, |ui| {
+                                                if ui_kit::compact_button(ui, tr("立即同步", "Update"))
+                                                    .on_hover_text(tr(
+                                                        "立即强制重读源文件并重算",
+                                                        "Reload source file and recalculate now",
+                                                    ))
+                                                    .on_disabled_hover_text(offline_tip)
+                                                    .clicked()
+                                                {
+                                                    refresh = Some(Some(l.index));
+                                                }
+                                            });
                                             ui.horizontal(|ui| {
                                                 if let Some(ti) = open_tab {
                                                     if ui_kit::compact_button(ui, tr("切到源表", "Go to Tab")).clicked() {
@@ -938,19 +960,27 @@ impl SheetApp {
                                                         open_source = Some(p.clone());
                                                     }
                                                 }
-                                                if ui_kit::compact_button(ui, tr("更改源…", "Change Source…")).clicked() {
-                                                    change = Some(i);
+                                                ui.add_enabled_ui(!offline_binary, |ui| {
+                                                    if ui_kit::compact_button(ui, tr("更改源…", "Change Source…"))
+                                                        .on_disabled_hover_text(offline_tip)
+                                                        .clicked()
+                                                    {
+                                                        change = Some(i);
+                                                    }
+                                                });
+                                            });
+                                            ui.add_enabled_ui(!offline_binary, |ui| {
+                                                if ui_kit::compact_danger_button(ui, tr("断开", "Break Link"))
+                                                    .on_hover_text(tr(
+                                                        "断开外部链接并将关联公式替换为当前数值",
+                                                        "Break external link and replace linked formulas with static values",
+                                                    ))
+                                                    .on_disabled_hover_text(offline_tip)
+                                                    .clicked()
+                                                {
+                                                    forget = Some(i);
                                                 }
                                             });
-                                            if ui_kit::compact_danger_button(ui, tr("断开", "Break Link"))
-                                                .on_hover_text(tr(
-                                                    "断开外部链接并将关联公式替换为当前数值",
-                                                    "Break external link and replace linked formulas with static values",
-                                                ))
-                                                .clicked()
-                                            {
-                                                forget = Some(i);
-                                            }
                                             ui.end_row();
                                         }
                                     });
@@ -959,12 +989,16 @@ impl SheetApp {
                 }
                 if !self.wb.links.is_empty() {
                     ui.label(
-                        egui::RichText::new(tr(
-                            "源文件修改保存后将自动同步并重算；断开链接会将关联公式转为静态数值。",
-                            "Saved changes in source workbooks sync automatically. Breaking a link converts formulas to static values.",
-                        ))
+                        egui::RichText::new(if offline_binary {
+                            offline_tip
+                        } else {
+                            tr(
+                                "源文件修改保存后将自动同步并重算；断开链接会将关联公式转为静态数值。",
+                                "Saved changes in source workbooks sync automatically. Breaking a link converts formulas to static values.",
+                            )
+                        })
                         .size(ui_kit::T_SMALL)
-                        .color(pal.text_weak),
+                        .color(if offline_binary { pal.warn_fg } else { pal.text_weak }),
                     );
                 }
                 if self.wb.links.is_empty() {
@@ -975,15 +1009,18 @@ impl SheetApp {
                     ui_kit::footer_split(
                         ui,
                         |ui| {
-                            if ui_kit::secondary_button(ui, tr("全部立即同步", "Update All"))
-                                .on_hover_text(tr(
-                                    "立即重读全部外部源文件与已打开标签页并重算",
-                                    "Reload all external source files and open tabs and recalculate now",
-                                ))
-                                .clicked()
-                            {
-                                refresh = Some(None);
-                            }
+                            ui.add_enabled_ui(!offline_binary, |ui| {
+                                if ui_kit::secondary_button(ui, tr("全部立即同步", "Update All"))
+                                    .on_hover_text(tr(
+                                        "立即重读全部外部源文件与已打开标签页并重算",
+                                        "Reload all external source files and open tabs and recalculate now",
+                                    ))
+                                    .on_disabled_hover_text(offline_tip)
+                                    .clicked()
+                                {
+                                    refresh = Some(None);
+                                }
+                            });
                         },
                         |ui| {
                             if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
@@ -1003,7 +1040,7 @@ impl SheetApp {
             self.dialogs.formula.xlink_dlg = false;
         }
         if let Some(i) = change {
-            if i < self.wb.links.len() && !self.edit_blocked() {
+            if !offline_binary && i < self.wb.links.len() && !self.edit_blocked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(tr("Excel 工作簿", "Excel Workbooks"), &["xlsx", "xlsm", "xls"])
                     .pick_file()
@@ -1043,7 +1080,7 @@ impl SheetApp {
             }
         }
         if let Some(i) = forget {
-            if i < self.wb.links.len() {
+            if !offline_binary && i < self.wb.links.len() {
                 if self.edit_blocked() {
                     self.dialogs.formula.xlink_dlg = open;
                     return;

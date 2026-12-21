@@ -467,3 +467,179 @@ fn large_xlsx_shows_updating_then_correct_grid_values_without_keyboard_input() {
     );
     assert!(!texts.iter().any(|s| s.contains("正在更新公式")));
 }
+
+#[test]
+fn biff8_compat_xls_with_sibling_external_link_opens_offline_and_saves_in_place() {
+    let env = TestEnv::new("open-biff8-sibling-xlink-inplace-save");
+    let main_path = env.path("货柜跟踪表.xls");
+    let sibling_path = env.path("汇总附表.xls");
+
+    // Sibling workbook in the same directory has fewer sheets and different values
+    // (mirroring real `货柜跟踪表.xls` + `汇总附表.xls`).
+    let mut sibling = Workbook::new_blank();
+    sibling.sheets[0].name = "Keep".into();
+    sibling.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(999.0),
+            formula: None,
+        },
+    );
+    sibling.mark_recalc_synced();
+    sheetcore::xls_write::write(&sibling_path, &sibling).unwrap();
+
+    // Main BIFF8 `.xls` has tab_color + Data Validation (so `biff8_source` is bound while
+    // `is_preserved_biff_reference_warning` is false) plus an external link to `汇总附表.xls`
+    // with 2 cached sheets and CRN cached values.
+    let mut book = Workbook::new_blank();
+    book.sheets[0].tab_color = Some([0x1F, 0x7A, 0xE0]);
+    book.path = Some(main_path.clone());
+    book.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "汇总附表.xls".into(),
+        sheets: vec!["Keep".into(), "Supplier".into()],
+        ..Default::default()
+    });
+    book.sheets[0].dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 5, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Between,
+        f1: "1".into(),
+        f2: "1000".into(),
+        ..Default::default()
+    });
+    book.sheets[0].set(
+        0,
+        0,
+        Cell {
+            formula: Some("='[汇总附表.xls]Keep'!$A$1".into()),
+            value: Value::Number(42.0),
+        },
+    );
+    book.sheets[0].set(
+        0,
+        1,
+        Cell {
+            formula: Some("='[汇总附表.xls]Supplier'!$A$1".into()),
+            value: Value::Number(100.0),
+        },
+    );
+    book.sheets[0].set(
+        0,
+        2,
+        Cell {
+            formula: None,
+            value: Value::Number(10.0),
+        },
+    );
+    book.sheets[0].set(
+        0,
+        3,
+        Cell {
+            formula: Some("=A1+B1+C1".into()),
+            value: Value::Number(152.0),
+        },
+    );
+    book.mark_recalc_synced();
+    sheetcore::xls_write::write(&main_path, &book).unwrap();
+
+    // Splice XCT/CRN caches for both sheets (Keep!A1 = 42.0, Supplier!A1 = 100.0).
+    let mut stream = sheetcore::cfb::read_workbook_stream_file(&main_path).unwrap();
+    let mut cache = Vec::new();
+    // Sheet 0 ("Keep"): XCT(ccrn=1, itab=0) + CRN(colLast=0, colFirst=0, rw=0, SerNum 42.0)
+    cache.extend_from_slice(&[0x59, 0, 4, 0, 1, 0, 0, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1]);
+    cache.extend_from_slice(&42.0f64.to_le_bytes());
+    // Sheet 1 ("Supplier"): XCT(ccrn=1, itab=1) + CRN(colLast=0, colFirst=0, rw=0, SerNum 100.0)
+    cache.extend_from_slice(&[0x59, 0, 4, 0, 1, 0, 1, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1]);
+    cache.extend_from_slice(&100.0f64.to_le_bytes());
+    let mut offset = 0usize;
+    while offset + 4 <= stream.len() {
+        let tag = u16::from_le_bytes(stream[offset..offset + 2].try_into().unwrap());
+        let len = usize::from(u16::from_le_bytes(stream[offset + 2..offset + 4].try_into().unwrap()));
+        let body = offset + 4;
+        offset = body + len;
+        if tag == 0x0085 {
+            let start = u32::from_le_bytes(stream[body..body + 4].try_into().unwrap());
+            stream[body..body + 4].copy_from_slice(&(start + cache.len() as u32).to_le_bytes());
+        }
+        if tag == 0x01ae && len > 4 {
+            stream.splice(offset..offset, cache.iter().copied());
+            break;
+        }
+        assert_ne!(tag, 0x000a, "missing external SUPBOOK");
+    }
+    sheetcore::ole_write::write(&main_path, &stream).unwrap();
+    // Attach an allowlisted sibling stream so `load_diag` binds `biff8_source` with
+    // `is_preserved_biff_reference_warning == false` (matching real Office/WPS `.xls`).
+    {
+        use std::io::Write as _;
+        let mut cf = cfb::open_rw(&main_path).unwrap();
+        cf.create_stream("/\u{5}SummaryInformation")
+            .unwrap()
+            .write_all(&[0u8; 64])
+            .unwrap();
+        cf.flush().unwrap();
+    }
+
+    // Open through the real desktop app worker + frame loop.
+    let (mut app, ctx) = start_open(&main_path);
+    settle(&mut app, &ctx, &main_path);
+
+    let diag = app.doc.load.load_diag.as_ref().expect("load_diag present");
+    assert!(app.wb.biff8_source.is_some(), "must bind biff8_source");
+    assert!(
+        !sheetcore::xlsx::is_preserved_biff_reference_warning(&app.wb, diag),
+        "DV workbook must exercise the non-preserved-reference BIFF8 path"
+    );
+    assert_eq!(app.wb.links.len(), 1);
+    assert_eq!(
+        app.wb.links[0].sheets,
+        vec!["Keep".to_string(), "Supplier".to_string()],
+        "open worker must NOT overwrite BIFF8 external link sheet list from sibling file"
+    );
+    assert!(!app.wb.links[0].refreshed, "BIFF8 external link must stay offline/unrefreshed");
+    assert_eq!(app.wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.0)));
+    assert_eq!(app.wb.links[0].cache.get(&(1, 0, 0)), Some(&Value::Number(100.0)));
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(100.0));
+    assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(152.0));
+    assert!(
+        app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("xlink_trust")),
+        "offline BIFF8 workbook must not show untrusted external-link banner"
+    );
+
+    // Trigger background auto-xlink polling across multiple frames: must remain offline & 0 watches.
+    app.app.xlink_last_check = None;
+    for _ in 0..5 {
+        let _ = frame(&mut app, &ctx, vec![]);
+    }
+    assert!(
+        app.app.xlink_bg_rx.is_none(),
+        "poll_auto_xlinks must not spawn a background watcher for retained BIFF8 .xls"
+    );
+    assert!(!app.wb.links[0].refreshed);
+    assert_eq!(app.wb.links[0].sheets.len(), 2);
+
+    // Edit constant C1 -> 25.0 and save in place: must succeed cleanly without link-drift rejection!
+    app.wb.sheets[0].set(
+        0,
+        2,
+        Cell {
+            formula: None,
+            value: Value::Number(25.0),
+        },
+    );
+    sheetcore::formula::recalc_all(&mut app.wb);
+    assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(167.0));
+    let receipt = sheetcore::xlsx::save_atomic_with_receipt(&main_path, &app.wb)
+        .expect("in-place save of retained BIFF8 .xls with sibling external link must succeed");
+    receipt.adopt_document(&mut app.wb, &main_path, true);
+
+    let (reopened, _) = sheetcore::xlsx::load_diag(&main_path).unwrap();
+    assert_eq!(reopened.sheets[0].value(0, 2), Value::Number(25.0));
+    assert_eq!(reopened.links.len(), 1);
+    assert_eq!(reopened.links[0].sheets, vec!["Keep".to_string(), "Supplier".to_string()]);
+    assert_eq!(reopened.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.0)));
+    assert_eq!(reopened.links[0].cache.get(&(1, 0, 0)), Some(&Value::Number(100.0)));
+}

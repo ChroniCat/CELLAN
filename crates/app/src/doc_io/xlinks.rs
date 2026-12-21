@@ -263,9 +263,18 @@ fn compute_xlink_sigs(host: &mut impl DocIoHost) -> (u64, u64) {
     (watch_h.finish(), open_h.finish())
 }
 
+/// Retained BIFF8 (`.xls`) and XLSB (`.xlsb`) workbooks preserve their original binary
+/// container and cannot rewrite `SUPBOOK`/`XCT`/`CRN` external-link tables on in-place save.
+/// Keep their embedded external caches offline instead of silently mutating `wb.links`.
+#[inline]
+pub(crate) fn is_offline_binary_xlinks(wb: &sheetcore::Workbook) -> bool {
+    wb.biff8_source.is_some() || wb.xlsb_source.is_some()
+}
+
 fn has_any_open_tab_source(host: &impl DocIoHost) -> bool {
     let (c, a) = host.io_ref();
     !c.wb.links.is_empty()
+        && !is_offline_binary_xlinks(c.wb)
         && c.workspace.tabs.iter().any(|t| matches!(t, TabSlot::Parked(_)))
         && c.wb.links.iter().any(|link| {
             find_open_tab_for_link_parts(
@@ -606,7 +615,7 @@ fn sync_open_sources(
     only: Option<usize>,
 ) -> Vec<String> {
     let (c, a) = host.io_mut();
-    if c.wb.links.is_empty() {
+    if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
         return Vec::new();
     }
     let uid = *c.doc_uid;
@@ -682,7 +691,7 @@ fn sync_open_sources(
 pub(crate) fn sync_xlinks_from_open_tabs_inline(host: &mut impl DocIoHost) -> Vec<String> {
     let filters = {
         let (c, a) = host.io_ref();
-        if c.wb.links.is_empty() {
+        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
             return Vec::new();
         }
         // `build_book_filters` rescans every formula of a sheet whose formula text changed, so
@@ -811,7 +820,8 @@ pub(crate) fn register_external_books_for_formula(
             .or_else(|| sheetcore::xlinks::resolve_book(c.wb, &name));
 
         if let Some(li) = existing {
-            if let Some(ti) = matched_tab
+            if !is_offline_binary_xlinks(c.wb)
+                && let Some(ti) = matched_tab
                 && let TabSlot::Parked(ref src_doc) = c.workspace.tabs[ti]
             {
                 let link_idx = c.wb.links[li].index;
@@ -918,13 +928,13 @@ fn build_watch_job_and_targets(
 ) -> Option<(WatchJob, Option<PathBuf>, Vec<(usize, usize, String, Option<String>)>)> {
     let (mut hints, load_recent_in_bg) = {
         let (c, _) = host.io_ref();
-        if c.wb.links.is_empty() {
+        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
             return None;
         }
         xlink_hint_paths_cached_only(host)
     };
     let (c, a) = host.io_mut();
-    if c.wb.links.is_empty() {
+    if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
         return None;
     }
     let uid = *c.doc_uid;
@@ -1313,7 +1323,7 @@ pub(crate) fn sync_external_links_after_formula_write(host: &mut impl DocIoHost)
     let was_shared = host.only_shared_cell_edits();
     let (filters, before) = {
         let (c, _) = host.io_ref();
-        if c.wb.links.is_empty() {
+        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
             return;
         }
         (
@@ -1374,7 +1384,10 @@ pub(crate) fn maybe_show_untrusted_xlink_banner_with_hint(
 ) {
     let banner = {
         let (c, a) = host.io_mut();
-        if c.wb.links.is_empty() || a.xlinks_trusted_docs.contains(c.doc_uid) {
+        if c.wb.links.is_empty()
+            || is_offline_binary_xlinks(c.wb)
+            || a.xlinks_trusted_docs.contains(c.doc_uid)
+        {
             return;
         }
         match worker_hint {
@@ -1483,6 +1496,14 @@ pub(crate) fn request_refresh(
         if c.wb.links.is_empty() || only.is_some_and(|idx| !c.wb.links.iter().any(|l| l.index == idx)) {
             return;
         }
+        if is_offline_binary_xlinks(c.wb) {
+            *c.status = crate::i18n::pick(
+                "旧版 .xls/.xlsb 原包模式暂不支持刷新外部链接，请先「另存为 .xlsx」",
+                "External link refresh is unavailable in legacy .xls/.xlsb preserve mode; Save As .xlsx first.",
+            )
+            .into();
+            return;
+        }
         if a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual) {
             *c.status = crate::i18n::pick("正在同步外部链接，请稍候", "An update is already in progress").into();
             return;
@@ -1520,10 +1541,10 @@ pub(crate) fn request_refresh(
 }
 
 pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
-    // 若活动工作簿已无外部链接，立刻关闭常驻后台监测线程（M9），零克隆、零重绘。
+    // 若活动工作簿已无外部链接或处于离线二进制原包模式，立刻关闭常驻后台监测线程（M9），零克隆、零重绘。
     {
         let (c, a) = host.io_mut();
-        if c.wb.links.is_empty() {
+        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
             if a.xlink_bg_rx.as_ref().is_some_and(|w| !w.is_manual()) {
                 *a.xlink_bg_rx = None;
             }
@@ -1637,6 +1658,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
             let current = {
                 let (c, _) = host.io_mut();
                 res.doc_uid == *c.doc_uid
+                    && !is_offline_binary_xlinks(c.wb)
                     && watch.path == c.wb.path
                     && watch.manual.as_ref().is_none_or(|m| m.generation == *c.doc_gen)
                     && watch.targets.iter().all(|(pos, idx, target, abs)| {
@@ -1758,7 +1780,8 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
 
     if manual_finished {
         // 手动刷新刚结束：先留空 `xlink_bg_rx` 供调用方感知完成，并在 1.5s 后恢复一次常驻监测启动。
-        if !host.io_ref().0.wb.links.is_empty() {
+        let wb = host.io_ref().0.wb;
+        if !wb.links.is_empty() && !is_offline_binary_xlinks(wb) {
             ctx.request_repaint_after(XLINK_POLL_INTERVAL);
         }
         return;
@@ -1768,7 +1791,10 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     //    直接 0 克隆、0 重绘返回，实现空闲态 0Hz 休眠。
     {
         let (c, a) = host.io_mut();
-        if c.wb.links.is_empty() || a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual) {
+        if c.wb.links.is_empty()
+            || is_offline_binary_xlinks(c.wb)
+            || a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual)
+        {
             return;
         }
     }
