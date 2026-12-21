@@ -22,6 +22,11 @@
 
 use crate::formula::ErrKind;
 use crate::model::Value;
+use crate::xls_layout::{
+    BOTTOMMARGIN, FOOTER, HCENTER, HEADER, HEADERFOOTER, HORIZONTALPAGEBREAKS, LEFTMARGIN,
+    PRINTGRIDLINES, PRINTHEADERS, RIGHTMARGIN, SETUP, TOPMARGIN, VCENTER, VERTICALPAGEBREAKS,
+    WSBOOL,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -60,10 +65,14 @@ const TABLE_REC: u16 = 0x0236;
 const CONTINUE: u16 = 0x003C;
 const PROTECT: u16 = 0x0012;
 const PASSWORD: u16 = 0x0013;
+const PLS: u16 = 0x004D;
+const GRIDSET: u16 = 0x0082;
 const FEAT: u16 = 0x0868;
 
 const MAX_BIFF_BODY: usize = 8224;
 const MAX_MERGES_PER_RECORD: usize = 1027;
+const MAX_PAGE_BREAKS_PER_RECORD: usize = 1023;
+const MAX_HEADER_FOOTER_UTF16: usize = 4096;
 const DEFAULT_CELL_XF: u16 = 15;
 /// WPS 12.0 default row height (13.5 pt = 270 twips) used only when the worksheet lacks
 /// a `DEFAULTROWHEIGHT (0x0225)` record.
@@ -116,6 +125,72 @@ pub(crate) struct ColLayoutPatch {
     pub(crate) hidden: Option<bool>,
 }
 
+/// Target fields for patching `SETUP (0x00A1)` when any `SETUP` property changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SetupRecordPatch {
+    pub(crate) paper: u16,
+    pub(crate) scale: u16,
+    pub(crate) landscape: bool,
+    pub(crate) fit_width: u16,
+    pub(crate) fit_height: u16,
+    pub(crate) page_order_over_then_down: bool,
+    pub(crate) first_page_number: Option<u32>,
+    pub(crate) black_and_white: bool,
+    pub(crate) draft: bool,
+    pub(crate) print_comments: u8,
+    pub(crate) print_errors: u8,
+    /// `Some(v)` updates `numHdr` (offset 16..24); `None` preserves existing valid f64 bytes.
+    pub(crate) header_margin: Option<f32>,
+    /// Fallback `numHdr` if `SETUP` is synthesized or original bytes are invalid.
+    pub(crate) fallback_header_margin: f32,
+    /// `Some(v)` updates `numFtr` (offset 24..32); `None` preserves existing valid f64 bytes.
+    pub(crate) footer_margin: Option<f32>,
+    /// Fallback `numFtr` if `SETUP` is synthesized or original bytes are invalid.
+    pub(crate) fallback_footer_margin: f32,
+    /// True when `paper`, `landscape`, or `scale` changed: drops stale `PLS (0x004D)` DEVMODE.
+    pub(crate) drop_pls: bool,
+}
+
+/// Field-granular BIFF8 worksheet `PageSetup` patch descriptor.
+///
+/// Only changed fields are populated (`Some(...)`), preserving untouched records
+/// (such as existing `PLS`, 64-bit margin precision, and unrelated `WSBOOL` bits).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PageSetupPatch {
+    pub(crate) headings: Option<bool>,
+    pub(crate) gridlines: Option<bool>,
+    pub(crate) fit_to_page: Option<bool>,
+    /// Used only if `WSBOOL (0x0081)` is absent and must be synthesized.
+    pub(crate) outline_summary_below: bool,
+    pub(crate) outline_summary_right: bool,
+    pub(crate) row_breaks: Option<Vec<u32>>,
+    pub(crate) col_breaks: Option<Vec<u32>>,
+    pub(crate) header: Option<String>,
+    pub(crate) footer: Option<String>,
+    pub(crate) center_h: Option<bool>,
+    pub(crate) center_v: Option<bool>,
+    /// `[left, right, top, bottom]` margins in inches (`0x0026..=0x0029`).
+    pub(crate) margins: [Option<f32>; 4],
+    /// `Some(...)` patches `SETUP (0x00A1)` (and drops stale `PLS` when needed).
+    pub(crate) setup: Option<SetupRecordPatch>,
+}
+
+impl PageSetupPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.headings.is_none()
+            && self.gridlines.is_none()
+            && self.fit_to_page.is_none()
+            && self.row_breaks.is_none()
+            && self.col_breaks.is_none()
+            && self.header.is_none()
+            && self.footer.is_none()
+            && self.center_h.is_none()
+            && self.center_v.is_none()
+            && self.margins.iter().all(Option::is_none)
+            && self.setup.is_none()
+    }
+}
+
 /// Full Phase 2 incremental worksheet patch descriptor.
 #[derive(Clone, Debug)]
 pub(crate) struct WorksheetPatch {
@@ -128,6 +203,8 @@ pub(crate) struct WorksheetPatch {
     pub(crate) freeze: Option<Option<(u32, u32)>>,
     /// `Some(scale)` updates `SCL (0x00A0)` after the primary `WINDOW2` (`10..=400`; `100` removes `SCL`).
     pub(crate) zoom_scale: Option<u16>,
+    /// Worksheet-level BIFF8 `PageSetup` record patch (`SETUP`, `MARGINS`, `WSBOOL`, `HEADER`/`FOOTER`, etc.).
+    pub(crate) page: Option<PageSetupPatch>,
     /// Existing cell note text updates `(row, col) -> new_text` (patches `TXO` + `CONTINUE` only).
     pub(crate) note_texts: HashMap<(u32, u32), String>,
     /// Default cell XF for newly inserted cells without an explicit/row/col style.
@@ -143,6 +220,7 @@ impl Default for WorksheetPatch {
             merges: None,
             freeze: None,
             zoom_scale: None,
+            page: None,
             note_texts: HashMap::new(),
             default_cell_xf: DEFAULT_CELL_XF,
         }
@@ -157,6 +235,7 @@ impl WorksheetPatch {
             && self.merges.is_none()
             && self.freeze.is_none()
             && self.zoom_scale.is_none()
+            && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
     }
 }
@@ -938,6 +1017,566 @@ fn build_scl_record(zoom: u16) -> Result<Vec<u8>> {
     Ok(rec)
 }
 
+fn validate_page_setup_patch(p: &PageSetupPatch) -> Result<()> {
+    for &m_opt in &p.margins {
+        if let Some(m) = m_opt {
+            ensure!(
+                m.is_finite() && (0.0..=50.0).contains(&f64::from(m)),
+                "页边距值 {m} 超出 BIFF8 有效范围 0..=50 英寸"
+            );
+        }
+    }
+    if let Some(ref h) = p.header {
+        ensure!(
+            h.encode_utf16().count() <= MAX_HEADER_FOOTER_UTF16,
+            "页眉长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
+        );
+    }
+    if let Some(ref f) = p.footer {
+        ensure!(
+            f.encode_utf16().count() <= MAX_HEADER_FOOTER_UTF16,
+            "页脚长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
+        );
+    }
+    if let Some(ref rbs) = p.row_breaks {
+        ensure!(
+            rbs.iter().all(|&r| (1..=MAX_BIFF8_ROW).contains(&r)),
+            "水平分页符超出 BIFF8 有效行范围 2..=65536"
+        );
+    }
+    if let Some(ref cbs) = p.col_breaks {
+        ensure!(
+            cbs.iter().all(|&c| (1..=MAX_BIFF8_COL).contains(&c)),
+            "垂直分页符超出 BIFF8 有效列范围 B..=IV"
+        );
+    }
+    if let Some(ref sp) = p.setup {
+        ensure!(sp.paper > 0, "纸张编号 {} 无效，无法写回 BIFF8", sp.paper);
+        ensure!(
+            (10..=400).contains(&sp.scale),
+            "打印缩放比例 {}% 超出 BIFF8 有效范围 10..=400",
+            sp.scale
+        );
+        ensure!(
+            sp.print_comments <= 2,
+            "批注打印选项 {} 超出 BIFF8 有效范围",
+            sp.print_comments
+        );
+        ensure!(
+            sp.print_errors <= 3,
+            "错误值打印选项 {} 超出 BIFF8 有效范围",
+            sp.print_errors
+        );
+        ensure!(
+            sp.first_page_number.is_none_or(|n| n <= u32::from(u16::MAX)),
+            "起始页码超出 BIFF8 范围"
+        );
+        for m in [
+            sp.header_margin.unwrap_or(sp.fallback_header_margin),
+            sp.footer_margin.unwrap_or(sp.fallback_footer_margin),
+        ] {
+            ensure!(
+                m.is_finite() && (0.0..=50.0).contains(&f64::from(m)),
+                "页眉/页脚边距值 {m} 超出 BIFF8 有效范围 0..=50 英寸"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_u16_rec(id: u16, value: u16) -> Result<Vec<u8>> {
+    let mut rec = Vec::with_capacity(6);
+    push_rec(&mut rec, id, &value.to_le_bytes())?;
+    Ok(rec)
+}
+
+fn build_f64_rec(id: u16, value: f32) -> Result<Vec<u8>> {
+    let mut rec = Vec::with_capacity(12);
+    push_rec(&mut rec, id, &f64::from(value).to_le_bytes())?;
+    Ok(rec)
+}
+
+fn build_header_footer_rec(id: u16, text: &str, had_existing: bool) -> Result<Vec<u8>> {
+    if text.is_empty() {
+        if had_existing {
+            let mut rec = Vec::with_capacity(4);
+            push_rec(&mut rec, id, &[])?;
+            return Ok(rec);
+        }
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::with_capacity(3 + text.len() * 2);
+    if text.is_ascii() {
+        let cch = u16::try_from(text.len()).context("页眉/页脚长度超出 u16")?;
+        body.extend_from_slice(&cch.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(text.as_bytes());
+    } else {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let cch = u16::try_from(units.len()).context("页眉/页脚 UTF-16 长度超出 u16")?;
+        body.extend_from_slice(&cch.to_le_bytes());
+        body.push(1);
+        for u in units {
+            body.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    let mut rec = Vec::with_capacity(4 + body.len());
+    push_rec(&mut rec, id, &body)?;
+    Ok(rec)
+}
+
+fn build_page_breaks_bytes(id: u16, breaks: &[u32], is_row: bool) -> Result<Vec<u8>> {
+    let mut vals: Vec<u16> = breaks.iter().copied().map(|v| v as u16).collect();
+    vals.sort_unstable();
+    vals.dedup();
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let span_end: u16 = if is_row { 255 } else { 65535 };
+    let mut out = Vec::with_capacity(vals.len() * 6 + 8);
+    for chunk in vals.chunks(MAX_PAGE_BREAKS_PER_RECORD) {
+        let mut body = Vec::with_capacity(2 + chunk.len() * 6);
+        body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for &v in chunk {
+            body.extend_from_slice(&v.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&span_end.to_le_bytes());
+        }
+        push_rec(&mut out, id, &body)?;
+    }
+    Ok(out)
+}
+
+fn build_wsbool_rec(
+    orig_body: Option<&[u8]>,
+    fit_to_page: bool,
+    outline_summary_below: bool,
+    outline_summary_right: bool,
+) -> Result<Vec<u8>> {
+    let mut body = if let Some(orig) = orig_body {
+        ensure!(orig.len() >= 2, "WSBOOL 记录长度无效");
+        orig.to_vec()
+    } else {
+        let init: u16 = 0x0401
+            | (u16::from(outline_summary_below) << 6)
+            | (u16::from(outline_summary_right) << 7);
+        init.to_le_bytes().to_vec()
+    };
+    let mut bits = u16le(&body, 0)?;
+    if fit_to_page {
+        bits |= 0x0100;
+    } else {
+        bits &= !0x0100;
+    }
+    body[0..2].copy_from_slice(&bits.to_le_bytes());
+    let mut rec = Vec::with_capacity(4 + body.len());
+    push_rec(&mut rec, WSBOOL, &body)?;
+    Ok(rec)
+}
+
+/// Build patched `SETUP (0x00A1)` record bytes and return `(record_bytes, old_no_pls)`.
+fn build_setup_rec(orig_body: Option<&[u8]>, sp: &SetupRecordPatch) -> Result<(Vec<u8>, bool)> {
+    let mut old_no_pls = false;
+    let mut body = if let Some(orig) = orig_body {
+        ensure!(orig.len() >= 34, "SETUP 记录长度无效");
+        let old_grbit = u16le(orig, 10)?;
+        old_no_pls = (old_grbit & 0x0004) != 0;
+        orig.to_vec()
+    } else {
+        vec![0u8; 34]
+    };
+    let had_valid_orig = orig_body.is_some() && !old_no_pls;
+    let old_page_start = if orig_body.is_some() {
+        u16le(&body, 4)?
+    } else {
+        1
+    };
+    let old_grbit = if orig_body.is_some() {
+        u16le(&body, 10)?
+    } else {
+        0
+    };
+    let old_ires = if had_valid_orig {
+        u16le(&body, 12)?
+    } else {
+        0
+    };
+    let old_ivres = if had_valid_orig {
+        u16le(&body, 14)?
+    } else {
+        0
+    };
+    let old_copies = if had_valid_orig {
+        u16le(&body, 32)?
+    } else {
+        0
+    };
+
+    // Preserve reserved/unused bits (bit 8 and bits 12..15); explicitly clear fNoPls (0x0004) & fNoOrient (0x0040).
+    let mut grbit = old_grbit & 0xF100;
+    if sp.page_order_over_then_down {
+        grbit |= 0x0001;
+    }
+    // MS-XLS §2.4.254: bit 1 (`fLandscape`) = 1 for Portrait, 0 for Landscape.
+    if !sp.landscape {
+        grbit |= 0x0002;
+    }
+    if sp.black_and_white {
+        grbit |= 0x0008;
+    }
+    if sp.draft {
+        grbit |= 0x0010;
+    }
+    match sp.print_comments {
+        1 => grbit |= 0x0020 | 0x0200,
+        2 => grbit |= 0x0020,
+        _ => {}
+    }
+    let page_start = match sp.first_page_number {
+        Some(n) => {
+            grbit |= 0x0080;
+            n as u16
+        }
+        None => {
+            if old_page_start > 0 {
+                old_page_start
+            } else {
+                1
+            }
+        }
+    };
+    grbit |= u16::from(sp.print_errors & 0x03) << 10;
+
+    body[0..2].copy_from_slice(&sp.paper.to_le_bytes());
+    body[2..4].copy_from_slice(&sp.scale.to_le_bytes());
+    body[4..6].copy_from_slice(&page_start.to_le_bytes());
+    body[6..8].copy_from_slice(&sp.fit_width.to_le_bytes());
+    body[8..10].copy_from_slice(&sp.fit_height.to_le_bytes());
+    body[10..12].copy_from_slice(&grbit.to_le_bytes());
+    let ires = if old_ires > 0 { old_ires } else { 600 };
+    let ivres = if old_ivres > 0 { old_ivres } else { 600 };
+    let copies = if old_copies > 0 { old_copies } else { 1 };
+    body[12..14].copy_from_slice(&ires.to_le_bytes());
+    body[14..16].copy_from_slice(&ivres.to_le_bytes());
+
+    let valid_f64_margin = |slice: &[u8]| -> bool {
+        let v = f64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]);
+        v.is_finite() && (0.0..=50.0).contains(&v)
+    };
+    if let Some(hdr) = sp.header_margin {
+        body[16..24].copy_from_slice(&f64::from(hdr).to_le_bytes());
+    } else if orig_body.is_none() || !valid_f64_margin(&body[16..24]) {
+        body[16..24].copy_from_slice(&f64::from(sp.fallback_header_margin).to_le_bytes());
+    }
+    if let Some(ftr) = sp.footer_margin {
+        body[24..32].copy_from_slice(&f64::from(ftr).to_le_bytes());
+    } else if orig_body.is_none() || !valid_f64_margin(&body[24..32]) {
+        body[24..32].copy_from_slice(&f64::from(sp.fallback_footer_margin).to_le_bytes());
+    }
+    body[32..34].copy_from_slice(&copies.to_le_bytes());
+
+    let mut rec = Vec::with_capacity(4 + body.len());
+    push_rec(&mut rec, SETUP, &body)?;
+    Ok((rec, old_no_pls))
+}
+
+#[derive(Default)]
+struct PageSetupEditPlan {
+    replacements: HashMap<usize, Vec<u8>>,
+    skips: HashSet<usize>,
+    insert_before: BTreeMap<usize, Vec<Vec<u8>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_page_setup_edits(
+    sheet_bytes: &[u8],
+    top_items: &[TopItem],
+    ct_start: usize,
+    index_item_idx: Option<usize>,
+    defcolwidth_item_idx: Option<usize>,
+    first_colinfo_item_idx: Option<usize>,
+    dimensions_item_idx: Option<usize>,
+    page_patch: &PageSetupPatch,
+) -> Result<PageSetupEditPlan> {
+    let mut print_headers_all = Vec::new();
+    let mut print_gridlines_all = Vec::new();
+    let mut gridset_all = Vec::new();
+    let mut wsbool_all = Vec::new();
+    let mut wsbool_last_body: Option<&[u8]> = None;
+    let mut hpb_all = Vec::new();
+    let mut hpb_cont = Vec::new();
+    let mut vpb_all = Vec::new();
+    let mut vpb_cont = Vec::new();
+    let mut header_all = Vec::new();
+    let mut header_cont = Vec::new();
+    let mut footer_all = Vec::new();
+    let mut footer_cont = Vec::new();
+    let mut hcenter_all = Vec::new();
+    let mut vcenter_all = Vec::new();
+    let mut margins_all: [Vec<usize>; 4] = Default::default();
+    let mut pls_all = Vec::new();
+    let mut pls_cont = Vec::new();
+    let mut setup_all = Vec::new();
+    let mut setup_last_body: Option<&[u8]> = None;
+    let mut hf_089c_first: Option<usize> = None;
+
+    let mut prev_cont_owner: Option<u16> = None;
+    for (idx, item) in top_items.iter().enumerate() {
+        let TopItem::Record { id, span } = item else {
+            prev_cont_owner = None;
+            continue;
+        };
+        let body = &sheet_bytes[span.start + 4..span.end];
+        if *id == CONTINUE {
+            match prev_cont_owner {
+                Some(HORIZONTALPAGEBREAKS) => hpb_cont.push(idx),
+                Some(VERTICALPAGEBREAKS) => vpb_cont.push(idx),
+                Some(HEADER) => header_cont.push(idx),
+                Some(FOOTER) => footer_cont.push(idx),
+                Some(PLS) => pls_cont.push(idx),
+                _ => {}
+            }
+            continue;
+        }
+        prev_cont_owner = match *id {
+            HORIZONTALPAGEBREAKS | VERTICALPAGEBREAKS | HEADER | FOOTER | PLS => Some(*id),
+            _ => None,
+        };
+        match *id {
+            PRINTHEADERS => print_headers_all.push(idx),
+            PRINTGRIDLINES => print_gridlines_all.push(idx),
+            GRIDSET => gridset_all.push(idx),
+            WSBOOL => {
+                wsbool_all.push(idx);
+                wsbool_last_body = Some(body);
+            }
+            HORIZONTALPAGEBREAKS => hpb_all.push(idx),
+            VERTICALPAGEBREAKS => vpb_all.push(idx),
+            HEADER => header_all.push(idx),
+            FOOTER => footer_all.push(idx),
+            HCENTER => hcenter_all.push(idx),
+            VCENTER => vcenter_all.push(idx),
+            LEFTMARGIN => margins_all[0].push(idx),
+            RIGHTMARGIN => margins_all[1].push(idx),
+            TOPMARGIN => margins_all[2].push(idx),
+            BOTTOMMARGIN => margins_all[3].push(idx),
+            PLS => pls_all.push(idx),
+            SETUP => {
+                setup_all.push(idx);
+                setup_last_body = Some(body);
+            }
+            HEADERFOOTER => {
+                hf_089c_first.get_or_insert(idx);
+            }
+            _ => {}
+        }
+    }
+
+    let min_after_index = index_item_idx.map_or(1, |i| i + 1);
+    let header_min = |candidates: &[Option<usize>]| -> Option<usize> {
+        candidates
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&i| i >= min_after_index && i < ct_start)
+            .min()
+    };
+    let page_tail_anchor = header_min(&[
+        hf_089c_first,
+        defcolwidth_item_idx,
+        first_colinfo_item_idx,
+        dimensions_item_idx,
+    ])
+    .unwrap_or(ct_start)
+    .max(min_after_index)
+    .min(ct_start);
+
+    let first_of = |v: &[usize]| -> Option<usize> { v.first().copied() };
+    let mut plan = PageSetupEditPlan::default();
+
+    let mut apply_slot = |all: &[usize],
+                          cont: &[usize],
+                          bytes: Vec<u8>,
+                          successors: &[Option<usize>]| {
+        if let Some(&first_idx) = all.first() {
+            if bytes.is_empty() {
+                plan.skips.insert(first_idx);
+            } else {
+                plan.replacements.insert(first_idx, bytes);
+            }
+            for &dup in &all[1..] {
+                plan.skips.insert(dup);
+            }
+            for &cidx in cont {
+                plan.skips.insert(cidx);
+            }
+        } else if !bytes.is_empty() {
+            let anchor = header_min(successors)
+                .unwrap_or(page_tail_anchor)
+                .min(page_tail_anchor);
+            plan.insert_before.entry(anchor).or_default().push(bytes);
+        }
+    };
+
+    let f_pg = first_of(&print_gridlines_all);
+    let f_gs = first_of(&gridset_all);
+    let f_wsb = first_of(&wsbool_all);
+    let f_hpb = first_of(&hpb_all);
+    let f_vpb = first_of(&vpb_all);
+    let f_hdr = first_of(&header_all);
+    let f_ftr = first_of(&footer_all);
+    let f_hc = first_of(&hcenter_all);
+    let f_vc = first_of(&vcenter_all);
+    let f_lm = first_of(&margins_all[0]);
+    let f_rm = first_of(&margins_all[1]);
+    let f_tm = first_of(&margins_all[2]);
+    let f_bm = first_of(&margins_all[3]);
+    let f_pls = first_of(&pls_all);
+    let f_stp = first_of(&setup_all);
+
+    if let Some(headings) = page_patch.headings {
+        let bytes = build_u16_rec(PRINTHEADERS, u16::from(headings))?;
+        apply_slot(
+            &print_headers_all,
+            &[],
+            bytes,
+            &[
+                f_pg, f_gs, f_wsb, f_hpb, f_vpb, f_hdr, f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm,
+                f_pls, f_stp,
+            ],
+        );
+    }
+
+    if let Some(gridlines) = page_patch.gridlines {
+        let bytes = build_u16_rec(PRINTGRIDLINES, u16::from(gridlines))?;
+        apply_slot(
+            &print_gridlines_all,
+            &[],
+            bytes,
+            &[
+                f_gs, f_wsb, f_hpb, f_vpb, f_hdr, f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls,
+                f_stp,
+            ],
+        );
+        // MS-XLS §2.4.132: GRIDSET=1 tells Excel the user explicitly set PRINTGRIDLINES.
+        if !gridset_all.is_empty() {
+            let gs_bytes = build_u16_rec(GRIDSET, 1)?;
+            apply_slot(&gridset_all, &[], gs_bytes, &[]);
+        }
+    }
+
+    if let Some(fit_to_page) = page_patch.fit_to_page {
+        let bytes = build_wsbool_rec(
+            wsbool_last_body,
+            fit_to_page,
+            page_patch.outline_summary_below,
+            page_patch.outline_summary_right,
+        )?;
+        apply_slot(
+            &wsbool_all,
+            &[],
+            bytes,
+            &[
+                f_hpb, f_vpb, f_hdr, f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp,
+            ],
+        );
+    }
+
+    if let Some(ref rbs) = page_patch.row_breaks {
+        let bytes = build_page_breaks_bytes(HORIZONTALPAGEBREAKS, rbs, true)?;
+        apply_slot(
+            &hpb_all,
+            &hpb_cont,
+            bytes,
+            &[f_vpb, f_hdr, f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(ref cbs) = page_patch.col_breaks {
+        let bytes = build_page_breaks_bytes(VERTICALPAGEBREAKS, cbs, false)?;
+        apply_slot(
+            &vpb_all,
+            &vpb_cont,
+            bytes,
+            &[f_hdr, f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(ref header) = page_patch.header {
+        let bytes = build_header_footer_rec(HEADER, header, !header_all.is_empty())?;
+        apply_slot(
+            &header_all,
+            &header_cont,
+            bytes,
+            &[f_ftr, f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(ref footer) = page_patch.footer {
+        let bytes = build_header_footer_rec(FOOTER, footer, !footer_all.is_empty())?;
+        apply_slot(
+            &footer_all,
+            &footer_cont,
+            bytes,
+            &[f_hc, f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(center_h) = page_patch.center_h {
+        let bytes = build_u16_rec(HCENTER, u16::from(center_h))?;
+        apply_slot(
+            &hcenter_all,
+            &[],
+            bytes,
+            &[f_vc, f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(center_v) = page_patch.center_v {
+        let bytes = build_u16_rec(VCENTER, u16::from(center_v))?;
+        apply_slot(
+            &vcenter_all,
+            &[],
+            bytes,
+            &[f_lm, f_rm, f_tm, f_bm, f_pls, f_stp],
+        );
+    }
+
+    if let Some(left) = page_patch.margins[0] {
+        let bytes = build_f64_rec(LEFTMARGIN, left)?;
+        apply_slot(&margins_all[0], &[], bytes, &[f_rm, f_tm, f_bm, f_pls, f_stp]);
+    }
+    if let Some(right) = page_patch.margins[1] {
+        let bytes = build_f64_rec(RIGHTMARGIN, right)?;
+        apply_slot(&margins_all[1], &[], bytes, &[f_tm, f_bm, f_pls, f_stp]);
+    }
+    if let Some(top) = page_patch.margins[2] {
+        let bytes = build_f64_rec(TOPMARGIN, top)?;
+        apply_slot(&margins_all[2], &[], bytes, &[f_bm, f_pls, f_stp]);
+    }
+    if let Some(bottom) = page_patch.margins[3] {
+        let bytes = build_f64_rec(BOTTOMMARGIN, bottom)?;
+        apply_slot(&margins_all[3], &[], bytes, &[f_pls, f_stp]);
+    }
+
+    if let Some(ref sp) = page_patch.setup {
+        let (bytes, old_no_pls) = build_setup_rec(setup_last_body, sp)?;
+        apply_slot(&setup_all, &[], bytes, &[]);
+        if sp.drop_pls || old_no_pls {
+            for &pidx in &pls_all {
+                plan.skips.insert(pidx);
+            }
+            for &cidx in &pls_cont {
+                plan.skips.insert(cidx);
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
 fn build_patched_txo_bytes(orig_txo_body: &[u8], first_ifnt: u16, new_text: &str) -> Result<Vec<u8>> {
     ensure!(orig_txo_body.len() >= 18, "TXO 记录长度无效");
     let wide = !new_text.is_ascii();
@@ -1405,6 +2044,9 @@ fn rewrite_worksheet_patch_inner(
             c + 1
         );
     }
+    if let Some(ref page_patch) = patch.page {
+        validate_page_setup_patch(page_patch)?;
+    }
 
     // 2. Parse top-level records of the worksheet substream, keeping nested substreams opaque.
     let mut top_items = Vec::<TopItem>::new();
@@ -1609,14 +2251,15 @@ fn rewrite_worksheet_patch_inner(
         }
     }
 
-    // Protected-sheet guards for layout / formatting / merge / note mutations.
+    // Protected-sheet guards for layout / formatting / merge / page setup / note mutations.
     if sheet_protected {
         ensure!(
             row_layout_by_row.is_empty()
                 && patch.cols.is_empty()
                 && patch.merges.is_none()
+                && patch.page.as_ref().is_none_or(PageSetupPatch::is_empty)
                 && patch.note_texts.is_empty(),
-            "工作表已受保护，无法修改行列版式、合并单元格或批注"
+            "工作表已受保护，无法修改行列版式、合并单元格、页面设置或批注"
         );
         ensure!(
             patch.cells.values().all(|cp| cp.ixfe.is_none()),
@@ -2825,11 +3468,41 @@ fn rewrite_worksheet_patch_inner(
         None
     };
 
+    let page_edit_plan = match patch.page.as_ref() {
+        Some(pp) if !pp.is_empty() => Some(build_page_setup_edits(
+            sheet_bytes,
+            &top_items,
+            ct_start,
+            index_item_idx,
+            defcolwidth_item_idx,
+            first_colinfo_item_idx,
+            dimensions_item_idx,
+            pp,
+        )?),
+        _ => None,
+    };
+
     // 9. Assemble the final worksheet substream (`BOF`..=`EOF`).
     let mut out = Vec::with_capacity(sheet_bytes.len() + 256);
     let mut emitted_colinfo = false;
 
     for (idx, item) in top_items[..ct_start].iter().enumerate() {
+        if let Some(ref page_plan) = page_edit_plan
+            && let Some(chunks) = page_plan.insert_before.get(&idx)
+        {
+            for chunk in chunks {
+                out.extend_from_slice(chunk);
+            }
+        }
+        if let Some(ref page_plan) = page_edit_plan {
+            if page_plan.skips.contains(&idx) {
+                continue;
+            }
+            if let Some(repl) = page_plan.replacements.get(&idx) {
+                out.extend_from_slice(repl);
+                continue;
+            }
+        }
         if let Some(ref ci_bytes) = rebuilt_colinfo_bytes {
             if matches!(item, TopItem::Record { id: COLINFO, .. }) {
                 if !emitted_colinfo {
@@ -2875,6 +3548,14 @@ fn rewrite_worksheet_patch_inner(
             out.extend_from_slice(&sheet_bytes[item.span()]);
         }
         let _ = defcolwidth_item_idx;
+    }
+
+    if let Some(ref page_plan) = page_edit_plan
+        && let Some(chunks) = page_plan.insert_before.get(&ct_start)
+    {
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
     }
 
     if let Some(ref ci_bytes) = rebuilt_colinfo_bytes
@@ -2937,6 +3618,17 @@ fn rewrite_worksheet_patch_inner(
             out.extend_from_slice(repl_bytes);
             idx = *end_idx;
             continue;
+        }
+        if let Some(ref page_plan) = page_edit_plan {
+            if page_plan.skips.contains(&idx) {
+                idx += 1;
+                continue;
+            }
+            if let Some(repl) = page_plan.replacements.get(&idx) {
+                out.extend_from_slice(repl);
+                idx += 1;
+                continue;
+            }
         }
 
         let item = &top_items[idx];
@@ -4273,5 +4965,259 @@ mod tests {
             .map(|(_, _, b)| usize::from(u16::from_le_bytes([b[0], b[1]])))
             .collect();
         assert_eq!(merge_recs, vec![1027, 73]);
+    }
+
+    #[test]
+    fn page_setup_patch_updates_synthesizes_drops_pls_preserves_wsbool_and_rejects_protected() {
+        let build_rec_raw = |id: u16, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + body.len());
+            push_rec(&mut v, id, body).unwrap();
+            v
+        };
+        let decode_page = |sheet: &[u8]| -> crate::page::PageSetup {
+            let mut ps = crate::page::PageSetup::default();
+            for (_, id, body) in parse_top_records(sheet) {
+                crate::xls_layout::apply_page_record(&mut ps, id, &body);
+            }
+            ps
+        };
+
+        // --- A. Worksheet with existing PageSetup records + PLS + CONTINUEs + fNoPls=1 + WSBOOL outline bits + MSODRAWING/OBJ ---
+        let mut rich = Vec::new();
+        let mut bof = [0u8; 16];
+        bof[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(BOF, &bof));
+        let mut idx_body = [0u8; 20];
+        idx_body[4..8].copy_from_slice(&0u32.to_le_bytes());
+        idx_body[8..12].copy_from_slice(&1u32.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(INDEX, &idx_body));
+        rich.extend_from_slice(&build_rec_raw(PRINTHEADERS, &0u16.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(PRINTGRIDLINES, &0u16.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(GRIDSET, &0u16.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(WSBOOL, &0x04C1u16.to_le_bytes()));
+        // Existing HEADER + trailing CONTINUE (must both be replaced cleanly)
+        let mut old_hdr = Vec::new();
+        old_hdr.extend_from_slice(&3u16.to_le_bytes());
+        old_hdr.push(0);
+        old_hdr.extend_from_slice(b"OLD");
+        rich.extend_from_slice(&build_rec_raw(HEADER, &old_hdr));
+        rich.extend_from_slice(&build_rec_raw(CONTINUE, &[0u8, b'X', b'Y']));
+        rich.extend_from_slice(&build_rec_raw(FOOTER, &[]));
+        rich.extend_from_slice(&build_rec_raw(HCENTER, &0u16.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(VCENTER, &0u16.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(LEFTMARGIN, &0.75f64.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(RIGHTMARGIN, &0.75f64.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(TOPMARGIN, &1.0f64.to_le_bytes()));
+        rich.extend_from_slice(&build_rec_raw(BOTTOMMARGIN, &1.0f64.to_le_bytes()));
+        // Existing PLS + CONTINUE
+        rich.extend_from_slice(&build_rec_raw(PLS, &[0xAA; 16]));
+        rich.extend_from_slice(&build_rec_raw(CONTINUE, &[0xBB; 12]));
+        // Existing SETUP with fNoPls=1, paper=0, scale=285, reserved bits 0x3000
+        let mut setup = [0u8; 34];
+        setup[2..4].copy_from_slice(&285u16.to_le_bytes());
+        setup[6..8].copy_from_slice(&1u16.to_le_bytes());
+        setup[8..10].copy_from_slice(&1u16.to_le_bytes());
+        setup[10..12].copy_from_slice(&0x3004u16.to_le_bytes());
+        setup[16..24].copy_from_slice(&0.5f64.to_le_bytes());
+        setup[24..32].copy_from_slice(&0.5f64.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(SETUP, &setup));
+        let mut hf089c = [0u8; 38];
+        hf089c[0..2].copy_from_slice(&HEADERFOOTER.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(HEADERFOOTER, &hf089c));
+        rich.extend_from_slice(&build_rec_raw(DEF_COL_WIDTH, &8u16.to_le_bytes()));
+        let mut dim = [0u8; 14];
+        dim[0..4].copy_from_slice(&0u32.to_le_bytes());
+        dim[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dim[8..10].copy_from_slice(&0u16.to_le_bytes());
+        dim[10..12].copy_from_slice(&1u16.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(DIMENSIONS, &dim));
+        // Minimal 1-row cell table (ROW 0 + RK + DBCELL)
+        let mut row0 = [0u8; 16];
+        row0[2..4].copy_from_slice(&0u16.to_le_bytes());
+        row0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        row0[6..8].copy_from_slice(&270u16.to_le_bytes());
+        row0[12..14].copy_from_slice(&0x0100u16.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(ROW, &row0));
+        let mut rk = [0u8; 10];
+        rk[4..6].copy_from_slice(&15u16.to_le_bytes());
+        rk[6..10].copy_from_slice(&((100u32 << 2) | 2).to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(RK, &rk));
+        let mut dbc = [0u8; 6];
+        dbc[0..4].copy_from_slice(&34u32.to_le_bytes());
+        dbc[4..6].copy_from_slice(&0u16.to_le_bytes());
+        rich.extend_from_slice(&build_rec_raw(DBCELL, &dbc));
+        let orig_drawing = vec![0x11u8, 0x22, 0x33, 0x44];
+        let orig_obj = vec![0x55u8, 0x66, 0x77, 0x88];
+        rich.extend_from_slice(&build_rec_raw(0x00EC, &orig_drawing));
+        rich.extend_from_slice(&build_rec_raw(OBJ, &orig_obj));
+        rich.extend_from_slice(&build_rec_raw(EOF, &[]));
+
+        // A1: Margin + gridlines + fit_to_page only -> MUST preserve PLS (+CONTINUE) and WSBOOL non-fit bits, set GRIDSET=1.
+        let mut p1 = WorksheetPatch::default();
+        p1.page = Some(PageSetupPatch {
+            gridlines: Some(true),
+            fit_to_page: Some(true),
+            margins: [Some(0.25), None, None, None],
+            ..Default::default()
+        });
+        let r1 = rewrite_worksheet_patch(&rich, &p1, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&r1.bytes);
+        let recs1 = parse_top_records(&r1.bytes);
+        assert!(recs1.iter().any(|(_, id, b)| *id == PLS && b == &[0xAA; 16]));
+        assert!(recs1.iter().any(|(_, id, b)| *id == GRIDSET && b == &1u16.to_le_bytes()));
+        assert!(recs1.iter().any(|(_, id, b)| *id == WSBOOL && b == &0x05C1u16.to_le_bytes()));
+        assert!(recs1.iter().any(|(_, id, b)| *id == 0x00EC && b == &orig_drawing));
+        assert!(recs1.iter().any(|(_, id, b)| *id == OBJ && b == &orig_obj));
+        let ps1 = decode_page(&r1.bytes);
+        assert!(ps1.gridlines && ps1.fit_to_page);
+        assert_eq!(ps1.margins[0], 0.25);
+        assert_eq!(ps1.margins[1], 0.75);
+
+        // A2: Full PageSetup patch with drop_pls=true, Unicode header/footer, breaks, SETUP fields.
+        let mut p2 = WorksheetPatch::default();
+        p2.page = Some(PageSetupPatch {
+            headings: Some(true),
+            gridlines: Some(true),
+            fit_to_page: Some(true),
+            row_breaks: Some(vec![20, 5]),
+            col_breaks: Some(vec![3]),
+            header: Some("&L财务部&C出差申请表".into()),
+            footer: Some("&R第 &P 页".into()),
+            center_h: Some(true),
+            center_v: Some(true),
+            margins: [Some(0.4), Some(0.5), Some(0.6), Some(0.7)],
+            setup: Some(SetupRecordPatch {
+                paper: 8,
+                scale: 80,
+                landscape: true,
+                fit_width: 2,
+                fit_height: 0,
+                page_order_over_then_down: true,
+                first_page_number: Some(4),
+                black_and_white: true,
+                draft: true,
+                print_comments: 1,
+                print_errors: 2,
+                header_margin: Some(0.25),
+                fallback_header_margin: 0.25,
+                footer_margin: None,
+                fallback_footer_margin: 0.5,
+                drop_pls: true,
+            }),
+            ..Default::default()
+        });
+        let r2 = rewrite_worksheet_patch(&rich, &p2, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&r2.bytes);
+        let recs2 = parse_top_records(&r2.bytes);
+        assert!(!recs2.iter().any(|(_, id, _)| *id == PLS), "stale PLS must be dropped");
+        assert!(!recs2.iter().any(|(_, id, _)| *id == CONTINUE), "stale HEADER/PLS CONTINUEs must be dropped");
+        let setup_rec = recs2.iter().find(|(_, id, _)| *id == SETUP).unwrap();
+        let grbit = u16::from_le_bytes([setup_rec.2[10], setup_rec.2[11]]);
+        assert_eq!(grbit & 0x0004, 0, "fNoPls must be cleared");
+        assert_eq!(grbit & 0x0040, 0, "fNoOrient must be cleared");
+        assert_eq!(grbit & 0xF000, 0x3000, "reserved grbit high bits must be preserved");
+        // Verify breaks inserted before HEADER and after WSBOOL.
+        let pos_of = |tid: u16| recs2.iter().position(|(_, id, _)| *id == tid).unwrap();
+        assert!(pos_of(WSBOOL) < pos_of(HORIZONTALPAGEBREAKS));
+        assert!(pos_of(HORIZONTALPAGEBREAKS) < pos_of(VERTICALPAGEBREAKS));
+        assert!(pos_of(VERTICALPAGEBREAKS) < pos_of(HEADER));
+        assert!(pos_of(SETUP) < pos_of(HEADERFOOTER));
+        assert!(recs2.iter().any(|(_, id, b)| *id == 0x00EC && b == &orig_drawing));
+        assert!(recs2.iter().any(|(_, id, b)| *id == OBJ && b == &orig_obj));
+        let ps2 = decode_page(&r2.bytes);
+        assert!(ps2.landscape && ps2.headings && ps2.gridlines && ps2.fit_to_page);
+        assert!(ps2.center_h && ps2.center_v && ps2.page_order_over_then_down);
+        assert!(ps2.black_and_white && ps2.draft);
+        assert_eq!(ps2.paper, 8);
+        assert_eq!(ps2.scale, 80);
+        assert_eq!(ps2.fit_width, 2);
+        assert_eq!(ps2.fit_height, 0);
+        assert_eq!(ps2.first_page_number, Some(4));
+        assert_eq!(ps2.print_comments, 1);
+        assert_eq!(ps2.print_errors, 2);
+        assert_eq!(ps2.margins, [0.4, 0.5, 0.6, 0.7, 0.25, 0.5]);
+        assert_eq!(ps2.header, "&L财务部&C出差申请表");
+        assert_eq!(ps2.footer, "&R第 &P 页");
+        assert_eq!(ps2.row_breaks, vec![5, 20]);
+        assert_eq!(ps2.col_breaks, vec![3]);
+
+        // A3: Clearing header/footer & breaks produces empty 0-byte HEADER/FOOTER and drops break records.
+        let mut p3 = WorksheetPatch::default();
+        p3.page = Some(PageSetupPatch {
+            header: Some(String::new()),
+            footer: Some(String::new()),
+            row_breaks: Some(Vec::new()),
+            col_breaks: Some(Vec::new()),
+            ..Default::default()
+        });
+        let r3 = rewrite_worksheet_patch(&r2.bytes, &p3, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&r3.bytes);
+        let recs3 = parse_top_records(&r3.bytes);
+        assert!(recs3.iter().any(|(_, id, b)| *id == HEADER && b.is_empty()));
+        assert!(recs3.iter().any(|(_, id, b)| *id == FOOTER && b.is_empty()));
+        assert!(!recs3.iter().any(|(_, id, _)| *id == HORIZONTALPAGEBREAKS));
+        assert!(!recs3.iter().any(|(_, id, _)| *id == VERTICALPAGEBREAKS));
+        let ps3 = decode_page(&r3.bytes);
+        assert!(ps3.header.is_empty() && ps3.footer.is_empty());
+        assert!(ps3.row_breaks.is_empty() && ps3.col_breaks.is_empty());
+
+        // --- B. Minimal sheet missing ALL page setup records -> synthesized in MS-XLS order before DEFCOLWIDTH/DIMENSIONS ---
+        let mut minimal = Vec::new();
+        minimal.extend_from_slice(&build_rec_raw(BOF, &bof));
+        minimal.extend_from_slice(&build_rec_raw(INDEX, &idx_body));
+        minimal.extend_from_slice(&build_rec_raw(DEF_COL_WIDTH, &8u16.to_le_bytes()));
+        minimal.extend_from_slice(&build_rec_raw(DIMENSIONS, &dim));
+        minimal.extend_from_slice(&build_rec_raw(ROW, &row0));
+        minimal.extend_from_slice(&build_rec_raw(RK, &rk));
+        minimal.extend_from_slice(&build_rec_raw(DBCELL, &dbc));
+        minimal.extend_from_slice(&build_rec_raw(EOF, &[]));
+        let r_min = rewrite_worksheet_patch(&minimal, &p2, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&r_min.bytes);
+        let recs_min = parse_top_records(&r_min.bytes);
+        let pos_min = |tid: u16| recs_min.iter().position(|(_, id, _)| *id == tid).unwrap();
+        let expected_order = [
+            INDEX,
+            PRINTHEADERS,
+            PRINTGRIDLINES,
+            WSBOOL,
+            HORIZONTALPAGEBREAKS,
+            VERTICALPAGEBREAKS,
+            HEADER,
+            FOOTER,
+            HCENTER,
+            VCENTER,
+            LEFTMARGIN,
+            RIGHTMARGIN,
+            TOPMARGIN,
+            BOTTOMMARGIN,
+            SETUP,
+            DEF_COL_WIDTH,
+            DIMENSIONS,
+        ];
+        for win in expected_order.windows(2) {
+            assert!(
+                pos_min(win[0]) < pos_min(win[1]),
+                "synthesized record 0x{:04X} must precede 0x{:04X}",
+                win[0],
+                win[1]
+            );
+        }
+        let ps_min = decode_page(&r_min.bytes);
+        assert_eq!(ps_min, ps2);
+
+        // --- C. Protected sheet must reject PageSetup patch ---
+        let mut protected = Vec::new();
+        protected.extend_from_slice(&build_rec_raw(BOF, &bof));
+        protected.extend_from_slice(&build_rec_raw(INDEX, &idx_body));
+        protected.extend_from_slice(&build_rec_raw(PROTECT, &1u16.to_le_bytes()));
+        protected.extend_from_slice(&build_rec_raw(DIMENSIONS, &dim));
+        protected.extend_from_slice(&build_rec_raw(ROW, &row0));
+        protected.extend_from_slice(&build_rec_raw(RK, &rk));
+        protected.extend_from_slice(&build_rec_raw(DBCELL, &dbc));
+        protected.extend_from_slice(&build_rec_raw(EOF, &[]));
+        let err = rewrite_worksheet_patch(&protected, &p1, None, &mut |_| Ok(0))
+            .expect_err("protected sheet must reject PageSetup patch");
+        assert!(format!("{err:#}").contains("受保护"), "{err:#}");
     }
 }

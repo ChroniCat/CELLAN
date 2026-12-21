@@ -208,6 +208,7 @@ try {
         "biff8_added_sheets::tests::append_indexed_report_preserves_original_biff8_sheets_and_reopens",
         "biff8_added_sheets::tests::append_repairs_only_recognized_single_id_template_and_preserves_empty_index",
         "biff8_added_sheets::tests::append_refuses_overflow_unsupported_objects_and_reordered_originals",
+        "xlsx::biff8_rowblock::tests::page_setup_patch_updates_synthesizes_drops_pls_preserves_wsbool_and_rejects_protected",
         "xls_write::tests::fresh_xls_has_matching_tab_ids_and_one_window_per_sheet",
         "xlsx::tests::autosave_serializes_sheet_work_and_restores_budget",
         "xlsx::tests::autosave_multisheet_roundtrip_preserves_target_guard",
@@ -781,7 +782,9 @@ try {
         "layout_merges_freeze_zoom_and_existing_note_text_roundtrip",
         "combined_insert_rows_with_formula_style_and_layout_in_one_save",
         "biff8_native_insert_report_multiple_pivots_and_threaded_notes_repeat_save",
-        "fail_closed_guards_leave_original_sha256_unchanged")
+        "fail_closed_guards_leave_original_sha256_unchanged",
+        "biff8_page_setup_roundtrip_preserves_streams_handles_pls_and_fnopls_across_resaves",
+        "biff8_page_setup_fail_closed_guards_leave_original_sha256_unchanged")
     Register-BaseTests 'core-test:m41_integrity' @(
         "m41_ordinary_spill_clear_all_restores_tail_style",
         "m41_spill_style_history_ignores_recalc_but_respects_literal_conflicts",
@@ -1237,6 +1240,7 @@ try {
         "biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapshot_and_undo",
         "biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race",
         "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage",
+        "biff8_page_setup_edit_autosave_succeeds_and_unsupported_watermark_pauses_cleanly",
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
         "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
