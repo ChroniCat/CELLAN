@@ -458,6 +458,15 @@ pub(crate) struct AutosaveContext {
     pub bg_recalc_active: bool,
 }
 
+/// Snapshot captured during `DocumentTasks::poll_save` right before receipt adoption so
+/// `doc_io::save::poll_save` can distinguish concurrent edits from a non-converging save receipt.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SaveReceiptCheck {
+    pub dirty_before_adopt: bool,
+    pub save_start_gen: Option<u64>,
+    pub bg_adopted_gen_bumps: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
@@ -627,6 +636,11 @@ pub(crate) struct DocumentTasks {
     /// OOXML chart disk-part receipt from the most recent completed `poll_save`, consumed by
     /// `doc_io::save::poll_save` to broadcast `Msg::Saved { ooxml_charts }`.
     pub(crate) last_ooxml_chart_save_receipt: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+    /// Pre-adoption save-receipt check from the most recent `Ok` `poll_save`.
+    last_save_receipt_check: Option<SaveReceiptCheck>,
+    /// Count of consecutive close-time saves that completed without a concurrent edit yet still
+    /// left `wb.dirty == true` after receipt adoption.
+    pub(crate) close_save_stall_count: u8,
 }
 
 impl DocumentTasks {
@@ -635,6 +649,15 @@ impl DocumentTasks {
         if let Some(mut ctrl) = self.open_ctrl.take() {
             ctrl.disarm();
         }
+    }
+
+    pub(crate) fn take_last_save_receipt_check(&mut self) -> Option<SaveReceiptCheck> {
+        self.last_save_receipt_check.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_save_start_generation_for_test(&mut self, generation: Option<u64>) {
+        self.save_start_generation = generation;
     }
 }
 
@@ -2883,6 +2906,7 @@ impl DocumentTasks {
         self.last_save_adoption = SaveCalcAdoption::None;
         self.last_biff8_save_receipt = None;
         self.last_ooxml_chart_save_receipt = None;
+        self.last_save_receipt_check = None;
         Some(match result {
             Ok((receipt, calculated, write_elapsed)) => {
                 self.last_save_ms = Some(write_elapsed.as_millis() as u64);
@@ -3003,6 +3027,12 @@ impl DocumentTasks {
                         )
                     });
                 }
+                let dirty_before_adopt = wb.dirty;
+                self.last_save_receipt_check = Some(SaveReceiptCheck {
+                    dirty_before_adopt,
+                    save_start_gen,
+                    bg_adopted_gen_bumps,
+                });
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,
@@ -3033,6 +3063,7 @@ impl DocumentTasks {
             Err(error) => {
                 wb.dirty = true;
                 self.manual_save_queued = false;
+                self.close_save_stall_count = 0;
                 if is_deterministic_biff8_save_error(wb, &pending.target, &error) {
                     self.autosave_paused_for_format = Some(AutosaveFormatPause {
                         doc_gen: save_start_gen,

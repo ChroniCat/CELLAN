@@ -5,8 +5,13 @@
 
 use crate::model::Sheet;
 
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
 /// 矢量水印配置（超越 Excel：原生支持斜角居中或满页平铺半透明水印）
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WatermarkConfig {
     pub text: String,
@@ -15,6 +20,25 @@ pub struct WatermarkConfig {
     pub color: [u8; 3],
     pub opacity: f32,
     pub tiled: bool,
+}
+
+impl PartialEq for WatermarkConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            text,
+            font_size,
+            angle_deg,
+            color,
+            opacity,
+            tiled,
+        } = self;
+        *text == other.text
+            && f32_eq(*font_size, other.font_size)
+            && f32_eq(*angle_deg, other.angle_deg)
+            && *color == other.color
+            && f32_eq(*opacity, other.opacity)
+            && *tiled == other.tiled
+    }
 }
 
 impl Default for WatermarkConfig {
@@ -50,7 +74,7 @@ pub const PAPER_SIZES: &[(u16, &str)] = &[
     (70, "A6 (105×148 mm)"),
 ];
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PageSetup {
     pub landscape: bool,
@@ -102,6 +126,75 @@ pub struct PageSetup {
     pub print_errors: u8,
     /// 原生矢量水印（居中斜角或平铺）
     pub watermark: WatermarkConfig,
+}
+
+impl PartialEq for PageSetup {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            landscape,
+            paper,
+            scale,
+            fit_to_page,
+            fit_width,
+            fit_height,
+            margins,
+            gridlines,
+            headings,
+            center_h,
+            center_v,
+            header,
+            footer,
+            different_first_page,
+            first_header,
+            first_footer,
+            different_odd_even,
+            even_header,
+            even_footer,
+            print_area,
+            title_rows,
+            title_cols,
+            col_breaks,
+            row_breaks,
+            page_order_over_then_down,
+            first_page_number,
+            black_and_white,
+            draft,
+            print_comments,
+            print_errors,
+            watermark,
+        } = self;
+        *landscape == other.landscape
+            && *paper == other.paper
+            && *scale == other.scale
+            && *fit_to_page == other.fit_to_page
+            && *fit_width == other.fit_width
+            && *fit_height == other.fit_height
+            && margins.iter().zip(other.margins.iter()).all(|(&a, &b)| f32_eq(a, b))
+            && *gridlines == other.gridlines
+            && *headings == other.headings
+            && *center_h == other.center_h
+            && *center_v == other.center_v
+            && *header == other.header
+            && *footer == other.footer
+            && *different_first_page == other.different_first_page
+            && *first_header == other.first_header
+            && *first_footer == other.first_footer
+            && *different_odd_even == other.different_odd_even
+            && *even_header == other.even_header
+            && *even_footer == other.even_footer
+            && *print_area == other.print_area
+            && *title_rows == other.title_rows
+            && *title_cols == other.title_cols
+            && *col_breaks == other.col_breaks
+            && *row_breaks == other.row_breaks
+            && *page_order_over_then_down == other.page_order_over_then_down
+            && *first_page_number == other.first_page_number
+            && *black_and_white == other.black_and_white
+            && *draft == other.draft
+            && *print_comments == other.print_comments
+            && *print_errors == other.print_errors
+            && *watermark == other.watermark
+    }
 }
 
 impl Default for PageSetup {

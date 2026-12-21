@@ -10,10 +10,17 @@ use quick_xml::Reader;
 use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThemeRef {
     pub idx: u8,
     pub tint: f32,
+}
+
+impl PartialEq for ThemeRef {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { idx, tint } = self;
+        *idx == other.idx && (*tint == other.tint || (tint.is_nan() && other.tint.is_nan()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

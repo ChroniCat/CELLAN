@@ -15013,6 +15013,274 @@ mod tests {
         assert_eq!(got_hash, want_hash);
         assert_eq!(std::fs::read(&big_dst).unwrap(), big_payload);
     }
+
+    #[test]
+    fn nan_chart_and_float_metadata_save_receipt_converges_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nan-chart-converge.xlsx");
+
+        // 1) Create a workbook with text + blank + numeric columns (reproducing charts over
+        //    mixed tables that populate `f64::NAN` in `Series.vals`), save once, and adopt.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "检查点".into();
+        for (col, hdr) in ["序号", "检查说明", "数值A", "数值B", "判定"].iter().enumerate() {
+            wb.sheets[0].set(
+                0,
+                col as u32,
+                Cell {
+                    value: Value::Text((*hdr).into()),
+                    formula: None,
+                },
+            );
+        }
+        for row in 1..=5u32 {
+            wb.sheets[0].set(row, 0, Cell { value: Value::Number(f64::from(row)), formula: None });
+            wb.sheets[0].set(row, 1, Cell { value: Value::Text(format!("说明{row}").into()), formula: None });
+            wb.sheets[0].set(row, 2, Cell { value: Value::Number(f64::from(row) * 10.0), formula: None });
+            if row != 3 {
+                wb.sheets[0].set(row, 3, Cell { value: Value::Number(f64::from(row) * 2.5), formula: None });
+            }
+            wb.sheets[0].set(row, 4, Cell { value: Value::Text("通过".into()), formula: None });
+        }
+        let initial_receipt = save_atomic_with_receipt(&path, &wb).unwrap();
+        wb.dirty = false;
+        initial_receipt.adopt_document(&mut wb, &path, true);
+        assert!(!wb.dirty);
+
+        let mut chart = crate::chart_write::chart_from_selection(
+            &wb.sheets[0],
+            &wb.sheets[0].name,
+            (0, 0, 5, 4),
+            "双轴组合对比图",
+            crate::charts::ChartKind::Combo,
+        );
+        crate::charts::refresh_chart_from_sheets(
+            &mut chart,
+            &wb.sheets,
+            0,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        let nan_slots: usize = chart
+            .series
+            .iter()
+            .map(|s| s.vals.iter().filter(|v| v.is_nan()).count())
+            .sum();
+        assert!(nan_slots > 0, "mixed text/blank selection must produce f64::NAN slots");
+        chart.series[0].xv = vec![1.0, f64::NAN, 3.0];
+        chart.series[0].sizes = vec![f64::NAN, 5.0];
+        chart.y_min = Some(f64::NAN);
+        chart.x_axis.min = Some(f64::NAN);
+        chart.style.border_width_pt = f32::NAN;
+        chart.series[0].trendlines.push(crate::charts::Trendline {
+            forward: f64::NAN,
+            ..Default::default()
+        });
+        chart.series[0].error_bars = Some(crate::charts::ErrorBar {
+            kind: crate::charts::ErrorBarKind::Fixed(f64::NAN),
+            ..Default::default()
+        });
+        chart.ref_lines.push(crate::charts::ReferenceLine {
+            label: "基准".into(),
+            mode: crate::charts::RefLineMode::Fixed(f64::NAN),
+            ..Default::default()
+        });
+
+        wb.sheets[0].charts.push(chart);
+        wb.sheets[0].charts_dirty = true;
+        wb.dirty = true;
+
+        let r_create = save_atomic_with_receipt(&path, &wb).unwrap();
+        wb.dirty = false;
+        r_create.adopt_document(&mut wb, &path, true);
+        assert!(!wb.dirty, "first save of NaN-bearing chart must clear wb.dirty");
+        assert!(!wb.sheets[0].charts_dirty, "first save must clear charts_dirty");
+        assert!(!wb.sheets[0].charts[0].content_dirty, "first save must clear content_dirty");
+        assert!(!wb.sheets[0].charts[0].part.is_empty(), "chart part must be stamped");
+        assert!(!wb.sheets[0].charts[0].drawing.is_empty(), "chart drawing must be stamped");
+
+        // 2) Editing an existing NaN-bearing chart also converges cleanly on save, while a real
+        //    concurrent edit (`NaN -> 42.0`) during save MUST keep `charts_dirty` and `wb.dirty`.
+        wb.sheets[0].charts[0].title = "双轴组合对比图-更新".into();
+        wb.sheets[0].charts[0].content_dirty = true;
+        wb.sheets[0].charts_dirty = true;
+        wb.dirty = true;
+        let r_edit = save_atomic_with_receipt(&path, &wb).unwrap();
+        wb.dirty = false;
+        r_edit.adopt_document(&mut wb, &path, true);
+        assert!(!wb.dirty, "editing existing NaN chart must converge cleanly");
+        assert!(!wb.sheets[0].charts_dirty);
+        assert!(!wb.sheets[0].charts[0].content_dirty);
+
+        // Concurrent edit guard: snapshot captures NaN, live chart mutates NaN -> 42.0 before adopt.
+        wb.sheets[0].charts[0].title = "并发编辑测试".into();
+        wb.sheets[0].charts[0].content_dirty = true;
+        wb.sheets[0].charts_dirty = true;
+        wb.dirty = true;
+        let r_concurrent = save_atomic_with_receipt(&path, &wb).unwrap();
+        wb.dirty = false;
+        let nan_pos = wb.sheets[0].charts[0]
+            .series
+            .iter()
+            .enumerate()
+            .find_map(|(si, s)| s.vals.iter().position(|v| v.is_nan()).map(|vi| (si, vi)))
+            .expect("expected NaN slot");
+        wb.sheets[0].charts[0].series[nan_pos.0].vals[nan_pos.1] = 42.0;
+        r_concurrent.adopt_document(&mut wb, &path, true);
+        assert!(wb.dirty, "concurrent NaN -> finite edit must preserve wb.dirty");
+        assert!(wb.sheets[0].charts_dirty, "concurrent edit must preserve charts_dirty");
+        assert!(wb.sheets[0].charts[0].content_dirty, "concurrent edit must preserve content_dirty");
+
+        // 3) Reflexivity & inequality for other float-bearing model structs compared in save receipts.
+        let mut page_nan = crate::page::PageSetup::default();
+        page_nan.margins = [f32::NAN; 6];
+        page_nan.watermark.font_size = f32::NAN;
+        page_nan.watermark.angle_deg = f32::NAN;
+        page_nan.watermark.opacity = f32::NAN;
+        assert_eq!(page_nan, page_nan.clone());
+        let mut page_finite = page_nan.clone();
+        page_finite.margins[0] = 0.7;
+        assert_ne!(page_nan, page_finite);
+
+        let pic_nan = crate::pic::Picture {
+            rect: (0, 0, 2, 2),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "图片 1".into(),
+            rot_deg: f32::NAN,
+            crop: [f32::NAN; 4],
+        };
+        assert_eq!(pic_nan, pic_nan.clone());
+        let mut pic_finite = pic_nan.clone();
+        pic_finite.rot_deg = 15.0;
+        assert_ne!(pic_nan, pic_finite);
+
+        let mut tb_nan = crate::textbox::TextBox::default();
+        tb_nan.size = f32::NAN;
+        tb_nan.line_width_pt = f32::NAN;
+        tb_nan.rot_deg = f32::NAN;
+        tb_nan.adj1 = Some(f32::NAN);
+        tb_nan.adj2 = Some(f32::NAN);
+        assert_eq!(tb_nan, tb_nan.clone());
+        let mut tb_finite = tb_nan.clone();
+        tb_finite.adj1 = Some(0.25);
+        assert_ne!(tb_nan, tb_finite);
+
+        let cfvo_nan = crate::cf::Cfvo {
+            kind: crate::cf::CfvoKind::Num,
+            val: f64::NAN,
+            formula: String::new(),
+        };
+        assert_eq!(cfvo_nan, cfvo_nan.clone());
+        assert_ne!(
+            cfvo_nan,
+            crate::cf::Cfvo {
+                val: 1.0,
+                ..cfvo_nan.clone()
+            }
+        );
+
+        let axis_nan = crate::layout::Axis::new(f32::NAN);
+        assert_eq!(axis_nan, crate::layout::Axis::new(f32::NAN));
+        assert_ne!(axis_nan, crate::layout::Axis::new(20.0));
+        let mut axis_span = crate::layout::Axis::new(20.0);
+        axis_span.set_many([(0, 32.0)]);
+        assert_ne!(axis_span, crate::layout::Axis::new(20.0));
+
+        let rich_nan = crate::richtext::RichRun {
+            size: Some(f32::NAN),
+            ..crate::richtext::RichRun::plain("abc")
+        };
+        assert_eq!(rich_nan, rich_nan.clone());
+        assert_ne!(
+            rich_nan,
+            crate::richtext::RichRun {
+                size: Some(11.0),
+                ..rich_nan.clone()
+            }
+        );
+
+        let style_nan = crate::style::CellStyle {
+            size: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(style_nan, style_nan.clone());
+        assert_ne!(
+            style_nan,
+            crate::style::CellStyle {
+                size: 11.0,
+                ..Default::default()
+            }
+        );
+
+        let theme_nan = crate::style_theme::ThemeRef {
+            idx: 4,
+            tint: f32::NAN,
+        };
+        assert_eq!(theme_nan, theme_nan.clone());
+        assert_ne!(
+            theme_nan,
+            crate::style_theme::ThemeRef { idx: 4, tint: 0.5 }
+        );
+
+        let pat_nan = crate::style_ext::FillPattern {
+            fg_theme: Some((1, f32::NAN)),
+            bg_theme: Some((2, f32::NAN)),
+            ..Default::default()
+        };
+        assert_eq!(pat_nan, pat_nan.clone());
+        let diag_nan = crate::style_ext::DiagBorder {
+            style: "thin".into(),
+            color: [0, 0, 0],
+            color_theme: Some((3, f32::NAN)),
+            up: true,
+            down: false,
+        };
+        assert_eq!(diag_nan, diag_nan.clone());
+
+        // 4) BIFF8 in-place save receipt reconciliation with NaN-bearing chart & float metadata.
+        let mut xls_wb = Workbook::new_blank();
+        xls_wb.biff8_source = Some([0x11; 32]);
+        xls_wb.sheets[0].set(0, 0, Cell { value: Value::Text("标签".into()), formula: None });
+        xls_wb.sheets[0].set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+        let mut xls_chart = crate::chart_write::chart_from_selection(
+            &xls_wb.sheets[0],
+            &xls_wb.sheets[0].name,
+            (0, 0, 1, 1),
+            "XLS图",
+            crate::charts::ChartKind::Column,
+        );
+        xls_chart.series[0].vals.push(f64::NAN);
+        xls_wb.sheets[0].charts.push(xls_chart);
+        xls_wb.sheets[0].charts_dirty = true;
+        xls_wb.sheets[0].page = page_nan;
+        xls_wb.sheets[0].page_dirty = true;
+        xls_wb.sheets[0].pictures.push(pic_nan);
+        xls_wb.sheets[0].pictures_dirty = true;
+        xls_wb.sheets[0].textboxes.push(tb_nan);
+        xls_wb.sheets[0].textboxes_dirty = true;
+        xls_wb.sheets[0].rich.insert((0, 0), vec![rich_nan]);
+        xls_wb.sheets[0].rich_dirty = true;
+        let xls_receipt = SaveReceipt {
+            biff8_source: Some([0x22; 32]),
+            biff8_committed_sheet_dirty: xls_wb
+                .sheets
+                .iter()
+                .map(|sh| (sh.identity, Biff8SheetDirtySnapshot::capture(sh)))
+                .collect(),
+            ..Default::default()
+        };
+        xls_wb.dirty = false;
+        xls_receipt.apply_to(&mut xls_wb);
+        assert!(!xls_wb.dirty, "BIFF8 save receipt with NaN chart/metadata must not stay dirty");
+        assert!(!xls_wb.sheets[0].charts_dirty);
+        assert!(!xls_wb.sheets[0].page_dirty);
+        assert!(!xls_wb.sheets[0].pictures_dirty);
+        assert!(!xls_wb.sheets[0].textboxes_dirty);
+        assert!(!xls_wb.sheets[0].rich_dirty);
+    }
 }
 
 /// 把 calamine 的 Style 折成我们的 CellStyle（只保留看得见的部分）

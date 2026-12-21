@@ -2291,15 +2291,14 @@ pub struct Axis {
 
 impl PartialEq for Axis {
     fn eq(&self, other: &Self) -> bool {
+        let f32_eq = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
         self.revision == other.revision
-            || (self.default == other.default
+            || (f32_eq(self.default, other.default)
                 && self.custom_len == other.custom_len
                 && self.spans.len() == other.spans.len()
-                && self
-                    .spans
-                    .iter()
-                    .zip(other.spans.iter())
-                    .all(|(a, b)| a.start == b.start && a.end == b.end && a.size == b.size))
+                && self.spans.iter().zip(other.spans.iter()).all(|(a, b)| {
+                    a.start == b.start && a.end == b.end && f32_eq(a.size, b.size)
+                }))
     }
 }
 

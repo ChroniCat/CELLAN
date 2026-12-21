@@ -1139,7 +1139,21 @@ pub fn next_stable_textbox_id(tbs: &[TextBox]) -> u32 {
         .max(2)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+#[inline]
+fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f32_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct TextBox {
     /// cNvPr 的 id（写回时保持稳定，Excel 用它做对象标识）
     pub id: u32,
@@ -1194,6 +1208,71 @@ pub struct TextBox {
     pub shadow: bool,
     /// 锁定纵横比（尺寸面板与拖拽缩放辅助）
     pub lock_aspect: bool,
+}
+
+impl PartialEq for TextBox {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            kind,
+            from,
+            to,
+            text,
+            size,
+            bold,
+            italic,
+            underline,
+            color,
+            fill,
+            fill_alpha,
+            line,
+            line_width_pt,
+            line_dash,
+            head_arrow,
+            tail_arrow,
+            rot_deg,
+            flip_h,
+            flip_v,
+            adj1,
+            adj2,
+            imported_guides,
+            align,
+            v_align,
+            wrap,
+            shadow,
+            lock_aspect,
+        } = self;
+        *id == other.id
+            && *name == other.name
+            && *kind == other.kind
+            && *from == other.from
+            && *to == other.to
+            && *text == other.text
+            && f32_eq(*size, other.size)
+            && *bold == other.bold
+            && *italic == other.italic
+            && *underline == other.underline
+            && *color == other.color
+            && *fill == other.fill
+            && *fill_alpha == other.fill_alpha
+            && *line == other.line
+            && f32_eq(*line_width_pt, other.line_width_pt)
+            && *line_dash == other.line_dash
+            && *head_arrow == other.head_arrow
+            && *tail_arrow == other.tail_arrow
+            && f32_eq(*rot_deg, other.rot_deg)
+            && *flip_h == other.flip_h
+            && *flip_v == other.flip_v
+            && opt_f32_eq(*adj1, other.adj1)
+            && opt_f32_eq(*adj2, other.adj2)
+            && *imported_guides == other.imported_guides
+            && *align == other.align
+            && *v_align == other.v_align
+            && *wrap == other.wrap
+            && *shadow == other.shadow
+            && *lock_aspect == other.lock_aspect
+    }
 }
 
 impl Default for TextBox {
