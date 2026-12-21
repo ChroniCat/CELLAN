@@ -263,20 +263,25 @@ struct GridSurface<'a, 'axis> {
     readonly: bool,
 }
 
-/// 按冻结窗格将选区矩形 `(r1, c1, r2, c2)` 切分到最多 4 个象限（左上冻结角/上冻结/左冻结/正文），
+/// 按冻结窗格 / 拆分窗格将选区矩形 `(r1, c1, r2, c2)` 切分到最多 4 个象限（左上/上/左/正文），
 /// 返回 `(象限原始像素框, 象限裁剪框, [左/右/上/下是否为选区外边界])`。
-fn selection_quads(
+pub(super) fn selection_quads(
     view: &GridViewport<'_>,
     root_clip: Rect,
     rect: (u32, u32, u32, u32),
 ) -> Vec<(Rect, Rect, [bool; 4])> {
-    let (rr1, rc1, rr2, rc2) = rect;
+    let (rr1, rc1, rr2, rc2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
     let origin = view.rect.min;
     let max = view.rect.max;
     let head_w = view.header.x;
     let hh = view.header.y;
-    let fx = if view.split { 0 } else { view.x.frozen_index };
-    let fy = if view.split { 0 } else { view.y.frozen_index };
+    let fx = view.x.frozen_index;
+    let fy = view.y.frozen_index;
     let body_x = if fx > 0 { view.x.body_start } else { origin.x + head_w };
     let body_y = if fy > 0 { view.y.body_start } else { origin.y + hh };
     let rows = view.y.axis;
@@ -285,37 +290,63 @@ fn selection_quads(
 
     let mut y_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
     let mut ny = 0usize;
-    if fy > 0 && rr1 < fy {
-        y_bands[ny] = (rr1, rr2.min(fy - 1), true, origin.y + hh, body_y.min(max.y));
-        ny += 1;
-    }
-    let body_r1 = if fy > 0 { rr1.max(fy) } else { rr1 };
-    if body_r1 <= rr2 {
-        let y_lo = if fy > 0 { body_y } else { origin.y + hh };
-        y_bands[ny] = (body_r1, rr2, false, y_lo, max.y);
-        ny += 1;
+    if view.split {
+        if fy > 0 {
+            let split_top = (body_y - 2.5).round();
+            let split_bot = split_top + 5.0;
+            y_bands[ny] = (rr1, rr2, true, origin.y + hh, split_top.min(max.y));
+            ny += 1;
+            y_bands[ny] = (rr1, rr2, false, split_bot.max(origin.y + hh), max.y);
+            ny += 1;
+        } else {
+            y_bands[ny] = (rr1, rr2, false, origin.y + hh, max.y);
+            ny += 1;
+        }
+    } else {
+        if fy > 0 && rr1 < fy {
+            y_bands[ny] = (rr1, rr2.min(fy - 1), true, origin.y + hh, body_y.min(max.y));
+            ny += 1;
+        }
+        let body_r1 = if fy > 0 { rr1.max(fy) } else { rr1 };
+        if body_r1 <= rr2 {
+            let y_lo = if fy > 0 { body_y } else { origin.y + hh };
+            y_bands[ny] = (body_r1, rr2, false, y_lo, max.y);
+            ny += 1;
+        }
     }
 
     let mut x_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
     let mut nx = 0usize;
-    if fx > 0 && rc1 < fx {
-        x_bands[nx] = (rc1, rc2.min(fx - 1), true, origin.x + head_w, body_x.min(max.x));
-        nx += 1;
-    }
-    let body_c1 = if fx > 0 { rc1.max(fx) } else { rc1 };
-    if body_c1 <= rc2 {
-        let x_lo = if fx > 0 { body_x } else { origin.x + head_w };
-        x_bands[nx] = (body_c1, rc2, false, x_lo, max.x);
-        nx += 1;
+    if view.split {
+        if fx > 0 {
+            let split_left = (body_x - 2.5).round();
+            let split_right = split_left + 5.0;
+            x_bands[nx] = (rc1, rc2, true, origin.x + head_w, split_left.min(max.x));
+            nx += 1;
+            x_bands[nx] = (rc1, rc2, false, split_right.max(origin.x + head_w), max.x);
+            nx += 1;
+        } else {
+            x_bands[nx] = (rc1, rc2, false, origin.x + head_w, max.x);
+            nx += 1;
+        }
+    } else {
+        if fx > 0 && rc1 < fx {
+            x_bands[nx] = (rc1, rc2.min(fx - 1), true, origin.x + head_w, body_x.min(max.x));
+            nx += 1;
+        }
+        let body_c1 = if fx > 0 { rc1.max(fx) } else { rc1 };
+        if body_c1 <= rc2 {
+            let x_lo = if fx > 0 { body_x } else { origin.x + head_w };
+            x_bands[nx] = (body_c1, rc2, false, x_lo, max.x);
+            nx += 1;
+        }
     }
 
     for &(qr1, qr2, y_froz, cy0, cy1) in &y_bands[..ny] {
         if cy1 <= cy0 {
             continue;
         }
-        let (y0, y1) = if view.split {
-            (view.y.position(qr1), view.y.end_position(qr2))
-        } else if y_froz {
+        let (y0, y1) = if y_froz {
             (view.y.frozen(qr1), view.y.frozen(qr2) + rows.size(qr2))
         } else {
             (view.y.body(qr1), view.y.body(qr2) + rows.size(qr2))
@@ -324,9 +355,7 @@ fn selection_quads(
             if cx1 <= cx0 {
                 continue;
             }
-            let (x0, x1) = if view.split {
-                (view.x.position(qc1), view.x.end_position(qc2))
-            } else if x_froz {
+            let (x0, x1) = if x_froz {
                 (view.x.frozen(qc1), view.x.frozen(qc2) + cols.size(qc2))
             } else {
                 (view.x.body(qc1), view.x.body(qc2) + cols.size(qc2))

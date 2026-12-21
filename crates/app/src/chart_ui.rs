@@ -424,16 +424,74 @@ const AXIS_NUM_FMT_PRESETS: &[(&str, &str)] = &[
     ("科学计数", "0.00E+00"),
 ];
 
-const CHART_SOURCE_CAT_COLOR: Color32 = Color32::from_rgb(139, 92, 246);
-const CHART_SOURCE_NAME_COLOR: Color32 = Color32::from_rgb(16, 185, 129);
-const CHART_SOURCE_VAL_COLOR: Color32 = Color32::from_rgb(37, 99, 235);
-const CHART_SOURCE_SIZE_COLOR: Color32 = Color32::from_rgb(245, 158, 11);
+pub(crate) const CHART_SOURCE_CAT_COLOR: Color32 = Color32::from_rgb(139, 92, 246);
+pub(crate) const CHART_SOURCE_NAME_COLOR: Color32 = Color32::from_rgb(16, 185, 129);
+pub(crate) const CHART_SOURCE_VAL_COLOR: Color32 = Color32::from_rgb(37, 99, 235);
+pub(crate) const CHART_SOURCE_SIZE_COLOR: Color32 = Color32::from_rgb(245, 158, 11);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChartSourceHighlightBox {
     pub(crate) rect: (u32, u32, u32, u32),
     pub(crate) color: Color32,
     pub(crate) fill_alpha: u8,
+}
+
+/// 绘制被冻结/拆分象限或视口裁切后的图表源区外框可见外沿（内描 `t` px，
+/// 所有几何严格落在 `qclip` 内且不画冻结接缝内边）。
+fn paint_chart_source_quad_outer_edges(
+    qp: &egui::Painter,
+    qraw: Rect,
+    qclip: Rect,
+    vis: Rect,
+    edges: [bool; 4],
+    t: f32,
+    color: Color32,
+) {
+    let [left, right, top, bottom] = edges;
+    if left {
+        let x0 = qraw.left().max(qclip.left());
+        let x1 = (qraw.left() + t).min(qraw.right()).min(qclip.right());
+        if x1 > x0 {
+            qp.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, vis.top()), Pos2::new(x1, vis.bottom())),
+                0.0,
+                color,
+            );
+        }
+    }
+    if right {
+        let x0 = (qraw.right() - t).max(qraw.left()).max(qclip.left());
+        let x1 = qraw.right().min(qclip.right());
+        if x1 > x0 {
+            qp.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, vis.top()), Pos2::new(x1, vis.bottom())),
+                0.0,
+                color,
+            );
+        }
+    }
+    if top {
+        let y0 = qraw.top().max(qclip.top());
+        let y1 = (qraw.top() + t).min(qraw.bottom()).min(qclip.bottom());
+        if y1 > y0 {
+            qp.rect_filled(
+                Rect::from_min_max(Pos2::new(vis.left(), y0), Pos2::new(vis.right(), y1)),
+                0.0,
+                color,
+            );
+        }
+    }
+    if bottom {
+        let y0 = (qraw.bottom() - t).max(qraw.top()).max(qclip.top());
+        let y1 = qraw.bottom().min(qclip.bottom());
+        if y1 > y0 {
+            qp.rect_filled(
+                Rect::from_min_max(Pos2::new(vis.left(), y0), Pos2::new(vis.right(), y1)),
+                0.0,
+                color,
+            );
+        }
+    }
 }
 
 #[inline]
@@ -3298,12 +3356,12 @@ impl SheetApp {
     }
 
     /// 选中图表时，在工作表网格上用固定语义色框出其源区域（与图表自身外观配色完全解耦）。
+    /// 每个源区域按冻结/拆分窗格象限切分并独立裁剪：正文区高亮严格裁在冻结线外侧，
+    /// 冻结末行/末列尾边不跳进滚动区，跨冻结线区域不绘制多余接缝内边。
     pub(crate) fn paint_selected_chart_source_highlight(
         &self,
         painter: &egui::Painter,
-        clip: Rect,
-        px_of: &dyn Fn(u32) -> f32,
-        py_of: &dyn Fn(u32) -> f32,
+        quads_for: &dyn Fn((u32, u32, u32, u32)) -> Vec<(Rect, Rect, [bool; 4])>,
     ) {
         let boxes = self.collect_selected_chart_source_highlights();
         if boxes.is_empty() {
@@ -3312,16 +3370,8 @@ impl SheetApp {
         let grid_pal = self.effective_grid_palette();
         let dark_canvas = grid_pal.is_dark_canvas();
         let is_hc = grid_pal.theme == crate::theme::AppTheme::HighContrast;
-        let p = painter.with_clip_rect(clip);
+        let stroke_w = if is_hc { 2.0_f32 } else { 1.75_f32 };
         for item in boxes {
-            let (r1, c1, r2, c2) = item.rect;
-            let rect = Rect::from_min_max(
-                Pos2::new(px_of(c1), py_of(r1)),
-                Pos2::new(px_of(c2 + 1), py_of(r2 + 1)),
-            );
-            if !rect.intersects(clip) {
-                continue;
-            }
             let paint_col = if is_hc || dark_canvas {
                 if item.color == CHART_SOURCE_VAL_COLOR {
                     Color32::from_rgb(96, 165, 250)
@@ -3335,21 +3385,41 @@ impl SheetApp {
             } else {
                 item.color
             };
-            if item.fill_alpha > 0 {
-                let fill = Color32::from_rgba_unmultiplied(
+            let fill = (item.fill_alpha > 0).then(|| {
+                Color32::from_rgba_unmultiplied(
                     paint_col.r(),
                     paint_col.g(),
                     paint_col.b(),
                     if is_hc { item.fill_alpha.max(40) } else { item.fill_alpha },
-                );
-                p.rect_filled(rect, 0.0, fill);
+                )
+            });
+            for (qraw, qclip, edges) in quads_for(item.rect) {
+                let vis = qraw.intersect(qclip);
+                if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                    continue;
+                }
+                let qp = painter.with_clip_rect(qclip);
+                if let Some(fill_col) = fill {
+                    qp.rect_filled(vis, 0.0, fill_col);
+                }
+                let fully_inside = edges == [true, true, true, true]
+                    && qraw.left() >= qclip.left()
+                    && qraw.right() <= qclip.right()
+                    && qraw.top() >= qclip.top()
+                    && qraw.bottom() <= qclip.bottom();
+                if fully_inside {
+                    qp.rect_stroke(
+                        qraw,
+                        0.0,
+                        Stroke::new(stroke_w, paint_col),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    paint_chart_source_quad_outer_edges(
+                        &qp, qraw, qclip, vis, edges, stroke_w, paint_col,
+                    );
+                }
             }
-            p.rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(if is_hc { 2.0_f32 } else { 1.75_f32 }, paint_col),
-                egui::StrokeKind::Inside,
-            );
         }
     }
 
