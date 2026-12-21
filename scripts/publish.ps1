@@ -138,10 +138,14 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 } else {
     $cleanV = $Version.Trim().TrimStart('v', 'V')
     if ($cleanV -notmatch '^[0-9]+\.[0-9]+(?:\.[0-9]+)?$') {
-        throw "Invalid version '$Version' (expected e.g. 1.71)"
+        throw "Invalid version '$Version' (expected e.g. 1.71 or 2.13.1)"
     }
     $segs = $cleanV.Split('.')
-    $shortVer = "$($segs[0]).$($segs[1])"
+    if ($segs.Count -eq 3 -and [int]$segs[2] -gt 0) {
+        $shortVer = "$($segs[0]).$($segs[1]).$($segs[2])"
+    } else {
+        $shortVer = "$($segs[0]).$($segs[1])"
+    }
 }
 $cargoVer = if ($shortVer.Split('.').Count -eq 2) { "$shortVer.0" } else { $shortVer }
 
@@ -710,7 +714,7 @@ if (-not $NoServe) {
     } catch {}
 
     $verifyResp = Invoke-WebRequest -Uri "http://127.0.0.1:${Port}/manifest.txt" -UseBasicParsing -TimeoutSec 5
-    if ($verifyResp.StatusCode -ne 200 -or $verifyResp.Content -notmatch "version=$([regex]::Escape($shortVer))") {
+    if ($verifyResp.StatusCode -ne 200 -or $verifyResp.Content -notmatch "(?m)^version=$([regex]::Escape($shortVer))\r?$") {
         throw "Local update server verification failed on port $Port"
     }
     Write-Host "[serve] Live at $UpdateUrl/manifest.txt (silent background daemon active)" -ForegroundColor Green

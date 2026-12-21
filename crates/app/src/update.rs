@@ -24,7 +24,7 @@ pub const APP_NAME: &str = "CELLAN";
 pub const APP_FULL_NAME: &str = "Concurrent Engine for Local-first, Lock-free Async Networks";
 
 /// 当前版本（全应用唯一版本常量：开始页、关于窗口、检查更新、打包元数据共用）。
-pub const VERSION: &str = "2.13";
+pub const VERSION: &str = "2.13.1";
 
 /// 完整三段式版本号（与 Cargo.toml 及 PE FileVersion 保持一致，供关于窗口明确展示）。
 pub const FULL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2140,6 +2140,11 @@ mod tests {
         assert!(is_newer("1.10", "1.9"));
         assert!(!is_newer("1.37", "1.37"));
         assert!(!is_newer("1.2", "1.37"));
+        assert!(is_valid_version_str("2.13.1"));
+        assert!(is_newer("2.13.1", "2.13"));
+        assert!(is_newer("2.13.2", "2.13.1"));
+        assert!(is_newer("2.14", "2.13.1"));
+        assert!(!is_newer("2.13", "2.13.1"));
     }
 
     #[test]
@@ -2197,7 +2202,7 @@ mod tests {
         assert_eq!(FULL_VERSION, pkg);
         assert!(is_valid_version_str(FULL_VERSION));
         assert!(
-            pkg.starts_with(&format!("{VERSION}.")),
+            pkg == VERSION || pkg.starts_with(&format!("{VERSION}.")),
             "Cargo.toml version ({pkg}) 必须与 update::VERSION ({VERSION}) 对齐"
         );
         let root = crate::test_env::scratch("cellan-migrate");

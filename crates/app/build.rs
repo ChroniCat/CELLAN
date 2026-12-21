@@ -85,7 +85,11 @@ fn main() {
         parts.get(1).copied().unwrap_or(70),
         parts.get(2).copied().unwrap_or(0),
     );
-    let short_ver = format!("{maj}.{min}");
+    let short_ver = if pat > 0 {
+        format!("{maj}.{min}.{pat}")
+    } else {
+        format!("{maj}.{min}")
+    };
     let rc_body = format!(
         "1 ICON \"{ico_arg}\"\n\
 1 VERSIONINFO\n\

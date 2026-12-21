@@ -137,10 +137,10 @@ powershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Byp
 运行 `scripts/publish.ps1` 会全自动执行以下步骤，Agent **无需手动重复修改版本号或重启服务**：
 
 1. **自动同步全仓版本号**：
-   - `crates/app/src/update.rs` 中的 `pub const VERSION: &str = "X.YY";`（两段式，如 `"1.71"`）。
-   - `Cargo.toml`、`crates/core/Cargo.toml`、`crates/app/Cargo.toml` 中的 `version = "X.YY.0"`（三段式，必须以 `"{VERSION}."` 开头，单测 `version_matches_cargo_package_and_migrates_legacy_profile` 会强制校验两者一致）。
-   - `packaging/使用说明.txt` 顶部的 `版本：X.YY`。
-   - `README.md` 顶部的 `version-vX.YY` 徽章。
+   - `crates/app/src/update.rs` 中的 `pub const VERSION: &str = "X.YY";`（支持两段式 `X.YY` 与三段式补丁 `X.YY.Z`，如 `"1.71"`、`"2.13.1"`）。
+   - `Cargo.toml`、`crates/core/Cargo.toml`、`crates/app/Cargo.toml` 中的 `version = "X.YY.0"` 或 `"X.YY.Z"`（三段式，须等于 `VERSION` 或以 `"{VERSION}."` 开头，单测 `version_matches_cargo_package_and_migrates_legacy_profile` 会强制校验两者一致）。
+   - `packaging/使用说明.txt` 顶部的 `版本：X.YY`（或 `版本：X.YY.Z`）。
+   - `README.md` 顶部的 `version-vX.YY`（或 `version-vX.YY.Z`）徽章。
 2. **自动加载/初始化官方签名密钥**：
    - 私钥保存在本机 `%USERPROFILE%\.cellan-release\signing-key.blob`（位于仓库外部，且已在 `.gitignore` 中忽略）。
    - **严禁删除、覆盖、重置或提交 `%USERPROFILE%\.cellan-release\signing-key.blob`！** 一旦更换密钥，已分发给同事的旧客户端将因公钥不匹配而拒绝自动升级。

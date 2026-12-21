@@ -2064,7 +2064,8 @@ fn about_version_shows_build_commit_and_full_version() {
         "about version detail must be numeric dotted version, got: {detail}"
     );
     assert!(
-        numeric.starts_with(&format!("{}.", crate::update::VERSION)),
+        numeric == crate::update::VERSION
+            || numeric.starts_with(&format!("{}.", crate::update::VERSION)),
         "about full version ({numeric}) must align with update::VERSION ({})",
         crate::update::VERSION
     );
