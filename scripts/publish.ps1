@@ -356,7 +356,7 @@ $gateReportDir = Join-Path $repoRoot ('target\release-gate\' + $releaseCommit + 
 $metricsJson = Join-Path $gateReportDir 'metrics.json'
 $gateJson = Join-Path $gateReportDir 'gate.json'
 $archBaselineScript = Join-Path $PSScriptRoot 'arch-baseline.ps1'
-$baselineM0 = Join-Path $repoRoot 'docs\architecture-baseline-m0.json'
+$baselineStructural = Join-Path $repoRoot 'docs\architecture-baseline-structural.json'
 $perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
 $perfReportPath = Join-Path $perfDirectory 'report.json'
 
@@ -404,7 +404,7 @@ if ($SkipAdmission) {
         $env:CARGO_TARGET_DIR = $verifyTargetDir
         Write-Host "[gate] Light admission: Metrics (-FailOnRegression) + Fast..." -ForegroundColor Cyan
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
-            -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
+            -Mode Metrics -CompareJson $baselineStructural -FailOnRegression -OutJson $metricsJson
         if ($LASTEXITCODE -ne 0) { throw "Release Metrics gate failed ($LASTEXITCODE)" }
         Assert-CellanMetricsReport $metricsJson $releaseCommit
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript -Mode Fast
@@ -424,7 +424,7 @@ if ($SkipAdmission) {
 
         Write-Host "[gate] Running release Metrics check (-FailOnRegression)..." -ForegroundColor Cyan
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
-            -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
+            -Mode Metrics -CompareJson $baselineStructural -FailOnRegression -OutJson $metricsJson
         if ($LASTEXITCODE -ne 0) {
             throw "Release Metrics gate failed ($LASTEXITCODE)"
         }

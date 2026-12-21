@@ -773,10 +773,7 @@ try {
     )
 
     if ($overallPass) {
-        $prebuildArgs = @('test') + $offlineFlag + @('-p', 'sheetcore', '--no-run', '--lib')
-        foreach ($t in $coreIntegrationSuites) {
-            $prebuildArgs += @('--test', $t)
-        }
+        $prebuildArgs = @('test') + $offlineFlag + @('-p', 'sheetcore', '--no-run', '--lib', '--test', 'core_biff8', '--test', 'core_io')
         $prebuildRes = Invoke-CargoStep -Label 'sheetcore::prebuild' -Group 'build' -CargoArgs $prebuildArgs -RequirePositivePassed $false
         if ($prebuildRes.status -ne 'PASS') {
             $overallPass = $false
@@ -793,7 +790,8 @@ try {
         }
 
         foreach ($suite in $coreIntegrationSuites) {
-            $argsList = @('test') + $offlineFlag + @('-p', 'sheetcore', '--test', $suite)
+            $hub = if ($suite -in @('format_contracts', 'format_audit_roundtrip')) { 'core_io' } else { 'core_biff8' }
+            $argsList = @('test') + $offlineFlag + @('-p', 'sheetcore', '--test', $hub, "${suite}::")
             $res = Invoke-CargoStep -Label "sheetcore::test::$suite" -Group 'sheetcore-int' -CargoArgs $argsList -RequirePositivePassed $true
             $suiteResults += $res
             if ($res.status -ne 'PASS') { $overallPass = $false }
@@ -858,8 +856,8 @@ try {
             # 3a. Pure CELLAN live host matrix (Office COM disabled inside CELLAN saves)
             $env:CELLAN_M4_LEDGER_OUT = $pureLedgerPath
             $pureArgs = @('test') + $offlineFlag + @(
-                '-p', 'sheetcore', '--test', 'biff8_m4_release_matrix',
-                'm4_live_wps_and_excel_release_matrix', '--', '--ignored', '--exact', '--nocapture'
+                '-p', 'sheetcore', '--test', 'core_biff8',
+                'biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix', '--', '--ignored', '--exact', '--nocapture'
             )
             $pureRes = Invoke-CargoStep -Label 'live::m4_live_wps_and_excel_release_matrix' -Group 'live-pure' -CargoArgs $pureArgs -RequirePositivePassed $true -StreamOutput $true
             $suiteResults += $pureRes
@@ -868,8 +866,8 @@ try {
             # 3b. Office-COM-assisted boundary test in isolated subprocess
             $env:CELLAN_M4_LEDGER_OUT = $comLedgerPath
             $comArgs = @('test') + $offlineFlag + @(
-                '-p', 'sheetcore', '--test', 'biff8_m4_release_matrix',
-                'm4_live_office_com_assisted_boundary', '--', '--ignored', '--exact', '--nocapture'
+                '-p', 'sheetcore', '--test', 'core_biff8',
+                'biff8_m4_release_matrix::m4_live_office_com_assisted_boundary', '--', '--ignored', '--exact', '--nocapture'
             )
             $comRes = Invoke-CargoStep -Label 'live::m4_live_office_com_assisted_boundary' -Group 'live-com' -CargoArgs $comArgs -RequirePositivePassed $true -StreamOutput $true
             $suiteResults += $comRes

@@ -15,7 +15,7 @@ function Assert-ReportFailure([scriptblock]$Action, [string]$Expected) {
     throw "Expected failure: $Expected"
 }
 foreach ($path in 'Cargo.toml','crates/app/src/main.rs','crates/core/src/model.rs','vendor/x','scripts/verify-main.ps1',
-    'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/integrity-manifests/swarm-arch-infra.txt','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
+    'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/integrity-manifests/app-arch-ui.txt','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
     Assert-ReportTest (Test-CellanPerformanceImpact @('README.md',$path)) $path
 }
 Assert-ReportTest (!(Test-CellanPerformanceImpact @('AGENTS.md','docs/performance-governance.md'))) 'documentation only'

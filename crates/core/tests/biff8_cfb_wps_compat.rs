@@ -831,10 +831,16 @@ fn cfb_relocatability_and_seamless_open_gate_for_revision_log_wps12_and_opaque_s
 #[test]
 fn pure_rust_xls_open_never_spawns_com_even_when_office_enabled() {
     let exe = std::env::current_exe().expect("current test binary");
+    let inner = module_path!()
+        .split_once("::")
+        .map_or_else(
+            || "pure_rust_xls_open_never_spawns_com_even_when_office_enabled_inner".to_owned(),
+            |(_, sub)| format!("{sub}::pure_rust_xls_open_never_spawns_com_even_when_office_enabled_inner"),
+        );
     let status = std::process::Command::new(exe)
         .args([
             "--exact",
-            "pure_rust_xls_open_never_spawns_com_even_when_office_enabled_inner",
+            &inner,
             "--ignored",
             "--nocapture",
         ])

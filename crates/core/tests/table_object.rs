@@ -14,7 +14,7 @@ fn out_path(name: &str) -> PathBuf {
         .expect("test executable path")
         .parent()
         .expect("test executable directory")
-        .join(format!("qa02_table_style_{}_{}.xlsx", name, std::process::id()))
+        .join(format!("qa02_table_obj_{}_{}.xlsx", name, std::process::id()))
 }
 
 #[test]

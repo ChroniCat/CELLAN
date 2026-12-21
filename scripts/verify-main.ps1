@@ -68,7 +68,7 @@ try {
     $script = Join-Path $PSScriptRoot 'arch-baseline.ps1'
     Set-GateStatus pending "Running Windows Metrics and Gate against $base"
     try {
-        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Mode Metrics -CompareJson docs/architecture-baseline-m0.json -FailOnRegression -OutJson $metrics
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Mode Metrics -CompareJson docs/architecture-baseline-structural.json -FailOnRegression -OutJson $metrics
         if ($LASTEXITCODE) { throw 'Metrics failed' }
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Mode Gate -DiffBase $base -OutJson $gate
         if ($LASTEXITCODE) { throw 'Gate failed' }

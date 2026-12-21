@@ -148,7 +148,7 @@ function Print-SummaryTable {
 Push-Location -LiteralPath $WorktreePath
 try {
     # 1. Fast fail on core stateful invariant suite first, then full sheetcore regression.
-    Invoke-TestSuite -Name "sheetcore::tx_invariants" -CargoArgs @("test", "--offline", "-p", "sheetcore", "--test", "tx_invariants")
+    Invoke-TestSuite -Name "sheetcore::tx_invariants" -CargoArgs @("test", "--offline", "-p", "sheetcore", "--test", "core_tx_sync", "tx_invariants::")
     Invoke-TestSuite -Name "sheetcore (all)" -CargoArgs @("test", "--offline", "-p", "sheetcore")
 
     # 2. Pre-compile app test binary once so per-suite timings reflect test execution.

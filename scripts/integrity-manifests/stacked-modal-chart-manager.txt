@@ -1,4 +1,0 @@
-# Regression tests for stacked modal scrim z-order / Escape isolation and Chart Manager -> Smart Chart Wizard transition
-app-bin ui_kit::state_tests::stacked_modal_previously_opened_standalone_stays_clickable_above_its_scrim_and_owns_escape
-app-bin chart_ui::tests::chart_manager_new_smart_chart_closes_manager_and_keeps_wizard_interactive
-app-bin page_setup::tests::page_setup_standalone_then_stacked_over_print_preview_stays_clickable

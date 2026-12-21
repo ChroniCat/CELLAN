@@ -1,3 +1,0 @@
-# Regression tests for chart source highlight quadrant clipping across frozen rows/cols and split panes
-app-bin grid::canvas::tests::chart_source_highlight_clips_below_frozen_rows_and_keeps_last_frozen_header_visible
-app-bin grid::canvas::tests::chart_source_highlight_clips_frozen_cols_cross_freeze_ranges_and_split_panes

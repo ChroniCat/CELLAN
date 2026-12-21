@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "kind": "structural_ratchet_baseline",
+  "captured_from_commit": "3b9b1004793b2829ed558ffd3357e5c84e6ea94b",
+  "note": "Current tight structural ceilings for -Mode Metrics (-FailOnRegression). Performance wave references remain in docs/architecture-baseline-m0.json and docs/performance-fixed.json.",
+  "metrics": {
+    "sheet_app_struct": {
+      "fields": 28
+    },
+    "sheet_get_mut_2arg_prod": 0,
+    "app_wb_sheet_mut_prod": 264,
+    "app_undo_push_raw_prod": 12,
+    "app_wb_dirty_raw_prod": 44,
+    "sync_hello_bool_flag_count": 14
+  }
+}
