@@ -506,7 +506,7 @@
               <button id="SortFilterDesc" label="降序" imageMso="SortDesc" onAction="SortDescending"/>
               <button id="SortFilterCustom" label="自定义排序…" imageMso="SortDialog" onAction="MultiSort"/>
               <menuSeparator id="SortFilterSep"/>
-              <button id="SortFilterToggle" label="筛选" imageMso="Filter" onAction="Filter"/>
+              <button id="SortFilterToggle" label="筛选" imageMso="Filter" screentip="按当前区域启用筛选" onAction="Filter"/>
               <button id="SortFilterByVal" label="按所选单元格的值筛选" imageMso="Filter" onAction="FilterByCell"/>
               <button id="SortFilterClear" label="清除筛选" imageMso="Eraser" onAction="FilterClear"/>
               <button id="SortFilterReapply" label="重新应用筛选" imageMso="FilterReapply" onAction="FilterReapply"/>
