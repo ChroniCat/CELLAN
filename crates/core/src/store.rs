@@ -1301,99 +1301,128 @@ impl StylePage {
     }
 }
 
-/// Copy-on-write directory of page slots shared by `Store` and `CellStyles`.
-///
-/// Cloning a store (undo snapshots, background recalc and dependency builds clone the
-/// whole workbook) shares the directory with a single reference-count increment instead
-/// of copying every slot and bumping each page's count. Empty stores hold `None` (zero
-/// heap allocation). There is intentionally no `DerefMut`: every write site checks its
-/// preconditions read-only before calling [`PageDir::make_mut`] so no-op writes never
-/// unshare a cloned directory. Once `make_mut` returns `&mut Vec<Option<Arc<T>>>`, the
-/// directory is uniquely owned, so every page still referenced by another store has
-/// `Arc::strong_count > 1` and preserves exact per-page CoW semantics.
-pub(crate) struct PageDir<T>(Option<Arc<Vec<Option<Arc<T>>>>>);
+mod page_dir {
+    use std::sync::Arc;
+    use std::sync::atomic::{Ordering, fence};
 
-impl<T> PageDir<T> {
-    /// Whether this directory is currently shared with another live store or snapshot.
-    #[inline]
-    pub(crate) fn is_shared(&self) -> bool {
-        self.0.as_ref().is_some_and(|arc| Arc::strong_count(arc) > 1)
-    }
+    /// Copy-on-write directory of page slots shared by `Store` and `CellStyles`.
+    ///
+    /// Cloning a store (undo snapshots, background recalc and dependency builds clone the
+    /// whole workbook) shares the directory with a single reference-count increment instead
+    /// of copying every slot and bumping each page's count. Empty stores hold `None` (zero
+    /// heap allocation). There is intentionally no `DerefMut`: every write site checks its
+    /// preconditions read-only before calling [`PageDir::make_mut`] so no-op writes never
+    /// unshare a cloned directory. Once `make_mut` returns `&mut Vec<Option<Arc<T>>>`, the
+    /// directory is uniquely owned, so every page still referenced by another store has
+    /// `Arc::strong_count > 1` and preserves exact per-page CoW semantics.
+    ///
+    /// **Weak-reference invariant:** This struct is encapsulated in a private submodule
+    /// whose API never exposes `&Arc` and never calls `Arc::downgrade`, statically
+    /// guaranteeing `Arc::weak_count == 0` for the entire lifetime of every `PageDir`
+    /// allocation. This allows [`PageDir::make_mut`] to avoid `Arc::is_unique`'s weak-lock
+    /// CAS on the hot path while remaining 100% sound.
+    pub(crate) struct PageDir<T>(Option<Arc<Vec<Option<Arc<T>>>>>);
 
-    /// Whether both directories point to the same allocation (or are both empty).
-    #[inline]
-    pub(crate) fn shares_with(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn capacity(&self) -> usize {
-        self.0.as_ref().map_or(0, |v| v.capacity())
-    }
-
-    /// Return a uniquely owned directory, cloning only when another store still
-    /// shares this `PageDir`. The unique fast path is spelled out inline because
-    /// `Arc::make_mut`/`Arc::get_mut` are out-of-line in optimized builds and
-    /// their uniqueness probe costs ~4 ns per call — too much on the per-cell
-    /// `Store::set` path (1M-cell fill / bulk sort apply were 5–18% slower).
-    #[inline(always)]
-    pub(crate) fn make_mut(&mut self) -> &mut Vec<Option<Arc<T>>> {
-        let arc = self.0.get_or_insert_with(|| Arc::new(Vec::new()));
-        if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
-            // SAFETY: the `Arc` stored in `self.0` has exactly one strong
-            // reference and no weak references, and `&mut self` guarantees no
-            // other borrow of the `Arc` or its `Vec` is live. The allocation
-            // is therefore exclusively owned and handing out `&mut Vec` is
-            // sound; the shared case falls through to `Arc::make_mut`.
-            return unsafe { &mut *(Arc::as_ptr(arc) as *mut Vec<Option<Arc<T>>>) };
-        }
+    #[cold]
+    #[inline(never)]
+    fn make_mut_shared<T>(arc: &mut Arc<Vec<Option<Arc<T>>>>) -> &mut Vec<Option<Arc<T>>> {
         Arc::make_mut(arc)
     }
 
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.0 = None;
-    }
-}
+    impl<T> PageDir<T> {
+        /// Whether this directory is currently shared with another live store or snapshot.
+        #[inline]
+        pub(crate) fn is_shared(&self) -> bool {
+            self.0.as_ref().is_some_and(|arc| Arc::strong_count(arc) > 1)
+        }
 
-impl<T> Clone for PageDir<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self(self.0.as_ref().map(Arc::clone))
-    }
-}
+        /// Whether both directories point to the same allocation (or are both empty).
+        #[inline]
+        pub(crate) fn shares_with(&self, other: &Self) -> bool {
+            match (&self.0, &other.0) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
 
-impl<T> Default for PageDir<T> {
-    #[inline]
-    fn default() -> Self {
-        Self(None)
-    }
-}
+        #[inline]
+        pub(crate) fn capacity(&self) -> usize {
+            self.0.as_ref().map_or(0, |v| v.capacity())
+        }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for PageDir<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.as_ref().fmt(f)
-    }
-}
+        /// Return a uniquely owned directory, cloning only when another store still
+        /// shares this `PageDir`. The unique fast path is spelled out inline because
+        /// `Arc::make_mut`/`Arc::get_mut` are out-of-line in optimized builds and
+        /// perform a weak-count CAS (~4 ns per call) — too much on the per-cell
+        /// `Store::set` path (1M-cell fill / bulk sort apply were 5–18% slower).
+        #[inline(always)]
+        pub(crate) fn make_mut(&mut self) -> &mut Vec<Option<Arc<T>>> {
+            let arc = self.0.get_or_insert_with(|| Arc::new(Vec::new()));
+            if Arc::strong_count(arc) == 1 {
+                // Synchronize with the `Ordering::Release` `fetch_sub(1)` in every
+                // previous clone's `Arc::drop` (since `Arc::strong_count` uses
+                // `Ordering::Relaxed`). Compiles to a compiler barrier (0 instructions)
+                // on x86_64 while establishing happens-before with all prior readers.
+                fence(Ordering::Acquire);
+                debug_assert_eq!(Arc::weak_count(arc), 0);
+                // SAFETY:
+                // 1. `PageDir` is encapsulated in `mod page_dir`, which never exposes
+                //    `&Arc` or calls `Arc::downgrade`, so `weak_count == 0` holds
+                //    invariantly and no concurrent `Weak::upgrade` can occur.
+                // 2. `Arc::strong_count(arc) == 1` followed by `fence(Ordering::Acquire)`
+                //    guarantees exclusive ownership and happens-before synchronization
+                //    with all prior `Arc::drop`s on other threads.
+                // 3. `&mut self` guarantees no other borrow of this `Arc` or its `Vec`
+                //    is live, and `Arc::as_ptr` derives from `NonNull::as_ptr` without
+                //    shared-retagging the pointee `Vec`.
+                return unsafe { &mut *(Arc::as_ptr(arc) as *mut Vec<Option<Arc<T>>>) };
+            }
+            make_mut_shared(arc)
+        }
 
-impl<T> AsRef<[Option<Arc<T>>]> for PageDir<T> {
-    #[inline]
-    fn as_ref(&self) -> &[Option<Arc<T>>] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        #[inline]
+        pub(crate) fn clear(&mut self) {
+            self.0 = None;
+        }
     }
-}
 
-impl<T> std::ops::Deref for PageDir<T> {
-    type Target = [Option<Arc<T>>];
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.as_ref()
+    impl<T> Clone for PageDir<T> {
+        #[inline]
+        fn clone(&self) -> Self {
+            Self(self.0.as_ref().map(Arc::clone))
+        }
+    }
+
+    impl<T> Default for PageDir<T> {
+        #[inline]
+        fn default() -> Self {
+            Self(None)
+        }
+    }
+
+    impl<T: std::fmt::Debug> std::fmt::Debug for PageDir<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<T> AsRef<[Option<Arc<T>>]> for PageDir<T> {
+        #[inline]
+        fn as_ref(&self) -> &[Option<Arc<T>>] {
+            self.0.as_deref().map_or(&[], Vec::as_slice)
+        }
+    }
+
+    impl<T> std::ops::Deref for PageDir<T> {
+        type Target = [Option<Arc<T>>];
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_ref()
+        }
     }
 }
+pub(crate) use page_dir::PageDir;
 
 /// Explicit styles, including style zero overriding a row or column default.
 /// Mirrors `Store`'s direct-indexed page directory (`< 8192` pages = 2.09M rows) +
@@ -20957,20 +20986,75 @@ mod page_dir_tests {
     }
 
     #[test]
-    fn page_dir_make_mut_clones_when_weak_refs_survive() {
-        let mut live = Store::default();
-        live.set(1, 0, num(1.0));
-        let snapshot = live.clone();
-        let weak = Arc::downgrade(snapshot.pages.0.as_ref().expect("pages allocated"));
-        drop(snapshot);
-        assert_eq!(weak.strong_count(), 1);
+    fn page_dir_make_mut_synchronizes_across_threads_and_preserves_cow() {
+        use std::sync::Barrier;
 
-        // `live` is the only strong owner, but a surviving weak handle must force a
-        // copy exactly like `Arc::make_mut` instead of mutating the shared allocation.
-        live.set(2, 0, num(2.0));
-        assert_eq!(weak.strong_count(), 0, "shared directory must be replaced, not mutated");
-        assert!(weak.upgrade().is_none());
-        assert_eq!(live.value(2, 0), Value::Number(2.0));
+        // 1) Cross-thread snapshot drop -> unique fast-path mutation (without relying on
+        //    `JoinHandle::join` for synchronization before mutating).
+        let mut live = Store::default();
+        let mut live_styles = CellStyles::default();
+        let cell_1_0 = CellRef { row: 1, col: 0 };
+        for p in 0..4u32 {
+            let r = p * PAGE_ROWS + 1;
+            live.set(r, 0, num(f64::from(p + 1)));
+            live_styles.insert(CellRef { row: r, col: 0 }, (p + 10) as u16);
+        }
+        for round in 0..32u32 {
+            let snap = live.clone();
+            let snap_styles = live_styles.clone();
+            assert!(live.pages.shares_with(&snap.pages));
+            assert!(live_styles.pages.shares_with(&snap_styles.pages));
+            let expected = f64::from(round + 1);
+            let expected_style = (round + 10) as u16;
+            let h = std::thread::spawn(move || {
+                assert_eq!(snap.value(1, 0), Value::Number(expected));
+                assert_eq!(snap_styles.get(&cell_1_0), Some(&expected_style));
+                drop(snap);
+                drop(snap_styles);
+            });
+            while live.pages.is_shared() || live_styles.pages.is_shared() {
+                std::hint::spin_loop();
+            }
+            let dir_ptr_before = live.pages.as_ref().as_ptr();
+            // Now uniquely owned: `PageDir::make_mut` must synchronize via Acquire fence
+            // and reuse the existing directory buffer in place when no growth occurs.
+            live.set(1, 0, num(f64::from(round + 2)));
+            let next_style = (round + 11) as u16;
+            live_styles.insert(cell_1_0, next_style);
+            assert_eq!(live.pages.as_ref().as_ptr(), dir_ptr_before);
+            assert_eq!(live.value(1, 0), Value::Number(f64::from(round + 2)));
+            assert_eq!(live_styles.get(&cell_1_0), Some(&next_style));
+            h.join().expect("snapshot reader thread panicked");
+        }
+
+        // 2) Concurrent live mutation while a worker thread holds a cloned snapshot
+        //    must hit the cold `Arc::make_mut` fallback and leave the snapshot intact.
+        let snap = live.clone();
+        let snap_styles = live_styles.clone();
+        let ready = Arc::new(Barrier::new(2));
+        let done_mut = Arc::new(Barrier::new(2));
+        let ready_bg = Arc::clone(&ready);
+        let done_mut_bg = Arc::clone(&done_mut);
+        let worker = std::thread::spawn(move || {
+            ready_bg.wait();
+            done_mut_bg.wait();
+            assert_eq!(snap.value(1, 0), Value::Number(33.0));
+            assert_eq!(snap.value(10 * PAGE_ROWS, 0), Value::Empty);
+            assert_eq!(snap_styles.get(&cell_1_0), Some(&42));
+            snap
+        });
+
+        ready.wait();
+        live.set(1, 0, num(999.0));
+        live.set(10 * PAGE_ROWS, 0, num(777.0));
+        live_styles.insert(cell_1_0, 99);
+        done_mut.wait();
+
+        let snap = worker.join().expect("concurrent reader thread panicked");
+        assert!(!live.pages.shares_with(&snap.pages));
+        assert_eq!(live.value(1, 0), Value::Number(999.0));
+        assert_eq!(live.value(10 * PAGE_ROWS, 0), Value::Number(777.0));
+        assert_eq!(live_styles.get(&cell_1_0), Some(&99));
     }
 
     #[test]
