@@ -1159,7 +1159,9 @@ impl SheetApp {
     pub(crate) fn auto_func_wps(&mut self, func: &str) {
         use sheetcore::tx::{CellBatchIntent, CellWrite};
 
-        if self.edit_blocked() {
+        // 仅拦文档级非锁定门禁：源数据选区锁定但目标汇总格未锁定时允许自动求和，
+        // 精确的目标格锁定校验交由 `execute_cell_batch_edit` / `begin_edit` 统一执行。
+        if self.edit_blocked_non_lock() {
             return;
         }
         let (sr1, sc1, mut sr2, mut sc2) = self.sel_rect();

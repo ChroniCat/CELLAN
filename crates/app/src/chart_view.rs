@@ -7719,13 +7719,7 @@ fn cheap_chart_meta_fp(chart: &Chart) -> u64 {
     chart.series_name_mode.hash(&mut h);
     chart.cat_name_mode.hash(&mut h);
     chart.hidden_categories.len().hash(&mut h);
-    chart.hidden_categories.as_ptr().hash(&mut h);
-    if let Some(&first) = chart.hidden_categories.first() {
-        first.hash(&mut h);
-    }
-    if let Some(&last) = chart.hidden_categories.last() {
-        last.hash(&mut h);
-    }
+    chart.hidden_categories_hash().hash(&mut h);
     chart.series.len().hash(&mut h);
     for s in &chart.series {
         s.hidden.hash(&mut h);
@@ -10423,5 +10417,37 @@ mod tests {
         let (hits, misses) = OVERLAY_HASH_STATS.with(|s| s.get());
         assert_eq!(misses, 1, "content_hash must run only once when chart is unchanged");
         assert_eq!(hits, 9, "subsequent hover frames must hit cached content hash");
+    }
+
+    #[test]
+    fn overlay_cache_invalidates_on_middle_hidden_categories_swap_above_4096() {
+        OVERLAY_CONTENT_HASH_CACHE.with(|c| c.borrow_mut().clear());
+        OVERLAY_HASH_STATS.with(|s| s.set((0, 0)));
+        let mut ch = Chart {
+            kind: ChartKind::Line,
+            series: vec![Series {
+                name: "S".into(),
+                vals: (0..10_000).map(|i| i as f64).collect(),
+                ..Default::default()
+            }],
+            hidden_categories: (0..10_000).step_by(2).collect(),
+            ..Default::default()
+        };
+        let gen_key = (7u64, 8u64, 9u64, 10u64);
+        let h1 = cached_overlay_content_hash(&ch, Some(gen_key));
+        let h1_again = cached_overlay_content_hash(&ch, Some(gen_key));
+        assert_eq!(h1, h1_again);
+        assert_eq!(OVERLAY_HASH_STATS.with(|s| s.get()), (1, 1));
+
+        // In-place middle swap preserving gen_key, len (5000), as_ptr, first (0), and last (9998).
+        let ptr_before = ch.hidden_categories.as_ptr();
+        ch.hidden_categories[2001] = 4003;
+        assert_eq!(ch.hidden_categories.as_ptr(), ptr_before);
+        let h2 = cached_overlay_content_hash(&ch, Some(gen_key));
+        assert_ne!(
+            h1, h2,
+            "overlay content hash cache must invalidate on in-place middle hidden_categories swap"
+        );
+        assert_eq!(OVERLAY_HASH_STATS.with(|s| s.get()), (1, 2));
     }
 }

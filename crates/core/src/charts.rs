@@ -922,6 +922,41 @@ fn hash_f64_slice_128(slice: &[f64]) -> u128 {
     ((hi as u128) << 64) | (lo as u128)
 }
 
+/// Fast 4-lane unrolled 128-bit exact content hash covering every `usize` element
+/// with zero sampling blind spots (`O(1)` fast path when empty).
+#[inline]
+fn hash_usize_slice_128(slice: &[usize]) -> u128 {
+    if slice.is_empty() {
+        return 0;
+    }
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    let mut h0 = (slice.len() as u64).wrapping_mul(K0) ^ 0x243f_6a88_85a3_08d3;
+    let mut h1 = (slice.len() as u64).wrapping_mul(K1) ^ 0x1319_8a2e_0370_7344;
+    let mut h2 = 0xa409_3822_299f_31d0u64;
+    let mut h3 = 0x082e_fa98_ec4e_6c89u64;
+    let mut chunks = slice.chunks_exact(4);
+    for c in &mut chunks {
+        h0 = (h0.rotate_left(5) ^ (c[0] as u64)).wrapping_mul(K0);
+        h1 = (h1.rotate_left(7) ^ (c[1] as u64)).wrapping_mul(K1);
+        h2 = (h2.rotate_left(11) ^ (c[2] as u64)).wrapping_mul(K2);
+        h3 = (h3.rotate_left(13) ^ (c[3] as u64)).wrapping_mul(K3);
+    }
+    for (i, &v) in chunks.remainder().iter().enumerate() {
+        let bits = v as u64;
+        match i {
+            0 => h0 = (h0.rotate_left(5) ^ bits).wrapping_mul(K0),
+            1 => h1 = (h1.rotate_left(7) ^ bits).wrapping_mul(K1),
+            _ => h2 = (h2.rotate_left(11) ^ bits).wrapping_mul(K2),
+        }
+    }
+    let lo = mix64(h0 ^ h2.rotate_left(17) ^ (slice.len() as u64));
+    let hi = mix64(h1 ^ h3.rotate_left(23) ^ lo.rotate_left(31));
+    ((hi as u128) << 64) | (lo as u128)
+}
+
 
 /// 数据标签的逐项选项（Excel「设置数据标签格式」里的那组勾选）
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2048,9 +2083,16 @@ impl Chart {
         }
     }
 
-    /// Fast visual & data content hash covering all style/axis/label/analytics/series metadata
-    /// and every numeric data point (`vals`, `xv`, `sizes`), plus categories (exact up to 4096
-    /// labels, head/tail/strided beyond). Independent of `uid` and `anchor`.
+    /// Exact 128-bit digest of `hidden_categories` covering every index with zero sampling blind spots.
+    #[inline]
+    pub fn hidden_categories_hash(&self) -> u128 {
+        hash_usize_slice_128(&self.hidden_categories)
+    }
+
+    /// Fast visual & data content hash covering all style/axis/label/analytics/series metadata,
+    /// every hidden category index (`hidden_categories`), and every numeric data point
+    /// (`vals`, `xv`, `sizes`), plus categories (exact up to 4096 labels, head/tail/strided beyond).
+    /// Independent of `uid` and `anchor`.
     pub fn content_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2119,26 +2161,8 @@ impl Chart {
         self.analytics.show_center_kpi.hash(&mut h);
         self.series_name_mode.hash(&mut h);
         self.cat_name_mode.hash(&mut h);
-        let hclen = self.hidden_categories.len();
-        hclen.hash(&mut h);
-        if hclen <= 4096 {
-            for &idx in &self.hidden_categories {
-                idx.hash(&mut h);
-            }
-        } else {
-            for &idx in &self.hidden_categories[..16] {
-                idx.hash(&mut h);
-            }
-            for &idx in &self.hidden_categories[hclen - 16..] {
-                idx.hash(&mut h);
-            }
-            let step = (hclen / 64).max(1);
-            let mut i = 16;
-            while i < hclen - 16 {
-                self.hidden_categories[i].hash(&mut h);
-                i += step;
-            }
-        }
+        self.hidden_categories.len().hash(&mut h);
+        self.hidden_categories_hash().hash(&mut h);
         self.is_chartex.hash(&mut h);
         self.ref_lines.len().hash(&mut h);
         for rl in &self.ref_lines {
@@ -5919,6 +5943,64 @@ mod tests {
         assert_eq!(comma_ch.series[0].val_ref, "'Q1, 2025'!$B$2:$B$3");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_categories_exact_hash_detects_middle_swap_above_4096() {
+        let mut chart = Chart {
+            kind: ChartKind::Column,
+            series: vec![Series {
+                name: "S".into(),
+                vals: (0..10_000).map(|i| i as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(chart.hidden_categories_hash(), 0);
+        let h_empty = chart.content_hash();
+
+        // Populate 5,000 (>4,096) strictly sorted hidden category indices (all even indices).
+        chart.hidden_categories = (0..10_000).step_by(2).collect();
+        assert_eq!(chart.hidden_categories.len(), 5_000);
+        let ptr_before = chart.hidden_categories.as_ptr();
+        let hc_hash_before = chart.hidden_categories_hash();
+        let content_before = chart.content_hash();
+        assert_ne!(hc_hash_before, 0);
+        assert_ne!(content_before, h_empty);
+        assert_eq!(
+            chart.clone().content_hash(),
+            content_before,
+            "cloned chart must preserve exact content_hash"
+        );
+
+        // Slot 2001 (value 4002) was unsampled under the legacy 16-head / 16-tail / step=len/64 scheme
+        // ((2001 - 16) % (5000 / 64) == 35 != 0). Toggle 4002 off and 4003 on in-place:
+        // identical len (5000), first (0), last (9998), and Vec pointer, still strictly sorted.
+        chart.hidden_categories[2001] = 4003;
+        assert_eq!(chart.hidden_categories.len(), 5_000);
+        assert_eq!(chart.hidden_categories.as_ptr(), ptr_before);
+        assert!(chart.hidden_categories.windows(2).all(|w| w[0] < w[1]));
+        let hc_hash_swapped = chart.hidden_categories_hash();
+        let content_swapped = chart.content_hash();
+        assert_ne!(
+            hc_hash_before, hc_hash_swapped,
+            "hidden_categories_hash must detect in-place middle index swap above 4096"
+        );
+        assert_ne!(
+            content_before, content_swapped,
+            "content_hash must detect in-place middle hidden_categories swap above 4096"
+        );
+
+        // Swap another unsampled middle slot (3123) and ensure distinct hash as well.
+        chart.hidden_categories[3123] = 6247;
+        assert_ne!(chart.hidden_categories_hash(), hc_hash_swapped);
+        assert_ne!(chart.content_hash(), content_swapped);
+
+        // Restoring original indices must deterministically restore original hashes.
+        chart.hidden_categories[3123] = 6246;
+        chart.hidden_categories[2001] = 4002;
+        assert_eq!(chart.hidden_categories_hash(), hc_hash_before);
+        assert_eq!(chart.content_hash(), content_before);
     }
 }
 

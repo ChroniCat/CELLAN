@@ -9572,3 +9572,206 @@ fn autosum_filtered_multicell_protection_undo_roundtrip_and_collab() {
         })
     });
 }
+
+#[test]
+fn autosum_protected_sheet_allows_locked_source_into_unlocked_dest_and_blocks_locked_dest() {
+    let _env = crate::test_env::TestEnv::new("autosum-protected-locked-source-unlocked-dest");
+    let ctx = egui::Context::default();
+
+    let unlocked_style = |app: &mut SheetApp| {
+        app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        })
+    };
+
+    let make_protected_app = |unlock_a6: bool| {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let unlocked_sid = unlocked_style(&mut app);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..5u32 {
+                sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+            }
+            if unlock_a6 {
+                sh.set_style(5, 0, unlocked_sid);
+            }
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.sheet = true;
+            sh.protection = Some(prot);
+        }
+        app.wb.dirty = false;
+        app
+    };
+
+    // (a1) Locked A1:A5 on protected sheet, unlocked A6 -> Ribbon AutoSum succeeds and writes =SUM(A1:A5).
+    let mut app = make_protected_app(true);
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    app.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app.wb.sheet(0).formula_of(5, 0), Some("=SUM(A1:A5)"));
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(150.0));
+    assert_eq!(app.sel, (5, 0));
+    assert_eq!(app.sel_end, (5, 0));
+    assert!(app.apply_undo(false), "undo protected-sheet AutoSum: {}", app.status);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+    assert!(app.apply_undo(true), "redo protected-sheet AutoSum: {}", app.status);
+    assert_eq!(app.wb.sheet(0).formula_of(5, 0), Some("=SUM(A1:A5)"));
+
+    // (a2) Real Alt+= keyboard shortcut path on locked A1:A5 into unlocked A6 also succeeds.
+    assert!(app.apply_undo(false));
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0))),
+        modifiers: egui::Modifiers::ALT,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Equals,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        app.handle_keys(ctx);
+    });
+    assert_eq!(app.wb.sheet(0).formula_of(5, 0), Some("=SUM(A1:A5)"));
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(150.0));
+    assert_eq!(app.sel, (5, 0));
+
+    // (a3) Protected sheet with active AutoFilter: locked A1:A5 (header + filtered rows), unlocked A6 -> SUBTOTAL(9,A2:A5).
+    let mut app_flt = SheetApp::new_with_context(&ctx, None);
+    let unlocked_flt = unlocked_style(&mut app_flt);
+    {
+        let sh = app_flt.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("Amt".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Number(100.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::Number(200.0), formula: None });
+        sh.set(3, 0, Cell { value: Value::Number(300.0), formula: None });
+        sh.set(4, 0, Cell { value: Value::Number(400.0), formula: None });
+        sh.set_style(5, 0, unlocked_flt);
+        let mut flt = sheetcore::sort_filter::Filter::new(0, 0, 4, 0);
+        flt.allows.insert(0, ["100".to_string(), "300".to_string()].into_iter().collect());
+        sh.hidden_rows = flt.hidden_rows(sh).into();
+        sh.filter = Some(flt);
+    }
+    {
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.sheet = true;
+        app_flt.wb.sheet_mut(0).protection = Some(prot);
+    }
+    app_flt.sel = (0, 0);
+    app_flt.sel_end = (4, 0);
+    app_flt.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_flt.wb.sheet(0).formula_of(5, 0), Some("=SUBTOTAL(9,A2:A5)"));
+    assert_eq!(app_flt.wb.sheet(0).value(5, 0), Value::Number(400.0));
+
+    // (a4) Horizontal locked C1:E1 into unlocked F1 + locked A1:A5 with blank unlocked A6 selected together.
+    let mut app_more = make_protected_app(true);
+    let unlocked_more = unlocked_style(&mut app_more);
+    {
+        let sh = app_more.wb.sheet_mut(0);
+        sh.set(0, 2, Cell { value: Value::Number(5.0), formula: None });
+        sh.set(0, 3, Cell { value: Value::Number(7.0), formula: None });
+        sh.set(0, 4, Cell { value: Value::Number(8.0), formula: None });
+        sh.set_style(0, 5, unlocked_more);
+    }
+    app_more.sel = (0, 2);
+    app_more.sel_end = (0, 4);
+    app_more.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_more.wb.sheet(0).formula_of(0, 5), Some("=SUM(C1:E1)"));
+    assert_eq!(app_more.wb.sheet(0).value(0, 5), Value::Number(20.0));
+
+    app_more.sel = (0, 0);
+    app_more.sel_end = (5, 0);
+    app_more.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_more.wb.sheet(0).formula_of(5, 0), Some("=SUM(A1:A5)"));
+    assert_eq!(app_more.wb.sheet(0).value(5, 0), Value::Number(150.0));
+
+    // (a5) Destination unlocked via ProtectedRange (Allow Edit Range) even when style.locked == true.
+    let mut app_pr = make_protected_app(false);
+    app_pr
+        .wb
+        .sheet_mut(0)
+        .protected_ranges
+        .push(sheetcore::protection::ProtectedRange::new(
+            "Summary",
+            vec![(5, 0, 5, 0)],
+            "",
+        ));
+    app_pr.sel = (0, 0);
+    app_pr.sel_end = (4, 0);
+    app_pr.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_pr.wb.sheet(0).formula_of(5, 0), Some("=SUM(A1:A5)"));
+    assert_eq!(app_pr.wb.sheet(0).value(5, 0), Value::Number(150.0));
+
+    // (b1) Destination A6 IS locked on protected sheet -> cleanly rejected with zero mutation.
+    let mut app_locked = make_protected_app(false);
+    let depth_before = app_locked.undo.depth();
+    let gen_before = app_locked.doc_gen;
+    app_locked.sel = (0, 0);
+    app_locked.sel_end = (4, 0);
+    app_locked.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_locked.wb.sheet(0).formula_of(5, 0), None);
+    assert_eq!(app_locked.wb.sheet(0).value(5, 0), Value::Empty);
+    assert_eq!(app_locked.sel, (0, 0));
+    assert_eq!(app_locked.sel_end, (4, 0));
+    assert_eq!(app_locked.undo.depth(), depth_before);
+    assert_eq!(app_locked.doc_gen, gen_before);
+    assert!(!app_locked.wb.dirty);
+    assert!(
+        app_locked.status.contains("受保护"),
+        "expected protection rejection status, got: {}",
+        app_locked.status
+    );
+
+    // (b2) Multi-column destination where A6 is unlocked and B6 is locked -> atomic rejection (no partial write).
+    let mut app_partial = make_protected_app(true);
+    {
+        let sh = app_partial.wb.sheet_mut(0);
+        for r in 0..5u32 {
+            sh.set(r, 1, Cell { value: Value::Number(1.0), formula: None });
+        }
+    }
+    app_partial.wb.dirty = false;
+    let partial_gen = app_partial.doc_gen;
+    let partial_depth = app_partial.undo.depth();
+    app_partial.sel = (0, 0);
+    app_partial.sel_end = (4, 1);
+    app_partial.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_partial.wb.sheet(0).formula_of(5, 0), None, "A6 must not be partially written");
+    assert_eq!(app_partial.wb.sheet(0).formula_of(5, 1), None, "locked B6 must not be written");
+    assert_eq!(app_partial.doc_gen, partial_gen);
+    assert_eq!(app_partial.undo.depth(), partial_depth);
+    assert!(!app_partial.wb.dirty);
+
+    // (b3) Single-cell AutoSum on unlocked A6 opens preview & commits; on locked B6 is rejected without editor.
+    let mut app_single = make_protected_app(true);
+    app_single.sel = (5, 0);
+    app_single.sel_end = (5, 0);
+    app_single.ribbon_action("AutoSum", &ctx);
+    assert_eq!(
+        app_single.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUM(A1:A5)")
+    );
+    assert!(app_single.commit_edit(None));
+    assert_eq!(app_single.wb.sheet(0).value(5, 0), Value::Number(150.0));
+
+    app_single.status.clear();
+    app_single.sel = (5, 1);
+    app_single.sel_end = (5, 1);
+    app_single.ribbon_action("AutoSum", &ctx);
+    assert!(app_single.editing.is_none());
+    assert!(app_single.status.contains("受保护"), "status={}", app_single.status);
+
+    // (b4) Non-lock blocker (deps_pending) still blocks AutoSum upfront even when destination A6 is unlocked.
+    let mut app_deps = make_protected_app(true);
+    app_deps.doc.calc.deps_pending = true;
+    app_deps.sel = (0, 0);
+    app_deps.sel_end = (4, 0);
+    app_deps.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_deps.wb.sheet(0).formula_of(5, 0), None);
+    assert!(app_deps.status.contains("依赖图"), "status={}", app_deps.status);
+}
