@@ -1335,9 +1335,23 @@ impl<T> PageDir<T> {
         self.0.as_ref().map_or(0, |v| v.capacity())
     }
 
-    #[inline]
+    /// Return a uniquely owned directory, cloning only when another store still
+    /// shares this `PageDir`. The unique fast path is spelled out inline because
+    /// `Arc::make_mut`/`Arc::get_mut` are out-of-line in optimized builds and
+    /// their uniqueness probe costs ~4 ns per call — too much on the per-cell
+    /// `Store::set` path (1M-cell fill / bulk sort apply were 5–18% slower).
+    #[inline(always)]
     pub(crate) fn make_mut(&mut self) -> &mut Vec<Option<Arc<T>>> {
-        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
+        let arc = self.0.get_or_insert_with(|| Arc::new(Vec::new()));
+        if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
+            // SAFETY: the `Arc` stored in `self.0` has exactly one strong
+            // reference and no weak references, and `&mut self` guarantees no
+            // other borrow of the `Arc` or its `Vec` is live. The allocation
+            // is therefore exclusively owned and handing out `&mut Vec` is
+            // sound; the shared case falls through to `Arc::make_mut`.
+            return unsafe { &mut *(Arc::as_ptr(arc) as *mut Vec<Option<Arc<T>>>) };
+        }
+        Arc::make_mut(arc)
     }
 
     #[inline]
@@ -20940,6 +20954,23 @@ mod page_dir_tests {
         assert_eq!(snapshot.value(0, 0), Value::Number(42.0));
         assert_eq!(live.value(0, 0), Value::Number(99.0));
         assert!(live.unshared_slab_bytes(&snapshot) > 0);
+    }
+
+    #[test]
+    fn page_dir_make_mut_clones_when_weak_refs_survive() {
+        let mut live = Store::default();
+        live.set(1, 0, num(1.0));
+        let snapshot = live.clone();
+        let weak = Arc::downgrade(snapshot.pages.0.as_ref().expect("pages allocated"));
+        drop(snapshot);
+        assert_eq!(weak.strong_count(), 1);
+
+        // `live` is the only strong owner, but a surviving weak handle must force a
+        // copy exactly like `Arc::make_mut` instead of mutating the shared allocation.
+        live.set(2, 0, num(2.0));
+        assert_eq!(weak.strong_count(), 0, "shared directory must be replaced, not mutated");
+        assert!(weak.upgrade().is_none());
+        assert_eq!(live.value(2, 0), Value::Number(2.0));
     }
 
     #[test]
