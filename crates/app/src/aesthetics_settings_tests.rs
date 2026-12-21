@@ -1207,7 +1207,7 @@ fn status_bar_quick_appearance_popover_live_switches_all_controls() {
     assert!(app.app.prefs.compact_ribbon);
 
     let tnum_pos =
-        find_text_center(&out_pop, "财务等宽数字").expect("tabular numerals checkbox visible");
+        find_text_center(&out_pop, "等宽数字").expect("tabular numerals checkbox visible");
     let _ = step(&mut app, click_events(tnum_pos));
     let out_pop = step(&mut app, Vec::new());
     assert!(!app.app.prefs.tabular_nums);
