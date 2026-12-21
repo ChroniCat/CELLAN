@@ -3970,26 +3970,8 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
         ch.analytics.show_center_kpi.hash(&mut h);
         ch.series_name_mode.hash(&mut h);
         ch.cat_name_mode.hash(&mut h);
-        let hclen = ch.hidden_categories.len();
-        hclen.hash(&mut h);
-        if hclen <= 4096 {
-            for &idx in &ch.hidden_categories {
-                idx.hash(&mut h);
-            }
-        } else {
-            for &idx in &ch.hidden_categories[..16] {
-                idx.hash(&mut h);
-            }
-            for &idx in &ch.hidden_categories[hclen - 16..] {
-                idx.hash(&mut h);
-            }
-            let step = (hclen / 64).max(1);
-            let mut i = 16;
-            while i < hclen - 16 {
-                ch.hidden_categories[i].hash(&mut h);
-                i += step;
-            }
-        }
+        ch.hidden_categories.len().hash(&mut h);
+        ch.hidden_categories_hash().hash(&mut h);
         ch.ref_lines.len().hash(&mut h);
         for rl in &ch.ref_lines {
             rl.label.hash(&mut h);
@@ -8130,6 +8112,92 @@ mod tests {
         assert!(
             !app.caches.cf_inputs.grid.scratch.border_builder.vec_pool.is_empty(),
             "grid.scratch.border_builder must retain warm vec_pool after scroll"
+        );
+    }
+
+    #[test]
+    fn chart_render_cache_invalidates_on_middle_hidden_categories_swap_above_4096() {
+        let mut sh = Sheet::new("HiddenCatCache");
+        let mut ch = sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Column,
+            title: "LargeFilter".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "S".into(),
+                vals: (0..10_000).map(|i| (i % 97) as f64 + 1.0).collect(),
+                ..Default::default()
+            }],
+            hidden_categories: (0..10_000).step_by(2).collect(),
+            ..Default::default()
+        };
+        assert_eq!(ch.hidden_categories.len(), 5_000);
+
+        // 1) Standalone in-place swap at unsampled middle slot 2001 (same len, first, last, as_ptr).
+        let ptr_before = ch.hidden_categories.as_ptr();
+        let fp_before = single_chart_fingerprint(&ch);
+        let slice_fp_before = charts_fingerprint(std::slice::from_ref(&ch));
+        ch.hidden_categories[2001] = 4003;
+        assert_eq!(ch.hidden_categories.as_ptr(), ptr_before);
+        assert_eq!(ch.hidden_categories.len(), 5_000);
+        let fp_after = single_chart_fingerprint(&ch);
+        let slice_fp_after = charts_fingerprint(std::slice::from_ref(&ch));
+        assert_ne!(
+            fp_before, fp_after,
+            "single_chart_fingerprint must change when swapping middle hidden_categories above 4096"
+        );
+        assert_ne!(
+            slice_fp_before, slice_fp_after,
+            "charts_fingerprint must change when swapping middle hidden_categories above 4096"
+        );
+        ch.hidden_categories[2001] = 4002;
+        assert_eq!(
+            single_chart_fingerprint(&ch),
+            fp_before,
+            "restoring hidden_categories must restore exact single_chart_fingerprint"
+        );
+
+        // 2) Full Rules::chart_shapes_for_surface cache must miss and rebuild on middle swap.
+        sh.charts.push(ch);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(24.0, 32.0), Vec2::new(420.0, 240.0));
+        let mut rules = Rules::default();
+        let run_chart = |rules: &mut Rules, sh: &Sheet, doc_gen: u64| -> Arc<[Shape]> {
+            let mut out = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = Some(rules.chart_shapes_for_surface(
+                        ui.painter(),
+                        sh,
+                        doc_gen,
+                        0,
+                        1,
+                        0,
+                        rect,
+                        &sh.charts[0],
+                        DateSystem::D1900,
+                        false,
+                    ));
+                });
+            });
+            out.unwrap()
+        };
+
+        let shapes1 = run_chart(&mut rules, &sh, 1);
+        let shapes1_hit = run_chart(&mut rules, &sh, 1);
+        assert!(
+            Arc::ptr_eq(&shapes1, &shapes1_hit),
+            "unchanged chart must hit cached Arc<[Shape]>"
+        );
+
+        // Swap two unsampled middle indices (toggle 4002 off, 4003 on) keeping cardinality=5000.
+        sh.charts[0].hidden_categories[2001] = 4003;
+        let shapes2 = run_chart(&mut rules, &sh, 2);
+        assert!(
+            !Arc::ptr_eq(&shapes1, &shapes2),
+            "chart render cache must invalidate and rebuild on unsampled middle hidden_categories swap"
         );
     }
 }

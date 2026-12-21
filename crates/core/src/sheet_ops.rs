@@ -451,23 +451,12 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
             ch.uid = crate::charts::ChartUid::next();
             ch.part.clear();
             ch.drawing.clear();
-            ch.ref_fixes.clear();
             if !orig_name.eq_ignore_ascii_case(&new_name) {
-                for s in &mut ch.series {
-                    if !s.name_ref.is_empty() {
-                        s.name_ref =
-                            crate::refs::rewrite_sheet(&s.name_ref, orig_name, Some(&new_name));
-                    }
-                    if !s.cat_ref.is_empty() {
-                        s.cat_ref =
-                            crate::refs::rewrite_sheet(&s.cat_ref, orig_name, Some(&new_name));
-                    }
-                    if !s.val_ref.is_empty() {
-                        s.val_ref =
-                            crate::refs::rewrite_sheet(&s.val_ref, orig_name, Some(&new_name));
-                    }
-                }
+                ch.rewrite_refs_with(|r| {
+                    crate::refs::rewrite_sheet(r, orig_name, Some(&new_name))
+                });
             }
+            ch.ref_fixes.clear();
         }
         sheet.charts_dirty = true;
     }
@@ -1069,5 +1058,88 @@ mod tests {
         assert_eq!(wb.sheets[3].formula_of(4_095, 0), Some("='O''Connor 2026'!A4096+'Q 1'!B4096"));
         assert_eq!(wb.sheets[3].formula_of(0, 2), Some("=SUM('O''Connor 2026:Q 1'!A1)"));
         assert_eq!(wb.sheets[3].formula_of(4_095, 2), Some("=SUM('O''Connor 2026:Q 1'!A4096)"));
+    }
+
+    #[test]
+    fn duplicate_sheet_rewrites_bubble_chart_size_ref_and_source_range() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sales Data".into();
+        wb.sheets.push(Sheet::new("Other"));
+
+        let mut bubble = crate::charts::Chart {
+            kind: crate::charts::ChartKind::Bubble,
+            title: "Bubble Margins".into(),
+            source_range: "'Sales Data'!$A$1:$D$5".into(),
+            part: "xl/charts/chart1.xml".into(),
+            drawing: "xl/drawings/drawing1.xml".into(),
+            ref_fixes: vec![("old".into(), "new".into())],
+            series: vec![
+                crate::charts::Series {
+                    name: "Region A".into(),
+                    name_ref: "'Sales Data'!$B$1".into(),
+                    cat_ref: "'Sales Data'!$A$2:$A$5".into(),
+                    val_ref: "'Sales Data'!$B$2:$B$5".into(),
+                    size_ref: "'Sales Data'!$C$2:$C$5".into(),
+                    ..Default::default()
+                },
+                crate::charts::Series {
+                    name: "Cross".into(),
+                    name_ref: "Other!$B$1".into(),
+                    cat_ref: "'Sales Data'!$A$2:$A$5".into(),
+                    val_ref: "Other!$B$2:$B$5".into(),
+                    size_ref: "'Sales Data'!$D$2:$D$5".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let orig_uid = bubble.uid;
+        wb.sheets[0].charts.push(bubble.clone());
+
+        assert!(
+            duplicate_sheet_in_workbook(&mut wb, 0, 1, "Sales Data (2)"),
+            "duplicate_sheet_in_workbook must succeed"
+        );
+        let dup = &wb.sheets[1];
+        assert!(dup.charts_dirty, "duplicated sheet with charts must be marked charts_dirty");
+        assert_eq!(dup.charts.len(), 1);
+        let dup_ch = &dup.charts[0];
+        assert_ne!(dup_ch.uid.raw(), orig_uid.raw(), "duplicated chart must receive a fresh uid");
+        assert!(dup_ch.part.is_empty(), "duplicated chart must clear source part path");
+        assert!(dup_ch.drawing.is_empty(), "duplicated chart must clear source drawing path");
+        assert!(
+            dup_ch.ref_fixes.is_empty(),
+            "duplicated chart must keep ref_fixes empty because it writes a fresh chart part"
+        );
+        assert_eq!(dup_ch.source_range, "'Sales Data (2)'!$A$1:$D$5");
+        assert_eq!(dup_ch.series[0].name_ref, "'Sales Data (2)'!$B$1");
+        assert_eq!(dup_ch.series[0].cat_ref, "'Sales Data (2)'!$A$2:$A$5");
+        assert_eq!(dup_ch.series[0].val_ref, "'Sales Data (2)'!$B$2:$B$5");
+        assert_eq!(dup_ch.series[0].size_ref, "'Sales Data (2)'!$C$2:$C$5");
+        assert_eq!(dup_ch.series[1].name_ref, "Other!$B$1");
+        assert_eq!(dup_ch.series[1].cat_ref, "'Sales Data (2)'!$A$2:$A$5");
+        assert_eq!(dup_ch.series[1].val_ref, "Other!$B$2:$B$5");
+        assert_eq!(dup_ch.series[1].size_ref, "'Sales Data (2)'!$D$2:$D$5");
+
+        // Original sheet's chart must remain completely untouched.
+        assert_eq!(wb.sheets[0].charts[0], bubble);
+
+        // Bare original sheet name duplicated to a name containing an apostrophe must quote cleanly.
+        let mut bare = Sheet::new("Sheet1");
+        bubble.uid = crate::charts::ChartUid::next();
+        bubble.source_range = "Sheet1!$A$1:$C$5".into();
+        bubble.series.truncate(1);
+        bubble.series[0].name_ref = "Sheet1!$B$1".into();
+        bubble.series[0].cat_ref = "Sheet1!$A$2:$A$5".into();
+        bubble.series[0].val_ref = "Sheet1!$B$2:$B$5".into();
+        bubble.series[0].size_ref = "Sheet1!$C$2:$C$5".into();
+        bare.charts.push(bubble);
+        let bare_idx = wb.sheets.len();
+        wb.sheets.push(bare);
+        assert!(duplicate_sheet_in_workbook(&mut wb, bare_idx, bare_idx + 1, "Q1'26 Copy"));
+        let quoted_ch = &wb.sheets[bare_idx + 1].charts[0];
+        assert_eq!(quoted_ch.source_range, "'Q1''26 Copy'!$A$1:$C$5");
+        assert_eq!(quoted_ch.series[0].size_ref, "'Q1''26 Copy'!$C$2:$C$5");
+        assert_eq!(quoted_ch.series[0].val_ref, "'Q1''26 Copy'!$B$2:$B$5");
     }
 }

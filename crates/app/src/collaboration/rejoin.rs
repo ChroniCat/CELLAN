@@ -1125,7 +1125,6 @@ impl SheetApp {
                             self,
                             anchor,
                             range_hint,
-                            false,
                         );
                     }
                     if vis_changed && !snapshot {
@@ -1153,7 +1152,6 @@ impl SheetApp {
                             self,
                             anchor,
                             range_hint,
-                            false,
                         );
                     }
                     if vis_changed && !snapshot {
@@ -1175,7 +1173,6 @@ impl SheetApp {
                             self,
                             anchor,
                             range_hint,
-                            false,
                         );
                     }
                     if vis_changed && !snapshot {
@@ -1323,7 +1320,6 @@ impl SheetApp {
                 self,
                 anchor,
                 range_hint,
-                false,
             );
         }
         if changed {

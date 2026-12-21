@@ -4751,7 +4751,9 @@ impl SheetApp {
         false
     }
 
-    fn edit_blocked(&mut self) -> bool {
+    /// 仅检查与单元格锁定无关的文档级编辑门禁（快照同步、待确认结构操作、后台构图），
+    /// 供目标格不同于当前选区的命令（如自动求和）放行只读源选区并交由目标写入路径校验锁定态。
+    pub(crate) fn edit_blocked_non_lock(&mut self) -> bool {
         if self.waiting_for_shared_snapshot() {
             return true;
         }
@@ -4761,6 +4763,13 @@ impl SheetApp {
         }
         if self.doc.calc.deps_pending {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+            return true;
+        }
+        false
+    }
+
+    fn edit_blocked(&mut self) -> bool {
+        if self.edit_blocked_non_lock() {
             return true;
         }
         if self.wb.sheet(self.sheet_idx).protection.is_some() {

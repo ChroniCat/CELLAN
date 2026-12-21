@@ -4320,7 +4320,7 @@ pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
         ) {
             return false;
         }
-        reanchor_viewport_after_filter_change(host, anchor, None, true);
+        reanchor_viewport_after_filter_change(host, anchor, None);
         *host.ctx_mut().status = "已清除高级筛选".into();
         return true;
     }
@@ -4346,7 +4346,7 @@ pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
     ) {
         return false;
     }
-    reanchor_viewport_after_filter_change(host, anchor, Some(range), true);
+    reanchor_viewport_after_filter_change(host, anchor, Some(range));
     *host.ctx_mut().status = "已清除筛选条件（筛选箭头保留）".into();
     true
 }
@@ -4645,7 +4645,7 @@ pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
         ) {
             return false;
         }
-        reanchor_viewport_after_filter_change(host, anchor, None, true);
+        reanchor_viewport_after_filter_change(host, anchor, None);
         *host.ctx_mut().status = "已清除高级筛选".into();
         return true;
     }
@@ -4673,7 +4673,7 @@ fn disable_filter_range(host: &mut impl StructuralOpsHost, si: usize, range: gri
     ) {
         return false;
     }
-    reanchor_viewport_after_filter_change(host, anchor, Some(range), true);
+    reanchor_viewport_after_filter_change(host, anchor, Some(range));
     *host.ctx_mut().status = "已关闭筛选（箭头已移除）".into();
     true
 }
@@ -4742,7 +4742,7 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
         if let Some(range) = after_range {
             position_viewport_after_filter_apply(host, anchor, range);
         } else {
-            reanchor_viewport_after_filter_change(host, anchor, None, true);
+            reanchor_viewport_after_filter_change(host, anchor, None);
         }
     }
     *host.ctx_mut().status = format!("已重新应用筛选：隐藏 {n} 行");
@@ -4892,7 +4892,7 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
                 return;
             }
             if was_adv {
-                reanchor_viewport_after_filter_change(host, anchor, Some((r1, c1, r2, c2)), true);
+                reanchor_viewport_after_filter_change(host, anchor, Some((r1, c1, r2, c2)));
             }
             host.clear_notice_tag("filter_err");
             *host.ctx_mut().status = "已启用筛选：点表头的箭头选择要显示的值".into();
@@ -5398,7 +5398,6 @@ pub(crate) fn reanchor_viewport_after_filter_change(
     host: &mut impl StructuralOpsHost,
     anchor: FilterViewportAnchor,
     filter_range: Option<grid::CellRect>,
-    _allow_relocate_sel: bool,
 ) {
     let (view_mode, fy, content_bottom, should_run) = {
         let ctx = host.ctx_mut();
@@ -6340,7 +6339,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     }
     if let Some(anchor) = filter_undo_anchor {
         if keep_sel_for_filter_undo {
-            reanchor_viewport_after_filter_change(host, anchor, filter_undo_range, true);
+            reanchor_viewport_after_filter_change(host, anchor, filter_undo_range);
         } else {
             guard_switched_sheet_after_filter_undo(host, filter_undo_range);
         }

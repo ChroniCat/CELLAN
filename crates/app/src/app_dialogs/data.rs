@@ -3192,7 +3192,6 @@ impl SheetApp {
                     self,
                     anchor,
                     Some(applied_range),
-                    true,
                 );
             }
             self.status = self
@@ -3366,7 +3365,6 @@ impl SheetApp {
                         self,
                         anchor,
                         Some(applied_range),
-                        true,
                     );
                 } else {
                     crate::structural_ops::position_viewport_after_filter_apply(
@@ -3442,7 +3440,6 @@ impl SheetApp {
                         self,
                         anchor,
                         Some(applied_range),
-                        true,
                     );
                 } else {
                     crate::structural_ops::position_viewport_after_filter_apply(
@@ -3599,7 +3596,6 @@ impl SheetApp {
                                 self,
                                 anchor,
                                 Some(applied_range),
-                                true,
                             );
                         } else {
                             crate::structural_ops::position_viewport_after_filter_apply(
@@ -3710,7 +3706,6 @@ impl SheetApp {
                             self,
                             anchor,
                             Some(applied_range),
-                            true,
                         );
                     } else {
                         crate::structural_ops::position_viewport_after_filter_apply(
