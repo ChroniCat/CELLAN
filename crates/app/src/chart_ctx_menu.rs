@@ -1576,19 +1576,13 @@ fn draw_mini_style_popover(
     ui.separator();
     ui.add_space(4.0);
     let mut shadow = ch.style.show_card_shadow;
-    if ui
-        .checkbox(&mut shadow, pick("卡片柔和投影", "Soft card shadow"))
-        .changed()
-    {
+    if ui_kit::checkbox(ui, &mut shadow, pick("卡片柔和投影", "Soft card shadow")).changed() {
         *action = Some(ChartCtxAction::ToggleCardShadow);
         *keep_open = true;
     }
     if bar_like_kind(ch.kind) {
         let mut rounded = ch.style.rounded_bars;
-        if ui
-            .checkbox(&mut rounded, pick("柱体微圆角", "Rounded bar corners"))
-            .changed()
-        {
+        if ui_kit::checkbox(ui, &mut rounded, pick("柱体微圆角", "Rounded bar corners")).changed() {
             *action = Some(ChartCtxAction::ToggleRoundedBars);
             *keep_open = true;
         }
@@ -1811,10 +1805,7 @@ fn draw_mini_size_popover(
     });
     ui.add_space(4.0);
     let mut lock = ch.lock_aspect;
-    if ui
-        .checkbox(&mut lock, pick("锁定纵横比", "Lock aspect ratio"))
-        .changed()
-    {
+    if ui_kit::checkbox(ui, &mut lock, pick("锁定纵横比", "Lock aspect ratio")).changed() {
         *action = Some(ChartCtxAction::SetLockAspect(lock));
         *keep_open = true;
     }
@@ -1942,7 +1933,7 @@ fn draw_submenu_elements(
     ui.add_space(4.0);
 
     let mut has_title = !ch.title.is_empty();
-    if ui.checkbox(&mut has_title, pick("图表标题", "Chart Title")).changed() {
+    if ui_kit::checkbox(ui, &mut has_title, pick("图表标题", "Chart Title")).changed() {
         *action = Some(ChartCtxAction::ToggleTitle);
         *keep_open = true;
     }
@@ -1951,13 +1942,13 @@ fn draw_submenu_elements(
             || ch.label_opts.show_cat
             || ch.label_opts.show_ser
             || ch.label_opts.show_pct;
-        if ui.checkbox(&mut show_labels, pick("数据标签", "Data Labels")).changed() {
+        if ui_kit::checkbox(ui, &mut show_labels, pick("数据标签", "Data Labels")).changed() {
             *action = Some(ChartCtxAction::ToggleLabels);
             *keep_open = true;
         }
     }
     let mut legend = ch.legend;
-    if ui.checkbox(&mut legend, pick("图例", "Legend")).changed() {
+    if ui_kit::checkbox(ui, &mut legend, pick("图例", "Legend")).changed() {
         *action = Some(ChartCtxAction::ToggleLegend);
         *keep_open = true;
     }
@@ -1982,26 +1973,26 @@ fn draw_submenu_elements(
     }
     if cartesian_kind(ch.kind) {
         let mut grid = ch.y_axis.show_major_grid;
-        if ui.checkbox(&mut grid, pick("主要网格线", "Primary Gridlines")).changed() {
+        if ui_kit::checkbox(ui, &mut grid, pick("主要网格线", "Primary Gridlines")).changed() {
             *action = Some(ChartCtxAction::ToggleMajorGrid);
             *keep_open = true;
         }
     }
     if trendline_capable_kind(ch.kind) {
         let mut has_tl = ch.series.iter().any(|s| !s.trendlines.is_empty());
-        if ui.checkbox(&mut has_tl, pick("趋势线", "Trendline")).changed() {
+        if ui_kit::checkbox(ui, &mut has_tl, pick("趋势线", "Trendline")).changed() {
             *action = Some(ChartCtxAction::ToggleTrendline);
             *keep_open = true;
         }
     }
     if cartesian_kind(ch.kind) {
         let mut extrema = ch.analytics.highlight_extrema;
-        if ui.checkbox(&mut extrema, pick("高低极值标注", "Highlight Extrema")).changed() {
+        if ui_kit::checkbox(ui, &mut extrema, pick("高低极值标注", "Highlight Extrema")).changed() {
             *action = Some(ChartCtxAction::ToggleExtrema);
             *keep_open = true;
         }
         let mut growth = ch.analytics.show_growth_badge;
-        if ui.checkbox(&mut growth, pick("首末增长率徽章", "Growth Badge")).changed() {
+        if ui_kit::checkbox(ui, &mut growth, pick("首末增长率徽章", "Growth Badge")).changed() {
             *action = Some(ChartCtxAction::ToggleGrowthBadge);
             *keep_open = true;
         }
@@ -2355,7 +2346,8 @@ pub(crate) fn draw_save_template_modal(
                 }
             });
             ui.add_space(6.0);
-            ui.checkbox(
+            ui_kit::checkbox(
+                ui,
                 &mut modal.include_size,
                 pick("同时保存尺寸模式与固定长宽", "Also save size mode & dimensions"),
             );
