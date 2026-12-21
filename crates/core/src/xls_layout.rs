@@ -20,6 +20,8 @@ pub struct SheetSizes {
     pub hidden_rows: Vec<u32>,
     pub freeze: Option<(u32,u32)>,
     pub zoom_scale: Option<u16>,
+    pub show_gridlines: Option<bool>,
+    pub show_headings: Option<bool>,
     pub tab_color: Option<[u8; 3]>,
     pub page: crate::page::PageSetup,
     pub links:Vec<((u32,u32),crate::hyperlinks::Hyperlink)>,
@@ -816,7 +818,12 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                 },
                 WINDOW2 if body.len() >= 2 => {
                     windows_seen += 1;
-                    frozen = u16le(body, 0).unwrap() & 8 != 0;
+                    let flags = u16le(body, 0).unwrap();
+                    frozen = flags & 8 != 0;
+                    if windows_seen == 1 {
+                        out.sheets[si].show_gridlines = Some((flags & 0x0002) != 0);
+                        out.sheets[si].show_headings = Some((flags & 0x0004) != 0);
+                    }
                 }
                 SCL if windows_seen == 1 => out.sheets[si].zoom_scale = scl_percent(body),
                 SHEETEXT => {

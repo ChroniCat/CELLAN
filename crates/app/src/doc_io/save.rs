@@ -420,11 +420,58 @@ pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
     let biff_ceiling = error.contains("原包写回只接受")
         || error.contains("原包结构写回只接受")
         || error.contains("工作簿的保护、设置或对象已改变")
-        || error.contains("原包无损写回范围");
-    let mut out = if biff_ceiling && wb.sheets.iter().any(|sh| sh.dv_dirty) {
-        format!(
-            "{humanized}\n当前 .xls 兼容模式下修改了数据验证/格式/结构，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本。"
-        )
+        || error.contains("原包无损写回范围")
+        || error.contains("外部链接或缓存已改变")
+        || error.contains("修改权限设置已改变")
+        || error.contains("旧版 .xls 原包写回不支持")
+        || error.contains("当前 .xls 原包写回不支持")
+        || error.contains("无法原包写回旧版 .xls")
+        || error.contains("暂不支持在旧版 .xls")
+        || error.contains("超出 BIFF8");
+    let already_itemized = error.contains("修改了")
+        || error.contains("外部链接")
+        || error.contains("定义名称")
+        || error.contains("修改权限设置已改变")
+        || error.contains("工作表数量已改变")
+        || error.contains("计算模式")
+        || error.contains("单元格内嵌图片")
+        || error.contains("图表属性修改")
+        || error.contains("自动筛选")
+        || error.contains("超链接")
+        || error.contains("超出 BIFF8");
+    let mut out = if biff_ceiling && !already_itemized {
+        let mut hints: Vec<&'static str> = Vec::new();
+        if wb.sheets.iter().any(|sh| sh.filter_dirty) {
+            hints.push("自动筛选");
+        }
+        if wb.sheets.iter().any(|sh| sh.dv_dirty) {
+            hints.push("数据验证");
+        }
+        if wb.sheets.iter().any(|sh| sh.cf_dirty) {
+            hints.push("条件格式");
+        }
+        if wb.sheets.iter().any(|sh| sh.hyperlinks_dirty) {
+            hints.push("超链接");
+        }
+        if wb.sheets.iter().any(|sh| sh.rich_dirty) {
+            hints.push("单元格局部富文本");
+        }
+        if wb.sheets.iter().any(|sh| sh.tab_color_dirty) {
+            hints.push("工作表标签颜色");
+        }
+        if wb.names_dirty {
+            hints.push("定义名称");
+        }
+        if hints.is_empty() {
+            format!(
+                "{humanized}\n当前操作（如插删列、局部单元格移位或未建模格式/结构修改）超出旧版 .xls 原包写回范围；请点击「另存为」保存为 .xlsx 副本（或按 Ctrl+Z 撤销后重试）。"
+            )
+        } else {
+            format!(
+                "{humanized}\n当前 .xls 兼容模式下修改了{}，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本（或按 Ctrl+Z 撤销后重试）。",
+                hints.join("、")
+            )
+        }
     } else {
         humanized
     };
@@ -922,6 +969,9 @@ pub(crate) fn biff8_unmodeled_loss_prompt(wb: &Workbook, target: &Path) -> Optio
     }
     let objs = wb.biff8_unmodeled_objects.join("、");
     if ext.eq_ignore_ascii_case("xls") {
+        if sheetcore::xlsx::has_biff8_only_vba(wb) {
+            return None;
+        }
         Some(format!(
             "当前工作簿包含超出旧版 .xls 原包增量写回范围的改动，另存为新 .xls 将从内存模型重建文件。\n\n原 .xls 中的以下未建模对象不会写入新副本（原 .xls 文件本身不受影响）：\n• {objs}\n\n是否继续另存？"
         ))
@@ -1419,6 +1469,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut active_recalc_prev_gen: Option<u64> = None;
     let mut clear_load_incomplete = false;
     let mut clear_save_converge_err = false;
+    let mut clear_biff8_struct_ceiling = false;
+    let mut clear_xls_bounds_limit = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
@@ -1506,6 +1558,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             c.doc.load.show_load_diag = false;
                             c.wb.load_incomplete = false;
                             clear_load_incomplete = true;
+                        }
+                        if !c.wb.dirty || c.wb.biff8_source.is_none() {
+                            clear_biff8_struct_ceiling = true;
+                        }
+                        if !super::xls_bounds_guard::enforces_xls_grid_bounds(c.wb) {
+                            clear_xls_bounds_limit = true;
                         }
                         c.tasks.base_hash_rx = None;
                         c.doc.collab.wb_base_hash = saved_base_hash(c.wb, biff8_receipt.as_ref());
@@ -1727,6 +1785,26 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     doc.state.load.notice = None;
                                 }
                             }
+                            if (!doc.core.wb.dirty || doc.core.wb.biff8_source.is_none())
+                                && doc
+                                    .state
+                                    .load
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|n| n.tag == Some("biff8_struct_ceiling"))
+                            {
+                                doc.state.load.notice = None;
+                            }
+                            if !super::xls_bounds_guard::enforces_xls_grid_bounds(&doc.core.wb)
+                                && doc
+                                    .state
+                                    .load
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|n| n.tag == Some("xls_bounds_limit"))
+                            {
+                                doc.state.load.notice = None;
+                            }
                             doc.core.tasks.base_hash_rx = None;
                             doc.state.collab.wb_base_hash =
                                 saved_base_hash(&doc.core.wb, biff8_receipt.as_ref());
@@ -1886,6 +1964,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     }
     if clear_save_converge_err {
         host.clear_notice_tag("save_converge_err");
+    }
+    if clear_biff8_struct_ceiling {
+        host.clear_notice_tag("biff8_struct_ceiling");
+    }
+    if clear_xls_bounds_limit {
+        host.clear_notice_tag("xls_bounds_limit");
     }
     for notice in notices_to_set {
         host.set_notice(notice);

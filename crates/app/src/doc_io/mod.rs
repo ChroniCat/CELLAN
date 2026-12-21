@@ -14,6 +14,8 @@ pub(crate) mod open;
 pub(crate) mod save;
 pub(crate) mod tabs;
 pub(crate) mod xlinks;
+#[path = "../xls_bounds_guard.rs"]
+pub(crate) mod xls_bounds_guard;
 
 #[cfg(test)]
 mod open_path_tests;

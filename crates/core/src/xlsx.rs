@@ -62,6 +62,12 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         if let Some(percent) = sz.zoom_scale {
             sheet.zoom_scale = percent;
         }
+        if let Some(g) = sz.show_gridlines {
+            sheet.show_gridlines = g;
+        }
+        if let Some(h) = sz.show_headings {
+            sheet.show_headings = h;
+        }
         if sz.tab_color.is_some() {
             sheet.tab_color = sz.tab_color;
         }
@@ -977,6 +983,7 @@ fn load_document_contents(
                 match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
+                        wb.biff8_source_file_sharing = wb.file_sharing.clone();
                         for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
                             sheet.biff8_origin = Some((pf.digest, ordinal));
                         }
@@ -1057,12 +1064,16 @@ fn load_document_contents(
     if let Some(Err(e)) = inspection {
         diag.push(None, "Workbook", "原生部件未完整建模", e.to_string(), true);
     }
+    if biff {
+        wb.biff8_unmodeled_objects = collect_biff8_unmodeled_objects(&wb, &diag);
+    }
     if let Some(digest) = source_digest {
         anyhow::ensure!(binary::native::digest(path)? == digest, "打开期间来源已变化，请重新打开");
         if (opaque || wb.has_vba || diag.has_fatal()) && biff8::known_diagnostics(&diag) {
             match biff8::check_source(path) {
                 Ok(()) => {
                     wb.biff8_source = Some(digest);
+                    wb.biff8_source_file_sharing = wb.file_sharing.clone();
                     for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
                         sheet.biff8_origin = Some((digest, ordinal));
                     }
@@ -1417,6 +1428,7 @@ fn load_rust_inner_opts<'a>(
         biff8_source: None,
         biff8_row_ops: Vec::new(),
         biff8_unmodeled_objects: Vec::new(),
+        biff8_source_file_sharing: None,
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -2697,6 +2709,7 @@ pub struct SaveReceipt {
     xlsb_baseline: Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     biff8_source: Option<[u8;32]>,
     biff8_unmodeled_objects: Vec<String>,
+    biff8_source_file_sharing: Option<crate::file_sharing::FileSharing>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     biff8_committed_pivots: Vec<crate::pivot_sync::PortablePivotModel>,
@@ -2838,8 +2851,11 @@ impl SaveReceipt {
         wb.biff8_source = self.biff8_source;
         if self.biff8_source.is_some() {
             wb.biff8_unmodeled_objects.clone_from(&self.biff8_unmodeled_objects);
+            wb.biff8_source_file_sharing
+                .clone_from(&self.biff8_source_file_sharing);
         } else {
             wb.biff8_unmodeled_objects.clear();
+            wb.biff8_source_file_sharing = None;
         }
         if let Some(digest) = self.biff8_source {
             // The acknowledged tab order belongs to the captured generation,
@@ -3332,7 +3348,10 @@ impl SaveReceipt {
         let (package_template, package_current, retired_xlsb_baseline) =
             self.apply_to_disposing_old(wb);
         if !wb.links.is_empty()
+            && wb.biff8_source.is_none()
+            && wb.xlsb_source.is_none()
             && let Some(old_path) = wb.path.as_deref()
+            && !same_file(old_path, target)
         {
             let old = old_path.to_owned();
             crate::xlinks::rebase_links_between_paths(&mut wb.links, &old, target);
@@ -3920,6 +3939,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         xlsb_baseline: None,
         biff8_source:None,
         biff8_unmodeled_objects: Vec::new(),
+        biff8_source_file_sharing: None,
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
         biff8_committed_pivots: Vec::new(),
@@ -5177,6 +5197,31 @@ pub fn save_autosave_snapshot_to_target(
     with_autosave_budget(|| save_snapshot_to_target(target, wb))
 }
 
+/// Save an internal recovery or backup snapshot to `path` without rebasing relative external links
+/// and without silently downgrading a `biff8_source` workbook to a lossy `xls_write` rebuild.
+pub fn save_internal_snapshot(path: &Path, wb: &Workbook) -> Result<()> {
+    let target = SaveTarget::for_workbook(wb, path)?;
+    let _ = save_atomic_model_inner(&target, &mut Cow::Borrowed(wb), false, false)?;
+    Ok(())
+}
+
+/// Like `save_autosave_snapshot_to_target`, but returns ownership of `wb` on error (avoiding
+/// speculative `Workbook::clone()` in crash recovery / backup vault fallback paths), skips
+/// relative external-link rebasing, and refuses lossy BIFF8 rebuild so callers cleanly fall back
+/// to OOXML `.xlsx` without dropping edits or unmodeled objects.
+pub fn save_autosave_snapshot_to_target_recoverable(
+    target: &SaveTarget,
+    wb: Workbook,
+) -> std::result::Result<(SaveReceipt, Workbook), (anyhow::Error, Workbook)> {
+    with_autosave_budget(|| {
+        let mut snapshot = Cow::Owned(wb);
+        match save_atomic_model_inner(target, &mut snapshot, false, false) {
+            Ok(receipt) => Ok((receipt, snapshot.into_owned())),
+            Err(err) => Err((err, snapshot.into_owned())),
+        }
+    })
+}
+
 pub(crate) fn save_unsigned_working_copy(
     orig_path: Option<&Path>,
     target: &SaveTarget,
@@ -5199,6 +5244,9 @@ pub(crate) fn save_unsigned_working_copy(
         .into_temp_path();
     if let Some(orig_path) = orig_path
         && !copy.links.is_empty()
+        && copy.biff8_source.is_none()
+        && copy.xlsb_source.is_none()
+        && !same_file(orig_path, path)
     {
         crate::xlinks::rebase_links_between_paths(&mut copy.links, orig_path, path);
     }
@@ -5215,11 +5263,12 @@ pub(crate) fn save_unsigned_working_copy(
             &SaveTarget::for_workbook(&model, &source)?,
             &mut model,
             false,
+            true,
         )?;
         std::fs::copy(source, &pending)?;
         receipt
     } else {
-        save_atomic_model_inner(&SaveTarget::capture(&pending)?, &mut model, false)?
+        save_atomic_model_inner(&SaveTarget::capture(&pending)?, &mut model, false, true)?
     };
     if let Some(source) = receipt.package_revision.as_mut() {
         source.path = path.to_owned();
@@ -5449,13 +5498,14 @@ fn same_vol_async_max_bytes() -> u64 {
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
-    save_atomic_model_inner(target, wb, true)
+    save_atomic_model_inner(target, wb, true, true)
 }
 
 fn save_atomic_model_inner(
     target: &SaveTarget,
     wb: &mut Cow<'_, Workbook>,
     rebase_xlinks: bool,
+    allow_lossy_biff8_rebuild: bool,
 ) -> Result<SaveReceipt> {
     // If the target carries an in-flight async open retain, wait on the background save worker
     // thread now so we obtain the authoritative open-time digest AND guarantee the source file's
@@ -5544,6 +5594,7 @@ fn save_atomic_model_inner(
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
     if rebase_xlinks
+        && !((is_xls && wb.biff8_source.is_some()) || (is_xlsb && wb.xlsb_source.is_some()))
         && let Some(old_path) = wb.path.as_deref()
         && crate::xlinks::needs_rebase_for_paths(&wb.links, old_path, path)
     {
@@ -5560,6 +5611,7 @@ fn save_atomic_model_inner(
     let build_biff_receipt = |digest: [u8; 32], unmodeled: Vec<String>| SaveReceipt {
         biff8_source: Some(digest),
         biff8_unmodeled_objects: unmodeled,
+        biff8_source_file_sharing: wb.file_sharing.clone(),
         biff8_committed_row_ops: wb.biff8_row_ops.clone(),
         biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
         biff8_committed_pivots: wb
@@ -5584,7 +5636,13 @@ fn save_atomic_model_inner(
                 patch_biff_staged_len = Some(staged_len);
                 build_biff_receipt(digest, wb.biff8_unmodeled_objects.clone())
             }
-            Err(_) if !is_orig_biff && !wb.has_vba && !biff8::objects::has_reports(wb) => {
+            Err(err)
+                if allow_lossy_biff8_rebuild
+                    && !is_orig_biff
+                    && !wb.has_vba
+                    && !biff8::objects::has_reports(wb)
+                    && !biff8_stage_err_forbids_rebuild(&err) =>
+            {
                 let _ = std::fs::remove_file(&staged);
                 crate::xls_write::write_atomic_payload(&staged, wb)?;
                 office::simple_biff_receipt(&staged, path, wb)?
@@ -7172,6 +7230,7 @@ fn try_load_ooxml_from_memory(
         biff8_source: None,
         biff8_row_ops: Vec::new(),
         biff8_unmodeled_objects: Vec::new(),
+        biff8_source_file_sharing: None,
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -7710,6 +7769,12 @@ fn collect_biff8_unmodeled_objects(wb: &Workbook, diag: &LoadDiag) -> Vec<String
         "工作表受保护区域",
     ];
     for prob in &diag.problems {
+        if prob.what == "原生部件未完整建模" {
+            if !wb.has_vba && !out.iter().any(|s| s == "未建模原包扩展流或记录") {
+                out.push("未建模原包扩展流或记录".to_owned());
+            }
+            continue;
+        }
         if prob.what != "BIFF8 兼容导入" {
             continue;
         }
@@ -7723,6 +7788,18 @@ fn collect_biff8_unmodeled_objects(wb: &Workbook, diag: &LoadDiag) -> Vec<String
         }
     }
     out
+}
+
+/// Errors from `biff8::stage` that indicate source tampering, missing/unreadable source files,
+/// or security-boundary violations and MUST NOT silently fall back to a lossy `xls_write` rebuild.
+fn biff8_stage_err_forbids_rebuild(err: &anyhow::Error) -> bool {
+    if err.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some()) {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.contains("来源已被其他进程修改")
+        || msg.contains("工作簿含整份文档数字签名")
+        || msg.contains("文件含访问控制或加密")
 }
 
 /// True when `wb` carries a legacy binary BIFF8 VBA project (`/_VBA_PROJECT_CUR`) without an
@@ -7764,11 +7841,27 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
     if biff8::objects::patch_source(wb, target).is_none() {
         return false;
     }
+    if wb.names_dirty
+        || wb.links_removed
+        || !wb.cell_images.is_empty()
+        || !wb.chart_edits.is_empty()
+        || wb.audit.log.is_some()
+        || wb.audit.strip_on_save
+        || wb.audit.has_anomaly()
+        || !wb.pivot_calc_fields.is_empty()
+        || !wb.pivots_removed_parts.is_empty()
+    {
+        return false;
+    }
     let row_ops_active = !wb.biff8_row_ops.is_empty();
+    let has_unmodeled_hlinks = wb
+        .biff8_unmodeled_objects
+        .iter()
+        .any(|s| s == "复杂超链接");
     wb.sheets.iter().all(|sh| {
         !sh.dv_dirty
             && !sh.tables_dirty
-            && !sh.filter_dirty
+            && (!sh.filter_dirty || crate::xls_autofilter::can_write_sheet(sh))
             && !sh.charts_dirty
             && !sh.pictures_dirty
             && !sh.textboxes_dirty
@@ -7778,8 +7871,17 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
             && !sh.tab_color_dirty
             && !sh.protect_dirty
             && !sh.protected_ranges_dirty
-            && !sh.hyperlinks_dirty
+            && (!sh.hyperlinks_dirty
+                || sh.hyperlinks.iter().all(|(&(r, c), h)| {
+                    r <= 65535
+                        && c <= 255
+                        && (has_unmodeled_hlinks
+                            || crate::xls_hyperlink::encode_biff8_pair(r, c, h).is_some())
+                }))
             && !sh.rich_dirty
+            && !sh.page.watermark.is_active()
+            && sh.deleted_charts.is_empty()
+            && sh.spilled.is_empty()
             && (!sh.cf_dirty || row_ops_active)
     })
 }

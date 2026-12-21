@@ -27,7 +27,10 @@ pub(in crate::xlsx) fn patch_source(wb: &Workbook, path: &Path) -> Option<PathBu
             && wb.document_signature_source.is_none()
             && wb.encryption.is_none()
             && wb.source_encryption.is_none()
-            && wb.file_sharing.is_none()
+            && super::meta::same_biff8_file_sharing(
+                &wb.file_sharing,
+                &wb.biff8_source_file_sharing,
+            )
             && wb.audit.log.is_none()
             && !wb.protection_dirty
             && wb.protection.as_ref().is_none_or(|p| {
@@ -504,7 +507,7 @@ pub(super) fn stage(
             })
             .collect::<Result<Vec<_>>>()?;
     let mut projected = if diffs.iter().any(|d| !d.is_empty()) {
-        let (out, proj) = build_phase2(&data, &layout, &base, &original, &diffs, false)?;
+        let (out, proj, _) = build_phase2(&data, &layout, &base, &original, &diffs, false)?;
         data = out.bytes;
         proj
     } else {
@@ -522,7 +525,7 @@ pub(super) fn stage(
     drop(original);
     drop(base);
     let layout = WorkbookLayout::parse(&data)?;
-    let (data, final_layout, expected) = if keep_external {
+    let (mut data, final_layout, expected) = if keep_external {
         (data, layout, None)
     } else {
         pivot_storage::store(&mut cf, data, layout, wb, catalog.as_ref())?
@@ -535,6 +538,7 @@ pub(super) fn stage(
             .eq(wb.sheets.iter().map(|s| &s.name)),
         "保存后的工作表顺序不一致"
     );
+    super::meta::apply_fixed_view_visibility_to_stream(&mut data, &final_layout, None, wb)?;
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     sync_wps_etextdata_xfs_in_cf(&mut cf, &data, old_xfs, final_layout.xf_locked.len())?;
     order.sync_paper(&mut cf, final_layout.xf_locked.len())?;

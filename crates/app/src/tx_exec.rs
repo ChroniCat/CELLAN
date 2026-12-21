@@ -605,13 +605,31 @@ impl SheetApp {
             )
         );
 
+        let delivery = self.local_tx_delivery_state();
+        if !matches!(delivery, TxDeliveryState::RemoteApplied) {
+            let check_label = label.as_deref().unwrap_or("编辑");
+            if let Err(msg) =
+                crate::doc_io::xls_bounds_guard::check_tx_intent_bounds(&self.wb, &intent, check_label)
+            {
+                self.status = msg.clone();
+                self.doc.load.notice = Some(
+                    crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+                );
+                return Err(TxError::WriteBlocked);
+            }
+        }
+        let biff8_struct_reason = if !matches!(delivery, TxDeliveryState::RemoteApplied) {
+            crate::doc_io::xls_bounds_guard::biff8_unsupported_structural_reason(&self.wb, &intent)
+        } else {
+            None
+        };
+
         // Preflight before touching view caches or workbook state so failures are 100% atomic.
         WorkbookTx::preflight(&self.wb, &intent)?;
         if save_view_before {
             self.remember_sheet_view();
         }
 
-        let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, intent, label, focus)?
             .with_delivery(delivery);
         if !commit.is_noop() {
@@ -633,6 +651,21 @@ impl SheetApp {
                 record_empty_structural_revision: is_cell_shift,
             },
         );
+        if outcome.entry_id != 0
+            && let Some(reason) = biff8_struct_reason
+        {
+            self.tasks.arm_format_pause(&self.wb, self.doc_gen);
+            let (status_tail, banner) =
+                crate::doc_io::xls_bounds_guard::biff8_structural_ceiling_notice(
+                    &self.wb,
+                    self.doc_uid,
+                    reason,
+                );
+            if !self.status.contains("原包不支持") {
+                self.status.push_str(&status_tail);
+            }
+            self.doc.load.notice = Some(banner);
+        }
         Ok((outcome.entry_id, outcome.effects))
     }
 
@@ -2670,8 +2703,17 @@ impl SheetApp {
         strip_rich: bool,
     ) -> Result<PreparedEdit, TxError> {
         let sheet = intent.sheet;
-        let tx = TxIntent::CellBatch(intent);
         let existing_sheet = sheet < self.wb.sheets.len();
+        if existing_sheet
+            && let Err(msg) =
+                crate::doc_io::xls_bounds_guard::check_cell_batch(&self.wb, &intent, label)
+        {
+            self.status = msg.clone();
+            self.doc.load.notice =
+                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            return Err(TxError::WriteBlocked);
+        }
+        let tx = TxIntent::CellBatch(intent);
         let guard = if existing_sheet {
             WorkbookTx::preflight(&self.wb, &tx)?;
             CommitGuard::for_live_sheet(self.doc_uid, sheet, &self.wb.sheets[sheet])
@@ -2947,6 +2989,14 @@ impl SheetApp {
         label: &str,
         focus: (usize, u32, u32),
     ) -> Result<ValuesBatchOutcome, TxError> {
+        if let Err(msg) =
+            crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &intent, label)
+        {
+            self.status = msg.clone();
+            self.doc.load.notice =
+                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            return Err(TxError::WriteBlocked);
+        }
         if !self.preflight_paste_access(req, label) {
             return Err(TxError::WriteBlocked);
         }

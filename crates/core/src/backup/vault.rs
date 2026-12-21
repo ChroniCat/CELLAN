@@ -694,18 +694,26 @@ fn preferred_workbook_capture_ext(
     wb: &crate::model::Workbook,
     req_ext: Option<&str>,
 ) -> String {
+    // Only preserve native `.xls` container staging when the workbook carries an active BIFF8
+    // source container (VBA, drawings, WPS/Office streams, etc.). Plain/untitled workbooks
+    // always stage as lossless OOXML `.xlsx`/`.xlsm` so non-OOXML `req.ext` never downgrades
+    // an in-memory workbook into 65536x256 BIFF8.
+    let allow_xls = wb.biff8_source.is_some();
+    let is_supported = |e: &String| {
+        matches!(e.as_str(), "xlsx" | "xlsm") || (allow_xls && e == "xls")
+    };
     req_ext
         .map(sanitize_ext)
-        .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"))
+        .filter(is_supported)
         .or_else(|| {
             wb.path
                 .clone()
                 .or_else(|| wb.base_package.as_ref().and_then(|b| b.ready_path()))
                 .and_then(|p| p.extension().and_then(|e| e.to_str()).map(sanitize_ext))
-                .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"))
+                .filter(is_supported)
         })
         .unwrap_or_else(|| {
-            if wb.biff8_source.is_some() {
+            if allow_xls {
                 "xls".to_owned()
             } else if wb.has_vba && !crate::xlsx::has_biff8_only_vba(wb) {
                 "xlsm".to_owned()
@@ -730,6 +738,7 @@ pub fn prepare_biff8_emergency_ooxml_fallback(
     wb.biff8_source = None;
     wb.biff8_row_ops.clear();
     wb.biff8_unmodeled_objects.clear();
+    wb.biff8_source_file_sharing = None;
     wb.load_incomplete = false;
     let ext = if wb.has_vba { "xlsm" } else { "xlsx" };
     let note = if stripped_biff_vba || had_unmodeled {
@@ -1649,11 +1658,9 @@ impl Vault {
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let mut load_incomplete = wb.load_incomplete;
 
-        let staged = if ext == "xls"
-            && (wb.biff8_source.is_some() || crate::xls_write::lossy_features(wb).is_empty())
-        {
+        let staged = if ext == "xls" && wb.biff8_source.is_some() {
             let candidate = scratch.path().join("backup-stage.xls");
-            match crate::xlsx::save_atomic(&candidate, wb) {
+            match crate::xlsx::save_internal_snapshot(&candidate, wb) {
                 Ok(()) => candidate,
                 Err(_) => {
                     let _ = fs::remove_file(&candidate);
@@ -1663,7 +1670,7 @@ impl Vault {
                     load_incomplete = false;
                     append_fallback_note(&mut note, fb_note);
                     let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
-                    crate::xlsx::save_atomic(&fb_path, &fallback_wb)?;
+                    crate::xlsx::save_internal_snapshot(&fb_path, &fallback_wb)?;
                     fb_path
                 }
             }
@@ -1673,11 +1680,11 @@ impl Vault {
             load_incomplete = false;
             append_fallback_note(&mut note, fb_note);
             let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
-            crate::xlsx::save_atomic(&fb_path, &fallback_wb)?;
+            crate::xlsx::save_internal_snapshot(&fb_path, &fallback_wb)?;
             fb_path
         } else {
             let candidate = scratch.path().join(format!("backup-stage.{ext}"));
-            crate::xlsx::save_atomic(&candidate, wb)?;
+            crate::xlsx::save_internal_snapshot(&candidate, wb)?;
             candidate
         };
 
@@ -1716,33 +1723,42 @@ impl Vault {
         let mut load_incomplete = wb.load_incomplete;
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
 
-        let stage_one = |book: crate::model::Workbook, path: &Path| -> Result<(), VaultError> {
+        let stage_one_recoverable = |book: crate::model::Workbook,
+                                     path: &Path|
+         -> std::result::Result<(), (VaultError, crate::model::Workbook)> {
             if low_cpu {
-                let target = crate::xlsx::SaveTarget::for_workbook(&book, path)?;
-                let (_receipt, _wb) = crate::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+                let target = match crate::xlsx::SaveTarget::for_workbook(&book, path) {
+                    Ok(t) => t,
+                    Err(e) => return Err((e.into(), book)),
+                };
+                match crate::xlsx::save_autosave_snapshot_to_target_recoverable(&target, book) {
+                    Ok((_receipt, _wb)) => Ok(()),
+                    Err((e, wb_back)) => Err((e.into(), wb_back)),
+                }
             } else {
-                crate::xlsx::save_atomic(path, &book)?;
-                drop(book);
+                match crate::xlsx::save_internal_snapshot(path, &book) {
+                    Ok(()) => {
+                        drop(book);
+                        Ok(())
+                    }
+                    Err(e) => Err((e.into(), book)),
+                }
             }
-            Ok(())
         };
 
-        let staged = if ext == "xls"
-            && (wb.biff8_source.is_some() || crate::xls_write::lossy_features(&wb).is_empty())
-        {
+        let staged = if ext == "xls" && wb.biff8_source.is_some() {
             let candidate = scratch.path().join("backup-stage.xls");
-            let fallback_seed = wb.clone();
-            match stage_one(wb, &candidate) {
+            match stage_one_recoverable(wb, &candidate) {
                 Ok(()) => candidate,
-                Err(_) => {
+                Err((_, wb_back)) => {
                     let _ = fs::remove_file(&candidate);
                     let (fallback_wb, fb_ext, fb_note) =
-                        prepare_biff8_emergency_ooxml_fallback(fallback_seed);
+                        prepare_biff8_emergency_ooxml_fallback(wb_back);
                     ext = fb_ext.to_owned();
                     load_incomplete = false;
                     append_fallback_note(&mut note, fb_note);
                     let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
-                    stage_one(fallback_wb, &fb_path)?;
+                    stage_one_recoverable(fallback_wb, &fb_path).map_err(|(e, _)| e)?;
                     fb_path
                 }
             }
@@ -1752,11 +1768,11 @@ impl Vault {
             load_incomplete = false;
             append_fallback_note(&mut note, fb_note);
             let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
-            stage_one(fallback_wb, &fb_path)?;
+            stage_one_recoverable(fallback_wb, &fb_path).map_err(|(e, _)| e)?;
             fb_path
         } else {
             let candidate = scratch.path().join(format!("backup-stage.{ext}"));
-            stage_one(wb, &candidate)?;
+            stage_one_recoverable(wb, &candidate).map_err(|(e, _)| e)?;
             candidate
         };
 

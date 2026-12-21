@@ -1090,6 +1090,14 @@ impl SheetApp {
             sheetcore::cells::Shift::Vertical
         };
         let op = sheetcore::structural::CellShift::new(rect, direction, insert);
+        if let Err(msg) =
+            crate::doc_io::xls_bounds_guard::check_cell_shift_bounds(&self.wb, si, &op)
+        {
+            self.status = msg.clone();
+            self.doc.load.notice =
+                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            return;
+        }
         let intent = TxIntent::from_cell_shift(si, &op);
         if let Err(err) = WorkbookTx::preflight(&self.wb, &intent) {
             self.status = err.message().into();
@@ -1144,6 +1152,19 @@ impl SheetApp {
         if effects.detached_sources {
             self.status
                 .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+        }
+        if self.wb.biff8_source.is_some() {
+            let reason = if insert {
+                "局部插入单元格移位"
+            } else {
+                "局部删除单元格移位"
+            };
+            let (tail, _) = crate::doc_io::xls_bounds_guard::biff8_structural_ceiling_notice(
+                &self.wb,
+                self.doc_uid,
+                reason,
+            );
+            self.status.push_str(&tail);
         }
     }
 

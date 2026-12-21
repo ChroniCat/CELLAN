@@ -1555,6 +1555,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::clear_notice_tag(self, tag);
     }
 
+    fn set_notice(&mut self, banner: NoticeBanner) {
+        SheetApp::set_notice(self, banner);
+    }
+
     fn set_status_level(&mut self, level: app_state::StatusLevel, msg: String) {
         SheetApp::set_status_with_level(self, level, msg);
     }

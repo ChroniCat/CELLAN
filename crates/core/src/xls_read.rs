@@ -2029,7 +2029,12 @@ fn parse_biff_worksheet_slot(
             }
             WINDOW2 if body.len() >= 2 => {
                 windows_seen += 1;
-                frozen = u16le(body, 0).unwrap() & 8 != 0;
+                let flags = u16le(body, 0).unwrap();
+                frozen = flags & 8 != 0;
+                if windows_seen == 1 {
+                    sh.show_gridlines = (flags & 0x0002) != 0;
+                    sh.show_headings = (flags & 0x0004) != 0;
+                }
             }
             SCL if windows_seen == 1 => {
                 if let Some(percent) = crate::xls_layout::scl_percent(body) {

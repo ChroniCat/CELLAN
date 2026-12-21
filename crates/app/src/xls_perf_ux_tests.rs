@@ -2298,3 +2298,427 @@ fn xls_vba_crash_recovery_wal_and_unmodeled_save_as_notice_roundtrip() {
     assert_eq!(dropped_notice.tag, Some("biff8_unmodeled_dropped"));
     assert!(dropped_notice.detail.contains("图形、图表或嵌入对象"));
 }
+
+#[test]
+fn xls_p1_realtime_grid_bounds_guard_blocks_overflow_and_unlocks_after_save_as_xlsx() {
+    use sheetcore::structural::Structural;
+    use sheetcore::tx::{
+        CellBatchIntent, CellWrite, PasteCellWrite, PasteRichWrite, SheetPasteIntent, TxError,
+    };
+
+    let env = TestEnv::new("xls-p1-bounds-guard");
+    let xls_path = env.path("bounds_guard.xls");
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(1.0),
+            formula: None,
+        },
+    );
+    seed.mark_recalc_synced();
+    sheetcore::xls_write::write(&xls_path, &seed).unwrap();
+
+    let mut app = new_test_app("甲");
+    open_path_until_ready(&mut app, xls_path.clone());
+
+    // 1) Typing at IW1 (col 256) or A65537 (row 65536) is blocked immediately on begin_edit.
+    app.sel = (0, 256);
+    app.sel_end = (0, 256);
+    app.begin_edit(Some("overflow-col".into()));
+    assert!(app.editing.is_none(), "begin_edit past col IV on .xls must be blocked");
+    assert!(!app.wb.dirty);
+    assert_eq!(
+        app.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("xls_bounds_limit")
+    );
+    assert!(app.status.contains("IW1") && app.status.contains("另存为"));
+
+    app.doc.load.notice = None;
+    app.sel = (65_536, 0);
+    app.sel_end = (65_536, 0);
+    app.begin_edit(Some("overflow-row".into()));
+    assert!(app.editing.is_none(), "begin_edit past row 65536 on .xls must be blocked");
+    assert_eq!(
+        app.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("xls_bounds_limit")
+    );
+
+    // 2) Batch write & compound paste crossing IV65536 fail atomically with zero partial write.
+    let bad_batch = CellBatchIntent::new(
+        0,
+        vec![
+            CellWrite::cell(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(2.0),
+                    formula: None,
+                },
+            ),
+            CellWrite::cell(
+                65_536,
+                0,
+                Cell {
+                    value: Value::Number(3.0),
+                    formula: None,
+                },
+            ),
+        ],
+    );
+    assert_eq!(
+        app.execute_cell_batch_edit(bad_batch, "粘贴", (0, 1, 0)).unwrap_err(),
+        TxError::WriteBlocked
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 0),
+        Value::Empty,
+        "atomic preflight must prevent partial writes before overflow row"
+    );
+
+    let mut bad_paste = SheetPasteIntent::new(0);
+    bad_paste.writes.push(PasteCellWrite {
+        row: 0,
+        col: 256,
+        cell: Some(Cell {
+            value: Value::Text("wide".into()),
+            formula: None,
+        }),
+        dynamic: None,
+        style: None,
+        rich: PasteRichWrite::Clear,
+    });
+    let paste_req = crate::tx_exec::AccessRequirements::for_sheet(0);
+    assert_eq!(
+        app.execute_sheet_paste_edit(bad_paste, &paste_req, "粘贴", (0, 0, 256))
+            .unwrap_err(),
+        TxError::WriteBlocked
+    );
+
+    // 3) Benign blank clear at out-of-range coord (e.g. Ctrl+A clear) is permitted, and writing
+    //    at exact boundary IV65536 (65535, 255) succeeds; then InsertRows / InsertCols that would
+    //    push IV65536 past ceiling is blocked before mutating!
+    let clear_noop = CellBatchIntent::new(0, vec![CellWrite::cell(70_000, 300, Cell::default())]);
+    assert!(app.execute_cell_batch_edit(clear_noop, "清除内容", (0, 0, 0)).is_ok());
+
+    edit_cell_text(&mut app, 65_535, 255, "boundary_ok");
+    assert_eq!(
+        app.wb.sheet(0).value(65_535, 255),
+        Value::Text("boundary_ok".into())
+    );
+
+    app.structural(Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(
+        app.wb.sheet(0).value(65_535, 255),
+        Value::Text("boundary_ok".into()),
+        "InsertRows pushing row 65536 past .xls limit must be blocked"
+    );
+    app.structural(Structural::InsertCols { at: 0, n: 1 });
+    assert_eq!(
+        app.wb.sheet(0).value(65_535, 255),
+        Value::Text("boundary_ok".into()),
+        "InsertCols pushing col IV past .xls limit must be blocked"
+    );
+
+    // 4) Once saved as .xlsx, the .xls ceiling banner clears and cells beyond IV65536 unlock!
+    let xlsx_path = env.path("bounds_unlocked.xlsx");
+    env.sc("SC_SAVE_AS", xlsx_path.to_str().unwrap());
+    app.save(true);
+    wait_for_saves_idle(&mut app);
+    assert_eq!(app.wb.path.as_deref(), Some(xlsx_path.as_path()));
+    assert!(
+        app.doc
+            .load
+            .notice
+            .as_ref()
+            .is_none_or(|n| n.tag != Some("xls_bounds_limit"))
+    );
+
+    edit_cell_text(&mut app, 65_536, 256, "xlsx_extended");
+    assert_eq!(
+        app.wb.sheet(0).value(65_536, 256),
+        Value::Text("xlsx_extended".into())
+    );
+}
+
+#[test]
+fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors() {
+    use sheetcore::model::SheetVisibility;
+    use sheetcore::structural::Structural;
+    use sheetcore::tx::{SheetTabIntent, TxIntent};
+    use std::io::Write;
+
+    let env = TestEnv::new("xls-p1-struct-notice");
+    let xls_path = env.path("vendor_biff8.xls");
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(10.0),
+            formula: None,
+        },
+    );
+    seed.sheets.push(sheetcore::model::Sheet::new("HiddenCandidate"));
+    seed.mark_recalc_synced();
+    sheetcore::xls_write::write(&xls_path, &seed).unwrap();
+    {
+        let mut cf = cfb::open_rw(&xls_path).unwrap();
+        cf.create_storage("/VendorObjects").unwrap();
+        cf.create_stream("/VendorObjects/attachment")
+            .unwrap()
+            .write_all(b"VENDOR_OPAQUE")
+            .unwrap();
+        cf.flush().unwrap();
+    }
+
+    let mut app = new_test_app("甲");
+    open_path_until_ready(&mut app, xls_path.clone());
+    assert!(app.wb.biff8_source.is_some());
+
+    // 1) Hiding a worksheet on `biff8_source` `.xls` now saves cleanly in place!
+    app.execute_local_tx(
+        TxIntent::from_sheet_tab(SheetTabIntent::Visibility {
+            index: 1,
+            visibility: SheetVisibility::Hidden,
+        }),
+        Some("隐藏工作表".into()),
+        (0, 0, 0),
+    )
+    .unwrap();
+    app.save(false);
+    wait_for_saves_idle(&mut app);
+    assert!(!app.wb.dirty, "sheet visibility must save cleanly in place on biff8_source");
+    assert!(app.tasks.autosave_paused_for_format.is_none());
+    assert_eq!(
+        sheetcore::xlsx::load(&xls_path).unwrap().sheets[1].visibility(),
+        SheetVisibility::Hidden
+    );
+
+    // 2) InsertCols on `biff8_source` `.xls` succeeds in memory, immediately arms
+    //    `autosave_paused_for_format`, and posts the actionable `biff8_struct_ceiling` banner.
+    app.structural(Structural::InsertCols { at: 0, n: 1 });
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0));
+    assert!(
+        app.tasks.autosave_paused_for_format.is_some(),
+        "InsertCols on biff8_source .xls must arm autosave_paused_for_format immediately"
+    );
+    assert!(
+        app.status.contains("插入列") && app.status.contains("暂停自动保存"),
+        "unexpected status: {}",
+        app.status
+    );
+    let banner = app
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("InsertCols on biff8_source .xls must post immediate structural ceiling notice");
+    assert_eq!(banner.tag, Some("biff8_struct_ceiling"));
+    assert!(banner.detail.contains("另存为 .xlsx"));
+
+    // 3) Verify itemized `format_save_error_detail` fallback attribution for filter/CF/hyperlinks/names.
+    let mut probe_wb = app.wb.clone();
+    probe_wb.sheets[0].filter_dirty = true;
+    probe_wb.sheets[0].hyperlinks_dirty = true;
+    probe_wb.names_dirty = true;
+    let formatted = doc_io::save::format_save_error_detail(
+        &probe_wb,
+        "原包写回只接受常量、公式与样式更改".into(),
+    );
+    assert!(
+        formatted.contains("自动筛选")
+            && formatted.contains("超链接")
+            && formatted.contains("定义名称"),
+        "got: {formatted}"
+    );
+}
+
+#[test]
+fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_guard() {
+    use sheetcore::hyperlinks::Hyperlink;
+    use sheetcore::sort_filter::Filter;
+    use sheetcore::structural::Structural;
+    use sheetcore::tx::{
+        CellBatchIntent, CellWrite, PasteCellWrite, PasteRichWrite, SheetPasteIntent, TxError,
+    };
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    let env = TestEnv::new("xls-biff8-af-hlink-e2e");
+    let xls_path = env.path("vba_af_hlink.xls");
+    let real_xls = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/real_excel.xls");
+    std::fs::copy(&real_xls, &xls_path).unwrap();
+    {
+        let mut cf = cfb::open_rw(&xls_path).unwrap();
+        cf.create_storage("/_VBA_PROJECT_CUR").unwrap();
+        cf.create_storage("/_VBA_PROJECT_CUR/VBA").unwrap();
+        cf.create_stream("/_VBA_PROJECT_CUR/VBA/dir")
+            .unwrap()
+            .write_all(b"VBA_E2E_STREAM")
+            .unwrap();
+        cf.flush().unwrap();
+    }
+
+    // Part A: `load_incomplete` + `biff8_source` must STILL enforce .xls grid bounds and post
+    // the `xls_bounds_limit` banner on structural rejection; VBA .xls must not show a contradictory
+    // Yes/No "rebuild without macros" dialog when saving to `.xls`.
+    let mut app_guard = new_test_app("甲");
+    open_path_until_ready(&mut app_guard, xls_path.clone());
+    assert!(app_guard.wb.biff8_source.is_some());
+    assert!(app_guard.wb.has_vba);
+    app_guard.wb.load_incomplete = true;
+    assert!(
+        doc_io::xls_bounds_guard::enforces_xls_grid_bounds(&app_guard.wb),
+        "biff8_source .xls must still enforce 65536x256 bounds even when load_incomplete is set"
+    );
+
+    let oob = CellBatchIntent::new(
+        0,
+        vec![CellWrite::cell(
+            65_536,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        )],
+    );
+    assert_eq!(
+        app_guard
+            .execute_cell_batch_edit(oob, "越界写入", (0, 65_536, 0))
+            .unwrap_err(),
+        TxError::WriteBlocked
+    );
+
+    edit_cell_text(&mut app_guard, 65_535, 255, "boundary_vba");
+    app_guard.doc.load.notice = None;
+    app_guard.structural(Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(
+        app_guard.wb.sheet(0).value(65_535, 255),
+        Value::Text("boundary_vba".into())
+    );
+    let notice = app_guard
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("structural bounds rejection must set xls_bounds_limit banner");
+    assert_eq!(notice.tag, Some("xls_bounds_limit"));
+
+    let mut vba_probe = app_guard.wb.clone();
+    vba_probe.names_dirty = true;
+    assert!(
+        doc_io::save::biff8_unmodeled_loss_prompt(&vba_probe, &env.path("copy.xls")).is_none(),
+        "VBA .xls cannot rebuild as macro-free .xls, so no contradictory Yes/No prompt may appear"
+    );
+    assert!(
+        doc_io::save::biff8_unmodeled_loss_prompt(&vba_probe, &env.path("copy.xlsx")).is_some(),
+        "exporting VBA .xls to .xlsx must still warn about unmodeled objects"
+    );
+
+    // Part B: App E2E in-place save & reopen of AutoFilter + Hyperlink (with Chinese tooltip) on
+    // a VBA `biff8_source` `.xls`.
+    let mut app = new_test_app("甲");
+    open_path_until_ready(&mut app, xls_path.clone());
+    assert!(app.wb.biff8_source.is_some());
+    assert!(app.wb.has_vba);
+
+    for (r, (dept, label)) in [
+        ("Dept", "Link"),
+        ("Finance", "Budget"),
+        ("HR", "People"),
+        ("Finance", "Audit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        edit_cell_text(&mut app, r as u32, 0, dept);
+        edit_cell_text(&mut app, r as u32, 1, label);
+    }
+
+    let mut filter = Filter::new(0, 0, 3, 1);
+    let mut allow_dept = HashSet::new();
+    allow_dept.insert("Finance".to_string());
+    filter.allows.insert(0, allow_dept);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.filter = Some(filter);
+        sh.filter_dirty = true;
+    }
+    app.recalc_filter_hidden_on(0);
+    assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+    assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+    assert!(!app.wb.sheet(0).hidden_rows.contains(&3));
+
+    let mut paste = SheetPasteIntent::new(0);
+    paste.writes.push(PasteCellWrite {
+        row: 1,
+        col: 1,
+        cell: Some(Cell {
+            value: Value::Text("Budget 2026".into()),
+            formula: None,
+        }),
+        dynamic: None,
+        style: None,
+        rich: PasteRichWrite::Clear,
+    });
+    paste.hyperlinks.push((
+        (1, 1),
+        Some(Hyperlink {
+            target: "https://cellan.local/finance/budget".into(),
+            external: true,
+            tooltip: "查看财务预算表".into(),
+            ..Default::default()
+        }),
+    ));
+    let paste_req = crate::tx_exec::AccessRequirements::for_sheet(0);
+    app.execute_sheet_paste_edit(paste, &paste_req, "设置超链接", (0, 1, 1))
+        .unwrap();
+    assert!(app.wb.sheet(0).hyperlinks_dirty);
+
+    app.save(false);
+    wait_for_saves_idle(&mut app);
+    assert!(
+        !app.wb.dirty,
+        "in-place BIFF8 save with AutoFilter + Hyperlink must succeed; status={}",
+        app.status
+    );
+    assert!(!app.wb.sheets[0].filter_dirty);
+    assert!(!app.wb.sheets[0].hyperlinks_dirty);
+    assert!(app.tasks.autosave_paused_for_format.is_none());
+
+    let reopened = sheetcore::xlsx::load(&xls_path).unwrap();
+    assert!(reopened.has_vba, "VBA storage must survive in-place save");
+    let rsh = &reopened.sheets[0];
+    assert_eq!(rsh.value(1, 1), Value::Text("Budget 2026".into()));
+    let rf = rsh.filter.as_ref().expect("reopened AutoFilter");
+    assert_eq!(rf.range, (0, 0, 3, 1));
+    assert!(
+        rf.allows.get(&0).is_some_and(|s| s.contains("Finance"))
+            || rf.criteria.get(&0).is_some(),
+        "expected Finance criterion after roundtrip, got: {rf:?}"
+    );
+    assert!(rsh.hidden_rows.contains(&2), "row 2 (HR) must remain hidden");
+    assert!(!rsh.hidden_rows.contains(&1));
+    assert!(!rsh.hidden_rows.contains(&3));
+
+    let rh = rsh
+        .hyperlinks
+        .get(&(1, 1))
+        .expect("reopened hyperlink at B2");
+    assert_eq!(rh.target, "https://cellan.local/finance/budget");
+    assert!(rh.external);
+    assert_eq!(rh.tooltip, "查看财务预算表");
+
+    let mut cf = cfb::open(&xls_path).unwrap();
+    let mut vba_bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut cf.open_stream("/_VBA_PROJECT_CUR/VBA/dir").unwrap(),
+        &mut vba_bytes,
+    )
+    .unwrap();
+    assert_eq!(vba_bytes, b"VBA_E2E_STREAM");
+}

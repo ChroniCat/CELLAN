@@ -1031,16 +1031,27 @@ fn handle_cmd(
                         && !current_book.has_vba
                         && !current_book.has_biff8_unmodeled_objects()
                         && current_book.document_signature_source.is_none()
+                        && current_book.encryption.is_none()
+                        && current_book.source_encryption.is_none()
+                        && current_book.protection.is_none()
+                        && current_book.audit.log.is_none()
                         && current_book
                             .file_sharing
                             .as_ref()
                             .is_none_or(|f| !f.requires_password())
                         && !loaded.has_vba
+                        && loaded.document_signature_source.is_none()
                         && loaded.encryption.is_none()
                         && loaded.source_encryption.is_none()
-                        && sheetcore::xls_write::compatibility_warnings(&loaded)
+                        && loaded.file_sharing.is_none()
+                        && loaded.audit.log.is_none()
+                        && loaded.sheets.len() <= 255
+                        && !loaded
+                            .sheets
                             .iter()
-                            .all(|w| w.contains("1904 日期体系"));
+                            .any(|s| !s.dynamic_formula_declarations().is_empty())
+                        && !sheetcore::xls_write::has_modern_protection_for_xls(&loaded)
+                        && sheetcore::xls_write::native_lossy_features(&loaded).is_empty();
                     if can_losslessly_convert_to_xls {
                         sheetcore::xlsx::save_atomic(&dest, &loaded).map_err(|e| {
                             LoadSnapError::Other(format!(

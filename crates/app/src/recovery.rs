@@ -454,21 +454,20 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
         if book.document_signature_source.is_some() {
             let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
             let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
-            sheetcore::xlsx::save_atomic(&draft, book)?;
+            sheetcore::xlsx::save_internal_snapshot(&draft, book)?;
             if let Err(error) = replace_file_atomic(&draft, &snap) {
                 let _ = std::fs::remove_file(draft);
                 return Err(error.into());
             }
         } else {
-            sheetcore::xlsx::save_atomic(&snap, book)?;
+            sheetcore::xlsx::save_internal_snapshot(&snap, book)?;
         }
         Ok(())
     };
     let try_xls_safe = entry.ext == "xls"
         && (wb.biff8_source.is_some()
-            || sheetcore::xls_write::compatibility_warnings(wb)
-                .iter()
-                .all(|w| w.contains("1904 日期体系")));
+            || (sheetcore::xls_write::native_lossy_features(wb).is_empty()
+                && !sheetcore::xls_write::has_modern_protection_for_xls(wb)));
     if try_xls_safe {
         if write_for(&entry, wb).is_err() {
             let (fb_wb, fb_ext, _) =
@@ -484,9 +483,10 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     } else {
         write_for(&entry, wb)?;
     }
-    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
+    publish_metadata(&entry)?;
     let _ = std::fs::remove_file(entry.wal_path());
-    publish_metadata(&entry)
+    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
+    Ok(())
 }
 
 /// 后台自动恢复线程专用增量写盘入口：
@@ -573,51 +573,67 @@ fn write_recovery_checkpoint_owned(
     let cacheable = wb.encryption.is_none()
         && wb.source_encryption.is_none()
         && wb.document_signature_source.is_none();
-    let write_base_owned = |e: &RecoveryEntry, book: Workbook| -> anyhow::Result<Workbook> {
+    let write_base_recoverable = |e: &RecoveryEntry,
+                                  book: Workbook|
+     -> std::result::Result<Workbook, (anyhow::Error, Workbook)> {
         let target_snap = e.snapshot_path();
         if book.document_signature_source.is_some() {
-            let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
+            let nonce = match getrandom::u64() {
+                Ok(n) => n,
+                Err(err) => return Err((anyhow::anyhow!("{err}"), book)),
+            };
             let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
-            let target = sheetcore::xlsx::SaveTarget::for_workbook(&book, &draft)?;
+            let target = match sheetcore::xlsx::SaveTarget::for_workbook(&book, &draft) {
+                Ok(t) => t,
+                Err(err) => return Err((err, book)),
+            };
             let (_receipt, saved_wb) =
-                sheetcore::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+                sheetcore::xlsx::save_autosave_snapshot_to_target_recoverable(&target, book)?;
             if let Err(error) = replace_file_atomic(&draft, &target_snap) {
                 let _ = std::fs::remove_file(draft);
-                return Err(error.into());
+                return Err((error.into(), saved_wb));
             }
             Ok(saved_wb)
         } else {
-            let target = sheetcore::xlsx::SaveTarget::for_workbook(&book, &target_snap)?;
+            let target = match sheetcore::xlsx::SaveTarget::for_workbook(&book, &target_snap) {
+                Ok(t) => t,
+                Err(err) => return Err((err, book)),
+            };
             let (_receipt, saved_wb) =
-                sheetcore::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+                sheetcore::xlsx::save_autosave_snapshot_to_target_recoverable(&target, book)?;
             Ok(saved_wb)
         }
     };
+    let write_fallback_aligned = |e: &mut RecoveryEntry, book: Workbook| -> anyhow::Result<Workbook> {
+        let orig_has_vba = book.has_vba;
+        let orig_load_incomplete = book.load_incomplete;
+        let orig_biff8_row_ops = book.biff8_row_ops.clone();
+        let (fb_wb, fb_ext, _) =
+            sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(book);
+        e.ext = fb_ext.into();
+        let mut saved_wb = write_base_recoverable(e, fb_wb).map_err(|(err, _)| err)?;
+        // Align baseline markers with the live workbook so subsequent cell/style ticks
+        // take the incremental WAL fast path onto `<token>.xlsx` instead of rewriting full
+        // snapshots every tick.
+        saved_wb.has_vba = orig_has_vba;
+        saved_wb.load_incomplete = orig_load_incomplete;
+        saved_wb.biff8_row_ops = orig_biff8_row_ops;
+        Ok(saved_wb)
+    };
     let try_xls_safe = entry.ext == "xls"
         && (wb.biff8_source.is_some()
-            || sheetcore::xls_write::compatibility_warnings(&wb)
-                .iter()
-                .all(|w| w.contains("1904 日期体系")));
+            || (sheetcore::xls_write::native_lossy_features(&wb).is_empty()
+                && !sheetcore::xls_write::has_modern_protection_for_xls(&wb)));
     let returned_wb = if try_xls_safe {
-        let fallback_seed = wb.clone();
-        match write_base_owned(&entry, wb) {
+        match write_base_recoverable(&entry, wb) {
             Ok(saved_wb) => saved_wb,
-            Err(_) => {
-                let (fb_wb, fb_ext, _) =
-                    sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(fallback_seed);
-                entry.ext = fb_ext.into();
-                write_base_owned(&entry, fb_wb)?
-            }
+            Err((_, wb_back)) => write_fallback_aligned(&mut entry, wb_back)?,
         }
     } else if entry.ext == "xls" || sheetcore::xlsx::has_biff8_only_vba(&wb) {
-        let (fb_wb, fb_ext, _) =
-            sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(wb);
-        entry.ext = fb_ext.into();
-        write_base_owned(&entry, fb_wb)?
+        write_fallback_aligned(&mut entry, wb)?
     } else {
-        write_base_owned(&entry, wb)?
+        write_base_recoverable(&entry, wb).map_err(|(err, _)| err)?
     };
-    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
     let snap = entry.snapshot_path();
     #[cfg(test)]
     RECOVERY_FULL_SNAPSHOT_WRITES.fetch_add(1, Ordering::Relaxed);
@@ -629,19 +645,12 @@ fn write_recovery_checkpoint_owned(
     };
 
     // Crash-atomic compaction ordering:
-    // - If new base bytes happen to match the old base hash (e.g. reverted edits), publish the
-    //   bumped `wal_epoch` in `.meta` BEFORE deleting `.wal` so a crash in between ignores the
-    //   stale `.wal` via epoch mismatch.
-    // - When base hashes differ (normal case), the old `.wal` is already invalidated by
-    //   `base_sha256` mismatch the instant `snap` is atomically replaced; remove `.wal` and
-    //   publish updated `.meta`.
-    if old_base_sha256.is_some() && old_base_sha256 == new_base_sha256 {
-        publish_metadata_with_epoch(&entry, next_epoch)?;
-        let _ = std::fs::remove_file(&wal);
-    } else {
-        let _ = std::fs::remove_file(&wal);
-        publish_metadata_with_epoch(&entry, next_epoch)?;
-    }
+    // Publish the updated `.meta` (new `ext` + strictly bumped `wal_epoch`) BEFORE removing
+    // stale `.wal` or previous-extension snapshot files so a crash at any point either recovers
+    // the full prior snapshot+WAL or the full new snapshot (never a dangling `.meta`).
+    publish_metadata_with_epoch(&entry, next_epoch)?;
+    let _ = std::fs::remove_file(&wal);
+    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
 
     if cacheable && let Some(base_sha256) = new_base_sha256 {
         *seq_counter = seq_counter.wrapping_add(1);
@@ -1778,5 +1787,92 @@ mod tests {
             "retire(None) fallback must delete the draft synchronously"
         );
         retire(None, 61_003);
+    }
+
+    #[test]
+    fn biff8_fallback_to_xlsx_uses_wal_fast_path_and_replays_cleanly() {
+        let _env = TestEnv::new("recovery-biff8-fallback-wal");
+        let dir = crate::test_env::scratch("recovery-biff8-fallback-wal-src");
+        let src_xls = dir.join("macro_like.xls");
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        sheetcore::xls_write::write(&src_xls, &seed).unwrap();
+        let mut wb = sheetcore::xlsx::load(&src_xls).unwrap();
+        // Simulate a BIFF8 macro workbook with an unpatchable tab_color edit that forces `.xlsx` fallback.
+        wb.has_vba = true;
+        wb.load_incomplete = true;
+        wb.sheets[0].tab_color = Some([0xAA, 0xBB, 0xCC]);
+        wb.sheets[0].tab_color_dirty = true;
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("fallback-base".into()),
+                formula: None,
+            },
+        );
+
+        let entry = build_entry(61_055, "macro_like.xls", Some(&src_xls), false);
+        let mut journals = HashMap::new();
+        let mut seq = 0u64;
+
+        let full_before = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        let wal_before = RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed);
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq).unwrap();
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before + 1
+        );
+        let state = journals.get(&entry.token).expect("journal state cached");
+        assert_eq!(state.ext, "xlsx", "fallback must record ext=xlsx");
+        assert!(recovery_dir().join(format!("{}.xlsx", entry.token)).is_file());
+        assert!(!recovery_dir().join(format!("{}.xls", entry.token)).exists());
+
+        // Tick 2: pure cell edit on the live VBA workbook must hit the WAL fast path onto `<token>.xlsx`!
+        wb.sheet_mut(0).set(
+            2,
+            0,
+            Cell {
+                value: Value::Number(999.5),
+                formula: None,
+            },
+        );
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq).unwrap();
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before + 1,
+            "post-fallback cell edit must NOT rewrite a full snapshot"
+        );
+        assert_eq!(
+            RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed),
+            wal_before + 1,
+            "post-fallback cell edit must append an incremental WAL frame"
+        );
+
+        // Verify crash replay loads `<token>.xlsx` + replays `<token>.wal` cleanly.
+        let meta_entry = RecoveryEntry::decode_meta(
+            &std::fs::read_to_string(entry.meta_path()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_entry.ext, "xlsx");
+        let LoadRecoveryOutcome::Ready(replayed) =
+            load_recovery_workbook(&meta_entry, None).unwrap()
+        else {
+            panic!("expected replayable fallback recovery workbook");
+        };
+        assert_eq!(
+            replayed.sheet(0).value(1, 0),
+            Value::Text("fallback-base".into())
+        );
+        assert_eq!(replayed.sheet(0).value(2, 0), Value::Number(999.5));
+        assert_eq!(replayed.sheets[0].tab_color, Some([0xAA, 0xBB, 0xCC]));
+        remove_entry(&meta_entry);
     }
 }

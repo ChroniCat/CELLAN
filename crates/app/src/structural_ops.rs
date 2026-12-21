@@ -429,6 +429,7 @@ pub(crate) trait StructuralOpsHost {
     fn remap_canvas_sheet(&mut self, new_idx: Option<usize>);
     fn clear_internal_clip(&mut self);
     fn clear_notice_tag(&mut self, tag: &str);
+    fn set_notice(&mut self, _banner: crate::NoticeBanner) {}
     fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String);
 
     fn pivot_at_sel(&self) -> Option<usize>;
@@ -1348,14 +1349,28 @@ pub(crate) fn structural(host: &mut impl StructuralOpsHost, op: Structural) {
         *host.ctx_mut().status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
         return;
     }
-    {
+    let bounds_reject = {
         let ctx = host.ctx_mut();
-        if let Err(err) =
-            sheetcore::tx::WorkbookTx::preflight(ctx.wb, &TxIntent::from_structural(idx, &op))
-        {
-            *ctx.status = err.message().into();
-            return;
+        match crate::doc_io::xls_bounds_guard::check_structural_bounds(ctx.wb, idx, &op) {
+            Err(msg) => Some((ctx.doc_uid, msg)),
+            Ok(()) => {
+                if let Err(err) =
+                    sheetcore::tx::WorkbookTx::preflight(ctx.wb, &TxIntent::from_structural(idx, &op))
+                {
+                    *ctx.status = err.message().into();
+                    return;
+                }
+                None
+            }
         }
+    };
+    if let Some((doc_uid, msg)) = bounds_reject {
+        host.set_notice(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(
+            doc_uid,
+            msg.clone(),
+        ));
+        *host.ctx_mut().status = msg;
+        return;
     }
     if let Some((holder, r, c)) = host.structural_lease_conflict(idx, &op) {
         *host.ctx_mut().status = format!(
@@ -1452,6 +1467,21 @@ pub(crate) fn apply_local_structural(
     if removed_pivots > 0 {
         ctx.status
             .push_str(&format!("；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"));
+    }
+    if ctx.net.is_none()
+        && ctx.wb.biff8_source.is_some()
+        && matches!(op, Structural::InsertCols { .. } | Structural::DeleteCols { .. })
+    {
+        let reason = match op {
+            Structural::InsertCols { .. } => "插入列",
+            _ => "删除列",
+        };
+        let (tail, _) = crate::doc_io::xls_bounds_guard::biff8_structural_ceiling_notice(
+            ctx.wb,
+            ctx.doc_uid,
+            reason,
+        );
+        ctx.status.push_str(&tail);
     }
     if effects.detached_sources {
         ctx.status

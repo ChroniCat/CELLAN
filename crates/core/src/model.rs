@@ -5992,6 +5992,9 @@ pub struct Workbook {
     /// that are not reconstructed in the in-memory `Workbook` model (e.g. charts, drawings,
     /// standalone chart/macro sheets, legacy binary VBA project, or native BIFF8 pivots).
     pub biff8_unmodeled_objects: Vec<String>,
+    /// Baseline `FILESHARING (0x005B)` policy loaded with `biff8_source` (or committed on the last
+    /// BIFF8 save) so `patch_source` can verify write-reservation parity in O(1) without disk I/O.
+    pub biff8_source_file_sharing: Option<crate::file_sharing::FileSharing>,
     /// Digest of the signed file the user actually opened (ciphertext for protected files).
     pub document_signature_source: Option<[u8;32]>,
     pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
@@ -6134,6 +6137,7 @@ impl Workbook {
             biff8_source: None,
             biff8_row_ops: Vec::new(),
             biff8_unmodeled_objects: Vec::new(),
+            biff8_source_file_sharing: None,
             document_signature_source: None,
             office_source:None,
             protection: None,

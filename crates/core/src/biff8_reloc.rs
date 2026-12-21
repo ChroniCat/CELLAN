@@ -303,6 +303,8 @@ pub(crate) struct WorkbookLayout {
     pub(crate) first_name_start: Option<usize>,
     /// Byte offset immediately after the last `NAME` (`0x0018`) + trailing `CONTINUE`s.
     pub(crate) last_name_end: Option<usize>,
+    /// Byte spans of every `NAME` (`0x0018`) record (including trailing `CONTINUE`s) in Globals order.
+    pub(crate) name_records: Vec<Range<usize>>,
     /// All `BOUNDSHEET` names in original file order (the index space of `EXTERNSHEET` and `NAME.itab`).
     pub(crate) bof_sheet_names: Vec<String>,
     /// Worksheet (`dt == 0`) name -> 0-based `BOUNDSHEET` index.
@@ -347,6 +349,7 @@ impl WorkbookLayout {
         let mut externsheet_range: Option<Range<usize>> = None;
         let mut first_name_start: Option<usize> = None;
         let mut last_name_end: Option<usize> = None;
+        let mut name_records: Vec<Range<usize>> = Vec::new();
         let mut bof_sheet_names: Vec<String> = Vec::new();
         let mut ws_bof_idx_by_name: HashMap<String, usize> = HashMap::new();
         let mut raw_sheets: Vec<(usize, usize, u8, String)> = Vec::new();
@@ -382,8 +385,8 @@ impl WorkbookLayout {
                 0x0012 | 0x0013 | 0x0019 | 0x01AF | 0x01BC if word(b, 0)? != 0 => {
                     bail!("工作簿已受保护")
                 }
-                0x005B if b.len() < 6 || word(b, 0)? != 0 || word(b, 2)? != 0 => {
-                    bail!("文件设置了修改权限")
+                0x005B if b.len() < 6 => {
+                    bail!("FILESHARING 记录截断")
                 }
                 FONT => {
                     font_count_phys += 1;
@@ -443,6 +446,7 @@ impl WorkbookLayout {
                     }
                     first_name_start.get_or_insert(rec_start);
                     last_name_end = Some(tail);
+                    name_records.push(rec_start..tail);
                     p = tail;
                 }
                 BOUNDSHEET => {
@@ -578,6 +582,7 @@ impl WorkbookLayout {
             externsheet_range,
             first_name_start,
             last_name_end,
+            name_records,
             bof_sheet_names,
             ws_bof_idx_by_name,
             substreams,
@@ -1751,7 +1756,10 @@ pub(crate) struct GlobalsAppend {
     pub(crate) new_supbooks: Vec<Vec<u8>>,
     /// Full `EXTERNSHEET (0x0017)` XTI list (existing + appended) when any new XTI was added.
     pub(crate) updated_extern_sheets: Option<Vec<crate::xls_formula::DecodedExternSheet>>,
-    /// New `NAME (0x0018)` record bodies (e.g. `_xlfn.*` stubs) appended after the last `NAME`.
+    /// In-place `NAME (0x0018)` record replacements (`Some(body)`) or deletions (`None`)
+    /// keyed by exact original Globals byte span (`WorkbookLayout::name_records[k]`).
+    pub(crate) patched_names: Vec<(Range<usize>, Option<Vec<u8>>)>,
+    /// New `NAME (0x0018)` record bodies (e.g. `_xlfn.*` stubs or `_FilterDatabase`) appended after the last `NAME`.
     pub(crate) new_names: Vec<Vec<u8>>,
 }
 
@@ -1763,6 +1771,7 @@ impl GlobalsAppend {
             && self.new_xfs.is_empty()
             && self.new_supbooks.is_empty()
             && self.updated_extern_sheets.is_none()
+            && self.patched_names.is_empty()
             && self.new_names.is_empty()
     }
 }
@@ -2350,6 +2359,18 @@ impl WorkbookLayout {
                 old_range,
                 priority: 50,
                 kind: SpliceKind::Bytes(es_bytes),
+            });
+        }
+
+        for (old_range, body_opt) in &globals_append.patched_names {
+            let mut buf = Vec::new();
+            if let Some(body) = body_opt {
+                append_record(&mut buf, NAME_REC, body)?;
+            }
+            splices.push(GlobalsSplice {
+                old_range: old_range.clone(),
+                priority: 55,
+                kind: SpliceKind::Bytes(buf),
             });
         }
 
@@ -3560,8 +3581,125 @@ pub(crate) struct FormulaGlobalsAppender {
     orig_extern_count: usize,
     all_extern_sheets: Vec<crate::xls_formula::DecodedExternSheet>,
     all_names: Vec<crate::xls_formula::DecodedName>,
+    orig_name_spans: Vec<Range<usize>>,
+    orig_name_bodies: Vec<Vec<u8>>,
+    patched_names: HashMap<usize, Option<Vec<u8>>>,
     new_supbooks: Vec<Vec<u8>>,
     new_names: Vec<Vec<u8>>,
+}
+
+fn rgce_references_ptg_name_above(rgce: &[u8], min_1based_excl: u16) -> Result<bool> {
+    let mut pos = 0usize;
+    while pos < rgce.len() {
+        let len = ptg_token_len(&rgce[pos..])?;
+        let ptg = rgce[pos];
+        if matches!(ptg, 0x23 | 0x43 | 0x63) {
+            let idx = word(rgce, pos + 1)?;
+            if idx > min_1based_excl {
+                return Ok(true);
+            }
+        }
+        pos += len;
+    }
+    Ok(false)
+}
+
+fn stream_may_reference_ptg_name_above(
+    data: &[u8],
+    layout: &WorkbookLayout,
+    orig_name_bodies: &[Vec<u8>],
+    deleted_indices: &HashSet<usize>,
+    min_1based_excl: u16,
+) -> Result<bool> {
+    for (idx, body) in orig_name_bodies.iter().enumerate() {
+        if deleted_indices.contains(&idx) || body.len() < 15 {
+            continue;
+        }
+        let cch = usize::from(body[3]);
+        let cce = usize::from(word(body, 4)?);
+        if cce == 0 {
+            continue;
+        }
+        let wide = (body[14] & 1) != 0;
+        let rgce_start = 15 + cch * if wide { 2 } else { 1 };
+        let Some(rgce) = body.get(rgce_start..rgce_start + cce) else {
+            return Ok(true);
+        };
+        if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+            return Ok(true);
+        }
+    }
+    for sub in &layout.substreams {
+        if sub.dt != 0 {
+            return Ok(true);
+        }
+        let mut p = sub.range.start;
+        let mut depth = 0usize;
+        while p < sub.range.end {
+            let (_, id, br) = next_record(data, &mut p)?;
+            let body = &data[br];
+            if id == BOF {
+                depth += 1;
+                if depth > 1 {
+                    // Nested chart/object substream may hold AI formula references.
+                    return Ok(true);
+                }
+                continue;
+            }
+            if id == EOF {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+                continue;
+            }
+            match id {
+                // FORMULA (0x0006): cce at 20..22, rgce at 22..22+cce
+                0x0006 => {
+                    if body.len() < 22 {
+                        return Ok(true);
+                    }
+                    let cce = usize::from(word(body, 20)?);
+                    let Some(rgce) = body.get(22..22 + cce) else {
+                        return Ok(true);
+                    };
+                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                        return Ok(true);
+                    }
+                }
+                // SHRFMLA (0x04BC): cce at 8..10, rgce at 10..10+cce
+                0x04BC => {
+                    if body.len() < 10 {
+                        return Ok(true);
+                    }
+                    let cce = usize::from(word(body, 8)?);
+                    let Some(rgce) = body.get(10..10 + cce) else {
+                        return Ok(true);
+                    };
+                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                        return Ok(true);
+                    }
+                }
+                // ARRAY (0x0221): cce at 12..14, rgce at 14..14+cce
+                0x0221 => {
+                    if body.len() < 14 {
+                        return Ok(true);
+                    }
+                    let cce = usize::from(word(body, 12)?);
+                    let Some(rgce) = body.get(14..14 + cce) else {
+                        return Ok(true);
+                    };
+                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                        return Ok(true);
+                    }
+                }
+                // CF / CF12 / DV formulas could reference a NAME by 1-based index; be conservative.
+                0x01B1 | 0x087A | 0x01BE => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[allow(dead_code)]
@@ -3574,10 +3712,12 @@ impl FormulaGlobalsAppender {
         let mut supbooks: Vec<DecodedSupBook> = Vec::new();
         let mut all_extern_sheets: Vec<DecodedExternSheet> = Vec::new();
         let mut all_names: Vec<DecodedName> = Vec::new();
+        let mut orig_name_spans: Vec<Range<usize>> = Vec::new();
+        let mut orig_name_bodies: Vec<Vec<u8>> = Vec::new();
 
         let mut p = 0usize;
         while p < layout.globals_eof_pos {
-            let (_, id, body_range) = next_record(data, &mut p)?;
+            let (rec_start, id, body_range) = next_record(data, &mut p)?;
             let body = &data[body_range];
             match id {
                 SUPBOOK => {
@@ -3614,14 +3754,15 @@ impl FormulaGlobalsAppender {
                             .extend_from_slice(&data[cr]);
                     }
                     p = tail;
-                    let dn = parse_name_record(owned.as_deref().unwrap_or(body)).unwrap_or(
-                        DecodedName {
-                            name: String::new(),
-                            is_builtin: false,
-                            scope_sheet: 0,
-                        },
-                    );
+                    let full_body = owned.unwrap_or_else(|| body.to_vec());
+                    let dn = parse_name_record(&full_body).unwrap_or(DecodedName {
+                        name: String::new(),
+                        is_builtin: false,
+                        scope_sheet: 0,
+                    });
                     all_names.push(dn);
+                    orig_name_spans.push(rec_start..tail);
+                    orig_name_bodies.push(full_body);
                 }
                 _ => {}
             }
@@ -3645,9 +3786,227 @@ impl FormulaGlobalsAppender {
             orig_extern_count,
             all_extern_sheets,
             all_names,
+            orig_name_spans,
+            orig_name_bodies,
+            patched_names: HashMap::new(),
             new_supbooks: Vec::new(),
             new_names: Vec::new(),
         })
+    }
+
+    /// Ensure the workbook has a self-workbook `SUPBOOK (0x0401)` and an `EXTERNSHEET (0x0017)`
+    /// XTI entry targeting `(bof_idx, bof_idx)`, returning its 0-based `ixti`.
+    pub(crate) fn ensure_self_sheet_xti(&mut self, bof_idx: usize) -> Result<u16> {
+        use crate::xls_formula::{DecodedExternSheet, DecodedSupBook};
+        let sheet_i16 = i16::try_from(bof_idx).context("工作表序号超出 i16")?;
+        let self_sup = match self.self_supbook_idx {
+            Some(idx) => idx,
+            None => {
+                let idx = u16::try_from(self.supbooks.len()).context("SUPBOOK 数量超出 u16")?;
+                let ctab =
+                    u16::try_from(self.bof_sheet_names.len()).context("工作表数量超出 u16")?;
+                let mut body = Vec::with_capacity(4);
+                body.extend_from_slice(&ctab.to_le_bytes());
+                body.extend_from_slice(&0x0401u16.to_le_bytes());
+                self.supbooks.push(DecodedSupBook::SelfBook);
+                self.new_supbooks.push(body);
+                self.self_supbook_idx = Some(idx);
+                idx
+            }
+        };
+        if let Some(pos) = self.all_extern_sheets.iter().position(|x| {
+            x.supbook == self_sup && x.first_sheet == sheet_i16 && x.last_sheet == sheet_i16
+        }) {
+            return u16::try_from(pos).context("EXTERNSHEET 索引超出 u16");
+        }
+        let pos = self.all_extern_sheets.len();
+        ensure!(
+            pos < usize::from(u16::MAX),
+            "EXTERNSHEET 表项超出 BIFF8 u16 上限"
+        );
+        self.all_extern_sheets.push(DecodedExternSheet {
+            supbook: self_sup,
+            first_sheet: sheet_i16,
+            last_sheet: sheet_i16,
+        });
+        Ok(pos as u16)
+    }
+
+    /// Stage Globals `_FilterDatabase` (`NAME 0x0018`, `code = 0x0D`) removals and in-place
+    /// updates BEFORE compiling modified worksheet formulas.
+    ///
+    /// - Existing modeled `_FilterDatabase` records for `Some(range)` are replaced in-place
+    ///   (zero `PtgName` index shift anywhere in the workbook).
+    /// - Existing modeled `_FilterDatabase` records for `None` are validated for `PtgName`
+    ///   index stability and spliced out (popping trailing slots from `all_names` so any
+    ///   subsequent `_xlfn.*` appends receive exact post-deletion 1-based indices).
+    /// - Brand-new `(bof_idx, range)` additions (for sheets without an existing `_FilterDatabase`)
+    ///   are returned so the caller can append them AFTER `compile_formula` via
+    ///   [`Self::append_new_filter_database`].
+    pub(crate) fn stage_filter_database_edits_before_formulas(
+        &mut self,
+        data: &[u8],
+        layout: &WorkbookLayout,
+        updates: &[(usize, Option<(u32, u32, u32, u32)>)],
+    ) -> Result<Vec<(usize, (u32, u32, u32, u32))>> {
+        use crate::xls_autofilter::is_modeled_filter_database_name;
+        use crate::xls_print_names::{
+            BIFF8_MAX_COL, BIFF8_MAX_ROW, BUILTIN_FILTER_DATABASE, BuiltinNameKind,
+            encode_area3d_ptg, encode_builtin_name_body, inspect_builtin_name_kind,
+        };
+
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut pending_adds: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
+        let mut planned_removals: Vec<usize> = Vec::new();
+        let mut planned_replacements: Vec<(usize, usize, (u32, u32, u32, u32))> = Vec::new();
+
+        for &(bof_idx, range_opt) in updates {
+            let want_itab = u16::try_from(bof_idx + 1).context("工作表序号超出 u16")?;
+            let matches: Vec<usize> = self
+                .orig_name_bodies
+                .iter()
+                .enumerate()
+                .filter_map(|(k, body)| match inspect_builtin_name_kind(body) {
+                    Some((BuiltinNameKind::FilterDatabase, itab, _)) if itab == want_itab => {
+                        Some(k)
+                    }
+                    _ => None,
+                })
+                .collect();
+            ensure!(
+                matches.len() <= 1,
+                "工作簿包含重复的 _FilterDatabase 定义，无法安全原包改写自动筛选，请另存为 .xlsx"
+            );
+            if let Some(&k) = matches.first() {
+                ensure!(
+                    is_modeled_filter_database_name(&self.orig_name_bodies[k]),
+                    "工作簿包含未建模的 _FilterDatabase 定义，无法安全原包改写自动筛选，请另存为 .xlsx"
+                );
+                match range_opt {
+                    Some(range) => {
+                        let (r1, c1, r2, c2) = range;
+                        ensure!(
+                            r1 <= r2 && c1 <= c2 && r2 <= BIFF8_MAX_ROW && c2 <= BIFF8_MAX_COL,
+                            "自动筛选区域超出 BIFF8 65536 行 / 256 列上限，请另存为 .xlsx"
+                        );
+                        planned_replacements.push((k, bof_idx, range));
+                    }
+                    None => {
+                        planned_removals.push(k);
+                    }
+                }
+            } else if let Some(range) = range_opt {
+                let (r1, c1, r2, c2) = range;
+                ensure!(
+                    r1 <= r2 && c1 <= c2 && r2 <= BIFF8_MAX_ROW && c2 <= BIFF8_MAX_COL,
+                    "自动筛选区域超出 BIFF8 65536 行 / 256 列上限，请另存为 .xlsx"
+                );
+                pending_adds.push((bof_idx, range));
+            }
+        }
+
+        // Validate NAME index stability before committing any deletions.
+        if !planned_removals.is_empty() {
+            let del_set: HashSet<usize> = planned_removals.iter().copied().collect();
+            let min_del = *planned_removals.iter().min().unwrap();
+            let surviving_after: Vec<usize> = ((min_del + 1)..self.orig_name_bodies.len())
+                .filter(|j| !del_set.contains(j))
+                .collect();
+            if !surviving_after.is_empty() {
+                // Only allow deleting a non-trailing `_FilterDatabase` when EVERY surviving
+                // NAME after it is a built-in (`_FilterDatabase`/`Print_Area`/`Print_Titles`)
+                // AND zero PtgName tokens in the workbook reference any index > min_del + 1.
+                for &j in &surviving_after {
+                    ensure!(
+                        inspect_builtin_name_kind(&self.orig_name_bodies[j]).is_some(),
+                        "工作簿在自动筛选名称之后包含其他定义名称，移除该自动筛选会偏移公式名称索引，请另存为 .xlsx"
+                    );
+                }
+                ensure!(
+                    !stream_may_reference_ptg_name_above(
+                        data,
+                        layout,
+                        &self.orig_name_bodies,
+                        &del_set,
+                        (min_del + 1) as u16,
+                    )?,
+                    "工作簿在自动筛选名称之后存在可能被公式引用的名称，移除该自动筛选会偏移索引，请另存为 .xlsx"
+                );
+            }
+
+            // Apply removals and shrink `self.all_names` in exact post-deletion order so any
+            // subsequent `compile_formula` `_xlfn.*` stubs receive valid 1-based NAME indices.
+            for &k in &planned_removals {
+                self.patched_names.insert(k, None);
+            }
+            let mut compacted = Vec::with_capacity(self.all_names.len() - del_set.len());
+            for (idx, dn) in self.all_names.iter().enumerate() {
+                if !del_set.contains(&idx) {
+                    compacted.push(dn.clone());
+                }
+            }
+            self.all_names = compacted;
+        }
+
+        // Commit in-place `_FilterDatabase` replacements.
+        for (k, bof_idx, (r1, c1, r2, c2)) in planned_replacements {
+            let ixti = self.ensure_self_sheet_xti(bof_idx)?;
+            let rgce = encode_area3d_ptg(ixti, r1 as u16, r2 as u16, c1 as u16, c2 as u16);
+            let body = encode_builtin_name_body(
+                0x0021,
+                (bof_idx + 1) as u16,
+                BUILTIN_FILTER_DATABASE,
+                &rgce,
+            );
+            self.patched_names.insert(k, Some(body));
+        }
+
+        Ok(pending_adds)
+    }
+
+    /// Append a brand-new `_FilterDatabase` (`NAME 0x0018`, `code = 0x0D`) at the end of Globals
+    /// `NAME` records (called AFTER `compile_formula` so formula `PtgName` indices are never shifted).
+    pub(crate) fn append_new_filter_database(
+        &mut self,
+        bof_idx: usize,
+        range: (u32, u32, u32, u32),
+    ) -> Result<()> {
+        use crate::xls_formula::DecodedName;
+        use crate::xls_print_names::{
+            BIFF8_MAX_COL, BIFF8_MAX_ROW, BUILTIN_FILTER_DATABASE, encode_area3d_ptg,
+            encode_builtin_name_body,
+        };
+        let (r1, c1, r2, c2) = range;
+        ensure!(
+            r1 <= r2 && c1 <= c2 && r2 <= BIFF8_MAX_ROW && c2 <= BIFF8_MAX_COL,
+            "自动筛选区域超出 BIFF8 65536 行 / 256 列上限，请另存为 .xlsx"
+        );
+        ensure!(
+            self.all_names.len() < usize::from(u16::MAX),
+            "NAME 数量超出 BIFF8 u16 上限"
+        );
+        let ixti = self.ensure_self_sheet_xti(bof_idx)?;
+        let rgce = encode_area3d_ptg(ixti, r1 as u16, r2 as u16, c1 as u16, c2 as u16);
+        let body = encode_builtin_name_body(
+            0x0021,
+            (bof_idx + 1) as u16,
+            BUILTIN_FILTER_DATABASE,
+            &rgce,
+        );
+        self.all_names.push(DecodedName {
+            name: "_FilterDatabase".into(),
+            is_builtin: true,
+            scope_sheet: (bof_idx + 1) as u16,
+        });
+        self.new_names.push(body);
+        Ok(())
+    }
+
+    pub(crate) fn has_name_mutations(&self) -> bool {
+        !self.patched_names.is_empty() || !self.new_names.is_empty()
     }
 
     /// Compile `formula` (with or without leading `=`) for worksheet at `BOUNDSHEET` index
@@ -3891,6 +4250,14 @@ impl FormulaGlobalsAppender {
             .extend(self.new_supbooks.iter().cloned());
         if self.all_extern_sheets.len() > self.orig_extern_count {
             append.updated_extern_sheets = Some(self.all_extern_sheets.clone());
+        }
+        let mut patched: Vec<(usize, &Option<Vec<u8>>)> =
+            self.patched_names.iter().map(|(&k, v)| (k, v)).collect();
+        patched.sort_unstable_by_key(|&(k, _)| k);
+        for (k, body_opt) in patched {
+            append
+                .patched_names
+                .push((self.orig_name_spans[k].clone(), body_opt.clone()));
         }
         append.new_names.extend(self.new_names.iter().cloned());
     }

@@ -1026,6 +1026,7 @@ struct ColFormulaTemplate {
 fn sheet_stream(
     sheet: &Sheet,
     sheet_index: usize,
+    is_active_sheet: bool,
     all_sheets: &[String],
     externs: &mut crate::xls_formula::Externs,
     names: &mut crate::xls_formula::NameSpace,
@@ -1096,6 +1097,7 @@ fn sheet_stream(
         return sheet_stream_with_xf(
             sheet,
             sheet_index,
+            is_active_sheet,
             all_sheets,
             Some((externs, names)),
             books,
@@ -1122,6 +1124,7 @@ fn sheet_stream(
     sheet_stream_with_xf(
         sheet,
         sheet_index,
+        is_active_sheet,
         all_sheets,
         Some((externs, names)),
         books,
@@ -1157,18 +1160,33 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
 pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc_manual: bool) -> Result<Vec<u8>> {
     let mut out = sheet_header(sheet, calc_manual, 512, true);
     rec(&mut out, DIMENSIONS, &[0; 14]);
-    write_window2(&mut out, false, false);
+    write_window2(&mut out, false, false, sheet.show_gridlines, sheet.show_headings);
     for (&(r, c), link) in sheet.hyperlinks.iter() {
-        let body = crate::xls_hyperlink::encode(r, c, link)
+        let (body, tip_opt) = crate::xls_hyperlink::encode_biff8_pair(r, c, link)
             .context("新增工作表的超链接无法写入 .xls，请另存为 .xlsx")?;
         rec(&mut out, 0x01b8, &body);
+        if let Some(tip) = tip_opt {
+            rec(&mut out, 0x0800, &tip);
+        }
     }
     rec(&mut out, EOF, &[]);
     Ok(out)
 }
 
-fn write_window2(out: &mut Vec<u8>, selected: bool, frozen: bool) {
-    let mut flags = 0x00b6u16;
+fn write_window2(
+    out: &mut Vec<u8>,
+    selected: bool,
+    frozen: bool,
+    show_gridlines: bool,
+    show_headings: bool,
+) {
+    let mut flags = 0x00b0u16;
+    if show_gridlines {
+        flags |= 0x0002;
+    }
+    if show_headings {
+        flags |= 0x0004;
+    }
     if frozen {
         flags |= 0x0108;
     }
@@ -1320,6 +1338,7 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
 fn sheet_stream_with_xf(
     sheet: &Sheet,
     sheet_index: usize,
+    is_active_sheet: bool,
     all_sheets: &[String],
     mut formula_env: Option<(&mut crate::xls_formula::Externs, &mut crate::xls_formula::NameSpace)>,
     books: &[crate::xls_formula::BookSheets],
@@ -2018,7 +2037,13 @@ fn sheet_stream_with_xf(
 
     let freeze = sheet.freeze.filter(|&(r, c)| r != 0 || c != 0);
     let zoom = sheet.zoom_scale.clamp(10, 400);
-    write_window2(&mut out, sheet_index == 0, freeze.is_some());
+    write_window2(
+        &mut out,
+        is_active_sheet && !sheet.is_hidden(),
+        freeze.is_some(),
+        sheet.show_gridlines,
+        sheet.show_headings,
+    );
     if zoom != 100 {
         let record = begin_rec(&mut out, crate::xls_layout::SCL);
         push_u16(&mut out, zoom);
@@ -2302,6 +2327,31 @@ pub(crate) fn legacy_encryption_upgrade(wb:&Workbook)->Option<&'static str> {
         Some(crate::crypto::biff::PasswordMode::Xor | crate::crypto::biff::PasswordMode::Standard))
         .then_some("保存此富对象 XLS 时，本机 Excel 可将旧密码算法升级为 128 位 RC4，打开密码保持有效。")
 }
+/// Pure-Rust list of workbook features that `xls_write` cannot represent losslessly in BIFF8
+/// (never consults Office COM availability, suitable for background recovery/vault/restore gates).
+pub fn native_lossy_features(wb: &Workbook) -> Vec<String> {
+    lossy_features(wb)
+}
+
+/// True when `wb` carries modern SHA-512 workbook/sheet/file-sharing protection or
+/// unencodable protected ranges that `xls_write` rejects for legacy BIFF8 `.xls`.
+pub fn has_modern_protection_for_xls(wb: &Workbook) -> bool {
+    wb.protection
+        .as_ref()
+        .is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
+        || wb.file_sharing.as_ref().is_some_and(|p| {
+            !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty()
+        })
+        || wb.sheets.iter().any(|s| {
+            s.protected_ranges
+                .iter()
+                .any(|pr| crate::xls_layout::encode_range_protection(pr).is_none())
+                || s.protection
+                    .as_ref()
+                    .is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
+        })
+}
+
 pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
     let mut warns = if crate::xlsx::will_use_native_xls(wb) {
         let mut warnings = Vec::new();
@@ -2351,16 +2401,7 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
 
 fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
-    if wb.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
-        || wb.file_sharing.as_ref().is_some_and(|p| !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty())
-        || wb.sheets.iter().any(|s| {
-            s.protected_ranges
-                .iter()
-                .any(|pr| crate::xls_layout::encode_range_protection(pr).is_none())
-                || s.protection
-                    .as_ref()
-                    .is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
-        }) {
+    if has_modern_protection_for_xls(wb) {
         bail!("旧版 XLS 无法保留此工作簿的现代密码或允许编辑的区域，请另存为 XLSX");
     }
     if wb.has_vba {
@@ -2490,6 +2531,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let mut cache: Vec<u16> = vec![u16::MAX; 64];
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let first_visible_sheet = wb.sheets.iter().position(|s| !s.is_hidden()).unwrap_or(0);
     let mut externs = crate::xls_formula::Externs::default();
 
     // 外部簿的表清单：跨簿引用要靠它写 SUPBOOK 和表号
@@ -2608,6 +2650,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let res = sheet_stream_with_xf(
                 sh,
                 si,
+                si == first_visible_sheet,
                 sheet_names_ref,
                 None,
                 books_ref,
@@ -2645,6 +2688,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let stream = sheet_stream(
                 s,
                 i,
+                i == first_visible_sheet,
                 &sheet_names,
                 &mut externs,
                 &mut names,
@@ -2673,6 +2717,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let stream = sheet_stream(
                 s,
                 i,
+                i == first_visible_sheet,
                 &sheet_names,
                 &mut externs,
                 &mut names,
@@ -2710,6 +2755,11 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         let len=usize::from(u16::from_le_bytes([prefix[globals+2],prefix[globals+3]]));
         if typ == 0x000e && len == 2 {
             prefix[globals+4..globals+6].copy_from_slice(&w16(u16::from(!wb.precision_as_displayed)));
+        }
+        if typ == 0x003d && len >= 16 && first_visible_sheet != 0 {
+            let tab = first_visible_sheet as u16;
+            prefix[globals + 4 + 10..globals + 4 + 12].copy_from_slice(&w16(tab));
+            prefix[globals + 4 + 12..globals + 4 + 14].copy_from_slice(&w16(tab));
         }
         if typ==0x0042 && let Some(f)=&wb.file_sharing {
             let mut body=w16(f.read_only_recommended as u16).to_vec();
@@ -3611,6 +3661,7 @@ mod tests {
         let par_bytes = sheet_stream_with_xf(
             &wb.sheets[0],
             0,
+            true,
             &sheet_names,
             None,
             &books,
@@ -3629,6 +3680,7 @@ mod tests {
         let seq_bytes = sheet_stream(
             &wb.sheets[0],
             0,
+            true,
             &sheet_names,
             &mut externs,
             &mut names,
@@ -3648,6 +3700,7 @@ mod tests {
         let forced_seq_bytes = sheet_stream_with_xf(
             &wb.sheets[0],
             0,
+            true,
             &sheet_names,
             Some((&mut externs, &mut names)),
             &books,

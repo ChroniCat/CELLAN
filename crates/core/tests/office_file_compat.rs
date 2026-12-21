@@ -296,9 +296,18 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
     assert!(xlsx::save_atomic(&path, &wb_formula).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
 
-    wb.sheet_mut(0).name = "RenamedSheet".into();
-    assert!(xlsx::save_atomic(&path, &wb).is_err());
+    // Unmodeled sheet metadata edits (such as tab_color on a biff8_source workbook) MUST still
+    // reject and NEVER fall back to lossy full-file overwrite, whereas native worksheet renaming
+    // (implemented in biff8_sheet_order) saves cleanly in place while preserving opaque objects.
+    let mut wb_unmodeled = wb.clone();
+    wb_unmodeled.sheet_mut(0).tab_color = Some([0x12, 0x34, 0x56]);
+    wb_unmodeled.sheet_mut(0).tab_color_dirty = true;
+    assert!(xlsx::save_atomic(&path, &wb_unmodeled).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
+
+    wb.sheet_mut(0).name = "RenamedSheet".into();
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert_eq!(xlsx::load(&path).unwrap().sheet(0).name, "RenamedSheet");
 }
 #[test]
 fn native_xlsb_updates_existing_inputs_and_preserves_unknown_parts() {

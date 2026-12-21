@@ -22,6 +22,7 @@
 
 use crate::formula::ErrKind;
 use crate::model::Value;
+use crate::xls_autofilter::{AUTOFILTER, AUTOFILTER12, AUTOFILTERINFO, FILTERMODE};
 use crate::xls_layout::{
     BOTTOMMARGIN, FOOTER, HCENTER, HEADER, HEADERFOOTER, HORIZONTALPAGEBREAKS, LEFTMARGIN,
     PRINTGRIDLINES, PRINTHEADERS, RIGHTMARGIN, SETUP, TOPMARGIN, VCENTER, VERTICALPAGEBREAKS,
@@ -45,6 +46,11 @@ const COLINFO: u16 = 0x007D;
 const SCL: u16 = 0x00A0;
 const MERGEDCELLS: u16 = 0x00E5;
 const TXO: u16 = 0x01B6;
+const HLINK: u16 = 0x01B8;
+const DVAL: u16 = 0x01B2;
+const HLINKTOOLTIP: u16 = 0x0800;
+const SHEETEXT: u16 = 0x0862;
+const FEATHEADR: u16 = 0x0867;
 const WINDOW2: u16 = 0x023E;
 const ROW: u16 = 0x0208;
 const DBCELL: u16 = 0x00D7;
@@ -191,6 +197,24 @@ impl PageSetupPatch {
     }
 }
 
+/// Cell-granular BIFF8 worksheet hyperlink patch (`HLINK 0x01B8` + `HLINKTOOLTIP 0x0800`).
+///
+/// Untouched `(row, col)` hyperlinks keep their original raw BIFF8 bytes verbatim (preserving
+/// FileMoniker, UNC, displayName, targetFrameName, GUID, FILETIME, and existing tooltips).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HyperlinkPatch {
+    /// Cell coordinates whose existing `HLINK` and `HLINKTOOLTIP` records must be removed.
+    pub(crate) removed: HashSet<(u32, u32)>,
+    /// Cell coordinates whose `HLINK` (+ optional `HLINKTOOLTIP`) must be inserted or replaced.
+    pub(crate) upserts: BTreeMap<(u32, u32), (Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl HyperlinkPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.upserts.is_empty()
+    }
+}
+
 /// Full Phase 2 incremental worksheet patch descriptor.
 #[derive(Clone, Debug)]
 pub(crate) struct WorksheetPatch {
@@ -207,6 +231,11 @@ pub(crate) struct WorksheetPatch {
     pub(crate) page: Option<PageSetupPatch>,
     /// Existing cell note text updates `(row, col) -> new_text` (patches `TXO` + `CONTINUE` only).
     pub(crate) note_texts: HashMap<(u32, u32), String>,
+    /// `Some(None)` removes AutoFilter (`FILTERMODE`/`AUTOFILTERINFO`/`AUTOFILTER`);
+    /// `Some(Some(recs))` replaces AutoFilter records with the encoded `(tag, body)` list.
+    pub(crate) autofilter: Option<Option<Vec<(u16, Vec<u8>)>>>,
+    /// Cell-granular `HLINK (0x01B8)` + `HLINKTOOLTIP (0x0800)` additions, edits, and deletions.
+    pub(crate) hyperlinks: Option<HyperlinkPatch>,
     /// Default cell XF for newly inserted cells without an explicit/row/col style.
     pub(crate) default_cell_xf: u16,
 }
@@ -222,6 +251,8 @@ impl Default for WorksheetPatch {
             zoom_scale: None,
             page: None,
             note_texts: HashMap::new(),
+            autofilter: None,
+            hyperlinks: None,
             default_cell_xf: DEFAULT_CELL_XF,
         }
     }
@@ -237,6 +268,8 @@ impl WorksheetPatch {
             && self.zoom_scale.is_none()
             && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
+            && self.autofilter.is_none()
+            && self.hyperlinks.as_ref().is_none_or(HyperlinkPatch::is_empty)
     }
 }
 
@@ -2144,6 +2177,9 @@ fn rewrite_worksheet_patch_inner(
     let mut col_default_xfs = [None::<u16>; 256];
     let mut sheet_protected = false;
     let mut orig_dbcell_count = 0usize;
+    let mut saw_autofilter12 = false;
+    let mut saw_unmodeled_af = false;
+    let mut af_record_indices: Vec<usize> = Vec::new();
 
     let mut ct_first_idx: Option<usize> = None;
     let mut ct_last_idx: Option<usize> = None;
@@ -2228,6 +2264,17 @@ fn rewrite_worksheet_patch_inner(
                 }
                 prev_allows_ct_continue = false;
             }
+            AUTOFILTER12 => {
+                saw_autofilter12 = true;
+                prev_allows_ct_continue = false;
+            }
+            FILTERMODE | AUTOFILTERINFO | AUTOFILTER => {
+                af_record_indices.push(idx);
+                if !crate::xls_autofilter::is_modeled_filter_record(*id, body) {
+                    saw_unmodeled_af = true;
+                }
+                prev_allows_ct_continue = false;
+            }
             ROW | DBCELL | BLANK | MULBLANK | RK | MULRK | NUMBER | LABELSST | LABEL | RSTRING
             | BOOLERR | FORMULA | STRING | SHRFMLA | ARRAY_REC | TABLE_REC => {
                 if *id == DBCELL {
@@ -2251,19 +2298,30 @@ fn rewrite_worksheet_patch_inner(
         }
     }
 
-    // Protected-sheet guards for layout / formatting / merge / page setup / note mutations.
+    // Protected-sheet guards for layout / formatting / merge / page setup / note / filter / hyperlink mutations.
     if sheet_protected {
         ensure!(
             row_layout_by_row.is_empty()
                 && patch.cols.is_empty()
                 && patch.merges.is_none()
                 && patch.page.as_ref().is_none_or(PageSetupPatch::is_empty)
-                && patch.note_texts.is_empty(),
-            "工作表已受保护，无法修改行列版式、合并单元格、页面设置或批注"
+                && patch.note_texts.is_empty()
+                && patch.autofilter.is_none()
+                && patch.hyperlinks.as_ref().is_none_or(HyperlinkPatch::is_empty),
+            "工作表已受保护，无法修改行列版式、合并单元格、页面设置、自动筛选、超链接或批注"
         );
         ensure!(
             patch.cells.values().all(|cp| cp.ixfe.is_none()),
             "工作表已受保护，无法修改单元格样式"
+        );
+    }
+
+    // Fail closed if the caller modifies AutoFilter on a sheet containing unmodeled
+    // Excel 2007+ extended AutoFilter (`AUTOFILTER12 0x087E`) or malformed AutoFilter records.
+    if patch.autofilter.is_some() {
+        ensure!(
+            !saw_autofilter12 && !saw_unmodeled_af,
+            "工作表包含扩展自动筛选（AUTOFILTER12）或未建模筛选记录，原包写回不支持修改该筛选，请另存为 .xlsx"
         );
     }
 
@@ -3276,18 +3334,24 @@ fn rewrite_worksheet_patch_inner(
         updated_bounds = Some((rw_mic, rw_mac, col_mic, col_mac));
     }
 
-    // 8. Scan epilogue (`ct_end..`) for MERGEDCELLS, primary WINDOW2/SCL/PANE/SELECTION, and NOTE/OBJ/TXO.
+    // 8. Scan epilogue (`ct_end..`) for MERGEDCELLS, primary WINDOW2/SCL/PANE/SELECTION, HLINK/HLINKTOOLTIP, and NOTE/OBJ/TXO.
     let mut first_merge_idx: Option<usize> = None;
+    let mut last_merge_idx: Option<usize> = None;
     let mut primary_w2_idx: Option<usize> = None;
     let mut primary_scl_idx: Option<usize> = None;
     let mut primary_pane_idx: Option<usize> = None;
     let mut primary_sel_indices: Vec<usize> = Vec::new();
     let mut first_protect_or_eof_idx: Option<usize> = None;
+    let mut first_post_hlink_idx: Option<usize> = None;
+    let mut last_hlink_idx: Option<usize> = None;
+    let mut hlink_skips: HashSet<usize> = HashSet::new();
     let mut in_primary_view = false;
 
     let mut note_id_by_cell: HashMap<(u32, u32), u16> = HashMap::new();
     let mut txo_by_obj_id: HashMap<u16, (usize, usize, u16)> = HashMap::new();
     let mut last_comment_obj: Option<u16> = None;
+
+    let hlink_patch = patch.hyperlinks.as_ref().filter(|hp| !hp.is_empty());
 
     let mut ei = ct_end;
     while ei < top_items.len() {
@@ -3300,6 +3364,7 @@ fn rewrite_worksheet_patch_inner(
         match id {
             MERGEDCELLS => {
                 first_merge_idx.get_or_insert(ei);
+                last_merge_idx = Some(ei);
                 ei += 1;
             }
             WINDOW2 => {
@@ -3323,8 +3388,37 @@ fn rewrite_worksheet_patch_inner(
                 primary_sel_indices.push(ei);
                 ei += 1;
             }
+            HLINK => {
+                last_hlink_idx = Some(ei);
+                if let Some(hp) = hlink_patch
+                    && body.len() >= 8
+                {
+                    let key = (u32::from(u16le(body, 0)?), u32::from(u16le(body, 4)?));
+                    if hp.removed.contains(&key) || hp.upserts.contains_key(&key) {
+                        hlink_skips.insert(ei);
+                    }
+                }
+                ei += 1;
+            }
+            HLINKTOOLTIP => {
+                if body.len() >= 10 && u16le(body, 0)? == HLINKTOOLTIP {
+                    last_hlink_idx = Some(ei);
+                    if let Some(hp) = hlink_patch {
+                        let key = (u32::from(u16le(body, 2)?), u32::from(u16le(body, 6)?));
+                        if hp.removed.contains(&key) || hp.upserts.contains_key(&key) {
+                            hlink_skips.insert(ei);
+                        }
+                    }
+                }
+                ei += 1;
+            }
+            DVAL | SHEETEXT | FEATHEADR => {
+                first_post_hlink_idx.get_or_insert(ei);
+                ei += 1;
+            }
             PROTECT | PASSWORD | EOF => {
                 first_protect_or_eof_idx.get_or_insert(ei);
+                first_post_hlink_idx.get_or_insert(ei);
                 ei += 1;
             }
             NOTE if body.len() >= 8 => {
@@ -3482,9 +3576,81 @@ fn rewrite_worksheet_patch_inner(
         _ => None,
     };
 
+    // AutoFilter header plan (`FILTERMODE`, `AUTOFILTERINFO`, `AUTOFILTER`).
+    let af_skips: HashSet<usize> = if patch.autofilter.is_some() {
+        af_record_indices.iter().copied().collect()
+    } else {
+        HashSet::new()
+    };
+    let first_af_header_idx: Option<usize> = if patch.autofilter.is_some() {
+        af_record_indices.iter().copied().find(|&i| i < ct_start)
+    } else {
+        None
+    };
+    let rebuilt_af_bytes: Vec<u8> = match &patch.autofilter {
+        Some(Some(recs)) => {
+            let mut buf = Vec::new();
+            for (tag, body) in recs {
+                push_rec(&mut buf, *tag, body)?;
+            }
+            buf
+        }
+        _ => Vec::new(),
+    };
+    let af_insert_before_idx: Option<usize> = if !rebuilt_af_bytes.is_empty()
+        && first_af_header_idx.is_none()
+    {
+        Some(
+            defcolwidth_item_idx
+                .or(first_colinfo_item_idx)
+                .or(dimensions_item_idx)
+                .unwrap_or(ct_start),
+        )
+    } else {
+        None
+    };
+
+    // Hyperlink epilogue upsert payload (`HLINK` + optional `HLINKTOOLTIP` in deterministic order).
+    let mut hlink_upserts_bytes = Vec::new();
+    if let Some(hp) = hlink_patch {
+        for (hlink_body, tip_opt) in hp.upserts.values() {
+            push_rec(&mut hlink_upserts_bytes, HLINK, hlink_body)?;
+            if let Some(tip_body) = tip_opt {
+                push_rec(&mut hlink_upserts_bytes, HLINKTOOLTIP, tip_body)?;
+            }
+        }
+    }
+    let eof_idx = top_items.len() - 1;
+    let synth_view_before_idx = first_protect_or_eof_idx.unwrap_or(eof_idx);
+    let hlink_insert_after_idx: Option<usize> = if !hlink_upserts_bytes.is_empty() {
+        last_hlink_idx
+            .or(last_merge_idx)
+            .or(merge_insert_after_idx)
+            .or_else(|| {
+                primary_sel_indices
+                    .last()
+                    .copied()
+                    .or(primary_pane_idx)
+                    .or(primary_scl_idx)
+                    .or(primary_w2_idx)
+            })
+    } else {
+        None
+    };
+    let hlink_insert_before_idx: Option<usize> = if !hlink_upserts_bytes.is_empty()
+        && hlink_insert_after_idx.is_none()
+    {
+        Some(first_post_hlink_idx.unwrap_or(eof_idx))
+    } else {
+        None
+    };
+
     // 9. Assemble the final worksheet substream (`BOF`..=`EOF`).
-    let mut out = Vec::with_capacity(sheet_bytes.len() + 256);
+    let mut out = Vec::with_capacity(
+        sheet_bytes.len() + 256 + rebuilt_af_bytes.len() + hlink_upserts_bytes.len(),
+    );
     let mut emitted_colinfo = false;
+    let mut emitted_af = false;
 
     for (idx, item) in top_items[..ct_start].iter().enumerate() {
         if let Some(ref page_plan) = page_edit_plan
@@ -3493,6 +3659,17 @@ fn rewrite_worksheet_patch_inner(
             for chunk in chunks {
                 out.extend_from_slice(chunk);
             }
+        }
+        if !emitted_af && af_insert_before_idx == Some(idx) {
+            out.extend_from_slice(&rebuilt_af_bytes);
+            emitted_af = true;
+        }
+        if af_skips.contains(&idx) {
+            if !emitted_af && first_af_header_idx == Some(idx) {
+                out.extend_from_slice(&rebuilt_af_bytes);
+                emitted_af = true;
+            }
+            continue;
         }
         if let Some(ref page_plan) = page_edit_plan {
             if page_plan.skips.contains(&idx) {
@@ -3558,6 +3735,12 @@ fn rewrite_worksheet_patch_inner(
         }
     }
 
+    if !emitted_af && !rebuilt_af_bytes.is_empty() {
+        out.extend_from_slice(&rebuilt_af_bytes);
+        emitted_af = true;
+    }
+    let _ = emitted_af;
+
     if let Some(ref ci_bytes) = rebuilt_colinfo_bytes
         && !emitted_colinfo
     {
@@ -3574,8 +3757,7 @@ fn rewrite_worksheet_patch_inner(
 
     let mut emitted_merges = false;
     let mut emitted_synth_view = false;
-    let eof_idx = top_items.len() - 1;
-    let synth_view_before_idx = first_protect_or_eof_idx.unwrap_or(eof_idx);
+    let mut emitted_hlinks = false;
 
     let mut idx = ct_end;
     while idx < top_items.len() {
@@ -3611,6 +3793,28 @@ fn rewrite_worksheet_patch_inner(
         {
             out.extend_from_slice(mb);
             emitted_merges = true;
+        }
+
+        // Emit HLINK / HLINKTOOLTIP before DVAL/SHEETEXT/FEATHEADR/PROTECT/EOF if no earlier anchor existed.
+        if !emitted_hlinks && hlink_insert_before_idx == Some(idx) {
+            out.extend_from_slice(&hlink_upserts_bytes);
+            emitted_hlinks = true;
+        }
+
+        // Skip replaced/removed AutoFilter records if any appeared in the epilogue.
+        if af_skips.contains(&idx) {
+            idx += 1;
+            continue;
+        }
+
+        // Skip replaced/removed HLINK / HLINKTOOLTIP records, preserving upsert anchor if last.
+        if hlink_skips.contains(&idx) {
+            if !emitted_hlinks && hlink_insert_after_idx == Some(idx) {
+                out.extend_from_slice(&hlink_upserts_bytes);
+                emitted_hlinks = true;
+            }
+            idx += 1;
+            continue;
         }
 
         // TXO note text replacement (skips original TXO + its text/runs CONTINUEs).
@@ -3712,8 +3916,17 @@ fn rewrite_worksheet_patch_inner(
             emitted_merges = true;
         }
 
+        if !emitted_hlinks && hlink_insert_after_idx == Some(idx) {
+            out.extend_from_slice(&hlink_upserts_bytes);
+            emitted_hlinks = true;
+        }
+
         idx += 1;
     }
+    ensure!(
+        emitted_hlinks || hlink_upserts_bytes.is_empty(),
+        "内部错误：超链接记录未写入工作表子流"
+    );
 
     Ok(RewrittenSheet {
         bytes: out,

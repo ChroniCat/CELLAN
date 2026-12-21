@@ -96,6 +96,14 @@ impl SheetApp {
         }
         // 落在合并单元格内部被覆盖格时，自动归位到左上角主格，避免盲打写进不可见格
         let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if let Err(msg) =
+            crate::doc_io::xls_bounds_guard::check_cell_coord(&self.wb, r, c, "编辑单元格")
+        {
+            self.status = msg.clone();
+            self.doc.load.notice =
+                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            return;
+        }
         if self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
             self.status = "当前单元格位于筛选隐藏行，无法编辑（筛选隐藏行已保留）".into();
             return;
@@ -563,6 +571,16 @@ impl SheetApp {
         if let Some(mut ed) = self.editing.take() {
             let skip_unchanged_formula = std::mem::take(&mut ed.skip_unchanged_formula);
             let (r, c) = self.sel;
+            if let Err(msg) =
+                crate::doc_io::xls_bounds_guard::check_cell_coord(&self.wb, r, c, "输入单元格")
+            {
+                self.status = msg.clone();
+                self.doc.load.notice =
+                    Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             if let Some(target) = self.pivot_inline_rename_target(self.sheet_idx, r, c) {
                 if !self.commit_pivot_inline_rename(target, &ed.buf) {
                     self.editing = Some(ed);
@@ -643,6 +661,19 @@ impl SheetApp {
             };
             // 成组多表写入与 CSE 数组写入都必须在修改前通过保护与协作锁门禁
             if is_cse {
+                if let Err(msg) = crate::doc_io::xls_bounds_guard::check_rect_target(
+                    &self.wb,
+                    (cse_r1, cse_c1, cse_r2, cse_c2),
+                    "写入数组公式",
+                ) {
+                    self.status = msg.clone();
+                    self.doc.load.notice = Some(
+                        crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+                    );
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
                 if self.rect_overlaps_any_pivot(self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2)) {
                     self.status = "不能在数据透视表区域内写入数组公式".into();
                     self.editing = Some(ed);
@@ -1341,6 +1372,18 @@ impl SheetApp {
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         let mut total_area = 0u64;
         for &(r1, c1, r2, c2) in &rects {
+            if let Err(msg) = crate::doc_io::xls_bounds_guard::check_rect_target(
+                &self.wb,
+                (r1, c1, r2, c2),
+                "批量填充输入",
+            ) {
+                self.status = msg.clone();
+                self.doc.load.notice =
+                    Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             total_area = total_area.saturating_add(u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1));
             if total_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
                 self.status = "Ctrl+Enter 选区过大（超过 50 万格）".into();

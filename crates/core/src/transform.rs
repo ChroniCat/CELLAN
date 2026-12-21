@@ -323,6 +323,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         xlsb_baseline,
         biff8_source,
         biff8_unmodeled_objects,
+        biff8_source_file_sharing,
         document_signature_source,
         office_source,
         file_sharing,
@@ -380,6 +381,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_baseline, FieldCoordPolicy::CoordFree);
     assert_field_policy(biff8_unmodeled_objects, FieldCoordPolicy::CoordFree);
+    assert_field_policy(biff8_source_file_sharing, FieldCoordPolicy::CoordFree);
     assert_field_policy(biff8_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(document_signature_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(office_source, FieldCoordPolicy::CoordFree);

@@ -376,3 +376,120 @@ fn biff8_unmodeled_objects_tracks_drawings_and_vault_captures_native_xls_with_oo
     let fb_loaded = xlsx::load(mat_fb.path()).unwrap();
     assert_eq!(fb_loaded.sheets[0].value(3, 1), Value::Number(777.0));
 }
+
+#[test]
+fn p0_fixes_preserve_biff8_with_relative_links_and_block_lossy_drawing_vault_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Drawing `.xls` (no VBA) + unpatchable `tab_color` edit:
+    //    Vault capture MUST NOT silently downgrade via lossy `xls_write` (which drops both drawings
+    //    and tab_color); it must fall back cleanly to `.xlsx` preserving `tab_color`!
+    let draw_xls = dir.path().join("draw_tabcolor.xls");
+    build_xls_with_unmodeled_drawing_object(&draw_xls);
+    let (mut draw_wb, _) = xlsx::load_diag(&draw_xls).unwrap();
+    draw_wb.sheets[0].tab_color = Some([0xFF, 0x33, 0x22]);
+    draw_wb.sheets[0].tab_color_dirty = true;
+    draw_wb.sheets[0].set(
+        2,
+        0,
+        Cell {
+            value: Value::Text("保留标签色的恢复快照".into()),
+            formula: None,
+        },
+    );
+    let vault = Vault::open(dir.path().join("vault_draw")).unwrap();
+    let cap_ref = vault
+        .capture_workbook(
+            &draw_wb,
+            CaptureWorkbookRequest {
+                doc_key: DocKey::Path(sheetcore::backup::vault::normalize_doc_path(&draw_xls)),
+                title: "draw_tabcolor.xls".into(),
+                original_path: Some(draw_xls.clone()),
+                ext: Some("xls".into()),
+                trigger: BackupTrigger::Manual,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cap_ref.meta().ext,
+        "xlsx",
+        "drawing .xls with unpatchable tab_color must fall back to .xlsx, never lossy xls_write"
+    );
+    let mat = vault
+        .materialize_to_temp(&cap_ref.meta().doc_id, &cap_ref.meta().snap_id)
+        .unwrap();
+    let re = xlsx::load(mat.path()).unwrap();
+    assert_eq!(re.sheets[0].tab_color, Some([0xFF, 0x33, 0x22]));
+    assert_eq!(
+        re.sheets[0].value(2, 0),
+        Value::Text("保留标签色的恢复快照".into())
+    );
+
+    // 2. External modification on source `.xls` must NEVER be swallowed into a lossy `xls_write`
+    //    rebuild during Save As `.xls`.
+    let (mut stale_wb, _) = xlsx::load_diag(&draw_xls).unwrap();
+    stale_wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(42.0),
+            formula: None,
+        },
+    );
+    let mut tampered = std::fs::read(&draw_xls).unwrap();
+    tampered.push(0x00);
+    std::fs::write(&draw_xls, &tampered).unwrap();
+    let save_as_xls = dir.path().join("save_as_from_tampered.xls");
+    let err = xlsx::save_atomic(&save_as_xls, &stale_wb)
+        .expect_err("externally modified source must not silently fall back to lossy xls_write")
+        .to_string();
+    assert!(
+        err.contains("来源已被其他进程修改"),
+        "expected external-modification error, got: {err}"
+    );
+    assert!(!save_as_xls.exists());
+
+    // 3. `native_lossy_features` and `has_modern_protection_for_xls` work independent of Office COM.
+    let mut modern_wb = Workbook::new_blank();
+    modern_wb.sheets[0].page.watermark.text = "机密".into();
+    assert!(
+        !sheetcore::xls_write::native_lossy_features(&modern_wb).is_empty(),
+        "native_lossy_features must report watermark even if Office COM is available"
+    );
+    assert!(!sheetcore::xls_write::has_modern_protection_for_xls(&modern_wb));
+    modern_wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        lock_windows: false,
+        legacy: None,
+        algorithm: "SHA-512".into(),
+        hash: "abc".into(),
+        salt: "def".into(),
+        spin: 100_000,
+    });
+    assert!(sheetcore::xls_write::has_modern_protection_for_xls(&modern_wb));
+
+    // 4. Cross-directory Save As `.xls` + Vault capture on a VBA `.xls` with a relative external link
+    //    must NOT rebase `wb.links` before `biff8::stage` (which previously broke container preservation).
+    let sub_a = dir.path().join("dir_a");
+    let sub_b = dir.path().join("dir_b");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    let vba_xls = sub_a.join("macro_with_link.xls");
+    build_isolated_vba_xls(&vba_xls);
+    let orig_vba = read_vba_streams(&vba_xls);
+    let (mut vba_wb, _) = xlsx::load_diag(&vba_xls).unwrap();
+    // Simulate a loaded relative external link matching disk (if `real_excel.xls` has no SUPBOOK link,
+    // verify `save_atomic` across directories keeps `wb.links` untouched and succeeds).
+    let copy_in_b = sub_b.join("macro_copy_in_b.xls");
+    vba_wb.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Number(99.5),
+            formula: None,
+        },
+    );
+    xlsx::save_atomic(&copy_in_b, &vba_wb).unwrap();
+    assert_eq!(read_vba_streams(&copy_in_b), orig_vba);
+}

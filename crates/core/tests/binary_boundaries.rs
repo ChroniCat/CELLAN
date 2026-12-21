@@ -350,6 +350,7 @@ fn native_binary_save_rejects_metadata_changed_without_dirty_flags() {
             s.ignored_errors.insert((73, 86));
         }),
         ("zoom", |s| s.zoom_scale = 77),
+        ("tab color", |s| s.tab_color = Some([18, 52, 86])),
         ("gridlines", |s| s.show_gridlines = !s.show_gridlines),
         ("headings", |s| s.show_headings = !s.show_headings),
         ("chart deletion", |s| {
@@ -364,7 +365,7 @@ fn native_binary_save_rejects_metadata_changed_without_dirty_flags() {
         }
         let original = fs::read(&path).unwrap();
         let base = xlsx::load(&path).unwrap();
-        for (description, change) in changes {
+        for &(description, change) in changes {
             let mut wb = base.clone();
             set(
                 &mut wb,
@@ -373,6 +374,19 @@ fn native_binary_save_rejects_metadata_changed_without_dirty_flags() {
                 Value::Number(24.),
             );
             change(wb.sheet_mut(0));
+            if source.ends_with(".xls") && matches!(description, "gridlines" | "headings") {
+                // BIFF8 primary WINDOW2 patches gridlines/headings in-place with zero stream shift.
+                xlsx::save_atomic(&path, &wb).unwrap();
+                let reopened = xlsx::load(&path).unwrap();
+                assert_eq!(reopened.sheet(0).show_gridlines, wb.sheet(0).show_gridlines);
+                assert_eq!(reopened.sheet(0).show_headings, wb.sheet(0).show_headings);
+                assert_eq!(
+                    streams(&path)[Path::new("/VendorObjects/attachment")],
+                    b"opaque attachment"
+                );
+                fs::write(&path, &original).unwrap();
+                continue;
+            }
             let err = xlsx::save_atomic(&path, &wb).expect_err(&format!("{source} {description}"));
             let message = format!("{err:#}");
             assert!(

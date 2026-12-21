@@ -263,8 +263,8 @@ fn visible_cells_delete_shrinks_filter_and_pivot_source_with_undo_and_reopen() {
     assert_eq!(reopened.sheets[0].value(1, 1), Value::Number(201.0));
 }
 
-/// `.xls` 的两种保存方式：整本重写要带上收缩后的筛选范围、隐藏行和跨表公式。
-/// 原包增量写回历来不接受筛选变化，必须明确拒绝，且不能动到磁盘上的文件。
+/// `.xls` 的两种保存方式：整本重写要带上收缩后的筛选范围、隐藏行和跨表公式；
+/// 无 `INDEX` 索引的原包增量写回无法重写可变长筛选/公式记录，必须明确拒绝且不动磁盘文件。
 #[test]
 fn xls_round_trips_or_refuses_without_touching_the_file() {
     use std::io::Write;
@@ -322,7 +322,7 @@ fn xls_round_trips_or_refuses_without_touching_the_file() {
     assert!(wb.biff8_source.is_some());
     delete(&mut wb, &visible).unwrap();
     let error = sheetcore::xlsx::save(&native, &wb).unwrap_err().to_string();
-    assert!(error.contains("元数据更改"), "{error}");
+    assert!(error.contains("缺少 INDEX 索引"), "{error}");
     assert_eq!(std::fs::read(&native).unwrap(), on_disk);
 }
 

@@ -202,11 +202,10 @@ pub(crate) fn is_losslessly_encodable(data: &[u8]) -> bool {
     encode(r, c, &link).as_deref() == Some(data)
 }
 
-/// Only promise to round-trip URL kinds represented without auxiliary BIFF records.
-pub(crate) fn encode(r: u32, c: u32, h: &Hyperlink) -> Option<Vec<u8>> {
+fn encode_hlink_body(r: u32, c: u32, h: &Hyperlink) -> Option<Vec<u8>> {
     let r2 = r.checked_add(h.span.0)?;
     let c2 = c.checked_add(h.span.1)?;
-    if r2 > 65535 || c2 > 255 || !h.tooltip.is_empty() || !h.attributes.is_empty() {
+    if r2 > 65535 || c2 > 255 || !h.attributes.is_empty() {
         return None;
     }
     let external = h.external && !h.target.is_empty();
@@ -248,6 +247,47 @@ pub(crate) fn encode(r: u32, c: u32, h: &Hyperlink) -> Option<Vec<u8>> {
         out.extend(text);
     }
     (out.len() <= 8224).then_some(out)
+}
+
+/// Encode BIFF8 `HLINKTOOLTIP (0x0800)` ScreenTip record body (`[MS-XLS]` §2.4.139).
+pub(crate) fn encode_tooltip(r: u32, c: u32, h: &Hyperlink) -> Option<Vec<u8>> {
+    if h.tooltip.is_empty() {
+        return None;
+    }
+    let r2 = r.checked_add(h.span.0)?;
+    let c2 = c.checked_add(h.span.1)?;
+    if r2 > 65535 || c2 > 255 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(10 + (h.tooltip.len() + 1) * 2);
+    out.extend_from_slice(&0x0800u16.to_le_bytes());
+    for n in [r, r2, c, c2] {
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    }
+    for u in h.tooltip.encode_utf16().chain([0]) {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    (out.len() <= 8224).then_some(out)
+}
+
+/// Encode a BIFF8 `HLINK (0x01B8)` body plus optional `HLINKTOOLTIP (0x0800)` body
+/// for lossless variable-length BIFF8 container patching.
+pub(crate) fn encode_biff8_pair(r: u32, c: u32, h: &Hyperlink) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let hlink = encode_hlink_body(r, c, h)?;
+    let tooltip = if h.tooltip.is_empty() {
+        None
+    } else {
+        Some(encode_tooltip(r, c, h)?)
+    };
+    Some((hlink, tooltip))
+}
+
+/// Only promise to round-trip URL kinds represented without auxiliary BIFF records.
+pub(crate) fn encode(r: u32, c: u32, h: &Hyperlink) -> Option<Vec<u8>> {
+    if !h.tooltip.is_empty() {
+        return None;
+    }
+    encode_hlink_body(r, c, h)
 }
 
 #[cfg(test)]
@@ -401,5 +441,27 @@ mod tests {
         let (_, abs_unc) =
             decode(&make_fm(2, b"\\\\srv\\s\\a.xlsx\0", r"\\srv\share\预算表.xlsx")).unwrap();
         assert_eq!(abs_unc.target, r"\\srv\share\预算表.xlsx");
+    }
+
+    #[test]
+    fn encodes_and_decodes_biff8_pair_with_tooltip_roundtrip() {
+        let h = Hyperlink {
+            target: "https://finance.example.com/report".into(),
+            location: "tab1".into(),
+            tooltip: "点击打开财务报表".into(),
+            external: true,
+            span: (0, 0),
+            ..Default::default()
+        };
+        assert!(encode(3, 2, &h).is_none(), "strict encode without tooltip record stays None");
+        let (hlink_body, tip_body) =
+            encode_biff8_pair(3, 2, &h).expect("encode_biff8_pair must encode URL + tooltip");
+        let ((r, c), mut decoded) = decode(&hlink_body).expect("decode HLINK");
+        assert_eq!((r, c), (3, 2));
+        let ((tr, tc), tip) =
+            decode_tooltip(tip_body.as_ref().expect("expected HLINKTOOLTIP")).expect("decode tooltip");
+        assert_eq!((tr, tc), (3, 2));
+        decoded.tooltip = tip;
+        assert_eq!(decoded, h);
     }
 }

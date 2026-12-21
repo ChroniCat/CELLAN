@@ -6,7 +6,7 @@ use super::{
         StyleAppender, WorkbookLayout, check_relocatable_cfb,
     },
     biff8_rowblock::{
-        CellPatch, CellValuePatch, ColLayoutPatch, PageSetupPatch, RowLayoutPatch,
+        CellPatch, CellValuePatch, ColLayoutPatch, HyperlinkPatch, PageSetupPatch, RowLayoutPatch,
         SetupRecordPatch, WorksheetPatch, rewrite_worksheet_patch,
     },
     binary::native::digest,
@@ -216,8 +216,8 @@ fn globals(data: &[u8]) -> Result<Layout> {
             0x0012 | 0x0013 | 0x0019 | 0x01af | 0x01bc if word(b, 0)? != 0 => {
                 bail!("工作簿已受保护")
             }
-            0x005b if b.len() < 6 || word(b, 0)? != 0 || word(b, 2)? != 0 => {
-                bail!("文件设置了修改权限")
+            0x005b if b.len() < 6 => {
+                bail!("FILESHARING 记录截断")
             }
             0x85 => {
                 let offset = usize::try_from(dword(b, 0)?)?;
@@ -903,6 +903,46 @@ fn same_biff8_dv(a: &[crate::dv::DataValidation], b: &[crate::dv::DataValidation
     })
 }
 
+fn biff8_canonical_filter(sheet: &Sheet) -> Option<crate::sort_filter::Filter> {
+    let f = sheet.filter.as_ref()?;
+    if !crate::xls_autofilter::can_write_sheet(sheet) {
+        return None;
+    }
+    let mut stream = Vec::with_capacity(128);
+    // Minimal BOF (0x0809, 16B) + encoded AutoFilter records + EOF (0x000A, 0B)
+    stream.extend_from_slice(&0x0809u16.to_le_bytes());
+    stream.extend_from_slice(&16u16.to_le_bytes());
+    stream.extend_from_slice(&[0x00, 0x06, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |tag, body| {
+        stream.extend_from_slice(&tag.to_le_bytes());
+        stream.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        stream.extend_from_slice(body);
+    });
+    stream.extend_from_slice(&0x000Au16.to_le_bytes());
+    stream.extend_from_slice(&0u16.to_le_bytes());
+    let (decoded, all_modeled) =
+        crate::xls_autofilter::decode_sheet_autofilter(&stream, Some(f.range));
+    all_modeled.then_some(decoded).flatten()
+}
+
+/// Compare worksheet AutoFilters modulo canonical BIFF8 wire normalization
+/// (e.g. custom `Eq("foo")` <-> checkbox `allows={"foo"}`, `Ge(lo) AND Le(hi)` <-> `Between(lo, hi)`,
+/// `10.0` <-> `10`).
+fn same_biff8_filter(a: &Sheet, b: &Sheet) -> bool {
+    if a.filter == b.filter {
+        return true;
+    }
+    match (&a.filter, &b.filter) {
+        (Some(fa), Some(fb)) if fa.range == fb.range => {
+            matches!(
+                (biff8_canonical_filter(a), biff8_canonical_filter(b)),
+                (Some(ca), Some(cb)) if ca == cb
+            )
+        }
+        _ => false,
+    }
+}
+
 fn same_biff8_unchanged_metadata(
     base_wb: &Workbook,
     wb: &Workbook,
@@ -914,11 +954,9 @@ fn same_biff8_unchanged_metadata(
         && (!after.tab_color_dirty || before.tab_color_dirty)
         && (!after.protect_dirty || before.protect_dirty);
     before.name == after.name
-        && before.visibility() == after.visibility()
         && unmodeled_dirty_clean
         && before.threads == after.threads
         && before.tab_color == after.tab_color
-        && before.filter == after.filter
         && before.arrays == after.arrays
         && same_axis_styles(base_wb, wb, &before.row_styles, &after.row_styles)
         && same_axis_styles(base_wb, wb, &before.col_styles, &after.col_styles)
@@ -932,7 +970,6 @@ fn same_biff8_unchanged_metadata(
         && before.display_shapes == after.display_shapes
         && before.foreign_anchors == after.foreign_anchors
         && before.rich == after.rich
-        && before.hyperlinks == after.hyperlinks
         && before.protection == after.protection
         && before.protected_ranges == after.protected_ranges
         && before.tables == after.tables
@@ -945,8 +982,6 @@ fn same_biff8_unchanged_metadata(
         && before.scenarios == after.scenarios
         && before.scenario_settings == after.scenario_settings
         && *before.ignored_errors == *after.ignored_errors
-        && before.show_gridlines == after.show_gridlines
-        && before.show_headings == after.show_headings
         && before.deleted_charts == after.deleted_charts
         && before.audit_sheet_idx == after.audit_sheet_idx
         && after.spilled.is_empty()
@@ -968,6 +1003,7 @@ struct CellIncrementalDiff {
 #[derive(Clone, Debug, Default)]
 struct SheetIncrementalDiff {
     added_sheet: bool,
+    fixed_view_meta_changed: bool,
     cells: HashMap<Pos, CellIncrementalDiff>,
     rows: HashMap<u32, RowLayoutPatch>,
     cols: HashMap<u32, ColLayoutPatch>,
@@ -976,13 +1012,22 @@ struct SheetIncrementalDiff {
     zoom_scale: Option<u16>,
     page: Option<PageSetupPatch>,
     note_texts: HashMap<Pos, String>,
+    /// Worksheet AutoFilter records (`FILTERMODE`/`AUTOFILTERINFO`/`AUTOFILTER`):
+    /// `Some(None)` removes AutoFilter, `Some(Some(recs))` replaces/inserts encoded records.
+    autofilter: Option<Option<Vec<(u16, Vec<u8>)>>>,
+    /// Globals `_FilterDatabase` (`NAME 0x0018`, `code = 0x0D`) update when AutoFilter range
+    /// was added, resized, or removed (`Some(None)` removes, `Some(Some(range))` sets).
+    filter_db_range: Option<Option<(u32, u32, u32, u32)>>,
+    /// Cell-granular `HLINK (0x01B8)` + `HLINKTOOLTIP (0x0800)` patch.
+    hyperlinks: Option<HyperlinkPatch>,
     has_formula_edits: bool,
     has_value_or_formula_edits: bool,
 }
 
 impl SheetIncrementalDiff {
     fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        !self.fixed_view_meta_changed
+            && self.cells.is_empty()
             && self.rows.is_empty()
             && self.cols.is_empty()
             && self.merges.is_none()
@@ -990,6 +1035,9 @@ impl SheetIncrementalDiff {
             && self.zoom_scale.is_none()
             && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
+            && self.autofilter.is_none()
+            && self.filter_db_range.is_none()
+            && self.hyperlinks.as_ref().is_none_or(HyperlinkPatch::is_empty)
     }
 
     fn is_pure_constant(&self) -> bool {
@@ -1000,6 +1048,9 @@ impl SheetIncrementalDiff {
             && self.zoom_scale.is_none()
             && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
+            && self.autofilter.is_none()
+            && self.filter_db_range.is_none()
+            && self.hyperlinks.as_ref().is_none_or(HyperlinkPatch::is_empty)
             && !self.has_formula_edits
             && self.cells.values().all(|cd| {
                 cd.new_style.is_none() && matches!(cd.value, CellDiffValue::Constant(_))
@@ -1326,13 +1377,71 @@ fn diff_sheet_incremental_with_equiv(
     default_row_px: Option<f32>,
     style_equiv: &StyleEquiv,
 ) -> Result<SheetIncrementalDiff> {
-    ensure!(
-        same_biff8_unchanged_metadata(base_wb, wb, before, after),
-        "原包写回只接受常量、公式、样式、行列版式、合并区、冻结/缩放、页面设置与原批注文本更改，工作表「{}」包含未支持的元数据更改",
-        after.name
-    );
+    if !same_biff8_unchanged_metadata(base_wb, wb, before, after) {
+        let reason = meta::describe_biff8_sheet_metadata_drift(base_wb, wb, before, after)
+            .unwrap_or("未建模元数据");
+        bail!(
+            "原包写回只接受常量、公式、样式、行列版式、合并区、冻结/缩放、显隐设置、页面设置、自动筛选、超链接与原批注文本更改，工作表「{}」修改了{}，无法原位写回旧版 .xls，请点击「另存为」保存为 .xlsx",
+            after.name,
+            reason
+        );
+    }
 
-    let mut diff = SheetIncrementalDiff::default();
+    let mut diff = SheetIncrementalDiff {
+        fixed_view_meta_changed: meta::has_fixed_view_visibility_changes(before, after),
+        ..Default::default()
+    };
+
+    // 0a. AutoFilter edits (`_FilterDatabase` + `FILTERMODE`/`AUTOFILTERINFO`/`AUTOFILTER`).
+    if !same_biff8_filter(before, after) {
+        match &after.filter {
+            None => {
+                diff.autofilter = Some(None);
+                diff.filter_db_range = Some(None);
+            }
+            Some(af) => {
+                ensure!(
+                    crate::xls_autofilter::can_write_sheet(after),
+                    "原包写回不支持工作表「{}」当前的自动筛选状态或筛选条件（如超过 2 项勾选、颜色/日期分组/动态筛选或超出 65536 行 / 256 列范围），请点击「另存为」保存为 .xlsx",
+                    after.name
+                );
+                let mut recs: Vec<(u16, Vec<u8>)> = Vec::new();
+                crate::xls_autofilter::encode_sheet_autofilter(after, &mut |tag, body| {
+                    recs.push((tag, body.to_vec()));
+                });
+                diff.autofilter = Some(Some(recs));
+                if before.filter.as_ref().map(|f| f.range) != Some(af.range) {
+                    diff.filter_db_range = Some(Some(af.range));
+                }
+            }
+        }
+    }
+
+    // 0b. Cell-granular Hyperlink edits (`HLINK 0x01B8` + `HLINKTOOLTIP 0x0800`), preserving
+    //     untouched complex BIFF8 links (FileMoniker / UNC / displayName / etc.) verbatim.
+    if before.hyperlinks != after.hyperlinks {
+        let mut hpatch = HyperlinkPatch::default();
+        for &(r, c) in before.hyperlinks.keys() {
+            if !after.hyperlinks.contains_key(&(r, c)) {
+                hpatch.removed.insert((r, c));
+            }
+        }
+        for (&(r, c), after_link) in after.hyperlinks.iter() {
+            if before.hyperlinks.get(&(r, c)) != Some(after_link) {
+                let encoded = crate::xls_hyperlink::encode_biff8_pair(r, c, after_link).with_context(|| {
+                    format!(
+                        "工作表「{}」单元格 {} 修改了旧版 .xls 原包写回不支持的单元格超链接（仅支持 http/https/mailto/ftp 链接与工作簿内跳转及 IV65536 以内坐标），请点击「另存为」保存为 .xlsx",
+                        after.name,
+                        crate::cell_name(r, c),
+                    )
+                })?;
+                hpatch.upserts.insert((r, c), encoded);
+            }
+        }
+        if !hpatch.is_empty() {
+            diff.hyperlinks = Some(hpatch);
+        }
+    }
 
     // 0. Worksheet-level PageSetup edits (SETUP / MARGINS / WSBOOL / HCENTER / VCENTER / HEADER / FOOTER / BREAKS / PRINTHEADERS / PRINTGRIDLINES).
     diff.page = diff_biff8_page_setup(
@@ -1996,13 +2105,12 @@ fn same_biff8_sheet_metadata(
     default_row_px: Option<f32>,
 ) -> bool {
     before.name == after.name
-        && before.visibility() == after.visibility()
         && unmodeled_sheet_dirty_flags_clean(before, after)
         && same_effective_cell_styles(before_wb, after_wb, before, after)
         && before.notes == after.notes
         && before.threads == after.threads
         && before.tab_color == after.tab_color
-        && before.filter == after.filter
+        && same_biff8_filter(before, after)
         && before.arrays == after.arrays
         && same_axis_styles(before_wb, after_wb, &before.row_styles, &after.row_styles)
         && same_axis_styles(before_wb, after_wb, &before.col_styles, &after.col_styles)
@@ -2041,8 +2149,6 @@ fn same_biff8_sheet_metadata(
         && before.scenario_settings == after.scenario_settings
         && *before.ignored_errors == *after.ignored_errors
         && before.zoom_scale == after.zoom_scale
-        && before.show_gridlines == after.show_gridlines
-        && before.show_headings == after.show_headings
         && before.deleted_charts == after.deleted_charts
         && before.audit_sheet_idx == after.audit_sheet_idx
         && after.spilled.is_empty()
@@ -2651,7 +2757,7 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
             drifted.push("cf");
             cf_detail = Some(detail);
         }
-        if a.filter != b.filter {
+        if !same_biff8_filter(a, b) {
             drifted.push("filter");
         }
         if !same_biff8_page_setup(&a.page, &b.page) {
@@ -3005,6 +3111,17 @@ fn verify_one_sheet_roundtrip(
         s_rt.zoom_scale
     );
     ensure!(
+        s_wb.visibility() == s_rt.visibility(),
+        "复开后工作表「{}」显隐状态不一致",
+        s_wb.name
+    );
+    ensure!(
+        s_wb.show_gridlines == s_rt.show_gridlines
+            && s_wb.show_headings == s_rt.show_headings,
+        "复开后工作表「{}」网格线或行列标题显隐设置不一致",
+        s_wb.name
+    );
+    ensure!(
         same_biff8_page_setup(&s_wb.page, &s_rt.page),
         "复开后工作表「{}」页面设置不一致",
         s_wb.name
@@ -3012,6 +3129,16 @@ fn verify_one_sheet_roundtrip(
     ensure!(
         s_wb.notes == s_rt.notes,
         "复开后工作表「{}」批注内容不一致",
+        s_wb.name
+    );
+    ensure!(
+        same_biff8_filter(s_wb, s_rt),
+        "复开后工作表「{}」自动筛选不一致",
+        s_wb.name
+    );
+    ensure!(
+        s_wb.hyperlinks == s_rt.hyperlinks,
+        "复开后工作表「{}」超链接不一致",
         s_wb.name
     );
     let _ = (wb, roundtrip);
@@ -3150,7 +3277,7 @@ fn build_phase2(
     wb: &Workbook,
     diffs: &[SheetIncrementalDiff],
     force_reset_recalc: bool,
-) -> Result<(crate::biff8_reloc::RelocResult, ProjectedStyles)> {
+) -> Result<(crate::biff8_reloc::RelocResult, ProjectedStyles, bool)> {
     let mut sst = SstAppender::from_stream(data, layout)?;
     let mut style_appender = StyleAppender::from_stream(data, layout)?;
     let mut formula_appender = FormulaGlobalsAppender::from_stream(data, layout)?;
@@ -3158,6 +3285,22 @@ fn build_phase2(
         vec![SheetRewrite::Unchanged; layout.substreams.len()];
     let mut projected_styles: Vec<HashMap<Pos, CellStyle>> =
         vec![HashMap::new(); wb.sheets.len()];
+
+    // Process Globals `_FilterDatabase` removals and in-place range updates BEFORE compiling
+    // modified worksheet formulas so trailing removals shrink `all_names` cleanly and any
+    // newly appended `_xlfn.*` stubs get exact post-deletion 1-based NAME indices.
+    let mut filter_db_updates: Vec<(usize, Option<(u32, u32, u32, u32)>)> = Vec::new();
+    for (s1, diff) in wb.sheets.iter().zip(diffs.iter()) {
+        if let Some(range_opt) = diff.filter_db_range {
+            let cur_bof_idx = *layout
+                .ws_bof_idx_by_name
+                .get(&s1.name)
+                .context("找不到工作表的 BOUNDSHEET 索引")?;
+            filter_db_updates.push((cur_bof_idx, range_opt));
+        }
+    }
+    let pending_new_filter_dbs = formula_appender
+        .stage_filter_database_edits_before_formulas(data, layout, &filter_db_updates)?;
 
     let mut has_formulas = false;
     let mut auto_calc = !wb.calc_manual;
@@ -3212,6 +3355,8 @@ fn build_phase2(
             zoom_scale: diff.zoom_scale,
             page: diff.page.clone(),
             note_texts: diff.note_texts.clone(),
+            autofilter: diff.autofilter.clone(),
+            hyperlinks: diff.hyperlinks.clone(),
             default_cell_xf: style_appender.default_cell_xf(),
             ..Default::default()
         };
@@ -3260,12 +3405,19 @@ fn build_phase2(
         sheet_rewrites[sub_idx] = SheetRewrite::Replaced(rewritten.bytes);
     }
 
+    // Append brand-new `_FilterDatabase` NAME records AFTER formula compilation so formula
+    // `PtgName` indices (including newly appended `_xlfn.*` stubs) are never shifted.
+    for (bof_idx, range) in pending_new_filter_dbs {
+        formula_appender.append_new_filter_database(bof_idx, range)?;
+    }
+
     let reset_recalc = force_reset_recalc || (any_value_or_formula_edit && has_formulas);
     if reset_recalc {
         ensure!(auto_calc, "手动计算工作簿不能保证缓存更新");
         ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
     }
 
+    let names_mutated = formula_appender.has_name_mutations();
     let mut globals_append = GlobalsAppend::default();
     style_appender.apply_to_globals_append(&mut globals_append);
     formula_appender.apply_to_globals_append(&mut globals_append);
@@ -3280,7 +3432,7 @@ fn build_phase2(
         },
     )?;
 
-    Ok((reloc, projected_styles))
+    Ok((reloc, projected_styles, names_mutated))
 }
 
 /// Apply Phase 2 incremental diffs to `data` (already on disk in `staged`, or in memory from
@@ -3310,9 +3462,10 @@ fn apply_phase2_incremental(
         anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
     })?;
 
-    let (reloc, projected_styles) = build_phase2(
+    let (mut reloc, projected_styles, names_mutated) = build_phase2(
         data, layout, base_wb, wb, diffs, force_reset_recalc,
     )?;
+    meta::apply_fixed_view_visibility_to_stream(&mut reloc.bytes, &reloc.layout, Some(base_wb), wb)?;
 
     let committed = commit_cfb_workbook_stream(
         staged,
@@ -3333,7 +3486,7 @@ fn apply_phase2_incremental(
         in_memory_limit,
         verify_structural_meta,
         committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
-        !reloc.sst_slots_mutated,
+        !reloc.sst_slots_mutated && !names_mutated,
     )
 }
 
@@ -3355,40 +3508,7 @@ fn stage_structural_row_ops(
     check_relocatable_cfb_source(staged, in_mem_cfb.as_deref(), data, layout)?;
 
     let check_wb_struct_invariants = |expected_base: &Workbook, candidate_diag: &LoadDiag| -> Result<()> {
-        ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
-        ensure!(
-            wb.links == expected_base.links && !wb.links_removed,
-            "工作簿的外部链接或缓存已改变，旧版 .xls 原包写回不支持修改外部链接，请另存为 .xlsx"
-        );
-        ensure!(
-            wb.sheets.len() == expected_base.sheets.len()
-                && wb.date_system == expected_base.date_system
-                && wb.precision_as_displayed == expected_base.precision_as_displayed
-                && wb.calc_manual == expected_base.calc_manual
-                && wb.calc_iterate == expected_base.calc_iterate
-                && wb.calc_max_iterations == expected_base.calc_max_iterations
-                && wb.calc_max_change == expected_base.calc_max_change
-                && same_biff8_defined_names(&wb.names, &expected_base.names)
-                && wb.has_vba == expected_base.has_vba
-                && wb.protection.is_none()
-                && !wb.protection_dirty
-                && wb.file_sharing == expected_base.file_sharing
-                && wb.encryption.is_none()
-                && wb.source_encryption.is_none()
-                && wb.cell_images.is_empty()
-                && wb.audit.log.is_none()
-                && !wb.audit.strip_on_save
-                && !wb.audit.has_anomaly()
-                && wb.chart_edits.is_empty()
-                && wb.sources == expected_base.sources
-                && wb.pivot_shifts == expected_base.pivot_shifts
-                && wb.pivot_calc_fields.is_empty()
-                && wb.pivots == expected_base.pivots
-                && wb.external_pivots == expected_base.external_pivots
-                && wb.pivots_removed_parts.is_empty(),
-            "工作簿的保护、设置或对象已改变"
-        );
-        Ok(())
+        meta::ensure_biff8_wb_invariants(wb, expected_base, candidate_diag, true)
     };
 
     enum StructuralPlan {
@@ -3549,8 +3669,17 @@ fn stage_structural_row_ops(
                     pin_bottom_on_delete,
                 ) {
                     Ok(stream) => {
-                        let expected = patch_restored_links(stream, restored)
+                        let mut expected = patch_restored_links(stream, restored)
                             .map_err(|e| (e, false))?;
+                        let post_layout = WorkbookLayout::parse(&expected)
+                            .map_err(|e| (e, false))?;
+                        meta::apply_fixed_view_visibility_to_stream(
+                            &mut expected,
+                            &post_layout,
+                            Some(base),
+                            wb,
+                        )
+                        .map_err(|e| (e, false))?;
                         let committed = commit_cfb_workbook_stream(
                             staged,
                             part,
@@ -3804,6 +3933,8 @@ pub(crate) fn clear_baseline_cache_for_test() {
     }
 }
 
+#[path = "biff8_native_meta.rs"]
+mod meta;
 #[path = "biff8_objects.rs"]
 pub(super) mod objects;
 #[path = "biff8_sheet_order.rs"]
@@ -3812,41 +3943,7 @@ mod sheet_order;
 mod pivot_storage;
 
 fn check_original(wb: &Workbook, base: &Workbook, diag: &LoadDiag) -> Result<()> {
-    ensure!(known_diagnostics(diag), "工作表数据读取不完整");
-    ensure!(
-        wb.links == base.links && !wb.links_removed,
-        "工作簿的外部链接或缓存已改变，旧版 .xls 原包写回不支持修改外部链接，请另存为 .xlsx"
-    );
-    ensure!(
-        wb.sheets.len() == base.sheets.len()
-            && wb.date_system == base.date_system
-            && wb.precision_as_displayed == base.precision_as_displayed
-            && wb.calc_manual == base.calc_manual
-            && wb.calc_iterate == base.calc_iterate
-            && wb.calc_max_iterations == base.calc_max_iterations
-            && wb.calc_max_change == base.calc_max_change
-            && same_biff8_defined_names(&wb.names, &base.names)
-            && wb.has_vba == base.has_vba
-            && wb.protection.is_none()
-            && base.protection.is_none()
-            && !wb.protection_dirty
-            && wb.file_sharing == base.file_sharing
-            && wb.encryption.is_none()
-            && wb.source_encryption.is_none()
-            && wb.cell_images.is_empty()
-            && wb.audit.log.is_none()
-            && !wb.audit.strip_on_save
-            && !wb.audit.has_anomaly()
-            && wb.chart_edits.is_empty()
-            && wb.sources == base.sources
-            && wb.pivot_shifts.is_empty()
-            && wb.pivot_calc_fields.is_empty()
-            && wb.pivots == base.pivots
-            && wb.external_pivots == base.external_pivots
-            && wb.pivots_removed_parts.is_empty(),
-        "工作簿的保护、设置或对象已改变"
-    );
-    Ok(())
+    meta::ensure_biff8_wb_invariants(wb, base, diag, false)
 }
 
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
@@ -4066,21 +4163,34 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
     }
 
     let (base, base_diag, base_complete, diffs, used_fast_loader) = match fast_loaded {
-        Some((fast_base, fast_diag, fast_complete))
-            if check_wb_invariants(&fast_base, &fast_diag).is_ok() =>
-        {
-            match collect_incremental_diffs(&fast_base) {
-                Ok(d) => (fast_base, fast_diag, fast_complete, d, true),
-                Err(fast_err) => {
-                    // On a cached baseline miss/mismatch, retry with fresh fast parse first,
-                    // then fall back to `load_rust`.
-                    if cached_hit {
-                        if let Ok(Some((re_base, re_diag, re_complete))) =
-                            load_biff_fast_for_stage(staged, &data, has_vba)
-                            && check_wb_invariants(&re_base, &re_diag).is_ok()
-                            && let Ok(d) = collect_incremental_diffs(&re_base)
-                        {
-                            (re_base, re_diag, re_complete, d, true)
+        Some((fast_base, fast_diag, fast_complete)) => {
+            match check_wb_invariants(&fast_base, &fast_diag) {
+                Ok(()) => match collect_incremental_diffs(&fast_base) {
+                    Ok(d) => (fast_base, fast_diag, fast_complete, d, true),
+                    Err(fast_err) => {
+                        // On a cached baseline miss/mismatch, retry with fresh fast parse first,
+                        // then fall back to `load_rust`.
+                        if cached_hit {
+                            if let Ok(Some((re_base, re_diag, re_complete))) =
+                                load_biff_fast_for_stage(staged, &data, has_vba)
+                                && check_wb_invariants(&re_base, &re_diag).is_ok()
+                                && let Ok(d) = collect_incremental_diffs(&re_base)
+                            {
+                                (re_base, re_diag, re_complete, d, true)
+                            } else if ensure_staged_on_disk(
+                                staged,
+                                in_mem_cfb.as_deref(),
+                                &mut staged_on_disk,
+                            )
+                            .is_ok()
+                                && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                                && check_wb_invariants(&fb_base, &fb_diag).is_ok()
+                                && let Ok(d) = collect_incremental_diffs(&fb_base)
+                            {
+                                (fb_base, fb_diag, false, d, false)
+                            } else {
+                                return Err(fast_err);
+                            }
                         } else if ensure_staged_on_disk(
                             staged,
                             in_mem_cfb.as_deref(),
@@ -4095,38 +4205,50 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                         } else {
                             return Err(fast_err);
                         }
-                    } else if ensure_staged_on_disk(
-                        staged,
-                        in_mem_cfb.as_deref(),
-                        &mut staged_on_disk,
-                    )
-                    .is_ok()
-                        && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
-                        && check_wb_invariants(&fb_base, &fb_diag).is_ok()
-                        && let Ok(d) = collect_incremental_diffs(&fb_base)
+                    }
+                },
+                Err(wb_err) => {
+                    if cached_hit
+                        && let Ok(Some((re_base, re_diag, re_complete))) =
+                            load_biff_fast_for_stage(staged, &data, has_vba)
                     {
-                        (fb_base, fb_diag, false, d, false)
+                        match check_wb_invariants(&re_base, &re_diag) {
+                            Ok(()) => {
+                                let d = collect_incremental_diffs(&re_base)?;
+                                (re_base, re_diag, re_complete, d, true)
+                            }
+                            Err(re_err) => {
+                                ensure_staged_on_disk(
+                                    staged,
+                                    in_mem_cfb.as_deref(),
+                                    &mut staged_on_disk,
+                                )?;
+                                let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+                                if check_wb_invariants(&fb_base, &fb_diag).is_err() {
+                                    return Err(re_err);
+                                }
+                                let d = collect_incremental_diffs(&fb_base)?;
+                                (fb_base, fb_diag, false, d, false)
+                            }
+                        }
                     } else {
-                        return Err(fast_err);
+                        ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
+                        let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+                        if check_wb_invariants(&fb_base, &fb_diag).is_err() {
+                            return Err(wb_err);
+                        }
+                        let d = collect_incremental_diffs(&fb_base)?;
+                        (fb_base, fb_diag, false, d, false)
                     }
                 }
             }
         }
-        _ => {
-            if cached_hit
-                && let Ok(Some((re_base, re_diag, re_complete))) =
-                    load_biff_fast_for_stage(staged, &data, has_vba)
-                && check_wb_invariants(&re_base, &re_diag).is_ok()
-                && let Ok(d) = collect_incremental_diffs(&re_base)
-            {
-                (re_base, re_diag, re_complete, d, true)
-            } else {
-                ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
-                let (fb_base, fb_diag) = super::load_rust(staged, None)?;
-                check_wb_invariants(&fb_base, &fb_diag)?;
-                let d = collect_incremental_diffs(&fb_base)?;
-                (fb_base, fb_diag, false, d, false)
-            }
+        None => {
+            ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
+            let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+            check_wb_invariants(&fb_base, &fb_diag)?;
+            let d = collect_incremental_diffs(&fb_base)?;
+            (fb_base, fb_diag, false, d, false)
         }
     };
 
@@ -4432,7 +4554,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         } else {
             sst_appender.get_loaded()
         };
-        let reloc = layout.relocate_with_globals_opt(
+        let mut reloc = layout.relocate_with_globals_opt(
             &data,
             sst_opt,
             &GlobalsAppend::default(),
@@ -4441,6 +4563,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                 reset_recalc_id: reset_recalc,
             },
         )?;
+        meta::apply_fixed_view_visibility_to_stream(&mut reloc.bytes, &reloc.layout, Some(&base), wb)?;
         can_filter_unchanged &= !reloc.sst_slots_mutated;
         let committed = commit_cfb_workbook_stream(
             staged,
@@ -4462,6 +4585,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
             }
         }
         edits.extend(legacy_sst_edits);
+        edits.extend(meta::collect_fixed_view_visibility_edits(&data, &layout, Some(&base), wb)?);
         if reset_recalc {
             let r = layout.recalc_field.clone().context("缺少可验证的自动重算记录")?;
             edits.push((r, vec![0; 4]));

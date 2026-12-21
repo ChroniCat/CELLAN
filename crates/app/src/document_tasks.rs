@@ -655,6 +655,18 @@ impl DocumentTasks {
         self.last_save_receipt_check.take()
     }
 
+    pub(crate) fn arm_format_pause(&mut self, wb: &Workbook, doc_gen: u64) {
+        if let Some(target) = wb.path.clone() {
+            self.autosave_paused_for_format = Some(AutosaveFormatPause {
+                doc_gen: Some(doc_gen),
+                last_edit: self.last_edit,
+                target,
+                biff8_source: wb.biff8_source,
+            });
+            self.autosave_retry_at = None;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_save_start_generation_for_test(&mut self, generation: Option<u64>) {
         self.save_start_generation = generation;

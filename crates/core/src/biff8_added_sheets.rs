@@ -147,7 +147,7 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && sheet.tables.is_empty()
             && sheet.cf.blocks.is_empty()
             && sheet.dv.is_empty()
-            && sheet.filter.is_none()
+            && crate::xls_autofilter::can_write_sheet(sheet)
             && sheet.sparklines.is_empty()
             && sheet.scenarios.is_empty()
             && sheet.textboxes.is_empty()
@@ -167,8 +167,6 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && sheet.col_styles.is_empty()
             && sheet.rows.default_size() == crate::layout::DEFAULT_ROW_H
             && sheet.cols.default_size() == crate::layout::DEFAULT_COL_W
-            && sheet.show_gridlines
-            && sheet.show_headings
             && sheet.outline_symbols,
         "新增工作表「{name}」包含暂不支持原包写回的对象或格式，请另存为 .xlsx"
     );
@@ -202,7 +200,11 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
                 .intervals()
                 .last()
                 .is_none_or(|p| p.1 <= 65535)
-            && sheet.hidden_rows.is_empty()
+            && sheet
+                .hidden_rows
+                .intervals()
+                .last()
+                .is_none_or(|p| p.1 <= 65535)
             && sheet
                 .hidden_cols
                 .intervals()
@@ -349,12 +351,22 @@ pub(crate) fn append(
     let mut formulas = FormulaGlobalsAppender::from_stream(&staged, &layout)?;
     let mut sst = SstAppender::from_stream(&staged, &layout)?;
     let mut rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
+    let mut new_filter_dbs: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
     for (si, sheet) in wb.sheets.iter().enumerate().skip(first_new) {
+        let autofilter = sheet.filter.as_ref().map(|f| {
+            new_filter_dbs.push((si, f.range));
+            let mut recs = Vec::new();
+            crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |tag, body| {
+                recs.push((tag, body.to_vec()));
+            });
+            Some(recs)
+        });
         let mut patch = WorksheetPatch {
             default_cell_xf: styles.default_cell_xf(),
             merges: (!sheet.merges.is_empty()).then(|| sheet.merges.to_vec()),
             freeze: sheet.freeze.map(Some),
             zoom_scale: (sheet.zoom_scale != 100).then_some(sheet.zoom_scale),
+            autofilter,
             ..Default::default()
         };
         for (r, px) in sheet.rows.custom_pairs() {
@@ -364,6 +376,9 @@ pub(crate) fn append(
             patch.cols.entry(c).or_default().width_px = Some(Some(px));
         }
         for &r in sheet.hidden_rows_user.iter() {
+            patch.rows.entry(r).or_default().hidden = Some(true);
+        }
+        for &r in sheet.hidden_rows.iter() {
             patch.rows.entry(r).or_default().hidden = Some(true);
         }
         for &c in sheet.hidden_cols.iter() {
@@ -400,6 +415,9 @@ pub(crate) fn append(
             .with_context(|| format!("无法写入新增工作表「{}」", sheet.name))?;
         sst.adjust_total_refs(updated.sst_ref_delta);
         rewrites[idx] = SheetRewrite::Replaced(updated.bytes);
+    }
+    for (bof_idx, range) in new_filter_dbs {
+        formulas.append_new_filter_database(bof_idx, range)?;
     }
     let mut globals = GlobalsAppend::default();
     styles.apply_to_globals_append(&mut globals);
