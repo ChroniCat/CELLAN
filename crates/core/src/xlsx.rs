@@ -3323,6 +3323,12 @@ impl SaveReceipt {
     ) -> RetiredSaveBaselines {
         let (package_template, package_current, retired_xlsb_baseline) =
             self.apply_to_disposing_old(wb);
+        if !wb.links.is_empty()
+            && let Some(old_path) = wb.path.as_deref()
+        {
+            let old = old_path.to_owned();
+            crate::xlinks::rebase_links_between_paths(&mut wb.links, &old, target);
+        }
         wb.path = Some(target.to_owned());
         wb.draft_title = None;
         let retired_base_package = wb.base_package.take();
@@ -5177,7 +5183,12 @@ fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt>
         .suffix(&format!(".{extension}"))
         .tempfile_in(parent)?
         .into_temp_path();
-    let mut receipt = crate::document_sign::with_unsigned_snapshot(wb, |copy| {
+    let mut receipt = crate::document_sign::with_unsigned_snapshot(wb, |mut copy| {
+        if let Some(orig_path) = wb.path.as_deref()
+            && !copy.links.is_empty()
+        {
+            crate::xlinks::rebase_links_between_paths(&mut copy.links, orig_path, path);
+        }
         let source = copy.path.clone().context("缺少独立保存基准")?;
         // The offline binary patcher requires its original path and digest.
         // This source is the unsigned working copy in a private directory.
@@ -5489,6 +5500,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let mut trusted_sigs = (!is_xls && !is_xlsb && std::env::var("SC_CORRUPT_TMP").is_err())
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
+    if let Some(old_path) = wb.path.as_deref()
+        && crate::xlinks::needs_rebase_for_paths(&wb.links, old_path, path)
+    {
+        let old = old_path.to_owned();
+        crate::xlinks::rebase_links_between_paths(&mut wb.to_mut().links, &old, path);
+    }
     let provider = office::uses_provider(wb,path);
     let patch_source = biff8::objects::patch_source(wb, path);
     let fresh_objects = is_xls && !provider && patch_source.is_none() && biff8::objects::has_reports(wb);

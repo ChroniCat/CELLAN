@@ -150,3 +150,34 @@ pub(super) fn update_cache(
     }
     Some(out)
 }
+
+/// Inject `<mc:AlternateContent>...<xxl21:absoluteUrl r:id="{rid}"/>...</mc:AlternateContent>`
+/// right before `<externalBook>` inside an existing `externalLinkN.xml`.
+pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    let rel_ns = if root.tag_name().namespace() == Some("http://purl.oclc.org/ooxml/spreadsheetml/main")
+    {
+        "http://purl.oclc.org/ooxml/officeDocument/relationships"
+    } else {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    };
+    let r_binding = if root.lookup_namespace_uri(Some("r")) == Some(rel_ns) {
+        String::new()
+    } else {
+        format!(r#" xmlns:r="{rel_ns}""#)
+    };
+    let markup = format!(
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:xxl21="http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021" Requires="xxl21"><xxl21:absoluteUrl{r_binding} r:id="{}"/></mc:Choice></mc:AlternateContent>"#,
+        xml_escape(rid)
+    );
+    if let Some(book) = root
+        .children()
+        .find(|n| main_child(*n, root, "externalBook"))
+    {
+        let mut out = xml.to_owned();
+        out.insert_str(book.range().start, &markup);
+        return Ok(out);
+    }
+    append_to_node(xml, root, &markup)
+}

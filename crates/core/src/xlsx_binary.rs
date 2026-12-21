@@ -24,8 +24,8 @@ fn read_sheet_formulas_sparse<RS: std::io::Read + std::io::Seek>(
 fn load_one_sheet<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     smeta: &format::XlsbSheetMeta,
-    style_ids: &[u16],
-    sst: &[crate::model::CellText],
+    styles: &format::XlsbStyles,
+    sst: &format::XlsbSst,
     palette: &[[u8; 3]],
     control: Option<&LoadControl>,
 ) -> Result<(Sheet, bool)> {
@@ -38,7 +38,7 @@ fn load_one_sheet<R: std::io::Read + std::io::Seek>(
         let entry = zip.by_name(&smeta.part).with_context(|| {
             format!("缺少 XLSB 工作表部件 {}", smeta.part)
         })?;
-        format::load_sheet_from_stream(entry, &mut sh, style_ids, sst, palette)?
+        format::load_sheet_from_stream(entry, &mut sh, styles, sst, palette)?
     };
     if !raw_links.is_empty() {
         let rels = if raw_links.iter().any(|l| l.rid.is_some()) {
@@ -94,13 +94,13 @@ pub(super) fn load_xlsb_from_bytes(
     wb.sheets.clear();
 
     let theme_palette = format::theme_palette_with_part(&mut zip, meta.theme_part.as_deref());
-    let style_ids = format::read_styles_with_palette(
+    let styles = format::read_styles_with_palette(
         &mut zip,
         meta.style_part.as_deref(),
         &theme_palette,
         &mut wb,
     )?;
-    let sst = format::read_shared_strings(&mut zip, meta.sst_part.as_deref(), false)?;
+    let sst = format::read_shared_strings(&mut zip, meta.sst_part.as_deref(), false, &styles.fonts)?;
 
     let sheet_count = meta.sheets.len();
     let mut sheet_has_formulas = Vec::with_capacity(sheet_count);
@@ -116,7 +116,7 @@ pub(super) fn load_xlsb_from_bytes(
     if helper_count == 0 {
         for smeta in &meta.sheets {
             let (sh, has_formulas) =
-                load_one_sheet(&mut zip, smeta, &style_ids, &sst, &theme_palette, control)?;
+                load_one_sheet(&mut zip, smeta, &styles, &sst, &theme_palette, control)?;
             wb.sheets.push(sh);
             sheet_has_formulas.push(has_formulas);
         }
@@ -131,7 +131,7 @@ pub(super) fn load_xlsb_from_bytes(
         let slots: Vec<Mutex<Option<Result<(Sheet, bool)>>>> =
             (0..sheet_count).map(|_| Mutex::new(None)).collect();
         let meta_sheets = &meta.sheets;
-        let style_ids_ref = &style_ids;
+        let styles_ref = &styles;
         let sst_ref = &sst;
         let palette_ref = &theme_palette;
         let slots_ref = &slots;
@@ -163,7 +163,7 @@ pub(super) fn load_xlsb_from_bytes(
                 let res = load_one_sheet(
                     &mut local_zip,
                     &meta_sheets[idx],
-                    style_ids_ref,
+                    styles_ref,
                     sst_ref,
                     palette_ref,
                     control,

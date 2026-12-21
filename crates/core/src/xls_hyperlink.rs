@@ -58,7 +58,7 @@ fn decode_file_moniker(data: &[u8], at: &mut usize) -> Option<String> {
         let char_bytes = u32::from_le_bytes(unicode_block[0..4].try_into().ok()?) as usize;
         let key_val = u16::from_le_bytes([unicode_block[4], unicode_block[5]]);
         if key_val == 3 && char_bytes <= unicode_block.len().saturating_sub(6) {
-            string(&unicode_block[6..6 + char_bytes])?
+            prepend_c_anti(string(&unicode_block[6..6 + char_bytes])?, c_anti)
         } else {
             decode_ansi_file_path(ansi_bytes, c_anti)
         }
@@ -68,18 +68,39 @@ fn decode_file_moniker(data: &[u8], at: &mut usize) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+fn is_relative_file_moniker_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b[0] == b'\\' || b[0] == b'/' {
+        return false;
+    }
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return false;
+    }
+    true
+}
+
+fn prepend_c_anti(decoded: String, c_anti: usize) -> String {
+    if c_anti == 0 || !is_relative_file_moniker_path(&decoded) {
+        return decoded;
+    }
+    let mut out = String::with_capacity(c_anti.saturating_mul(3).saturating_add(decoded.len()));
+    for _ in 0..c_anti {
+        out.push_str("..\\");
+    }
+    out.push_str(&decoded);
+    out
+}
+
 fn decode_ansi_file_path(ansi_bytes: &[u8], c_anti: usize) -> String {
     let trimmed = match ansi_bytes.iter().position(|&b| b == 0) {
         Some(pos) => &ansi_bytes[..pos],
         None => ansi_bytes,
     };
     let (decoded, _) = encoding_rs::GBK.decode_without_bom_handling(trimmed);
-    let mut out = String::new();
-    for _ in 0..c_anti {
-        out.push_str("..\\");
-    }
-    out.push_str(&decoded);
-    out
+    prepend_c_anti(decoded.into_owned(), c_anti)
 }
 
 pub(crate) fn decode(data: &[u8]) -> Option<((u32, u32), Hyperlink)> {
@@ -333,5 +354,52 @@ mod tests {
         assert_eq!(pos, (5, 0));
         assert!(link.external);
         assert_eq!(link.target, "发票.pdf");
+    }
+
+    #[test]
+    fn decodes_unicode_relative_file_moniker_with_c_anti_traversal() {
+        let make_fm = |c_anti: u16, ansi: &[u8], unicode: &str| -> Vec<u8> {
+            let mut fm = Vec::new();
+            for n in [1u16, 1, 2, 2] {
+                fm.extend(n.to_le_bytes());
+            }
+            fm.extend(LINK);
+            fm.extend(2u32.to_le_bytes());
+            fm.extend(0x0003u32.to_le_bytes());
+            fm.extend(FILE_MONIKER);
+            fm.extend(c_anti.to_le_bytes());
+            fm.extend((ansi.len() as u32).to_le_bytes());
+            fm.extend(ansi);
+            fm.extend(0xffffu16.to_le_bytes());
+            fm.extend(0xdeadu16.to_le_bytes());
+            fm.extend([0u8; 20]);
+            let uni: Vec<u8> = unicode
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            fm.extend(((uni.len() + 6) as u32).to_le_bytes());
+            fm.extend((uni.len() as u32).to_le_bytes());
+            fm.extend(3u16.to_le_bytes());
+            fm.extend(uni);
+            fm
+        };
+
+        let (_, rel1) = decode(&make_fm(1, b"sub\\book.xlsx\0", r"附件\预算表.xlsx")).unwrap();
+        assert_eq!(rel1.target, r"..\附件\预算表.xlsx");
+
+        let (_, rel2) = decode(&make_fm(2, b"sub\\book.xlsx\0", r"共享\2026报表.xlsx")).unwrap();
+        assert_eq!(rel2.target, r"..\..\共享\2026报表.xlsx");
+
+        let (_, rel0) = decode(&make_fm(0, b"book.xlsx\0", "发票.pdf")).unwrap();
+        assert_eq!(rel0.target, "发票.pdf");
+
+        // Absolute Unicode paths must never be corrupted with leading `..\`.
+        let (_, abs_drive) =
+            decode(&make_fm(1, b"D:\\book.xlsx\0", r"D:\财务\预算表.xlsx")).unwrap();
+        assert_eq!(abs_drive.target, r"D:\财务\预算表.xlsx");
+
+        let (_, abs_unc) =
+            decode(&make_fm(2, b"\\\\srv\\s\\a.xlsx\0", r"\\srv\share\预算表.xlsx")).unwrap();
+        assert_eq!(abs_unc.target, r"\\srv\share\预算表.xlsx");
     }
 }

@@ -942,11 +942,101 @@ mod tests {
         ));
         let mut wb = Workbook::new_blank();
         wb.sheets[0].dv_dirty = true;
-        let msg = save::format_save_error_detail(
-            &wb,
-            "原包写回只接受已有单元格的数值、布尔值或文本".into(),
+        assert_eq!(
+            save::format_save_error_detail(
+                &wb,
+                "原包写回只接受已有单元格的数值、布尔值或文本".into(),
+            )
+            .contains("无法原位写回旧版 .xls"),
+            true
         );
-        assert!(msg.contains("无法原位写回旧版 .xls"));
+    }
+
+    #[test]
+    fn save_as_different_directory_rebases_live_and_saved_xlinks_and_clears_cache() {
+        let env = TestEnv::new("save-as-rebase-xlinks");
+        let v1 = env.path("v1");
+        let v2 = env.path("v2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+
+        let src_v1 = v1.join("价格表.xlsx");
+        let mut src_wb = Workbook::new_blank();
+        src_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                formula: None,
+                value: sheetcore::Value::Number(321.0),
+            },
+        );
+        sheetcore::xlsx::save_atomic(&src_v1, &src_wb).unwrap();
+
+        let main_v1 = v1.join("main.xlsx");
+        let mut host = MockDocIoHost::new();
+        host.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                formula: Some("=[1]Sheet1!A1".into()),
+                value: sheetcore::Value::Empty,
+            },
+        );
+        host.wb.links.push(sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "价格表.xlsx".into(),
+            abs: None,
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        sheetcore::xlsx::save_atomic(&main_v1, &host.wb).unwrap();
+        host.wb = sheetcore::xlsx::load(&main_v1).unwrap();
+        host.xlink_resolved
+            .insert((host.doc_uid, 1), Some(src_v1.clone()));
+
+        let moved_v2 = v2.join("moved.xlsx");
+        let target = sheetcore::xlsx::SaveTarget::prepare_deferred(&host.wb, &moved_v2).unwrap();
+        save::start_document_save_to(
+            &mut host.wb,
+            &mut host.tasks,
+            None,
+            true,
+            &[],
+            None,
+            host.doc_gen,
+            None,
+            Some(target),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while host.tasks.saving.is_some() {
+            save::poll_save(&mut host);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(host.wb.path.as_deref(), Some(moved_v2.as_path()));
+        assert_eq!(host.wb.links[0].target, "../v1/价格表.xlsx");
+        assert_eq!(
+            host.wb.links[0].abs.as_deref(),
+            Some(sheetcore::xlinks::path_to_file_url(&src_v1).as_str())
+        );
+        assert!(
+            !host.xlink_resolved.contains_key(&(host.doc_uid, 1)),
+            "Save As to new path must invalidate stale xlink_resolved cache"
+        );
+        let mut reopened = sheetcore::xlsx::load(&moved_v2).unwrap();
+        assert_eq!(reopened.links[0].target, "../v1/价格表.xlsx");
+        assert_eq!(
+            reopened.links[0].abs.as_deref(),
+            Some(sheetcore::xlinks::path_to_file_url(&src_v1).as_str())
+        );
+        let rep = sheetcore::xlinks::refresh(&mut reopened);
+        assert_eq!(rep.ok, 1, "{:?}", rep.failed);
+        assert_eq!(
+            sheetcore::formula::eval_formula(&reopened, 0, "=[1]Sheet1!A1"),
+            sheetcore::formula::FValue::Number(321.0)
+        );
     }
 
     #[test]

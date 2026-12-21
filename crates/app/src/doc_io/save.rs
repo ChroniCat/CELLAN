@@ -1243,6 +1243,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // copy must never acknowledge a write to the old path.
                         leave_source = previous_host_path;
                         *a.recent_cache = None;
+                        let uid = *c.doc_uid;
+                        a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
+                        a.xlink_tab_uids.retain(|&(doc_uid, _), _| doc_uid != uid);
+                        a.xlink_tab_gens.retain(|&(doc_uid, _), _| doc_uid != uid);
                         if !applied
                             && !c.wb.calc_manual
                             && !c.doc.calc.manual_calc
@@ -1397,6 +1401,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 H::stop_parked_doc_session_at(doc, Some(source));
                             }
                             *a.recent_cache = None;
+                            let uid = doc.core.doc_uid;
+                            a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
+                            a.xlink_tab_uids.retain(|&(doc_uid, _), _| doc_uid != uid);
+                            a.xlink_tab_gens.retain(|&(doc_uid, _), _| doc_uid != uid);
                         }
                         let partial = !applied
                             && doc.core.tasks.last_save_adoption

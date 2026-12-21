@@ -382,10 +382,18 @@ fn lex(src: &str) -> Result<Vec<Tok>, ErrKind> {
             b'[' => {
                 i += 1;
                 let start = i;
-                while i < bytes.len() && bytes[i] != b']' {
-                    i += 1;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        i += 1;
+                    }
                 }
-                if i >= bytes.len() {
+                if depth != 0 {
                     return Err(ErrKind::Value);
                 }
                 let name = src[start..i].to_string();
@@ -1221,7 +1229,7 @@ impl Parser {
                 }
                 if let Node::Ref(end) = rhs {
                     let same_ci = |a: &Option<String>, b: &Option<String>| match (a, b) {
-                        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                        (Some(x), Some(y)) => crate::path_norm::eq_nfc_case_insensitive(x, y),
                         (None, None) => true,
                         _ => false,
                     };
@@ -1333,15 +1341,13 @@ fn decode_err_ident(name: &str) -> Option<ErrKind> {
     })
 }
 
-/// `'[预算.xlsx]Sheet1'` → `(Some("预算.xlsx"), "Sheet1")`；`'[1]'` → `(Some("1"), "")`；没有书名就原样返回
+/// `'[预算.xlsx]Sheet1'` → `(Some("预算.xlsx"), "Sheet1")`；`'[报表[终稿].xlsx]Sheet1'` → `(Some("报表[终稿].xlsx"), "Sheet1")`；`'[1]'` → `(Some("1"), "")`；没有书名就原样返回
 fn split_book_sheet(name: &str) -> (Option<String>, String) {
-    if let Some(close) = name.rfind(']') {
-        if let Some(open) = name[..close].rfind('[') {
-            let book = name[open + 1..close].to_string();
-            let sheet = name[close + 1..].to_string();
-            if !book.is_empty() {
-                return (Some(book), sheet);
-            }
+    if let Some((open, close)) = crate::refs::find_book_brackets(name) {
+        let book = name[open + 1..close].to_string();
+        let sheet = name[close + 1..].to_string();
+        if !book.is_empty() {
+            return (Some(book), sheet);
         }
     }
     (None, name.to_string())

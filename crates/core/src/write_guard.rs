@@ -35,6 +35,8 @@ struct Slot {
     holders: usize,
     paused: usize,
     file: Option<File>,
+    #[cfg(windows)]
+    last_identity: Option<(u32, u32, u32)>,
 }
 
 type Slots = HashMap<String, Arc<Mutex<Slot>>>;
@@ -51,13 +53,101 @@ fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
     slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 同一路径的不同写法（大小写、分隔符）共用一个占用。
+/// 同一路径的不同写法（大小写、分隔符、`\\?\`/`\\?\UNC\`、`.`/`..`、NFC/NFD）共用一个占用。
 fn key(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+    let abs = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        std::borrow::Cow::Owned(cwd.join(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let raw = crate::path_norm::normalize_nfc(&abs.to_string_lossy()).replace('/', "\\");
+    let stripped = if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw
+    };
+    let mut out = PathBuf::new();
+    for comp in Path::new(&stripped).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    let normalized = out.to_string_lossy().replace('/', "\\");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let probe = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(path)
+        .ok()?;
+    identity(&probe).filter(|&id| id != (0, 0, 0))
+}
+
+fn find_with_key(path: &Path) -> Option<(String, Arc<Mutex<Slot>>)> {
+    let k = key(path);
+    let candidates: Vec<(String, Arc<Mutex<Slot>>)> = {
+        let map = slots();
+        if let Some(slot) = map.get(&k) {
+            return Some((k, slot.clone()));
+        }
+        #[cfg(windows)]
+        {
+            if map.is_empty() {
+                return None;
+            }
+            map.iter().map(|(mk, s)| (mk.clone(), s.clone())).collect()
+        }
+        #[cfg(not(windows))]
+        {
+            return None;
+        }
+    };
+    #[cfg(windows)]
+    {
+        let target_id = path_identity(path)?;
+        for (slot_key, slot) in candidates {
+            let s = lock(&slot);
+            let slot_id = s
+                .file
+                .as_ref()
+                .and_then(identity)
+                .filter(|&id| id != (0, 0, 0))
+                .or(s.last_identity);
+            if slot_id == Some(target_id) {
+                drop(s);
+                return Some((slot_key, slot));
+            }
+        }
+        None
+    }
 }
 
 fn find(path: &Path) -> Option<Arc<Mutex<Slot>>> {
-    slots().get(&key(path)).cloned()
+    find_with_key(path).map(|(_, slot)| slot)
 }
 
 /// 没有持有者也没有替换进行中时，撤销登记。先取注册表锁再取槽位锁，与其他调用顺序一致。
@@ -168,6 +258,10 @@ fn settle(slot: &mut Slot, path: &Path) -> GuardState {
     }
     match open_guard(path) {
         Ok(file) => {
+            #[cfg(windows)]
+            {
+                slot.last_identity = identity(&file).filter(|&id| id != (0, 0, 0));
+            }
             slot.file = Some(file);
             GuardState::Held
         }
@@ -188,13 +282,51 @@ pub struct WriteGuard {
 impl WriteGuard {
     /// 登记占用并立即尝试占住文件。可能访问网络盘，不要在界面线程调用。
     pub fn hold(path: &Path) -> Self {
-        let key = key(path);
+        let initial_key = key(path);
+        // 先检查是否已有通过别名（8.3 短路径、符号链接、映射盘）登记的同一物理文件槽位。
+        #[cfg(windows)]
+        let probed_id = {
+            let need_probe = {
+                let map = slots();
+                !map.is_empty() && !map.contains_key(&initial_key)
+            };
+            if need_probe {
+                path_identity(path)
+            } else {
+                None
+            }
+        };
         // 在注册表锁内登记持有者，避免同时撤销登记的线程把刚取到的槽位移走。
-        let slot = {
+        let (key, slot) = {
             let mut map = slots();
-            let slot = map.entry(key.clone()).or_default().clone();
-            lock(&slot).holders += 1;
-            slot
+            if let Some(existing) = map.get(&initial_key).cloned() {
+                lock(&existing).holders += 1;
+                (initial_key, existing)
+            } else {
+                #[cfg(windows)]
+                let matched = probed_id.and_then(|target_id| {
+                    map.iter().find_map(|(mk, s)| {
+                        let guard = lock(s);
+                        let sid = guard
+                            .file
+                            .as_ref()
+                            .and_then(identity)
+                            .filter(|&id| id != (0, 0, 0))
+                            .or(guard.last_identity);
+                        (sid == Some(target_id)).then(|| (mk.clone(), s.clone()))
+                    })
+                });
+                #[cfg(not(windows))]
+                let matched: Option<(String, Arc<Mutex<Slot>>)> = None;
+                if let Some((mk, existing)) = matched {
+                    lock(&existing).holders += 1;
+                    (mk, existing)
+                } else {
+                    let slot = map.entry(initial_key.clone()).or_default().clone();
+                    lock(&slot).holders += 1;
+                    (initial_key, slot)
+                }
+            }
         };
         let guard = Self {
             path: path.to_owned(),
@@ -236,7 +368,7 @@ pub struct Paused {
 
 /// 暂停本进程对 `path` 的占用。没有占用时什么也不做。
 pub fn pause(path: &Path) -> Paused {
-    let Some(slot) = find(path) else {
+    let Some((slot_key, slot)) = find_with_key(path) else {
         return Paused { target: None };
     };
     {
@@ -245,7 +377,7 @@ pub fn pause(path: &Path) -> Paused {
         s.file = None;
     }
     Paused {
-        target: Some((path.to_owned(), key(path), slot)),
+        target: Some((path.to_owned(), slot_key, slot)),
     }
 }
 
@@ -271,30 +403,73 @@ pub fn is_held(path: &Path) -> bool {
     find(path).is_some_and(|slot| lock(&slot).file.is_some())
 }
 
-/// 读取 WPS/Excel 写在同目录的 `~$` 占用文件，返回其中的用户名（WPS 不写名字，返回空串）。
+/// 读取 Excel / WPS / LibreOffice 写在同目录的占用文件，返回其中的用户名
+/// （WPS 等不写名字时返回空串 `Some("")`；未发现占用文件时返回 `None`）。
 pub fn office_owner(path: &Path) -> Option<String> {
     use std::io::Read;
+    enum LockKind {
+        Office,
+        Wps,
+        LibreOffice,
+    }
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy();
-    let mut candidates = vec![format!("~${name}")];
+    let mut candidates = vec![(format!("~${name}"), LockKind::Office)];
     // Word 等程序在文件名较长时用 `~$` 替换前两个字符。
     let shortened: String = name.chars().skip(2).collect();
     if !shortened.is_empty() {
-        candidates.push(format!("~${shortened}"));
+        candidates.push((format!("~${shortened}"), LockKind::Office));
     }
-    candidates.into_iter().find_map(|candidate| {
+    // WPS 表格占用文件 `.~<name>`
+    candidates.push((format!(".~{name}"), LockKind::Wps));
+    // LibreOffice / OpenOffice 占用文件 `.~lock.<name>#`
+    candidates.push((format!(".~lock.{name}#"), LockKind::LibreOffice));
+
+    let mut fallback_empty = false;
+    for (candidate, kind) in candidates {
         let mut buf = Vec::with_capacity(512);
-        File::open(dir.join(candidate))
-            .ok()?
-            .take(512)
-            .read_to_end(&mut buf)
-            .ok()?;
-        Some(parse_owner(&buf))
-    })
+        let Ok(file) = File::open(dir.join(candidate)) else {
+            continue;
+        };
+        if file.take(512).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let owner = match kind {
+            LockKind::Office => parse_owner(&buf),
+            LockKind::Wps => parse_wps_owner(&buf),
+            LockKind::LibreOffice => parse_libreoffice_owner(&buf),
+        };
+        if !owner.is_empty() {
+            return Some(owner);
+        }
+        fallback_empty = true;
+    }
+    fallback_empty.then(String::new)
+}
+
+fn decode_ansi_owner(raw: &[u8]) -> String {
+    let raw = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return utf8.trim().to_owned();
+    }
+    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(raw);
+    let trimmed = decoded.trim();
+    if !had_errors || trimmed.chars().any(|c| c != '\u{FFFD}') {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// `~$` 文件布局：第 0 字节为 ANSI 名字长度，随后是名字并以空格补足到 55 字节；
-/// 第 55–56 字节为 UTF-16 名字长度，随后是 UTF-16LE 名字。优先取 UTF-16，中文名不会乱码。
+/// 第 55–56 字节为 UTF-16 名字长度，随后是 UTF-16LE 名字。优先取 UTF-16，中文名不会乱码；
+/// 仅有 ANSI 字段时依次按 UTF-8 / GB18030 解码，兼容旧版中文 Windows Office 与 WPS。
 fn parse_owner(buf: &[u8]) -> String {
     if buf.len() >= 57 {
         let n = usize::from(u16::from_le_bytes([buf[55], buf[56]]));
@@ -304,22 +479,105 @@ fn parse_owner(buf: &[u8]) -> String {
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let name = String::from_utf16_lossy(&units);
-            if !name.trim().is_empty() {
-                return name.trim().to_owned();
+            let trimmed = name.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
             }
         }
     }
     match buf.first() {
         Some(&n) if n > 0 && usize::from(n) < buf.len().min(55) => {
-            let raw = &buf[1..=usize::from(n)];
-            if raw.is_ascii() {
-                String::from_utf8_lossy(raw).trim().to_owned()
-            } else {
-                String::new()
-            }
+            decode_ansi_owner(&buf[1..=usize::from(n)])
         }
         _ => String::new(),
     }
+}
+
+/// 解析 WPS `.~<name>` 占用文件：优先复用 Office 二进制布局，
+/// 若为纯文本格式则解码单行用户名，遇到空文件或未知二进制头则安全返回空串。
+fn parse_wps_owner(buf: &[u8]) -> String {
+    let parsed = parse_owner(buf);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    if buf.is_empty() || (buf.len() >= 55 && buf[0] == 0) {
+        return String::new();
+    }
+    // 排除明显包含非文本控制字节的二进制锁文件
+    let trimmed_bytes = match buf.iter().position(|&b| b == 0) {
+        Some(0) => return String::new(),
+        Some(pos) => &buf[..pos],
+        None => buf,
+    };
+    if trimmed_bytes
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))
+    {
+        return String::new();
+    }
+    let text = decode_ansi_owner(trimmed_bytes);
+    let line = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if line.is_empty() || line.chars().count() > 128 || line.chars().any(char::is_control) {
+        return String::new();
+    }
+    line.to_owned()
+}
+
+/// 解析 LibreOffice `.~lock.<name>#` 占用文件：
+/// 标准格式为 `DisplayName,SystemUser,HostName,DateTime,FileURL;`（逗号可由 `\,` 转义）。
+/// 优先返回 DisplayName，未填写时回退至 SystemUser。
+fn parse_libreoffice_owner(buf: &[u8]) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    let text = decode_ansi_owner(buf);
+    let line = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if line.is_empty() {
+        return String::new();
+    }
+    let mut fields: Vec<String> = Vec::with_capacity(5);
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(next, ',' | '\\' | ';')
+        {
+            cur.push(next);
+            chars.next();
+            continue;
+        }
+        if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+            if fields.len() >= 2 {
+                break;
+            }
+            continue;
+        }
+        if ch == ';' && fields.is_empty() {
+            break;
+        }
+        cur.push(ch);
+    }
+    fields.push(cur);
+    for idx in 0..2 {
+        if let Some(val) = fields.get(idx).map(|s| s.trim())
+            && !val.is_empty()
+        {
+            return val.to_owned();
+        }
+    }
+    String::new()
 }
 
 #[cfg(all(test, windows))]
@@ -486,5 +744,140 @@ mod tests {
         wps[56] = 0;
         assert_eq!(parse_owner(&wps), "");
         assert_eq!(parse_owner(&[]), "");
+    }
+
+    #[test]
+    fn write_guard_key_normalizes_verbatim_unc_dotdot_nfc_and_prevents_self_block() {
+        assert_eq!(
+            key(Path::new(r"D:\Finance\book.xlsx")),
+            key(Path::new(r"\\?\D:\Finance\book.xlsx"))
+        );
+        assert_eq!(
+            key(Path::new(r"D:\Finance\book.xlsx")),
+            key(Path::new(r"d:/finance/sub/.././book.xlsx"))
+        );
+        assert_eq!(
+            key(Path::new(r"\\filesrv\share\dir\book.xlsx")),
+            key(Path::new(r"\\?\UNC\FILESRV\share\dir\sub\..\book.xlsx"))
+        );
+        assert_eq!(
+            key(Path::new("D:\\dir\\Café.xlsx")),
+            key(Path::new("D:\\dir\\Cafe\u{0301}.xlsx"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = dir.path().join("台账.xlsx");
+        crate::xlsx::save_atomic(&path, &workbook(1.0)).unwrap();
+
+        // Hold with verbatim `\\?\` canonical path, save with regular path and dotdot path -> no self-block.
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let dotdot = sub.join("..").join("台账.xlsx");
+        let guard = WriteGuard::hold(&canonical);
+        assert!(is_held(&path));
+        assert!(is_held(&dotdot));
+
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(9.0), formula: None });
+        crate::xlsx::save_atomic(&path, &wb).expect("normal path save must pause verbatim-held guard");
+        assert_eq!(guard.refresh(), GuardState::Held);
+
+        wb = crate::xlsx::load(&dotdot).unwrap();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(12.0), formula: None });
+        crate::xlsx::save_atomic(&dotdot, &wb).expect("dotdot path save must pause verbatim-held guard");
+        assert_eq!(guard.refresh(), GuardState::Held);
+        assert_eq!(crate::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(12.0));
+
+        // File-identity fallback via NTFS hard link (distinct path strings, same file index).
+        let alias = dir.path().join("alias_hardlink.xlsx");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(is_held(&alias), "hardlink alias must match held guard by file identity");
+        {
+            let _paused = pause(&alias);
+            assert_eq!(guard.refresh(), GuardState::Paused);
+            writer(&alias).expect("pausing via file-identity alias must release write lock");
+        }
+        assert_eq!(guard.refresh(), GuardState::Held);
+        drop(guard);
+        assert!(!is_held(&path));
+    }
+
+    #[test]
+    fn office_owner_decodes_cjk_ansi_and_probes_wps_and_libreoffice_locks() {
+        // 1. ANSI-only `~$` lock file with GB18030 CJK username (UTF-16 length = 0).
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode("财务部_张三");
+        let mut gb_buf = vec![0x20u8; 165];
+        gb_buf[0] = gb_bytes.len() as u8;
+        gb_buf[1..1 + gb_bytes.len()].copy_from_slice(&gb_bytes);
+        gb_buf[55] = 0;
+        gb_buf[56] = 0;
+        assert_eq!(parse_owner(&gb_buf), "财务部_张三");
+
+        // 2. ANSI-only `~$` lock file with UTF-8 CJK username.
+        let utf8_bytes = "王五".as_bytes();
+        let mut utf8_buf = vec![0x20u8; 55];
+        utf8_buf[0] = utf8_bytes.len() as u8;
+        utf8_buf[1..1 + utf8_bytes.len()].copy_from_slice(utf8_bytes);
+        assert_eq!(parse_owner(&utf8_buf), "王五");
+
+        // 3. WPS `.~<name>` lock file probe (empty, binary Office GB18030, plain text, opaque binary).
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("预算表.xlsx");
+        std::fs::write(&doc, b"xlsx").unwrap();
+        let wps_lock = dir.path().join(".~预算表.xlsx");
+        std::fs::write(&wps_lock, b"").unwrap();
+        assert_eq!(office_owner(&doc), Some(String::new()));
+
+        std::fs::write(&wps_lock, &gb_buf).unwrap();
+        assert_eq!(office_owner(&doc), Some("财务部_张三".into()));
+
+        std::fs::write(&wps_lock, "陈七\r\n".as_bytes()).unwrap();
+        assert_eq!(office_owner(&doc), Some("陈七".into()));
+
+        std::fs::write(&wps_lock, [0x01u8, 0x00, 0xFF, 0xFE, 0x02]).unwrap();
+        assert_eq!(office_owner(&doc), Some(String::new()));
+        std::fs::remove_file(&wps_lock).unwrap();
+
+        // 4. LibreOffice `.~lock.<name>#` lock file probe (DisplayName, blank fallback to SystemUser, escaped comma).
+        let lo_lock = dir.path().join(".~lock.预算表.xlsx#");
+        std::fs::write(
+            &lo_lock,
+            "李四,lisi,FINANCE-PC,21.12.2026 10:30,file:///C:/Users/lisi/AppData/Roaming/LibreOffice/4;",
+        )
+        .unwrap();
+        assert_eq!(office_owner(&doc), Some("李四".into()));
+
+        std::fs::write(
+            &lo_lock,
+            ",lisi,FINANCE-PC,21.12.2026 10:30,file:///C:/Users/lisi/AppData/Roaming/LibreOffice/4;",
+        )
+        .unwrap();
+        assert_eq!(office_owner(&doc), Some("lisi".into()));
+
+        std::fs::write(
+            &lo_lock,
+            "Zhang\\, San,zhangsan,FINANCE-PC,21.12.2026 10:30,file:///C:/Users/zhangsan;",
+        )
+        .unwrap();
+        assert_eq!(office_owner(&doc), Some("Zhang, San".into()));
+
+        // End-to-end Blocked state reports LibreOffice owner.
+        let writer_handle = File::options()
+            .read(true)
+            .write(true)
+            .share_mode(0x1)
+            .open(&doc)
+            .unwrap();
+        let guard = WriteGuard::hold(&doc);
+        assert_eq!(
+            guard.refresh(),
+            GuardState::Blocked {
+                office: Some("Zhang, San".into()),
+            }
+        );
+        drop(writer_handle);
+        std::fs::remove_file(&lo_lock).unwrap();
+        assert_eq!(guard.refresh(), GuardState::Held);
     }
 }

@@ -361,6 +361,29 @@ fn parse_link_rids(xml: &str) -> (Option<String>, Option<String>) {
             _ => {}
         }
     }
+    if abs_rid.is_none()
+        && let Some(tail_at) = xml.rfind("</externalBook>")
+    {
+        let tail = &xml[tail_at..];
+        if tail.contains("absoluteUrl") {
+            let mut tr = Reader::from_str(tail);
+            loop {
+                match tr.read_event() {
+                    Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                        let qn = e.name();
+                        if qn.as_ref().rsplit(':').next() == Some("absoluteUrl")
+                            && let Some(v) = attr(&e, "id")
+                        {
+                            abs_rid = Some(v);
+                            break;
+                        }
+                    }
+                    Ok(Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
     (book_rid, abs_rid)
 }
 
@@ -709,10 +732,45 @@ pub struct ResolvedFilter {
     pub fallback_all: bool,
 }
 
+fn unquote_sheet_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains("''") {
+            std::borrow::Cow::Owned(inner.replace("''", "'"))
+        } else {
+            std::borrow::Cow::Borrowed(inner)
+        }
+    } else if trimmed.contains("''") {
+        std::borrow::Cow::Owned(trimmed.replace("''", "'"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
+fn find_sheet_slot(sheets: &[String], raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if let Some(pos) = sheets
+        .iter()
+        .position(|s| crate::path_norm::eq_nfc_case_insensitive(s, trimmed))
+    {
+        return Some(pos);
+    }
+    let unquoted = unquote_sheet_name(trimmed);
+    if unquoted.as_ref() != trimmed {
+        return sheets
+            .iter()
+            .position(|s| crate::path_norm::eq_nfc_case_insensitive(s, unquoted.as_ref()));
+    }
+    None
+}
+
 fn clean_sheet_key(name: Option<&str>) -> String {
     match name {
         None => String::new(),
-        Some(s) => s.trim().trim_matches('\'').to_lowercase(),
+        Some(s) => {
+            let unq = unquote_sheet_name(s);
+            crate::path_norm::normalize_nfc(unq.as_ref()).to_lowercase()
+        }
     }
 }
 
@@ -850,22 +908,25 @@ impl BookFilter {
                 if sheets.is_empty() {
                     Some(0)
                 } else {
-                    sheets.iter().position(|s| s.eq_ignore_ascii_case(sh))
+                    find_sheet_slot(sheets, sh)
                 }
             });
             let found = if let Some(slot) = want_slot {
                 defined_names
                     .iter()
-                    .find(|(nm, s, _)| nm.eq_ignore_ascii_case(&nm_lower) && *s == Some(slot))
+                    .find(|(nm, s, _)| {
+                        crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower)
+                            && *s == Some(slot)
+                    })
                     .or_else(|| {
-                        defined_names
-                            .iter()
-                            .find(|(nm, s, _)| nm.eq_ignore_ascii_case(&nm_lower) && s.is_none())
+                        defined_names.iter().find(|(nm, s, _)| {
+                            crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower) && s.is_none()
+                        })
                     })
             } else {
-                defined_names
-                    .iter()
-                    .find(|(nm, s, _)| nm.eq_ignore_ascii_case(&nm_lower) && s.is_none())
+                defined_names.iter().find(|(nm, s, _)| {
+                    crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower) && s.is_none()
+                })
             };
             if let Some((_, def_slot, refers)) = found {
                 let body = refers.trim().trim_start_matches('=');
@@ -888,7 +949,7 @@ impl BookFilter {
             let slot_opt = if sh_lower.is_empty() || sheets.is_empty() {
                 Some(0)
             } else {
-                sheets.iter().position(|s| s.eq_ignore_ascii_case(sh_lower))
+                find_sheet_slot(sheets, sh_lower)
             };
             if let Some(slot) = slot_opt {
                 let dst = by_slot.entry(slot).or_default();
@@ -898,8 +959,8 @@ impl BookFilter {
             }
         }
         for (s1, s2, rect) in &expanded.three_d {
-            let a = sheets.iter().position(|s| s.eq_ignore_ascii_case(s1));
-            let b = sheets.iter().position(|s| s.eq_ignore_ascii_case(s2));
+            let a = find_sheet_slot(sheets, s1);
+            let b = find_sheet_slot(sheets, s2);
             if let (Some(ia), Some(ib)) = (a, b) {
                 let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
                 for slot in lo..=hi {
@@ -1759,10 +1820,10 @@ pub fn link_differs_on_filter(
             let old_def = link
                 .defined_names
                 .iter()
-                .find(|(n, _, _)| n.eq_ignore_ascii_case(nm_lower));
+                .find(|(n, _, _)| crate::path_norm::eq_nfc_case_insensitive(n, nm_lower));
             let new_def = new_dnames
                 .iter()
-                .find(|(n, _, _)| n.eq_ignore_ascii_case(nm_lower));
+                .find(|(n, _, _)| crate::path_norm::eq_nfc_case_insensitive(n, nm_lower));
             if old_def != new_def {
                 return true;
             }
@@ -1771,8 +1832,8 @@ pub fn link_differs_on_filter(
     // 三维引用需要感知首尾之间工作表增删或重排（如 SHEETS([1]First:Third!A1)）
     for (s1, s2, _) in &bf.three_d {
         let span_of = |list: &[String]| -> Option<Vec<String>> {
-            let a = list.iter().position(|s| s.eq_ignore_ascii_case(s1))?;
-            let b = list.iter().position(|s| s.eq_ignore_ascii_case(s2))?;
+            let a = find_sheet_slot(list, s1)?;
+            let b = find_sheet_slot(list, s2)?;
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             Some(list[lo..=hi].to_vec())
         };
@@ -2133,14 +2194,20 @@ fn ensure_parts_inner(
             changed_parts += 1;
         } else if let Some(bytes) = existing_part_bytes {
             // Preserve the rIds and unrelated relationships of imported links without parsing full sheetDataSet.
-            let (book_rid, abs_rid) = parse_link_rids(&String::from_utf8_lossy(&bytes));
+            let part_xml = String::from_utf8_lossy(&bytes);
+            let (book_rid, abs_rid) = parse_link_rids(&part_xml);
             let rel_path = part_rels(&part);
             if let Some(original) = crate::patch::stage_read_part(path, &rel_path) {
                 let xml = std::str::from_utf8(&original)?;
                 let doc = roxmltree::Document::parse(xml)?;
                 let mut result = xml.to_owned();
+                let mut used_rids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
                     let id = node.attribute("Id");
+                    if let Some(id_val) = id {
+                        used_rids.insert(id_val.to_owned());
+                    }
                     let target = if id.is_some() && id == book_rid.as_deref() {
                         Some(normalize_ooxml_file_target(&link.target))
                     } else if id.is_some() && id == abs_rid.as_deref() {
@@ -2151,6 +2218,22 @@ fn ensure_parts_inner(
                             result.replace_range(old.range_value(), &xml_escape(target.as_ref()));
                         }
                     }
+                }
+                if abs_rid.is_none()
+                    && let Some(abs_raw) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let new_rid = (1usize..)
+                        .map(|n| format!("rId{n}"))
+                        .find(|cand| !used_rids.contains(cand))
+                        .unwrap();
+                    let abs_target = sanitize_new_ooxml_file_target(abs_raw);
+                    let add = format!(
+                        "<Relationship Id=\"{new_rid}\" Type=\"http://schemas.microsoft.com/office/2020/06/relationships/xlExternalLinkPath/xlPathMissing\" Target=\"{}\" TargetMode=\"External\"/>",
+                        xml_escape(&abs_target)
+                    );
+                    package::append_package_child(&mut result, "Relationship", &add)?;
+                    let updated_part = package::inject_absolute_url(&part_xml, &new_rid)?;
+                    crate::patch::append_entry(path, &part, updated_part.as_bytes())?;
                 }
                 if result != xml { crate::patch::append_entry(path, &rel_path, result.as_bytes())?; }
             }
@@ -2228,16 +2311,30 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
         .map(|s| format!("<sheetName val=\"{}\"/>", xml_escape(s)))
         .collect();
     let dnames = defined_names_xml(link);
+    let abs_block = if link.abs.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:xxl21=\"http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021\" Requires=\"xxl21\"><xxl21:absoluteUrl r:id=\"rId2\"/></mc:Choice></mc:AlternateContent>"
+    } else {
+        ""
+    };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><externalBook r:id=\"rId1\"><sheetNames>{names}</sheetNames>{dnames}{}</externalBook></externalLink>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{abs_block}<externalBook r:id=\"rId1\"><sheetNames>{names}</sheetNames>{dnames}{}</externalBook></externalLink>",
         sheet_data_xml_filtered(link, filter)
     )
 }
 
 fn link_rels_xml(link: &ExternalBook) -> String {
     let target = sanitize_new_ooxml_file_target(&link.target);
+    let abs_rel = if let Some(abs) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let abs_target = sanitize_new_ooxml_file_target(abs);
+        format!(
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.microsoft.com/office/2020/06/relationships/xlExternalLinkPath/xlPathMissing\" Target=\"{}\" TargetMode=\"External\"/>",
+            xml_escape(&abs_target)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/></Relationships>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>{abs_rel}</Relationships>",
         xml_escape(&target)
     )
 }
@@ -2398,6 +2495,15 @@ pub fn load_link_snapshot_filtered(
     Ok((sheets, vals, dnames))
 }
 
+fn strip_file_localhost(server: &str) -> Option<&str> {
+    let after = server
+        .as_bytes()
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case(b"localhost"))
+        .map(|_| &server[9..])?;
+    after.strip_prefix('/').or_else(|| after.strip_prefix('\\'))
+}
+
 /// 判断外部链接路径是否包含 UNC / 远程 URL（未经用户显式信任前不得静默探测，防 NTLM 凭据泄露与 SSRF）
 pub fn is_network_or_remote_target(raw: &str) -> bool {
     let t = raw.trim();
@@ -2408,13 +2514,19 @@ pub fn is_network_or_remote_target(raw: &str) -> bool {
         return true;
     }
     let low = t.to_ascii_lowercase();
+    let is_file_unc = if let Some(rest) = low.strip_prefix("file://") {
+        !rest.starts_with('/')
+            && !strip_file_localhost(rest).is_some_and(|local| !local.starts_with(['/', '\\']))
+    } else {
+        false
+    };
     low.starts_with("http://")
         || low.starts_with("https://")
         || low.starts_with("ftp://")
         || low.starts_with("dav://")
         || low.starts_with("file:////")
         || low.starts_with(r"file:\\\\")
-        || (low.starts_with("file://") && !low.starts_with("file:///"))
+        || is_file_unc
 }
 
 fn has_external_path_syntax(raw: &str) -> bool {
@@ -3353,7 +3465,14 @@ pub fn target_to_path(target: &str, base: Option<&Path>) -> Option<PathBuf> {
         let rest = &t[scheme.len() + 1..];
         if let Some(unc) = rest.strip_prefix("////") {
             format!("//{}", percent_decode(unc))
-        } else if let Some(local) = rest.strip_prefix("///") {
+        } else if let Some(local) = rest
+            .strip_prefix("///")
+            .or_else(|| {
+                rest.strip_prefix("//")
+                    .and_then(strip_file_localhost)
+                    .filter(|l| !l.starts_with(['/', '\\']))
+            })
+        {
             let dec = percent_decode(local);
             #[cfg(not(windows))]
             {
@@ -3472,7 +3591,10 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
         {
             continue;
         }
-        let Some(name) = live_names.iter().find(|n| n.eq_ignore_ascii_case(want)) else {
+        let Some(name) = live_names
+            .iter()
+            .find(|n| crate::path_norm::eq_nfc_case_insensitive(n, want))
+        else {
             continue;
         };
         let Some(part) = targets.get(name) else {
@@ -3550,7 +3672,10 @@ fn load_sheet_values_filtered(
                 continue;
             }
         }
-        let Some(name) = live_names.iter().find(|n| n.eq_ignore_ascii_case(want)) else {
+        let Some(name) = live_names
+            .iter()
+            .find(|n| crate::path_norm::eq_nfc_case_insensitive(n, want))
+        else {
             continue;
         };
         let range = match book.worksheet_range(name) {
@@ -3650,11 +3775,10 @@ pub fn sheet_slot(link: &ExternalBook, name: Option<&str>) -> Option<usize> {
     match name {
         None => Some(0),
         Some(n) => {
-            let want = n.trim().trim_matches('\'');
             if link.sheets.is_empty() {
                 Some(0)
             } else {
-                link.sheets.iter().position(|s| s.eq_ignore_ascii_case(want))
+                find_sheet_slot(&link.sheets, n)
             }
         }
     }
@@ -3826,13 +3950,14 @@ fn book_tokens(formula: &str) -> Vec<BookToken> {
                 if let Some(after_bang) =
                     crate::refs::consume_quoted_ext_qualifier(bytes, formula, i)
                 {
-                    if let Some(open) = formula[i..end].find('[')
-                        && let Some(close) = formula[i + open + 1..end].find(']')
+                    if end > i + 1
+                        && let Some((open, close)) =
+                            crate::refs::find_book_brackets(&formula[i + 1..end - 1])
                     {
-                        let at = i + open + 1;
+                        let inner_start = i + 1;
                         tokens.push(BookToken {
                             start,
-                            book: at..at + close,
+                            book: inner_start + open + 1..inner_start + close,
                             after_bang,
                             bracketed: true,
                         });
@@ -3851,15 +3976,28 @@ fn book_tokens(formula: &str) -> Vec<BookToken> {
                 }
             }
             b'[' => {
-                if let Some(after_bang) = crate::refs::consume_ext_qualifier(bytes, i)
-                    && let Some(close) = formula[i + 1..after_bang].find(']')
-                {
-                    tokens.push(BookToken {
-                        start,
-                        book: i + 1..i + 1 + close,
-                        after_bang,
-                        bracketed: true,
-                    });
+                if let Some(after_bang) = crate::refs::consume_ext_qualifier(bytes, i) {
+                    let mut j = i;
+                    let mut depth = 0usize;
+                    while j < after_bang {
+                        if bytes[j] == b'[' {
+                            depth += 1;
+                        } else if bytes[j] == b']' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if depth == 0 && j > i + 1 {
+                        tokens.push(BookToken {
+                            start,
+                            book: i + 1..j - 1,
+                            after_bang,
+                            bracketed: true,
+                        });
+                    }
                     i = after_bang;
                 } else {
                     // Skip a complete (possibly nested) structured selector.
@@ -3883,9 +4021,20 @@ fn book_tokens(formula: &str) -> Vec<BookToken> {
 }
 
 fn wb_has_sheet(wb: &Workbook, name: &str) -> bool {
-    wb.sheets
+    let trimmed = name.trim();
+    if wb
+        .sheets
         .iter()
-        .any(|s| s.name.eq_ignore_ascii_case(name))
+        .any(|s| crate::path_norm::eq_nfc_case_insensitive(&s.name, trimmed))
+    {
+        return true;
+    }
+    let unquoted = unquote_sheet_name(trimmed);
+    unquoted.as_ref() != trimmed
+        && wb
+            .sheets
+            .iter()
+            .any(|s| crate::path_norm::eq_nfc_case_insensitive(&s.name, unquoted.as_ref()))
 }
 
 fn reference_end(f: &str, start: usize) -> usize {
@@ -3925,12 +4074,52 @@ fn formula_constant(value: &crate::formula::FValue) -> String {
     }
 }
 
+fn book_needs_quotes(book: &str) -> bool {
+    book.is_empty()
+        || book.chars().any(|c| {
+            c.is_whitespace() || !(c.is_alphanumeric() || matches!(c, '_' | '.'))
+        })
+}
+
+fn sheet_part_valid_unquoted(sheet_part_raw: &str) -> bool {
+    if sheet_part_raw.is_empty() {
+        return true;
+    }
+    if sheet_part_raw.contains('\'') {
+        return false;
+    }
+    if let Some((a, b)) = sheet_part_raw.split_once(':') {
+        crate::refs::is_unquoted_local_sheet(a) && crate::refs::is_unquoted_local_sheet(b)
+    } else {
+        crate::refs::is_unquoted_local_sheet(sheet_part_raw)
+    }
+}
+
 fn map_books<F: Fn(&str) -> String>(f: &str, map: F) -> String {
     let mut out = f.to_owned();
     for token in book_tokens(f).into_iter().rev().filter(|t| t.bracketed) {
-        let replacement = map(&token.decoded(f));
-        let replacement = if f.as_bytes()[token.start] == b'\'' { replacement.replace('\'', "''") } else { replacement };
-        out.replace_range(token.book, &replacement);
+        let old_decoded = token.decoded(f);
+        let replacement = map(&old_decoded);
+        if f.as_bytes()[token.start] == b'\'' {
+            let escaped = replacement.replace('\'', "''");
+            out.replace_range(token.book, &escaped);
+        } else {
+            let sheet_part_raw = &f[token.book.end + 1..token.after_bang - 1];
+            let needs_quote = book_needs_quotes(&replacement)
+                || (replacement != old_decoded.as_ref()
+                    && !sheet_part_valid_unquoted(sheet_part_raw));
+            if needs_quote {
+                let unquoted_sheet = crate::refs::split_unquoted_ext_sheet_part(sheet_part_raw);
+                let wrapped = format!(
+                    "'[{}]{}'!",
+                    replacement.replace('\'', "''"),
+                    unquoted_sheet.replace('\'', "''")
+                );
+                out.replace_range(token.start..token.after_bang, &wrapped);
+            } else {
+                out.replace_range(token.book, &replacement);
+            }
+        }
     }
     out
 }
@@ -3991,11 +4180,13 @@ fn normalize_path_lexical_core(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
             std::path::Component::Normal(seg) => {
                 out.push(&*crate::path_norm::normalize_os_str_nfc(seg));
             }
@@ -4003,6 +4194,239 @@ fn normalize_path_lexical_core(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn strip_verbatim_path_buf(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", &s[8..]))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn abs_parent_dir(wb_path: &Path) -> Option<PathBuf> {
+    let stripped = strip_verbatim_path_buf(wb_path);
+    let abs = if stripped.is_absolute() {
+        stripped
+    } else if let Ok(cwd) = std::env::current_dir() {
+        strip_verbatim_path_buf(&cwd).join(stripped)
+    } else {
+        stripped
+    };
+    let parent = abs.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(normalize_path_lexical_core(parent))
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let sa = crate::path_norm::normalize_nfc(&a.to_string_lossy()).replace('/', "\\");
+    let sb = crate::path_norm::normalize_nfc(&b.to_string_lossy()).replace('/', "\\");
+    #[cfg(windows)]
+    {
+        sa.eq_ignore_ascii_case(&sb) || sa.to_lowercase() == sb.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        sa == sb
+    }
+}
+
+fn is_relative_link_target(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if uri_scheme(t).is_some() {
+        return false;
+    }
+    if t.starts_with('/') || t.starts_with('\\') {
+        return false;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return false;
+    }
+    true
+}
+
+/// Convert a local or UNC filesystem path into an OOXML-compatible `file:///` (or `file://server/...`)
+/// raw-UTF-8 IRI (ASCII URI-unsafe punctuation percent-encoded, non-ASCII UTF-8 preserved raw).
+pub fn path_to_file_url(path: &Path) -> String {
+    let norm = normalize_path_lexical_core(&strip_verbatim_path_buf(path));
+    let raw = crate::path_norm::normalize_nfc(&norm.to_string_lossy()).replace('\\', "/");
+    let encode_segments = |s: &str, preserve_first_drive: bool| -> String {
+        s.split('/')
+            .enumerate()
+            .map(|(i, seg)| {
+                if preserve_first_drive
+                    && i == 0
+                    && seg.len() == 2
+                    && seg.as_bytes()[0].is_ascii_alphabetic()
+                    && seg.as_bytes()[1] == b':'
+                {
+                    seg.to_owned()
+                } else {
+                    encode_ooxml_relative_segment(seg)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    if let Some(unc_rest) = raw.strip_prefix("//") {
+        format!("file://{}", encode_segments(unc_rest, false))
+    } else if let Some(unix_rest) = raw.strip_prefix('/') {
+        format!("file:///{}", encode_segments(unix_rest, false))
+    } else {
+        format!("file:///{}", encode_segments(&raw, true))
+    }
+}
+
+fn relative_ooxml_target(from_dir: &Path, to_file: &Path) -> Option<String> {
+    use std::path::Component;
+    let from_norm = normalize_path_lexical_core(&strip_verbatim_path_buf(from_dir));
+    let to_norm = normalize_path_lexical_core(&strip_verbatim_path_buf(to_file));
+    let from_comps: Vec<Component<'_>> = from_norm.components().collect();
+    let to_comps: Vec<Component<'_>> = to_norm.components().collect();
+    let comp_eq = |a: &Component<'_>, b: &Component<'_>| -> bool {
+        match (a, b) {
+            (Component::Prefix(pa), Component::Prefix(pb)) => {
+                pa.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(na), Component::Normal(nb)) => {
+                let sa = na.to_string_lossy();
+                let sb = nb.to_string_lossy();
+                #[cfg(windows)]
+                {
+                    crate::path_norm::eq_nfc_case_insensitive(&sa, &sb)
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::path_norm::eq_nfc(&sa, &sb)
+                }
+            }
+            _ => false,
+        }
+    };
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && comp_eq(&from_comps[common], &to_comps[common])
+    {
+        common += 1;
+    }
+    // Must share the same root / drive / UNC share prefix to form a relative path.
+    if common == 0 {
+        return None;
+    }
+    if matches!(from_comps.first(), Some(Component::Prefix(_)))
+        && matches!(from_comps.get(1), Some(Component::RootDir))
+        && common < 2
+    {
+        return None;
+    }
+    let mut segs: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        match comp {
+            Component::Normal(_) => segs.push("..".to_owned()),
+            _ => return None,
+        }
+    }
+    for comp in &to_comps[common..] {
+        match comp {
+            Component::Normal(os) => {
+                let raw_seg = os.to_string_lossy();
+                let nfc = crate::path_norm::normalize_nfc(&raw_seg);
+                segs.push(encode_ooxml_relative_segment(&nfc));
+            }
+            _ => return None,
+        }
+    }
+    (!segs.is_empty()).then(|| segs.join("/"))
+}
+
+/// Fast check whether Save As from `old_wb_path` to `new_wb_path` requires rebasing any relative external link.
+pub fn needs_rebase_for_paths(links: &[ExternalBook], old_wb_path: &Path, new_wb_path: &Path) -> bool {
+    if links.is_empty() {
+        return false;
+    }
+    let (Some(old_parent), Some(new_parent)) =
+        (abs_parent_dir(old_wb_path), abs_parent_dir(new_wb_path))
+    else {
+        return false;
+    };
+    if paths_equal_platform(&old_parent, &new_parent) {
+        return false;
+    }
+    links.iter().any(|l| is_relative_link_target(&l.target))
+}
+
+/// Rebase relative `links[*].target` entries when a workbook is saved to a different directory
+/// (Save As), preserving or backfilling `link.abs` cleanly so external links keep pointing
+/// to the original target workbook instead of breaking or binding to the wrong directory.
+pub fn rebase_links_between_paths(
+    links: &mut [ExternalBook],
+    old_wb_path: &Path,
+    new_wb_path: &Path,
+) -> bool {
+    let (Some(old_parent), Some(new_parent)) =
+        (abs_parent_dir(old_wb_path), abs_parent_dir(new_wb_path))
+    else {
+        return false;
+    };
+    if paths_equal_platform(&old_parent, &new_parent) {
+        return false;
+    }
+    let mut changed = false;
+    for link in links.iter_mut() {
+        if !is_relative_link_target(&link.target) {
+            continue;
+        }
+        let rel_from_old = target_to_path(&link.target, Some(&old_parent))
+            .map(|p| normalize_path_lexical_core(&strip_verbatim_path_buf(&p)));
+        let abs_from_link = link
+            .abs
+            .as_deref()
+            .and_then(|a| target_to_path(a, None))
+            .map(|p| normalize_path_lexical_core(&strip_verbatim_path_buf(&p)));
+
+        let resolved = if let Some(rel_p) = rel_from_old.as_ref().filter(|p| p.exists()) {
+            let sync_abs = link.abs.is_none()
+                || abs_from_link
+                    .as_ref()
+                    .is_none_or(|a| !paths_equal_platform(a, rel_p) && !a.exists());
+            if sync_abs {
+                link.abs = Some(path_to_file_url(rel_p));
+                changed = true;
+            }
+            rel_p.clone()
+        } else if let Some(abs_p) = abs_from_link.as_ref().filter(|p| p.exists()) {
+            abs_p.clone()
+        } else if let Some(rel_p) = rel_from_old {
+            if link.abs.is_none() {
+                link.abs = Some(path_to_file_url(&rel_p));
+                changed = true;
+            }
+            rel_p
+        } else {
+            continue;
+        };
+
+        let new_target = relative_ooxml_target(&new_parent, &resolved)
+            .unwrap_or_else(|| path_to_file_url(&resolved));
+        if link.target != new_target {
+            link.target = new_target;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 纯词法解析外部链接的目标路径（不访问磁盘），正确对相对/绝对目标进行百分号解码与 NFC 归一化。
@@ -4857,7 +5281,7 @@ impl Workbook {
                 for &pos in matching_link_positions {
                     if let Some(link) = self.links.get_mut(pos) {
                         for s in &mut link.sheets {
-                            if s.eq_ignore_ascii_case(old_name) {
+                            if crate::path_norm::eq_nfc_case_insensitive(s, old_name) {
                                 *s = new_name.clone();
                                 link.refreshed = true;
                                 links_changed = true;
@@ -6247,5 +6671,381 @@ mod tests {
             wb.sheets[0].formula_of(4, 3).as_deref(),
             Some("=XLOOKUP(C5,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)")
         );
+    }
+
+    #[test]
+    fn external_sheet_slot_unescapes_apostrophes_and_matches_nfc_unicode_case() {
+        let link = ExternalBook {
+            index: 1,
+            target: "src.xlsx".into(),
+            sheets: vec![
+                "Q1's Sales".into(),
+                "Café".into(),
+                "Übersicht".into(),
+                "月次が".into(),
+                "a''b".into(),
+                "'Quoted'".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(sheet_slot(&link, Some("Q1's Sales")), Some(0));
+        assert_eq!(sheet_slot(&link, Some("'Q1''s Sales'")), Some(0));
+        assert_eq!(sheet_slot(&link, Some("Q1''s Sales")), Some(0));
+        assert_eq!(sheet_slot(&link, Some("q1's sales")), Some(0));
+        assert_eq!(sheet_slot(&link, Some("CAFE\u{0301}")), Some(1));
+        assert_eq!(sheet_slot(&link, Some("'Cafe\u{0301}'")), Some(1));
+        assert_eq!(sheet_slot(&link, Some("übersicht")), Some(2));
+        assert_eq!(sheet_slot(&link, Some("月次か\u{3099}")), Some(3));
+        assert_eq!(sheet_slot(&link, Some("a''b")), Some(4));
+        assert_eq!(sheet_slot(&link, Some("'Quoted'")), Some(5));
+        assert_eq!(sheet_slot(&link, Some("'''Quoted'''")), Some(5));
+        assert_eq!(sheet_slot(&link, Some("Missing")), None);
+
+        // Formula evaluation and disk refresh with apostrophe / NFD / Unicode-case external sheets.
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src_sheets.xlsx");
+        let mut src_wb = Workbook::new_blank();
+        src_wb.sheets[0].name = "Q1's Sales".into();
+        src_wb.sheets[0].set(0, 0, crate::model::Cell { value: Value::Number(42.5), formula: None });
+        let mut s_cafe = crate::model::Sheet::new("Café");
+        s_cafe.set(1, 1, crate::model::Cell { value: Value::Number(88.0), formula: None });
+        let mut s_ueber = crate::model::Sheet::new("Übersicht");
+        s_ueber.set(0, 0, crate::model::Cell { value: Value::Number(17.0), formula: None });
+        src_wb.sheets.push(s_cafe);
+        src_wb.sheets.push(s_ueber);
+        crate::xlsx::save_atomic(&src_path, &src_wb).unwrap();
+
+        let mut dst = Workbook::new_blank();
+        dst.path = Some(dir.path().join("main.xlsx"));
+        dst.sheets[0].name = "Café".into();
+        dst.links.push(ExternalBook {
+            index: 1,
+            target: "src_sheets.xlsx".into(),
+            sheets: vec!["Q1's Sales".into(), "Café".into(), "Übersicht".into()],
+            ..Default::default()
+        });
+        dst.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("='[1]Q1''s Sales'!A1".into()),
+            },
+        );
+        dst.sheets[0].set(
+            1,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("='[1]CAFE\u{0301}'!B2".into()),
+            },
+        );
+        dst.sheets[0].set(
+            2,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("='[1]übersicht'!A1".into()),
+            },
+        );
+        let rep = refresh(&mut dst);
+        assert_eq!(rep.ok, 1, "{:?}", rep.failed);
+        assert_eq!(
+            crate::formula::eval_formula(&dst, 0, "='[1]Q1''s Sales'!A1"),
+            crate::formula::FValue::Number(42.5)
+        );
+        assert_eq!(
+            crate::formula::eval_formula(&dst, 0, "='[1]CAFE\u{0301}'!B2"),
+            crate::formula::FValue::Number(88.0)
+        );
+        assert_eq!(
+            crate::formula::eval_formula(&dst, 0, "='[1]übersicht'!A1"),
+            crate::formula::FValue::Number(17.0)
+        );
+        assert!(wb_has_sheet(&dst, "CAFE\u{0301}"));
+        assert!(!wb_has_sheet(&dst, "NotASheet"));
+    }
+
+    #[test]
+    fn bracketed_and_special_external_book_names_parse_display_raw_and_eval() {
+        let mut wb = Workbook::new_blank();
+        let mut cache1 = BTreeMap::new();
+        cache1.insert((0, 0, 0), Value::Number(111.0));
+        let mut cache2 = BTreeMap::new();
+        cache2.insert((0, 0, 0), Value::Number(222.0));
+        let mut cache3 = BTreeMap::new();
+        cache3.insert((0, 0, 0), Value::Number(333.0));
+        let mut cache4 = BTreeMap::new();
+        cache4.insert((0, 0, 0), Value::Number(444.0));
+        wb.links = vec![
+            ExternalBook {
+                index: 1,
+                target: "报表[终稿].xlsx".into(),
+                sheets: vec!["Sheet1".into(), "Q1's Sales".into()],
+                cache: ExternalCache::from_map(cache1),
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 2,
+                target: "[2026]预算.xlsx".into(),
+                sheets: vec!["Sheet1".into()],
+                cache: ExternalCache::from_map(cache2),
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 3,
+                target: "预算%202026.xlsx".into(),
+                sheets: vec!["Sheet1".into()],
+                cache: ExternalCache::from_map(cache3),
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 4,
+                target: "Q1's%20预算%231.xlsx".into(),
+                sheets: vec!["Sheet1".into()],
+                cache: ExternalCache::from_map(cache4),
+                ..Default::default()
+            },
+        ];
+
+        // 1. book_tokens / books_in_formula do not truncate at inner `[` or `]`.
+        assert_eq!(
+            books_in_formula("='[报表[终稿].xlsx]Sheet1'!A1+='[[2026]预算.xlsx]Sheet1'!A1"),
+            vec!["报表[终稿].xlsx".to_string(), "[2026]预算.xlsx".to_string()]
+        );
+        assert_eq!(
+            books_in_formula("=[报表[终稿].xlsx]Sheet1!A1+[[2026]预算.xlsx]Sheet1!A1"),
+            vec!["报表[终稿].xlsx".to_string(), "[2026]预算.xlsx".to_string()]
+        );
+        assert_eq!(
+            books_in_formula(r"='C:\[2026]财务\[报表[终稿].xlsx]Q1''s Sales'!A1"),
+            vec!["报表[终稿].xlsx".to_string()]
+        );
+
+        // 2. formula::lex + split_book_sheet + eval_formula handle both quoted and unquoted bracketed names.
+        for (expr, want) in [
+            ("='[报表[终稿].xlsx]Sheet1'!A1", 111.0),
+            ("=[报表[终稿].xlsx]Sheet1!A1", 111.0),
+            ("='[[2026]预算.xlsx]Sheet1'!A1", 222.0),
+            ("=[[2026]预算.xlsx]Sheet1!A1", 222.0),
+            ("='[预算 2026.xlsx]Sheet1'!A1", 333.0),
+            ("='[Q1''s 预算#1.xlsx]Sheet1'!A1", 444.0),
+        ] {
+            assert_eq!(
+                crate::formula::eval_formula(&wb, 0, expr),
+                crate::formula::FValue::Number(want),
+                "expr={expr}"
+            );
+        }
+
+        // 3. display_formula properly single-quotes expanded qualifiers with brackets/spaces/special chars,
+        //    and raw_formula round-trips them back cleanly.
+        assert_eq!(
+            display_formula(&wb, "=[1]Sheet1!A1"),
+            "='[报表[终稿].xlsx]Sheet1'!A1"
+        );
+        assert_eq!(
+            raw_formula(&wb, "='[报表[终稿].xlsx]Sheet1'!A1"),
+            "='[1]Sheet1'!A1"
+        );
+        assert_eq!(
+            display_formula(&wb, "=[2]Sheet1!A1"),
+            "='[[2026]预算.xlsx]Sheet1'!A1"
+        );
+        assert_eq!(
+            raw_formula(&wb, "='[[2026]预算.xlsx]Sheet1'!A1"),
+            "='[2]Sheet1'!A1"
+        );
+        assert_eq!(
+            display_formula(&wb, "=[3]Sheet1!A1"),
+            "='[预算 2026.xlsx]Sheet1'!A1"
+        );
+        assert_eq!(
+            display_formula(&wb, "=[3]!TaxRate"),
+            "='[预算 2026.xlsx]'!TaxRate"
+        );
+        assert_eq!(
+            raw_formula(&wb, "='[预算 2026.xlsx]'!TaxRate"),
+            "='[3]'!TaxRate"
+        );
+        assert_eq!(
+            display_formula(&wb, "=[4]Sheet1!A1"),
+            "='[Q1''s 预算#1.xlsx]Sheet1'!A1"
+        );
+        assert_eq!(
+            raw_formula(&wb, "='[Q1''s 预算#1.xlsx]Sheet1'!A1"),
+            "='[4]Sheet1'!A1"
+        );
+        assert_eq!(
+            display_formula(&wb, "=[1]'Q1''s Sales'!A1"),
+            "='[报表[终稿].xlsx]Q1''s Sales'!A1"
+        );
+        assert_eq!(
+            raw_formula(&wb, "='[报表[终稿].xlsx]Q1''s Sales'!A1"),
+            "='[1]Q1''s Sales'!A1"
+        );
+
+        // 4. Cross-workbook qualifier rewrite also preserves bracketed filenames.
+        let rewritten = crate::refs::rewrite_cross_workbook_qualifiers(
+            "='[报表[终稿].xlsx]Sheet1'!A1",
+            &["Sheet1".into()],
+            |book| {
+                assert_eq!(book, Some("报表[终稿].xlsx"));
+                crate::refs::CrossBookQualifierTarget::ExternalIndex(1)
+            },
+            |_| false,
+        );
+        assert_eq!(rewritten, "='[1]Sheet1'!A1");
+    }
+
+    #[test]
+    fn target_to_path_handles_rfc8089_file_localhost_without_unc_misparsing() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                target_to_path("file://localhost/D:/foo.xlsx", None),
+                Some(PathBuf::from(r"D:\foo.xlsx"))
+            );
+            assert_eq!(
+                target_to_path("file://LOCALHOST/D:/财务/预算%202026.xlsx", None),
+                Some(PathBuf::from(r"D:\财务\预算 2026.xlsx"))
+            );
+            assert_eq!(
+                target_to_path("file://localhost/D:/Cafe%CC%81.xlsx", None),
+                Some(PathBuf::from("D:\\Café.xlsx"))
+            );
+            assert_eq!(
+                target_to_path("file://fileserver/share/report.xlsx", None),
+                Some(PathBuf::from(r"\\fileserver\share\report.xlsx"))
+            );
+            assert_eq!(
+                target_to_path("file://localhost2/share/report.xlsx", None),
+                Some(PathBuf::from(r"\\localhost2\share\report.xlsx"))
+            );
+        }
+        assert!(!is_network_or_remote_target("file://localhost/D:/foo.xlsx"));
+        assert!(!is_network_or_remote_target("file://LOCALHOST/D:/foo.xlsx"));
+        assert!(is_network_or_remote_target("file://fileserver/share/report.xlsx"));
+        assert!(is_network_or_remote_target("file://localhost2/share/report.xlsx"));
+        assert!(is_network_or_remote_target("file://localhost//fileserver/share/report.xlsx"));
+    }
+
+    #[test]
+    fn save_as_different_directory_rebases_relative_links_and_backfills_abs() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("v1");
+        let v2 = dir.path().join("v2");
+        let deep = v1.join("sub");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+
+        let real_src = v1.join("价格表 [终稿].xlsx");
+        let mut src_wb = Workbook::new_blank();
+        src_wb.sheets[0].set(0, 0, crate::model::Cell { value: Value::Number(123.0), formula: None });
+        crate::xlsx::save_atomic(&real_src, &src_wb).unwrap();
+
+        // Decoy file with identical name in v2: must NOT be bound after Save As to v2!
+        let decoy_src = v2.join("价格表 [终稿].xlsx");
+        let mut decoy_wb = Workbook::new_blank();
+        decoy_wb.sheets[0].set(0, 0, crate::model::Cell { value: Value::Number(999.0), formula: None });
+        crate::xlsx::save_atomic(&decoy_src, &decoy_wb).unwrap();
+
+        let main_v1 = v1.join("main.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("=[1]Sheet1!A1".into()),
+            },
+        );
+        wb.links = vec![
+            ExternalBook {
+                index: 1,
+                target: "价格表%20[终稿].xlsx".into(),
+                abs: None,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 2,
+                target: "file:///E:/fixed/absolute.xlsx".into(),
+                abs: None,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 3,
+                target: "https://sharepoint.example.com/team/ref.xlsx".into(),
+                abs: None,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            },
+        ];
+        crate::xlsx::save_atomic(&main_v1, &wb).unwrap();
+
+        // 1. Same-directory Save As leaves relative target untouched.
+        let loaded_same = crate::xlsx::load(&main_v1).unwrap();
+        let same_copy = v1.join("same_copy.xlsx");
+        crate::xlsx::save_atomic(&same_copy, &loaded_same).unwrap();
+        let reopened_same = crate::xlsx::load(&same_copy).unwrap();
+        assert_eq!(reopened_same.links[0].target, "价格表%20[终稿].xlsx");
+
+        // 2. Different-directory Save As (v1 -> v2) rebases relative target to ../v1/... and backfills abs.
+        let mut loaded = crate::xlsx::load(&main_v1).unwrap();
+        let moved_v2 = v2.join("moved.xlsx");
+        let receipt = crate::xlsx::save_atomic_with_receipt(&moved_v2, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &moved_v2, true);
+        assert_eq!(loaded.links[0].target, "../v1/价格表%20[终稿].xlsx");
+        assert_eq!(loaded.links[0].abs.as_deref(), Some(path_to_file_url(&real_src).as_str()));
+        assert_eq!(loaded.links[1].target, "file:///E:/fixed/absolute.xlsx");
+        assert_eq!(loaded.links[2].target, "https://sharepoint.example.com/team/ref.xlsx");
+
+        let mut reopened_v2 = crate::xlsx::load(&moved_v2).unwrap();
+        assert_eq!(reopened_v2.links[0].target, "../v1/价格表%20[终稿].xlsx");
+        assert_eq!(
+            reopened_v2.links[0].abs.as_deref(),
+            Some(path_to_file_url(&real_src).as_str())
+        );
+        let rep = refresh(&mut reopened_v2);
+        assert_eq!(rep.ok, 1, "{:?}", rep.failed);
+        assert_eq!(
+            crate::formula::eval_formula(&reopened_v2, 0, "=[1]Sheet1!A1"),
+            crate::formula::FValue::Number(123.0),
+            "rebased link must resolve original v1 target (123), not v2 decoy (999)"
+        );
+
+        // 3. Save As from v2 -> v1/sub rebases again to ../价格表%20[终稿].xlsx.
+        let deep_copy = deep.join("deep.xlsx");
+        crate::xlsx::save_atomic(&deep_copy, &reopened_v2).unwrap();
+        let reopened_deep = crate::xlsx::load(&deep_copy).unwrap();
+        assert_eq!(reopened_deep.links[0].target, "../价格表%20[终稿].xlsx");
+        assert_eq!(
+            reopened_deep.links[0].abs.as_deref(),
+            Some(path_to_file_url(&real_src).as_str())
+        );
+
+        // 4. Cross-drive Save As falls back to absolute file:/// IRI and backfills abs.
+        #[cfg(windows)]
+        {
+            let mut cross = vec![ExternalBook {
+                index: 1,
+                target: "sub/预算 2026.xlsx".into(),
+                abs: None,
+                ..Default::default()
+            }];
+            assert!(rebase_links_between_paths(
+                &mut cross,
+                Path::new(r"D:\proj\v1\main.xlsx"),
+                Path::new(r"E:\archive\main.xlsx"),
+            ));
+            assert_eq!(cross[0].target, "file:///D:/proj/v1/sub/预算%202026.xlsx");
+            assert_eq!(
+                cross[0].abs.as_deref(),
+                Some("file:///D:/proj/v1/sub/预算%202026.xlsx")
+            );
+        }
     }
 }
