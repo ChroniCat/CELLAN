@@ -1306,7 +1306,7 @@ pub(crate) fn show_options_dialog(
                     if ui
                         .checkbox(
                             &mut opts.prefs.tabular_nums,
-                            pick("财务等宽数字", "Financial Tabular Numerals"),
+                            pick("等宽数字", "Tabular Numerals"),
                         )
                         .on_hover_text(pick(
                             "数值、货币、百分比与日期单元格采用等宽数字排版，确保财务报表小数点与千分位纵向对齐。",
@@ -2579,9 +2579,9 @@ mod tests {
 
         let _ = run(Vec::new(), &mut prefs);
         let (out, _) = run(Vec::new(), &mut prefs);
-        let tnum_pos = find_text_center(&out, "财务等宽数字");
+        let tnum_pos = find_text_center(&out, "等宽数字");
         let (_, acts_tnum) = run(click(tnum_pos), &mut prefs);
-        assert!(!prefs.tabular_nums, "clicking 财务等宽数字 must toggle tabular_nums off");
+        assert!(!prefs.tabular_nums, "clicking 等宽数字 must toggle tabular_nums off");
         assert!(acts_tnum.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
 
         let (out2, _) = run(Vec::new(), &mut prefs);
@@ -2594,7 +2594,7 @@ mod tests {
         i18n::set_current_lang(i18n::AppLang::EnUs);
         let (en_out, _) = run(Vec::new(), &mut prefs);
         let en_texts = collect_painted_texts(&egui_ctx, &en_out).join("\n");
-        assert!(en_texts.contains("Financial Tabular Numerals"), "{en_texts}");
+        assert!(en_texts.contains("Tabular Numerals"), "{en_texts}");
         assert!(en_texts.contains("Win11 Mica Backdrop"), "{en_texts}");
 
         i18n::set_current_lang(i18n::AppLang::ZhCn);

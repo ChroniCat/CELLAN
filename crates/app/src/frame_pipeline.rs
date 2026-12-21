@@ -1106,7 +1106,7 @@ fn draw_status_appearance_popover(
                             if ui
                                 .checkbox(
                                     &mut prefs.tabular_nums,
-                                    crate::i18n::pick("财务等宽数字", "Financial tabular numerals"),
+                                    crate::i18n::pick("等宽数字", "Tabular numerals"),
                                 )
                                 .changed()
                             {
@@ -1826,7 +1826,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             && win_chrome::is_mica_active()
             && win_chrome::is_viewport_transparent();
         crate::wps_chrome::set_title_bar_mica_active(ctx, mica_active);
-        // 监听画布行高密度、单行精简功能区与财务等宽数字切换（借用 Context 临时槽，零新增 SheetApp 字段）
+        // 监听画布行高密度、单行精简功能区与等宽数字切换（借用 Context 临时槽，零新增 SheetApp 字段）
         let cur_layout_prefs = (
             st.app.prefs.grid_density,
             st.app.prefs.compact_ribbon,
@@ -1855,9 +1855,9 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
             } else if prev_tabular != cur_layout_prefs.2 {
                 let lbl = if cur_layout_prefs.2 {
-                    crate::i18n::pick("财务等宽数字：已开启", "Tabular numerals: On")
+                    crate::i18n::pick("等宽数字：已开启", "Tabular numerals: On")
                 } else {
-                    crate::i18n::pick("财务等宽数字：已关闭", "Tabular numerals: Off")
+                    crate::i18n::pick("等宽数字：已关闭", "Tabular numerals: Off")
                 };
                 push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
             }
