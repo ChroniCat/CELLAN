@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 mod slider;
 pub(crate) use slider::{slider_edit_finished, vector_zoom_slider, VectorSlider};
 mod checkmark;
-pub(crate) use checkmark::paint_tristate_check;
+pub(crate) use checkmark::{checkbox, checkbox_enabled, paint_tristate_check};
 mod actions;
 pub(crate) use actions::*;
 pub(crate) mod workspace_panels;

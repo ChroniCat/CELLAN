@@ -25,6 +25,16 @@ fn action(
     size: Size,
     tone: Tone,
 ) -> Response {
+    action_sized(ui, label, size, tone, None)
+}
+
+fn action_sized(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    size: Size,
+    tone: Tone,
+    min_override: Option<Vec2>,
+) -> Response {
     let pal = crate::theme::palette();
     let enabled = ui.is_enabled();
     let (padding, mut min, radius) = match size {
@@ -38,6 +48,9 @@ fn action(
     };
     if size == Size::Dialog && tone == Tone::DangerSolid {
         min.x = min.x.max(96.0);
+    }
+    if let Some(custom_min) = min_override {
+        min = Vec2::new(custom_min.x.max(0.0), custom_min.y.max(0.0));
     }
     let outline = |color| Stroke::new(crate::tokens::stroke::HAIR, color);
     let (ink, idle, hover, pressed) = match tone {
@@ -103,40 +116,52 @@ fn action(
         }
         other => other,
     };
-    let resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = padding;
-            let w = &mut ui.visuals_mut().widgets;
-            for (state, (fill, stroke)) in [
-                (&mut w.inactive, idle),
-                (&mut w.hovered, hover),
-                (&mut w.active, pressed),
-            ] {
-                state.weak_bg_fill = fill;
-                state.bg_fill = fill;
-                state.bg_stroke = stroke;
-            }
-            let mut button = egui::Button::new(label).corner_radius(radius).min_size(min);
-            if size == Size::Small {
-                button = button.small();
-            }
-            if !enabled {
-                let fill = if tone == Tone::Accent {
-                    pal.surface_subtle()
-                } else {
-                    pal.page_bg
-                };
-                // `add_enabled_ui(false, ...)` 会将按钮整体透明衰减，略微加深禁用边框避免描边几乎消失。
-                let border = if pal.theme == crate::theme::AppTheme::HighContrast {
-                    pal.card_border
-                } else {
-                    lerp_color(pal.card_border, pal.text_weak, 0.45)
-                };
-                button = button.fill(fill).stroke(outline(border));
-            }
-            ui.add(button)
-        })
-        .inner;
+    let prev_padding = ui.spacing().button_padding;
+    let prev_inactive = ui.visuals().widgets.inactive;
+    let prev_hovered = ui.visuals().widgets.hovered;
+    let prev_active = ui.visuals().widgets.active;
+    ui.spacing_mut().button_padding = padding;
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, (fill, stroke)) in [
+            (&mut w.inactive, idle),
+            (&mut w.hovered, hover),
+            (&mut w.active, pressed),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = stroke;
+        }
+    }
+    let mut button = egui::Button::new(label)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .corner_radius(radius)
+        .min_size(min);
+    if size == Size::Small {
+        button = button.small();
+    }
+    if !enabled {
+        let fill = if tone == Tone::Accent {
+            pal.surface_subtle()
+        } else {
+            pal.page_bg
+        };
+        // `add_enabled_ui(false, ...)` 会将按钮整体透明衰减，略微加深禁用边框避免描边几乎消失。
+        let border = if pal.theme == crate::theme::AppTheme::HighContrast {
+            pal.card_border
+        } else {
+            lerp_color(pal.card_border, pal.text_weak, 0.45)
+        };
+        button = button.fill(fill).stroke(outline(border));
+    }
+    let resp = ui.add(button);
+    ui.spacing_mut().button_padding = prev_padding;
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive = prev_inactive;
+        w.hovered = prev_hovered;
+        w.active = prev_active;
+    }
     button_focus_ring(ui, &resp);
     resp
 }
@@ -145,8 +170,16 @@ pub(super) fn primary_action(ui: &mut egui::Ui, label: &str) -> Response {
     action(ui, label, Size::Dialog, Tone::Accent)
 }
 
+pub(crate) fn primary_action_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    action_sized(ui, label, Size::Dialog, Tone::Accent, Some(min_size))
+}
+
 pub(crate) fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
     action(ui, label, Size::Dialog, Tone::Normal)
+}
+
+pub(crate) fn secondary_button_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    action_sized(ui, label, Size::Dialog, Tone::Normal, Some(min_size))
 }
 
 pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str, solid: bool) -> Response {
@@ -162,8 +195,31 @@ pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str, solid: bool) -> Resp
     )
 }
 
+pub(crate) fn danger_button_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    solid: bool,
+    min_size: Vec2,
+) -> Response {
+    action_sized(
+        ui,
+        label,
+        Size::Dialog,
+        if solid {
+            Tone::DangerSolid
+        } else {
+            Tone::Danger
+        },
+        Some(min_size),
+    )
+}
+
 pub(crate) fn compact_button(ui: &mut egui::Ui, label: &str) -> Response {
     action(ui, label, Size::Compact, Tone::Normal)
+}
+
+pub(crate) fn compact_button_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    action_sized(ui, label, Size::Compact, Tone::Normal, Some(min_size))
 }
 
 pub(crate) fn compact_primary_button(ui: &mut egui::Ui, label: &str) -> Response {
@@ -464,5 +520,46 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert_eq!(frame(vec![enter]), [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn wrapped_buttons_keep_single_line_labels_and_move_whole_button_to_next_row() {
+        let _env = crate::test_env::TestEnv::new("ui-actions-wrap");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut rects = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(640.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::Area::new(egui::Id::new("wrap_btn_test")).show(ctx, |ui| {
+                    ui.set_max_width(220.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for lbl in ["+ 均值线", "+ 中位数", "+ ±1σ 波动带", "+ 最大值线"] {
+                            rects.push(compact_button(ui, lbl).rect);
+                        }
+                    });
+                });
+            },
+        );
+        assert_eq!(rects.len(), 4);
+        // Every button must remain single-line height (no mid-word wrap onto 2 lines).
+        for (idx, r) in rects.iter().enumerate() {
+            assert!(
+                r.height() <= 26.5,
+                "button #{idx} unexpectedly wrapped onto multiple lines: {r:?}"
+            );
+        }
+        // The 4th button wraps onto the next row cleanly below the 1st row.
+        assert!(
+            rects[3].top() >= rects[0].bottom() + 4.0,
+            "overflowing button must wrap whole button to next row: {rects:?}"
+        );
     }
 }
