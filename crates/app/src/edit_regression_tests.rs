@@ -21481,6 +21481,190 @@ fn single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_selec
 }
 
 #[test]
+fn bare_domain_hyperlink_dialog_jitter_click_and_internal_missing_sheet_guard() {
+    let env = crate::test_env::TestEnv::new("bare-domain-hyperlink-dialog-jitter-click");
+    let _ = crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.wb.path = Some(env.path("stress.xls"));
+    app.wb.sheets.push(sheetcore::Sheet::new("参数配置"));
+
+    // 1. Insert Hyperlink dialog normalizes bare domain "Google.com" -> "https://Google.com"
+    //    on Enter while preserving display text "Google.com"
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.open_hyperlink_dialog();
+    if let Some((url, _, _)) = app.dialogs.cell_sheet.hyper_dlg.as_mut() {
+        *url = "Google.com".into();
+    }
+    let run_dlg = |app: &mut SheetApp, events: Vec<egui::Event>, time: f64| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| crate::small_dialogs::cell_sheet::hyperlink_dialog(app, ctx),
+        );
+    };
+    run_dlg(&mut app, vec![], 0.1);
+    run_dlg(&mut app, vec![], 0.2);
+    let enter = [true, false]
+        .into_iter()
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .collect();
+    run_dlg(&mut app, enter, 0.3);
+    assert!(app.dialogs.cell_sheet.hyper_dlg.is_none());
+    assert_eq!(app.wb.display_cell(0, 0, 2), "Google.com");
+    assert_eq!(
+        app.wb.sheet(0).hyperlinks.get(&(0, 2)).map(|l| l.target.as_str()),
+        Some("https://Google.com")
+    );
+
+    // 2. Legacy saved bare domain "Google.com" (without scheme) on B1, plain "www.baidu.com" on B2,
+    //    bare-domain =HYPERLINK("Google.com","谷歌") on B3, missing-sheet internal link on B4,
+    //    and valid internal link "'参数配置'!A1" on B5.
+    app.wb.sheet_mut(0).set(0, 1, text("Google.com"));
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (0, 1),
+        sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "Google.com".into(),
+            ..Default::default()
+        },
+    );
+    app.wb.sheet_mut(0).set(1, 1, text("www.baidu.com"));
+    app.wb.sheet_mut(0).set(
+        2,
+        1,
+        sheetcore::model::Cell {
+            value: Value::Text("谷歌".into()),
+            formula: Some("=HYPERLINK(\"Google.com\",\"谷歌\")".into()),
+        },
+    );
+    app.wb.sheet_mut(0).set(3, 1, text("失效跳转"));
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (3, 1),
+        sheetcore::hyperlinks::Hyperlink {
+            external: false,
+            location: "'不存在的表'!C3".into(),
+            ..Default::default()
+        },
+    );
+    app.wb.sheet_mut(0).set(4, 1, text("参数配置"));
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (4, 1),
+        sheetcore::hyperlinks::Hyperlink {
+            external: false,
+            location: "'参数配置'!A1".into(),
+            ..Default::default()
+        },
+    );
+
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+            HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+        )
+    };
+    let run_frame = |app: &mut SheetApp,
+                     pos: egui::Pos2,
+                     pressed: Option<bool>,
+                     time: f64| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            },
+        );
+    };
+
+    let b1 = cell_pt(&app, 0, 1);
+    let b1_jitter = b1 + egui::vec2(4.5, 0.0); // > 3.0px old deadzone, < 6.0px click deadzone
+    let b2 = cell_pt(&app, 1, 1);
+    let b3 = cell_pt(&app, 2, 1);
+    let b4 = cell_pt(&app, 3, 1);
+    let b5 = cell_pt(&app, 4, 1);
+
+    run_frame(&mut app, b1, None, 1.0);
+
+    // 3. Clicking B1 with 4.5px micro-jitter still opens https://Google.com (not <dir>\Google.com)
+    run_frame(&mut app, b1, Some(true), 1.05);
+    run_frame(&mut app, b1_jitter, None, 1.08);
+    run_frame(&mut app, b1_jitter, Some(false), 1.12);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://Google.com"]
+    );
+
+    // 4. Plain-text "www.baidu.com" on B2 opens https://www.baidu.com
+    run_frame(&mut app, b2, Some(true), 2.0);
+    run_frame(&mut app, b2, Some(false), 2.05);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://www.baidu.com"]
+    );
+
+    // 5. Bare-domain =HYPERLINK("Google.com","谷歌") on B3 opens https://Google.com
+    run_frame(&mut app, b3, Some(true), 3.0);
+    run_frame(&mut app, b3, Some(false), 3.05);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://Google.com"]
+    );
+
+    // 6. Missing target sheet on B4 does not silently jump current sheet to C3
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_frame(&mut app, b4, Some(true), 4.0);
+    run_frame(&mut app, b4, Some(false), 4.05);
+    assert_eq!(app.sheet_idx, 0);
+    assert_eq!(app.sel, (0, 0));
+    assert!(
+        app.status.contains("不存在的表"),
+        "缺失目标工作表应在状态栏给出明确提示，实际: {}",
+        app.status
+    );
+
+    // 7. Valid internal link on B5 switches to '参数配置'!A1
+    run_frame(&mut app, b5, Some(true), 5.0);
+    run_frame(&mut app, b5, Some(false), 5.05);
+    assert_eq!(app.sheet_idx, 1);
+    assert_eq!(app.sel, (0, 0));
+}
+
+#[test]
 fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
     use egui::accesskit::Role;
     let _env = crate::test_env::TestEnv::new("size-dialog-row-height-spin");

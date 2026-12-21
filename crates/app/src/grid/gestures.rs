@@ -473,7 +473,7 @@ impl SheetApp {
                 .interact_pointer_pos()
                 .or_else(|| ui.ctx().pointer_interact_pos());
             let dragged = cur_pos.is_some_and(|pos| {
-                press_pos.distance(pos) >= GRID_DRAG_SELECT_DEADZONE_PX
+                press_pos.distance(pos) >= HYPERLINK_DRAG_SELECT_DEADZONE_PX
             });
             let held = now - press_time >= HYPERLINK_HOLD_SELECT_SECS;
             if dragged || held {
@@ -1620,8 +1620,8 @@ impl SheetApp {
                 anchor,
                 ctrl,
                 press_time,
-                ..
-            } => Some((anchor, ctrl, press_time)),
+                press_pos,
+            } => Some((anchor, ctrl, press_time, press_pos)),
             _ => None,
         };
         let was_press_filter_arrow =
@@ -1738,11 +1738,32 @@ impl SheetApp {
             }
         }
 
-        // 点击选中（含 Ctrl/Shift 落在填充柄上但未拖动/未双击时的回落点击）
+        // 点击选中（含 Ctrl/Shift 落在填充柄上但未拖动/未双击时的回落点击，
+        // 以及超链接按下后在死区内松开但 egui `resp.clicked()` 偶发丢点击时的稳健回落）
+        let hyperlink_release_fallback_pos = if !resp.clicked()
+            && fill_handle_clicked_pos.is_none()
+            && !self.interaction.drag_cancelled_until_release
+            && ui.input(|i| i.pointer.primary_released())
+            && let Some((_, _, _, press_pos)) = press_hyperlink
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && press_pos.distance(pos) < HYPERLINK_DRAG_SELECT_DEADZONE_PX
+            && resp.rect.contains(pos)
+            && !self.interaction.ctx_rects.iter().any(|r| r.contains(pos))
+            && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(pos))
+            && !ui_kit::pointer_over_floating_window(ctx, pos)
+            && !ctx
+                .layer_id_at(pos)
+                .is_some_and(|lid| lid.order > ui.layer_id().order)
+            && !self.pointer_over_canvas_object(view, tb_rects, pos)
+        {
+            Some(pos)
+        } else {
+            None
+        };
         let cell_click_pos = if resp.clicked() {
             resp.interact_pointer_pos()
         } else {
-            fill_handle_clicked_pos
+            fill_handle_clicked_pos.or(hyperlink_release_fallback_pos)
         };
         if grid_input_enabled
             && cell_click_pos.is_some()
@@ -1755,9 +1776,8 @@ impl SheetApp {
                 && cell_click_pos
                     .is_some_and(|p| pointer_over_formula_help(ctx, p)))
         {
-            let filter_arrow_hit = resp
-                .clicked()
-                .then(|| resp.interact_pointer_pos())
+            let filter_arrow_hit = (resp.clicked() || hyperlink_release_fallback_pos.is_some())
+                .then_some(cell_click_pos)
                 .flatten()
                 .and_then(|pos| {
                     self.hit_filter_arrow_at(
@@ -1843,14 +1863,15 @@ impl SheetApp {
                         || totals_btn_rect.is_some_and(|btn| btn.contains(pos));
                     if hit_dropdown_btn {
                         // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
-                    } else if let Some((anchor, was_ctrl, press_time)) = press_hyperlink {
+                    } else if let Some((anchor, was_ctrl, press_time, press_pos)) = press_hyperlink {
                         if !was_ctrl && now - press_time >= HYPERLINK_HOLD_SELECT_SECS {
                             if !self.sel_blocked_at(anchor.0, anchor.1) {
                                 self.select_single_cell_replace(anchor);
                                 self.on_pivot_cell_clicked();
                                 ctx.request_repaint();
                             }
-                        } else if hit == anchor
+                        } else if press_pos.distance(pos) < HYPERLINK_DRAG_SELECT_DEADZONE_PX
+                            && hit == anchor
                             && let Some(link) = self.hyperlink_at_cell(hit)
                         {
                             let jumped_internal = self.open_hyperlink(&link);
@@ -2189,6 +2210,10 @@ impl SheetApp {
 
 /// 在超链接单元格上按住超过该时长（秒）后转为选中单元格而不跳转（对齐 Excel / WPS 手感）。
 pub(super) const HYPERLINK_HOLD_SELECT_SECS: f64 = 0.45;
+
+/// 超链接格单击防微抖死区（像素）：对齐 egui `max_click_dist = 6.0`，
+/// 避免正常鼠标单击时 3~5px 手部抖动把超链接打开误转成普通单选。
+pub(super) const HYPERLINK_DRAG_SELECT_DEADZONE_PX: f32 = 6.0;
 
 /// Ctrl 反选拖动的变更守卫：扣除矩形与上次一致时返回 `false`（鼠标静止不重算/不重绘）。
 pub(super) fn ctrl_deselect_cut_changed(last_cut: &mut Option<CellRect>, cut: CellRect) -> bool {

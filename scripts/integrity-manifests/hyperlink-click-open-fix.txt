@@ -1,0 +1,3 @@
+# Hyperlink bare-domain normalization, ShellExecuteExW layout, jitter-safe clicks, and internal-sheet guards.
+app-bin small_dialogs::cell_sheet::tests::resolve_hyperlink_target_normalizes_bare_domains_emails_custom_schemes_and_existing_files
+app-bin edit_regression_tests::bare_domain_hyperlink_dialog_jitter_click_and_internal_missing_sheet_guard

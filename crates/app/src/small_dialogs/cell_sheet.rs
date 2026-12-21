@@ -1788,10 +1788,299 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     }
 }
 
-/// 若纯文本单元格本身是独立的 `http://` / `https://` 网址（无空白、含合法主机名），返回规范化后的地址。
+/// 判断字符串是否带有合法 URI 协议头（排除 Windows 单字母盘符如 `C:\` 与 `host:port` 如 `localhost:3000`）。
+fn uri_scheme(s: &str) -> Option<&str> {
+    let colon = s.find(':')?;
+    if colon < 2 {
+        return None;
+    }
+    let scheme = &s[..colon];
+    let mut chars = scheme.bytes();
+    if !chars.next().is_some_and(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    let after = &s[colon + 1..];
+    if after.starts_with("//") {
+        return Some(scheme);
+    }
+    if [
+        "mailto",
+        "tel",
+        "sms",
+        "onenote",
+        "ms-excel",
+        "ms-word",
+        "ms-powerpoint",
+        "ms-settings",
+        "javascript",
+        "vbscript",
+        "data",
+    ]
+    .iter()
+    .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return Some(scheme);
+    }
+    None
+}
+
+#[inline]
+fn is_blocked_uri_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("javascript")
+        || scheme.eq_ignore_ascii_case("vbscript")
+        || scheme.eq_ignore_ascii_case("data")
+}
+
+#[inline]
+fn is_web_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("ftp")
+        || scheme.eq_ignore_ascii_case("ftps")
+}
+
+fn is_valid_domain_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_recognized_web_tld(tld: &str) -> bool {
+    // 覆盖常见通用顶级域与不与本地文档/代码后缀冲突的国家/地区顶级域，
+    // 避免误把 `invoice.pdf`、`report.xlsx`、`script.py`、`notes.md` 等相对文件判成网页。
+    const TLDS: &[&str] = &[
+        // gTLD / new gTLD
+        "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name", "pro",
+        "aero", "coop", "museum", "io", "co", "ai", "app", "dev", "cloud", "tech",
+        "online", "site", "store", "shop", "vip", "top", "xyz", "club", "fun", "live",
+        "news", "media", "work", "link", "click", "wiki", "blog", "page", "me", "tv",
+        "cc", "gg", "im", "to", "ly", "fm", "am", "pm", "la", "ws", "bz", "nu", "tk",
+        "ga", "cf", "gq", "wang", "xin", "icu", "ltd", "group", "team", "zone", "world",
+        "today", "email", "support", "services", "solutions", "systems", "digital",
+        "agency", "studio", "design", "finance", "bank", "money", "pay", "trade",
+        "market", "company", "center", "network", "software", "space", "host", "press",
+        "pub", "run", "plus", "one", "best", "win", "bid", "bet", "art", "law", "tax",
+        "vet", "cat", "tel", "mobi", "asia", "jobs", "travel",
+        // ccTLD（剔除与常见扩展名冲突的 py/rs/md/sh/pl/so/ps/as/ms/js/ts/go/rb/cs/vb/db/ml 等）
+        "cn", "hk", "tw", "mo", "jp", "kr", "sg", "my", "th", "vn", "id", "ph", "in",
+        "pk", "au", "nz", "uk", "de", "fr", "it", "es", "nl", "be", "ch", "at", "se",
+        "no", "dk", "fi", "ie", "pt", "gr", "cz", "sk", "hu", "ro", "bg", "hr", "si",
+        "lt", "lv", "ee", "ua", "ru", "by", "kz", "tr", "il", "ae", "sa", "eg", "za",
+        "ng", "ke", "us", "ca", "mx", "br", "ar", "cl", "pe", "ve", "eu",
+    ];
+    let lower = tld.to_ascii_lowercase();
+    TLDS.contains(&lower.as_str())
+}
+
+fn is_valid_ascii_hostname(host: &str, require_recognized_tld: bool) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_domain_label(l)) {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    !require_recognized_tld || is_recognized_web_tld(tld)
+}
+
+fn is_ipv4_host(host: &str) -> bool {
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u8>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn looks_like_bare_email(s: &str) -> bool {
+    if s.is_empty()
+        || s.len() > 320
+        || s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | ':'))
+    {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || domain.contains('@')
+        || !local.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'-' | b'+' | b'%')
+        })
+    {
+        return false;
+    }
+    is_valid_ascii_hostname(domain, true)
+}
+
+/// 识别省略协议头的网址（如 `Google.com`、`www.baidu.com`、`docs.qq.com/sheet/123`、`localhost:3000`、`192.168.1.10:8080/a`），
+/// 返回补齐 `https://` 或 `http://` 后的可打开 URL。
+fn normalize_bare_web_url(s: &str) -> Option<String> {
+    if s.is_empty()
+        || s.len() > 4096
+        || s.starts_with('.')
+        || s.starts_with('/')
+        || s.starts_with('#')
+        || s.contains('\\')
+        || s.chars().any(|c| c.is_whitespace() || matches!(c, '\0' | '\r' | '\n'))
+    {
+        return None;
+    }
+    let auth_end = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let authority = &s[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, has_port) = match authority.rsplit_once(':') {
+        Some((h, port)) => {
+            if port.is_empty()
+                || port.len() > 5
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return None;
+            }
+            (h, true)
+        }
+        None => (authority, false),
+    };
+    let candidate = if host.eq_ignore_ascii_case("localhost") || is_ipv4_host(host) {
+        format!("http://{s}")
+    } else if host
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
+        && is_valid_ascii_hostname(host, false)
+    {
+        format!("https://{s}")
+    } else if is_valid_ascii_hostname(host, !has_port) {
+        format!("https://{s}")
+    } else {
+        return None;
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then_some(candidate)
+}
+
+fn percent_decode_utf8(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            changed = true;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    changed.then(|| String::from_utf8(out).ok()).flatten()
+}
+
+fn join_relative_local_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        base_dir.join(rel.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        base_dir.join(rel)
+    }
+}
+
+/// 若工作簿所在本地目录（跳过 UNC 共享路径以避免阻塞 UI）已存在对应相对文件，返回该文件完整路径。
+fn existing_local_relative_path(
+    wb_path: Option<&std::path::Path>,
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    let base_dir = wb_path.and_then(|p| p.parent())?;
+    let base_str = base_dir.to_string_lossy();
+    if base_str.starts_with("\\\\") || base_str.starts_with("//") {
+        return None;
+    }
+    let direct = join_relative_local_path(base_dir, rel);
+    if direct.exists() {
+        return Some(direct);
+    }
+    if let Some(decoded) = percent_decode_utf8(rel) {
+        let alt = join_relative_local_path(base_dir, &decoded);
+        if alt.exists() {
+            return Some(alt);
+        }
+    }
+    None
+}
+
+/// 规范化「插入/编辑超链接」对话框输入的地址：
+/// - `#...` 保持为工作簿内部跳转；
+/// - 已有协议头、绝对路径或当前工作簿目录中实际存在的本地文件保持原样；
+/// - 省略协议头的裸域名（如 `Google.com`、`www.baidu.com`）与邮箱（`a@b.com`）自动补齐 `https://` / `mailto:`，
+///   确保保存后的 `.xlsx`/`.xls` 在 CELLAN、Excel 与 WPS 中均可直接点击打开。
+pub(crate) fn normalize_hyperlink_dialog_target(
+    raw: &str,
+    wb_path: Option<&std::path::Path>,
+) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return s.to_string();
+    }
+    if uri_scheme(s).is_some()
+        || s.starts_with("\\\\")
+        || s.starts_with('/')
+        || std::path::Path::new(s).is_absolute()
+    {
+        return s.to_string();
+    }
+    if existing_local_relative_path(wb_path, s).is_some() {
+        return s.to_string();
+    }
+    if looks_like_bare_email(s) {
+        return format!("mailto:{s}");
+    }
+    if let Some(web) = normalize_bare_web_url(s) {
+        return web;
+    }
+    s.to_string()
+}
+
+/// 若纯文本单元格本身是独立的 `http://` / `https://` / `www.` 网址（无空白、含合法主机名），返回规范化后的地址。
 pub(crate) fn standalone_web_url(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.len() < 10 || s.len() > 4096 || s.chars().any(char::is_whitespace) {
+    if s.len() < 7 || s.len() > 4096 || s.chars().any(char::is_whitespace) {
         return None;
     }
     let has_web_scheme = s
@@ -1801,15 +2090,21 @@ pub(crate) fn standalone_web_url(raw: &str) -> Option<String> {
         || s.as_bytes()
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
-    if !has_web_scheme {
-        return None;
+    if has_web_scheme {
+        if s.len() < 10 {
+            return None;
+        }
+        let parsed = url::Url::parse(s).ok()?;
+        return (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some())
+            .then(|| s.to_string());
     }
-    let parsed = url::Url::parse(s).ok()?;
-    if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() {
-        Some(s.to_string())
-    } else {
-        None
+    if s.as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
+    {
+        return normalize_bare_web_url(s);
     }
+    None
 }
 
 /// 格式化超链接用于编辑框预填与网格悬停提示的展示地址（保留外部地址 + `#location` 锚点）。
@@ -1847,9 +2142,10 @@ pub(crate) enum ResolvedHyperlink {
 
 /// 解析超链接目标：
 /// - 仅当 `target` 为空（且 `location` 非空）或 `target` 以 `#` 开头时作为工作簿内部跳转；
-/// - 外部网页链接若同时携带 `location`（如 OOXML/BIFF8 拆分的 `#fragment` / SPA 哈希路由），
-///   重新拼回 `target#location`；
-/// - 相对本地文件路径优先按当前工作簿所在目录解析。
+/// - 识别标准与自定义 URI 协议（拒绝 `javascript:` / `vbscript:` / `data:`），外部网页链接若同时携带
+///   `location`（如 OOXML/BIFF8 拆分的 `#fragment` / SPA 哈希路由），重新拼回 `target#location`；
+/// - 工作簿目录存在同名本地文件时优先打开本地文件；否则将省略协议头的裸域名（如 `Google.com`、`www.baidu.com`）
+///   与邮箱（`user@example.com`）补齐为 `https://` / `mailto:`；其余相对路径按当前工作簿目录解析。
 pub(crate) fn resolve_hyperlink_target(
     link: &sheetcore::hyperlinks::Hyperlink,
     wb_path: Option<&std::path::Path>,
@@ -1865,40 +2161,46 @@ pub(crate) fn resolve_hyperlink_target(
     if target.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
         return None;
     }
-    let normalized = if target
-        .as_bytes()
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
-    {
-        format!("https://{target}")
-    } else {
-        target.to_string()
-    };
-    let lower = normalized.to_ascii_lowercase();
-    let is_web = lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("ftp://")
-        || lower.starts_with("mailto:");
-    if is_web {
-        let full = if !location.is_empty() && !normalized.contains('#') {
-            format!("{normalized}#{}", location.trim_start_matches('#'))
+    if let Some(scheme) = uri_scheme(target) {
+        if is_blocked_uri_scheme(scheme) {
+            return None;
+        }
+        let full = if is_web_scheme(scheme) && !location.is_empty() && !target.contains('#') {
+            format!("{target}#{}", location.trim_start_matches('#'))
         } else {
-            normalized
+            target.to_string()
         };
         return Some(ResolvedHyperlink::External(full));
     }
-    if lower.starts_with("file://")
-        || normalized.starts_with("\\\\")
-        || normalized.starts_with('/')
-        || std::path::Path::new(&normalized).is_absolute()
+    if target.starts_with("\\\\")
+        || target.starts_with('/')
+        || std::path::Path::new(target).is_absolute()
     {
-        return Some(ResolvedHyperlink::External(normalized));
+        return Some(ResolvedHyperlink::External(target.to_string()));
+    }
+    if let Some(existing) = existing_local_relative_path(wb_path, target) {
+        return Some(ResolvedHyperlink::External(
+            existing.to_string_lossy().into_owned(),
+        ));
+    }
+    if looks_like_bare_email(target) {
+        return Some(ResolvedHyperlink::External(format!("mailto:{target}")));
+    }
+    if let Some(web) = normalize_bare_web_url(target) {
+        let full = if !location.is_empty() && !web.contains('#') {
+            format!("{web}#{}", location.trim_start_matches('#'))
+        } else {
+            web
+        };
+        return Some(ResolvedHyperlink::External(full));
     }
     if let Some(base_dir) = wb_path.and_then(|p| p.parent()) {
-        let joined = base_dir.join(&normalized);
-        return Some(ResolvedHyperlink::External(joined.to_string_lossy().into_owned()));
+        let joined = join_relative_local_path(base_dir, target);
+        return Some(ResolvedHyperlink::External(
+            joined.to_string_lossy().into_owned(),
+        ));
     }
-    Some(ResolvedHyperlink::External(normalized))
+    Some(ResolvedHyperlink::External(target.to_string()))
 }
 
 #[cfg(test)]
@@ -1912,8 +2214,28 @@ pub(crate) fn take_test_launched_hyperlinks() -> Vec<String> {
     TEST_LAUNCHED_HYPERLINKS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: *mut core::ffi::c_void,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: *mut core::ffi::c_void,
+    lp_id_list: *mut core::ffi::c_void,
+    lp_class: *const u16,
+    hkey_class: *mut core::ffi::c_void,
+    dw_hot_key: u32,
+    h_icon_or_monitor: *mut core::ffi::c_void,
+    h_process: *mut core::ffi::c_void,
+}
+
 #[cfg(all(windows, not(test)))]
-fn shell_execute_open(target: &str) -> isize {
+fn shell_execute_open(target: &str) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Com::{
@@ -1922,37 +2244,52 @@ fn shell_execute_open(target: &str) -> isize {
 
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut core::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
+    // SEE_MASK_NOASYNC (0x100): 后台短生命周期线程必须同步完成 COM/DelegateExecute/DDE 移交，
+    // 否则线程立即 CoUninitialize 并退出会导致浏览器或关联程序启动被静默丢弃。
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SEE_MASK_UNICODE: u32 = 0x0000_4000;
     const SW_SHOWNORMAL: i32 = 1;
-    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
+
+    let open_verb: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
     let file: Vec<u16> = OsStr::new(target).encode_wide().chain([0]).collect();
-    // SAFETY: Standard Win32 STA COM init + ShellExecuteW with NUL-terminated UTF-16 buffers on a dedicated worker thread.
+    let run_once = |verb: *const u16| -> bool {
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOASYNC | SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI,
+            hwnd: std::ptr::null_mut(),
+            lp_verb: verb,
+            lp_file: file.as_ptr(),
+            lp_parameters: std::ptr::null(),
+            lp_directory: std::ptr::null(),
+            n_show: SW_SHOWNORMAL,
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` is properly initialized with `cb_size == sizeof(SHELLEXECUTEINFOW)`
+        // and NUL-terminated UTF-16 pointers alive for the entire synchronous `SEE_MASK_NOASYNC` call.
+        unsafe { ShellExecuteExW(&mut info) != 0 }
+    };
+
+    // SAFETY: Standard Win32 STA COM init + synchronous ShellExecuteExW on a dedicated worker thread.
     unsafe {
         let hr = CoInitializeEx(
             std::ptr::null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         );
-        let rc = ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
+        let ok = run_once(std::ptr::null()) || run_once(open_verb.as_ptr());
         if hr >= 0 {
             CoUninitialize();
         }
-        rc
+        ok
     }
 }
 
@@ -1964,11 +2301,20 @@ fn launch_external_target(target: String) -> Result<(), String> {
     }
     #[cfg(all(windows, not(test)))]
     {
+        if uri_scheme(&target).is_none()
+            && !target.starts_with("\\\\")
+            && !std::path::Path::new(&target).exists()
+        {
+            return Err(crate::i18n::pick(
+                "找不到目标文件或路径",
+                "Target file or path not found",
+            )
+            .to_string());
+        }
         std::thread::Builder::new()
             .name("cellan-open-link".into())
             .spawn(move || {
-                let rc = shell_execute_open(&target);
-                if rc <= 32 {
+                if !shell_execute_open(&target) {
                     let _ = std::process::Command::new("rundll32")
                         .args(["url.dll,FileProtocolHandler", &target])
                         .spawn();
@@ -2014,7 +2360,16 @@ pub(crate) fn formula_hyperlink_target(
     c: u32,
 ) -> Option<String> {
     let raw = wb.sheet(sheet_idx).formula_of(r, c)?;
-    let s = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
+    let mut s = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
+    if let Some(after_at) = s.strip_prefix('@') {
+        s = after_at.trim_start();
+    }
+    if s.as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"_xlfn."))
+    {
+        s = s[6..].trim_start();
+    }
     let rest = if s
         .as_bytes()
         .get(..9)
@@ -2070,8 +2425,8 @@ pub(crate) fn formula_hyperlink_target(
     }
 }
 
-/// 打开超链接：外部地址交给系统默认程序（Windows 走原生 `ShellExecuteW`），
-/// 内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4`。
+/// 打开超链接：外部地址交给系统默认程序（Windows 走同步 `ShellExecuteExW + SEE_MASK_NOASYNC`），
+/// 内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4` / `#Sheet2` / 已定义名称。
 /// 返回 `true` 表示发生了工作簿内部跳转，`false` 表示外部链接或无效链接。
 pub(crate) fn open_hyperlink<H: CellSheetHost>(
     host: &mut H,
@@ -2083,27 +2438,87 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
     };
     match resolved {
         ResolvedHyperlink::Internal(raw_loc) => {
-            let loc = raw_loc.trim().trim_start_matches('#');
-            let (sheet_part, cell_part) = match loc.rsplit_once('!') {
+            let en = crate::i18n::is_en();
+            let loc = raw_loc.trim().trim_start_matches('#').trim();
+            // 若内部地址指向定义名称（不含 `!` 且非 A1 单元格引用），展开其引用公式再解析目标位置。
+            let resolved_loc = if !loc.contains('!') {
+                let direct_cell = loc.split(':').next().unwrap_or(loc).replace('$', "");
+                if parse_a1_ref(&direct_cell).is_some() {
+                    loc.to_string()
+                } else {
+                    let ctx = host.ctx_mut();
+                    let cur_si = *ctx.sheet_idx;
+                    ctx.wb
+                        .names
+                        .iter()
+                        .find(|(n, scope, _)| {
+                            n.eq_ignore_ascii_case(loc) && (*scope == Some(cur_si) || scope.is_none())
+                        })
+                        .map(|(_, _, refers)| refers.trim().trim_start_matches('=').trim().to_string())
+                        .unwrap_or_else(|| loc.to_string())
+                }
+            } else {
+                loc.to_string()
+            };
+            let (sheet_part, cell_part) = match resolved_loc.rsplit_once('!') {
                 Some((sh, a1)) => (
                     Some(sh.trim().trim_matches('\'').replace("''", "'")),
                     a1.trim(),
                 ),
-                None => (None, loc.trim()),
+                None => {
+                    let unquoted = resolved_loc.trim().trim_matches('\'').replace("''", "'");
+                    let first_try = resolved_loc
+                        .split(':')
+                        .next()
+                        .unwrap_or(&resolved_loc)
+                        .replace('$', "");
+                    if parse_a1_ref(&first_try).is_some() {
+                        (None, resolved_loc.trim())
+                    } else if host
+                        .ctx_mut()
+                        .wb
+                        .sheets
+                        .iter()
+                        .any(|s| s.name.eq_ignore_ascii_case(&unquoted))
+                    {
+                        (Some(unquoted), "A1")
+                    } else {
+                        (None, resolved_loc.trim())
+                    }
+                }
             };
             if let Some(sheet_name) = sheet_part {
-                let switch_target = {
+                let lookup = {
                     let ctx = host.ctx_mut();
                     ctx.wb
                         .sheets
                         .iter()
                         .position(|s| s.name.eq_ignore_ascii_case(&sheet_name))
-                        .filter(|&i| i != *ctx.sheet_idx)
+                        .map(|i| (i, ctx.wb.sheets[i].hidden, i == *ctx.sheet_idx))
                 };
-                if let Some(i) = switch_target {
-                    if !host.switch_sheet_view(i) {
+                match lookup {
+                    None => {
+                        *host.ctx_mut().status = if en {
+                            format!("Target sheet not found: {sheet_name}")
+                        } else {
+                            format!("找不到目标工作表「{sheet_name}」")
+                        };
                         return false;
                     }
+                    Some((_, true, _)) => {
+                        *host.ctx_mut().status = if en {
+                            format!("Target sheet '{sheet_name}' is hidden")
+                        } else {
+                            format!("目标工作表「{sheet_name}」已隐藏，无法跳转")
+                        };
+                        return false;
+                    }
+                    Some((i, false, false)) => {
+                        if !host.switch_sheet_view(i) {
+                            return false;
+                        }
+                    }
+                    Some((_, false, true)) => {}
                 }
             }
             let first_cell = cell_part
@@ -2112,7 +2527,6 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
                 .unwrap_or(cell_part)
                 .replace('$', "");
             if let Some((r, c)) = parse_a1_ref(&first_cell) {
-                let en = crate::i18n::is_en();
                 {
                     let ctx = host.ctx_mut();
                     *ctx.sel = (r, c);
@@ -2191,20 +2605,29 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                             "https://... or #Sheet2!A1 or #A10",
                         ))
                     });
+                    if ui_kit::text_edit_enter_submitted(ui, &r) {
+                        apply = true;
+                    }
                     ui_kit::autofocus(ui, &r);
                 });
                 ui_kit::field_with_label_width(ui, tr("显示文字", "Text to display"), label_width, |ui| {
                     let w = ui.available_width();
-                    let _ = ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w));
+                    let r = ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w));
+                    if ui_kit::text_edit_enter_submitted(ui, &r) {
+                        apply = true;
+                    }
                 });
                 ui_kit::field_with_label_width(ui, tr("屏幕提示", "ScreenTip"), label_width, |ui| {
                     let w = ui.available_width();
-                    let _ = ui_kit::singleline_edit(ui, &mut tooltip, |te| {
+                    let r = ui_kit::singleline_edit(ui, &mut tooltip, |te| {
                         te.desired_width(w).hint_text(tr(
                             "可选：悬停时显示的提示文字",
                             "Optional: text shown on hover",
                         ))
                     });
+                    if ui_kit::text_edit_enter_submitted(ui, &r) {
+                        apply = true;
+                    }
                 });
             });
             if !ctx.formula_dlg.link_err.is_empty() {
@@ -2284,11 +2707,19 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         if url_trimmed.is_empty() {
             host.ctx_mut().formula_dlg.link_err =
                 tr("地址不能为空", "Address cannot be empty").into();
+        } else if uri_scheme(&url_trimmed).is_some_and(is_blocked_uri_scheme) {
+            host.ctx_mut().formula_dlg.link_err = tr(
+                "不支持该链接协议（禁止脚本或内联数据协议）",
+                "Unsupported hyperlink scheme",
+            )
+            .into();
         } else {
-            let (r, c, si) = {
+            let (r, c, si, wb_path) = {
                 let ctx = host.ctx_mut();
-                (ctx.sel.0, ctx.sel.1, *ctx.sheet_idx)
+                (ctx.sel.0, ctx.sel.1, *ctx.sheet_idx, ctx.wb.path.clone())
             };
+            let normalized_url =
+                normalize_hyperlink_dialog_target(&url_trimmed, wb_path.as_deref());
             let show = if text.trim().is_empty() {
                 url_trimmed.clone()
             } else {
@@ -2308,16 +2739,16 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 .hyperlinks
                 .get(&(r, c))
                 .cloned();
-            let is_internal = url_trimmed.starts_with('#');
+            let is_internal = normalized_url.starts_with('#');
             let new_link = sheetcore::hyperlinks::Hyperlink {
                 external: !is_internal,
                 target: if is_internal {
                     String::new()
                 } else {
-                    url_trimmed.clone()
+                    normalized_url.clone()
                 },
                 location: if is_internal {
-                    url_trimmed.trim_start_matches('#').to_string()
+                    normalized_url.trim_start_matches('#').to_string()
                 } else {
                     String::new()
                 },
@@ -2356,7 +2787,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                     sheetcore::sync::SheetMetaKind::Hyperlink {
                         row: r,
                         col: c,
-                        target: Some(url_trimmed.clone()),
+                        target: Some(normalized_url.clone()),
                         tooltip: tip,
                     },
                 )],
@@ -2364,9 +2795,9 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             host.recalc_and_broadcast(&[(si, r, c)]);
             let ctx = host.ctx_mut();
             *ctx.status = if en {
-                format!("Inserted hyperlink {}", url_trimmed)
+                format!("Inserted hyperlink {}", normalized_url)
             } else {
-                format!("已插入超链接 {}", url_trimmed)
+                format!("已插入超链接 {}", normalized_url)
             };
             ctx.cell_sheet.hyper_dlg = None;
             ctx.formula_dlg.link_err.clear();
@@ -3937,5 +4368,165 @@ mod tests {
             resolve_hyperlink_target(&cjk_rel, None),
             Some(ResolvedHyperlink::External("财务报表汇总.xlsx".into()))
         );
+    }
+
+    #[test]
+    fn resolve_hyperlink_target_normalizes_bare_domains_emails_custom_schemes_and_existing_files() {
+        let env = crate::test_env::TestEnv::new("hyperlink-bare-domain-resolve");
+        let wb_path = env.path("stress.xls");
+
+        // 1. Bare domains with a saved workbook path must resolve to https://, NOT `<dir>\Google.com`
+        let bare_google = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "Google.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&bare_google, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("https://Google.com".into()))
+        );
+        assert_eq!(
+            normalize_hyperlink_dialog_target("Google.com", Some(&wb_path)),
+            "https://Google.com"
+        );
+
+        let bare_with_frag = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "pcnfjf3zymdu.feishu.cn/wiki/abc".into(),
+            location: "/section1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&bare_with_frag, Some(&wb_path)),
+            Some(ResolvedHyperlink::External(
+                "https://pcnfjf3zymdu.feishu.cn/wiki/abc#/section1".into()
+            ))
+        );
+
+        // 2. Localhost and IPv4 hosts resolve to http://
+        let local_srv = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "localhost:3000/dashboard".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&local_srv, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("http://localhost:3000/dashboard".into()))
+        );
+        let lan_ip = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "192.168.1.10:8080/portal".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&lan_ip, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("http://192.168.1.10:8080/portal".into()))
+        );
+
+        // 3. Bare emails resolve to mailto:
+        let bare_mail = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "finance@company.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&bare_mail, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("mailto:finance@company.com".into()))
+        );
+        assert_eq!(
+            normalize_hyperlink_dialog_target("finance@company.com", Some(&wb_path)),
+            "mailto:finance@company.com"
+        );
+
+        // 4. Custom desktop URI schemes are preserved (never joined with wb_path); dangerous schemes blocked
+        let custom_scheme = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "feishu://open/doc/123".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&custom_scheme, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("feishu://open/doc/123".into()))
+        );
+        let tel_link = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "tel:+8613800138000".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&tel_link, Some(&wb_path)),
+            Some(ResolvedHyperlink::External("tel:+8613800138000".into()))
+        );
+        for bad in ["javascript:alert(1)", "vbscript:msgbox(1)", "data:text/html,hi"] {
+            let link = sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: bad.into(),
+                ..Default::default()
+            };
+            assert_eq!(resolve_hyperlink_target(&link, Some(&wb_path)), None);
+        }
+
+        // 5. Existing local files (including OOXML %20 percent-encoded names) take precedence
+        let sub_dir = wb_path.parent().unwrap().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let real_pdf = sub_dir.join("report 1.pdf");
+        std::fs::write(&real_pdf, b"pdf").unwrap();
+        let encoded_rel = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "sub/report%201.pdf".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&encoded_rel, Some(&wb_path)),
+            Some(ResolvedHyperlink::External(real_pdf.to_string_lossy().into_owned()))
+        );
+        let local_dot_com = wb_path.parent().unwrap().join("local.com");
+        std::fs::write(&local_dot_com, b"bin").unwrap();
+        let existing_com = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "local.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hyperlink_target(&existing_com, Some(&wb_path)),
+            Some(ResolvedHyperlink::External(
+                local_dot_com.to_string_lossy().into_owned()
+            ))
+        );
+
+        // 6. Plain-text standalone www. URL detection and prefixed =@/_xlfn.HYPERLINK formulas
+        assert_eq!(
+            standalone_web_url("www.google.com").as_deref(),
+            Some("https://www.google.com")
+        );
+        assert_eq!(standalone_web_url("www."), None);
+        assert_eq!(standalone_web_url("invoice.pdf"), None);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("Google".into()),
+                formula: Some("=@HYPERLINK(\"Google.com\", \"Google\")".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("Ex".into()),
+                formula: Some("=_xlfn.HYPERLINK(\"https://example.com\", \"Ex\")".into()),
+            },
+        );
+        assert_eq!(formula_hyperlink_target(&wb, 0, 0, 0).as_deref(), Some("Google.com"));
+        assert_eq!(
+            formula_hyperlink_target(&wb, 0, 1, 0).as_deref(),
+            Some("https://example.com")
+        );
+
+        // 7. Win64 SHELLEXECUTEINFOW ABI size verification
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        assert_eq!(std::mem::size_of::<ShellExecuteInfoW>(), 112);
     }
 }
