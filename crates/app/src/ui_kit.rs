@@ -4875,6 +4875,7 @@ fn side_panel_mark() -> egui::Id {
 pub fn reset_dialog_blocking(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove_temp::<bool>(dialog_blocking_mark());
+        d.remove::<(u64, egui::Id, egui::LayerId)>(dialog_blocking_pass_mark());
         d.remove_temp::<Vec<egui::Rect>>(floating_rects_mark());
         d.remove_temp::<bool>(side_panel_mark());
     });
@@ -5081,16 +5082,22 @@ impl Dlg {
             node.set_role(egui::accesskit::Role::Dialog);
             node.set_label(title);
         });
-        let stacked_modal = self.block_background
-            && ctx.data(|d| {
-                d.get_temp::<(u64, egui::Id)>(dialog_blocking_pass_mark())
-                    .is_some_and(|(p, prev_id)| p == pass && prev_id != id)
-            });
+        let prev_blocking_area = if self.block_background {
+            ctx.data(|d| {
+                d.get_temp::<(u64, egui::Id, egui::LayerId)>(dialog_blocking_pass_mark())
+                    .filter(|(p, prev_id, _)| *p == pass && *prev_id != id)
+                    .map(|(_, _, prev_area)| prev_area)
+            })
+        } else {
+            None
+        };
+        let stacked_modal = prev_blocking_area.is_some();
+        let expected_area_layer = egui::LayerId::new(egui::Order::Foreground, id.with("area"));
         ctx.data_mut(|d| {
             d.insert_temp(dialog_mark(), true);
             if self.block_background {
                 d.insert_temp(dialog_blocking_mark(), true);
-                d.insert_temp(dialog_blocking_pass_mark(), (pass, id));
+                d.insert_temp(dialog_blocking_pass_mark(), (pass, id, expected_area_layer));
             }
         });
         let screen = ctx.screen_rect();
@@ -5363,7 +5370,10 @@ impl Dlg {
                     .and_then(|fid| ui.ctx().read_response(fid))
                     .is_some_and(|r| r.layer_id == layer);
                 let any_popup_open = ctx.memory(|m| m.any_popup_open());
-                let esc_close = self.dismissible && !any_popup_open
+                let above_modal = ctx.memory(|m| m.is_above_modal_layer(layer));
+                let esc_close = self.dismissible
+                    && !any_popup_open
+                    && above_modal
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     && (self.block_background || focus_in_self);
                 let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
@@ -5379,11 +5389,48 @@ impl Dlg {
                 }
                 (fr.inner, esc_close)
             });
-        if let Some(scrim_layer) = stacked_scrim_layer {
-            ctx.move_to_top(scrim_layer);
-            ctx.move_to_top(out.response.layer_id);
-        }
         let esc_close = out.inner.1;
+        let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
+        let closing = closed || caller_closed || esc_close;
+        if let Some(scrim_layer) = stacked_scrim_layer {
+            let area_layer = out.response.layer_id;
+            debug_assert_eq!(area_layer, expected_area_layer);
+            // egui's `Areas::end_pass` uses a stable sort on `wants_to_be_on_top`, so calling
+            // `move_to_top(scrim)` + `move_to_top(area)` leaves `scrim` permanently above `area`
+            // whenever `area` already existed in `Order::Foreground` from an earlier standalone open.
+            // Pin `area` as a sublayer of `scrim` so `end_pass` always splices `[scrim, area]` on top.
+            ctx.move_to_top(scrim_layer);
+            ctx.set_sublayer(scrim_layer, area_layer);
+            if !closing {
+                let misordered = ctx.memory(|m| {
+                    let mut prev_pos: Option<usize> = None;
+                    let mut scrim_pos: Option<usize> = None;
+                    let mut area_pos: Option<usize> = None;
+                    for (idx, l) in m.layer_ids().enumerate() {
+                        if Some(l) == prev_blocking_area {
+                            prev_pos = Some(idx);
+                        }
+                        if l == scrim_layer {
+                            scrim_pos = Some(idx);
+                        }
+                        if l == area_layer {
+                            area_pos = Some(idx);
+                        }
+                    }
+                    let ordered = scrim_pos.is_some_and(|sp| {
+                        area_pos.is_some_and(|ap| ap > sp)
+                            && prev_blocking_area.is_none_or(|prev| {
+                                m.areas().visible_last_frame(&prev)
+                                    && prev_pos.is_some_and(|pp| sp > pp)
+                            })
+                    });
+                    !ordered
+                });
+                if misordered {
+                    ctx.request_discard("stacked_modal_z_order");
+                }
+            }
+        }
         if !self.block_background {
             let rect = out.response.rect;
             ctx.data_mut(|d| {
@@ -5394,8 +5441,7 @@ impl Dlg {
                 d.insert_temp(floating_rects_mark(), rects);
             });
         }
-        let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
-        if closed || caller_closed || esc_close {
+        if closing {
             if let Some(p) = self.open {
                 unsafe { *p = false; }
             }
@@ -10393,5 +10439,188 @@ mod state_tests {
             )),
             "组字期带 Ctrl+Shift 修饰的重复方向键不得被误吞"
         );
+    }
+
+    #[test]
+    fn stacked_modal_previously_opened_standalone_stays_clickable_above_its_scrim_and_owns_escape() {
+        let ctx = egui::Context::default();
+        let make_raw = |t: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+
+        let mut parent_open = false;
+        let mut child_open = true;
+        let mut child_btn_rect = Rect::NOTHING;
+        let mut child_clicks = 0usize;
+        let mut parent_clicks = 0usize;
+        let mut parent_btn_rect = Rect::NOTHING;
+
+        let step = |t: f64,
+                        events: Vec<egui::Event>,
+                        parent_open: &mut bool,
+                        child_open: &mut bool,
+                        child_btn_rect: &mut Rect,
+                        parent_btn_rect: &mut Rect,
+                        child_clicks: &mut usize,
+                        parent_clicks: &mut usize| {
+            let _ = ctx.run(make_raw(t, events), |ctx| {
+                reset_dialog_blocking(ctx);
+                if *parent_open {
+                    window(ctx, "Parent Modal", 760.0)
+                        .id_salt("stacked_repro_parent")
+                        .fade_in(false)
+                        .open(parent_open)
+                        .show(ctx, |ui| {
+                            let resp = ui.button("Parent Action");
+                            *parent_btn_rect = resp.rect;
+                            if resp.clicked() {
+                                *parent_clicks += 1;
+                            }
+                        });
+                }
+                if *child_open {
+                    window(ctx, "Child Modal", 420.0)
+                        .id_salt("stacked_repro_child")
+                        .fade_in(false)
+                        .open(child_open)
+                        .show(ctx, |ui| {
+                            let resp = ui.button("Child Action");
+                            *child_btn_rect = resp.rect;
+                            if resp.clicked() {
+                                *child_clicks += 1;
+                            }
+                        });
+                }
+            });
+        };
+
+        // 1) Open Child standalone first (its `area` enters Order::Foreground while its `block` is Order::Middle).
+        for k in 0..2 {
+            step(
+                k as f64 * 0.1,
+                vec![],
+                &mut parent_open,
+                &mut child_open,
+                &mut child_btn_rect,
+                &mut parent_btn_rect,
+                &mut child_clicks,
+                &mut parent_clicks,
+            );
+        }
+
+        // 2) Now Parent also opens before Child, so Child transitions to `stacked_modal = true`
+        //    and creates a brand-new Foreground `block` layer after its existing `area`.
+        parent_open = true;
+        for k in 2..4 {
+            step(
+                k as f64 * 0.1,
+                vec![],
+                &mut parent_open,
+                &mut child_open,
+                &mut child_btn_rect,
+                &mut parent_btn_rect,
+                &mut child_clicks,
+                &mut parent_clicks,
+            );
+        }
+        assert!(child_btn_rect.width() > 0.0);
+
+        // 3) Clicking Child's button must NOT be swallowed by Child's own Foreground scrim!
+        let pos = child_btn_rect.center();
+        for (idx, pressed) in [true, false].into_iter().enumerate() {
+            step(
+                0.5 + idx as f64 * 0.05,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut parent_open,
+                &mut child_open,
+                &mut child_btn_rect,
+                &mut parent_btn_rect,
+                &mut child_clicks,
+                &mut parent_clicks,
+            );
+        }
+        assert_eq!(
+            child_clicks, 1,
+            "stacked modal button must remain clickable even when modal previously ran standalone"
+        );
+
+        // 4) Clicking Parent's exposed button underneath must still be blocked by Child's stacked scrim.
+        let ppos = parent_btn_rect.center();
+        if !child_btn_rect.contains(ppos) {
+            for (idx, pressed) in [true, false].into_iter().enumerate() {
+                step(
+                    0.7 + idx as f64 * 0.05,
+                    vec![
+                        egui::Event::PointerMoved(ppos),
+                        egui::Event::PointerButton {
+                            pos: ppos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    &mut parent_open,
+                    &mut child_open,
+                    &mut child_btn_rect,
+                    &mut parent_btn_rect,
+                    &mut child_clicks,
+                    &mut parent_clicks,
+                );
+            }
+            assert_eq!(
+                parent_clicks, 0,
+                "parent modal behind stacked child scrim must not receive clicks"
+            );
+        }
+
+        // 5) First Escape closes ONLY Child (not Parent), even without parent manually calling `.dismissible(false)`.
+        step(
+            0.9,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut parent_open,
+            &mut child_open,
+            &mut child_btn_rect,
+            &mut parent_btn_rect,
+            &mut child_clicks,
+            &mut parent_clicks,
+        );
+        assert!(!child_open, "first Escape must close the top stacked child modal");
+        assert!(parent_open, "first Escape must keep the underlying parent modal open");
+
+        // 6) Second Escape closes Parent cleanly.
+        step(
+            1.1,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut parent_open,
+            &mut child_open,
+            &mut child_btn_rect,
+            &mut parent_btn_rect,
+            &mut child_clicks,
+            &mut parent_clicks,
+        );
+        assert!(!parent_open, "second Escape must close the remaining parent modal");
     }
 }
