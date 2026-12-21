@@ -537,13 +537,30 @@ fn compact_ribbon_icon_btn(
     let on = toggle && st.checked;
     let resp = ui
         .add_enabled_ui(enabled, |ui| {
-            let r = ui_kit::small_on(ui, icon, on, tip);
+            let r = ui_kit::small_on(ui, icon, on, "");
             ui_kit::focus_ring(ui, &r, r.rect, 3.0);
+            if r.hovered() || r.contains_pointer() {
+                if let Some(dyn_tip) = st.tip.as_deref() {
+                    let tr = crate::i18n::tr_dynamic_label(dyn_tip);
+                    if !tr.is_empty() {
+                        return r.on_hover_text(tr);
+                    }
+                }
+                if !tip.is_empty() {
+                    return r.on_hover_text(tip);
+                }
+            }
             r
         })
         .inner;
     if rc.a11y {
         ui_kit::a11y_name(&resp, tip, enabled, toggle.then_some(on));
+        if let Some(dyn_tip) = st.tip.as_deref() {
+            let tr = crate::i18n::tr_dynamic_label(dyn_tip);
+            if !tr.is_empty() && tr != tip {
+                let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(tr));
+            }
+        }
     }
     if resp.clicked() && enabled {
         host.compact_run_action(action, ui.ctx());
@@ -2528,23 +2545,52 @@ fn split_a11y(
             let galley = (!label.is_empty()).then(|| layout_big_text(ui, label));
             let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
             let w = ctl.width.unwrap_or(44.0).max(tw + 14.0);
-            let (r, ar) = ui.add_enabled_ui(enabled, |ui| {
-                ui_kit::big_sized_split_galley(ui, icon, galley, Vec2::new(w, 76.0))
-            }).inner;
-            // UI-24.2：大号拆分按钮的主体和箭头是两个点击区，各自要有名字
-            if rc.a11y {
+            let (r, ar) = ui
+                .add_enabled_ui(enabled, |ui| {
+                    ui_kit::big_sized_split_on_galley(ui, icon, galley, Vec2::new(w, 76.0), on)
+                })
+                .inner;
+            let r = if !ar.hovered() && !ar.contains_pointer() {
+                attach_lazy_tip(r, st.tip.as_deref(), ctl)
+            } else {
+                r
+            };
+            // UI-24.2：大号拆分按钮的主体和箭头是两个点击区，各自要有名字与悬停提示
+            if rc.a11y || ar.hovered() {
                 let a11y_lbl = a11y_full_tr.unwrap_or(label);
-                if !a11y_lbl.is_empty() {
-                    let mut main = r.rect;
-                    main.max.y = main.max.y.min(ar.rect.top());
-                    ui_kit::a11y_name_rect(&r, a11y_lbl, enabled, main, ui.ctx());
-                }
                 let opt_lbl = if crate::i18n::is_en() {
                     format!("{a11y_lbl} options")
                 } else {
                     format!("{a11y_lbl} 选项")
                 };
-                ui_kit::a11y_name(&ar, &opt_lbl, enabled, None);
+                if rc.a11y {
+                    let tip = st
+                        .tip
+                        .as_deref()
+                        .map(crate::i18n::tr_dynamic_label)
+                        .unwrap_or_else(|| tip_of(ctl));
+                    if !a11y_lbl.is_empty() {
+                        let mut main = r.rect;
+                        main.max.y = main.max.y.min(ar.rect.top());
+                        ui_kit::a11y_name_rect_toggled(
+                            &r,
+                            a11y_lbl,
+                            enabled,
+                            main,
+                            ui.ctx(),
+                            matches!(ctl.id.as_str(), "SortFilter").then_some(on),
+                        );
+                        if !tip.is_empty() && a11y_lbl != tip {
+                            let _ = ui.ctx().accesskit_node_builder(r.id, |node| {
+                                node.set_description(tip);
+                            });
+                        }
+                    }
+                    ui_kit::a11y_name(&ar, &opt_lbl, enabled, None);
+                }
+                if ar.hovered() {
+                    let _ = ar.clone().on_hover_text(opt_lbl);
+                }
             }
             keytip_rect = r.rect;
             main_clicked = enabled && r.clicked();
@@ -3294,13 +3340,21 @@ fn popup_menu_row(
     shortcut: &str,
     has_sub: bool,
     active_sub: bool,
+    toggled: Option<bool>,
     enabled: bool,
     row_w: f32,
     icon_gutter: bool,
 ) -> egui::Response {
     let pal = crate::theme::palette();
     let dis = ui_kit::disabled_color(pal);
-    let ink = if enabled { pal.text } else { dis };
+    let is_checked = !has_sub && active_sub;
+    let ink = if !enabled {
+        dis
+    } else if is_checked {
+        pal.brand_ink()
+    } else {
+        pal.text
+    };
     let secondary = if enabled { pal.text_weak } else { dis };
     let sc_g = (!shortcut.is_empty()).then(|| ui.painter().layout_no_wrap(
         shortcut.to_owned(), FontId::proportional(11.0), secondary,
@@ -3314,16 +3368,39 @@ fn popup_menu_row(
     let clipped = label_g.elided;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 27.0), sense);
-    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("pmr_hov"), enabled && resp.hovered() && !active_sub);
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("pmr_hov"), enabled && resp.hovered());
     let sub_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("pmr_sub"), enabled && active_sub);
     let bg = if enabled && resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
         let base = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t);
-        ui_kit::lerp_color(base, pal.accent_tint, sub_t)
+        let active_bg = if is_checked {
+            ui_kit::lerp_color(pal.accent_tint, pal.header_sel, hov_t)
+        } else {
+            pal.accent_tint
+        };
+        ui_kit::lerp_color(base, active_bg, sub_t)
     };
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    if enabled && is_checked && sub_t > 0.01 {
+        let stroke_col = ui_kit::lerp_color(Color32::TRANSPARENT, pal.accent_border(), sub_t);
+        ui.painter().rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let bar = Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, rect.top() + 5.0),
+            egui::pos2(rect.left() + 4.5, rect.bottom() - 5.0),
+        );
+        ui.painter().rect_filled(
+            bar,
+            1.25,
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.accent, sub_t),
+        );
     }
     if icon_gutter {
         if let Some(rgb) = swatch {
@@ -3350,7 +3427,7 @@ fn popup_menu_row(
                 egui::pos2(rect.left() + 15.0, rect.center().y),
                 Vec2::splat(16.0),
             );
-            crate::ui_icons::draw_excel(ui.painter(), ir, ic, if enabled { pal.text } else { dis }, enabled);
+            crate::ui_icons::draw_excel(ui.painter(), ir, ic, if enabled { ink } else { dis }, enabled);
         }
     }
     let lpos = Align2::LEFT_CENTER
@@ -3369,7 +3446,7 @@ fn popup_menu_row(
             .min;
         ui.painter().galley(spos, sg, secondary);
     }
-    ui_kit::a11y_name(&resp, label, enabled, None);
+    ui_kit::a11y_name(&resp, label, enabled, toggled);
     ui_kit::focus_ring(ui, &resp, rect, 4.0);
     if resp.gained_focus() { resp.scroll_to_me(None); }
     if clipped { resp.on_hover_text(label) } else { resp }
@@ -3545,7 +3622,8 @@ fn draw_menu_nodes(
         let pal = crate::theme::palette();
         let color = Color32::from_rgb(app.clipboard.last_border_color[0], app.clipboard.last_border_color[1], app.clipboard.last_border_color[2]);
         for &(id, label) in crate::border_lines::STYLES {
-            let row = popup_menu_row(ui, crate::i18n::tr(label), None, None, "", false, id == app.clipboard.border_brush_style, true, min_w, false);
+            let selected = id == app.clipboard.border_brush_style;
+            let row = popup_menu_row(ui, crate::i18n::tr(label), None, None, "", false, selected, Some(selected), true, min_w, false);
             let end = egui::pos2(row.rect.right() - 13.0, row.rect.center().y);
             let start = end - Vec2::new(62.0, 0.0);
             let preview = Rect::from_two_pos(start, end).expand2(Vec2::new(4.0, 6.0));
@@ -3567,7 +3645,7 @@ fn draw_menu_nodes(
     if menu_id == "BordersMenu" { ui.strong(crate::i18n::pick("边框", "Borders")); }
     if menu_id == "RecentFnMenu" {
         for name in crate::fnrecent::menu_items() {
-            let r = popup_menu_row(ui, &name, None, None, "", false, false, true, min_w, icon_gutter);
+            let r = popup_menu_row(ui, &name, None, None, "", false, false, None, true, min_w, icon_gutter);
             if r.hovered() {
                 *hover_non_sub = true;
             }
@@ -3604,12 +3682,50 @@ fn draw_menu_nodes(
                 let icon = c.image.as_deref().and_then(icon_of);
                 let sw = menu_swatch(c.action());
                 let sc = menu_shortcut(c.action());
-                let checked = matches!((c.action(), app.clipboard.border_brush),
-                    ("BorderDraw", Some(crate::BorderBrush::Outline))
-                    | ("BorderDrawGrid", Some(crate::BorderBrush::Grid))
-                    | ("BorderErase", Some(crate::BorderBrush::Erase)));
+                let checked = st.checked
+                    || matches!(
+                        (c.action(), app.clipboard.border_brush),
+                        ("BorderDraw", Some(crate::BorderBrush::Outline))
+                            | ("BorderDrawGrid", Some(crate::BorderBrush::Grid))
+                            | ("BorderErase", Some(crate::BorderBrush::Erase))
+                    );
+                let toggled = (checked
+                    || matches!(
+                        c.id.as_str(),
+                        "SortFilterToggle"
+                            | "MergeCenterItem"
+                            | "SpotlightModeCrosshair"
+                            | "SpotlightModeRows"
+                            | "SpotlightModeCols"
+                    ))
+                    .then_some(checked);
                 let enabled = on_enabled(c, &st);
-                let r = popup_menu_row(ui, label.as_ref(), icon, sw, sc, false, checked, enabled, min_w, icon_gutter);
+                let r = popup_menu_row(
+                    ui,
+                    label.as_ref(),
+                    icon,
+                    sw,
+                    sc,
+                    false,
+                    checked,
+                    toggled,
+                    enabled,
+                    min_w,
+                    icon_gutter,
+                );
+                let r = attach_lazy_tip(r, st.tip.as_deref(), c);
+                if ui_kit::is_accesskit_active(ui.ctx()) {
+                    let tip = st
+                        .tip
+                        .as_deref()
+                        .map(crate::i18n::tr_dynamic_label)
+                        .unwrap_or_else(|| tip_of(c));
+                    if !tip.is_empty() && tip != label.as_ref() {
+                        let _ = ui.ctx().accesskit_node_builder(r.id, |node| {
+                            node.set_description(tip);
+                        });
+                    }
+                }
                 if menu_id == "BordersMenu" && c.image.is_none() {
                     border_preset_icon(ui, r.rect, c.action());
                 }
@@ -3637,6 +3753,7 @@ fn draw_menu_nodes(
                 let label = ctl_label(c, &st, false);
                 let enabled = on_enabled(c, &st);
                 let r = ui_kit::check_row(ui, label.as_ref(), st.checked, enabled, min_w);
+                let r = attach_lazy_tip(r, st.tip.as_deref(), c);
                 if r.hovered() {
                     *hover_non_sub = true;
                     if enabled
@@ -3662,7 +3779,7 @@ fn draw_menu_nodes(
                 let icon = sub.ctl.image.as_deref().and_then(icon_of);
                 let is_open = active_sub_id == Some(sub.ctl.id.as_str());
                 let enabled = on_enabled(&sub.ctl, &st);
-                let r = popup_menu_row(ui, label.as_ref(), icon, None, "", true, is_open, enabled, min_w, icon_gutter);
+                let r = popup_menu_row(ui, label.as_ref(), icon, None, "", true, is_open, None, enabled, min_w, icon_gutter);
                 if enabled && (r.hovered() || r.clicked()) {
                     *want_sub = Some((
                         menu_id.to_string(),
@@ -5968,5 +6085,369 @@ mod compact_tests {
             !freeze_node.is_disabled(),
             "Freeze Panes should remain enabled in compact ribbon overflow popup"
         );
+    }
+
+    #[test]
+    fn home_sort_filter_split_and_menu_show_active_state_and_tooltips() {
+        let _env = crate::test_env::TestEnv::new("ribbon-sortfilter-active-state");
+        let orig = crate::theme::current_theme();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.chrome.ribbon_tab = 1; // 开始
+        {
+            let sh = app.wb.sheet_mut(0);
+            for (r, row) in [
+                ["名称", "部门", "城市", "金额"],
+                ["张三", "财务", "北京", "100"],
+                ["李四", "研发", "上海", "200"],
+                ["王五", "财务", "深圳", "300"],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (c, val) in row.into_iter().enumerate() {
+                    sh.set(
+                        r as u32,
+                        c as u32,
+                        sheetcore::model::Cell {
+                            value: sheetcore::model::Value::Text(val.into()),
+                            formula: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1680.0, 420.0));
+        let now = std::cell::Cell::new(1.0_f64);
+        let run_ribbon_dt = |app: &mut SheetApp, dt: f64, events: Vec<egui::Event>| {
+            let t = now.get() + dt;
+            now.set(t);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal_top(|ui| body(app, ui));
+                    });
+                },
+            )
+        };
+        let run_ribbon = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            run_ribbon_dt(app, 0.2, events)
+        };
+        fn push_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => {
+                    for child in v {
+                        push_texts(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            let mut out = Vec::new();
+            for s in shapes {
+                push_texts(&s.shape, &mut out);
+            }
+            out
+        };
+        let hover_ribbon = |app: &mut SheetApp, pos: egui::Pos2| {
+            // 模拟真实鼠标滑入（3 帧共 60ms，使 egui pos_history 记录移动并刷新 last_move_time），
+            // 再静止超过 tooltip_delay（0.5s）触发真实悬停提示。
+            for dx in [6.0_f32, 3.0, 0.0] {
+                let _ = run_ribbon_dt(
+                    app,
+                    0.02,
+                    vec![egui::Event::PointerMoved(egui::pos2(pos.x - dx, pos.y))],
+                );
+            }
+            let _ = run_ribbon_dt(app, 0.25, vec![]);
+            let _ = run_ribbon_dt(app, 0.25, vec![]);
+            run_ribbon_dt(app, 0.25, vec![])
+        };
+        let find_node = |out: &egui::FullOutput, label: &str| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update")
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(_, n)| n.clone())
+        };
+        let rect_from_node = |n: &egui::accesskit::Node| {
+            let b = n.bounds().expect("node bounds");
+            Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        };
+        let has_fill_in = |out: &egui::FullOutput, area: Rect, fill: Color32| {
+            out.shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Rect(r)
+                        if r.fill == fill
+                            && r.rect.intersects(area)
+                            && r.rect.width() >= 2.0
+                            && r.rect.height() >= 8.0
+                )
+            })
+        };
+        let has_stroke_in = |out: &egui::FullOutput, area: Rect, stroke_col: Color32| {
+            out.shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == stroke_col
+                            && r.stroke.width > 0.0
+                            && r.rect.intersects(area)
+                )
+            })
+        };
+
+        // 1. 未开筛选：主按钮不高亮、toggled=False、悬停主区/箭头分别显示对应提示
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+        let pal_light = crate::theme::palette();
+        let out = run_ribbon(&mut app, vec![]);
+        let sf_node = find_node(&out, "排序和筛选").expect("Home Sort & Filter main button");
+        let sf_arrow = find_node(&out, "排序和筛选 选项").expect("Home Sort & Filter arrow button");
+        assert_eq!(sf_node.toggled(), Some(egui::accesskit::Toggled::False));
+        assert_eq!(sf_node.description(), Some("切换所选区域的筛选器"));
+        let sf_rect = rect_from_node(&sf_node);
+        let arrow_rect = rect_from_node(&sf_arrow);
+        assert!(
+            !has_fill_in(&out, sf_rect, pal_light.accent_tint),
+            "inactive Sort & Filter button must not paint active tint"
+        );
+
+        let hover_off = hover_ribbon(&mut app, sf_rect.center());
+        let texts = collect_texts(&hover_off.shapes);
+        assert!(
+            texts.iter().any(|t| t.contains("切换所选区域的筛选器")),
+            "hovering inactive Sort & Filter main area should show default tip, got: {texts:?}"
+        );
+
+        let hover_arrow = hover_ribbon(&mut app, arrow_rect.center());
+        let arrow_texts = collect_texts(&hover_arrow.shapes);
+        assert!(
+            arrow_texts.iter().any(|t| t.contains("排序和筛选 选项")),
+            "hovering dropdown arrow should show options tip, got: {arrow_texts:?}"
+        );
+        assert!(
+            !arrow_texts.iter().any(|t| t.contains("切换所选区域的筛选器")),
+            "hovering dropdown arrow must not duplicate main button tip, got: {arrow_texts:?}"
+        );
+
+        // 2. 选中整行启用筛选，再框选其中若干单元格 B1:C1（用户反馈场景）
+        app.sel = (0, 0);
+        app.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+        app.start_filter();
+        assert_eq!(app.wb.sheet(0).filter.as_ref().map(|f| f.range), Some((0, 0, 3, 3)));
+        app.sel = (0, 1);
+        app.sel_end = (0, 2);
+
+        for theme in [crate::theme::AppTheme::Light, crate::theme::AppTheme::HighContrast] {
+            crate::theme::apply_app_theme(&ctx, theme);
+            let pal = crate::theme::palette();
+            let _ = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+            let active_out = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+            let sf_on = find_node(&active_out, "排序和筛选").expect("active Sort & Filter button");
+            assert_eq!(sf_on.toggled(), Some(egui::accesskit::Toggled::True), "{theme:?}");
+            assert_eq!(
+                sf_on.description(),
+                Some("筛选已启用：再点一次取消"),
+                "{theme:?}"
+            );
+            let sf_on_rect = rect_from_node(&sf_on);
+            assert!(
+                has_fill_in(&active_out, sf_on_rect, pal.accent_tint),
+                "{theme:?}: active Sort & Filter main button must paint accent_tint highlight"
+            );
+            assert!(
+                has_stroke_in(&active_out, sf_on_rect, pal.accent_border()),
+                "{theme:?}: active Sort & Filter split button must paint accent_border outline"
+            );
+        }
+
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+        let hover_on = hover_ribbon(&mut app, sf_rect.center());
+        let on_texts = collect_texts(&hover_on.shapes);
+        assert!(
+            on_texts.iter().any(|t| t.contains("筛选已启用：再点一次取消")),
+            "hovering active Sort & Filter main button must show cancel tip, got: {on_texts:?}"
+        );
+
+        // 3. 点开下拉菜单，验证「筛选」菜单项的高亮选中态 + 悬停提示
+        for pressed in [true, false] {
+            run_ribbon(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(arrow_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: arrow_rect.center(),
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let menu_out = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        let item_on = find_node(&menu_out, "筛选").expect("SortFilterMenu Filter item");
+        assert_eq!(item_on.toggled(), Some(egui::accesskit::Toggled::True));
+        assert_eq!(item_on.description(), Some("筛选已启用：再点一次取消"));
+        let item_rect = rect_from_node(&item_on);
+        assert!(
+            has_fill_in(&menu_out, item_rect, pal_light.accent_tint),
+            "active dropdown Filter item must paint accent_tint highlight"
+        );
+        assert!(
+            has_fill_in(&menu_out, item_rect, pal_light.accent),
+            "active dropdown Filter item must paint left accent indicator bar"
+        );
+        assert!(
+            has_stroke_in(&menu_out, item_rect, pal_light.accent_border()),
+            "active dropdown Filter item must paint accent_border stroke"
+        );
+
+        let menu_hover_on = hover_ribbon(&mut app, item_rect.center());
+        let menu_on_texts = collect_texts(&menu_hover_on.shapes);
+        assert!(
+            menu_on_texts.iter().any(|t| t.contains("筛选已启用：再点一次取消")),
+            "hovering active dropdown Filter item must show cancel tip, got: {menu_on_texts:?}"
+        );
+
+        // 4. 点击下拉菜单「筛选」关闭整行筛选，再检查关闭后的未选中态与默认提示
+        for pressed in [true, false] {
+            run_ribbon(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(item_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: item_rect.center(),
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            app.wb.sheet(0).filter.is_none(),
+            "clicking active Filter menu item should disable existing AutoFilter"
+        );
+        let _ = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        let after_off = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        let sf_off = find_node(&after_off, "排序和筛选").expect("Sort & Filter after disable");
+        assert_eq!(sf_off.toggled(), Some(egui::accesskit::Toggled::False));
+        assert!(
+            !has_fill_in(&after_off, rect_from_node(&sf_off), pal_light.accent_tint),
+            "Sort & Filter button must clear active highlight after disable"
+        );
+
+        // 重新打开菜单确认未激活时「筛选」为 False 且悬停提示为「按当前区域启用筛选」
+        for pressed in [true, false] {
+            run_ribbon(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(arrow_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: arrow_rect.center(),
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let menu_off = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        let item_off = find_node(&menu_off, "筛选").expect("SortFilterMenu Filter item when off");
+        assert_eq!(item_off.toggled(), Some(egui::accesskit::Toggled::False));
+        assert_eq!(item_off.description(), Some("按当前区域启用筛选"));
+        let item_off_rect = rect_from_node(&item_off);
+        let menu_hover_off = hover_ribbon(&mut app, item_off_rect.center());
+        let menu_off_texts = collect_texts(&menu_hover_off.shapes);
+        assert!(
+            menu_off_texts.iter().any(|t| t.contains("按当前区域启用筛选")),
+            "hovering inactive dropdown Filter item should show enable tip, got: {menu_off_texts:?}"
+        );
+
+        // 5. 保持 B1:C1 选中再次点击「筛选」：仅给 B1:C4 启用筛选，主按钮与精简工具栏均反映已启用提示
+        for pressed in [true, false] {
+            run_ribbon(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(item_off_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: item_off_rect.center(),
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.wb.sheet(0).filter.as_ref().map(|f| f.range), Some((0, 1, 3, 2)));
+        let reenabled = run_ribbon(&mut app, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        assert_eq!(
+            find_node(&reenabled, "排序和筛选").unwrap().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+
+        // 精简功能区中的筛选按钮也应展示动态「筛选已启用：再点一次取消」悬停提示
+        let run_compact_dt = |app: &mut SheetApp, dt: f64, events: Vec<egui::Event>| {
+            let t = now.get() + dt;
+            now.set(t);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 120.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_compact_ribbon_bar(&mut *app, ui);
+                    });
+                },
+            )
+        };
+        let compact_out = run_compact_dt(&mut app, 0.2, vec![]);
+        let compact_filter = find_node(&compact_out, "筛选 (Ctrl+Shift+L)")
+            .expect("compact ribbon Filter button");
+        assert_eq!(compact_filter.toggled(), Some(egui::accesskit::Toggled::True));
+        assert_eq!(compact_filter.description(), Some("筛选已启用：再点一次取消"));
+        let compact_rect = rect_from_node(&compact_filter);
+        for dx in [6.0_f32, 3.0, 0.0] {
+            let _ = run_compact_dt(
+                &mut app,
+                0.02,
+                vec![egui::Event::PointerMoved(egui::pos2(
+                    compact_rect.center().x - dx,
+                    compact_rect.center().y,
+                ))],
+            );
+        }
+        let _ = run_compact_dt(&mut app, 0.25, vec![]);
+        let _ = run_compact_dt(&mut app, 0.25, vec![]);
+        let compact_hover = run_compact_dt(&mut app, 0.25, vec![]);
+        let compact_texts = collect_texts(&compact_hover.shapes);
+        assert!(
+            compact_texts.iter().any(|t| t.contains("筛选已启用：再点一次取消")),
+            "hovering active compact ribbon Filter button must show cancel tip, got: {compact_texts:?}"
+        );
+
+        crate::theme::apply_app_theme(&ctx, orig);
     }
 }

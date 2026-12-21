@@ -1607,6 +1607,7 @@ try {
         "filter_choices::tests::filter_popup_hover_only_this_item_applies_immediately_with_undo_search_protection_and_roundtrip",
         "interaction_contract_tests::filter_popup_scrolling_keeps_bulk_actions_clickable_until_confirmed",
         "multi_table_filter_tests::ribbon_filter_main_button_on_selected_header_row_removes_only_the_target_filter",
+        "ribbon::ui::compact_tests::home_sort_filter_split_and_menu_show_active_state_and_tooltips",
         "filter_choices::tests::filter_value_header_actions_match_counts_search_and_refreshed_source",
         "filter_choices::tests::autofilter_date_header_actions_count_days_blanks_and_limit_search_to_matches",
         "filter_choices::tests::filter_popup_and_context_menu_filter_by_cf_colors_with_undo_and_large_bg_load",

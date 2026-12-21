@@ -1678,6 +1678,16 @@ pub fn big_sized_split_galley(
     galley: Option<Arc<egui::Galley>>,
     size: Vec2,
 ) -> (Response, Response) {
+    big_sized_split_on_galley(ui, icon, galley, size, false)
+}
+
+pub fn big_sized_split_on_galley(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    galley: Option<Arc<egui::Galley>>,
+    size: Vec2,
+    on: bool,
+) -> (Response, Response) {
     let pal = crate::theme::palette();
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
@@ -1690,6 +1700,7 @@ pub fn big_sized_split_galley(
     let top_hov = enabled && resp.hovered() && !over_arrow;
     let bot_hov = enabled && aresp.hovered();
     let hovered_any = top_hov || bot_hov;
+    let on_t = anim_toggle(ui.ctx(), resp.id.with("split_on"), enabled && on);
     let container_t = anim_hover(ui.ctx(), resp.id.with("split_box"), hovered_any);
     let top_t = anim_hover(ui.ctx(), resp.id.with("split_top"), top_hov);
     let bot_t = anim_hover(ui.ctx(), resp.id.with("split_bot"), bot_hov);
@@ -1697,7 +1708,9 @@ pub fn big_sized_split_galley(
         let top_bg = if resp.is_pointer_button_down_on() && !over_arrow {
             pal.pressed
         } else {
-            lerp_color(Color32::TRANSPARENT, pal.hover, top_t)
+            let hover_col = lerp_color(Color32::TRANSPARENT, pal.hover, top_t);
+            let active_col = lerp_color(pal.accent_tint, pal.header_sel, top_t);
+            lerp_color(hover_col, active_col, on_t)
         };
         if top_bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(
@@ -1718,7 +1731,8 @@ pub fn big_sized_split_galley(
                 bot_bg,
             );
         }
-        let outline_col = lerp_color(Color32::TRANSPARENT, pal.card_border, container_t);
+        let hover_outline = lerp_color(Color32::TRANSPARENT, pal.card_border, container_t);
+        let outline_col = lerp_color(hover_outline, pal.accent_border(), on_t);
         if outline_col != Color32::TRANSPARENT {
             ui.painter().rect_stroke(
                 rect,
@@ -1734,7 +1748,11 @@ pub fn big_sized_split_galley(
     }
     focus_ring(ui, &resp, top_rect, 4.0);
     focus_ring(ui, &aresp, arrow_rect, 4.0);
-    let col = if enabled { txt_col } else { disabled_color(pal) };
+    let col = if enabled {
+        lerp_color(txt_col, pal.brand_ink(), on_t)
+    } else {
+        disabled_color(pal)
+    };
     let multi = galley.as_ref().is_some_and(|g| g.rows.len() > 1);
     let icon_size = if multi {
         24.0_f32.min(size.y - 36.0).max(16.0)
@@ -1753,7 +1771,7 @@ pub fn big_sized_split_galley(
             rect.center().x - g.rect.center().x,
             label_y - g.rect.center().y,
         );
-        ui.painter().galley(pos, g, col);
+        ui.painter().galley_with_override_text_color(pos, g, col);
     }
     caret(
         ui,
@@ -3993,6 +4011,7 @@ pub fn is_accesskit_active(ctx: &egui::Context) -> bool {
 }
 
 /// 同 `a11y_name`，但可访问矩形单独给（拆分按钮的主体不能把箭头区也算进去）
+#[allow(dead_code)]
 pub fn a11y_name_rect(
     resp: &egui::Response,
     label: &str,
@@ -4000,10 +4019,22 @@ pub fn a11y_name_rect(
     rect: egui::Rect,
     ctx: &egui::Context,
 ) {
+    a11y_name_rect_toggled(resp, label, enabled, rect, ctx, None);
+}
+
+/// 同 `a11y_name_rect`，支持同时向辅助功能暴露开关态（如大号拆分筛选按钮）。
+pub fn a11y_name_rect_toggled(
+    resp: &egui::Response,
+    label: &str,
+    enabled: bool,
+    rect: egui::Rect,
+    ctx: &egui::Context,
+    toggled: Option<bool>,
+) {
     if !is_accesskit_active(ctx) {
         return;
     }
-    a11y_name(resp, label, enabled, None);
+    a11y_name(resp, label, enabled, toggled);
     // rect 是 egui 的逻辑点：accesskit 树由 egui 统一乘 pixels_per_point，
     // 这里再乘一次就会在 150%/200% 下把可访问矩形放大 ppp 倍（QA-05.2 只测 100% 时看不见）。
     let b = egui::accesskit::Rect {
