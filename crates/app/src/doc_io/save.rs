@@ -417,17 +417,30 @@ fn save_failure_actions(format_paused: bool) -> Vec<(String, NoticeAction)> {
 
 pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
     let humanized = crate::document_tasks::humanize_save_error_text(&error);
-    if (error.contains("原包写回只接受")
+    let biff_ceiling = error.contains("原包写回只接受")
         || error.contains("原包结构写回只接受")
-        || error.contains("工作簿的保护、设置或对象已改变"))
-        && wb.sheets.iter().any(|sh| sh.dv_dirty)
-    {
+        || error.contains("工作簿的保护、设置或对象已改变")
+        || error.contains("原包无损写回范围");
+    let mut out = if biff_ceiling && wb.sheets.iter().any(|sh| sh.dv_dirty) {
         format!(
             "{humanized}\n当前 .xls 兼容模式下修改了数据验证/格式/结构，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本。"
         )
     } else {
         humanized
+    };
+    if biff_ceiling && wb.has_biff8_unmodeled_objects() {
+        let objs = wb.biff8_unmodeled_objects.join("、");
+        if sheetcore::xlsx::has_biff8_only_vba(wb) {
+            out.push_str(&format!(
+                "\n提示：原 .xls 含有{objs}；旧版二进制 VBA 宏无法直接转存为 .xlsx/.xlsm，如需保留宏请撤销超出 .xls 原包写回范围的改动后直接保存或另存为 .xls。"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n提示：原 .xls 含有{objs}；另存为 .xlsx 仅导出单元格、公式、样式与已建模规则，上述原包对象不会写入新副本（原 .xls 文件不受影响）。"
+            ));
+        }
     }
+    out
 }
 
 /// 邀请码访客（或任意在线协作访客）显式向主持人发送远程保存请求（`Msg::SaveReq`），
@@ -899,12 +912,71 @@ pub(crate) fn confirm_bound_export(
     Some(target)
 }
 
+pub(crate) fn biff8_unmodeled_loss_prompt(wb: &Workbook, target: &Path) -> Option<String> {
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+        return None;
+    }
+    if !wb.has_biff8_unmodeled_objects() || sheetcore::xlsx::will_preserve_biff8_container(wb, target) {
+        return None;
+    }
+    let objs = wb.biff8_unmodeled_objects.join("、");
+    if ext.eq_ignore_ascii_case("xls") {
+        Some(format!(
+            "当前工作簿包含超出旧版 .xls 原包增量写回范围的改动，另存为新 .xls 将从内存模型重建文件。\n\n原 .xls 中的以下未建模对象不会写入新副本（原 .xls 文件本身不受影响）：\n• {objs}\n\n是否继续另存？"
+        ))
+    } else {
+        Some(format!(
+            "原 .xls 文件包含以下暂未建模的二进制对象：\n• {objs}\n\n另存为 .{ext} 仅导出单元格、公式、样式与已建模规则，上述原包对象不会写入新副本（原 .xls 文件本身不受影响；若仅做常规表格编辑，另存为 .xls 可保留原包对象）。\n\n是否继续另存？"
+        ))
+    }
+}
+
+fn confirm_biff8_unmodeled_export(
+    wb: &Workbook,
+    target: sheetcore::xlsx::SaveTarget,
+) -> Option<sheetcore::xlsx::SaveTarget> {
+    if !cfg!(test)
+        && std::env::var_os("SC_SAVE_AS").is_none()
+        && let Some(desc) = biff8_unmodeled_loss_prompt(wb, target.path())
+    {
+        let answer = rfd::MessageDialog::new()
+            .set_title("另存格式兼容确认")
+            .set_description(desc)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return None;
+        }
+    }
+    Some(target)
+}
+
 pub(crate) fn pick_save_path(
     wb: &Workbook,
     offer_text: bool,
 ) -> Result<Option<sheetcore::xlsx::SaveTarget>, String> {
+    let biff8_vba = sheetcore::xlsx::has_biff8_only_vba(wb);
     let bind = |path: PathBuf| {
-        if wb.has_vba && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if biff8_vba {
+            if ext == "xlsx" {
+                return Err(
+                    "此 .xls 工作簿含旧版二进制 VBA 宏，另存为 .xlsx 会丢失宏；请在另存为窗口选择 .xls 文件名以完整保留宏。"
+                        .into(),
+                );
+            }
+            if ext == "xlsm" {
+                return Err(
+                    "暂不支持在本地直接将旧版 .xls 的二进制 VBA 宏转换为 .xlsm；请在另存为窗口选择 .xls 文件名以完整保留宏与原包对象（如需转为 .xlsm 请使用 Excel 另存）。"
+                        .into(),
+                );
+            }
+        } else if wb.has_vba && ext == "xlsx" {
             return Err("此工作簿含宏，请在另存为窗口选择 .xlsm 文件名以保留宏。".into());
         }
         sheetcore::xlsx::SaveTarget::prepare_deferred(wb, &path).map_err(|e| format!("{e:#}"))
@@ -915,20 +987,25 @@ pub(crate) fn pick_save_path(
         return bind(PathBuf::from(path)).map(Some);
     }
     let dialog = rfd::FileDialog::new();
-    let dialog = if wb.has_vba {
+    let mut dialog = if biff8_vba {
+        dialog
+            .add_filter("Excel 97-2003 工作簿（保留原宏与对象）", &["xls"])
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 工作簿", &["xlsx"])
+    } else if wb.has_vba {
         dialog
             .add_filter("Excel 启用宏的工作簿", &["xlsm"])
             .add_filter("Excel 工作簿", &["xlsx"])
+            .add_filter("Excel 97-2003 工作簿", &["xls"])
     } else {
         dialog
             .add_filter("Excel 工作簿", &["xlsx"])
             .add_filter("Excel 启用宏的工作簿", &["xlsm"])
-    };
-    let mut dialog = dialog
-        .add_filter("Excel 97-2003 工作簿", &["xls"])
-        .add_filter("Excel 二进制工作簿", &["xlsb"])
-        .add_filter("WPS 表格", &["et"])
-        .add_filter("WPS 表格模板", &["ett"]);
+            .add_filter("Excel 97-2003 工作簿", &["xls"])
+    }
+    .add_filter("Excel 二进制工作簿", &["xlsb"])
+    .add_filter("WPS 表格", &["et"])
+    .add_filter("WPS 表格模板", &["ett"]);
     if offer_text {
         dialog = dialog
             .add_filter("CSV（当前工作表，UTF-8）", &["csv"])
@@ -941,10 +1018,17 @@ pub(crate) fn pick_save_path(
     } else {
         ""
     };
+    let default_ext = if biff8_vba {
+        "xls"
+    } else if wb.has_vba {
+        "xlsm"
+    } else {
+        "xlsx"
+    };
     let extension = wb
         .document_signature_source
         .and_then(|_| wb.path.as_ref()?.extension()?.to_str())
-        .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
+        .unwrap_or(default_ext);
     let Some(path) = dialog
         .set_file_name(format!("{stem}{suffix}.{extension}"))
         .save_file()
@@ -959,7 +1043,7 @@ pub(crate) fn pick_save_path(
     {
         Ok(Some(target))
     } else {
-        Ok(confirm_bound_export(target))
+        Ok(confirm_bound_export(target).and_then(|t| confirm_biff8_unmodeled_export(wb, t)))
     }
 }
 
@@ -1040,7 +1124,14 @@ pub(crate) fn start_document_save_to(
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if wb.has_vba && ext == "xlsx" {
+    if sheetcore::xlsx::has_biff8_only_vba(wb) {
+        if ext == "xlsx" {
+            return Err("此 .xls 工作簿含旧版二进制 VBA 宏，请另存为 .xls 文件以完整保留宏。".into());
+        }
+        if ext == "xlsm" {
+            return Err("暂不支持在本地直接将旧版 .xls 的二进制 VBA 宏转换为 .xlsm，请另存为 .xls 副本以完整保留宏（或使用 Excel 转换）。".into());
+        }
+    } else if wb.has_vba && ext == "xlsx" {
         return Err("此工作簿含宏，请另存为 .xlsm 文件以保留宏。".into());
     }
     if other_paths.contains(&path) {
@@ -1050,11 +1141,15 @@ pub(crate) fn start_document_save_to(
         ));
     }
     let original = !force_dialog && wb.path.as_ref() == Some(&path);
-    let preserving_biff = wb.biff8_source.is_some()
-        && wb
-            .path
-            .as_deref()
-            .is_some_and(|source| source == path || sheetcore::xlsx::same_file(source, &path));
+    let preserving_biff = sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
+    let biff_unmodeled_warns = if !preserving_biff
+        && wb.has_biff8_unmodeled_objects()
+        && !tasks.automatic_history_save
+    {
+        wb.biff8_unmodeled_objects.clone()
+    } else {
+        Vec::new()
+    };
     let xls_warns = if ext == "xls" && !preserving_biff && !tasks.automatic_history_save {
         sheetcore::xls_write::compatibility_warnings(wb)
     } else {
@@ -1097,6 +1192,18 @@ pub(crate) fn start_document_save_to(
         Ok("正在保存，并使用所选证书重新签署工作簿…".into())
     } else if preserving_biff {
         Ok("正在核验并保存原格式工作簿…".into())
+    } else if !biff_unmodeled_warns.is_empty() {
+        let dropped = biff_unmodeled_warns.join("、");
+        if !xls_warns.is_empty() {
+            Ok(format!(
+                "正在保存 .xls（兼容提示：原 .xls 中的{dropped}不会写入新副本；{}）…",
+                xls_warns.join("；")
+            ))
+        } else {
+            Ok(format!(
+                "正在保存（兼容提示：原 .xls 中的{dropped}不会写入新副本，原文件已保留）…"
+            ))
+        }
     } else if !xls_warns.is_empty() {
         Ok(format!(
             "正在保存 .xls（兼容提示：{}）…",
@@ -1346,6 +1453,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             c.tasks.save_poll_deps = Some(c.doc.calc.deps.clone());
         }
         let prev_path_for_backup = c.wb.path.clone();
+        let prev_biff8_unmodeled = c.wb.biff8_unmodeled_objects.clone();
         let uid_for_backup = *c.doc_uid;
         let active_doc_gen_before_poll = *c.doc_gen;
         let previous = saved_host.and_then(|_| c.wb.package_digest_for_current_path());
@@ -1465,7 +1573,23 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             *c.doc_uid,
                         );
                     }
-                    if !xls_dropped_audit && !quiet && let Some(notice) = biff8_report_notice(c.wb, *c.doc_uid) {
+                    if !prev_biff8_unmodeled.is_empty() && c.wb.biff8_source.is_none() {
+                        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                        notices_to_set.push(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "新副本未包含原 .xls 中的未建模对象".into(),
+                            detail: format!(
+                                "已另存至 {fname}；原 .xls 中的{}未写入此副本（原 .xls 文件本身仍完整保留）。",
+                                prev_biff8_unmodeled.join("、")
+                            ),
+                            actions: Vec::new(),
+                            tag: Some("biff8_unmodeled_dropped"),
+                            target_doc_uid: Some(*c.doc_uid),
+                        });
+                    } else if !xls_dropped_audit
+                        && !quiet
+                        && let Some(notice) = biff8_report_notice(c.wb, *c.doc_uid)
+                    {
                         notices_to_set.push(notice);
                     }
                     if !quiet {
@@ -1546,6 +1670,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 doc.core.tasks.save_poll_deps = Some(doc.state.calc.deps.clone());
             }
             let parked_prev_path = doc.core.wb.path.clone();
+            let parked_prev_unmodeled = doc.core.wb.biff8_unmodeled_objects.clone();
             let parked_uid = doc.core.doc_uid;
             let parked_doc_gen_before_poll = doc.core.doc_gen;
             let previous = saved_host.and_then(|_| doc.core.wb.package_digest_for_current_path());
@@ -1680,8 +1805,24 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 doc.state.audit.audit_state.verification.as_ref(),
                                 doc.core.doc_uid,
                             );
-                            if doc.state.load.notice.is_none() {
-                                doc.state.load.notice = biff8_report_notice(&doc.core.wb, doc.core.doc_uid);
+                            if !parked_prev_unmodeled.is_empty()
+                                && doc.core.wb.biff8_source.is_none()
+                            {
+                                let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                                doc.state.load.notice = Some(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "新副本未包含原 .xls 中的未建模对象".into(),
+                                    detail: format!(
+                                        "已另存至 {fname}；原 .xls 中的{}未写入此副本（原 .xls 文件本身仍完整保留）。",
+                                        parked_prev_unmodeled.join("、")
+                                    ),
+                                    actions: Vec::new(),
+                                    tag: Some("biff8_unmodeled_dropped"),
+                                    target_doc_uid: Some(doc.core.doc_uid),
+                                });
+                            } else if doc.state.load.notice.is_none() {
+                                doc.state.load.notice =
+                                    biff8_report_notice(&doc.core.wb, doc.core.doc_uid);
                             }
                         }
                     }

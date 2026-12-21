@@ -4,23 +4,35 @@
 use super::pivot_storage::{self, Catalog};
 use super::sheet_order::SheetOrder;
 use super::*;
+use std::path::PathBuf;
 
 pub(in crate::xlsx) fn has_reports(wb: &Workbook) -> bool {
     !wb.pivots.is_empty() || wb.sheets.iter().any(|s| !s.threads.is_empty())
 }
 
-pub(in crate::xlsx) fn patch_source<'a>(wb: &'a Workbook, path: &Path) -> Option<&'a Path> {
-    let source = wb.path.as_deref()?;
+pub(in crate::xlsx) fn source_file(wb: &Workbook) -> Option<PathBuf> {
+    wb.path
+        .clone()
+        .or_else(|| wb.base_package.as_ref().and_then(|b| b.ready_path()))
+        .filter(|p| p.is_file())
+}
+
+pub(in crate::xlsx) fn patch_source(wb: &Workbook, path: &Path) -> Option<PathBuf> {
+    let source = source_file(wb)?;
     wb.biff8_source?;
     if is_original(wb, path)
         || (path
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("xls"))
-            && (has_reports(wb) || wb.sheets.iter().any(|s| s.notes_dirty || s.threads_dirty))
+            && wb.document_signature_source.is_none()
             && wb.encryption.is_none()
             && wb.source_encryption.is_none()
-            && !wb.has_vba
-            && wb.file_sharing.is_none())
+            && wb.file_sharing.is_none()
+            && wb.audit.log.is_none()
+            && !wb.protection_dirty
+            && wb.protection.as_ref().is_none_or(|p| {
+                !p.lock_structure && !p.lock_windows && p.legacy.is_none()
+            }))
     {
         Some(source)
     } else {

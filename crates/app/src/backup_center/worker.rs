@@ -143,12 +143,21 @@ pub(crate) enum RestorePayload {
         pre_restore_snap_id: String,
         password: Option<String>,
     },
-    /// 未命名文档或扩展名变化：已验证并脱离临时路径，由宿主原地安装。
+    /// 未命名文档：已验证并脱离临时路径，由宿主原地安装。
     ReplaceInMemory {
         doc_uid: u64,
         book: Box<Workbook>,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
+    },
+    /// 历史快照格式与当前已绑定路径的文档（如含宏/原包对象的 `.xls`）无法无损互写：
+    /// 保持原标签页路径绑定不被切断，并在新独立副本标签页中打开历史快照。
+    OpenDetachedCopy {
+        title: String,
+        book: Box<Workbook>,
+        #[allow(dead_code)]
+        pre_restore_snap_id: String,
+        status_msg: String,
     },
 }
 
@@ -977,10 +986,10 @@ fn handle_cmd(
                     .and_then(|p| p.extension())
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_ascii_lowercase())
-                    .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+                    .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"));
                 let pre_req = CaptureWorkbookRequest {
                     doc_key: current_doc_key,
-                    title: current_title,
+                    title: current_title.clone(),
                     original_path: current_path.clone(),
                     ext: cur_ext,
                     trigger: BackupTrigger::PreRestore,
@@ -993,7 +1002,11 @@ fn handle_cmd(
                     })?;
                 let pre_restore_snap_id = pre_outcome.meta().snap_id.clone();
 
-                // 若当前文档已保存到磁盘且扩展名一致，则原子替换目标文件后由宿主走标准重载管线
+                // 若当前文档已保存到磁盘：
+                // 1) 扩展名一致时直接原子覆盖写回并重载，100% 保持原路径、锁与原包对象；
+                // 2) 当前为简单无宏/无未建模原包对象的 `.xls`，且历史 `.xlsx` 快照无 `.xls` 有损特性时，
+                //    无损转写回原 `.xls` 磁盘路径并重载，保持原路径不断链；
+                // 3) 跨格式且无法无损写回原路径时，绝不静默清空当前标签页的 `wb.path`，改为打开独立恢复副本标签。
                 if let Some(dest) = current_path {
                     let dest_ext = dest
                         .extension()
@@ -1014,6 +1027,50 @@ fn handle_cmd(
                             password: verified_pw,
                         });
                     }
+                    let can_losslessly_convert_to_xls = dest_ext == "xls"
+                        && !current_book.has_vba
+                        && !current_book.has_biff8_unmodeled_objects()
+                        && current_book.document_signature_source.is_none()
+                        && current_book
+                            .file_sharing
+                            .as_ref()
+                            .is_none_or(|f| !f.requires_password())
+                        && !loaded.has_vba
+                        && loaded.encryption.is_none()
+                        && loaded.source_encryption.is_none()
+                        && sheetcore::xls_write::compatibility_warnings(&loaded)
+                            .iter()
+                            .all(|w| w.contains("1904 日期体系"));
+                    if can_losslessly_convert_to_xls {
+                        sheetcore::xlsx::save_atomic(&dest, &loaded).map_err(|e| {
+                            LoadSnapError::Other(format!(
+                                "无法将历史快照写回原 .xls 文件（已保留恢复前保护快照）：{e:#}"
+                            ))
+                        })?;
+                        return Ok(RestorePayload::ReloadOnDisk {
+                            doc_uid: current_doc_uid,
+                            path: dest,
+                            pre_restore_snap_id,
+                            password: None,
+                        });
+                    }
+                    let stem = dest
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(current_title.as_str());
+                    let copy_title = format!("{stem}-历史恢复副本");
+                    let mut detached_book = loaded;
+                    detached_book.draft_title = Some(copy_title.clone());
+                    let status_msg = format!(
+                        "该历史快照为 .{snap_ext} 格式，为保护原 .{dest_ext} 文件路径与原包对象不被覆盖丢失，已在新标签打开恢复副本「{copy_title}」"
+                    );
+                    return Ok(RestorePayload::OpenDetachedCopy {
+                        title: copy_title,
+                        book: detached_book,
+                        pre_restore_snap_id,
+                        status_msg,
+                    });
                 }
                 Ok(RestorePayload::ReplaceInMemory {
                     doc_uid: current_doc_uid,
@@ -1170,17 +1227,17 @@ fn load_verified_detached(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Box<Workbook>, LoadSnapError> {
-    let mut loaded = if sheetcore::crypto::needs_password(path) {
+    let (mut loaded, diag) = if sheetcore::crypto::needs_password(path) {
         let Some(pw) = password.filter(|p| !p.is_empty()) else {
             return Err(LoadSnapError::NeedsPassword);
         };
-        sheetcore::xlsx::load_with_password(path, pw)
+        sheetcore::xlsx::load_with_password_diag(path, pw)
             .map_err(|e| LoadSnapError::WrongPassword(format!("打开密码不正确：{e:#}")))?
     } else {
-        sheetcore::xlsx::load(path)
+        sheetcore::xlsx::load_diag(path)
             .map_err(|e| LoadSnapError::Other(format!("读取快照失败：{e:#}")))?
     };
-    if loaded.load_incomplete {
+    if loaded.load_incomplete && !sheetcore::xlsx::can_save_compat_diagnostics(&loaded, &diag) {
         return Err(LoadSnapError::Other("备份快照未能完整读取，已中止加载".into()));
     }
     sheetcore::xlsx::detach_as_base_package(&mut loaded, path)

@@ -967,6 +967,7 @@ fn load_document_contents(
                 binary::native::digest(path)? == pf.digest,
                 "打开期间来源已变化，请重新打开"
             );
+            wb.biff8_unmodeled_objects = collect_biff8_unmodeled_objects(&wb, &diag);
             let needs_biff8_source = opaque
                 || wb.has_vba
                 || diag.has_fatal()
@@ -1415,6 +1416,7 @@ fn load_rust_inner_opts<'a>(
         xlsb_baseline: None,
         biff8_source: None,
         biff8_row_ops: Vec::new(),
+        biff8_unmodeled_objects: Vec::new(),
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -2694,6 +2696,7 @@ pub struct SaveReceipt {
     xlsb_source: Option<[u8;32]>,
     xlsb_baseline: Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     biff8_source: Option<[u8;32]>,
+    biff8_unmodeled_objects: Vec<String>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     biff8_committed_pivots: Vec<crate::pivot_sync::PortablePivotModel>,
@@ -2833,6 +2836,11 @@ impl SaveReceipt {
         let displaced_xlsb_baseline =
             std::mem::replace(&mut wb.xlsb_baseline, self.xlsb_baseline.clone());
         wb.biff8_source = self.biff8_source;
+        if self.biff8_source.is_some() {
+            wb.biff8_unmodeled_objects.clone_from(&self.biff8_unmodeled_objects);
+        } else {
+            wb.biff8_unmodeled_objects.clear();
+        }
         if let Some(digest) = self.biff8_source {
             // The acknowledged tab order belongs to the captured generation,
             // even if the user moved or renamed sheets while saving.
@@ -3911,6 +3919,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         xlsb_source:None,
         xlsb_baseline: None,
         biff8_source:None,
+        biff8_unmodeled_objects: Vec::new(),
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
         biff8_committed_pivots: Vec::new(),
@@ -5542,34 +5551,57 @@ fn save_atomic_model_inner(
         crate::xlinks::rebase_links_between_paths(&mut wb.to_mut().links, &old, path);
     }
     let provider = office::uses_provider(wb,path);
+    let is_orig_biff = biff8::is_original(wb, path);
     let patch_source = biff8::objects::patch_source(wb, path);
     let fresh_objects = is_xls && !provider && patch_source.is_none() && biff8::objects::has_reports(wb);
-    let patch_biff = patch_source.is_some() || fresh_objects;
+    let mut patch_biff = false;
     let mut patch_biff_staged_len: Option<u64> = None;
     let mut patch_xlsb_staged_len: Option<u64> = None;
-    let mut receipt = if patch_biff {
-        let (digest, staged_len) = match patch_source {
-            Some(source) => biff8::stage(source, &staged, wb)?,
-            None => biff8::objects::stage_fresh(&staged, wb)
-                .map_err(|e| anyhow::anyhow!("无法无损写回 .xls，{e:#}"))?,
-        };
-        patch_biff_staged_len = Some(staged_len);
-        SaveReceipt {
-            biff8_source: Some(digest),
-            biff8_committed_row_ops: wb.biff8_row_ops.clone(),
-            biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
-            biff8_committed_pivots: wb.pivots.iter()
-                .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb)).collect(),
-            biff8_committed_names: wb
-                .names_dirty
-                .then(|| (wb.names.clone(), wb.hidden_names.clone())),
-            biff8_committed_sheet_dirty: wb
-                .sheets
-                .iter()
-                .map(|sh| (sh.identity, Biff8SheetDirtySnapshot::capture(sh)))
-                .collect(),
-            ..Default::default()
+    let build_biff_receipt = |digest: [u8; 32], unmodeled: Vec<String>| SaveReceipt {
+        biff8_source: Some(digest),
+        biff8_unmodeled_objects: unmodeled,
+        biff8_committed_row_ops: wb.biff8_row_ops.clone(),
+        biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
+        biff8_committed_pivots: wb
+            .pivots
+            .iter()
+            .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb))
+            .collect(),
+        biff8_committed_names: wb
+            .names_dirty
+            .then(|| (wb.names.clone(), wb.hidden_names.clone())),
+        biff8_committed_sheet_dirty: wb
+            .sheets
+            .iter()
+            .map(|sh| (sh.identity, Biff8SheetDirtySnapshot::capture(sh)))
+            .collect(),
+        ..Default::default()
+    };
+    let mut receipt = if let Some(source) = patch_source.as_deref() {
+        match biff8::stage(source, &staged, wb) {
+            Ok((digest, staged_len)) => {
+                patch_biff = true;
+                patch_biff_staged_len = Some(staged_len);
+                build_biff_receipt(digest, wb.biff8_unmodeled_objects.clone())
+            }
+            Err(_) if !is_orig_biff && !wb.has_vba && !biff8::objects::has_reports(wb) => {
+                let _ = std::fs::remove_file(&staged);
+                crate::xls_write::write_atomic_payload(&staged, wb)?;
+                office::simple_biff_receipt(&staged, path, wb)?
+            }
+            Err(err) if !is_orig_biff && wb.has_vba => {
+                return Err(err.context(
+                    "当前改动超出了旧版含宏 .xls 原包无损写回范围，无法在保留 VBA 宏的前提下另存为 .xls",
+                ));
+            }
+            Err(err) => return Err(err),
         }
+    } else if fresh_objects {
+        let (digest, staged_len) = biff8::objects::stage_fresh(&staged, wb)
+            .map_err(|e| anyhow::anyhow!("无法无损写回 .xls，{e:#}"))?;
+        patch_biff = true;
+        patch_biff_staged_len = Some(staged_len);
+        build_biff_receipt(digest, Vec::new())
     } else if provider {
         office::stage(&staged, wb)?
     } else if is_xlsb {
@@ -7139,6 +7171,7 @@ fn try_load_ooxml_from_memory(
         xlsb_baseline: None,
         biff8_source: None,
         biff8_row_ops: Vec::new(),
+        biff8_unmodeled_objects: Vec::new(),
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -7660,6 +7693,97 @@ pub fn is_preserved_biff_reference_warning(wb: &Workbook, diag: &LoadDiag) -> bo
         && diag.problems.iter().all(|p| matches!(p.what.as_str(),
             "BIFF8 兼容导入" | "原生部件未完整建模" | "BIFF8 原包写回"))
 }
+fn collect_biff8_unmodeled_objects(wb: &Workbook, diag: &LoadDiag) -> Vec<String> {
+    let mut out = Vec::new();
+    if wb.has_vba {
+        out.push("VBA 宏工程".to_owned());
+    }
+    const CONTAINER_ONLY_FEATURES: &[&str] = &[
+        "图形、图表或嵌入对象",
+        "数据透视表",
+        "批注",
+        "RSTRING 分段格式",
+        "复杂超链接",
+        "超链接提示文本",
+        "首页或奇偶页不同页眉页脚",
+        "增强工作表保护",
+        "工作表受保护区域",
+    ];
+    for prob in &diag.problems {
+        if prob.what != "BIFF8 兼容导入" {
+            continue;
+        }
+        for &feat in CONTAINER_ONLY_FEATURES {
+            if feat == "数据透视表" && !wb.pivots.is_empty() {
+                continue;
+            }
+            if prob.detail.contains(feat) && !out.iter().any(|s| s == feat) {
+                out.push(feat.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// True when `wb` carries a legacy binary BIFF8 VBA project (`/_VBA_PROJECT_CUR`) without an
+/// OOXML `xl/vbaProject.bin` base package (so macros can be preserved in `.xls`, not `.xlsm`).
+pub fn has_biff8_only_vba(wb: &Workbook) -> bool {
+    if !wb.has_vba {
+        return false;
+    }
+    if wb
+        .office_source
+        .as_ref()
+        .and_then(|s| s.normalized_path())
+        .is_some_and(|p| crate::vba::read_vba(p).is_some())
+    {
+        return false;
+    }
+    if wb.biff8_source.is_some() {
+        return true;
+    }
+    let candidate = wb
+        .decrypted
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| wb.path.clone().filter(|p| p.is_file()))
+        .or_else(|| wb.base_package.as_ref().and_then(|b| b.ready_path()).filter(|p| p.is_file()));
+    match candidate.as_deref() {
+        Some(p) => crate::vba::read_vba(p).is_none()
+            && crate::crypto::has_magic(p, &[0xD0, 0xCF, 0x11, 0xE0]),
+        None => false,
+    }
+}
+
+/// True when saving `wb` to `target` will run lossless BIFF8 CFB container patching,
+/// keeping all unmodeled charts, drawings, binary VBA macros, and custom CFB streams.
+pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
+    if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls")) {
+        return false;
+    }
+    if biff8::objects::patch_source(wb, target).is_none() {
+        return false;
+    }
+    let row_ops_active = !wb.biff8_row_ops.is_empty();
+    wb.sheets.iter().all(|sh| {
+        !sh.dv_dirty
+            && !sh.tables_dirty
+            && !sh.filter_dirty
+            && !sh.charts_dirty
+            && !sh.pictures_dirty
+            && !sh.textboxes_dirty
+            && !sh.sparklines_dirty
+            && !sh.scenarios_dirty
+            && !sh.outline_pr_dirty
+            && !sh.tab_color_dirty
+            && !sh.protect_dirty
+            && !sh.protected_ranges_dirty
+            && !sh.hyperlinks_dirty
+            && !sh.rich_dirty
+            && (!sh.cf_dirty || row_ops_active)
+    })
+}
+
 pub fn can_save_to(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ["xlsx", "xlsm", "xls"].iter().any(|format| ext.eq_ignore_ascii_case(format))
@@ -8138,8 +8262,8 @@ fn save_plain_at(
     // 基准文件必须用「打开时的原文件」，不能用另存的目标路径：
     // 否则另存出来的文件会丢掉合并单元格、样式、数据验证、图片等未重建的部件。
     let original_base = base_override.unwrap_or(path).to_path_buf();
-    if wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0]) {
-        anyhow::bail!("无法转换旧版 .xls 的 VBA 工程。请先在 Excel 中将原文件另存为 .xlsm，再用 CELLAN 编辑");
+    if has_biff8_only_vba(wb) || (wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0])) {
+        anyhow::bail!("无法将旧版 .xls 的二进制 VBA 宏工程直接转换为 .xlsm/.xlsx；请直接保存或另存为 .xls 副本以完整保留宏（如需转为 .xlsm 请在 Excel 中另存）");
     }
     delta::verify_note_sources(&original_base, wb)?;
     // .xls / .xlsb 这类二进制基准不是 zip 包：不能当包结构模板，按全新文件从模型重建。

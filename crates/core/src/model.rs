@@ -5988,6 +5988,10 @@ pub struct Workbook {
     pub biff8_source: Option<[u8;32]>,
     /// Whole-row structural operations accumulated since the active `biff8_source` baseline.
     pub biff8_row_ops: Vec<BiffRowOp>,
+    /// Human-readable categories of BIFF8 container objects/features present in `biff8_source`
+    /// that are not reconstructed in the in-memory `Workbook` model (e.g. charts, drawings,
+    /// standalone chart/macro sheets, legacy binary VBA project, or native BIFF8 pivots).
+    pub biff8_unmodeled_objects: Vec<String>,
     /// Digest of the signed file the user actually opened (ciphertext for protected files).
     pub document_signature_source: Option<[u8;32]>,
     pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
@@ -6017,6 +6021,13 @@ impl Workbook {
                 if self.pivots.is_empty() { s.biff8_imports = None; }
             }
         }
+    }
+
+    /// True when this workbook carries BIFF8 container-only objects (charts, floating pictures,
+    /// shapes, standalone chart/macro sheets, binary VBA project, or native BIFF8 pivots) that
+    /// survive only via BIFF8 container patching and are dropped if converted/rebuilt.
+    pub fn has_biff8_unmodeled_objects(&self) -> bool {
+        !self.biff8_unmodeled_objects.is_empty()
     }
 
     /// True while the retained package copy behind this workbook's revision is still being
@@ -6122,6 +6133,7 @@ impl Workbook {
             package_revision: Default::default(),
             biff8_source: None,
             biff8_row_ops: Vec::new(),
+            biff8_unmodeled_objects: Vec::new(),
             document_signature_source: None,
             office_source:None,
             protection: None,

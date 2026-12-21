@@ -758,3 +758,260 @@ fn backup_center_refresh_catalog_no_per_frame_flood() {
     );
     let _ = poll_until_idle(&mut state, &egui_ctx, None, None, &prefs);
 }
+
+fn build_test_vba_xls_in(dst: &std::path::Path) {
+    use std::io::{Cursor, Read, Write};
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/real_excel.xls");
+    let macro_xlsm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/data/real_macro.xlsm");
+    std::fs::copy(base, dst).unwrap();
+    let vba_bin = sheetcore::vba::read_vba(&macro_xlsm).unwrap();
+    let mut src_cf = cfb::CompoundFile::open(Cursor::new(&vba_bin)).unwrap();
+    let mut storages = Vec::new();
+    let mut streams = Vec::new();
+    for entry in src_cf.walk() {
+        let rel = entry.path().to_string_lossy().replace('\\', "/");
+        if rel == "/" {
+            continue;
+        }
+        let target = format!("/_VBA_PROJECT_CUR{rel}");
+        if entry.is_storage() {
+            storages.push(target);
+        } else if entry.is_stream() {
+            streams.push((target, Vec::new()));
+        }
+    }
+    storages.sort_by_key(|s| s.matches('/').count());
+    for (target, buf) in &mut streams {
+        let orig = target.strip_prefix("/_VBA_PROJECT_CUR").unwrap();
+        src_cf.open_stream(orig).unwrap().read_to_end(buf).unwrap();
+    }
+    let mut dst_cf = cfb::open_rw(dst).unwrap();
+    dst_cf.create_storage("/_VBA_PROJECT_CUR").unwrap();
+    for st in &storages {
+        dst_cf.create_storage_all(st).unwrap();
+    }
+    for (st, data) in &streams {
+        let mut s = dst_cf.create_stream(st).unwrap();
+        s.write_all(data).unwrap();
+        s.flush().unwrap();
+    }
+    dst_cf.flush().unwrap();
+}
+
+#[test]
+fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
+    let env = TestEnv::new("bc-xls-vba-restore-path");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+
+    // 1. Open a genuine binary VBA `.xls`, edit v1, capture Manual Backup -> must store as `.xls`,
+    //    and RestoreToCurrentDoc must return `RestoreReloadOnDisk` (keeping `wb.path` and VBA intact!).
+    let vba_path = env.path("macro_book.xls");
+    build_test_vba_xls_in(&vba_path);
+    let (mut wb_v1, _) = sheetcore::xlsx::load_diag(&vba_path).unwrap();
+    assert!(wb_v1.has_vba && wb_v1.biff8_source.is_some());
+    wb_v1.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Number(111.5),
+            formula: None,
+        },
+    );
+
+    let mut state = BackupCenterState::default();
+    assert!(state.trigger_manual_backup(
+        Some(&ctx),
+        301,
+        "macro_book.xls".into(),
+        &wb_v1,
+        "含宏手动版本1".into(),
+        &prefs,
+    ));
+    let _cap_effects = poll_until_idle(&mut state, &ctx, None, None, &prefs);
+    assert!(
+        state.last_backup_error.is_none(),
+        "manual backup on VBA .xls failed: {:?}",
+        state.last_backup_error
+    );
+
+    let doc_id = doc_id_for_path(&vba_path);
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let snaps = vault.list_snapshots(&doc_id).unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].ext, "xls");
+    let v1_snap_id = snaps[0].snap_id.clone();
+
+    // OpenAsNewTab on the `.xls` snapshot must succeed (not fail on `load_incomplete`) and keep `has_vba`.
+    let active = ActiveDocContext {
+        has_active_doc: true,
+        doc_uid: 301,
+        title: "macro_book.xls".into(),
+        path: Some(vba_path.clone()),
+        is_collab: false,
+        is_busy: false,
+        crash_orphans: &[],
+        prefs: &prefs,
+    };
+    let _ = state.handle_ui_actions(
+        &ctx,
+        &active,
+        Some(doc_id.clone()),
+        vec![BackupCenterAction::OpenAsNewTab {
+            doc_id: doc_id.clone(),
+            snap_id: v1_snap_id.clone(),
+            is_legacy_clv: false,
+            legacy_path: None,
+        }],
+    );
+    let open_tab_effects =
+        poll_until_idle(&mut state, &ctx, Some(doc_id.clone()), Some(vba_path.clone()), &prefs);
+    assert!(
+        open_tab_effects.iter().any(|e| matches!(
+            e,
+            BackupHostEffect::OpenNewTab { book, .. }
+                if book.has_vba
+                    && book.path.is_none()
+                    && book.base_package.is_some()
+                    && book.sheets[0].value(1, 0) == Value::Number(111.5)
+        )),
+        "OpenAsNewTab on VBA .xls snapshot must succeed with base_package intact"
+    );
+
+    // Mutate current workbook to v2 and restore v1 onto `vba_path`:
+    // PreRestore must succeed on VBA `.xls` AND RestoreToCurrentDoc must emit `RestoreReloadOnDisk`!
+    let mut wb_v2 = wb_v1.clone();
+    wb_v2.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Number(999.0),
+            formula: None,
+        },
+    );
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        301,
+        "macro_book.xls".into(),
+        &wb_v2,
+        doc_id.clone(),
+        v1_snap_id.clone(),
+        None,
+    ));
+    let restore_effects =
+        poll_until_idle(&mut state, &ctx, Some(doc_id.clone()), Some(vba_path.clone()), &prefs);
+    assert!(
+        restore_effects.iter().any(|e| matches!(
+            e,
+            BackupHostEffect::RestoreReloadOnDisk { doc_uid: 301, path, .. } if path == &vba_path
+        )),
+        "restoring .xls snapshot onto open .xls must emit RestoreReloadOnDisk (never detach wb.path), count={}",
+        restore_effects.len()
+    );
+    let (reloaded_disk, _) = sheetcore::xlsx::load_diag(&vba_path).unwrap();
+    assert!(reloaded_disk.has_vba && reloaded_disk.biff8_source.is_some());
+    assert_eq!(reloaded_disk.sheets[0].value(1, 0), Value::Number(111.5));
+
+    // 2. Cross-format legacy `.xlsx` snapshot restored onto an open `.xls`:
+    //    - On a rich/VBA `.xls`, must NOT detach `wb.path` (`RestoreReplaceInMemory`), opening a protective copy tab instead.
+    //    - On a simple plain `.xls`, converts losslessly back to `plain.xls` via `RestoreReloadOnDisk`.
+    let legacy_xlsx_stage = env.path("legacy_snap_source.xlsx");
+    let mut legacy_book = make_sample_book(321.0, "旧版XLSX快照");
+    sheetcore::xlsx::save(&legacy_xlsx_stage, &legacy_book).unwrap();
+    legacy_book.path = Some(legacy_xlsx_stage.clone());
+    let xlsx_snap = vault
+        .capture_workbook(
+            &legacy_book,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&vba_path),
+                ),
+                title: "macro_book.xls".into(),
+                original_path: Some(vba_path.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "历史跨格式XLSX快照".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(xlsx_snap.meta().ext, "xlsx");
+
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        301,
+        "macro_book.xls".into(),
+        &reloaded_disk,
+        doc_id.clone(),
+        xlsx_snap.meta().snap_id.clone(),
+        None,
+    ));
+    let protect_effects =
+        poll_until_idle(&mut state, &ctx, Some(doc_id.clone()), Some(vba_path.clone()), &prefs);
+    assert!(
+        !protect_effects
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReplaceInMemory { .. })),
+        "restoring .xlsx snapshot onto VBA .xls must never emit RestoreReplaceInMemory (which wipes wb.path)"
+    );
+    assert!(
+        protect_effects.iter().any(|e| matches!(
+            e,
+            BackupHostEffect::OpenNewTab { book, .. }
+                if book.path.is_none() && book.sheets[0].value(0, 1) == Value::Number(321.0)
+        )),
+        "expected protective OpenNewTab for incompatible cross-format restore onto VBA .xls"
+    );
+    // Original `vba_path` on disk must still hold its VBA project and 111.5!
+    let (still_vba, _) = sheetcore::xlsx::load_diag(&vba_path).unwrap();
+    assert!(still_vba.has_vba && still_vba.sheets[0].value(1, 0) == Value::Number(111.5));
+
+    // Simple plain `.xls` + legacy `.xlsx` snapshot -> losslessly converts back to `plain.xls` via `RestoreReloadOnDisk`!
+    let plain_xls = env.path("plain_ledger.xls");
+    let plain_seed = make_sample_book(10.0, "初始简单XLS");
+    sheetcore::xls_write::write(&plain_xls, &plain_seed).unwrap();
+    let (plain_wb, _) = sheetcore::xlsx::load_diag(&plain_xls).unwrap();
+    assert!(!plain_wb.has_vba && !plain_wb.has_biff8_unmodeled_objects());
+    let plain_doc_id = doc_id_for_path(&plain_xls);
+    let plain_xlsx_snap = vault
+        .capture_workbook(
+            &legacy_book,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&plain_xls),
+                ),
+                title: "plain_ledger.xls".into(),
+                original_path: Some(plain_xls.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "历史简单XLSX快照".into(),
+            },
+        )
+        .unwrap();
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        302,
+        "plain_ledger.xls".into(),
+        &plain_wb,
+        plain_doc_id.clone(),
+        plain_xlsx_snap.meta().snap_id.clone(),
+        None,
+    ));
+    let plain_restore_effects = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(plain_doc_id),
+        Some(plain_xls.clone()),
+        &prefs,
+    );
+    assert!(
+        plain_restore_effects.iter().any(|e| matches!(
+            e,
+            BackupHostEffect::RestoreReloadOnDisk { doc_uid: 302, path, .. } if path == &plain_xls
+        )),
+        "simple .xls restoring clean .xlsx snapshot must convert in-place via RestoreReloadOnDisk"
+    );
+    let reloaded_plain = sheetcore::xlsx::load(&plain_xls).unwrap();
+    assert_eq!(reloaded_plain.sheets[0].value(0, 1), Value::Number(321.0));
+}

@@ -456,7 +456,7 @@ impl BackupCenterState {
             .and_then(|p| p.extension())
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
-            .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+            .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"));
         let req = CaptureWorkbookRequest {
             doc_key,
             title,
@@ -865,7 +865,7 @@ impl BackupCenterState {
                 .and_then(|p| p.extension())
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
-                .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+                .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"));
             let req = CaptureWorkbookRequest {
                 doc_key,
                 title: cand.title.clone(),
@@ -1135,6 +1135,21 @@ impl BackupCenterState {
                             book,
                             pre_restore_snap_id,
                         });
+                    }
+                    Ok(RestorePayload::OpenDetachedCopy {
+                        title,
+                        book,
+                        pre_restore_snap_id: _,
+                        status_msg,
+                    }) => {
+                        self.close_window();
+                        self.set_feedback(status_msg.clone(), false);
+                        effects.push(BackupHostEffect::OpenNewTab {
+                            title,
+                            snap_id,
+                            book,
+                        });
+                        effects.push(BackupHostEffect::StatusMessage(status_msg));
                     }
                     Err(LoadSnapError::NeedsPassword) => {
                         self.unlocked_password = None;

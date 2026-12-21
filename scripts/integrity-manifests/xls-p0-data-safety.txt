@@ -1,0 +1,5 @@
+# .xls (BIFF8) P0 data safety: binary VBA Save As / Crash Recovery / Backup Vault, unmodeled object loss notices, and path-preserving Backup Center restore.
+core-test:xls_p0_data_safety vba_xls_save_as_xls_preserves_macros_and_detached_base_package_while_blocking_ooxml
+core-test:xls_p0_data_safety biff8_unmodeled_objects_tracks_drawings_and_vault_captures_native_xls_with_ooxml_fallback
+app-bin backup_center::tests::backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba
+app-bin xls_perf_ux_tests::xls_vba_crash_recovery_wal_and_unmodeled_save_as_notice_roundtrip

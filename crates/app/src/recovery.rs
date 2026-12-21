@@ -156,7 +156,7 @@ impl RecoveryEntry {
                 "doc_uid" => doc_uid = v.trim().parse().unwrap_or(0),
                 "ext" => {
                     let e = v.trim();
-                    if e == "xlsx" || e == "xlsm" {
+                    if matches!(e, "xlsx" | "xlsm" | "xls") {
                         ext = e.to_string();
                     }
                 }
@@ -329,18 +329,22 @@ pub(crate) fn load_recovery_workbook(
 ) -> anyhow::Result<LoadRecoveryOutcome> {
     let path = entry.snapshot_path();
     let encrypted = sheetcore::crypto::needs_password(&path);
-    let loaded = if encrypted {
+    let (loaded, diag) = if encrypted {
         let Some(pw) = password.filter(|p| !p.is_empty()) else {
             return Ok(LoadRecoveryOutcome::Password(String::new()));
         };
-        match sheetcore::xlsx::load_with_password(&path, pw) {
-            Ok(wb) => wb,
+        match sheetcore::xlsx::load_with_password_diag(&path, pw) {
+            Ok(pair) => pair,
             Err(e) => return Ok(LoadRecoveryOutcome::Password(format!("解密失败：{e:#}"))),
         }
     } else {
-        sheetcore::xlsx::load(&path)?
+        sheetcore::xlsx::load_diag(&path)?
     };
-    anyhow::ensure!(!loaded.load_incomplete, "恢复副本未能完整读取，已保留原草稿");
+    anyhow::ensure!(
+        !loaded.load_incomplete
+            || sheetcore::xlsx::can_save_compat_diagnostics(&loaded, &diag),
+        "恢复副本未能完整读取，已保留原草稿"
+    );
     let wb = if !encrypted {
         let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
         let (replayed, _applied) = recovery_wal::replay_wal_onto_workbook(
@@ -369,12 +373,12 @@ pub(crate) fn export_crash_draft_if_wal(
     }
     let meta_path = source_snapshot.with_extension("meta");
     let expected_epoch = read_meta_wal_epoch(&meta_path);
-    let loaded = sheetcore::xlsx::load(source_snapshot)
+    let (loaded, diag) = sheetcore::xlsx::load_diag(source_snapshot)
         .map_err(|e| format!("读取恢复草稿基准失败：{e:#}"))?;
-    if loaded.load_incomplete {
+    if loaded.load_incomplete && !sheetcore::xlsx::can_save_compat_diagnostics(&loaded, &diag) {
         return Err("恢复草稿未能完整读取，无法导出".into());
     }
-    let (wb, applied) = recovery_wal::replay_wal_onto_workbook(
+    let (mut wb, applied) = recovery_wal::replay_wal_onto_workbook(
         source_snapshot,
         &wal_path,
         expected_epoch,
@@ -383,6 +387,12 @@ pub(crate) fn export_crash_draft_if_wal(
     .map_err(|e| format!("重放恢复增量日志失败：{e:#}"))?;
     if applied == 0 {
         return Ok(false);
+    }
+    if !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
+        && (wb.biff8_source.is_some() || sheetcore::xlsx::has_biff8_only_vba(&wb))
+    {
+        let (sanitized, _, _) = sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(wb);
+        wb = sanitized;
     }
     let target = sheetcore::xlsx::SaveTarget::new_file(dest)
         .map_err(|e| format!("无法创建导出文件（目标可能已存在）：{e:#}"))?;
@@ -414,11 +424,19 @@ fn resolve_entry_provenance(entry: &RecoveryEntry) -> RecoveryEntry {
         // provenance and macro extension through every subsequent checkpoint.
         entry.original_path = previous.original_path;
         entry.title = previous.title;
-        if previous.ext == "xlsm" {
+        if matches!(previous.ext.as_str(), "xlsm" | "xls") {
             entry.ext = previous.ext;
         }
     }
     entry
+}
+
+fn cleanup_other_recovery_exts(dir: &Path, token: &str, active_ext: &str) {
+    for ext in ["xlsx", "xlsm", "xls"] {
+        if ext != active_ext {
+            let _ = std::fs::remove_file(dir.join(format!("{token}.{ext}")));
+        }
+    }
 }
 
 /// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_checkpoint_owned`）。
@@ -427,21 +445,46 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     let dir = recovery_dir();
     note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
-    let entry = resolve_entry_provenance(entry);
-    let snap = entry.snapshot_path();
-    if wb.document_signature_source.is_some() {
-        // A signed workbook exports an unsigned copy only to a new path. Publish
-        // each completed draft over the previous recovery generation.
-        let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", entry.token, entry.ext));
-        sheetcore::xlsx::save_atomic(&draft, wb)?;
-        if let Err(error) = replace_file_atomic(&draft, &snap) {
-            let _ = std::fs::remove_file(draft);
-            return Err(error.into());
-        }
-    } else {
-        sheetcore::xlsx::save_atomic(&snap, wb)?;
+    let mut entry = resolve_entry_provenance(entry);
+    if entry.ext != "xls" && wb.biff8_source.is_some() {
+        entry.ext = "xls".into();
     }
+    let write_for = |e: &RecoveryEntry, book: &Workbook| -> anyhow::Result<()> {
+        let snap = e.snapshot_path();
+        if book.document_signature_source.is_some() {
+            let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
+            let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
+            sheetcore::xlsx::save_atomic(&draft, book)?;
+            if let Err(error) = replace_file_atomic(&draft, &snap) {
+                let _ = std::fs::remove_file(draft);
+                return Err(error.into());
+            }
+        } else {
+            sheetcore::xlsx::save_atomic(&snap, book)?;
+        }
+        Ok(())
+    };
+    let try_xls_safe = entry.ext == "xls"
+        && (wb.biff8_source.is_some()
+            || sheetcore::xls_write::compatibility_warnings(wb)
+                .iter()
+                .all(|w| w.contains("1904 日期体系")));
+    if try_xls_safe {
+        if write_for(&entry, wb).is_err() {
+            let (fb_wb, fb_ext, _) =
+                sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(wb.clone());
+            entry.ext = fb_ext.into();
+            write_for(&entry, &fb_wb)?;
+        }
+    } else if entry.ext == "xls" || sheetcore::xlsx::has_biff8_only_vba(wb) {
+        let (fb_wb, fb_ext, _) =
+            sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(wb.clone());
+        entry.ext = fb_ext.into();
+        write_for(&entry, &fb_wb)?;
+    } else {
+        write_for(&entry, wb)?;
+    }
+    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
     let _ = std::fs::remove_file(entry.wal_path());
     publish_metadata(&entry)
 }
@@ -459,15 +502,17 @@ fn write_recovery_checkpoint_owned(
 ) -> anyhow::Result<()> {
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
-    let entry = resolve_entry_provenance(entry);
-    let snap = entry.snapshot_path();
+    let mut entry = resolve_entry_provenance(entry);
+    if entry.ext != "xls" && wb.biff8_source.is_some() {
+        entry.ext = "xls".into();
+    }
     let wal = entry.wal_path();
 
     // Fast path: incremental checksummed WAL append when an eligible base snapshot is active.
     if let Some(state) = journals.get_mut(&entry.token)
-        && snap.is_file()
+        && dir.join(format!("{}.{}", entry.token, state.ext)).is_file()
         && (state.wal_frames == 0 || wal.is_file())
-        && state.ext == entry.ext
+        && (state.ext == entry.ext || (entry.ext == "xls" && state.ext == "xlsx"))
         && state.title == entry.title
         && state.original_path == entry.original_path
         && state.wal_frames < MAX_WAL_FRAMES
@@ -528,21 +573,52 @@ fn write_recovery_checkpoint_owned(
     let cacheable = wb.encryption.is_none()
         && wb.source_encryption.is_none()
         && wb.document_signature_source.is_none();
-    let returned_wb = if wb.document_signature_source.is_some() {
-        let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", entry.token, entry.ext));
-        let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &draft)?;
-        let (_receipt, saved_wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
-        if let Err(error) = replace_file_atomic(&draft, &snap) {
-            let _ = std::fs::remove_file(draft);
-            return Err(error.into());
+    let write_base_owned = |e: &RecoveryEntry, book: Workbook| -> anyhow::Result<Workbook> {
+        let target_snap = e.snapshot_path();
+        if book.document_signature_source.is_some() {
+            let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
+            let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
+            let target = sheetcore::xlsx::SaveTarget::for_workbook(&book, &draft)?;
+            let (_receipt, saved_wb) =
+                sheetcore::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+            if let Err(error) = replace_file_atomic(&draft, &target_snap) {
+                let _ = std::fs::remove_file(draft);
+                return Err(error.into());
+            }
+            Ok(saved_wb)
+        } else {
+            let target = sheetcore::xlsx::SaveTarget::for_workbook(&book, &target_snap)?;
+            let (_receipt, saved_wb) =
+                sheetcore::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+            Ok(saved_wb)
         }
-        saved_wb
-    } else {
-        let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &snap)?;
-        let (_receipt, saved_wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
-        saved_wb
     };
+    let try_xls_safe = entry.ext == "xls"
+        && (wb.biff8_source.is_some()
+            || sheetcore::xls_write::compatibility_warnings(&wb)
+                .iter()
+                .all(|w| w.contains("1904 日期体系")));
+    let returned_wb = if try_xls_safe {
+        let fallback_seed = wb.clone();
+        match write_base_owned(&entry, wb) {
+            Ok(saved_wb) => saved_wb,
+            Err(_) => {
+                let (fb_wb, fb_ext, _) =
+                    sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(fallback_seed);
+                entry.ext = fb_ext.into();
+                write_base_owned(&entry, fb_wb)?
+            }
+        }
+    } else if entry.ext == "xls" || sheetcore::xlsx::has_biff8_only_vba(&wb) {
+        let (fb_wb, fb_ext, _) =
+            sheetcore::backup::vault::prepare_biff8_emergency_ooxml_fallback(wb);
+        entry.ext = fb_ext.into();
+        write_base_owned(&entry, fb_wb)?
+    } else {
+        write_base_owned(&entry, wb)?
+    };
+    cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
+    let snap = entry.snapshot_path();
     #[cfg(test)]
     RECOVERY_FULL_SNAPSHOT_WRITES.fetch_add(1, Ordering::Relaxed);
 
@@ -682,6 +758,7 @@ pub fn remove_recovery(token: &str) {
     let dir = recovery_dir();
     let _ = std::fs::remove_file(dir.join(format!("{token}.xlsx")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.xlsm")));
+    let _ = std::fs::remove_file(dir.join(format!("{token}.xls")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.wal")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.wal.tmp")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta")));
@@ -863,10 +940,14 @@ pub fn build_entry(
     has_vba: bool,
 ) -> RecoveryEntry {
     let pid = std::process::id();
-    let is_xlsm = has_vba
-        || original_path
-            .and_then(|p| p.extension().and_then(|e| e.to_str()))
-            .is_some_and(|e| e.eq_ignore_ascii_case("xlsm"));
+    let orig_ext = original_path.and_then(|p| p.extension().and_then(|e| e.to_str()));
+    let ext = if orig_ext.is_some_and(|e| e.eq_ignore_ascii_case("xls")) {
+        "xls"
+    } else if has_vba || orig_ext.is_some_and(|e| e.eq_ignore_ascii_case("xlsm")) {
+        "xlsm"
+    } else {
+        "xlsx"
+    };
     RecoveryEntry {
         token: make_token(pid, doc_uid),
         title: title.to_string(),
@@ -874,7 +955,7 @@ pub fn build_entry(
         saved_unix_secs: now_unix_secs(),
         pid,
         doc_uid,
-        ext: if is_xlsm { "xlsm".into() } else { "xlsx".into() },
+        ext: ext.into(),
     }
 }
 

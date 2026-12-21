@@ -690,6 +690,62 @@ fn sanitize_ext(raw: &str) -> String {
     }
 }
 
+fn preferred_workbook_capture_ext(
+    wb: &crate::model::Workbook,
+    req_ext: Option<&str>,
+) -> String {
+    req_ext
+        .map(sanitize_ext)
+        .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"))
+        .or_else(|| {
+            wb.path
+                .clone()
+                .or_else(|| wb.base_package.as_ref().and_then(|b| b.ready_path()))
+                .and_then(|p| p.extension().and_then(|e| e.to_str()).map(sanitize_ext))
+                .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"))
+        })
+        .unwrap_or_else(|| {
+            if wb.biff8_source.is_some() {
+                "xls".to_owned()
+            } else if wb.has_vba && !crate::xlsx::has_biff8_only_vba(wb) {
+                "xlsm".to_owned()
+            } else {
+                "xlsx".to_owned()
+            }
+        })
+}
+
+/// Strip legacy BIFF8-only container bindings on a cloned `Workbook` when an emergency snapshot
+/// (Crash Recovery or Backup Vault fallback) cannot write `.xls` due to modern OOXML-only edits.
+/// The user's original `.xls` on disk remains untouched while all unsaved grid/formula/rule edits
+/// are preserved in an OOXML `.xlsx` (or `.xlsm` if an OOXML VBA base exists) snapshot.
+pub fn prepare_biff8_emergency_ooxml_fallback(
+    mut wb: crate::model::Workbook,
+) -> (crate::model::Workbook, &'static str, &'static str) {
+    let stripped_biff_vba = crate::xlsx::has_biff8_only_vba(&wb);
+    let had_unmodeled = wb.has_biff8_unmodeled_objects();
+    if stripped_biff_vba {
+        wb.has_vba = false;
+    }
+    wb.biff8_source = None;
+    wb.biff8_row_ops.clear();
+    wb.biff8_unmodeled_objects.clear();
+    wb.load_incomplete = false;
+    let ext = if wb.has_vba { "xlsm" } else { "xlsx" };
+    let note = if stripped_biff_vba || had_unmodeled {
+        "（含未转换旧版 .xls 宏或原包对象，本次快照已降级为 .xlsx 备份表格数据）"
+    } else {
+        "（含新版表格特性，本次快照已按 .xlsx 格式保存）"
+    };
+    (wb, ext, note)
+}
+
+fn append_fallback_note(note: &mut String, suffix: &str) {
+    if !note.contains(suffix) {
+        note.push_str(suffix);
+    }
+}
+
 fn extract_ooxml_sheet_names<R: Read + io::Seek>(zip: &mut ZipArchive<R>) -> Vec<String> {
     let Ok(entry) = zip.by_name("xl/workbook.xml") else {
         return Vec::new();
@@ -1568,20 +1624,8 @@ impl Vault {
         wb: &crate::model::Workbook,
         req: CaptureWorkbookRequest,
     ) -> Result<CaptureOutcome, VaultError> {
-        let ext = req
-            .ext
-            .as_deref()
-            .map(sanitize_ext)
-            .filter(|e| e == "xlsx" || e == "xlsm")
-            .or_else(|| {
-                wb.path
-                    .as_deref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                    .map(sanitize_ext)
-                    .filter(|e| e == "xlsx" || e == "xlsm")
-            })
-            .unwrap_or_else(|| if wb.has_vba { "xlsm" } else { "xlsx" }.to_owned());
+        let mut ext = preferred_workbook_capture_ext(wb, req.ext.as_deref());
+        let mut note = req.note;
 
         // `xlsx::save_atomic` advances `wb.package_revision` via interior mutability when
         // `wb.path.is_none()`. Restore it on exit so an untitled workbook never keeps a
@@ -1601,12 +1645,42 @@ impl Vault {
         });
 
         let scratch = crate::xlsx::private_workbook_dir()?;
-        let staged = scratch.path().join(format!("backup-stage.{ext}"));
         let is_unsigned_draft = wb.document_signature_source.is_some();
-
-        crate::xlsx::save_atomic(&staged, wb)?;
-
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let mut load_incomplete = wb.load_incomplete;
+
+        let staged = if ext == "xls"
+            && (wb.biff8_source.is_some() || crate::xls_write::lossy_features(wb).is_empty())
+        {
+            let candidate = scratch.path().join("backup-stage.xls");
+            match crate::xlsx::save_atomic(&candidate, wb) {
+                Ok(()) => candidate,
+                Err(_) => {
+                    let _ = fs::remove_file(&candidate);
+                    let (fallback_wb, fb_ext, fb_note) =
+                        prepare_biff8_emergency_ooxml_fallback(wb.clone());
+                    ext = fb_ext.to_owned();
+                    load_incomplete = false;
+                    append_fallback_note(&mut note, fb_note);
+                    let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
+                    crate::xlsx::save_atomic(&fb_path, &fallback_wb)?;
+                    fb_path
+                }
+            }
+        } else if ext == "xls" || crate::xlsx::has_biff8_only_vba(wb) {
+            let (fallback_wb, fb_ext, fb_note) = prepare_biff8_emergency_ooxml_fallback(wb.clone());
+            ext = fb_ext.to_owned();
+            load_incomplete = false;
+            append_fallback_note(&mut note, fb_note);
+            let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
+            crate::xlsx::save_atomic(&fb_path, &fallback_wb)?;
+            fb_path
+        } else {
+            let candidate = scratch.path().join(format!("backup-stage.{ext}"));
+            crate::xlsx::save_atomic(&candidate, wb)?;
+            candidate
+        };
+
         let file_req = CaptureFileRequest {
             source_path: staged,
             doc_key: req.doc_key,
@@ -1614,9 +1688,9 @@ impl Vault {
             original_path: req.original_path,
             ext: Some(ext),
             trigger: req.trigger,
-            note: req.note,
+            note,
             is_unsigned_draft,
-            load_incomplete: wb.load_incomplete,
+            load_incomplete,
             sheet_names,
         };
         let outcome = self.capture_file(file_req)?;
@@ -1634,34 +1708,57 @@ impl Vault {
         req: CaptureWorkbookRequest,
         low_cpu: bool,
     ) -> Result<CaptureOutcome, VaultError> {
-        let ext = req
-            .ext
-            .as_deref()
-            .map(sanitize_ext)
-            .filter(|e| e == "xlsx" || e == "xlsm")
-            .or_else(|| {
-                wb.path
-                    .as_deref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                    .map(sanitize_ext)
-                    .filter(|e| e == "xlsx" || e == "xlsm")
-            })
-            .unwrap_or_else(|| if wb.has_vba { "xlsm" } else { "xlsx" }.to_owned());
+        let mut ext = preferred_workbook_capture_ext(&wb, req.ext.as_deref());
+        let mut note = req.note;
 
         let scratch = crate::xlsx::private_workbook_dir()?;
-        let staged = scratch.path().join(format!("backup-stage.{ext}"));
         let is_unsigned_draft = wb.document_signature_source.is_some();
-        let load_incomplete = wb.load_incomplete;
+        let mut load_incomplete = wb.load_incomplete;
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
 
-        if low_cpu {
-            let target = crate::xlsx::SaveTarget::for_workbook(&wb, &staged)?;
-            let (_receipt, _wb) = crate::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        let stage_one = |book: crate::model::Workbook, path: &Path| -> Result<(), VaultError> {
+            if low_cpu {
+                let target = crate::xlsx::SaveTarget::for_workbook(&book, path)?;
+                let (_receipt, _wb) = crate::xlsx::save_autosave_snapshot_to_target(&target, book)?;
+            } else {
+                crate::xlsx::save_atomic(path, &book)?;
+                drop(book);
+            }
+            Ok(())
+        };
+
+        let staged = if ext == "xls"
+            && (wb.biff8_source.is_some() || crate::xls_write::lossy_features(&wb).is_empty())
+        {
+            let candidate = scratch.path().join("backup-stage.xls");
+            let fallback_seed = wb.clone();
+            match stage_one(wb, &candidate) {
+                Ok(()) => candidate,
+                Err(_) => {
+                    let _ = fs::remove_file(&candidate);
+                    let (fallback_wb, fb_ext, fb_note) =
+                        prepare_biff8_emergency_ooxml_fallback(fallback_seed);
+                    ext = fb_ext.to_owned();
+                    load_incomplete = false;
+                    append_fallback_note(&mut note, fb_note);
+                    let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
+                    stage_one(fallback_wb, &fb_path)?;
+                    fb_path
+                }
+            }
+        } else if ext == "xls" || crate::xlsx::has_biff8_only_vba(&wb) {
+            let (fallback_wb, fb_ext, fb_note) = prepare_biff8_emergency_ooxml_fallback(wb);
+            ext = fb_ext.to_owned();
+            load_incomplete = false;
+            append_fallback_note(&mut note, fb_note);
+            let fb_path = scratch.path().join(format!("backup-stage.{ext}"));
+            stage_one(fallback_wb, &fb_path)?;
+            fb_path
         } else {
-            crate::xlsx::save_atomic(&staged, &wb)?;
-            drop(wb);
-        }
+            let candidate = scratch.path().join(format!("backup-stage.{ext}"));
+            stage_one(wb, &candidate)?;
+            candidate
+        };
 
         let file_req = CaptureFileRequest {
             source_path: staged,
@@ -1670,7 +1767,7 @@ impl Vault {
             original_path: req.original_path,
             ext: Some(ext),
             trigger: req.trigger,
-            note: req.note,
+            note,
             is_unsigned_draft,
             load_incomplete,
             sheet_names,

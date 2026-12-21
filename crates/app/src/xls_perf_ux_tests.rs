@@ -2017,3 +2017,284 @@ fn biff8_page_setup_edit_autosave_succeeds_and_unsupported_watermark_pauses_clea
     let (reopened2, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
     assert!(reopened2.sheets[0].page.center_v);
 }
+
+#[test]
+fn xls_vba_crash_recovery_wal_and_unmodeled_save_as_notice_roundtrip() {
+    use std::io::{Cursor, Read, Write};
+    let env = TestEnv::new("xls-vba-recovery-and-unmodeled-saveas");
+
+    // --- Part 1: VBA Macro `.xls` Crash Recovery base snapshot + `.wal` delta replay + modern fallback ---
+    let vba_xls = env.path("crash_macro.xls");
+    {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/real_excel.xls");
+        let macro_xlsm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/data/real_macro.xlsm");
+        std::fs::copy(base, &vba_xls).unwrap();
+        let vba_bin = sheetcore::vba::read_vba(&macro_xlsm).unwrap();
+        let mut src_cf = cfb::CompoundFile::open(Cursor::new(&vba_bin)).unwrap();
+        let mut storages = Vec::new();
+        let mut streams = Vec::new();
+        for entry in src_cf.walk() {
+            let rel = entry.path().to_string_lossy().replace('\\', "/");
+            if rel == "/" {
+                continue;
+            }
+            let target = format!("/_VBA_PROJECT_CUR{rel}");
+            if entry.is_storage() {
+                storages.push(target);
+            } else if entry.is_stream() {
+                streams.push((target, Vec::new()));
+            }
+        }
+        storages.sort_by_key(|s| s.matches('/').count());
+        for (target, buf) in &mut streams {
+            let orig = target.strip_prefix("/_VBA_PROJECT_CUR").unwrap();
+            src_cf.open_stream(orig).unwrap().read_to_end(buf).unwrap();
+        }
+        let mut dst_cf = cfb::open_rw(&vba_xls).unwrap();
+        dst_cf.create_storage("/_VBA_PROJECT_CUR").unwrap();
+        for st in &storages {
+            dst_cf.create_storage_all(st).unwrap();
+        }
+        for (st, data) in &streams {
+            let mut s = dst_cf.create_stream(st).unwrap();
+            s.write_all(data).unwrap();
+            s.flush().unwrap();
+        }
+        dst_cf.flush().unwrap();
+    }
+
+    let (mut wb_vba, _) = sheetcore::xlsx::load_diag(&vba_xls).unwrap();
+    assert!(wb_vba.has_vba && wb_vba.biff8_source.is_some());
+    wb_vba.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Number(501.25),
+            formula: None,
+        },
+    );
+
+    let entry = recovery::build_entry(88_001, "crash_macro.xls", Some(&vba_xls), wb_vba.has_vba);
+    assert_eq!(entry.ext, "xls");
+
+    let worker = recovery::RecoveryWorker::new(None);
+    assert!(worker.enqueue_save(entry.clone(), wb_vba.clone(), 1));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut got_gen1 = false;
+    while Instant::now() < deadline && !got_gen1 {
+        for r in worker.poll_results() {
+            assert!(r.err.is_none(), "VBA .xls checkpoint #1 failed: {:?}", r.err);
+            if r.doc_gen == 1 {
+                got_gen1 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got_gen1 && entry.snapshot_path().is_file());
+
+    // Checkpoint #2: pure cell edit appends incremental `.wal` frame on top of `<token>.xls`!
+    wb_vba.sheets[0].set(
+        2,
+        0,
+        Cell {
+            value: Value::Text("崩溃前WAL增量文本".into()),
+            formula: None,
+        },
+    );
+    assert!(worker.enqueue_save(entry.clone(), wb_vba.clone(), 2));
+    let mut got_gen2 = false;
+    while Instant::now() < deadline && !got_gen2 {
+        for r in worker.poll_results() {
+            assert!(r.err.is_none(), "VBA .xls WAL checkpoint #2 failed: {:?}", r.err);
+            if r.doc_gen == 2 {
+                got_gen2 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got_gen2 && entry.wal_path().is_file());
+
+    let mut recovered = match recovery::load_recovery_workbook(&entry, None).unwrap() {
+        recovery::LoadRecoveryOutcome::Ready(w) => w,
+        recovery::LoadRecoveryOutcome::Password(r) => panic!("unexpected pw prompt: {r}"),
+    };
+    assert!(recovered.has_vba && recovered.biff8_source.is_some());
+    assert_eq!(recovered.sheets[0].value(1, 0), Value::Number(501.25));
+    assert_eq!(
+        recovered.sheets[0].value(2, 0),
+        Value::Text("崩溃前WAL增量文本".into())
+    );
+    sheetcore::xlsx::detach_as_base_package(&mut recovered, &entry.snapshot_path()).unwrap();
+    let rescued_xls = env.path("rescued_after_crash.xls");
+    sheetcore::xlsx::save_atomic(&rescued_xls, &recovered).unwrap();
+    let (rescued_reloaded, _) = sheetcore::xlsx::load_diag(&rescued_xls).unwrap();
+    assert!(rescued_reloaded.has_vba);
+    assert_eq!(
+        rescued_reloaded.sheets[0].value(2, 0),
+        Value::Text("崩溃前WAL增量文本".into())
+    );
+
+    // Checkpoint #3: unpatchable DV edit on VBA `.xls` falls back cleanly to `<token>.xlsx` without losing edits!
+    wb_vba.sheets[0].dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 3, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Greater,
+        f1: "0".into(),
+        f2: String::new(),
+        allow_blank: true,
+        show_dropdown: false,
+        multi_select: false,
+        error_style: sheetcore::dv::DvStyle::Stop,
+        show_error: true,
+        show_prompt: false,
+        error_title: String::new(),
+        error_msg: String::new(),
+        prompt_title: String::new(),
+        prompt_msg: String::new(),
+    });
+    wb_vba.sheets[0].dv_dirty = true;
+    wb_vba.sheets[0].set(
+        3,
+        0,
+        Cell {
+            value: Value::Number(909.0),
+            formula: None,
+        },
+    );
+    assert!(worker.enqueue_save(entry.clone(), wb_vba, 3));
+    let mut got_gen3 = false;
+    while Instant::now() < deadline && !got_gen3 {
+        for r in worker.poll_results() {
+            assert!(r.err.is_none(), "VBA .xls fallback checkpoint #3 failed: {:?}", r.err);
+            if r.doc_gen == 3 {
+                got_gen3 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got_gen3);
+    let mut fb_entry = entry.clone();
+    fb_entry.ext = "xlsx".into();
+    assert!(fb_entry.snapshot_path().is_file());
+    let fb_recovered = match recovery::load_recovery_workbook(&fb_entry, None).unwrap() {
+        recovery::LoadRecoveryOutcome::Ready(w) => w,
+        recovery::LoadRecoveryOutcome::Password(r) => panic!("unexpected pw prompt: {r}"),
+    };
+    assert_eq!(fb_recovered.sheets[0].value(3, 0), Value::Number(909.0));
+    recovery::remove_entry(&entry);
+
+    // --- Part 2: Unmodeled BIFF8 Drawing Object Save As `.xls` (preserved) vs `.xlsx` (explicit warning + notice) ---
+    let draw_xls = env.path("drawing_source.xls");
+    {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/real_excel.xls");
+        std::fs::copy(base, &draw_xls).unwrap();
+        let mut wb_stream = Vec::new();
+        {
+            let mut cf = cfb::open(&draw_xls).unwrap();
+            cf.open_stream("/Workbook")
+                .unwrap()
+                .read_to_end(&mut wb_stream)
+                .unwrap();
+        }
+        let mut pos = 0usize;
+        let mut last_eof = None;
+        while pos + 4 <= wb_stream.len() {
+            let id = u16::from_le_bytes([wb_stream[pos], wb_stream[pos + 1]]);
+            let len = usize::from(u16::from_le_bytes([wb_stream[pos + 2], wb_stream[pos + 3]]));
+            if id == 0 && len == 0 {
+                break;
+            }
+            if id == 0x000A && len == 0 {
+                last_eof = Some(pos);
+            }
+            if pos + 4 + len > wb_stream.len() {
+                break;
+            }
+            pos += 4 + len;
+        }
+        let eof_pos = last_eof.unwrap();
+        let mut obj_rec: Vec<u8> = Vec::new();
+        let mut obj_body: Vec<u8> = Vec::new();
+        obj_body.extend_from_slice(&0x0015u16.to_le_bytes());
+        obj_body.extend_from_slice(&18u16.to_le_bytes());
+        obj_body.extend_from_slice(&0x0002u16.to_le_bytes());
+        obj_body.extend_from_slice(&1u16.to_le_bytes());
+        obj_body.extend_from_slice(&0x6011u16.to_le_bytes());
+        obj_body.extend_from_slice(&[0u8; 12]);
+        obj_body.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        obj_rec.extend_from_slice(&0x005Du16.to_le_bytes());
+        obj_rec.extend_from_slice(&(obj_body.len() as u16).to_le_bytes());
+        obj_rec.extend_from_slice(&obj_body);
+        wb_stream.splice(eof_pos..eof_pos, obj_rec);
+        if wb_stream.len() < 4096 {
+            wb_stream.resize(4096, 0);
+        }
+        let mut cf = cfb::open_rw(&draw_xls).unwrap();
+        {
+            let mut s = cf.create_stream("/Workbook").unwrap();
+            s.write_all(&wb_stream).unwrap();
+            s.flush().unwrap();
+        }
+        cf.flush().unwrap();
+    }
+
+    let mut app = new_test_app("甲");
+    open_path_until_ready(&mut app, draw_xls.clone());
+    assert!(app.doc.load.notice.is_none(), "seamless BIFF8 open must not show warning banner");
+    assert!(
+        app.wb
+            .biff8_unmodeled_objects
+            .iter()
+            .any(|s| s == "图形、图表或嵌入对象")
+    );
+
+    let copy_xls = env.path("drawing_copy.xls");
+    let copy_xlsx = env.path("drawing_copy.xlsx");
+    assert!(
+        doc_io::save::biff8_unmodeled_loss_prompt(&app.wb, &copy_xls).is_none(),
+        "container-preserving Save As .xls must not warn about object loss"
+    );
+    let xlsx_prompt = doc_io::save::biff8_unmodeled_loss_prompt(&app.wb, &copy_xlsx)
+        .expect("Save As .xlsx on drawing .xls must build explicit loss confirmation prompt");
+    assert!(xlsx_prompt.contains("图形、图表或嵌入对象"));
+
+    // Save As `copy_xls` via SC_SAVE_AS -> preserves container & shows zero object-loss banner.
+    edit_cell_text(&mut app, 1, 0, "888");
+    env.sc("SC_SAVE_AS", copy_xls.to_str().unwrap());
+    app.save(true);
+    wait_for_saves_idle(&mut app);
+    assert_eq!(app.wb.path.as_deref(), Some(copy_xls.as_path()));
+    assert!(app.wb.biff8_source.is_some());
+    assert!(app.wb.has_biff8_unmodeled_objects());
+    assert!(
+        app.doc
+            .load
+            .notice
+            .as_ref()
+            .is_none_or(|n| n.tag != Some("biff8_unmodeled_dropped"))
+    );
+
+    // Save As `copy_xlsx` via SC_SAVE_AS -> emits explicit status hint + NoticeBanner (`biff8_unmodeled_dropped`).
+    env.sc("SC_SAVE_AS", copy_xlsx.to_str().unwrap());
+    app.save(true);
+    assert!(
+        app.status.contains("图形、图表或嵌入对象"),
+        "expected unmodeled object compatibility hint in save status, got: {}",
+        app.status
+    );
+    wait_for_saves_idle(&mut app);
+    assert_eq!(app.wb.path.as_deref(), Some(copy_xlsx.as_path()));
+    assert!(app.wb.biff8_source.is_none());
+    assert!(!app.wb.has_biff8_unmodeled_objects());
+    let dropped_notice = app
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("Save As .xlsx dropping unmodeled BIFF8 objects must post warning notice");
+    assert_eq!(dropped_notice.tag, Some("biff8_unmodeled_dropped"));
+    assert!(dropped_notice.detail.contains("图形、图表或嵌入对象"));
+}
