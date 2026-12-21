@@ -1914,3 +1914,106 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         );
     }
 }
+
+#[test]
+fn biff8_page_setup_edit_autosave_succeeds_and_unsupported_watermark_pauses_cleanly() {
+    let env = TestEnv::new("biff8-pagesetup-autosave");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "pagesetup_autosave.xls",
+    );
+
+    let mut app = new_test_app("甲");
+    app.app.autosave = true;
+    open_path_until_ready(&mut app, xls.clone());
+    assert!(app.wb.biff8_source.is_some());
+
+    // 1. Supported worksheet PageSetup edit via real UI entry (`open_page_setup` + `apply_page_setup_draft`).
+    app.open_page_setup();
+    let orig_land = app.dialogs.page_setup.page_setup_draft.landscape;
+    app.dialogs.page_setup.page_setup_draft.landscape = !orig_land;
+    app.dialogs.page_setup.page_setup_draft.paper = 8; // A3
+    app.dialogs.page_setup.page_setup_draft.scale = 80;
+    app.dialogs.page_setup.page_setup_draft.fit_to_page = true;
+    app.dialogs.page_setup.page_setup_draft.fit_width = 1;
+    app.dialogs.page_setup.page_setup_draft.fit_height = 0;
+    app.dialogs.page_setup.page_setup_draft.margins[0] = 0.4;
+    app.dialogs.page_setup.page_setup_draft.gridlines = true;
+    app.dialogs.page_setup.page_setup_draft.center_h = true;
+    app.dialogs.page_setup.page_setup_draft.header = "&L会计部&C打印设置自动保存测试".into();
+    app.dialogs.page_setup.page_setup_draft.footer = "&R第 &P 页".into();
+    assert_eq!(app.apply_page_setup_draft(), Ok(true));
+    app.dialogs.page_setup.page_setup_open = false;
+    assert!(app.wb.dirty && app.wb.sheet(0).page_dirty);
+
+    let old = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old);
+    app.tasks.autosave_dirty_since = Some(old);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some(), "PageSetup edit should trigger autosave");
+    wait_for_saves_idle(&mut app);
+
+    assert!(
+        !app.wb.dirty && !app.wb.sheet(0).page_dirty,
+        "BIFF8 PageSetup autosave must succeed cleanly: {:?}",
+        app.doc.load.notice
+    );
+    assert!(app.tasks.autosave_paused_for_format.is_none());
+    assert!(
+        app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("save_err")),
+        "unexpected save_err notice: {:?}",
+        app.doc.load.notice
+    );
+
+    let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert_eq!(reopened.sheets[0].page, app.wb.sheet(0).page);
+
+    // 2. Unsupported BIFF8 watermark edit must fail closed, preserve disk bytes, and pause autosave.
+    let saved_bytes = std::fs::read(&xls).unwrap();
+    app.open_page_setup();
+    app.dialogs.page_setup.page_setup_draft.watermark.text = "机密水印".into();
+    assert_eq!(app.apply_page_setup_draft(), Ok(true));
+    app.dialogs.page_setup.page_setup_open = false;
+
+    let old2 = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old2);
+    app.tasks.autosave_dirty_since = Some(old2);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some());
+    wait_for_saves_idle(&mut app);
+
+    assert!(app.wb.dirty, "failed watermark autosave must keep dirty");
+    assert_eq!(std::fs::read(&xls).unwrap(), saved_bytes, "failed watermark save must not alter disk");
+    assert!(
+        app.tasks.autosave_paused_for_format.is_some(),
+        "unsupported BIFF8 watermark must pause autosave without spinning"
+    );
+    assert!(
+        app.doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.tag == Some("save_err") && n.detail.contains("水印")),
+        "save_err notice should explain watermark limitation: {:?}",
+        app.doc.load.notice
+    );
+
+    // 3. Undo watermark + follow-up supported PageSetup tweak resumes autosave and saves cleanly.
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).page.watermark.text.is_empty());
+    app.open_page_setup();
+    app.dialogs.page_setup.page_setup_draft.center_v = true;
+    assert_eq!(app.apply_page_setup_draft(), Ok(true));
+    app.dialogs.page_setup.page_setup_open = false;
+
+    let old3 = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old3);
+    app.tasks.autosave_dirty_since = Some(old3);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some());
+    wait_for_saves_idle(&mut app);
+    assert!(!app.wb.dirty && app.tasks.autosave_paused_for_format.is_none());
+    let (reopened2, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert!(reopened2.sheets[0].page.center_v);
+}

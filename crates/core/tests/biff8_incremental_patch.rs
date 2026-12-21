@@ -1693,3 +1693,318 @@ fn real_wps12_business_workbooks_seamless_open_and_e2e_incremental_save() {
         );
     }
 }
+
+#[test]
+fn biff8_page_setup_roundtrip_preserves_streams_handles_pls_and_fnopls_across_resaves() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- Part 1: Real WPS 12 fixture (with /ETExtData, drawings, notes) Save #1 -> Save #2 ---
+    {
+        let path = dir.path().join("invoice_pagesetup.xls");
+        std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+        let orig_streams = read_cfb_streams(&path);
+        let (orig_xfs, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&path));
+
+        let (mut wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert!(xlsx::is_biff8_seamless_open(&wb, &diag));
+        let orig_notes = wb.sheets[0].notes.clone();
+
+        // Save #1: Exercise every supported worksheet-level PageSetup field (including unsorted breaks).
+        {
+            let sh = &mut wb.sheets[0];
+            sh.page.landscape = true;
+            sh.page.paper = 8; // A3
+            sh.page.scale = 75;
+            sh.page.fit_to_page = true;
+            sh.page.fit_width = 2;
+            sh.page.fit_height = 0;
+            sh.page.margins = [0.45, 0.55, 0.85, 0.95, 0.25, 0.35];
+            sh.page.gridlines = true;
+            sh.page.headings = true;
+            sh.page.center_h = true;
+            sh.page.center_v = true;
+            sh.page.header = "&L财务部&C出差申请表&R第 &P 页".into();
+            sh.page.footer = "&C机密 &D &T".into();
+            sh.page.row_breaks = vec![20, 5, 20];
+            sh.page.col_breaks = vec![4, 2];
+            sh.page.page_order_over_then_down = true;
+            sh.page.first_page_number = Some(3);
+            sh.page.black_and_white = true;
+            sh.page.draft = true;
+            sh.page.print_comments = 1; // atEnd
+            sh.page.print_errors = 2; // --
+            sh.page_dirty = true;
+        }
+        wb.dirty = true;
+
+        let r1 = xlsx::save_atomic_with_receipt(&path, &wb).expect("Save #1 PageSetup must succeed");
+        wb.dirty = false;
+        r1.apply_to(&mut wb);
+        assert!(!wb.dirty && !wb.sheets[0].page_dirty, "receipt must clear page_dirty and keep wb clean");
+
+        // No XFs appended -> EVERY sibling CFB stream (including /ETExtData) stays byte-for-byte intact.
+        let (xfs1, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&path));
+        assert_eq!(xfs1, orig_xfs);
+        let streams1 = read_cfb_streams(&path);
+        for (k, orig_v) in &orig_streams {
+            if !k.eq_ignore_ascii_case("/Workbook") && !k.eq_ignore_ascii_case("/Book") {
+                assert_eq!(streams1.get(k), Some(orig_v), "sibling stream {k} drifted");
+            }
+        }
+
+        let (mut re1, diag1) = xlsx::load_diag(&path).unwrap();
+        assert!(xlsx::is_biff8_seamless_open(&re1, &diag1));
+        assert_eq!(re1.sheets[0].notes, orig_notes);
+        let mut expected1 = wb.sheets[0].page.clone();
+        expected1.row_breaks = vec![5, 20];
+        expected1.col_breaks = vec![2, 4];
+        assert_eq!(re1.sheets[0].page, expected1);
+        // Standalone worksheet-level metadata reader must agree on all worksheet-level records.
+        let mut expected1_ws = expected1.clone();
+        expected1_ws.print_area = None;
+        expected1_ws.title_rows = None;
+        expected1_ws.title_cols = None;
+        let meta1 = sheetcore::xls_layout::read(&path).unwrap();
+        assert_eq!(meta1.sheets[0].page, expected1_ws);
+
+        // Save #2: Consecutive save flipping back to Portrait/A4/100%, clearing header/footer/breaks + cell edit.
+        {
+            let sh = &mut re1.sheets[0];
+            sh.page.landscape = false;
+            sh.page.paper = 9;
+            sh.page.scale = 100;
+            sh.page.fit_to_page = false;
+            sh.page.fit_width = 1;
+            sh.page.fit_height = 1;
+            sh.page.gridlines = false;
+            sh.page.headings = false;
+            sh.page.center_h = false;
+            sh.page.center_v = false;
+            sh.page.header.clear();
+            sh.page.footer.clear();
+            sh.page.row_breaks.clear();
+            sh.page.col_breaks.clear();
+            sh.page.page_order_over_then_down = false;
+            sh.page.first_page_number = None;
+            sh.page.black_and_white = false;
+            sh.page.draft = false;
+            sh.page.print_comments = 2; // asDisplayed
+            sh.page.print_errors = 3; // #N/A
+            sh.page_dirty = true;
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Text("打印设置二次写回验证".into()),
+                    formula: None,
+                },
+            );
+        }
+        re1.dirty = true;
+        let r2 = xlsx::save_atomic_with_receipt(&path, &re1).expect("Save #2 must succeed");
+        r2.apply_to(&mut re1);
+
+        let (re2, _) = xlsx::load_diag(&path).unwrap();
+        assert_eq!(re2.sheets[0].page, re1.sheets[0].page);
+        assert_eq!(re2.sheets[0].value(0, 0), Value::Text("打印设置二次写回验证".into()));
+        let mut expected2_ws = re1.sheets[0].page.clone();
+        expected2_ws.print_area = None;
+        expected2_ws.title_rows = None;
+        expected2_ws.title_cols = None;
+        let meta2 = sheetcore::xls_layout::read(&path).unwrap();
+        assert_eq!(meta2.sheets[0].page, expected2_ws);
+    }
+
+    // --- Part 2: Real Excel fixture with fNoPls=1 + known-safe MsoDataStore storage ---
+    {
+        let path = dir.path().join("real_excel_fnopls_pagesetup.xls");
+        std::fs::copy(FIXTURE_REAL_EXCEL, &path).unwrap();
+        {
+            let mut cf = cfb::open_rw(&path).unwrap();
+            cf.create_storage("/MsoDataStore").unwrap();
+            cf.create_stream("/MsoDataStore/item")
+                .unwrap()
+                .write_all(b"opaque-pagesetup-test")
+                .unwrap();
+            cf.flush().unwrap();
+        }
+        let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+        assert!(wb.biff8_source.is_some(), "MsoDataStore storage must arm biff8_source");
+        assert!(!wb.sheets[0].page.landscape);
+        assert_eq!(wb.sheets[0].page.paper, 9);
+        assert_eq!(wb.sheets[0].page.scale, 100);
+
+        wb.sheets[0].page.landscape = true;
+        wb.sheets[0].page.paper = 1; // Letter
+        wb.sheets[0].page.scale = 85;
+        wb.sheets[0].page.margins[0] = 0.35;
+        wb.sheets[0].page.header = "&CExcel fNoPls 升级测试".into();
+        wb.sheets[0].page_dirty = true;
+        xlsx::save_atomic(&path, &wb).expect("fNoPls Excel PageSetup save must succeed");
+
+        let (re, _) = xlsx::load_diag(&path).unwrap();
+        assert_eq!(re.sheets[0].page, wb.sheets[0].page);
+        assert_eq!(sheetcore::xls_layout::read(&path).unwrap().sheets[0].page, wb.sheets[0].page);
+        let streams = read_cfb_streams(&path);
+        assert_eq!(
+            streams.get("/MsoDataStore/item").map(Vec::as_slice),
+            Some(b"opaque-pagesetup-test".as_slice())
+        );
+    }
+
+    // --- Part 3: Combined InsertRows + PageSetup edit + existing Print_Area/Print_Titles + added sheet ---
+    {
+        let path = dir.path().join("combined_structural_and_pagesetup.xls");
+        std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+        let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+        let orig_pa = wb.sheets[0].page.print_area;
+        let orig_tr = wb.sheets[0].page.title_rows;
+
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 3, n: 1 });
+        wb.sheets[0].set(
+            3,
+            0,
+            Cell {
+                value: Value::Text("插行兼改打印设置".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].page.landscape = !wb.sheets[0].page.landscape;
+        wb.sheets[0].page.fit_to_page = true;
+        wb.sheets[0].page.fit_width = 1;
+        wb.sheets[0].page.fit_height = 0;
+        wb.sheets[0].page.center_h = true;
+        wb.sheets[0].page_dirty = true;
+
+        let r = xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("InsertRows + PageSetup in one save must succeed");
+        r.apply_to(&mut wb);
+
+        let (mut re, _) = xlsx::load_diag(&path).unwrap();
+        assert_eq!(re.sheets[0].value(3, 0), Value::Text("插行兼改打印设置".into()));
+        assert_eq!(re.sheets[0].page, wb.sheets[0].page);
+        assert_eq!(
+            orig_pa.map(|(r1, c1, r2, c2)| (r1, c1, r2 + 1, c2)),
+            re.sheets[0].page.print_area,
+            "existing Print_Area must shift cleanly alongside InsertRows + PageSetup patch"
+        );
+        assert_eq!(
+            orig_tr.map(|(r1, r2)| (r1, r2 + 1)),
+            re.sheets[0].page.title_rows,
+            "existing Print_Titles must shift cleanly alongside InsertRows + PageSetup patch"
+        );
+
+        // Now also test biff8_objects path: append a new sheet AND edit PageSetup on sheet 0 in one save.
+        re.sheets[0].page.scale = 90;
+        re.sheets[0].page.fit_to_page = false;
+        re.sheets[0].page.header = "&C对象扩展路径页眉".into();
+        re.sheets[0].page_dirty = true;
+        let mut added = Sheet::new("打印附录");
+        added.set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("新增表".into()),
+                formula: None,
+            },
+        );
+        added.page.landscape = true;
+        re.sheets.push(added);
+        xlsx::save_atomic(&path, &re)
+            .expect("biff8_objects added-sheet + existing-sheet PageSetup must succeed");
+
+        let (re2, _) = xlsx::load_diag(&path).unwrap();
+        assert_eq!(re2.sheets.len(), re.sheets.len());
+        assert_eq!(re2.sheets[0].page, re.sheets[0].page);
+        assert!(re2.sheets.last().unwrap().page.landscape);
+    }
+}
+
+#[test]
+fn biff8_page_setup_fail_closed_guards_leave_original_sha256_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invoice_fail_closed_page.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let orig_sha = sha256_file(&path);
+    let (base, _) = xlsx::load_diag(&path).unwrap();
+    assert!(base.biff8_source.is_some());
+
+    let cases: &[(&str, &str, fn(&mut Sheet))] = &[
+        ("watermark", "水印", |sh| {
+            sh.page.watermark.text = "内部机密".into();
+        }),
+        ("different_first_page", "首页不同", |sh| {
+            sh.page.different_first_page = true;
+            sh.page.first_header = "&C首页".into();
+        }),
+        ("different_odd_even", "奇偶页", |sh| {
+            sh.page.different_odd_even = true;
+            sh.page.even_footer = "&C偶数页".into();
+        }),
+        ("print_area", "打印区域", |sh| {
+            sh.page.print_area = Some((0, 0, 5, 3));
+        }),
+        ("title_rows", "重复打印标题", |sh| {
+            sh.page.title_rows = Some((0, 1));
+        }),
+        ("title_cols", "重复打印标题", |sh| {
+            sh.page.title_cols = Some((0, 0));
+        }),
+        ("scale_oob", "10..=400", |sh| {
+            sh.page.scale = 500;
+        }),
+        ("margin_neg", "页边距", |sh| {
+            sh.page.margins[0] = -0.5;
+        }),
+        ("margin_nan", "页边距", |sh| {
+            sh.page.margins[2] = f32::NAN;
+        }),
+        ("row_break_zero", "水平分页符", |sh| {
+            sh.page.row_breaks = vec![0];
+        }),
+        ("row_break_oob", "水平分页符", |sh| {
+            sh.page.row_breaks = vec![70_000];
+        }),
+        ("col_break_oob", "垂直分页符", |sh| {
+            sh.page.col_breaks = vec![256];
+        }),
+        ("header_too_long", "页眉长度", |sh| {
+            sh.page.header = "中".repeat(4097);
+        }),
+    ];
+
+    for &(label, needle, mutate) in cases {
+        let mut wb = base.clone();
+        mutate(&mut wb.sheets[0]);
+        wb.sheets[0].page_dirty = true;
+        let err = xlsx::save_atomic(&path, &wb)
+            .expect_err(&format!("case `{label}` must fail closed"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(needle),
+            "case `{label}` error should mention `{needle}`, got: {msg}"
+        );
+        assert_eq!(
+            sha256_file(&path),
+            orig_sha,
+            "case `{label}` must leave disk file untouched"
+        );
+    }
+
+    // Protected sheet guard: FIXTURE_RECON has protected worksheet(s).
+    let recon = dir.path().join("recon_protected_page.xls");
+    std::fs::copy(FIXTURE_RECON, &recon).unwrap();
+    let recon_sha = sha256_file(&recon);
+    let (mut rwb, _) = xlsx::load_diag(&recon).unwrap();
+    if let Some(psi) = rwb.sheets.iter().position(|s| s.protection.is_some()) {
+        rwb.sheets[psi].page.landscape = !rwb.sheets[psi].page.landscape;
+        rwb.sheets[psi].page_dirty = true;
+        let err = xlsx::save_atomic(&recon, &rwb)
+            .expect_err("protected worksheet must reject BIFF8 PageSetup patch");
+        assert!(format!("{err:#}").contains("受保护"), "{err:#}");
+        assert_eq!(sha256_file(&recon), recon_sha);
+    }
+}

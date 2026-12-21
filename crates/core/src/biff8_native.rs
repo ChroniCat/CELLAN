@@ -6,8 +6,8 @@ use super::{
         StyleAppender, WorkbookLayout, check_relocatable_cfb,
     },
     biff8_rowblock::{
-        CellPatch, CellValuePatch, ColLayoutPatch, RowLayoutPatch, WorksheetPatch,
-        rewrite_worksheet_patch,
+        CellPatch, CellValuePatch, ColLayoutPatch, PageSetupPatch, RowLayoutPatch,
+        SetupRecordPatch, WorksheetPatch, rewrite_worksheet_patch,
     },
     binary::native::digest,
 };
@@ -935,7 +935,6 @@ fn same_biff8_unchanged_metadata(
         && before.hyperlinks == after.hyperlinks
         && before.protection == after.protection
         && before.protected_ranges == after.protected_ranges
-        && before.page == after.page
         && before.tables == after.tables
         && same_biff8_dv(&before.dv, &after.dv)
         && before.rows.default_size() == after.rows.default_size()
@@ -975,6 +974,7 @@ struct SheetIncrementalDiff {
     merges: Option<Vec<(u32, u32, u32, u32)>>,
     freeze: Option<Option<(u32, u32)>>,
     zoom_scale: Option<u16>,
+    page: Option<PageSetupPatch>,
     note_texts: HashMap<Pos, String>,
     has_formula_edits: bool,
     has_value_or_formula_edits: bool,
@@ -988,6 +988,7 @@ impl SheetIncrementalDiff {
             && self.merges.is_none()
             && self.freeze.is_none()
             && self.zoom_scale.is_none()
+            && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
     }
 
@@ -997,6 +998,7 @@ impl SheetIncrementalDiff {
             && self.merges.is_none()
             && self.freeze.is_none()
             && self.zoom_scale.is_none()
+            && self.page.as_ref().is_none_or(PageSetupPatch::is_empty)
             && self.note_texts.is_empty()
             && !self.has_formula_edits
             && self.cells.values().all(|cd| {
@@ -1105,6 +1107,217 @@ fn diff_sheet_incremental(
     diff_sheet_incremental_with_equiv(base_wb, wb, before, after, default_row_px, &equiv)
 }
 
+fn canonical_breaks(breaks: &[u32]) -> Vec<u32> {
+    let mut out = breaks.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn same_biff8_page_setup(a: &crate::page::PageSetup, b: &crate::page::PageSetup) -> bool {
+    if a == b {
+        return true;
+    }
+    a.landscape == b.landscape
+        && a.paper == b.paper
+        && a.scale == b.scale
+        && a.fit_to_page == b.fit_to_page
+        && a.fit_width == b.fit_width
+        && a.fit_height == b.fit_height
+        && a.margins == b.margins
+        && a.gridlines == b.gridlines
+        && a.headings == b.headings
+        && a.center_h == b.center_h
+        && a.center_v == b.center_v
+        && a.header == b.header
+        && a.footer == b.footer
+        && a.different_first_page == b.different_first_page
+        && a.first_header == b.first_header
+        && a.first_footer == b.first_footer
+        && a.different_odd_even == b.different_odd_even
+        && a.even_header == b.even_header
+        && a.even_footer == b.even_footer
+        && a.print_area == b.print_area
+        && a.title_rows == b.title_rows
+        && a.title_cols == b.title_cols
+        && canonical_breaks(&a.col_breaks) == canonical_breaks(&b.col_breaks)
+        && canonical_breaks(&a.row_breaks) == canonical_breaks(&b.row_breaks)
+        && a.page_order_over_then_down == b.page_order_over_then_down
+        && a.first_page_number == b.first_page_number
+        && a.black_and_white == b.black_and_white
+        && a.draft == b.draft
+        && a.print_comments == b.print_comments
+        && a.print_errors == b.print_errors
+        && a.watermark == b.watermark
+}
+
+fn diff_biff8_page_setup(
+    before: &crate::page::PageSetup,
+    after: &crate::page::PageSetup,
+    outline_summary_below: bool,
+    outline_summary_right: bool,
+) -> Result<Option<PageSetupPatch>> {
+    if same_biff8_page_setup(before, after) {
+        return Ok(None);
+    }
+
+    // Fail closed on features that cannot be safely patched in BIFF8 worksheet substreams.
+    ensure!(
+        before.watermark == after.watermark,
+        "原包写回暂不支持在旧版 .xls 中保存打印水印，请另存为 .xlsx"
+    );
+    ensure!(
+        before.different_first_page == after.different_first_page
+            && before.first_header == after.first_header
+            && before.first_footer == after.first_footer
+            && before.different_odd_even == after.different_odd_even
+            && before.even_header == after.even_header
+            && before.even_footer == after.even_footer,
+        "原包写回暂不支持在旧版 .xls 中保存首页不同或奇偶页不同的页眉/页脚，请另存为 .xlsx"
+    );
+    ensure!(
+        before.print_area == after.print_area
+            && before.title_rows == after.title_rows
+            && before.title_cols == after.title_cols,
+        "原包写回暂不支持修改旧版 .xls 的打印区域或重复打印标题，请另存为 .xlsx"
+    );
+
+    let mut patch = PageSetupPatch {
+        outline_summary_below,
+        outline_summary_right,
+        ..Default::default()
+    };
+
+    if before.headings != after.headings {
+        patch.headings = Some(after.headings);
+    }
+    if before.gridlines != after.gridlines {
+        patch.gridlines = Some(after.gridlines);
+    }
+    if before.fit_to_page != after.fit_to_page {
+        patch.fit_to_page = Some(after.fit_to_page);
+    }
+
+    let before_rb = canonical_breaks(&before.row_breaks);
+    let after_rb = canonical_breaks(&after.row_breaks);
+    if before_rb != after_rb {
+        ensure!(
+            after_rb.iter().all(|&r| (1..=u32::from(u16::MAX)).contains(&r)),
+            "水平分页符超出 BIFF8 有效行范围 2..=65536"
+        );
+        patch.row_breaks = Some(after_rb);
+    }
+
+    let before_cb = canonical_breaks(&before.col_breaks);
+    let after_cb = canonical_breaks(&after.col_breaks);
+    if before_cb != after_cb {
+        ensure!(
+            after_cb.iter().all(|&c| (1..=u32::from(u8::MAX)).contains(&c)),
+            "垂直分页符超出 BIFF8 有效列范围 B..=IV"
+        );
+        patch.col_breaks = Some(after_cb);
+    }
+
+    if before.header != after.header {
+        ensure!(
+            after.header.encode_utf16().count() <= 4096,
+            "页眉长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
+        );
+        patch.header = Some(after.header.clone());
+    }
+    if before.footer != after.footer {
+        ensure!(
+            after.footer.encode_utf16().count() <= 4096,
+            "页脚长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
+        );
+        patch.footer = Some(after.footer.clone());
+    }
+
+    if before.center_h != after.center_h {
+        patch.center_h = Some(after.center_h);
+    }
+    if before.center_v != after.center_v {
+        patch.center_v = Some(after.center_v);
+    }
+
+    for i in 0..4 {
+        if before.margins[i] != after.margins[i] {
+            let m = after.margins[i];
+            ensure!(
+                m.is_finite() && (0.0..=50.0).contains(&f64::from(m)),
+                "页边距值 {m} 超出 BIFF8 有效范围 0..=50 英寸"
+            );
+            patch.margins[i] = Some(m);
+        }
+    }
+
+    let hdr_margin_changed = before.margins[4] != after.margins[4];
+    let ftr_margin_changed = before.margins[5] != after.margins[5];
+    let pls_sensitive_changed = before.paper != after.paper
+        || before.landscape != after.landscape
+        || before.scale != after.scale;
+    let setup_changed = pls_sensitive_changed
+        || before.fit_width != after.fit_width
+        || before.fit_height != after.fit_height
+        || before.page_order_over_then_down != after.page_order_over_then_down
+        || before.first_page_number != after.first_page_number
+        || before.black_and_white != after.black_and_white
+        || before.draft != after.draft
+        || before.print_comments != after.print_comments
+        || before.print_errors != after.print_errors
+        || hdr_margin_changed
+        || ftr_margin_changed;
+
+    if setup_changed {
+        ensure!(after.paper > 0, "纸张编号 {} 无效，无法写回 BIFF8", after.paper);
+        ensure!(
+            (10..=400).contains(&after.scale),
+            "打印缩放比例 {}% 超出 BIFF8 有效范围 10..=400",
+            after.scale
+        );
+        ensure!(
+            after.print_comments <= 2,
+            "批注打印选项 {} 超出 BIFF8 有效范围",
+            after.print_comments
+        );
+        ensure!(
+            after.print_errors <= 3,
+            "错误值打印选项 {} 超出 BIFF8 有效范围",
+            after.print_errors
+        );
+        ensure!(
+            after.first_page_number.is_none_or(|n| n <= u32::from(u16::MAX)),
+            "起始页码超出 BIFF8 范围"
+        );
+        for m in [after.margins[4], after.margins[5]] {
+            ensure!(
+                m.is_finite() && (0.0..=50.0).contains(&f64::from(m)),
+                "页眉/页脚边距值 {m} 超出 BIFF8 有效范围 0..=50 英寸"
+            );
+        }
+        patch.setup = Some(SetupRecordPatch {
+            paper: after.paper,
+            scale: after.scale,
+            landscape: after.landscape,
+            fit_width: after.fit_width,
+            fit_height: after.fit_height,
+            page_order_over_then_down: after.page_order_over_then_down,
+            first_page_number: after.first_page_number,
+            black_and_white: after.black_and_white,
+            draft: after.draft,
+            print_comments: after.print_comments,
+            print_errors: after.print_errors,
+            header_margin: hdr_margin_changed.then_some(after.margins[4]),
+            fallback_header_margin: after.margins[4],
+            footer_margin: ftr_margin_changed.then_some(after.margins[5]),
+            fallback_footer_margin: after.margins[5],
+            drop_pls: pls_sensitive_changed,
+        });
+    }
+
+    Ok((!patch.is_empty()).then_some(patch))
+}
+
 fn diff_sheet_incremental_with_equiv(
     base_wb: &Workbook,
     wb: &Workbook,
@@ -1115,11 +1328,19 @@ fn diff_sheet_incremental_with_equiv(
 ) -> Result<SheetIncrementalDiff> {
     ensure!(
         same_biff8_unchanged_metadata(base_wb, wb, before, after),
-        "原包写回只接受常量、公式、样式、行列版式、合并区、冻结/缩放与原批注文本更改，工作表「{}」包含未支持的元数据更改",
+        "原包写回只接受常量、公式、样式、行列版式、合并区、冻结/缩放、页面设置与原批注文本更改，工作表「{}」包含未支持的元数据更改",
         after.name
     );
 
     let mut diff = SheetIncrementalDiff::default();
+
+    // 0. Worksheet-level PageSetup edits (SETUP / MARGINS / WSBOOL / HCENTER / VCENTER / HEADER / FOOTER / BREAKS / PRINTHEADERS / PRINTGRIDLINES).
+    diff.page = diff_biff8_page_setup(
+        &before.page,
+        &after.page,
+        after.outline_summary_below,
+        after.outline_summary_right,
+    )?;
 
     // 1. Existing Note text edits only (fail closed on add / delete / move / author change).
     if before.notes != after.notes {
@@ -2433,7 +2654,7 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
         if a.filter != b.filter {
             drifted.push("filter");
         }
-        if a.page != b.page {
+        if !same_biff8_page_setup(&a.page, &b.page) {
             drifted.push("page");
         }
         if a.freeze != b.freeze {
@@ -2784,6 +3005,11 @@ fn verify_one_sheet_roundtrip(
         s_rt.zoom_scale
     );
     ensure!(
+        same_biff8_page_setup(&s_wb.page, &s_rt.page),
+        "复开后工作表「{}」页面设置不一致",
+        s_wb.name
+    );
+    ensure!(
         s_wb.notes == s_rt.notes,
         "复开后工作表「{}」批注内容不一致",
         s_wb.name
@@ -2984,6 +3210,7 @@ fn build_phase2(
             merges: diff.merges.clone(),
             freeze: diff.freeze,
             zoom_scale: diff.zoom_scale,
+            page: diff.page.clone(),
             note_texts: diff.note_texts.clone(),
             default_cell_xf: style_appender.default_cell_xf(),
             ..Default::default()
