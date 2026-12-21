@@ -2203,12 +2203,16 @@ fn ensure_parts_inner(
                 let mut result = xml.to_owned();
                 let mut used_rids: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
+                let mut book_rel_type: Option<String> = None;
                 for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
                     let id = node.attribute("Id");
                     if let Some(id_val) = id {
                         used_rids.insert(id_val.to_owned());
                     }
                     let target = if id.is_some() && id == book_rid.as_deref() {
+                        if let Some(ty) = node.attribute("Type") {
+                            book_rel_type = Some(ty.to_owned());
+                        }
                         Some(normalize_ooxml_file_target(&link.target))
                     } else if id.is_some() && id == abs_rid.as_deref() {
                         link.abs.as_deref().map(normalize_ooxml_file_target)
@@ -2226,9 +2230,17 @@ fn ensure_parts_inner(
                         .map(|n| format!("rId{n}"))
                         .find(|cand| !used_rids.contains(cand))
                         .unwrap();
+                    let rel_type = book_rel_type.as_deref().unwrap_or_else(|| {
+                        if part_xml.contains("http://purl.oclc.org/ooxml/spreadsheetml/main") {
+                            "http://purl.oclc.org/ooxml/officeDocument/relationships/externalLinkPath"
+                        } else {
+                            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath"
+                        }
+                    });
                     let abs_target = sanitize_new_ooxml_file_target(abs_raw);
                     let add = format!(
-                        "<Relationship Id=\"{new_rid}\" Type=\"http://schemas.microsoft.com/office/2020/06/relationships/xlExternalLinkPath/xlPathMissing\" Target=\"{}\" TargetMode=\"External\"/>",
+                        "<Relationship Id=\"{new_rid}\" Type=\"{}\" Target=\"{}\" TargetMode=\"External\"/>",
+                        xml_escape(rel_type),
                         xml_escape(&abs_target)
                     );
                     package::append_package_child(&mut result, "Relationship", &add)?;
@@ -2311,13 +2323,17 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
         .map(|s| format!("<sheetName val=\"{}\"/>", xml_escape(s)))
         .collect();
     let dnames = defined_names_xml(link);
-    let abs_block = if link.abs.as_deref().is_some_and(|a| !a.trim().is_empty()) {
-        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:xxl21=\"http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021\" Requires=\"xxl21\"><xxl21:absoluteUrl r:id=\"rId2\"/></mc:Choice></mc:AlternateContent>"
+    let has_abs = link.abs.as_deref().is_some_and(|a| !a.trim().is_empty());
+    let (ns_extra, alt_urls) = if has_abs {
+        (
+            " xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"xxl21\" xmlns:xxl21=\"http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021\"",
+            "<xxl21:alternateUrls><xxl21:absoluteUrl r:id=\"rId2\"/></xxl21:alternateUrls>",
+        )
     } else {
-        ""
+        ("", "")
     };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{abs_block}<externalBook r:id=\"rId1\"><sheetNames>{names}</sheetNames>{dnames}{}</externalBook></externalLink>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{ns_extra}><externalBook r:id=\"rId1\">{alt_urls}<sheetNames>{names}</sheetNames>{dnames}{}</externalBook></externalLink>",
         sheet_data_xml_filtered(link, filter)
     )
 }
@@ -2327,7 +2343,7 @@ fn link_rels_xml(link: &ExternalBook) -> String {
     let abs_rel = if let Some(abs) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let abs_target = sanitize_new_ooxml_file_target(abs);
         format!(
-            "<Relationship Id=\"rId2\" Type=\"http://schemas.microsoft.com/office/2020/06/relationships/xlExternalLinkPath/xlPathMissing\" Target=\"{}\" TargetMode=\"External\"/>",
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>",
             xml_escape(&abs_target)
         )
     } else {
@@ -4397,11 +4413,19 @@ pub fn rebase_links_between_paths(
             .and_then(|a| target_to_path(a, None))
             .map(|p| normalize_path_lexical_core(&strip_verbatim_path_buf(&p)));
 
+        let abs_is_non_file_uri = link
+            .abs
+            .as_deref()
+            .map(str::trim)
+            .and_then(uri_scheme)
+            .is_some_and(|scheme| !scheme.eq_ignore_ascii_case("file"));
+
         let resolved = if let Some(rel_p) = rel_from_old.as_ref().filter(|p| p.exists()) {
-            let sync_abs = link.abs.is_none()
-                || abs_from_link
-                    .as_ref()
-                    .is_none_or(|a| !paths_equal_platform(a, rel_p) && !a.exists());
+            let sync_abs = !abs_is_non_file_uri
+                && (link.abs.is_none()
+                    || abs_from_link
+                        .as_ref()
+                        .is_none_or(|a| !paths_equal_platform(a, rel_p) && !a.exists()));
             if sync_abs {
                 link.abs = Some(path_to_file_url(rel_p));
                 changed = true;
@@ -7009,6 +7033,76 @@ mod tests {
             reopened_v2.links[0].abs.as_deref(),
             Some(path_to_file_url(&real_src).as_str())
         );
+        // Verify generated OOXML schema matches [MS-XLSX] 2.4.98:
+        // <xxl21:alternateUrls><xxl21:absoluteUrl r:id="..."/></xxl21:alternateUrls> is the first
+        // child INSIDE <externalBook>, with xmlns:mc / xmlns:xxl21 / mc:Ignorable on <externalLink>,
+        // and standard externalLinkPath relationship type in .rels.
+        let ext_xml = String::from_utf8(
+            crate::xlsx::read_part(&moved_v2, "xl/externalLinks/externalLink1.xml").unwrap(),
+        )
+        .unwrap();
+        let ext_doc = roxmltree::Document::parse(&ext_xml).unwrap();
+        let ext_root = ext_doc.root_element();
+        assert_eq!(
+            ext_root.attribute(("http://schemas.openxmlformats.org/markup-compatibility/2006", "Ignorable")),
+            Some("xxl21"),
+            "externalLink must declare mc:Ignorable=\"xxl21\": {ext_xml}"
+        );
+        let ext_book = ext_root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "externalBook")
+            .expect("externalBook child");
+        let first_book_child = ext_book
+            .children()
+            .find(|n| n.is_element())
+            .expect("first child of externalBook");
+        assert_eq!(first_book_child.tag_name().name(), "alternateUrls");
+        assert_eq!(
+            first_book_child.tag_name().namespace(),
+            Some("http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021")
+        );
+        let abs_el = first_book_child
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "absoluteUrl")
+            .expect("xxl21:absoluteUrl inside xxl21:alternateUrls");
+        let abs_rid = abs_el
+            .attribute((
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                "id",
+            ))
+            .expect("r:id on xxl21:absoluteUrl");
+        let ext_rels = String::from_utf8(
+            crate::xlsx::read_part(&moved_v2, "xl/externalLinks/_rels/externalLink1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        let rels_doc = roxmltree::Document::parse(&ext_rels).unwrap();
+        let abs_rel_node = rels_doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.attribute("Id") == Some(abs_rid))
+            .expect("abs relationship in .rels");
+        assert_eq!(
+            abs_rel_node.attribute("Type"),
+            Some("http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath"),
+            "abs relationship must use standard externalLinkPath type: {ext_rels}"
+        );
+        assert_eq!(abs_rel_node.attribute("TargetMode"), Some("External"));
+
+        // Also verify inject_absolute_url merges existing mc:Ignorable and handles self-closing externalBook & Strict OOXML.
+        let with_x14 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x14" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><externalBook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/></externalLink>"#;
+        let merged_xml = package::inject_absolute_url(with_x14, "rId2").unwrap();
+        let merged_doc = roxmltree::Document::parse(&merged_xml).unwrap();
+        assert_eq!(
+            merged_doc.root_element().attribute((
+                "http://schemas.openxmlformats.org/markup-compatibility/2006",
+                "Ignorable"
+            )),
+            Some("x14 xxl21"),
+            "must append xxl21 to existing mc:Ignorable without duplicating attributes: {merged_xml}"
+        );
+        assert!(merged_xml.contains("<xxl21:alternateUrls><xxl21:absoluteUrl r:id=\"rId2\"/></xxl21:alternateUrls></externalBook>"));
+
         let rep = refresh(&mut reopened_v2);
         assert_eq!(rep.ok, 1, "{:?}", rep.failed);
         assert_eq!(
@@ -7027,7 +7121,92 @@ mod tests {
             Some(path_to_file_url(&real_src).as_str())
         );
 
-        // 4. Cross-drive Save As falls back to absolute file:/// IRI and backfills abs.
+        // 4. Preserve non-file: cloud abs URLs (SharePoint/HTTPS) even when local relative target exists.
+        let mut cloud_links = vec![ExternalBook {
+            index: 1,
+            target: "价格表%20[终稿].xlsx".into(),
+            abs: Some("https://contoso.sharepoint.com/sites/fin/price.xlsx".into()),
+            ..Default::default()
+        }];
+        assert!(rebase_links_between_paths(&mut cloud_links, &main_v1, &moved_v2));
+        assert_eq!(cloud_links[0].target, "../v1/价格表%20[终稿].xlsx");
+        assert_eq!(
+            cloud_links[0].abs.as_deref(),
+            Some("https://contoso.sharepoint.com/sites/fin/price.xlsx"),
+            "cloud https:// abs URL must not be overwritten with local file:///"
+        );
+
+        // 5. Unsigned copy of a signed workbook (`save_unsigned_working_copy`, where `copy.path`
+        //    lives in an isolated temp dir) must never double-rebase or leak `%TEMP%` paths on
+        //    either same-directory or different-directory Save As.
+        let signed_v1 = v1.join("signed_book.xlsx");
+        let mut signed_seed = Workbook::new_blank();
+        signed_seed.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("=[1]Sheet1!A1+[2]Sheet1!A1".into()),
+            },
+        );
+        signed_seed.links = vec![
+            ExternalBook {
+                index: 1,
+                target: "价格表%20[终稿].xlsx".into(),
+                abs: None,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            },
+            ExternalBook {
+                index: 2,
+                target: "offline_missing.xlsx".into(),
+                abs: None,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            },
+        ];
+        crate::xlsx::save_atomic(&signed_v1, &signed_seed).unwrap();
+        // Mirror `document_sign::with_unsigned_snapshot`: working copy sits in a separate temp dir.
+        let isolated_tmp = tempfile::tempdir().unwrap();
+        let clean_in_tmp = isolated_tmp.path().join("unsigned.xlsx");
+        std::fs::copy(&signed_v1, &clean_in_tmp).unwrap();
+        let make_unsigned_copy = || -> Workbook {
+            let mut copy = crate::xlsx::load(&signed_v1).unwrap();
+            copy.path = Some(clean_in_tmp.clone());
+            copy.document_signature_source = None;
+            copy.base_package = None;
+            copy
+        };
+
+        // 5a. Same-directory unsigned copy keeps relative targets untouched and abs = None (no %TEMP% leak).
+        let unsigned_same = v1.join("unsigned_same.xlsx");
+        let target_same = crate::xlsx::SaveTarget::capture(&unsigned_same).unwrap();
+        crate::xlsx::save_unsigned_working_copy(Some(&signed_v1), &target_same, make_unsigned_copy())
+            .unwrap();
+        let reopened_unsigned_same = crate::xlsx::load(&unsigned_same).unwrap();
+        assert_eq!(reopened_unsigned_same.links[0].target, "价格表%20[终稿].xlsx");
+        assert_eq!(reopened_unsigned_same.links[0].abs, None);
+        assert_eq!(reopened_unsigned_same.links[1].target, "offline_missing.xlsx");
+        assert_eq!(reopened_unsigned_same.links[1].abs, None);
+
+        // 5b. Different-directory unsigned copy rebases ONCE from v1 -> v2 (no %TEMP% leak, no double-rebase).
+        let unsigned_moved = v2.join("unsigned_moved.xlsx");
+        let target_moved = crate::xlsx::SaveTarget::capture(&unsigned_moved).unwrap();
+        crate::xlsx::save_unsigned_working_copy(Some(&signed_v1), &target_moved, make_unsigned_copy())
+            .unwrap();
+        let reopened_unsigned_moved = crate::xlsx::load(&unsigned_moved).unwrap();
+        assert_eq!(reopened_unsigned_moved.links[0].target, "../v1/价格表%20[终稿].xlsx");
+        assert_eq!(
+            reopened_unsigned_moved.links[0].abs.as_deref(),
+            Some(path_to_file_url(&real_src).as_str())
+        );
+        assert_eq!(reopened_unsigned_moved.links[1].target, "../v1/offline_missing.xlsx");
+        assert_eq!(
+            reopened_unsigned_moved.links[1].abs.as_deref(),
+            Some(path_to_file_url(&v1.join("offline_missing.xlsx")).as_str())
+        );
+
+        // 6. Cross-drive Save As falls back to absolute file:/// IRI and backfills abs.
         #[cfg(windows)]
         {
             let mut cross = vec![ExternalBook {
