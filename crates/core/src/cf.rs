@@ -82,11 +82,20 @@ pub enum CfvoKind {
 }
 
 /// 一个阈值：类型 + 数值（公式型把原文放在 formula）
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cfvo {
     pub kind: CfvoKind,
     pub val: f64,
     pub formula: String,
+}
+
+impl PartialEq for Cfvo {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { kind, val, formula } = self;
+        *kind == other.kind
+            && (*val == other.val || (val.is_nan() && other.val.is_nan()))
+            && *formula == other.formula
+    }
 }
 
 impl Default for Cfvo {

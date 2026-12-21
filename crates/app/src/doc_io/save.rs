@@ -1166,6 +1166,136 @@ fn biff8_report_notice(wb: &Workbook, uid: u64) -> Option<NoticeBanner> {
     })
 }
 
+fn describe_remaining_dirty_flags(wb: &Workbook) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if wb.names_dirty {
+        parts.push("names".into());
+    }
+    if wb.protection_dirty {
+        parts.push("protection".into());
+    }
+    if !wb.pivots_removed_parts.is_empty() {
+        parts.push("pivots_removed".into());
+    }
+    if wb.pivots.iter().any(|p| p.modified || p.needs_rebuild(wb)) {
+        parts.push("pivots".into());
+    }
+    let mut dirty_sheets = 0usize;
+    for sh in &wb.sheets {
+        let mut flags: Vec<&'static str> = Vec::new();
+        if sh.edited {
+            flags.push("edited");
+        }
+        if !sh.cleared.is_empty() {
+            flags.push("cleared");
+        }
+        if sh.styles_dirty
+            || sh.row_styles_dirty
+            || sh.col_styles_dirty
+            || !sh.style_edits.is_empty()
+        {
+            flags.push("styles");
+        }
+        if sh.charts_dirty {
+            flags.push("charts");
+        }
+        if sh.pictures_dirty {
+            flags.push("pictures");
+        }
+        if sh.textboxes_dirty {
+            flags.push("textboxes");
+        }
+        if sh.page_dirty {
+            flags.push("page");
+        }
+        if sh.cf_dirty {
+            flags.push("cf");
+        }
+        if sh.dv_dirty {
+            flags.push("dv");
+        }
+        if sh.layout_dirty {
+            flags.push("layout");
+        }
+        if sh.filter_dirty || sh.tables_dirty {
+            flags.push("filter/tables");
+        }
+        if sh.merges_dirty
+            || sh.notes_dirty
+            || sh.threads_dirty
+            || sh.freeze_dirty
+            || sh.hyperlinks_dirty
+            || sh.rich_dirty
+            || sh.sparklines_dirty
+            || sh.protect_dirty
+            || sh.protected_ranges_dirty
+            || sh.view_dirty
+            || sh.tab_color_dirty
+            || sh.outline_pr_dirty
+            || sh.scenarios_dirty
+            || sh.ignored_errors_dirty
+            || sh.hidden_dirty
+            || sh.foreign_anchors_dirty
+        {
+            flags.push("meta");
+        }
+        if !flags.is_empty() {
+            dirty_sheets += 1;
+            if dirty_sheets <= 4 {
+                parts.push(format!("{}[{}]", sh.name, flags.join(",")));
+            }
+        }
+    }
+    if dirty_sheets > 4 {
+        parts.push(format!("等共 {dirty_sheets} 张工作表"));
+    }
+    if parts.is_empty() {
+        "文件已写入磁盘，但保存回执未能消除未保存标记，已停止自动重试。可点击「另存为」保留副本，或「重试」/「不保存」关闭。".into()
+    } else {
+        format!(
+            "文件已写入磁盘，但保存回执未能消除未保存标记（残留：{}），已停止自动重试。可点击「另存为」保留副本，或「重试」/「不保存」关闭。",
+            parts.join("；")
+        )
+    }
+}
+
+/// Circuit breaker for close-time saves that succeed on disk yet fail to clear `wb.dirty` after
+/// receipt adoption with no concurrent user edit. Returns a user-facing diagnostic when tripped.
+fn check_close_save_convergence(
+    wb: &Workbook,
+    tasks: &mut DocumentTasks,
+    doc_gen_before_poll: u64,
+    is_closing: bool,
+    receipt_check: Option<crate::document_tasks::SaveReceiptCheck>,
+) -> Option<String> {
+    if !wb.dirty {
+        tasks.close_save_stall_count = 0;
+        return None;
+    }
+    let Some(check) = receipt_check else {
+        tasks.close_save_stall_count = 0;
+        return None;
+    };
+    if check.dirty_before_adopt || !is_closing {
+        tasks.close_save_stall_count = 0;
+        return None;
+    }
+    // Zero edits and zero background recalculation adoptions occurred while this save ran,
+    // yet receipt adoption still marked `wb.dirty = true`: deterministic non-convergence -> trip immediately.
+    let gen_unchanged = check.bg_adopted_gen_bumps == 0
+        && check
+            .save_start_gen
+            .is_some_and(|start| start == doc_gen_before_poll);
+    tasks.close_save_stall_count = tasks.close_save_stall_count.saturating_add(1);
+    let stall_limit = if gen_unchanged { 1 } else { 2 };
+    if tasks.close_save_stall_count >= stall_limit {
+        tasks.close_save_stall_count = 0;
+        Some(describe_remaining_dirty_flags(wb))
+    } else {
+        None
+    }
+}
+
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
@@ -1181,6 +1311,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut active_cancel_stale_bg = false;
     let mut active_recalc_prev_gen: Option<u64> = None;
     let mut clear_load_incomplete = false;
+    let mut clear_save_converge_err = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
@@ -1216,12 +1347,14 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         }
         let prev_path_for_backup = c.wb.path.clone();
         let uid_for_backup = *c.doc_uid;
+        let active_doc_gen_before_poll = *c.doc_gen;
         let previous = saved_host.and_then(|_| c.wb.package_digest_for_current_path());
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
             match result {
                 Ok((path, applied)) => {
+                    let receipt_check = c.tasks.take_last_save_receipt_check();
                     backup_saved.push((uid_for_backup, prev_path_for_backup, path.clone()));
                     let partial = !applied
                         && c.tasks.last_save_adoption == SaveCalcAdoption::PartialAdopted;
@@ -1280,11 +1413,32 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             );
                         }
                     }
+                    let active_closing = c.workspace.save_all_before_exit
+                        || c.workspace.pending_tab_closes.contains(c.doc_uid);
+                    let convergence_err = check_close_save_convergence(
+                        c.wb,
+                        c.tasks,
+                        active_doc_gen_before_poll,
+                        active_closing,
+                        receipt_check,
+                    );
                     if !c.wb.dirty {
                         recovery::retire(a.recovery_worker, *c.doc_uid);
                         a.recovery_inflight_gen.remove(c.doc_uid);
                         a.recovery_saved_gen.remove(c.doc_uid);
                         c.workspace.close_confirmed_uids.remove(c.doc_uid);
+                        clear_save_converge_err = true;
+                    } else if let Some(ref detail) = convergence_err {
+                        c.workspace.close_confirmed_uids.remove(c.doc_uid);
+                        close_failure = Some((*c.doc_uid, detail.clone()));
+                        notices_to_set.push(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "保存后状态未收敛，已停止自动重试".into(),
+                            detail: detail.clone(),
+                            actions: save_failure_actions(false),
+                            tag: Some("save_converge_err"),
+                            target_doc_uid: Some(*c.doc_uid),
+                        });
                     }
                     let my_pk = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
                     let (audit_note, xls_dropped_audit) = H::on_audit_save_completed(
@@ -1315,7 +1469,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         notices_to_set.push(notice);
                     }
                     if !quiet {
-                        *c.status = if let Some(note) = audit_note {
+                        *c.status = if let Some(detail) = convergence_err {
+                            detail
+                        } else if let Some(note) = audit_note {
                             note
                         } else if c.wb.dirty {
                             "仍有新改动待保存".into()
@@ -1391,10 +1547,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             }
             let parked_prev_path = doc.core.wb.path.clone();
             let parked_uid = doc.core.doc_uid;
+            let parked_doc_gen_before_poll = doc.core.doc_gen;
             let previous = saved_host.and_then(|_| doc.core.wb.package_digest_for_current_path());
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 match result {
                     Ok((path, applied)) => {
+                        let receipt_check = doc.core.tasks.take_last_save_receipt_check();
                         backup_saved.push((parked_uid, parked_prev_path, path.clone()));
                         if new_path {
                             if let Some(source) = previous_host_path.as_deref() {
@@ -1461,11 +1619,42 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 );
                             }
                         }
+                        let parked_closing = c.workspace.save_all_before_exit
+                            || c.workspace.pending_tab_closes.contains(&doc.core.doc_uid);
+                        let parked_convergence_err = check_close_save_convergence(
+                            &doc.core.wb,
+                            &mut doc.core.tasks,
+                            parked_doc_gen_before_poll,
+                            parked_closing,
+                            receipt_check,
+                        );
                         if !doc.core.wb.dirty {
                             recovery::retire(a.recovery_worker, doc.core.doc_uid);
                             a.recovery_inflight_gen.remove(&doc.core.doc_uid);
                             a.recovery_saved_gen.remove(&doc.core.doc_uid);
                             c.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
+                            if doc
+                                .state
+                                .load
+                                .notice
+                                .as_ref()
+                                .is_some_and(|n| n.tag == Some("save_converge_err"))
+                            {
+                                doc.state.load.notice = None;
+                            }
+                        } else if let Some(ref detail) = parked_convergence_err {
+                            c.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
+                            close_failure.get_or_insert((doc.core.doc_uid, detail.clone()));
+                            let banner = NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: format!("{} 保存后状态未收敛，已停止自动重试", doc.title),
+                                detail: detail.clone(),
+                                actions: save_failure_actions(false),
+                                tag: Some("save_converge_err"),
+                                target_doc_uid: Some(doc.core.doc_uid),
+                            };
+                            doc.state.load.notice = Some(banner.clone());
+                            notices_to_set.push(banner);
                         }
                         let my_pk = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
                         let (_note, xls_dropped_audit) = H::on_audit_save_completed(
@@ -1553,6 +1742,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     }
     if clear_load_incomplete {
         host.clear_notice_tag("load_incomplete");
+    }
+    if clear_save_converge_err {
+        host.clear_notice_tag("save_converge_err");
     }
     for notice in notices_to_set {
         host.set_notice(notice);

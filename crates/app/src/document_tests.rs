@@ -7755,3 +7755,269 @@ fn parked_calculation_survives_unrelated_switch_but_not_replacement() {
     drain(&mut app);
     assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(42.0));
 }
+
+#[test]
+fn close_tab_and_window_with_nan_chart_converge_in_single_save() {
+    let env = crate::test_env::TestEnv::new("close-nan-chart-single-save");
+    let path = env.path("nan-chart.xlsx");
+
+    // Seed an OOXML workbook containing text + blank + numeric columns (causes f64::NAN in Series.vals).
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].name = "检查点".into();
+    for (col, hdr) in ["序号", "检查说明", "数值A", "数值B", "判定"].iter().enumerate() {
+        seed.sheets[0].set(0, col as u32, Cell { value: Value::Text((*hdr).into()), formula: None });
+    }
+    for row in 1..=6u32 {
+        seed.sheets[0].set(row, 0, Cell { value: Value::Number(f64::from(row)), formula: None });
+        seed.sheets[0].set(row, 1, Cell { value: Value::Text(format!("条目{row}").into()), formula: None });
+        seed.sheets[0].set(row, 2, Cell { value: Value::Number(f64::from(row) * 12.0), formula: None });
+        if row % 2 == 0 {
+            seed.sheets[0].set(row, 3, Cell { value: Value::Number(f64::from(row) * 3.5), formula: None });
+        }
+        seed.sheets[0].set(row, 4, Cell { value: Value::Text("通过".into()), formula: None });
+    }
+    sheetcore::xlsx::save_atomic(&path, &seed).unwrap();
+
+    // Case A: Tab close with a newly inserted NaN-bearing Combo chart converges in exactly 1 save.
+    let mut app_tab = app();
+    app_tab.app.autosave = false;
+    app_tab.wb = sheetcore::xlsx::load(&path).unwrap();
+    app_tab.workspace.has_open_workbook = true;
+    let mut chart_a = sheetcore::chart_write::chart_from_selection(
+        &app_tab.wb.sheets[0],
+        &app_tab.wb.sheets[0].name,
+        (0, 0, 6, 4),
+        "双轴组合图A",
+        sheetcore::charts::ChartKind::Combo,
+    );
+    sheetcore::charts::refresh_chart_from_sheets(
+        &mut chart_a,
+        &app_tab.wb.sheets,
+        0,
+        Some(&app_tab.wb.styles),
+        app_tab.wb.date_system,
+    );
+    assert!(
+        chart_a.series.iter().any(|s| s.vals.iter().any(|v| v.is_nan())),
+        "chart created from mixed text/blank range must contain f64::NAN slots"
+    );
+    app_tab.wb.sheets[0].charts.push(chart_a);
+    app_tab.wb.sheets[0].charts_dirty = true;
+    app_tab.wb.dirty = true;
+
+    app_tab.request_close_tab(0);
+    assert_eq!(app_tab.workspace.tab_close_confirm, Some(app_tab.doc_uid));
+    let ctx = egui::Context::default();
+    let enter = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(enter, |ctx| app_tab.tab_close_confirm_dialog(ctx));
+    assert!(app_tab.has_pending_save(), "confirming Save should start background save");
+
+    let mut save_starts = usize::from(app_tab.tasks.saving.is_some());
+    let mut was_saving = app_tab.tasks.saving.is_some();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app_tab.workspace.has_open_workbook && Instant::now() < deadline {
+        app_tab.poll_save();
+        app_tab.advance_save_and_exit(&ctx);
+        let now_saving = app_tab.tasks.saving.is_some();
+        if now_saving && !was_saving {
+            save_starts += 1;
+        }
+        was_saving = now_saving;
+        assert!(save_starts <= 2, "tab close must not enter an infinite save loop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app_tab.workspace.has_open_workbook, "tab must close cleanly after saving NaN chart");
+    assert_eq!(save_starts, 1, "NaN chart tab close must converge in exactly 1 save");
+    assert!(app_tab.workspace.close_save_error.is_none());
+    let reloaded_a = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reloaded_a.sheets[0].charts.len(), 1);
+
+    // Case B: Window close with a second NaN-bearing chart converges in 1 save and emits ViewportCommand::Close.
+    let mut app_win = app();
+    app_win.app.autosave = false;
+    app_win.wb = reloaded_a;
+    app_win.workspace.has_open_workbook = true;
+    let mut chart_b = sheetcore::chart_write::chart_from_selection(
+        &app_win.wb.sheets[0],
+        &app_win.wb.sheets[0].name,
+        (0, 0, 6, 4),
+        "双轴组合图B",
+        sheetcore::charts::ChartKind::Combo,
+    );
+    sheetcore::charts::refresh_chart_from_sheets(
+        &mut chart_b,
+        &app_win.wb.sheets,
+        0,
+        Some(&app_win.wb.styles),
+        app_win.wb.date_system,
+    );
+    app_win.wb.sheets[0].charts.push(chart_b);
+    app_win.wb.sheets[0].charts_dirty = true;
+    app_win.wb.dirty = true;
+
+    let mut close_raw = egui::RawInput::default();
+    close_raw
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let _ = ctx.run(close_raw, |ctx| {
+        app_win.commit_edit_before_close(ctx);
+        app_win.advance_save_and_exit(ctx);
+    });
+    assert_eq!(app_win.workspace.tab_close_confirm, Some(app_win.doc_uid));
+    let enter_win = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(enter_win, |ctx| app_win.tab_close_confirm_dialog(ctx));
+    assert!(app_win.has_pending_save());
+
+    let mut win_save_starts = usize::from(app_win.tasks.saving.is_some());
+    let mut win_was_saving = app_win.tasks.saving.is_some();
+    let mut closed = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !closed && Instant::now() < deadline {
+        app_win.poll_save();
+        let frame = ctx.run(Default::default(), |ctx| app_win.advance_save_and_exit(ctx));
+        closed = frame.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close);
+        let now_saving = app_win.tasks.saving.is_some();
+        if now_saving && !win_was_saving {
+            win_save_starts += 1;
+        }
+        win_was_saving = now_saving;
+        assert!(win_save_starts <= 2, "window close must not enter an infinite save loop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(closed, "window close must emit ViewportCommand::Close after saving NaN chart");
+    assert_eq!(win_save_starts, 1, "NaN chart window close must converge in exactly 1 save");
+    assert!(!app_win.wb.dirty);
+    assert!(!app_win.wb.sheets[0].charts_dirty);
+    assert!(app_win.workspace.close_save_error.is_none());
+    let reloaded_b = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reloaded_b.sheets[0].charts.len(), 2);
+}
+
+#[test]
+fn close_save_non_convergence_circuit_breaker_halts_active_and_parked_loops() {
+    let env = crate::test_env::TestEnv::new("close-save-circuit-breaker");
+    let ctx = egui::Context::default();
+
+    // Case A: Active tab close with zero edits and unchanged doc_gen -> trips immediately on 1st save.
+    let path_a = env.path("active-stall.xlsx");
+    let mut app_a = app();
+    app_a.app.autosave = false;
+    app_a.wb = book(10.0);
+    app_a.wb.path = Some(path_a.clone());
+    app_a.workspace.has_open_workbook = true;
+    let stale_receipt_a = sheetcore::xlsx::save_atomic_with_receipt(&path_a, &app_a.wb).unwrap();
+    let uid_a = app_a.doc_uid;
+    assert!(!app_a.pivot_auto_refresh_blocked());
+    // Inject live chart mismatch against `stale_receipt_a`, while simulating clean in-flight save.
+    app_a.wb.sheets[0].charts.push(sheetcore::charts::Chart::default());
+    app_a.wb.sheets[0].charts_dirty = true;
+    let tx_a = delayed_save(&mut app_a, path_a.to_str().unwrap());
+    app_a.tasks.set_save_start_generation_for_test(Some(app_a.doc_gen));
+    app_a.request_close_tab(0);
+    assert!(app_a.workspace.pending_tab_closes.contains(&uid_a));
+    assert!(app_a.pivot_auto_refresh_blocked(), "closing tab must block automatic pivot refresh");
+
+    tx_a.send(Ok((stale_receipt_a, None, Duration::ZERO))).unwrap();
+    app_a.poll_save();
+    app_a.advance_save_and_exit(&ctx);
+
+    assert_eq!(app_a.workspace.tab_close_confirm, Some(uid_a), "circuit breaker must pause close on 1st stall");
+    let err_a = app_a.workspace.close_save_error.as_deref().unwrap_or("");
+    assert!(err_a.contains("未能消除未保存标记") && err_a.contains("charts"), "unexpected diagnostic: {err_a}");
+    assert!(app_a.workspace.pending_tab_closes.is_empty());
+    assert!(!app_a.has_pending_save(), "must not start a 2nd save after tripping circuit breaker");
+    assert!(
+        app_a.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("save_converge_err")),
+        "must surface save_converge_err notice banner"
+    );
+
+    // Case B: Window close where doc_gen advanced during 1st save (simulating clean bg_recalc adoption)
+    // allows 1 legitimate retry, then trips on the 2nd non-converging save.
+    let path_b = env.path("win-stall.xlsx");
+    let mut app_b = app();
+    app_b.app.autosave = false;
+    app_b.wb = book(10.0);
+    app_b.wb.path = Some(path_b.clone());
+    app_b.workspace.has_open_workbook = true;
+    let stale_receipt_b1 = sheetcore::xlsx::save_atomic_with_receipt(&path_b, &app_b.wb).unwrap();
+    let stale_receipt_b2 = sheetcore::xlsx::save_atomic_with_receipt(&path_b, &app_b.wb).unwrap();
+    let uid_b = app_b.doc_uid;
+    app_b.wb.sheets[0].charts.push(sheetcore::charts::Chart::default());
+    app_b.wb.sheets[0].charts_dirty = true;
+    app_b.workspace.save_all_before_exit = true;
+    assert!(app_b.pivot_auto_refresh_blocked(), "exiting window must block automatic pivot refresh");
+
+    let tx_b1 = delayed_save(&mut app_b, path_b.to_str().unwrap());
+    app_b.tasks.set_save_start_generation_for_test(Some(app_b.doc_gen));
+    app_b.doc_gen = app_b.doc_gen.wrapping_add(1); // clean gen advance during save 1
+    tx_b1.send(Ok((stale_receipt_b1, None, Duration::ZERO))).unwrap();
+    app_b.poll_save();
+    assert_eq!(app_b.tasks.close_save_stall_count, 1, "1st stall after gen bump allows 1 retry");
+    assert!(app_b.workspace.tab_close_confirm.is_none());
+    assert!(app_b.workspace.save_all_before_exit);
+
+    let tx_b2 = delayed_save(&mut app_b, path_b.to_str().unwrap());
+    app_b.tasks.set_save_start_generation_for_test(Some(app_b.doc_gen));
+    app_b.doc_gen = app_b.doc_gen.wrapping_add(1); // even with another clean gen bump, 2nd stall trips
+    tx_b2.send(Ok((stale_receipt_b2, None, Duration::ZERO))).unwrap();
+    app_b.poll_save();
+    app_b.advance_save_and_exit(&ctx);
+    assert_eq!(app_b.workspace.tab_close_confirm, Some(uid_b), "2nd consecutive stall must trip circuit breaker");
+    assert!(!app_b.workspace.save_all_before_exit);
+    assert!(!app_b.has_pending_save());
+    assert_eq!(app_b.tasks.close_save_stall_count, 0);
+
+    // Case C: Parked tab non-convergence during window close pauses close on the parked tab.
+    let path_c = env.path("parked-stall.xlsx");
+    let mut app_c = app();
+    app_c.app.autosave = false;
+    app_c.wb = book(10.0);
+    app_c.wb.path = Some(path_c.clone());
+    app_c.workspace.has_open_workbook = true;
+    let stale_receipt_c = sheetcore::xlsx::save_atomic_with_receipt(&path_c, &app_c.wb).unwrap();
+    let parked_uid = app_c.doc_uid;
+    app_c.wb.sheets[0].charts.push(sheetcore::charts::Chart::default());
+    app_c.wb.sheets[0].charts_dirty = true;
+    let tx_parked = delayed_save(&mut app_c, path_c.to_str().unwrap());
+    app_c.tasks.set_save_start_generation_for_test(Some(app_c.doc_gen));
+    // Park tab 0 by opening a clean tab 1.
+    app_c.open_in_new_tab(PathBuf::new());
+    assert_ne!(app_c.doc_uid, parked_uid);
+    app_c.workspace.save_all_before_exit = true;
+
+    tx_parked.send(Ok((stale_receipt_c, None, Duration::ZERO))).unwrap();
+    app_c.poll_save();
+    app_c.advance_save_and_exit(&ctx);
+
+    assert_eq!(app_c.workspace.tab_close_confirm, Some(parked_uid), "parked tab stall must pause close on parked uid");
+    assert!(!app_c.workspace.save_all_before_exit);
+    assert!(!app_c.has_pending_save());
+    assert!(
+        app_c.workspace.close_save_error.as_deref().is_some_and(|s| s.contains("未能消除未保存标记") && s.contains("charts")),
+        "parked close_save_error={:?}",
+        app_c.workspace.close_save_error
+    );
+}

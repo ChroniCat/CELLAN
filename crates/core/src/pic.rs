@@ -7,7 +7,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq)]
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+#[derive(Clone, Debug)]
 pub struct Picture {
     /// 落在哪几张格上 (r1, c1, r2, c2)
     pub rect: (u32, u32, u32, u32),
@@ -26,6 +31,29 @@ pub struct Picture {
     pub rot_deg: f32,
     /// 裁剪比例 `[left, top, right, bottom]`（0.0..0.9，对应 OOXML `<a:srcRect l/t/r/b/>`）
     pub crop: [f32; 4],
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            rect,
+            off,
+            part,
+            data,
+            ext,
+            name,
+            rot_deg,
+            crop,
+        } = self;
+        *rect == other.rect
+            && *off == other.off
+            && *part == other.part
+            && *data == other.data
+            && *ext == other.ext
+            && *name == other.name
+            && f32_eq(*rot_deg, other.rot_deg)
+            && crop.iter().zip(other.crop.iter()).all(|(&a, &b)| f32_eq(a, b))
+    }
 }
 
 impl Picture {

@@ -3030,10 +3030,11 @@ impl SheetApp {
         }
     }
 
-    fn pivot_auto_refresh_blocked(&self) -> bool {
+    pub(crate) fn pivot_auto_refresh_blocked(&self) -> bool {
         (self.is_collab_guest() && !self.doc.collab.joined_doc && !self.doc.collab.room_lost)
             || self.net.as_ref().is_some_and(crate::net::Net::pending_structure)
             || self.doc.calc.deps_pending
+            || self.closing_document(self.doc_uid)
     }
 
     fn is_pivot_sync_deferred_guest(&self) -> bool {

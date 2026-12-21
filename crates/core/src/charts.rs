@@ -450,7 +450,31 @@ impl TrendlineKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[inline]
+fn f64_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+#[inline]
+fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f64_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn f64_slice_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| f64_eq(x, y))
+}
+
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Trendline {
     pub kind: TrendlineKind,
     pub name: String,
@@ -460,6 +484,29 @@ pub struct Trendline {
     pub show_r2: bool,
     pub color: Option<[u8; 3]>,
     pub dash: LineDash,
+}
+
+impl PartialEq for Trendline {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            kind,
+            name,
+            forward,
+            backward,
+            show_equation,
+            show_r2,
+            color,
+            dash,
+        } = self;
+        *kind == other.kind
+            && *name == other.name
+            && f64_eq(*forward, other.forward)
+            && f64_eq(*backward, other.backward)
+            && *show_equation == other.show_equation
+            && *show_r2 == other.show_r2
+            && *color == other.color
+            && *dash == other.dash
+    }
 }
 
 impl Default for Trendline {
@@ -477,12 +524,24 @@ impl Default for Trendline {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ErrorBarKind {
     Fixed(f64),
     Percent(f64),
     StdDev(f64),
     StdErr,
+}
+
+impl PartialEq for ErrorBarKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Fixed(a), Self::Fixed(b))
+            | (Self::Percent(a), Self::Percent(b))
+            | (Self::StdDev(a), Self::StdDev(b)) => f64_eq(a, b),
+            (Self::StdErr, Self::StdErr) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Default for ErrorBarKind {
@@ -514,7 +573,7 @@ pub enum RefLineAxis {
     X,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RefLineMode {
     Fixed(f64),
     Mean,
@@ -524,6 +583,25 @@ pub enum RefLineMode {
     Percentile(f64),
     Band { low: f64, high: f64 },
     StdDevBand,
+}
+
+impl PartialEq for RefLineMode {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed(a), Self::Fixed(b)) | (Self::Percentile(a), Self::Percentile(b)) => {
+                f64_eq(*a, *b)
+            }
+            (Self::Band { low: l1, high: h1 }, Self::Band { low: l2, high: h2 }) => {
+                f64_eq(*l1, *l2) && f64_eq(*h1, *h2)
+            }
+            (Self::Mean, Self::Mean)
+            | (Self::Median, Self::Median)
+            | (Self::Min, Self::Min)
+            | (Self::Max, Self::Max)
+            | (Self::StdDevBand, Self::StdDevBand) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Default for RefLineMode {
@@ -568,7 +646,7 @@ impl Default for ReferenceLine {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AxisConfig {
     pub title: String,
     pub min: Option<f64>,
@@ -588,6 +666,41 @@ pub struct AxisConfig {
     pub major_time_unit: String,
     /// `<c:minorTimeUnit val="days|months|years"/>`
     pub minor_time_unit: String,
+}
+
+impl PartialEq for AxisConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            title,
+            min,
+            max,
+            major_unit,
+            log_base,
+            reverse,
+            num_fmt,
+            show_major_grid,
+            show_minor_grid,
+            hidden,
+            is_date_axis,
+            base_time_unit,
+            major_time_unit,
+            minor_time_unit,
+        } = self;
+        *title == other.title
+            && opt_f64_eq(*min, other.min)
+            && opt_f64_eq(*max, other.max)
+            && opt_f64_eq(*major_unit, other.major_unit)
+            && opt_f64_eq(*log_base, other.log_base)
+            && *reverse == other.reverse
+            && *num_fmt == other.num_fmt
+            && *show_major_grid == other.show_major_grid
+            && *show_minor_grid == other.show_minor_grid
+            && *hidden == other.hidden
+            && *is_date_axis == other.is_date_axis
+            && *base_time_unit == other.base_time_unit
+            && *major_time_unit == other.major_time_unit
+            && *minor_time_unit == other.minor_time_unit
+    }
 }
 
 impl Default for AxisConfig {
@@ -635,7 +748,7 @@ fn is_default_font_scale_pct(v: &u16) -> bool {
     *v == 0 || *v == 100
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChartStyleOpts {
     pub theme: ChartThemeId,
     pub rounded_bars: bool,
@@ -663,6 +776,45 @@ pub struct ChartStyleOpts {
     /// 图表整体字号缩放百分比（`0` 或 `100` = 标准 100%，有效范围 75..=150）
     #[serde(default, skip_serializing_if = "is_default_font_scale_pct")]
     pub font_scale_pct: u16,
+}
+
+impl PartialEq for ChartStyleOpts {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            theme,
+            rounded_bars,
+            show_card_shadow,
+            transparent_bg,
+            gap_width,
+            hole_size,
+            first_slice_ang,
+            pie_explosion,
+            plot_vis_only,
+            blank_policy,
+            switch_row_col,
+            bg_color,
+            border_color,
+            no_border,
+            border_width_pt,
+            font_scale_pct,
+        } = self;
+        *theme == other.theme
+            && *rounded_bars == other.rounded_bars
+            && *show_card_shadow == other.show_card_shadow
+            && *transparent_bg == other.transparent_bg
+            && *gap_width == other.gap_width
+            && *hole_size == other.hole_size
+            && *first_slice_ang == other.first_slice_ang
+            && *pie_explosion == other.pie_explosion
+            && *plot_vis_only == other.plot_vis_only
+            && *blank_policy == other.blank_policy
+            && *switch_row_col == other.switch_row_col
+            && *bg_color == other.bg_color
+            && *border_color == other.border_color
+            && *no_border == other.no_border
+            && f32_eq(*border_width_pt, other.border_width_pt)
+            && *font_scale_pct == other.font_scale_pct
+    }
 }
 
 impl Default for ChartStyleOpts {
@@ -764,7 +916,7 @@ impl ChartStyleOpts {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Series {
     pub name: String,
     pub cats: Vec<String>,
@@ -810,6 +962,65 @@ pub struct Series {
     pub raw_dlbls_ext: String,
     /// 系列级 `<c:ser>` 尾部原样保留的 `<c:extLst>...</c:extLst>`（如 `<c15:datalabelsRange>`）
     pub raw_ser_ext: String,
+}
+
+/// 空/文本/错误单元格在 `vals`/`xv`/`sizes` 中故意以 `f64::NAN` 占位，
+/// 必须按 NaN 自反语义比较，确保保存回执与协作同步中 `saved == live` 恒成立。
+impl PartialEq for Series {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            cats,
+            vals,
+            name_ref,
+            cat_ref,
+            val_ref,
+            color,
+            xv,
+            kind,
+            secondary,
+            size_ref,
+            sizes,
+            smooth,
+            stepped,
+            marker,
+            line_width,
+            dash,
+            hidden,
+            trendlines,
+            error_bars,
+            point_colors,
+            raw_dpts,
+            raw_dlbls,
+            raw_dlbls_ext,
+            raw_ser_ext,
+        } = self;
+        *name == other.name
+            && *cats == other.cats
+            && f64_slice_eq(vals, &other.vals)
+            && *name_ref == other.name_ref
+            && *cat_ref == other.cat_ref
+            && *val_ref == other.val_ref
+            && *color == other.color
+            && f64_slice_eq(xv, &other.xv)
+            && *kind == other.kind
+            && *secondary == other.secondary
+            && *size_ref == other.size_ref
+            && f64_slice_eq(sizes, &other.sizes)
+            && *smooth == other.smooth
+            && *stepped == other.stepped
+            && *marker == other.marker
+            && f32_eq(*line_width, other.line_width)
+            && *dash == other.dash
+            && *hidden == other.hidden
+            && *trendlines == other.trendlines
+            && *error_bars == other.error_bars
+            && *point_colors == other.point_colors
+            && *raw_dpts == other.raw_dpts
+            && *raw_dlbls == other.raw_dlbls
+            && *raw_dlbls_ext == other.raw_dlbls_ext
+            && *raw_ser_ext == other.raw_ser_ext
+    }
 }
 
 impl Series {
@@ -1294,7 +1505,7 @@ impl ChartPlacement {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Chart {
     /// 运行期唯一标识（跨快照克隆保持不变，供后台保存回执精准关联新建图表）
     pub uid: ChartUid,
@@ -1361,6 +1572,85 @@ pub struct Chart {
     pub content_dirty: bool,
     /// 来自外部 `chartExN.xml`：普通保存原样透传不降级
     pub is_chartex: bool,
+}
+
+impl PartialEq for Chart {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            uid,
+            rotation,
+            picture_depth,
+            kind,
+            title,
+            series,
+            legend,
+            anchor,
+            placement,
+            lock_aspect,
+            legend_pos,
+            part,
+            drawing,
+            show_labels,
+            label_opts,
+            radar_style,
+            ref_fixes,
+            axis_x,
+            axis_y,
+            y_fmt,
+            y_min,
+            y_max,
+            subtitle,
+            source_range,
+            pivot_source,
+            style,
+            x_axis,
+            y_axis,
+            y2_axis,
+            ref_lines,
+            analytics,
+            hidden_categories,
+            series_name_mode,
+            cat_name_mode,
+            content_dirty,
+            is_chartex,
+        } = self;
+        *uid == other.uid
+            && *rotation == other.rotation
+            && *picture_depth == other.picture_depth
+            && *kind == other.kind
+            && *title == other.title
+            && *series == other.series
+            && *legend == other.legend
+            && *anchor == other.anchor
+            && *placement == other.placement
+            && *lock_aspect == other.lock_aspect
+            && *legend_pos == other.legend_pos
+            && *part == other.part
+            && *drawing == other.drawing
+            && *show_labels == other.show_labels
+            && *label_opts == other.label_opts
+            && *radar_style == other.radar_style
+            && *ref_fixes == other.ref_fixes
+            && *axis_x == other.axis_x
+            && *axis_y == other.axis_y
+            && *y_fmt == other.y_fmt
+            && opt_f64_eq(*y_min, other.y_min)
+            && opt_f64_eq(*y_max, other.y_max)
+            && *subtitle == other.subtitle
+            && *source_range == other.source_range
+            && *pivot_source == other.pivot_source
+            && *style == other.style
+            && *x_axis == other.x_axis
+            && *y_axis == other.y_axis
+            && *y2_axis == other.y2_axis
+            && *ref_lines == other.ref_lines
+            && *analytics == other.analytics
+            && *hidden_categories == other.hidden_categories
+            && *series_name_mode == other.series_name_mode
+            && *cat_name_mode == other.cat_name_mode
+            && *content_dirty == other.content_dirty
+            && *is_chartex == other.is_chartex
+    }
 }
 
 impl Default for Chart {

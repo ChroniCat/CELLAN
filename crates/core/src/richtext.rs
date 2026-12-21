@@ -3,7 +3,7 @@
 //! 存储用 inlineStr（`<is><r>…</r></is>`）：不必动 sharedStrings 索引，
 //! Excel 能正常读；缺点是 Excel 自己写的 sharedStrings 富文本目前只按纯文本读入。
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RichRun {
     pub text: String,
     pub bold: bool,
@@ -15,6 +15,35 @@ pub struct RichRun {
     pub color: Option<[u8; 3]>,
     pub size: Option<f32>,
     pub font: Option<String>,
+}
+
+impl PartialEq for RichRun {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            text,
+            bold,
+            italic,
+            underline,
+            strikethrough,
+            vert_align,
+            color,
+            size,
+            font,
+        } = self;
+        *text == other.text
+            && *bold == other.bold
+            && *italic == other.italic
+            && *underline == other.underline
+            && *strikethrough == other.strikethrough
+            && *vert_align == other.vert_align
+            && *color == other.color
+            && match (*size, other.size) {
+                (Some(a), Some(b)) => a == b || (a.is_nan() && b.is_nan()),
+                (None, None) => true,
+                _ => false,
+            }
+            && *font == other.font
+    }
 }
 
 impl RichRun {

@@ -1,0 +1,4 @@
+# Close-save convergence: NaN-reflexive float model equality & non-convergence circuit breaker.
+core-lib xlsx::tests::nan_chart_and_float_metadata_save_receipt_converges_cleanly
+app-bin document_tests::close_tab_and_window_with_nan_chart_converge_in_single_save
+app-bin document_tests::close_save_non_convergence_circuit_breaker_halts_active_and_parked_loops

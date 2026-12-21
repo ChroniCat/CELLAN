@@ -112,7 +112,18 @@ impl FillEdit {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[inline]
+fn opt_theme_eq(a: Option<(u8, f32)>, b: Option<(u8, f32)>) -> bool {
+    match (a, b) {
+        (Some((ai, at)), Some((bi, bt))) => {
+            ai == bi && (at == bt || (at.is_nan() && bt.is_nan()))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FillPattern {
     /// `patternType` 原值：gray125、lightGrid、darkTrellis…
     pub kind: String,
@@ -124,7 +135,28 @@ pub struct FillPattern {
     pub bg_indexed: Option<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+impl PartialEq for FillPattern {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            kind,
+            fg,
+            bg,
+            fg_theme,
+            bg_theme,
+            fg_indexed,
+            bg_indexed,
+        } = self;
+        *kind == other.kind
+            && *fg == other.fg
+            && *bg == other.bg
+            && opt_theme_eq(*fg_theme, other.fg_theme)
+            && opt_theme_eq(*bg_theme, other.bg_theme)
+            && *fg_indexed == other.fg_indexed
+            && *bg_indexed == other.bg_indexed
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DiagBorder {
     /// `diagonal` 的 style 原值
     pub style: String,
@@ -132,6 +164,23 @@ pub struct DiagBorder {
     pub color_theme: Option<(u8, f32)>,
     pub up: bool,
     pub down: bool,
+}
+
+impl PartialEq for DiagBorder {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            style,
+            color,
+            color_theme,
+            up,
+            down,
+        } = self;
+        *style == other.style
+            && *color == other.color
+            && opt_theme_eq(*color_theme, other.color_theme)
+            && *up == other.up
+            && *down == other.down
+    }
 }
 
 #[derive(Clone, Debug, Default)]

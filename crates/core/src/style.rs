@@ -161,7 +161,7 @@ pub fn font_class(name: &str) -> FontClass {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CellStyle {
     pub bold: bool,
     pub italic: bool,
@@ -220,6 +220,61 @@ pub struct CellStyle {
     /// 单元格保护：隐藏公式/内容
     #[serde(default)]
     pub hidden: bool,
+}
+
+impl PartialEq for CellStyle {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            bold,
+            italic,
+            underline,
+            double_underline,
+            accounting_underline,
+            vertical_text,
+            strikethrough,
+            vert_align,
+            rotation,
+            font,
+            size,
+            color,
+            fill,
+            fill_pattern,
+            halign,
+            valign,
+            wrap,
+            shrink_to_fit,
+            indent,
+            format,
+            border,
+            diagonal,
+            locked,
+            hidden,
+        } = self;
+        *bold == other.bold
+            && *italic == other.italic
+            && *underline == other.underline
+            && *double_underline == other.double_underline
+            && *accounting_underline == other.accounting_underline
+            && *vertical_text == other.vertical_text
+            && *strikethrough == other.strikethrough
+            && *vert_align == other.vert_align
+            && *rotation == other.rotation
+            && *font == other.font
+            && (*size == other.size || (size.is_nan() && other.size.is_nan()))
+            && *color == other.color
+            && *fill == other.fill
+            && *fill_pattern == other.fill_pattern
+            && *halign == other.halign
+            && *valign == other.valign
+            && *wrap == other.wrap
+            && *shrink_to_fit == other.shrink_to_fit
+            && *indent == other.indent
+            && *format == other.format
+            && *border == other.border
+            && *diagonal == other.diagonal
+            && *locked == other.locked
+            && *hidden == other.hidden
+    }
 }
 
 fn default_locked() -> bool {
