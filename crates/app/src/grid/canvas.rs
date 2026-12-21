@@ -890,7 +890,10 @@ impl SheetApp {
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
             if !dumping && self.interaction.selected_chart().is_some() {
-                self.paint_selected_chart_source_highlight(&painter, clip, &|i| view.x.position(i), &|i| view.y.position(i));
+                let hl_clip = clip.intersect(painter.clip_rect());
+                self.paint_selected_chart_source_highlight(&painter, &|rect| {
+                    super::selection_quads(&view, hl_clip, rect)
+                });
             }
             let fonts_gen = system_fonts::generation();
             let date_sys = self.wb.date_system;
@@ -2953,5 +2956,432 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&n1, &n3));
         assert_eq!(*n3, vec!["Area".to_string(), "Amount".to_string()]);
         assert_eq!(c2.pivot_field_builds, c1.pivot_field_builds + 1);
+    }
+
+    fn chart_source_color_variants(base: Color32) -> [Color32; 2] {
+        let dark = if base == crate::chart_ui::CHART_SOURCE_VAL_COLOR {
+            Color32::from_rgb(96, 165, 250)
+        } else if base == crate::chart_ui::CHART_SOURCE_CAT_COLOR {
+            Color32::from_rgb(167, 139, 250)
+        } else if base == crate::chart_ui::CHART_SOURCE_NAME_COLOR {
+            Color32::from_rgb(52, 211, 153)
+        } else {
+            Color32::from_rgb(251, 191, 36)
+        };
+        [base, dark]
+    }
+
+    fn collect_colored_rect_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        target_rgb: Color32,
+    ) -> Vec<(Rect, Rect, bool)> {
+        let variants = chart_source_color_variants(target_rgb);
+        let matches_rgb = |c: Color32| {
+            c.a() > 0 && variants.iter().any(|t| c.r() == t.r() && c.g() == t.g() && c.b() == t.b())
+        };
+        fn visit(
+            clip: Rect,
+            shape: &egui::Shape,
+            matches_rgb: &dyn Fn(Color32) -> bool,
+            out: &mut Vec<(Rect, Rect, bool)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rs) => {
+                    let fill_match = matches_rgb(rs.fill);
+                    let stroke_match = rs.stroke.width > 0.0 && matches_rgb(rs.stroke.color);
+                    if fill_match || stroke_match {
+                        let is_border = stroke_match || rs.fill.a() == 255;
+                        out.push((clip, rs.rect, is_border));
+                    }
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        visit(clip, s, matches_rgb, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            visit(cs.clip_rect, &cs.shape, &matches_rgb, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn chart_source_highlight_clips_below_frozen_rows_and_keeps_last_frozen_header_visible() {
+        let _env = crate::test_env::TestEnv::new("chart_src_hl_frozen_rows");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.theme = crate::theme::AppTheme::Light as u8;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = Some((5, 0));
+            sh.set(4, 6, sheetcore::Cell { value: sheetcore::Value::text("备注"), formula: None });
+            for r in 5..=15u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::text(format!("D{:03}", r - 4)),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    6,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number((r - 4) as f64 * 10.0),
+                        formula: None,
+                    },
+                );
+            }
+            let mut ch = sheetcore::charts::Chart::default();
+            ch.kind = sheetcore::charts::ChartKind::Column;
+            ch.anchor = (1, 9, 15, 15);
+            ch.series.push(sheetcore::charts::Series {
+                name: "备注".into(),
+                name_ref: "Sheet1!$G$5".into(),
+                cat_ref: "Sheet1!$A$6:$A$16".into(),
+                val_ref: "Sheet1!$G$6:$G$16".into(),
+                ..Default::default()
+            });
+            sh.charts.push(ch);
+        }
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+
+        let (cols, rows) = {
+            let sh = app.wb.sheet(0);
+            (sh.cols.clone(), sh.rows.clone())
+        };
+        let row_h = rows.size(0);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 720.0));
+        let header = egui::vec2(48.0, 24.0);
+        let body_y = rect.top() + header.y + rows.pos(5);
+        let row5_top = rect.top() + header.y + rows.pos(4);
+
+        // 1) 正文向上滚动 4 行（第 6-9 行滚到冻结行 1-5 后方）：
+        //    G6:G16 / A6:A16 高亮必须严格裁在 body_y 以下，绝不浮于冻结区；
+        //    位于冻结末行第 5 行的系列名 G5 高亮必须完整可见，不得因 position(5) 反转消失。
+        let scroll_4 = egui::vec2(0.0, 4.0 * row_h);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let out = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (_, painter) = ui.allocate_painter(rect.size(), egui::Sense::hover());
+                    let view = super::GridViewport::new(
+                        rect,
+                        header,
+                        egui::pos2(rect.left() + header.x, body_y),
+                        (&cols, &rows),
+                        (5, 0),
+                        scroll_4,
+                        egui::Vec2::ZERO,
+                        false,
+                        None,
+                        1.0,
+                    );
+                    let clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + header.x, rect.top() + header.y),
+                        rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    app.paint_selected_chart_source_highlight(&painter, &|r| {
+                        super::selection_quads(&view, clip, r)
+                    });
+                });
+        });
+
+        let val_shapes = collect_colored_rect_shapes(&out.shapes, crate::chart_ui::CHART_SOURCE_VAL_COLOR);
+        assert!(!val_shapes.is_empty(), "visible tail of G6:G16 must render below freeze line");
+        for &(c, r, is_border) in &val_shapes {
+            assert!(
+                c.top() >= body_y - 0.5 && r.top() >= body_y - 0.5,
+                "body val_ref highlight must never float above freeze line body_y={body_y}: clip={c:?} rect={r:?}"
+            );
+            if is_border && r.width() > 10.0 {
+                // Only the bottom edge (row 16) should be a wide horizontal border; scrolled-out top edge must not draw at body_y.
+                assert!(
+                    r.top() > body_y + row_h,
+                    "scrolled-out top border must not appear on freeze line: {r:?}"
+                );
+            }
+        }
+
+        let cat_shapes = collect_colored_rect_shapes(&out.shapes, crate::chart_ui::CHART_SOURCE_CAT_COLOR);
+        assert!(!cat_shapes.is_empty(), "visible tail of A6:A16 must render below freeze line");
+        for &(c, r, _) in &cat_shapes {
+            assert!(
+                c.top() >= body_y - 0.5 && r.top() >= body_y - 0.5,
+                "body cat_ref highlight must never float above freeze line body_y={body_y}: clip={c:?} rect={r:?}"
+            );
+        }
+
+        let name_shapes = collect_colored_rect_shapes(&out.shapes, crate::chart_ui::CHART_SOURCE_NAME_COLOR);
+        assert!(
+            !name_shapes.is_empty(),
+            "last frozen row series name_ref (G5) must stay visible when body is scrolled"
+        );
+        for &(c, r, _) in &name_shapes {
+            assert!(
+                c.bottom() <= body_y + 0.5 && r.top() >= row5_top - 0.5 && r.bottom() <= body_y + 0.5,
+                "frozen name_ref (G5) must stay inside frozen row 5 [{row5_top}..{body_y}]: clip={c:?} rect={r:?}"
+            );
+            assert!(
+                (r.height() - row_h).abs() <= 1.0,
+                "G5 highlight should span full row 5 height {row_h}, got {r:?}"
+            );
+        }
+
+        // 2) 正文继续向下滚动，使 G6:G16 / A6:A16 全部滚出冻结线后方：正文高亮必须完全消失，G5 仍在冻结区显示。
+        let scroll_past = egui::vec2(0.0, 12.0 * row_h);
+        let out_past = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (_, painter) = ui.allocate_painter(rect.size(), egui::Sense::hover());
+                    let view = super::GridViewport::new(
+                        rect,
+                        header,
+                        egui::pos2(rect.left() + header.x, body_y),
+                        (&cols, &rows),
+                        (5, 0),
+                        scroll_past,
+                        egui::Vec2::ZERO,
+                        false,
+                        None,
+                        1.0,
+                    );
+                    let clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + header.x, rect.top() + header.y),
+                        rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    app.paint_selected_chart_source_highlight(&painter, &|r| {
+                        super::selection_quads(&view, clip, r)
+                    });
+                });
+        });
+        assert!(
+            collect_colored_rect_shapes(&out_past.shapes, crate::chart_ui::CHART_SOURCE_VAL_COLOR).is_empty(),
+            "fully scrolled-out G6:G16 must emit zero shapes above freeze line"
+        );
+        assert!(
+            collect_colored_rect_shapes(&out_past.shapes, crate::chart_ui::CHART_SOURCE_CAT_COLOR).is_empty(),
+            "fully scrolled-out A6:A16 must emit zero shapes above freeze line"
+        );
+        assert!(
+            !collect_colored_rect_shapes(&out_past.shapes, crate::chart_ui::CHART_SOURCE_NAME_COLOR).is_empty(),
+            "frozen G5 name_ref must remain visible even when body data scrolled away"
+        );
+
+        // 3) 端到端通过完整 draw_grid_pane 验证：正文高亮绝不穿透冻结线，冻结行系列名照常绘制。
+        //    按 G 列横向区间过滤，排除图表卡片自身（位于 J..P 列）和 A1 选区边框的同色绘制元素。
+        app.doc.view.scroll = scroll_4;
+        let out_e2e = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    app.draw_grid_pane(ui, ctx, false);
+                });
+        });
+        let snap = app.interaction.last_grid_hit.as_ref().expect("grid hit snapshot");
+        let e2e_body_y = snap.body.y;
+        let col_g_x0 = snap.rect.left() + snap.header.x + cols.pos(6);
+        let col_g_x1 = col_g_x0 + cols.size(6);
+        let in_col_g = |r: Rect| r.right() > col_g_x0 + 0.5 && r.left() < col_g_x1 - 0.5;
+        let e2e_vals: Vec<_> = collect_colored_rect_shapes(
+            &out_e2e.shapes,
+            crate::chart_ui::CHART_SOURCE_VAL_COLOR,
+        )
+        .into_iter()
+        .filter(|&(_, r, _)| in_col_g(r))
+        .collect();
+        assert!(!e2e_vals.is_empty(), "end-to-end draw_grid_pane must paint chart source val highlight in col G");
+        for &(c, r, _) in &e2e_vals {
+            assert!(
+                c.top() >= e2e_body_y - 0.5 && r.top() >= e2e_body_y - 0.5,
+                "end-to-end body chart highlight leaked above freeze line {e2e_body_y}: clip={c:?} rect={r:?}"
+            );
+        }
+        let e2e_names: Vec<_> = collect_colored_rect_shapes(
+            &out_e2e.shapes,
+            crate::chart_ui::CHART_SOURCE_NAME_COLOR,
+        )
+        .into_iter()
+        .filter(|&(_, r, _)| in_col_g(r))
+        .collect();
+        assert!(!e2e_names.is_empty(), "end-to-end draw_grid_pane must paint frozen G5 name highlight");
+        assert!(
+            e2e_names.iter().all(|&(c, r, _)| c.bottom() <= e2e_body_y + 0.5 && r.bottom() <= e2e_body_y + 0.5),
+            "end-to-end frozen G5 name highlight must stay inside frozen pane: {e2e_names:?}"
+        );
+    }
+
+    #[test]
+    fn chart_source_highlight_clips_frozen_cols_cross_freeze_ranges_and_split_panes() {
+        let _env = crate::test_env::TestEnv::new("chart_src_hl_frozen_cols_and_split");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.theme = crate::theme::AppTheme::Light as u8;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = Some((5, 2));
+            let mut ch = sheetcore::charts::Chart::default();
+            ch.kind = sheetcore::charts::ChartKind::Column;
+            ch.anchor = (1, 10, 12, 15);
+            ch.series.push(sheetcore::charts::Series {
+                name: "S1".into(),
+                // 跨行列冻结线：B4:D16（行 3..=15 跨 fy=5，列 1..=3 跨 fx=2）
+                cat_ref: "Sheet1!$B$4:$D$16".into(),
+                // 纯正文区：D6:G16，滚动后部分被左侧冻结列与上方冻结行遮挡
+                val_ref: "Sheet1!$D$6:$G$16".into(),
+                ..Default::default()
+            });
+            sh.charts.push(ch);
+        }
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+
+        let (cols, rows) = {
+            let sh = app.wb.sheet(0);
+            (sh.cols.clone(), sh.rows.clone())
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 720.0));
+        let header = egui::vec2(48.0, 24.0);
+        let body_x = rect.left() + header.x + cols.pos(2);
+        let body_y = rect.top() + header.y + rows.pos(5);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+
+        // 1) 行列双向冻结 + 双向滚动：
+        //    - 纯正文区 D6:G16 不得穿透左侧冻结列 body_x 或上方冻结行 body_y；
+        //    - 跨冻结线 B4:D16 拆成独立象限且不得在冻结接缝 body_x / body_y 上绘制内边框。
+        let scroll_xy = egui::vec2(cols.size(2) * 1.5, rows.size(0) * 4.0);
+        let out_freeze = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (_, painter) = ui.allocate_painter(rect.size(), egui::Sense::hover());
+                    let view = super::GridViewport::new(
+                        rect,
+                        header,
+                        egui::pos2(body_x, body_y),
+                        (&cols, &rows),
+                        (5, 2),
+                        scroll_xy,
+                        egui::Vec2::ZERO,
+                        false,
+                        None,
+                        1.0,
+                    );
+                    let clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + header.x, rect.top() + header.y),
+                        rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    app.paint_selected_chart_source_highlight(&painter, &|r| {
+                        super::selection_quads(&view, clip, r)
+                    });
+                });
+        });
+
+        let val_shapes = collect_colored_rect_shapes(&out_freeze.shapes, crate::chart_ui::CHART_SOURCE_VAL_COLOR);
+        assert!(!val_shapes.is_empty(), "partially scrolled body val_ref must remain visible");
+        for &(c, r, _) in &val_shapes {
+            assert!(
+                c.left() >= body_x - 0.5 && r.left() >= body_x - 0.5,
+                "body val_ref leaked into frozen cols left of body_x={body_x}: clip={c:?} rect={r:?}"
+            );
+            assert!(
+                c.top() >= body_y - 0.5 && r.top() >= body_y - 0.5,
+                "body val_ref leaked into frozen rows above body_y={body_y}: clip={c:?} rect={r:?}"
+            );
+        }
+
+        let cat_shapes = collect_colored_rect_shapes(&out_freeze.shapes, crate::chart_ui::CHART_SOURCE_CAT_COLOR);
+        let has_top_left = cat_shapes.iter().any(|&(c, _, _)| c.right() <= body_x + 0.5 && c.bottom() <= body_y + 0.5);
+        let has_top_right = cat_shapes.iter().any(|&(c, _, _)| c.left() >= body_x - 0.5 && c.bottom() <= body_y + 0.5);
+        let has_bot_left = cat_shapes.iter().any(|&(c, _, _)| c.right() <= body_x + 0.5 && c.top() >= body_y - 0.5);
+        let has_bot_right = cat_shapes.iter().any(|&(c, _, _)| c.left() >= body_x - 0.5 && c.top() >= body_y - 0.5);
+        assert!(
+            has_top_left && has_top_right && has_bot_left && has_bot_right,
+            "cross-freeze B4:D16 must split across all 4 quadrants: {cat_shapes:?}"
+        );
+        for &(c, r, is_border) in &cat_shapes {
+            let crosses_x = c.left() < body_x - 0.5 && c.right() > body_x + 0.5;
+            let crosses_y = c.top() < body_y - 0.5 && c.bottom() > body_y + 0.5;
+            assert!(!crosses_x && !crosses_y, "quad clip must never span across freeze seam: {c:?}");
+            if is_border && r.width() > 10.0 && r.height() <= 3.0 {
+                assert!(
+                    (r.top() - body_y).abs() > 2.5 && (r.bottom() - body_y).abs() > 2.5,
+                    "cross-freeze range must not draw interior horizontal seam border at body_y={body_y}: {r:?}"
+                );
+            }
+            if is_border && r.height() > 10.0 && r.width() <= 3.0 {
+                assert!(
+                    (r.left() - body_x).abs() > 2.5 && (r.right() - body_x).abs() > 2.5,
+                    "cross-freeze range must not draw interior vertical seam border at body_x={body_x}: {r:?}"
+                );
+            }
+        }
+
+        // 2) 独立滚动拆分窗格（split_panes）：各象限裁剪必须避开 5px 拆分条，滚动主窗格不得穿透到左上拆分窗格。
+        let split_left = (body_x - 2.5).round();
+        let split_right = split_left + 5.0;
+        let split_top = (body_y - 2.5).round();
+        let split_bot = split_top + 5.0;
+        let out_split = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (_, painter) = ui.allocate_painter(rect.size(), egui::Sense::hover());
+                    let view = super::GridViewport::new(
+                        rect,
+                        header,
+                        egui::pos2(body_x, body_y),
+                        (&cols, &rows),
+                        (5, 2),
+                        scroll_xy,
+                        egui::Vec2::ZERO,
+                        true,
+                        None,
+                        1.0,
+                    );
+                    let clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + header.x, rect.top() + header.y),
+                        rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    app.paint_selected_chart_source_highlight(&painter, &|r| {
+                        super::selection_quads(&view, clip, r)
+                    });
+                });
+        });
+
+        let split_vals = collect_colored_rect_shapes(&out_split.shapes, crate::chart_ui::CHART_SOURCE_VAL_COLOR);
+        assert!(!split_vals.is_empty(), "split-pane chart val_ref must render in visible bottom-right pane");
+        for &(c, r, _) in &split_vals {
+            assert!(
+                r.right() <= split_left + 0.5 || r.left() >= split_right - 0.5,
+                "split-pane highlight must not paint over vertical split bar [{split_left}..{split_right}]: {r:?}"
+            );
+            assert!(
+                r.bottom() <= split_top + 0.5 || r.top() >= split_bot - 0.5,
+                "split-pane highlight must not paint over horizontal split bar [{split_top}..{split_bot}]: {r:?}"
+            );
+            // In top/left split panes (split_scroll == 0), rows 0..4 and cols 0..1 are shown,
+            // so D6:G16 (row>=5, col>=3) must stay strictly inside the bottom-right pane.
+            assert!(
+                c.left() >= split_right - 0.5 && c.top() >= split_bot - 0.5,
+                "D6:G16 must stay in bottom-right split pane when top/left split panes show A1:B5: clip={c:?} rect={r:?}"
+            );
+        }
     }
 }
