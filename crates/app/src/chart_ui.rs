@@ -1312,6 +1312,7 @@ impl SheetApp {
         preview.pivot_source = pivot_source.clone();
         let source_text = sheetcore::table::a1(rect);
         let gallery_cat = find_category_index(chosen_kind);
+        self.dialogs.collab_chart_app.chart_mgr = false;
         self.chart_studio.wizard = Some(ChartCreateWizard {
             source_sheet_idx: self.sheet_idx,
             source_sheet_name: sheet_name,
@@ -7031,6 +7032,7 @@ impl SheetApp {
         }
         let en = is_en();
         let mut open = true;
+        let mut open_wizard = false;
         let mut del: Option<usize> = None;
         let mut dup: Option<usize> = None;
         let mut svg: Option<usize> = None;
@@ -7065,7 +7067,7 @@ impl SheetApp {
                     if !charts.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui_kit::primary_button(ui, pick("+ 新建智能图表", "+ Smart Chart")).clicked() {
-                                self.open_chart_create_wizard(None);
+                                open_wizard = true;
                             }
                         });
                     }
@@ -7084,7 +7086,7 @@ impl SheetApp {
                         ),
                         Some(pick("+ 新建智能图表", "+ Smart Chart")),
                     ) {
-                        self.open_chart_create_wizard(None);
+                        open_wizard = true;
                     }
                 } else {
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
@@ -7250,9 +7252,24 @@ impl SheetApp {
                 format!("已切换为{}", k.label())
             };
         }
+        if open_wizard {
+            self.open_chart_create_wizard(None);
+            open = false;
+            if self.chart_studio.wizard.is_some() {
+                ctx.request_discard("chart_mgr_open_wizard");
+            } else if !self.status.is_empty() {
+                crate::frame_pipeline::push_floating_toast(
+                    ctx,
+                    self.status.clone(),
+                    ui_kit::ToastLevel::Warn,
+                    3.0,
+                );
+            }
+        }
         if let Some(i) = open_studio {
             self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(i));
             self.open_chart_studio_for_selected();
+            open = false;
         }
         if let Some(i) = svg {
             self.export_chart_svg_dialog(i);
@@ -9078,6 +9095,123 @@ mod tests {
             app.chart_studio.wizard.is_some(),
             "clicking empty state CTA must open the smart chart wizard"
         );
+        assert!(
+            !app.dialogs.collab_chart_app.chart_mgr,
+            "opening smart chart wizard from chart manager must close chart manager"
+        );
+    }
+
+    #[test]
+    fn chart_manager_new_smart_chart_closes_manager_and_keeps_wizard_interactive() {
+        let _env = crate::test_env::TestEnv::new("chart-mgr-to-wizard-interactive");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+
+        let make_raw = |t: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+        let run_both = |app: &mut SheetApp, t: f64, events: Vec<egui::Event>| {
+            ctx.run(make_raw(t, events), |ctx| {
+                ui_kit::reset_dialog_blocking(ctx);
+                app.draw_modern_chart_manager(ctx);
+                app.draw_chart_create_wizard(ctx);
+            })
+        };
+        let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Pos2> {
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_rects(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            texts.into_iter().find(|(t, _)| t == needle).map(|(_, r)| r.center())
+        };
+        let click_point = |app: &mut SheetApp, t0: f64, pos: Pos2| {
+            let mut last = None;
+            for (idx, pressed) in [true, false].into_iter().enumerate() {
+                last = Some(run_both(
+                    app,
+                    t0 + idx as f64 * 0.05,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ));
+            }
+            last.unwrap()
+        };
+
+        // 1) Open empty Chart Manager and click "+ 新建智能图表".
+        let _ = run_both(&mut app, 0.0, vec![]);
+        let out = run_both(&mut app, 0.2, vec![]);
+        let cta_pos = find_text(&out, "+ 新建智能图表").expect("empty-state create CTA");
+        let _ = click_point(&mut app, 0.4, cta_pos);
+        assert!(app.chart_studio.wizard.is_some(), "wizard must open from empty chart manager");
+        assert!(
+            !app.dialogs.collab_chart_app.chart_mgr,
+            "chart manager must close when opening wizard so it cannot cover or deadlock wizard"
+        );
+
+        // 2) Render wizard alone and click "插入图表" — must commit cleanly without scrim blocking.
+        let out = run_both(&mut app, 0.7, vec![]);
+        assert!(find_text(&out, "新建智能图表").is_some());
+        assert!(find_text(&out, "图表管理").is_none());
+        let insert_pos = find_text(&out, "插入图表").expect("wizard Insert Chart button");
+        let _ = click_point(&mut app, 0.9, insert_pos);
+        assert!(app.chart_studio.wizard.is_none(), "clicking Insert Chart must close wizard");
+        assert_eq!(app.wb.sheet(0).charts.len(), 1, "wizard must insert chart cleanly");
+
+        // 3) Reopen non-empty Chart Manager and click header "+ 新建智能图表" -> Cancel wizard.
+        app.dialogs.collab_chart_app.chart_mgr = true;
+        let _ = run_both(&mut app, 1.2, vec![]);
+        let out = run_both(&mut app, 1.4, vec![]);
+        let hdr_cta = find_text(&out, "+ 新建智能图表").expect("non-empty header create CTA");
+        let _ = click_point(&mut app, 1.6, hdr_cta);
+        assert!(app.chart_studio.wizard.is_some());
+        assert!(!app.dialogs.collab_chart_app.chart_mgr);
+        let out = run_both(&mut app, 1.9, vec![]);
+        let cancel_pos = find_text(&out, "取消").expect("wizard Cancel button");
+        let _ = click_point(&mut app, 2.1, cancel_pos);
+        assert!(app.chart_studio.wizard.is_none(), "clicking Cancel must dismiss wizard");
+
+        // 4) Reopen Chart Manager and click "设计器" -> closes manager and opens Chart Studio sidebar.
+        app.dialogs.collab_chart_app.chart_mgr = true;
+        let _ = run_both(&mut app, 2.4, vec![]);
+        let out = run_both(&mut app, 2.6, vec![]);
+        let design_pos = find_text(&out, "设计器").expect("Design button in chart manager");
+        let _ = click_point(&mut app, 2.8, design_pos);
+        assert!(!app.dialogs.collab_chart_app.chart_mgr, "clicking Design must close chart manager");
+        assert!(
+            app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ChartStudio),
+            "clicking Design must open Chart Studio sidebar"
+        );
+
+        // 5) Empty cell selection: clicking "+ 新建智能图表" closes manager so user can select data.
+        app.sel = (40, 20);
+        app.sel_end = (40, 20);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+        let _ = run_both(&mut app, 3.1, vec![]);
+        let out = run_both(&mut app, 3.3, vec![]);
+        let hdr_cta = find_text(&out, "+ 新建智能图表").expect("header create CTA on empty sel");
+        let _ = click_point(&mut app, 3.5, hdr_cta);
+        assert!(app.chart_studio.wizard.is_none());
+        assert!(
+            !app.dialogs.collab_chart_app.chart_mgr,
+            "chart manager must close on empty-selection create so user can select a range"
+        );
+        assert!(app.status.contains("数据"), "status should guide user to select data: {}", app.status);
     }
 
     fn collect_text_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {

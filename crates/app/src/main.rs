@@ -16788,13 +16788,13 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn run_phase2_chart_and_find_scan(&mut self, ctx: &egui::Context) {
         self.chart_dialog(ctx);
         self.show_wps_data_tools(ctx);
+        self.draw_modern_chart_manager(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
         self.draw_chart_template_save_modal(ctx);
         self.draw_chart_popover(ctx);
         self.show_compare_window(ctx);
         self.show_workbook_windows(ctx);
-        self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
         // A synchronous find can run again from a dialog. Drain only at the window boundary.
         let _ = self.drain_collab_outbox_frame();

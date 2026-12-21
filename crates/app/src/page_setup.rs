@@ -3048,6 +3048,68 @@ mod tests {
     }
 
     #[test]
+    fn page_setup_standalone_then_stacked_over_print_preview_stays_clickable() {
+        let _env = TestEnv::new("page_setup_standalone_then_stacked");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("测试".into()),
+                formula: None,
+            },
+        );
+
+        let make_input = |t: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+
+        // 1) Open Page Setup standalone first, then close it.
+        app.open_page_setup();
+        for k in 0..2 {
+            let _ = ctx.run(make_input(k as f64 * 0.15, vec![]), |c| {
+                ui_kit::reset_dialog_blocking(c);
+                app.draw_print_studio(c);
+                app.page_setup_dialog(c);
+            });
+        }
+        app.dialogs.page_setup.page_setup_open = false;
+        let _ = ctx.run(make_input(0.35, vec![]), |c| {
+            ui_kit::reset_dialog_blocking(c);
+            app.draw_print_studio(c);
+            app.page_setup_dialog(c);
+        });
+
+        // 2) Now open Print Preview and stack Page Setup over it.
+        app.dialogs.page_setup.print_preview = true;
+        app.open_page_setup();
+        let mut last_out = None;
+        for k in 0..3 {
+            last_out = Some(ctx.run(make_input(0.5 + k as f64 * 0.15, vec![]), |c| {
+                ui_kit::reset_dialog_blocking(c);
+                app.draw_print_studio(c);
+                app.page_setup_dialog(c);
+            }));
+        }
+        let land_pos = find_label_center_in_shapes(&last_out.unwrap().shapes, "横向")
+            .expect("Landscape card");
+        let _ = click_at(&ctx, land_pos, 1.0, |c| {
+            ui_kit::reset_dialog_blocking(c);
+            app.draw_print_studio(c);
+            app.page_setup_dialog(c);
+        });
+        assert!(
+            app.dialogs.page_setup.page_setup_draft.landscape,
+            "Page Setup stacked over Print Preview after prior standalone open must stay clickable"
+        );
+    }
+
+    #[test]
     fn page_setup_wps_tabs_preserve_untouched_draft_and_support_refedit_picking_and_protection() {
         let _env = TestEnv::new("page_setup_wps_contract");
         let ctx = egui::Context::default();
