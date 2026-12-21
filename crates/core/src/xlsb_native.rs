@@ -300,7 +300,8 @@ fn verify_staged_patches(
             edits.values().any(|c| matches!(c.value, Value::Text(_)))
         });
     let staged_sst = if need_sst {
-        format::read_shared_strings(&mut staged_zip, meta.sst_part.as_deref(), sst_replaced)?
+        format::read_shared_strings(&mut staged_zip, meta.sst_part.as_deref(), sst_replaced, &[])?
+            .strings
     } else {
         Vec::new()
     };

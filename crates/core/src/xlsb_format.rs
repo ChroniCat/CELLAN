@@ -233,10 +233,38 @@ pub(super) struct XlsbBookMeta {
     pub compatibility_version: u32,
 }
 
-fn color(b: &[u8], palette: &[[u8; 3]]) -> Option<[u8; 3]> {
+pub(super) struct XlsbFont {
+    pub style: CellStyle,
+    pub explicit_color: Option<[u8; 3]>,
+}
+
+pub(super) struct XlsbStyles {
+    pub xf_ids: Vec<u16>,
+    pub fonts: Vec<XlsbFont>,
+    pub indexed_palette: [[u8; 3]; 64],
+}
+
+impl Default for XlsbStyles {
+    fn default() -> Self {
+        Self {
+            xf_ids: Vec::new(),
+            fonts: Vec::new(),
+            indexed_palette: crate::style_theme::DEFAULT_INDEXED_PALETTE,
+        }
+    }
+}
+
+pub(super) struct XlsbSst {
+    pub strings: Vec<CellText>,
+    pub rich: HashMap<usize, Vec<crate::richtext::RichRun>>,
+}
+
+fn color(b: &[u8], palette: &[[u8; 3]], indexed_palette: &[[u8; 3]; 64]) -> Option<[u8; 3]> {
     let index = b[1] as usize;
     let rgb = match b[0] >> 1 {
-        1 => *crate::style_theme::DEFAULT_INDEXED_PALETTE.get(index)?,
+        1 => *indexed_palette
+            .get(index)
+            .or_else(|| crate::style_theme::DEFAULT_INDEXED_PALETTE.get(index))?,
         2 => [b[4], b[5], b[6]],
         3 => *palette.get(crate::style_theme::scheme_index(b[1]))?,
         _ => return None,
@@ -248,17 +276,136 @@ fn color(b: &[u8], palette: &[[u8; 3]]) -> Option<[u8; 3]> {
     ))
 }
 
-fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<Vec<u16>> {
-    let mut fonts = Vec::new();
-    let mut fills = Vec::new();
-    let mut borders = Vec::new();
+fn build_rich_runs(
+    text: &str,
+    raw_runs: &[(u16, u16)],
+    fonts: &[XlsbFont],
+) -> Option<Vec<crate::richtext::RichRun>> {
+    use crate::richtext::RichRun;
+    if text.is_empty() || raw_runs.is_empty() || fonts.is_empty() {
+        return None;
+    }
+    if !raw_runs.windows(2).all(|w| w[0].0 <= w[1].0) {
+        return None;
+    }
+    let mut u16_to_byte: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (byte_idx, ch) in text.char_indices() {
+        u16_to_byte.push(byte_idx);
+        if ch.len_utf16() == 2 {
+            u16_to_byte.push(byte_idx);
+        }
+    }
+    u16_to_byte.push(text.len());
+    let total_u16 = u16_to_byte.len() - 1;
+
+    let mut out: Vec<RichRun> = Vec::with_capacity(raw_runs.len() + 1);
+    let first_pos = usize::from(raw_runs[0].0).min(total_u16);
+    if first_pos > 0 {
+        let end_b = u16_to_byte[first_pos];
+        if end_b > 0 {
+            out.push(RichRun::plain(&text[..end_b]));
+        }
+    }
+    for (idx, &(ich, ifnt)) in raw_runs.iter().enumerate() {
+        let start_u16 = usize::from(ich).min(total_u16);
+        let end_u16 = raw_runs
+            .get(idx + 1)
+            .map(|&(next_ich, _)| usize::from(next_ich).min(total_u16))
+            .unwrap_or(total_u16);
+        if end_u16 <= start_u16 {
+            continue;
+        }
+        let sb = u16_to_byte[start_u16];
+        let eb = u16_to_byte[end_u16];
+        if eb <= sb {
+            continue;
+        }
+        let seg = text[sb..eb].to_owned();
+        if let Some(f) = fonts.get(usize::from(ifnt)) {
+            out.push(RichRun {
+                text: seg,
+                bold: f.style.bold,
+                italic: f.style.italic,
+                underline: f.style.underline
+                    || f.style.double_underline
+                    || f.style.accounting_underline,
+                strikethrough: f.style.strikethrough,
+                vert_align: f.style.vert_align,
+                color: f.explicit_color,
+                size: (f.style.size.is_finite() && f.style.size > 0.0).then_some(f.style.size),
+                font: (!f.style.font.is_empty()).then(|| f.style.font.clone()),
+            });
+        } else {
+            out.push(RichRun::plain(seg));
+        }
+    }
+    if out.is_empty() || !out.iter().any(|r| !r.is_plain()) {
+        return None;
+    }
+    if out.iter().map(|r| r.text.len()).sum::<usize>() != text.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decode BIFF12 `RichStr` formatting runs (`[MS-XLSB] 2.5.121` / `2.5.140 StrRun`)
+/// from a `BrtSSTItem` (`0x0013`) body or a `BrtCellRString` (`0x003E`) slice starting at `flags`.
+fn decode_rich_str_runs(
+    rich_str: &[u8],
+    after_str: usize,
+    text: &str,
+    fonts: &[XlsbFont],
+) -> Option<Vec<crate::richtext::RichRun>> {
+    if rich_str.first().is_none_or(|&flags| flags & 0x01 == 0) || fonts.is_empty() {
+        return None;
+    }
+    let c_run = u32::from_le_bytes(rich_str.get(after_str..after_str + 4)?.try_into().ok()?)
+        as usize;
+    if c_run == 0 || c_run > 32_768 {
+        return None;
+    }
+    let runs_start = after_str + 4;
+    let runs_len = c_run.checked_mul(4)?;
+    let runs_slice = rich_str.get(runs_start..runs_start.checked_add(runs_len)?)?;
+    let mut raw_runs = Vec::with_capacity(c_run);
+    for chunk in runs_slice.chunks_exact(4) {
+        let ich = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let ifnt = u16::from_le_bytes([chunk[2], chunk[3]]);
+        raw_runs.push((ich, ifnt));
+    }
+    build_rich_runs(text, &raw_runs, fonts)
+}
+
+fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<XlsbStyles> {
+    struct RawFont {
+        style: CellStyle,
+        raw_color: [u8; 8],
+    }
+    struct RawXf {
+        fmt: u16,
+        font: u16,
+        fill: u16,
+        border: u16,
+        b10: u8,
+        b11: u8,
+        b12: u8,
+        b13: u8,
+    }
+    let mut raw_fonts: Vec<RawFont> = Vec::new();
+    let mut raw_fills: Vec<Option<[u8; 8]>> = Vec::new();
+    let mut raw_borders: Vec<[(u8, [u8; 8]); 4]> = Vec::new();
     let mut formats = HashMap::new();
-    let mut ids = Vec::new();
+    let mut raw_xfs: Vec<RawXf> = Vec::new();
+    let mut indexed_palette = crate::style_theme::DEFAULT_INDEXED_PALETTE;
+    let mut indexed_slot = 0usize;
     let mut in_xfs = false;
+    // Note: in `[MS-XLSB] 2.1.7.50 Styles`, `BrtIndexedColor (0x023A)` appears in `[COLORS]`
+    // AFTER `BrtFont`, `BrtFill`, `BrtBorder`, and `BrtXF`. Buffer raw 8-byte `BrtColor` values
+    // during the single streaming pass, then resolve them against the final indexed palette.
     records(data, |id, b| match id {
         0x2b if b.len() >= 25 => {
             let underline = b[8];
-            let st = CellStyle {
+            let style = CellStyle {
                 size: f32::from(word(b, 0)) / 20.,
                 bold: word(b, 4) >= 700,
                 italic: b[2] & 2 != 0,
@@ -270,10 +417,12 @@ fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<Vec
                 font: wide(b, 21)
                     .map(|(s, _)| crate::style::normalize_font(&s))
                     .unwrap_or_default(),
-                color: color(&b[12..20], palette).unwrap_or_default(),
                 ..Default::default()
             };
-            fonts.push(st);
+            raw_fonts.push(RawFont {
+                style,
+                raw_color: b[12..20].try_into().unwrap(),
+            });
         }
         0x2c if b.len() >= 6 => {
             if let Some((s, _)) = wide(b, 2) {
@@ -281,65 +430,114 @@ fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<Vec
             }
         }
         0x2d if b.len() >= 20 => {
-            fills.push(
-                (dword(b, 0) == 1)
-                    .then(|| color(&b[4..12], palette))
-                    .flatten(),
-            );
+            raw_fills.push((dword(b, 0) == 1).then(|| b[4..12].try_into().unwrap()));
         }
         0x2e if b.len() >= 51 => {
-            let side = |at: usize| Border {
-                style: crate::xls_style::map_border(b[at]),
-                color: color(&b[at + 2..at + 10], palette).unwrap_or_default(),
+            let side = |at: usize| -> (u8, [u8; 8]) {
+                (
+                    crate::xls_style::map_border(b[at]),
+                    b[at + 2..at + 10].try_into().unwrap(),
+                )
             };
-            borders.push([side(21), side(31), side(1), side(11)]);
+            raw_borders.push([side(21), side(31), side(1), side(11)]);
         }
         0x269 => in_xfs = true,
         0x26a => in_xfs = false,
         0x2f if in_xfs && b.len() >= 16 => {
-            let mut s = fonts
-                .get(usize::from(word(b, 4)))
-                .cloned()
-                .unwrap_or_default();
-            let fmt = word(b, 2);
-            s.format = formats.get(&fmt).cloned().unwrap_or_else(|| {
-                crate::xls_style::builtin_format(fmt)
-                    .unwrap_or_default()
-                    .to_owned()
+            raw_xfs.push(RawXf {
+                fmt: word(b, 2),
+                font: word(b, 4),
+                fill: word(b, 6),
+                border: word(b, 8),
+                b10: b[10],
+                b11: b[11],
+                b12: b[12],
+                b13: b[13],
             });
-            s.fill = fills.get(usize::from(word(b, 6))).copied().flatten();
-            s.border = borders
-                .get(usize::from(word(b, 8)))
-                .copied()
-                .unwrap_or_default();
-            s.halign = match b[12] & 7 {
-                1..=3 => b[12] & 7,
-                6 => 4,
-                5 | 7 => 5,
-                _ => 0,
-            };
-            s.valign = match (b[12] >> 3) & 7 {
-                0 => 1,
-                1 => 2,
-                2 => 3,
-                _ => 0,
-            };
-            s.wrap = b[12] & 0x40 != 0;
-            s.shrink_to_fit = b[13] & 1 != 0;
-            s.locked = b[13] & 16 != 0;
-            s.hidden = b[13] & 32 != 0;
-            s.vertical_text = b[10] == 255;
-            s.rotation = match b[10] {
-                0..=90 => b[10] as i16,
-                91..=180 => 90 - i16::from(b[10]),
-                _ => 0,
-            };
-            s.indent = b[11];
-            ids.push(wb.styles.intern(s));
+        }
+        0x0235 => {
+            indexed_slot = 0;
+        }
+        0x023a if b.len() >= 3 => {
+            if indexed_slot < indexed_palette.len() {
+                indexed_palette[indexed_slot] = [b[0], b[1], b[2]];
+            }
+            indexed_slot += 1;
         }
         _ => {}
     })?;
-    Ok(ids)
+
+    let fonts: Vec<XlsbFont> = raw_fonts
+        .into_iter()
+        .map(|mut rf| {
+            let explicit_color = color(&rf.raw_color, palette, &indexed_palette);
+            rf.style.color = explicit_color.unwrap_or_default();
+            XlsbFont {
+                style: rf.style,
+                explicit_color,
+            }
+        })
+        .collect();
+    let fills: Vec<Option<[u8; 3]>> = raw_fills
+        .into_iter()
+        .map(|opt| opt.and_then(|c| color(&c, palette, &indexed_palette)))
+        .collect();
+    let borders: Vec<[Border; 4]> = raw_borders
+        .into_iter()
+        .map(|sides| {
+            sides.map(|(style, raw_col)| Border {
+                style,
+                color: color(&raw_col, palette, &indexed_palette).unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    let mut xf_ids = Vec::with_capacity(raw_xfs.len());
+    for xf in raw_xfs {
+        let mut s = fonts
+            .get(usize::from(xf.font))
+            .map(|f| f.style.clone())
+            .unwrap_or_default();
+        s.format = formats.get(&xf.fmt).cloned().unwrap_or_else(|| {
+            crate::xls_style::builtin_format(xf.fmt)
+                .unwrap_or_default()
+                .to_owned()
+        });
+        s.fill = fills.get(usize::from(xf.fill)).copied().flatten();
+        s.border = borders
+            .get(usize::from(xf.border))
+            .copied()
+            .unwrap_or_default();
+        s.halign = match xf.b12 & 7 {
+            1..=3 => xf.b12 & 7,
+            6 => 4,
+            5 | 7 => 5,
+            _ => 0,
+        };
+        s.valign = match (xf.b12 >> 3) & 7 {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        };
+        s.wrap = xf.b12 & 0x40 != 0;
+        s.shrink_to_fit = xf.b13 & 1 != 0;
+        s.locked = xf.b13 & 16 != 0;
+        s.hidden = xf.b13 & 32 != 0;
+        s.vertical_text = xf.b10 == 255;
+        s.rotation = match xf.b10 {
+            0..=90 => xf.b10 as i16,
+            91..=180 => 90 - i16::from(xf.b10),
+            _ => 0,
+        };
+        s.indent = xf.b11;
+        xf_ids.push(wb.styles.intern(s));
+    }
+    Ok(XlsbStyles {
+        xf_ids,
+        fonts,
+        indexed_palette,
+    })
 }
 
 /// Read theme palette directly from an already-open `ZipArchive` without reopening the file
@@ -367,9 +565,9 @@ pub(super) fn read_styles_with_palette<R: Read + Seek>(
     style_part: Option<&str>,
     palette: &[[u8; 3]],
     wb: &mut Workbook,
-) -> Result<Vec<u16>> {
+) -> Result<XlsbStyles> {
     let Some(part) = style_part else {
-        return Ok(Vec::new());
+        return Ok(XlsbStyles::default());
     };
     styles(zip.by_name(part)?, palette, wb)
 }
@@ -378,14 +576,22 @@ pub(super) fn read_shared_strings<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     sst_part: Option<&str>,
     strict_count: bool,
-) -> Result<Vec<CellText>> {
+    fonts: &[XlsbFont],
+) -> Result<XlsbSst> {
     let Some(part) = sst_part else {
-        return Ok(Vec::new());
+        return Ok(XlsbSst {
+            strings: Vec::new(),
+            rich: HashMap::new(),
+        });
     };
     let Ok(entry) = zip.by_name(part) else {
-        return Ok(Vec::new());
+        return Ok(XlsbSst {
+            strings: Vec::new(),
+            rich: HashMap::new(),
+        });
     };
     let mut strings = Vec::new();
+    let mut rich = HashMap::new();
     let mut expected_unique: Option<usize> = None;
     let mut ext_depth = 0usize;
     let mut malformed = false;
@@ -398,7 +604,14 @@ pub(super) fn read_shared_strings<R: Read + Seek>(
             strings.reserve(unique.min(1_000_000));
         }
         0x0013 if ext_depth == 0 => {
-            if let Some((text, _)) = wide_cow(b, 1) {
+            if let Some((text, after_str)) = wide_cow(b, 1) {
+                let idx = strings.len();
+                if !fonts.is_empty()
+                    && b[0] & 0x01 != 0
+                    && let Some(runs) = decode_rich_str_runs(b, after_str, text.as_ref(), fonts)
+                {
+                    rich.insert(idx, runs);
+                }
                 strings.push(CellText::from(text.as_ref()));
             } else {
                 malformed = true;
@@ -410,7 +623,7 @@ pub(super) fn read_shared_strings<R: Read + Seek>(
     if strict_count && let Some(unique) = expected_unique {
         ensure!(strings.len() == unique, "XLSB 共享字符串计数不一致");
     }
-    Ok(strings)
+    Ok(XlsbSst { strings, rich })
 }
 
 /// Single-pass buffered sparse decoder for a BIFF12 worksheet: extracts values,
@@ -451,10 +664,11 @@ fn parse_brt_hlink(b: &[u8]) -> Option<crate::hyperlinks::RawLink> {
 pub(super) fn load_sheet_from_stream(
     data: impl Read,
     sh: &mut Sheet,
-    ids: &[u16],
-    sst: &[CellText],
+    styles: &XlsbStyles,
+    sst: &XlsbSst,
     palette: &[[u8; 3]],
 ) -> Result<(bool, Vec<crate::hyperlinks::RawLink>)> {
+    let ids = &styles.xf_ids;
     let mut row = u32::MAX;
     let mut merges = Vec::new();
     let mut raw_links = Vec::new();
@@ -465,7 +679,7 @@ pub(super) fn load_sheet_from_stream(
     records(data, |id, b| match id {
         0x0093 if b.len() >= 11 => {
             // BrtWsProp: 3 bytes flags followed by 8-byte BrtColor (`brtcolorTab`).
-            sh.tab_color = color(&b[3..11], palette);
+            sh.tab_color = color(&b[3..11], palette, &styles.indexed_palette);
         }
         0x01e5 if b.len() >= 10 => {
             // BrtWsFmtInfo: miyDefRwHeight(u16 at 6), flags(u16 at 8; bit 1 = fDyZero)
@@ -527,9 +741,39 @@ pub(super) fn load_sheet_from_stream(
                 if matches!(id, 0x0008..=0x000b) {
                     has_formulas = true;
                 }
-                if let Some(value) = decode_cell_value(id, b, sst)
+                if id == 0x003e {
+                    if b.len() >= 13
+                        && let Some((text, after_str)) = wide_cow(b, 9)
+                        && !text.is_empty()
+                    {
+                        if b[8] & 0x01 != 0
+                            && let Some(runs) = decode_rich_str_runs(
+                                &b[8..],
+                                after_str - 8,
+                                text.as_ref(),
+                                &styles.fonts,
+                            )
+                        {
+                            sh.rich.insert((row, col), runs);
+                        }
+                        sh.set(
+                            row,
+                            col,
+                            Cell {
+                                value: Value::Text(CellText::from(text.as_ref())),
+                                formula: None,
+                            },
+                        );
+                    }
+                } else if let Some(value) = decode_cell_value(id, b, &sst.strings)
                     && !value.is_empty()
                 {
+                    if id == 0x0007
+                        && b.len() >= 12
+                        && let Some(runs) = sst.rich.get(&(dword(b, 8) as usize))
+                    {
+                        sh.rich.insert((row, col), runs.clone());
+                    }
                     sh.set(row, col, Cell { value, formula: None });
                 }
             }
@@ -1018,5 +1262,273 @@ mod tests {
         );
         assert!((sh.rows.size(102) - 20.0).abs() < 0.2);
         assert!(!sh.auto_row_heights.contains(&102));
+    }
+
+    #[test]
+    fn xlsb_decodes_sst_and_inline_rich_text_runs_with_custom_indexed_palette() {
+        fn push_biff12_rec(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+            if id < 128 {
+                out.push(id as u8);
+            } else {
+                out.push(((id & 127) as u8) | 0x80);
+                out.push((id >> 7) as u8);
+            }
+            let mut len = body.len();
+            loop {
+                let mut byte = (len & 127) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+        }
+        fn push_xl_wide(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend((units.len() as u32).to_le_bytes());
+            for u in units {
+                out.extend(u.to_le_bytes());
+            }
+        }
+        fn make_brt_font(
+            pt: f32,
+            bold: bool,
+            italic: bool,
+            underline: u8,
+            vert_align: u16,
+            brt_color: [u8; 8],
+            name: &str,
+        ) -> Vec<u8> {
+            let mut b = vec![0u8; 21];
+            let twips = (pt * 20.0) as u16;
+            b[0..2].copy_from_slice(&twips.to_le_bytes());
+            b[2] = if italic { 2 } else { 0 };
+            let weight: u16 = if bold { 700 } else { 400 };
+            b[4..6].copy_from_slice(&weight.to_le_bytes());
+            b[6..8].copy_from_slice(&vert_align.to_le_bytes());
+            b[8] = underline;
+            b[12..20].copy_from_slice(&brt_color);
+            push_xl_wide(&mut b, name);
+            b
+        }
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("rich_and_indexed.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        let base_styles = crate::fixups::read_part_file(&fixture, "xl/styles.bin").unwrap();
+        let base_sheet = crate::fixups::read_part_file(&fixture, "xl/worksheets/sheet1.bin").unwrap();
+
+        // 1. Patch xl/styles.bin: add 2 custom BrtFont records, 1 custom BrtFill (indexed 11),
+        //    1 custom BrtXF pointing to that fill, AND BrtIndexedColor overrides AFTER BrtXF
+        //    (matching real MS-XLSB section order where [COLORS] follows [CELLXFS]).
+        let mut font_count = 0u16;
+        let mut fill_count = 0u16;
+        let mut xf_count = 0u16;
+        let mut in_xfs = false;
+        super::records(std::io::Cursor::new(&base_styles), |id, _| match id {
+            0x002b => font_count += 1,
+            0x002d => fill_count += 1,
+            0x0269 => in_xfs = true,
+            0x026a => in_xfs = false,
+            0x002f if in_xfs => xf_count += 1,
+            _ => {}
+        })
+        .unwrap();
+
+        let custom_idx10 = [0x12u8, 0x34, 0x56];
+        let custom_idx11 = [0xABu8, 0xCD, 0xEF];
+        let font_idx_bold_custom = font_count;
+        let font_idx_italic_rgb = font_count + 1;
+        let fill_idx_custom = fill_count;
+        let xf_idx_custom = xf_count;
+
+        let brt_color_idx10 = [0x02u8, 10, 0, 0, 0, 0, 0, 0];
+        let brt_color_idx11 = [0x02u8, 11, 0, 0, 0, 0, 0, 0];
+        let brt_color_rgb = [0x05u8, 0, 0, 0, 0x00, 0x80, 0x40, 0xFF];
+
+        let mut styles_rebuilt = Vec::with_capacity(base_styles.len() + 512);
+        let mut injected_fonts = false;
+        let mut injected_fill = false;
+        let mut injected_xf = false;
+        let mut in_xfs2 = false;
+        super::records(std::io::Cursor::new(&base_styles), |id, b| {
+            if id == 0x0264 && !injected_fonts {
+                // BrtEndFonts (0x0264)
+                let f1 = make_brt_font(12.0, true, false, 1, 0, brt_color_idx10, "微软雅黑");
+                let f2 = make_brt_font(14.0, false, true, 0, 1, brt_color_rgb, "Calibri");
+                push_biff12_rec(&mut styles_rebuilt, 0x002b, &f1);
+                push_biff12_rec(&mut styles_rebuilt, 0x002b, &f2);
+                injected_fonts = true;
+            }
+            if id == 0x025c && !injected_fill {
+                // BrtEndFills (0x025c): solid fill with custom indexed color 11
+                let mut fill = vec![0u8; 20];
+                fill[0..4].copy_from_slice(&1u32.to_le_bytes()); // fls = 1 (solid)
+                fill[4..12].copy_from_slice(&brt_color_idx11);
+                push_biff12_rec(&mut styles_rebuilt, 0x002d, &fill);
+                injected_fill = true;
+            }
+            if id == 0x0269 {
+                in_xfs2 = true;
+            }
+            if id == 0x026a && in_xfs2 && !injected_xf {
+                // BrtEndCellXFs (0x026a)
+                let mut xf = vec![0u8; 16];
+                xf[4..6].copy_from_slice(&0u16.to_le_bytes()); // font 0
+                xf[6..8].copy_from_slice(&fill_idx_custom.to_le_bytes());
+                push_biff12_rec(&mut styles_rebuilt, 0x002f, &xf);
+                injected_xf = true;
+                in_xfs2 = false;
+            }
+            if id == 0x0117 {
+                // BrtEndStyleSheet (0x0117): emit [COLORS] with custom BrtIndexedColor overrides
+                push_biff12_rec(&mut styles_rebuilt, 0x023b, &[]); // BrtBeginColorPalette
+                push_biff12_rec(&mut styles_rebuilt, 0x0235, &[]); // BrtBeginIndexedColors
+                for slot in 0..12usize {
+                    let rgb = if slot == 10 {
+                        custom_idx10
+                    } else if slot == 11 {
+                        custom_idx11
+                    } else {
+                        crate::style_theme::DEFAULT_INDEXED_PALETTE[slot]
+                    };
+                    push_biff12_rec(&mut styles_rebuilt, 0x023a, &[rgb[0], rgb[1], rgb[2], 0xFF]);
+                }
+                push_biff12_rec(&mut styles_rebuilt, 0x0236, &[]); // BrtEndIndexedColors
+                push_biff12_rec(&mut styles_rebuilt, 0x023c, &[]); // BrtEndColorPalette
+            }
+            push_biff12_rec(&mut styles_rebuilt, id, b);
+        })
+        .unwrap();
+        assert!(injected_fonts && injected_fill && injected_xf);
+        crate::patch::append_entry(&path, "xl/styles.bin", &styles_rebuilt).unwrap();
+
+        // 2. Patch xl/sharedStrings.bin with a rich BrtSSTItem (fRichStr=1) containing a surrogate-pair emoji.
+        let mut sst_bin = Vec::new();
+        let mut sst_hdr = vec![0u8; 8];
+        sst_hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sst_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        push_biff12_rec(&mut sst_bin, 0x009f, &sst_hdr); // BrtBeginSst
+        let rich_sst_text = "前缀🌱高亮尾";
+        // UTF-16 indices: 前(0) 缀(1) 🌱(2..4) 高(4) 亮(5) 尾(6)
+        let mut sst_item = vec![0x01u8]; // fRichStr = 1
+        push_xl_wide(&mut sst_item, rich_sst_text);
+        sst_item.extend(2u32.to_le_bytes()); // cRun = 2
+        sst_item.extend(2u16.to_le_bytes()); // ich = 2 (starts at 🌱)
+        sst_item.extend(font_idx_bold_custom.to_le_bytes());
+        sst_item.extend(5u16.to_le_bytes()); // ich = 5 (starts at 亮)
+        sst_item.extend(font_idx_italic_rgb.to_le_bytes());
+        push_biff12_rec(&mut sst_bin, 0x0013, &sst_item);
+        push_biff12_rec(&mut sst_bin, 0x00a0, &[]); // BrtEndSst
+        crate::patch::append_entry(&path, "xl/sharedStrings.bin", &sst_bin).unwrap();
+
+        // 3. Patch xl/worksheets/sheet1.bin: set tab color to indexed 10, inject row 200 with:
+        //    - col 0: BrtCellIsst (0x0007) referencing SST index 0 with custom indexed-11 fill XF
+        //    - col 1: BrtCellRString (0x003E) inline rich text with 2 StrRuns
+        let mut sheet_rebuilt = Vec::with_capacity(base_sheet.len() + 256);
+        let mut injected_cells = false;
+        super::records(std::io::Cursor::new(&base_sheet), |id, b| {
+            if id == 0x0093 && b.len() >= 11 {
+                let mut wsprop = b.to_vec();
+                wsprop[3..11].copy_from_slice(&brt_color_idx10);
+                push_biff12_rec(&mut sheet_rebuilt, id, &wsprop);
+                return;
+            }
+            if id == 0x0092 && !injected_cells {
+                let mut row_hdr = vec![0u8; 17];
+                row_hdr[0..4].copy_from_slice(&200u32.to_le_bytes());
+                push_biff12_rec(&mut sheet_rebuilt, 0x0000, &row_hdr);
+
+                // Col 0: BrtCellIsst (0x0007) -> SST 0, XF = xf_idx_custom
+                let mut isst_cell = vec![0u8; 12];
+                isst_cell[0..4].copy_from_slice(&0u32.to_le_bytes());
+                isst_cell[4..8].copy_from_slice(&(u32::from(xf_idx_custom)).to_le_bytes());
+                isst_cell[8..12].copy_from_slice(&0u32.to_le_bytes());
+                push_biff12_rec(&mut sheet_rebuilt, 0x0007, &isst_cell);
+
+                // Col 1: BrtCellRString (0x003E) -> "内联加粗斜体", runs at 2 and 4
+                let mut rstr_cell = vec![0u8; 9];
+                rstr_cell[0..4].copy_from_slice(&1u32.to_le_bytes());
+                rstr_cell[4..8].copy_from_slice(&0u32.to_le_bytes());
+                rstr_cell[8] = 0x01; // fRichStr = 1
+                push_xl_wide(&mut rstr_cell, "内联加粗斜体");
+                rstr_cell.extend(2u32.to_le_bytes()); // cRun = 2
+                rstr_cell.extend(2u16.to_le_bytes());
+                rstr_cell.extend(font_idx_bold_custom.to_le_bytes());
+                rstr_cell.extend(4u16.to_le_bytes());
+                rstr_cell.extend(font_idx_italic_rgb.to_le_bytes());
+                push_biff12_rec(&mut sheet_rebuilt, 0x003e, &rstr_cell);
+                injected_cells = true;
+            }
+            push_biff12_rec(&mut sheet_rebuilt, id, b);
+        })
+        .unwrap();
+        assert!(injected_cells);
+        crate::patch::append_entry(&path, "xl/worksheets/sheet1.bin", &sheet_rebuilt).unwrap();
+
+        let (wb, _) = super::super::load_xlsb(&path, false, None).unwrap();
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.tab_color, Some(custom_idx10), "tab color must use custom BrtIndexedColor");
+        assert!(!sh.rich_dirty);
+
+        // Verify custom indexed fill on (200, 0).
+        let cell_style = wb.styles.get(sh.style_of(200, 0));
+        assert_eq!(
+            cell_style.fill,
+            Some(custom_idx11),
+            "BrtFill indexed color must use BrtIndexedColor override instead of default green"
+        );
+
+        // Verify SST rich runs on (200, 0) including emoji UTF-16 offset and custom indexed font color.
+        assert_eq!(sh.value(200, 0), crate::Value::Text(rich_sst_text.into()));
+        let sst_runs = sh.rich.get(&(200, 0)).expect("BrtSSTItem rich runs must load into sheet.rich");
+        assert_eq!(sst_runs.len(), 3);
+        assert_eq!(sst_runs[0].text, "前缀");
+        assert!(sst_runs[0].is_plain());
+        assert_eq!(sst_runs[1].text, "🌱高");
+        assert!(sst_runs[1].bold && sst_runs[1].underline && !sst_runs[1].italic);
+        assert_eq!(sst_runs[1].color, Some(custom_idx10));
+        assert_eq!(sst_runs[1].size, Some(12.0));
+        assert_eq!(sst_runs[1].font.as_deref(), Some("微软雅黑"));
+        assert_eq!(sst_runs[2].text, "亮尾");
+        assert!(sst_runs[2].italic && !sst_runs[2].bold);
+        assert_eq!(sst_runs[2].vert_align, 1);
+        assert_eq!(sst_runs[2].color, Some([0x00, 0x80, 0x40]));
+        assert_eq!(sst_runs[2].size, Some(14.0));
+
+        // Verify inline BrtCellRString rich runs on (200, 1).
+        assert_eq!(sh.value(200, 1), crate::Value::Text("内联加粗斜体".into()));
+        let inline_runs = sh
+            .rich
+            .get(&(200, 1))
+            .expect("BrtCellRString inline rich runs must load into sheet.rich");
+        assert_eq!(inline_runs.len(), 3);
+        assert_eq!(inline_runs[0].text, "内联");
+        assert!(inline_runs[0].is_plain());
+        assert_eq!(inline_runs[1].text, "加粗");
+        assert!(inline_runs[1].bold);
+        assert_eq!(inline_runs[1].color, Some(custom_idx10));
+        assert_eq!(inline_runs[2].text, "斜体");
+        assert!(inline_runs[2].italic);
+        assert_eq!(inline_runs[2].color, Some([0x00, 0x80, 0x40]));
+
+        // Verify round-trip Save As to .xlsx preserves rich text and custom indexed fill.
+        let xlsx_out = scratch.path().join("converted.xlsx");
+        crate::xlsx::save_atomic(&xlsx_out, &wb).unwrap();
+        let reopened = crate::xlsx::load(&xlsx_out).unwrap();
+        let rsh = &reopened.sheets[0];
+        assert_eq!(reopened.styles.get(rsh.style_of(200, 0)).fill, Some(custom_idx11));
+        assert_eq!(rsh.rich.get(&(200, 0)).map(|v| v.len()), Some(3));
+        assert_eq!(rsh.rich.get(&(200, 0)).unwrap()[1].text, "🌱高");
+        assert_eq!(rsh.rich.get(&(200, 0)).unwrap()[1].color, Some(custom_idx10));
+        assert_eq!(rsh.rich.get(&(200, 1)).map(|v| v.len()), Some(3));
+        assert_eq!(rsh.rich.get(&(200, 1)).unwrap()[2].text, "斜体");
     }
 }

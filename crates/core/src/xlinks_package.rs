@@ -150,3 +150,117 @@ pub(super) fn update_cache(
     }
     Some(out)
 }
+
+fn open_tag_end(xml: &str, start: usize) -> Result<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Ok(i),
+            None => {}
+        }
+        i += 1;
+    }
+    anyhow::bail!("XML 开始标签未闭合")
+}
+
+/// Inject `<xxl21:alternateUrls><xxl21:absoluteUrl r:id="{rid}"/></xxl21:alternateUrls>`
+/// as the first child of `<externalBook>` inside an existing `externalLinkN.xml`, adding
+/// `xmlns:mc`, `xmlns:xxl21`, and `mc:Ignorable` (merging with any existing `mc:Ignorable`)
+/// on `<externalLink>` per `[MS-XLSX] 2.4.98`.
+pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
+    const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    const XXL21_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
+
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    let Some(book) = root
+        .children()
+        .find(|n| main_child(*n, root, "externalBook"))
+    else {
+        anyhow::bail!("externalLink 缺少 externalBook 节点");
+    };
+    let rel_ns = if root.tag_name().namespace() == Some("http://purl.oclc.org/ooxml/spreadsheetml/main")
+    {
+        "http://purl.oclc.org/ooxml/officeDocument/relationships"
+    } else {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    };
+
+    let existing_mc = root
+        .namespaces()
+        .find(|ns| ns.uri() == MC_NS)
+        .and_then(|ns| ns.name());
+    let mc_prefix = existing_mc.unwrap_or("mc");
+
+    let existing_xxl21 = root
+        .namespaces()
+        .find(|ns| ns.uri() == XXL21_NS)
+        .and_then(|ns| ns.name());
+    let xxl21_prefix = existing_xxl21.unwrap_or("xxl21");
+
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut root_extra_attrs = String::new();
+    if existing_mc.is_none() {
+        root_extra_attrs.push_str(&format!(r#" xmlns:{mc_prefix}="{MC_NS}""#));
+    }
+    if existing_xxl21.is_none() {
+        root_extra_attrs.push_str(&format!(r#" xmlns:{xxl21_prefix}="{XXL21_NS}""#));
+    }
+    if let Some(ignorable) = root.attribute_node((MC_NS, "Ignorable")) {
+        let cur = ignorable.value();
+        if !cur.split_whitespace().any(|tok| tok == xxl21_prefix) {
+            let merged = if cur.trim().is_empty() {
+                xxl21_prefix.to_owned()
+            } else {
+                format!("{} {xxl21_prefix}", cur.trim())
+            };
+            edits.push((ignorable.range_value(), xml_escape(&merged)));
+        }
+    } else {
+        root_extra_attrs.push_str(&format!(r#" {mc_prefix}:Ignorable="{xxl21_prefix}""#));
+    }
+    if !root_extra_attrs.is_empty() {
+        let root_gt = open_tag_end(xml, root.range().start)?;
+        let insert_at = if xml.as_bytes().get(root_gt.saturating_sub(1)) == Some(&b'/') {
+            root_gt - 1
+        } else {
+            root_gt
+        };
+        edits.push((insert_at..insert_at, root_extra_attrs));
+    }
+
+    let r_binding = if book.lookup_namespace_uri(Some("r")) == Some(rel_ns) {
+        String::new()
+    } else {
+        format!(r#" xmlns:r="{rel_ns}""#)
+    };
+    let alt_markup = format!(
+        r#"<{xxl21_prefix}:alternateUrls><{xxl21_prefix}:absoluteUrl{r_binding} r:id="{}"/></{xxl21_prefix}:alternateUrls>"#,
+        xml_escape(rid)
+    );
+
+    let book_start = book.range().start;
+    let book_gt = open_tag_end(xml, book_start)?;
+    if xml.as_bytes().get(book_gt.saturating_sub(1)) == Some(&b'/') {
+        let qname = xml[book_start + 1..book_gt - 1]
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("externalBook");
+        edits.push((book_gt - 1..book_gt + 1, format!(">{alt_markup}</{qname}>")));
+    } else {
+        edits.push((book_gt + 1..book_gt + 1, alt_markup));
+    }
+
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = xml.to_owned();
+    for (range, replacement) in edits.into_iter().rev() {
+        out.replace_range(range, &replacement);
+    }
+    Ok(out)
+}

@@ -2249,8 +2249,15 @@ impl DocumentTasks {
             };
             revision_barrier.wait();
             // A missing original has no package to inherit on Save As.
+            let orig_wb_path = snapshot.path.clone();
             let template_path = snapshot.path.take().filter(|p| p.exists());
             snapshot.path = template_path.clone();
+            if template_path.is_none()
+                && let Some(old_path) = orig_wb_path.as_deref()
+                && !snapshot.links.is_empty()
+            {
+                sheetcore::xlinks::rebase_links_between_paths(&mut snapshot.links, old_path, &target);
+            }
             // Saving or closing can beat the editor's debounce. Finish the
             // captured generation before serializing its formula caches.
             let autosave_compute_guard = (automatic_history_save && (recalc || audit_ctx.is_some()))

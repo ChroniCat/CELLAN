@@ -3323,6 +3323,12 @@ impl SaveReceipt {
     ) -> RetiredSaveBaselines {
         let (package_template, package_current, retired_xlsb_baseline) =
             self.apply_to_disposing_old(wb);
+        if !wb.links.is_empty()
+            && let Some(old_path) = wb.path.as_deref()
+        {
+            let old = old_path.to_owned();
+            crate::xlinks::rebase_links_between_paths(&mut wb.links, &old, target);
+        }
         wb.path = Some(target.to_owned());
         wb.draft_title = None;
         let retired_base_package = wb.base_package.take();
@@ -5162,41 +5168,72 @@ pub fn save_autosave_snapshot_to_target(
     with_autosave_budget(|| save_snapshot_to_target(target, wb))
 }
 
+pub(crate) fn save_unsigned_working_copy(
+    orig_path: Option<&Path>,
+    target: &SaveTarget,
+    mut copy: Workbook,
+) -> Result<SaveReceipt> {
+    let path = target.path();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .context("副本缺少文件扩展名")?;
+    let pending = tempfile::Builder::new()
+        .prefix(".cellan-copy-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(parent)?
+        .into_temp_path();
+    if let Some(orig_path) = orig_path
+        && !copy.links.is_empty()
+    {
+        crate::xlinks::rebase_links_between_paths(&mut copy.links, orig_path, path);
+    }
+    let source = copy.path.clone().context("缺少独立保存基准")?;
+    // The offline binary patcher requires its original path and digest.
+    // This source is the unsigned working copy in a private directory.
+    let patch_original = (copy.biff8_source.is_some() || copy.xlsb_source.is_some())
+        && source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+    let mut model = Cow::Owned(copy);
+    let mut receipt = if patch_original {
+        let receipt = save_atomic_model_inner(
+            &SaveTarget::for_workbook(&model, &source)?,
+            &mut model,
+            false,
+        )?;
+        std::fs::copy(source, &pending)?;
+        receipt
+    } else {
+        save_atomic_model_inner(&SaveTarget::capture(&pending)?, &mut model, false)?
+    };
+    if let Some(source) = receipt.package_revision.as_mut() {
+        source.path = path.to_owned();
+    }
+    target
+        .commit_export(&pending)
+        .context("目标已存在或无法写入，未替换原文件")?;
+    Ok(receipt)
+}
+
 fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt> {
     let path = target.path();
     anyhow::ensure!(
         !wb.path.as_deref().is_some_and(|source| same_file(source, path)),
         "此工作簿带有整簿签名。请使用「保存并重新签名」选择本人的证书"
     );
-    anyhow::ensure!(target.expected.is_none() && !path.try_exists()?, "未签名副本需要新的文件名，原件和已有目标已保留");
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let extension = path.extension().and_then(|ext| ext.to_str()).context("副本缺少文件扩展名")?;
-    let pending = tempfile::Builder::new()
-        .prefix(".cellan-copy-")
-        .suffix(&format!(".{extension}"))
-        .tempfile_in(parent)?
-        .into_temp_path();
-    let mut receipt = crate::document_sign::with_unsigned_snapshot(wb, |copy| {
-        let source = copy.path.clone().context("缺少独立保存基准")?;
-        // The offline binary patcher requires its original path and digest.
-        // This source is the unsigned working copy in a private directory.
-        let patch_original = (copy.biff8_source.is_some() || copy.xlsb_source.is_some())
-            && source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
-        let mut model = Cow::Owned(copy);
-        if patch_original {
-            let receipt = save_atomic_model(&SaveTarget::for_workbook(&model, &source)?, &mut model)?;
-            std::fs::copy(source, &pending)?;
-            Ok(receipt)
-        } else {
-            save_atomic_model(&SaveTarget::capture(&pending)?, &mut model)
-        }
-    })?;
-    if let Some(source) = receipt.package_revision.as_mut() {
-        source.path = path.to_owned();
-    }
-    target.commit_export(&pending).context("目标已存在或无法写入，未替换原文件")?;
-    Ok(receipt)
+    anyhow::ensure!(
+        target.expected.is_none() && !path.try_exists()?,
+        "未签名副本需要新的文件名，原件和已有目标已保留"
+    );
+    crate::document_sign::with_unsigned_snapshot(wb, |copy| {
+        save_unsigned_working_copy(wb.path.as_deref(), target, copy)
+    })
 }
 
 fn sync_save_file(file: &std::fs::File) -> Result<()> {
@@ -5403,6 +5440,14 @@ fn same_vol_async_max_bytes() -> u64 {
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    save_atomic_model_inner(target, wb, true)
+}
+
+fn save_atomic_model_inner(
+    target: &SaveTarget,
+    wb: &mut Cow<'_, Workbook>,
+    rebase_xlinks: bool,
+) -> Result<SaveReceipt> {
     // If the target carries an in-flight async open retain, wait on the background save worker
     // thread now so we obtain the authoritative open-time digest AND guarantee the source file's
     // read-only Windows mmap is unmapped before any write/replace touches `path`.
@@ -5489,6 +5534,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let mut trusted_sigs = (!is_xls && !is_xlsb && std::env::var("SC_CORRUPT_TMP").is_err())
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
+    if rebase_xlinks
+        && let Some(old_path) = wb.path.as_deref()
+        && crate::xlinks::needs_rebase_for_paths(&wb.links, old_path, path)
+    {
+        let old = old_path.to_owned();
+        crate::xlinks::rebase_links_between_paths(&mut wb.to_mut().links, &old, path);
+    }
     let provider = office::uses_provider(wb,path);
     let patch_source = biff8::objects::patch_source(wb, path);
     let fresh_objects = is_xls && !provider && patch_source.is_none() && biff8::objects::has_reports(wb);

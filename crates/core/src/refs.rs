@@ -3816,6 +3816,38 @@ pub(crate) fn parse_ext_qualifier(
     })
 }
 
+/// Locate the outer `[book]` byte range `(open, close)` inside an unquoted
+/// external qualifier (such as `[报表[终稿].xlsx]Sheet1`, `[[2026]预算.xlsx]Sheet1`,
+/// or `C:\[2026]项目\[报表[终稿].xlsx]Sheet1`).
+pub(crate) fn find_book_brackets(s: &str) -> Option<(usize, usize)> {
+    let close = s.rfind(']')?;
+    let before = &s[..close];
+    let after_sep = before.rfind(['/', '\\']).map(|p| p + 1).unwrap_or(0);
+    if before.as_bytes().get(after_sep) == Some(&b'[') {
+        return Some((after_sep, close));
+    }
+    if before.starts_with('[') {
+        return Some((0, close));
+    }
+    let bytes = before.as_bytes();
+    let mut depth = 1usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b']' => depth += 1,
+            b'[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, close));
+                }
+            }
+            _ => {}
+        }
+    }
+    before.rfind('[').map(|open| (open, close))
+}
+
 pub(crate) fn parse_quoted_ext_qualifier(
     b: &[u8],
     formula: &str,
@@ -3854,8 +3886,7 @@ pub(crate) fn parse_quoted_ext_qualifier(
     } else {
         std::borrow::Cow::Borrowed(inner_raw)
     };
-    let close = inner.rfind(']')?;
-    let open = inner[..close].rfind('[')?;
+    let (open, close) = find_book_brackets(&inner)?;
     let book_tok = if open > 0 {
         format!("{}{}", &inner[..open], &inner[open + 1..close])
     } else {
@@ -3882,15 +3913,21 @@ pub(crate) fn parse_quoted_ext_qualifier(
 }
 
 fn needs_ext_quotes(raw_book_prefix: &str, sheet: &str) -> bool {
-    if !is_unquoted_local_sheet(sheet) || !raw_book_prefix.starts_with('[') {
+    if !is_unquoted_local_sheet(sheet) {
         return true;
     }
-    raw_book_prefix.chars().any(|c| {
+    let Some(inner) = raw_book_prefix
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return true;
+    };
+    inner.chars().any(|c| {
         c.is_whitespace()
             || matches!(
                 c,
                 '\'' | '!' | ':' | ';' | ',' | '+' | '-' | '*' | '/' | '(' | ')' | '=' | '<'
-                    | '>' | '&' | '^' | '\\'
+                    | '>' | '&' | '^' | '\\' | '[' | ']'
             )
     })
 }
@@ -5820,7 +5857,7 @@ fn is_r1c1_like_sheet(name: &str) -> bool {
     }
 }
 
-fn is_unquoted_local_sheet(name: &str) -> bool {
+pub(crate) fn is_unquoted_local_sheet(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -5872,7 +5909,7 @@ fn unquote_sheet_endpoint(raw: &str) -> String {
     }
 }
 
-fn split_unquoted_ext_sheet_part(rest: &str) -> String {
+pub(crate) fn split_unquoted_ext_sheet_part(rest: &str) -> String {
     if rest.is_empty() {
         return String::new();
     }
@@ -5958,9 +5995,7 @@ pub fn rewrite_cross_workbook_qualifiers(
         if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i) {
             let qe = quoted_end(b, i, b'\'');
             let inner = formula[i + 1..qe - 1].replace("''", "'");
-            if let Some(close) = inner.rfind(']')
-                && let Some(open) = inner[..close].rfind('[')
-            {
+            if let Some((open, close)) = find_book_brackets(&inner) {
                 let book_tok = if open > 0 {
                     format!("{}{}", &inner[..open], &inner[open + 1..close])
                 } else {
