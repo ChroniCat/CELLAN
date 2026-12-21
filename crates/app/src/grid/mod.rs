@@ -2107,7 +2107,21 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = t.range;
                 let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
                 if tr.intersects(body_clip) && tr.width() > 0.0 && tr.height() > 0.0 {
-                    body_painter.rect_stroke(tr, 0.0, Stroke::new(1.0_f32, tbl_border), egui::StrokeKind::Inside);
+                    let has_visible_totals =
+                        t.totals_row && (!t.header_row || r2 > r1) && rows.size(r2) >= 1.0;
+                    if has_visible_totals {
+                        // 汇总行底边已由 TableStyle 动态绘制双下边框，仅描左/上/右外框，避免单像素底边穿插进双线缝隙。
+                        let stroke = Stroke::new(1.0_f32, tbl_border);
+                        let x_l = tr.left() + 0.5;
+                        let x_r = tr.right() - 0.5;
+                        let y_t = tr.top() + 0.5;
+                        let y_b = (tr.bottom() - 2.0).max(tr.top());
+                        body_painter.line_segment([egui::pos2(tr.left(), y_t), egui::pos2(tr.right(), y_t)], stroke);
+                        body_painter.line_segment([egui::pos2(x_l, tr.top()), egui::pos2(x_l, y_b)], stroke);
+                        body_painter.line_segment([egui::pos2(x_r, tr.top()), egui::pos2(x_r, y_b)], stroke);
+                    } else {
+                        body_painter.rect_stroke(tr, 0.0, Stroke::new(1.0_f32, tbl_border), egui::StrokeKind::Inside);
+                    }
                     if t.header_row {
                         let y = view.y.body(r1 + 1);
                         body_painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0_f32, tbl_hdr_sep));
@@ -2299,15 +2313,47 @@ impl SheetApp {
                     let (r1, c1, r2, c2) = t.range;
                     let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
                     if tr.intersects(body_clip) && tr.width() > 0.0 && tr.height() > 0.0 {
-                        body_rec.push(
-                            body_clip,
-                            egui::Shape::rect_stroke(
-                                tr,
-                                0.0,
-                                Stroke::new(1.0_f32, tbl_border),
-                                egui::StrokeKind::Inside,
-                            ),
-                        );
+                        let has_visible_totals =
+                            t.totals_row && (!t.header_row || r2 > r1) && rows.size(r2) >= 1.0;
+                        if has_visible_totals {
+                            // 汇总行底边已由 TableStyle 动态绘制双下边框，仅描左/上/右外框，避免单像素底边穿插进双线缝隙。
+                            let stroke = Stroke::new(1.0_f32, tbl_border);
+                            let x_l = tr.left() + 0.5;
+                            let x_r = tr.right() - 0.5;
+                            let y_t = tr.top() + 0.5;
+                            let y_b = (tr.bottom() - 2.0).max(tr.top());
+                            body_rec.push(
+                                body_clip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(tr.left(), y_t), egui::pos2(tr.right(), y_t)],
+                                    stroke,
+                                ),
+                            );
+                            body_rec.push(
+                                body_clip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(x_l, tr.top()), egui::pos2(x_l, y_b)],
+                                    stroke,
+                                ),
+                            );
+                            body_rec.push(
+                                body_clip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(x_r, tr.top()), egui::pos2(x_r, y_b)],
+                                    stroke,
+                                ),
+                            );
+                        } else {
+                            body_rec.push(
+                                body_clip,
+                                egui::Shape::rect_stroke(
+                                    tr,
+                                    0.0,
+                                    Stroke::new(1.0_f32, tbl_border),
+                                    egui::StrokeKind::Inside,
+                                ),
+                            );
+                        }
                         if t.header_row {
                             let y = view.y.body(r1 + 1);
                             body_rec.push(

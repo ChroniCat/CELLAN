@@ -72,40 +72,26 @@ impl SheetApp {
         let st = preview_ov
             .as_ref()
             .map_or(base_st, |p| &p.style);
-        // 表格样式：标题行与隔行条纹按当前主题适配（直接借用，避免逐格克隆 Table）
+        // 表格样式：标题行、汇总行与隔行条纹按当前主题适配（直接借用，避免逐格克隆 Table）
         let table = sh
             .tables
             .iter()
             .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3);
-        let (table_header, table_fill) = if let Some(p) = &preview_ov
+        let table_vis = if let Some(p) = &preview_ov
             && let (Some(th), Some(tf)) = (p.table_header, p.table_fill)
         {
-            (th, tf)
+            super::retained::TableCellStyle {
+                is_header: th,
+                is_total: p.table_total.unwrap_or(false),
+                fill: tf,
+                borders: [None; 4],
+            }
         } else {
-            let th = table
-                .map(|t| t.header_row && r == t.range.0)
-                .unwrap_or(false);
-            let tf = table.and_then(|t| {
-                if st.fill.is_some() {
-                    return None;
-                }
-                let (hdr_rgb, _, stripe_even, stripe_odd, _) =
-                    sheetcore::table::table_style_palette(&t.style_name);
-                if th {
-                    super::retained::theme_table_fill(true, Some(hdr_rgb), pal)
-                } else if t.header_row {
-                    let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
-                        stripe_even
-                    } else {
-                        stripe_odd
-                    };
-                    super::retained::theme_table_fill(false, row_rgb, pal)
-                } else {
-                    None
-                }
-            });
-            (th, tf)
+            super::retained::resolve_table_cell_style(table, r, st.fill.is_some(), pal)
         };
+        let table_header = table_vis.is_header;
+        let table_total = table_vis.is_total;
+        let table_fill = table_vis.fill;
         let pivot_model = if self.wb.pivots.is_empty() {
             None
         } else {
@@ -282,6 +268,7 @@ impl SheetApp {
                 let bold = st.bold
                     || cf_bold
                     || table_header
+                    || table_total
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
@@ -429,6 +416,7 @@ impl SheetApp {
                         let rb = (if plain { st.bold } else { run.bold })
                             || cf_bold
                             || table_header
+                            || table_total
                             || pivot_vis.is_some_and(|pv| pv.bold);
                         let ri = (if plain { st.italic } else { run.italic }) || cf_italic;
                         let ru = if plain {
@@ -858,6 +846,13 @@ impl SheetApp {
             }
         }
         let mut base_bd = st.border;
+        for (edge, tb) in base_bd.iter_mut().zip(table_vis.borders) {
+            if edge.style == 0
+                && let Some(b) = tb
+            {
+                *edge = b;
+            }
+        }
         if let Some(pv) = pivot_vis {
             for (edge, pb) in base_bd.iter_mut().zip(pv.borders) {
                 if edge.style == 0

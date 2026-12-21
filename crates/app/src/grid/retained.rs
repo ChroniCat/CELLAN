@@ -46,8 +46,87 @@ impl CellRenderCtx<'_> {
 pub(super) struct PreviewOverlay {
     pub(super) style: sheetcore::style::CellStyle,
     pub(super) table_header: Option<bool>,
+    pub(super) table_total: Option<bool>,
     pub(super) table_fill: Option<Option<Color32>>,
     pub(super) clear_pattern: bool,
+}
+
+/// 表格动态视觉样式（纯渲染期按 `TableStyle` 解析，不回写单元格样式表）：
+/// 表头填充与加粗、数据区隔行条纹、以及汇总行加粗与上细线 / 下双线边框。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TableCellStyle {
+    pub(super) is_header: bool,
+    pub(super) is_total: bool,
+    pub(super) fill: Option<Color32>,
+    pub(super) borders: [Option<sheetcore::style::Border>; 4],
+}
+
+/// 表格汇总行上下边框按当前画布主题适配的颜色：
+/// - 浅色 / 护眼 / 深色亮纸画布：取表格主色（`hdr_rgb`，对齐 Excel `TableStyleMedium*` 汇总线）
+/// - 深色暗底画布：取较亮的表格边框色（`border_rgb`），保证深色网格底清晰可读
+/// - 高对比度主题：取主题前景字色 `pal.text`
+#[inline]
+pub(super) fn theme_table_totals_border_rgb(
+    hdr_rgb: [u8; 3],
+    border_rgb: [u8; 3],
+    pal: theme::ThemePalette,
+) -> [u8; 3] {
+    match pal.theme.resolve() {
+        theme::AppTheme::HighContrast => [pal.text.r(), pal.text.g(), pal.text.b()],
+        theme::AppTheme::Dark if is_dark_canvas(pal) => border_rgb,
+        _ => hdr_rgb,
+    }
+}
+
+/// 解析单个表格单元格在当前主题下的动态 TableStyle 视觉属性。
+pub(super) fn resolve_table_cell_style(
+    table: Option<&sheetcore::table::Table>,
+    r: u32,
+    has_explicit_fill: bool,
+    pal: theme::ThemePalette,
+) -> TableCellStyle {
+    let Some(t) = table else {
+        return TableCellStyle::default();
+    };
+    let is_header = t.header_row && r == t.range.0;
+    let is_total = t.totals_row && r == t.range.2 && !is_header;
+    let (hdr_rgb, _, stripe_even, stripe_odd, border_rgb) =
+        sheetcore::table::table_style_palette(&t.style_name);
+    let fill = if has_explicit_fill {
+        None
+    } else if is_header {
+        theme_table_fill(true, Some(hdr_rgb), pal)
+    } else if is_total {
+        // 汇总行不套用数据区隔行条纹底色，保持干净底面以突出加粗文字与上单下双汇总线（对齐 Excel TableStyle）
+        None
+    } else if t.header_row {
+        let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
+            stripe_even
+        } else {
+            stripe_odd
+        };
+        theme_table_fill(false, row_rgb, pal)
+    } else {
+        None
+    };
+    let mut borders = [None; 4];
+    if is_total {
+        let color = theme_table_totals_border_rgb(hdr_rgb, border_rgb, pal);
+        borders[sheetcore::style::BorderSide::Top.idx()] = Some(sheetcore::style::Border {
+            style: 1,
+            color,
+        });
+        borders[sheetcore::style::BorderSide::Bottom.idx()] = Some(sheetcore::style::Border {
+            style: 4,
+            color,
+        });
+    }
+    TableCellStyle {
+        is_header,
+        is_total,
+        fill,
+        borders,
+    }
 }
 
 /// Cache only the automatically inferred region. Table membership and totals
@@ -135,7 +214,7 @@ pub(super) fn apply_live_preview_to_cell(
         } else if is_total {
             st.bold = true;
             st.color = [0, 0, 0];
-            theme_table_fill(false, stripe_even.or(stripe_odd), pal)
+            None
         } else {
             st.bold = false;
             st.color = [0, 0, 0];
@@ -147,15 +226,28 @@ pub(super) fn apply_live_preview_to_cell(
             theme_table_fill(false, row_rgb, pal)
         };
         st.fill = eff_table_fill.map(|c32| [c32.r(), c32.g(), c32.b()]);
-        let b = sheetcore::style::Border {
-            style: 1,
-            color: border_col,
-        };
-        st.border[sheetcore::style::BorderSide::Top.idx()] = b;
-        st.border[sheetcore::style::BorderSide::Bottom.idx()] = b;
+        if is_total {
+            let total_col = theme_table_totals_border_rgb(hdr_fill, border_col, pal);
+            st.border[sheetcore::style::BorderSide::Top.idx()] = sheetcore::style::Border {
+                style: 1,
+                color: total_col,
+            };
+            st.border[sheetcore::style::BorderSide::Bottom.idx()] = sheetcore::style::Border {
+                style: 4,
+                color: total_col,
+            };
+        } else {
+            let b = sheetcore::style::Border {
+                style: 1,
+                color: border_col,
+            };
+            st.border[sheetcore::style::BorderSide::Top.idx()] = b;
+            st.border[sheetcore::style::BorderSide::Bottom.idx()] = b;
+        }
         return Some(PreviewOverlay {
             style: st,
             table_header: Some(is_header),
+            table_total: Some(is_total),
             table_fill: Some(eff_table_fill),
             clear_pattern: true,
         });
@@ -173,6 +265,7 @@ pub(super) fn apply_live_preview_to_cell(
     Some(PreviewOverlay {
         style: st,
         table_header: None,
+        table_total: None,
         table_fill: None,
         clear_pattern,
     })
@@ -1267,40 +1360,27 @@ impl SheetApp {
                 .display_pattern_of(sid)
                 .map(std::borrow::Cow::into_owned)
         };
-        let (table_header, table_fill) = if let Some(p) = &preview_ov
+        let table_vis = if let Some(p) = &preview_ov
             && let (Some(th), Some(tf)) = (p.table_header, p.table_fill)
         {
-            (th, tf)
+            TableCellStyle {
+                is_header: th,
+                is_total: p.table_total.unwrap_or(false),
+                fill: tf,
+                borders: [None; 4],
+            }
         } else if sh.tables.is_empty() {
-            (false, None)
-        } else if let Some(t) = sh
-            .tables
-            .iter()
-            .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
-        {
-            let (hdr_rgb, _, stripe_even, stripe_odd, _) =
-                sheetcore::table::table_style_palette(&t.style_name);
-            let th = t.header_row && r == t.range.0;
-            let fill = if st.fill.is_none() {
-                if th {
-                    theme_table_fill(true, Some(hdr_rgb), pal)
-                } else if t.header_row {
-                    let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
-                        stripe_even
-                    } else {
-                        stripe_odd
-                    };
-                    theme_table_fill(false, row_rgb, pal)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            (th, fill)
+            TableCellStyle::default()
         } else {
-            (false, None)
+            let table = sh
+                .tables
+                .iter()
+                .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3);
+            resolve_table_cell_style(table, r, st.fill.is_some(), pal)
         };
+        let table_header = table_vis.is_header;
+        let table_total = table_vis.is_total;
+        let table_fill = table_vis.fill;
         let pivot_model = if rc.wb.pivots.is_empty() {
             None
         } else {
@@ -1450,6 +1530,7 @@ impl SheetApp {
                 let bold = st.bold
                     || cf_bold
                     || table_header
+                    || table_total
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || cf_italic;
                 let fs = (st.size * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
@@ -1549,6 +1630,7 @@ impl SheetApp {
                         let rb = (if plain { st.bold } else { run.bold })
                             || cf_bold
                             || table_header
+                            || table_total
                             || pivot_vis.is_some_and(|pv| pv.bold);
                         let ri = (if plain { st.italic } else { run.italic }) || cf_italic;
                         let ru = if plain {
@@ -1994,6 +2076,13 @@ impl SheetApp {
         let cf_icon = ov.and_then(|o| o.icon.clone());
 
         let mut base_borders = st.border;
+        for (edge, tb) in base_borders.iter_mut().zip(table_vis.borders) {
+            if edge.style == 0
+                && let Some(b) = tb
+            {
+                *edge = b;
+            }
+        }
         if let Some(pv) = pivot_vis {
             for (edge, pb) in base_borders.iter_mut().zip(pv.borders) {
                 if edge.style == 0
@@ -3174,5 +3263,334 @@ mod tests {
         let ih = CellTextInsets::new_scaled(&st, false, false, 0.5);
         assert!((i2.indent_px - i1.indent_px * 2.0).abs() < 0.01);
         assert!((ih.indent_px - i1.indent_px * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_totals_row_dynamic_style_and_theme_adaptation() {
+        use sheetcore::style::{Border, BorderSide};
+        use sheetcore::table::{Table, table_style_palette};
+
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let eyecare = theme::palette_for(theme::AppTheme::EyeCare);
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let dark_paper = effective_grid_palette(dark, true);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+
+        let mut table = Table {
+            name: "Orders".into(),
+            display: "Orders".into(),
+            range: (4, 0, 8, 3),
+            columns: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            header_row: true,
+            totals_row: true,
+            style_name: "TableStyleMedium2".into(),
+            ..Table::default()
+        };
+        let (hdr_rgb, _, stripe_even, stripe_odd, border_rgb) =
+            table_style_palette(&table.style_name);
+
+        // 1) Header, alternating body rows, and totals row in light theme.
+        let hdr = resolve_table_cell_style(Some(&table), 4, false, light);
+        assert!(hdr.is_header && !hdr.is_total);
+        assert_eq!(hdr.fill, Some(Color32::from_rgb(hdr_rgb[0], hdr_rgb[1], hdr_rgb[2])));
+        assert_eq!(hdr.borders, [None; 4]);
+
+        let odd_body = resolve_table_cell_style(Some(&table), 5, false, light);
+        assert!(!odd_body.is_header && !odd_body.is_total);
+        assert_eq!(
+            odd_body.fill,
+            stripe_odd.map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+        );
+        assert_eq!(odd_body.borders, [None; 4]);
+
+        let even_body = resolve_table_cell_style(Some(&table), 6, false, light);
+        assert!(!even_body.is_header && !even_body.is_total);
+        assert_eq!(
+            even_body.fill,
+            stripe_even.map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+        );
+        assert_eq!(even_body.borders, [None; 4]);
+
+        let tot_light = resolve_table_cell_style(Some(&table), 8, false, light);
+        assert!(!tot_light.is_header && tot_light.is_total);
+        assert_eq!(tot_light.fill, None, "totals row must not inherit zebra stripe fill");
+        assert_eq!(tot_light.borders[BorderSide::Left.idx()], None);
+        assert_eq!(tot_light.borders[BorderSide::Right.idx()], None);
+        assert_eq!(
+            tot_light.borders[BorderSide::Top.idx()],
+            Some(Border { style: 1, color: hdr_rgb })
+        );
+        assert_eq!(
+            tot_light.borders[BorderSide::Bottom.idx()],
+            Some(Border { style: 4, color: hdr_rgb })
+        );
+
+        // 2) Theme adaptation: EyeCare and Dark+Paper keep hdr_rgb; Dark uses border_rgb; HC uses pal.text.
+        assert_eq!(
+            resolve_table_cell_style(Some(&table), 8, false, eyecare).borders[BorderSide::Top.idx()],
+            Some(Border { style: 1, color: hdr_rgb })
+        );
+        assert_eq!(
+            resolve_table_cell_style(Some(&table), 8, false, dark_paper).borders[BorderSide::Bottom.idx()],
+            Some(Border { style: 4, color: hdr_rgb })
+        );
+        let tot_dark = resolve_table_cell_style(Some(&table), 8, false, dark);
+        assert_eq!(
+            tot_dark.borders[BorderSide::Top.idx()],
+            Some(Border { style: 1, color: border_rgb })
+        );
+        assert_eq!(
+            tot_dark.borders[BorderSide::Bottom.idx()],
+            Some(Border { style: 4, color: border_rgb })
+        );
+        let dark_border_c32 = Color32::from_rgb(border_rgb[0], border_rgb[1], border_rgb[2]);
+        assert!(
+            contrast_ratio(dark_border_c32, dark.grid_bg) >= 4.5,
+            "dark-mode totals border must maintain strong contrast on dark grid_bg"
+        );
+        let tot_hc = resolve_table_cell_style(Some(&table), 8, false, hc);
+        let hc_rgb = [hc.text.r(), hc.text.g(), hc.text.b()];
+        assert_eq!(
+            tot_hc.borders[BorderSide::Bottom.idx()],
+            Some(Border { style: 4, color: hc_rgb })
+        );
+
+        // 3) Live style preview matches dynamic totals row styling (bold + clean fill + thin top + double bottom).
+        let preview = crate::wps_menus::LiveStylePreview {
+            table_style_name: Some("TableStyleMedium7".into()),
+            ..Default::default()
+        };
+        let (green_hdr, _, _, _, _) = table_style_palette("TableStyleMedium7");
+        let ov = apply_live_preview_to_cell(
+            &sheetcore::style::CellStyle::default(),
+            &preview,
+            &[],
+            Some((4, 0, 8, 3, true)),
+            8,
+            1,
+            light,
+        )
+        .expect("live preview must apply to totals row");
+        assert_eq!(ov.table_header, Some(false));
+        assert_eq!(ov.table_total, Some(true));
+        assert_eq!(ov.table_fill, Some(None));
+        assert!(ov.style.bold);
+        assert_eq!(ov.style.border[BorderSide::Top.idx()], Border { style: 1, color: green_hdr });
+        assert_eq!(ov.style.border[BorderSide::Bottom.idx()], Border { style: 4, color: green_hdr });
+
+        // 4) Headerless table with totals_row still styles its bottom row as totals;
+        //    degenerate 1-row table prioritizes header; totals_row=false restores normal stripe & no borders.
+        let headerless = Table { header_row: false, ..table.clone() };
+        assert!(resolve_table_cell_style(Some(&headerless), 8, false, light).is_total);
+
+        let degenerate = Table { range: (4, 0, 4, 3), ..table.clone() };
+        let deg_vis = resolve_table_cell_style(Some(&degenerate), 4, false, light);
+        assert!(deg_vis.is_header && !deg_vis.is_total);
+        assert_eq!(deg_vis.borders, [None; 4]);
+
+        let fp_with_totals = grid_render_cache::tables_fingerprint(std::slice::from_ref(&table));
+        table.totals_row = false;
+        let fp_without_totals = grid_render_cache::tables_fingerprint(std::slice::from_ref(&table));
+        assert_ne!(
+            fp_with_totals, fp_without_totals,
+            "toggling totals_row must invalidate retained grid cell cache via tables_fingerprint"
+        );
+        let last_plain = resolve_table_cell_style(Some(&table), 8, false, light);
+        assert!(!last_plain.is_total);
+        assert_eq!(last_plain.borders, [None; 4]);
+    }
+
+    #[test]
+    fn table_totals_row_renders_bold_and_top_double_bottom_borders_in_retained_and_dump_paths() {
+        use sheetcore::cf::{DxfBorder, Overlay};
+        use sheetcore::model::{Cell, Value};
+        use sheetcore::richtext::RichRun;
+        use sheetcore::style::{Border, BorderSide, CellStyle};
+        use sheetcore::table::{Table, table_style_palette};
+
+        let _env = crate::test_env::TestEnv::new("table-totals-row-dynamic-style");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+
+        let (hdr_rgb, _, _, _, _) = table_style_palette("TableStyleMedium2");
+        let explicit_top = Border { style: 2, color: [192, 0, 0] };
+        let explicit_fill = [255, 242, 204];
+        let custom_sid = app.wb.styles.intern(CellStyle {
+            fill: Some(explicit_fill),
+            border: [
+                Border::default(),
+                Border::default(),
+                explicit_top,
+                Border::default(),
+            ],
+            ..CellStyle::default()
+        });
+
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("订单"), formula: None });
+            sh.set(1, 0, Cell { value: Value::text("ORD-1"), formula: None });
+            sh.set(2, 0, Cell { value: Value::text("ORD-2"), formula: None });
+            // Row 3 is the Table totals row:
+            // col 0: plain unstyled text (like 02_rendering_layout.xlsx row 5005)
+            // col 1: completely empty totals cell (must still get top/bottom borders)
+            // col 2: cell with explicit fill + explicit top medium border
+            // col 3: rich-text totals cell (runs must also become bold)
+            sh.set(3, 0, Cell { value: Value::text("总计"), formula: None });
+            sh.set(3, 2, Cell { value: Value::Number(1234.0), formula: None });
+            sh.set_style(3, 2, custom_sid);
+            sh.set(3, 3, Cell { value: Value::text("含税合计"), formula: None });
+            sh.rich.insert(
+                (3, 3),
+                vec![
+                    RichRun::plain("含税"),
+                    RichRun {
+                        bold: false,
+                        ..RichRun::plain("合计")
+                    },
+                ],
+            );
+            sh.tables.push(Table {
+                name: "RenderingOrders".into(),
+                display: "RenderingOrders".into(),
+                range: (0, 0, 3, 3),
+                columns: vec!["订单".into(), "备注".into(), "金额".into(), "说明".into()],
+                header_row: true,
+                totals_row: true,
+                style_name: "TableStyleMedium2".into(),
+                ..Table::default()
+            });
+        }
+
+        let mut cf_map = std::collections::HashMap::new();
+        cf_map.insert(
+            (3, 2),
+            Overlay {
+                border: Some(DxfBorder {
+                    sides: [None, None, None, Some(("thick".into(), [0, 128, 0]))],
+                }),
+                ..Overlay::default()
+            },
+        );
+
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let error_marks = std::collections::HashSet::new();
+        let locks = sheetcore::sync::LockTable::new(30_000);
+        let rc = CellRenderCtx {
+            wb: &app.wb,
+            sheet_idx: 0,
+            layout_zoom: 1.0,
+            font_zoom: 1.0,
+            paint_scale: 1.0,
+            show_formulas: false,
+            text_spill: true,
+            tabular_nums: false,
+            ec_bg: false,
+            ec_color: Color32::GREEN,
+            error_marks: &error_marks,
+            net_site: None,
+            locks: &locks,
+            has_notes: false,
+            has_spanned_links: false,
+            cf_map: &cf_map,
+            grid_pal: light,
+            painter: &painter,
+            live_preview: None,
+            preview_rects: &[],
+            preview_table_rect: None,
+        };
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(100.0, 22.0));
+        let mut caches = grid_render_cache::Rules::default();
+
+        // Data row (2, 0) is NOT bold and has NO dynamic borders.
+        let body_cell = SheetApp::build_prepared_cell(&rc, &mut caches, rect, 2, 0, None);
+        assert_eq!(body_cell.borders, [Border::default(); 4]);
+        let body_font = match &body_cell.text {
+            grid_render_cache::PreparedText::Single { galley, .. } => {
+                galley.job.sections[0].format.font_id.clone()
+            }
+            _ => panic!("expected Single text for body row"),
+        };
+
+        // Totals row (3, 0): bold font, clean non-striped background, thin top + double bottom border.
+        let tot_text_cell = SheetApp::build_prepared_cell(&rc, &mut caches, rect, 3, 0, None);
+        assert_eq!(tot_text_cell.bg_fill, None);
+        assert_eq!(tot_text_cell.borders[BorderSide::Left.idx()].style, 0);
+        assert_eq!(tot_text_cell.borders[BorderSide::Right.idx()].style, 0);
+        assert_eq!(
+            tot_text_cell.borders[BorderSide::Top.idx()],
+            Border { style: 1, color: hdr_rgb }
+        );
+        assert_eq!(
+            tot_text_cell.borders[BorderSide::Bottom.idx()],
+            Border { style: 4, color: hdr_rgb }
+        );
+        let expected_bold_font = cell_display_font(&ctx, "", 11.0 * 4.0 / 3.0, true, false, false, "总计");
+        let tot_font = match &tot_text_cell.text {
+            grid_render_cache::PreparedText::Single { galley, .. } => {
+                galley.job.sections[0].format.font_id.clone()
+            }
+            _ => panic!("expected Single text for totals row"),
+        };
+        assert_eq!(tot_font, expected_bold_font, "totals row cell must use bold display font");
+        assert_ne!(tot_font.family, body_font.family, "totals row bold family must differ from body row regular family");
+
+        // Empty totals row cell (3, 1): still gets top thin + bottom double borders across the table.
+        let tot_empty_cell = SheetApp::build_prepared_cell(&rc, &mut caches, rect, 3, 1, None);
+        assert_eq!(tot_empty_cell.bg_fill, None);
+        assert_eq!(
+            tot_empty_cell.borders[BorderSide::Top.idx()],
+            Border { style: 1, color: hdr_rgb }
+        );
+        assert_eq!(
+            tot_empty_cell.borders[BorderSide::Bottom.idx()],
+            Border { style: 4, color: hdr_rgb }
+        );
+
+        // Precedence on (3, 2): explicit fill kept, explicit Top border (style 2) kept,
+        // CF Bottom border (thick = style 3) overrides dynamic double border.
+        let tot_override = SheetApp::build_prepared_cell(&rc, &mut caches, rect, 3, 2, None);
+        assert_eq!(
+            tot_override.bg_fill,
+            Some(Color32::from_rgb(explicit_fill[0], explicit_fill[1], explicit_fill[2]))
+        );
+        assert_eq!(tot_override.borders[BorderSide::Top.idx()], explicit_top);
+        assert_eq!(
+            tot_override.borders[BorderSide::Bottom.idx()],
+            Border { style: Border::from_ooxml_name("thick"), color: [0, 128, 0] }
+        );
+
+        // Rich-text totals cell (3, 3): every run inherits totals-row bold font.
+        let tot_rich = SheetApp::build_prepared_cell(&rc, &mut caches, rect, 3, 3, None);
+        let (expected_rich_bold_fam, _, _) = bold_font("", 11.0 * 4.0 / 3.0);
+        match &tot_rich.text {
+            grid_render_cache::PreparedText::Rich { galley, .. } => {
+                assert_eq!(galley.job.sections.len(), 2);
+                for sec in &galley.job.sections {
+                    assert_eq!(
+                        sec.format.font_id.family, expected_rich_bold_fam,
+                        "every rich run on totals row must render bold"
+                    );
+                }
+            }
+            _ => panic!("expected Rich text for (3,3)"),
+        }
+
+        // Immediate/dump paint path (`paint_cell`) matches retained path on borders.
+        let mut dump = Vec::new();
+        app.paint_cell(&painter, rect, 3, 0, None, None, true, &mut dump);
+        assert!(
+            dump.iter().any(|line| line.starts_with("border (3,0)") && line.contains("上1 下4")),
+            "paint_cell dump must emit thin top (1) + double bottom (4) borders, got: {dump:?}"
+        );
+        let mut dump_empty = Vec::new();
+        app.paint_cell(&painter, rect, 3, 1, None, None, true, &mut dump_empty);
+        assert!(
+            dump_empty.iter().any(|line| line.starts_with("border (3,1)") && line.contains("上1 下4")),
+            "paint_cell dump must emit borders even on empty totals row cells, got: {dump_empty:?}"
+        );
     }
 }
