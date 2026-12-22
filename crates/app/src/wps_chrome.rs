@@ -555,7 +555,7 @@ struct SheetTabScrollState {
     last_line_wheel_time: f64,
     line_wheel_dir: i8,
     line_wheel_streak: u8,
-    /// `<` / `>` 翻页按钮长按连续滚动状态：(按钮序号 0=左/1=右, 按下时间, 是否已进入连续滚动)。
+    /// `<` / `>` 翻页按钮长按连续滚动状态（`|<` / `>|` 单击直达端点，不参与长按）：(按钮序号 0=左/1=右, 按下时间, 是否已进入连续滚动)。
     nav_hold: Option<(usize, f64, bool)>,
 }
 
@@ -926,6 +926,12 @@ mod sheet_tab_tests {
             )
         };
         let assert_left_controls_pinned = |out: &egui::FullOutput, expected: &(Rect, Rect, Rect), label: &str| {
+            let first = ctx.read_response(egui::Id::new(("tabscroll", 2usize))).expect("first nav button missing").rect;
+            let last = ctx.read_response(egui::Id::new(("tabscroll", 3usize))).expect("last nav button missing").rect;
+            assert!(
+                first.right() <= expected.0.left() && expected.1.right() <= last.left() && last.right() <= expected.2.left(),
+                "控件须按 |< < > >| ... 排列且互不重叠 ({label})"
+            );
             let l = ctx.read_response(egui::Id::new(("tabscroll", 0usize))).expect("left nav button missing").rect;
             let r = ctx.read_response(egui::Id::new(("tabscroll", 1usize))).expect("right nav button missing").rect;
             let list = ctx.read_response(egui::Id::new("sheet_list_button")).expect("sheet list button missing").rect;
@@ -1400,6 +1406,65 @@ mod sheet_tab_tests {
     }
 
     #[test]
+    fn sheet_tab_first_last_buttons_jump_to_strip_ends_without_switching_sheet() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-first-last");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        let nav = |i: usize| ctx.read_response(egui::Id::new(("tabscroll", i))).expect("nav button").rect.center();
+        let click = |app: &mut SheetApp, i: usize| {
+            let pos = nav(i);
+            frame(&ctx, app, button_event(pos, true));
+            frame(&ctx, app, button_event(pos, false));
+            for _ in 0..120 {
+                frame(&ctx, app, Vec::new());
+            }
+        };
+
+        // 标签未溢出：两个按钮常驻但不可点
+        app.app.prefs.smooth_scroll = false;
+        frame(&ctx, &mut app, Vec::new());
+        for i in [2, 3] {
+            assert!(!ctx.read_response(egui::Id::new(("tabscroll", i))).unwrap().sense.senses_click());
+            click(&mut app, i);
+            assert_eq!(app.doc.view.tab_scroll, 0.0);
+        }
+
+        for i in 1..=30 {
+            app.wb.sheets.push(sheetcore::Sheet::new(&format!("回款明细{i:02}")));
+        }
+        for smooth in [false, true] {
+            app.app.prefs.smooth_scroll = smooth;
+            assert!(app.activate_sheet_tab(1) || app.sheet_idx == 1);
+            frame(&ctx, &mut app, Vec::new());
+            let dirty = app.wb.dirty;
+
+            click(&mut app, 3);
+            let end = frame(&ctx, &mut app, Vec::new());
+            let (text, clip, _) = text_rect(&end, "回款明细30").expect("last tab visible");
+            assert!(clip.contains_rect(text), "smooth={smooth}: 末张标签应完整可见");
+            assert!(!ctx.read_response(egui::Id::new(("tabscroll", 3usize))).unwrap().sense.senses_click());
+
+            click(&mut app, 2);
+            assert_eq!(app.doc.view.tab_scroll, 0.0, "smooth={smooth}");
+            assert!(!ctx.read_response(egui::Id::new(("tabscroll", 2usize))).unwrap().sense.senses_click());
+
+            assert_eq!(app.sheet_idx, 1, "滚动标签条不得切换活动工作表");
+            assert_eq!(app.wb.dirty, dirty, "滚动标签条不得标记修改");
+        }
+
+        // 窄窗口下标签区仍保留可视宽度，且不与控件重叠
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(480.0, 420.0))),
+            ..Default::default()
+        }, |ctx| app.draw_wps_bottom_bar(ctx));
+        let list = ctx.read_response(egui::Id::new("sheet_list_button")).unwrap().rect;
+        let plus = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect;
+        assert!(plus.left() - list.right() >= 56.0, "list={list:?}, plus={plus:?}");
+    }
+
+    #[test]
     fn sheet_tab_list_click_preserves_formula_picking_and_plain_click_group_behavior() {
         let env = crate::test_env::TestEnv::new("sheet-tab-list-pick");
         env.sc("SC_AUTO_SHARE", "0");
@@ -1672,7 +1737,7 @@ mod sheet_tab_tests {
         let run_bar = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 420.0))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 420.0))),
                     events,
                     modifiers,
                     ..Default::default()
@@ -1782,7 +1847,8 @@ mod sheet_tab_tests {
 
         // 把最后一张表「资产负债表」Ctrl+拖到其右侧空白区 -> 追加在最末位
         let after_mid = settle(&mut app);
-        let bs = tab_rect(&after_mid, "资产负债表");
+        let (bs, bs_clip, _) = text_rect(&after_mid, "资产负债表").unwrap();
+        assert!(bs_clip.contains(bs.center()), "拖拽起点须落在可见标签上: tab={bs:?}, clip={bs_clip:?}");
         let past_last = egui::pos2(bs.right() + 36.0, bs.center().y);
         run_bar(&mut app, btn(bs.center(), true, ctrl_mods), ctrl_mods);
         run_bar(&mut app, vec![egui::Event::PointerMoved(bs.center() + Vec2::new(12.0, 0.0))], ctrl_mods);
@@ -5871,8 +5937,10 @@ impl SheetApp {
                     && !self.can_switch_target_for_formula_ref()
                     && self.editor.wiz_pick.is_none();
 
+                // 左侧五个控件占 124px，窄窗口下仍给标签留出与原先相同的最小可视宽度。
+                let min_split_x = rect.left() + 228.0;
                 let split_x = (rect.left() + rect.width() * ratio)
-                    .clamp(rect.left() + 180.0, (rect.right() - 160.0).max(rect.left() + 180.0));
+                    .clamp(min_split_x, (rect.right() - 160.0).max(min_split_x));
                 let left_rect = Rect::from_min_max(rect.min, egui::pos2(split_x - 4.0, rect.bottom()));
                 let split_rect = Rect::from_min_max(egui::pos2(split_x - 4.0, rect.top()), egui::pos2(split_x + 4.0, rect.bottom()));
                 let hsb_right = (rect.right() - SB).max(split_x + 24.0);
@@ -5880,8 +5948,8 @@ impl SheetApp {
 
                 let content_left = left_rect.left() + 8.0;
                 let content_right = left_rect.right() - 32.0;
-                // 左侧 `<`、`>`、`...`（工作表列表）常驻固定槽位，对齐 Excel/WPS，不随分割条拖动或窗口缩放突然消失/跳动。
-                const NAV_WIDTH: f32 = 76.0;
+                // 左侧 `|<`、`<`、`>`、`>|`、`...`（工作表列表）常驻固定槽位，对齐 Excel/WPS，不随分割条拖动或窗口缩放突然消失/跳动。
+                const NAV_WIDTH: f32 = 124.0;
                 let scroll_left = content_left + NAV_WIDTH;
                 let scroll_rect = Rect::from_min_max(
                     egui::pos2(scroll_left, left_rect.top()),
@@ -6480,14 +6548,17 @@ impl SheetApp {
                 }
                 ctx.data_mut(|d| d.insert_temp(sheet_anim_id, sheet_anim));
 
-                for (i, (d, label)) in [
-                    (-1.0, crate::i18n::pick("工作表标签左移", "Scroll sheet tabs left")),
-                    (1.0, crate::i18n::pick("工作表标签右移", "Scroll sheet tabs right")),
+                // (控件序号, 方向, 是否直达端点, 名称)，按 `|<  <  >  >|` 从左到右排列；只滚动标签条，不切换活动表。
+                for (slot, (i, d, to_end, label)) in [
+                    (2usize, -1.0_f32, true, crate::i18n::pick("滚动到最左侧工作表标签", "Scroll to first sheet tab")),
+                    (0, -1.0, false, crate::i18n::pick("工作表标签左移", "Scroll sheet tabs left")),
+                    (1, 1.0, false, crate::i18n::pick("工作表标签右移", "Scroll sheet tabs right")),
+                    (3, 1.0, true, crate::i18n::pick("滚动到最右侧工作表标签", "Scroll to last sheet tab")),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
+                    let b = Rect::from_min_size(egui::pos2(content_left + slot as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                     let can = if d < 0.0 {
                         self.doc.view.tab_scroll > 0.5
                             || tab_scroll_state.target.is_some_and(|t| t > 0.5)
@@ -6508,7 +6579,7 @@ impl SheetApp {
                         ui.painter().rect_filled(b.shrink(4.0), 3.0, nav_bg);
                     }
                     let mut was_continuous_hold = false;
-                    if resp.is_pointer_button_down_on() && can {
+                    if resp.is_pointer_button_down_on() && can && !to_end {
                         match tab_scroll_state.nav_hold {
                             Some((idx, start, held)) if idx == i => {
                                 let elapsed = now - start;
@@ -6546,7 +6617,9 @@ impl SheetApp {
                             .target
                             .unwrap_or(self.doc.view.tab_scroll)
                             .clamp(0.0, max_tab_scroll);
-                        let boundary = if d < 0.0 {
+                        let boundary = if to_end {
+                            None
+                        } else if d < 0.0 {
                             sheet_tabs.iter().rev().find(|tab| tab.start < anchor - 0.5)
                         } else {
                             sheet_tabs.iter().find(|tab| tab.start > anchor + 0.5)
@@ -6571,15 +6644,16 @@ impl SheetApp {
                         ui_kit::focus_ring(ui, &resp, b.shrink(3.0), 3.0);
                         resp.on_hover_text(label);
                     }
-                    if d < 0.0 {
-                        ui_kit::caret_left(ui, c, nav_col);
-                    } else {
-                        ui_kit::caret_right(ui, c, nav_col);
+                    match (d < 0.0, to_end) {
+                        (true, true) => ui_kit::caret_first(ui, c, nav_col),
+                        (true, false) => ui_kit::caret_left(ui, c, nav_col),
+                        (false, false) => ui_kit::caret_right(ui, c, nav_col),
+                        (false, true) => ui_kit::caret_last(ui, c, nav_col),
                     }
                 }
                 tab_scroll_state.last_scroll = self.doc.view.tab_scroll;
                 ctx.data_mut(|d| d.insert_temp(tab_scroll_state_id, tab_scroll_state));
-                let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
+                let list = Rect::from_min_size(egui::pos2(content_left + 96.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                 let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
                 ui_kit::a11y_name(&resp, crate::i18n::pick("工作表列表", "Worksheet list"), true, None);
                 let list_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered());

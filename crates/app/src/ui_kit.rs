@@ -2264,6 +2264,26 @@ pub fn caret_left(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
     ));
 }
 
+/// 直达最左端 `|<`：左向折线箭头加左侧竖线
+pub fn caret_first(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
+    caret_left(ui, center + Vec2::new(1.5, 0.0), color);
+    caret_end_bar(ui, center - Vec2::new(2.5, 0.0), color);
+}
+
+/// 直达最右端 `>|`：右向折线箭头加右侧竖线
+pub fn caret_last(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
+    caret_right(ui, center - Vec2::new(1.5, 0.0), color);
+    caret_end_bar(ui, center + Vec2::new(2.5, 0.0), color);
+}
+
+fn caret_end_bar(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
+    ui.painter().vline(
+        center.x,
+        center.y - 3.2..=center.y + 3.2,
+        Stroke::new(CARET_STROKE_W, color),
+    );
+}
+
 /// 向上细折线箭头（收起面板）
 pub fn caret_up(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
     let st = Stroke::new(CARET_STROKE_W, color);
