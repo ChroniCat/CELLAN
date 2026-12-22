@@ -1975,10 +1975,8 @@ fn open_presave_vault_cached(
 /// skip redundant legacy timeline writes for workbooks above 32 MiB so large media-heavy
 /// workbooks never stall Ctrl+S or evict every other workbook's legacy history.
 const LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum file size for inline post-save legacy timeline capture before notifying UI.
-/// Above 16 MiB (e.g. when BackupCenter is disabled), post-save capture runs asynchronously
-/// on `cellan-history` AFTER `"已保存"` is delivered to the UI.
-const LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// How long process exit waits for post-save history copies still queued on `cellan-history`.
+pub(crate) const LEGACY_TIMELINE_EXIT_DRAIN: Duration = Duration::from_secs(30);
 
 enum AsyncTimelineMsg {
     Capture {
@@ -1987,8 +1985,9 @@ enum AsyncTimelineMsg {
         local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
         history_tx: mpsc::Sender<String>,
     },
-    #[cfg(test)]
     Barrier(mpsc::Sender<()>),
+    #[cfg(test)]
+    Hold(mpsc::Receiver<()>),
 }
 
 fn async_timeline_worker() -> Option<&'static std::sync::Mutex<mpsc::Sender<AsyncTimelineMsg>>> {
@@ -2029,9 +2028,12 @@ fn async_timeline_worker() -> Option<&'static std::sync::Mutex<mpsc::Sender<Asyn
                                 drop(local_source);
                                 crate::recalc_sched::collect_current_thread_heap_light();
                             }
-                            #[cfg(test)]
                             AsyncTimelineMsg::Barrier(ack) => {
                                 let _ = ack.send(());
+                            }
+                            #[cfg(test)]
+                            AsyncTimelineMsg::Hold(release) => {
+                                let _ = release.recv_timeout(Duration::from_secs(30));
                             }
                         }
                     }
@@ -2074,16 +2076,28 @@ fn submit_async_legacy_timeline_capture(
     }
 }
 
+/// Wait until every history copy queued before this call has finished. Returns `false` when
+/// `limit` elapsed first.
+pub(crate) fn drain_async_legacy_timeline(limit: Duration) -> bool {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let queued = async_timeline_worker()
+        .and_then(|worker| worker.lock().ok())
+        .is_some_and(|tx| tx.send(AsyncTimelineMsg::Barrier(ack_tx)).is_ok());
+    !queued || ack_rx.recv_timeout(limit).is_ok()
+}
+
 #[cfg(test)]
 pub(crate) fn flush_async_legacy_timeline_for_test() {
-    if let Some(worker) = async_timeline_worker()
-        && let Ok(tx) = worker.lock()
-    {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if tx.send(AsyncTimelineMsg::Barrier(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(30));
-        }
-    }
+    assert!(drain_async_legacy_timeline(Duration::from_secs(30)), "history worker stalled");
+}
+
+/// Park the history worker until the returned sender is dropped.
+#[cfg(test)]
+pub(crate) fn hold_async_legacy_timeline_for_test() -> mpsc::Sender<()> {
+    let (release_tx, release_rx) = mpsc::channel();
+    let tx = async_timeline_worker().expect("history worker").lock().unwrap();
+    tx.send(AsyncTimelineMsg::Hold(release_rx)).unwrap();
+    release_tx
 }
 
 fn extract_receipt_local_source(
@@ -2787,30 +2801,11 @@ impl DocumentTasks {
                             && saved_len
                                 .is_some_and(|len| len > LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES);
                         if !skip_large_with_vault {
-                            let post_save_local = extract_receipt_local_source(&receipt, &target);
-                            if saved_len
-                                .is_some_and(|len| len > LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES)
-                            {
-                                deferred_post_save_timeline =
-                                    Some((root.clone(), target.clone(), post_save_local));
-                            } else {
-                                let verified_local = post_save_local.as_ref().and_then(|src| {
-                                    let d = src.ready_digest()?;
-                                    src.ready_path().map(|p| (p, d))
-                                });
-                                let read_src =
-                                    verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
-                                let known = verified_local.as_ref().map(|(_, d)| *d);
-                                if let Err(error) =
-                                    sheetcore::backup::timeline::capture_from_verified_source(
-                                        root, &target, read_src, known, false,
-                                    )
-                                {
-                                    let _ = history_tx.send(format!(
-                                        "工作簿已保存，本地版本历史提示：{error:#}"
-                                    ));
-                                }
-                            }
+                            deferred_post_save_timeline = Some((
+                                root.clone(),
+                                target.clone(),
+                                extract_receipt_local_source(&receipt, &target),
+                            ));
                         }
                     }
                     let mut precomputed_verification = None;
@@ -2884,10 +2879,12 @@ impl DocumentTasks {
                     (receipt, calculated, write_elapsed)
                 })
                 .map_err(|e| humanize_save_anyhow(&e));
-            let _ = tx.send(result);
+            // Queue the history copy before publishing the receipt: the UI may close the app as
+            // soon as it sees "已保存", and the exit drain only covers jobs already queued.
             if let Some((root, logical_target, local_source)) = deferred_post_save_timeline {
                 submit_async_legacy_timeline_capture(root, logical_target, local_source, history_tx);
             }
+            let _ = tx.send(result);
         }) {
             let _ = tx_err.send(Err(format!("无法启动后台保存线程：{err}")));
         }
@@ -4359,6 +4356,7 @@ mod partial_calc_tests {
             loop {
                 if let Some(res) = tasks.poll_save(wb) {
                     res.unwrap();
+                    flush_async_legacy_timeline_for_test();
                     break;
                 }
                 assert!(started.elapsed() < Duration::from_secs(20), "save timed out");
@@ -5241,6 +5239,50 @@ mod partial_calc_tests {
     }
 
     #[test]
+    fn save_receipt_does_not_wait_for_post_save_history_and_exit_drain_completes_it() {
+        let env = crate::test_env::TestEnv::new("deferred-post-save-history");
+        let path = env.path("ledger.xlsx");
+        let versions_root = crate::version_history::storage_root().expect("TestEnv versions root");
+        let mut wb = Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        wb = sheetcore::xlsx::load(&path).unwrap();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell { value: sheetcore::Value::Number(7.0), formula: None },
+        );
+        wb.dirty = true;
+        let mut tasks = DocumentTasks::default();
+        tasks.history_root = Some(versions_root.clone());
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: false,
+            backup_on_save: false,
+        });
+
+        let release = hold_async_legacy_timeline_for_test();
+        tasks.start_save(&mut wb, path.clone());
+        let started = Instant::now();
+        while tasks.poll_save(&mut wb).map(|res| res.unwrap()).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(20), "receipt waited for history");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let versions = || sheetcore::backup::timeline::list(&versions_root, &path).unwrap();
+        assert_eq!(versions().len(), 1, "only the pre-save version exists while history is parked");
+        assert!(!drain_async_legacy_timeline(Duration::from_millis(20)));
+
+        drop(release);
+        assert!(drain_async_legacy_timeline(LEGACY_TIMELINE_EXIT_DRAIN));
+        assert_eq!(versions().len(), 2);
+        let restored = env.path("restored.xlsx");
+        versions()[0].export_new(&restored).unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(&restored).unwrap().sheets[0].value(0, 0),
+            sheetcore::Value::Number(7.0)
+        );
+    }
+
+    #[test]
     fn manual_save_large_media_skips_redundant_legacy_timeline_with_vault_and_offloads_when_vault_disabled()
     {
         let env = crate::test_env::TestEnv::new("large-media-manual-save-timeline");
@@ -5252,6 +5294,7 @@ mod partial_calc_tests {
             loop {
                 if let Some(res) = tasks.poll_save(wb) {
                     res.unwrap();
+                    flush_async_legacy_timeline_for_test();
                     return;
                 }
                 assert!(started.elapsed() < Duration::from_secs(45), "save timed out");
@@ -5368,7 +5411,7 @@ mod partial_calc_tests {
             .collect();
         sheetcore::patch::append_entries(&med_path, &media_18mb).unwrap();
         assert!(
-            std::fs::metadata(&med_path).unwrap().len() > LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES
+            std::fs::metadata(&med_path).unwrap().len() > 16 * 1024 * 1024
         );
 
         med_wb = sheetcore::xlsx::load(&med_path).unwrap();

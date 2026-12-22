@@ -1,0 +1,2 @@
+# Post-save version history is written after the save receipt and drained at exit.
+app-bin document_tasks::partial_calc_tests::save_receipt_does_not_wait_for_post_save_history_and_exit_drain_completes_it

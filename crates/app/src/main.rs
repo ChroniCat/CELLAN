@@ -20110,6 +20110,8 @@ fn main() -> eframe::Result<()> {
         state.open_files.clear();
         state.wake_ctx = None;
     }
+    // Saves report "已保存" before their version-history copy is written; finish those first.
+    document_tasks::drain_async_legacy_timeline(document_tasks::LEGACY_TIMELINE_EXIT_DRAIN);
     office_clipboard::delayed::finish_after_gui_exit();
     result
 }
