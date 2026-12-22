@@ -1138,6 +1138,59 @@ mod sheet_tab_tests {
     }
 
     #[test]
+    fn switching_sheet_tabs_restores_each_sheets_own_horizontal_scroll() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-switch-scroll");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        app.wb.sheets = ["透视报表", "明细", "备注"].map(sheetcore::Sheet::new).into();
+        let mut kframe = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        // 每帧推进 0.2 秒，连续点不同表签不会被判成双击改名。
+        let mut time = 0.0;
+        let mut run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            time += 0.2;
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ctx| eframe::App::update(app, ctx, &mut kframe),
+            )
+        };
+        let mut click = |app: &mut SheetApp, label: &str| {
+            let out = run(app, vec![]);
+            let pos = text_rect(&out, label).unwrap_or_else(|| panic!("缺少表签 {label}")).0.center();
+            run(app, button_event(pos, true));
+            run(app, button_event(pos, false));
+            for _ in 0..3 {
+                run(app, vec![]);
+            }
+        };
+
+        // 报表向右滚过，且平滑滚动尚未结束时切走。
+        app.doc.view.scroll = Vec2::new(900.0, 300.0);
+        app.interaction.scroll_target = Some(Vec2::new(1_400.0, 300.0));
+        click(&mut app, "明细");
+        assert_eq!((app.sheet_idx, app.doc.view.scroll), (1, Vec2::ZERO), "没滚动过的表应停在最左上");
+
+        app.doc.view.scroll = Vec2::new(240.0, 60.0);
+        click(&mut app, "透视报表");
+        assert_eq!(app.sheet_idx, 0);
+        assert!(app.doc.view.scroll.x >= 900.0, "回到报表应保留它自己的位置");
+        let report = app.doc.view.scroll;
+        click(&mut app, "明细");
+        assert_eq!(app.doc.view.scroll, Vec2::new(240.0, 60.0));
+        click(&mut app, "透视报表");
+        assert_eq!(app.doc.view.scroll, report);
+
+        // 从滚动过的表点 `+` 新建，新表同样从最左开始。
+        let plus = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect.center();
+        run(&mut app, button_event(plus, true));
+        run(&mut app, button_event(plus, false));
+        run(&mut app, vec![]);
+        assert_eq!((app.wb.sheets.len(), app.doc.view.scroll), (4, Vec2::ZERO));
+    }
+
+    #[test]
     fn sheet_tab_wheel_respects_modals_context_menu_backstage_and_covering_windows() {
         let env = crate::test_env::TestEnv::new("sheet-tab-wheel-guards");
         env.sc("SC_AUTO_SHARE", "0");
@@ -6700,7 +6753,10 @@ impl SheetApp {
                 }
 
                 // 右侧表格横向滚动条（居中 14px 纤细导轨；光标悬停在下方横向滚动条槽区时滚动滚轮同步推动滚动条与网格，对齐 WPS 行为）
-                let hover_hsb = !self.chrome.dialog_modal
+                // 本帧点表签或 `+` 时活动表已换成新表并恢复了它自己的滚动位置，而 `sx` 与边界仍属于旧表，不得写回。
+                let same_sheet = self.wb.sheet(self.sheet_idx).identity == sh_id;
+                let hover_hsb = same_sheet
+                    && !self.chrome.dialog_modal
                     && self.interaction.ctx_menu.is_none()
                     && ui
                         .ctx()
@@ -6769,8 +6825,10 @@ impl SheetApp {
                     )
                 };
                 let clamped_sx = sx.clamp(0.0, hb.hard_max_scroll);
-                self.doc.view.scroll.x = clamped_sx;
-                if sb_res.changed || sb_res.dragging {
+                if same_sheet {
+                    self.doc.view.scroll.x = clamped_sx;
+                }
+                if same_sheet && (sb_res.changed || sb_res.dragging) {
                     self.interaction.scroll_target = None;
                     self.interaction
                         .wheel_soft_stop

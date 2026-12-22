@@ -468,10 +468,16 @@ pub(super) fn theme_pivot_fill(
     let Some(rk) = meta.row_kinds.get(rel_r as usize).copied() else {
         return (base, false);
     };
+    let rk = if pivot.is_subtotal_row(rk) {
+        sheetcore::pivot_engine::PivotRowKind::Subtotal(0)
+    } else {
+        rk
+    };
     let auto_pal = pivot.options.style_theme.palette();
     let is_auto_fill = from_dynamic_vis
         || raw_rgb == auto_pal.header_bg
         || raw_rgb == auto_pal.subtotal_bg
+        || raw_rgb == auto_pal.subtotal_row_bg()
         || raw_rgb == auto_pal.grand_bg
         || raw_rgb == auto_pal.banded_bg
         || raw_rgb == auto_pal.filter_bg
@@ -515,7 +521,7 @@ pub(super) fn theme_pivot_fill(
                     }
                 }
                 PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => {
-                    pal.grid_bg.lerp_to_gamma(base, 0.14)
+                    pal.grid_bg.lerp_to_gamma(base, 0.22)
                 }
                 PivotRowKind::Detail | PivotRowKind::GroupHeader(_) | PivotRowKind::Blank => {
                     if raw_rgb == auto_pal.subtotal_bg {
@@ -3191,6 +3197,20 @@ mod tests {
                     pal.theme
                 );
             }
+            // 分类汇总行在深色画布上同样要与隔行底纹、普通行拉开。
+            pivot.last_meta.row_kinds.push(PivotRowKind::Subtotal(0));
+            let (subtotal, adapted) =
+                theme_pivot_fill(&pivot, 2, 0, auto_pal.subtotal_row_bg(), false, pal);
+            assert!(adapted);
+            assert!(contrast_ratio(pal.default_cell_text, subtotal) >= 4.5);
+            for other in [theme_pivot_fill(&pivot, 1, 0, pastel_stripe, false, pal).0, pal.grid_bg] {
+                assert!(
+                    subtotal.r().abs_diff(other.r()) >= 10,
+                    "{:?} subtotal {subtotal:?} too close to {other:?}",
+                    pal.theme
+                );
+            }
+            pivot.last_meta.row_kinds.pop();
             // User custom vivid fill (not in auto theme palette) is preserved untouched.
             assert_eq!(
                 theme_pivot_fill(&pivot, 1, 0, vivid_user, false, pal),

@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-pivot-table.txt (28 required regressions)
+# Domain data-integrity manifest: core-pivot-table.txt (31 required regressions)
 core-lib table_calculated_column_formulas_match_ordered_insertions
 core-lib table_sync::tests::table_palette_uses_inline_wire_and_rebases_only_against_matching_styles
 core-lib table_filters::tests::gen6_sheet_filter_coexists_with_legacy_table_slot_and_rejects_overlap
@@ -27,3 +27,6 @@ core-lib table::attach_tables_cjk_straddling_byte_2048_does_not_panic_and_checks
 core-lib table_filters::tests::in_place_advanced_filter_preserved_by_refresh_table_filter_rows_band_delete_and_table_sync
 core-lib table_filters::tests::ordinary_filtered_table_refreshes_when_starting_with_non_empty_hidden_rows
 core-test:core_pivot cascading_field_item_counts_match_rows_kept_by_every_other_filter
+core-test:core_pivot subtotal_rows_stand_out_from_details_in_every_builtin_style
+core-test:core_pivot refreshed_reports_write_a_visible_subtotal_fill_and_keep_none_style_plain
+core-test:core_pivot imported_top_subtotals_on_group_headers_are_shaded_like_subtotals

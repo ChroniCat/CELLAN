@@ -2,8 +2,8 @@ use sheetcore::{
     Cell, Sheet, Value, Workbook,
     pivot::Agg,
     pivot_engine::{
-        PivotTableModel, ReportLayout, SubtotalPos, compute_table, drill_down_row_indices,
-        write_table_styled,
+        PIVOT_STYLE_GALLERY, PivotRowKind, PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalMode,
+        SubtotalPos, compute_table, drill_down_row_indices, write_table_styled,
     },
     pivot_field_filter::PivotPredicate,
     pivot_multi::{AxisField, PivotSpec2, ValueField},
@@ -876,4 +876,93 @@ fn cascading_field_item_counts_large_source_timing() {
     time("hidden", &model);
     model.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 5, 0));
     time("top-n", &model);
+}
+
+/// 两个底色最明显的通道差；低于 10 时在屏幕上基本看不出区别。
+fn fill_gap(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()
+}
+
+#[test]
+fn subtotal_rows_stand_out_from_details_in_every_builtin_style() {
+    const WHITE: [u8; 3] = [255; 3];
+    let palettes = PIVOT_STYLE_GALLERY.iter().map(|p| (p.ooxml_name, p.palette)).chain(
+        [
+            PivotStyleTheme::Blue, PivotStyleTheme::Green, PivotStyleTheme::Slate,
+            PivotStyleTheme::Amber, PivotStyleTheme::Dark, PivotStyleTheme::Minimal,
+        ]
+        .map(|t| ("theme", t.palette())),
+    );
+    for (name, pal) in palettes {
+        let fill = pal.subtotal_row_bg();
+        assert!(fill_gap(fill, WHITE) >= 12, "{name}: {fill:?} 与空白底太接近");
+        assert!(fill_gap(fill, pal.banded_bg) >= 10, "{name}: {fill:?} 与隔行底纹 {:?} 太接近", pal.banded_bg);
+    }
+
+    // 导入报表没有写死的底色，由样式名实时解析。
+    let (wb, mut model) = sales();
+    for pos in [SubtotalPos::Top, SubtotalPos::Bottom] {
+        model.options.subtotal_pos = pos;
+        model.options.banded_rows = true;
+        model.last_meta = compute_table(wb.sheet(0), &model).meta;
+        let kinds = model.last_meta.row_kinds.clone();
+        let (r0, c0) = model.last_meta.anchor;
+        for (tier, n) in ["Light", "Medium", "Dark"].iter().flat_map(|t| (1..=28).map(move |n| (*t, n))) {
+            let name = format!("PivotStyle{tier}{n}");
+            model.options.style_name = Some(name.clone());
+            let fill = |row: usize| model.render_cell_style(r0 + row as u32, c0).and_then(|v| v.fill);
+            let subtotal = kinds.iter().position(|k| matches!(k, PivotRowKind::Subtotal(_))).unwrap();
+            let subtotal = fill(subtotal).unwrap_or_else(|| panic!("{name} 汇总行没有底色"));
+            assert!(fill_gap(subtotal, WHITE) >= 12, "{name}");
+            for (row, _) in kinds.iter().enumerate().filter(|(_, k)| **k == PivotRowKind::Detail) {
+                assert!(fill_gap(subtotal, fill(row).unwrap_or(WHITE)) >= 10, "{name} {pos:?}");
+            }
+        }
+        model.options.style_name = Some("None".into());
+        assert!((0..kinds.len()).all(|r| model.render_cell_style(r0 + r as u32, c0).is_none()));
+    }
+}
+
+#[test]
+fn refreshed_reports_write_a_visible_subtotal_fill_and_keep_none_style_plain() {
+    let (mut wb, mut model) = sales();
+    for (style, shaded) in [(None, true), (Some("None"), false)] {
+        model.options.style_name = style.map(Into::into);
+        let computed = compute_table(wb.sheet(0), &model);
+        write_table_styled(&mut wb.sheets[1], &mut wb.styles, computed.meta.anchor, &computed, &model);
+        let meta = &computed.meta;
+        let fill = |kind: fn(&PivotRowKind) -> bool| {
+            let row = meta.row_kinds.iter().position(kind).unwrap() as u32 + meta.anchor.0;
+            wb.styles.get(wb.sheet(1).style_of(row, meta.anchor.1)).fill.unwrap_or([255; 3])
+        };
+        let subtotal = fill(|k| matches!(k, PivotRowKind::Subtotal(_)));
+        assert_eq!(fill_gap(subtotal, [255; 3]) >= 12, shaded, "{style:?} {subtotal:?}");
+        assert_eq!(fill_gap(subtotal, fill(|k| *k == PivotRowKind::Detail)) >= 10, shaded, "{style:?}");
+    }
+}
+
+#[test]
+fn imported_top_subtotals_on_group_headers_are_shaded_like_subtotals() {
+    let (wb, mut model) = sales();
+    model.last_meta = compute_table(wb.sheet(0), &model).meta;
+    let row = model.last_meta.row_kinds.iter().position(|k| *k == PivotRowKind::Subtotal(0)).unwrap();
+    let (r, c) = (model.last_meta.anchor.0 + row as u32, model.last_meta.anchor.1);
+    let refreshed = model.render_cell_style(r, c);
+    assert!(refreshed.is_some_and(|v| v.fill.is_some()));
+
+    // Excel 把组顶部汇总写在分组标题行上，读入后、刷新前就是 GroupHeader。
+    model.last_meta.row_kinds[row] = PivotRowKind::GroupHeader(0);
+    assert_eq!(model.render_cell_style(r, c), refreshed);
+
+    // 汇总不在这一行时，分组标题不加底色。
+    let fill = |m: &PivotTableModel| m.render_cell_style(r, c).and_then(|v| v.fill);
+    let mut other = model.clone();
+    other.options.subtotal_pos = SubtotalPos::Bottom;
+    assert_eq!(fill(&other), None);
+    let mut other = model.clone();
+    other.options.row_ext[0].show_subtotal = false;
+    assert_eq!(fill(&other), None);
+    let mut other = model.clone();
+    other.options.row_ext[0].subtotal_mode = SubtotalMode::Custom(vec![Agg::Sum, Agg::Max]);
+    assert_eq!(fill(&other), None);
 }

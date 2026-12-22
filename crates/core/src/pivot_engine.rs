@@ -272,6 +272,20 @@ pub struct PivotThemePalette {
     pub filter_bg: [u8; 3],
 }
 
+impl PivotThemePalette {
+    /// 分类汇总行底色。浅色样式取边框色的浅调，与隔行底纹、空白底拉开距离；
+    /// 中等/深色样式（深色表头）原有的汇总色已足够醒目。
+    pub const fn subtotal_row_bg(&self) -> [u8; 3] {
+        if matches!(self.header_fg, [255, 255, 255]) {
+            return self.subtotal_bg;
+        }
+        const fn soften(c: u8) -> u8 {
+            (c as u16 + (255 - c as u16) * 13 / 20) as u8
+        }
+        [soften(self.border[0]), soften(self.border[1]), soften(self.border[2])]
+    }
+}
+
 /// WPS / Excel 标准 21 套透视表样式目录 `(ooxml_name, category_idx 0=浅/1=中/2=深, 中文名, fallback_theme, palette)`
 pub struct PivotStylePreset {
     pub ooxml_name: &'static str,
@@ -1695,6 +1709,24 @@ impl PivotTableModel {
             || self.options.row_ext.iter().chain(&self.options.col_ext).any(AxisFieldExt::is_filtered)
     }
 
+    /// 该行是否承载分类汇总。Excel 默认「在组顶部显示分类汇总」时，汇总值就写在分组标题行上。
+    pub fn is_subtotal_row(&self, kind: PivotRowKind) -> bool {
+        match kind {
+            PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => true,
+            PivotRowKind::GroupHeader(depth) => {
+                self.options.subtotal_pos == SubtotalPos::Top
+                    && self.options.report_layout != ReportLayout::Tabular
+                    && depth + 1 < self.spec.rows.len()
+                    && self.options.row_ext.get(depth).is_none_or(|ext| {
+                        matches!(ext.effective_subtotal_mode(), SubtotalMode::Auto)
+                    })
+                    && (self.options.values_axis != ValuesAxis::Row
+                        || self.spec.values.len() + self.options.calc_fields.len() < 2)
+            }
+            _ => false,
+        }
+    }
+
     pub fn ensure_ext_synced(&mut self) {
         self.options.page_multiple.retain(|col| self.spec.filters.iter().any(|field| field.col == *col));
         self.options
@@ -1936,6 +1968,7 @@ impl PivotTableModel {
             return None;
         }
 
+        let rk = if self.is_subtotal_row(rk) { PivotRowKind::Subtotal(0) } else { rk };
         match rk {
             PivotRowKind::Header => {
                 let mut borders = [None; 4];
@@ -2123,7 +2156,7 @@ fn resolve_pivot_style_visual_uncached(
             header_fg: Some(pal.header_fg),
             header_bold: true,
             header_bottom: Some(pal.border),
-            subtotal_bg: Some(pal.subtotal_bg),
+            subtotal_bg: Some(pal.subtotal_row_bg()),
             subtotal_bold: true,
             subtotal_top: Some(pal.border),
             grand_bg: Some(pal.grand_bg),
@@ -2138,11 +2171,14 @@ fn resolve_pivot_style_visual_uncached(
 
     let slot = ((num - 1) % 7) as usize;
     let subgroup = (num - 1) / 7; // 0: 1..7, 1: 8..14, 2: 15..21, 3: 22..28
-    let (accent, tint_80, tint_88, tint_60, border_col, shade_25) = if slot == 0 {
+    // 隔行底纹必须明显浅于分类汇总，否则两者混在一起分不清；表头与总计沿用 Excel 原色。
+    let stripe_tint = if tier == 0 { 0.95 } else { 0.92 };
+    let (accent, tint_80, subtotal, stripe, tint_60, border_col, shade_25) = if slot == 0 {
         (
             [89, 89, 89],
             [217, 217, 217],
-            [242, 242, 242],
+            [229, 229, 229],
+            [245, 245, 245],
             [191, 191, 191],
             [166, 166, 166],
             [38, 38, 38],
@@ -2152,7 +2188,8 @@ fn resolve_pivot_style_visual_uncached(
         (
             base,
             crate::style_theme::tint_rgb(base, 0.8),
-            crate::style_theme::tint_rgb(base, 0.88),
+            crate::style_theme::tint_rgb(base, 0.82),
+            crate::style_theme::tint_rgb(base, stripe_tint),
             crate::style_theme::tint_rgb(base, 0.6),
             crate::style_theme::tint_rgb(base, 0.4),
             crate::style_theme::tint_rgb(base, -0.25),
@@ -2169,14 +2206,14 @@ fn resolve_pivot_style_visual_uncached(
                 header_fg: None,
                 header_bold: true,
                 header_bottom: Some(border_col),
-                subtotal_bg: None,
+                subtotal_bg: Some(subtotal),
                 subtotal_bold: true,
                 subtotal_top: Some(border_col),
                 grand_bg: None,
                 grand_fg: None,
                 grand_bold: true,
                 grand_top: Some(border_col),
-                banded_bg: tint_88,
+                banded_bg: stripe,
                 grid_border: None,
                 last_col_bold: false,
             },
@@ -2187,14 +2224,14 @@ fn resolve_pivot_style_visual_uncached(
                 header_fg: None,
                 header_bold: true,
                 header_bottom: Some(border_col),
-                subtotal_bg: None,
+                subtotal_bg: Some(subtotal),
                 subtotal_bold: true,
                 subtotal_top: Some(border_col),
                 grand_bg: Some(tint_80),
                 grand_fg: None,
                 grand_bold: true,
                 grand_top: Some(border_col),
-                banded_bg: tint_88,
+                banded_bg: stripe,
                 grid_border: Some(border_col),
                 last_col_bold: false,
             },
@@ -2205,14 +2242,14 @@ fn resolve_pivot_style_visual_uncached(
                 header_fg: None,
                 header_bold: true,
                 header_bottom: Some(border_col),
-                subtotal_bg: Some(tint_88),
+                subtotal_bg: Some(subtotal),
                 subtotal_bold: true,
                 subtotal_top: Some(border_col),
                 grand_bg: Some(tint_80),
                 grand_fg: None,
                 grand_bold: true,
                 grand_top: Some(border_col),
-                banded_bg: tint_88,
+                banded_bg: stripe,
                 grid_border: None,
                 last_col_bold: false,
             },
@@ -2223,14 +2260,14 @@ fn resolve_pivot_style_visual_uncached(
                 header_fg: None,
                 header_bold: true,
                 header_bottom: Some(border_col),
-                subtotal_bg: Some(tint_88),
+                subtotal_bg: Some(subtotal),
                 subtotal_bold: true,
                 subtotal_top: Some(border_col),
                 grand_bg: Some(tint_80),
                 grand_fg: None,
                 grand_bold: true,
                 grand_top: Some(border_col),
-                banded_bg: tint_88,
+                banded_bg: stripe,
                 grid_border: Some(border_col),
                 last_col_bold: false,
             },
@@ -2256,7 +2293,7 @@ fn resolve_pivot_style_visual_uncached(
                 grand_fg: Some([255, 255, 255]),
                 grand_bold: true,
                 grand_top: Some(hdr_fill),
-                banded_bg: tint_80,
+                banded_bg: stripe,
                 grid_border: (subgroup % 2 == 1).then_some(border_col),
                 last_col_bold: true,
             }
@@ -13629,6 +13666,9 @@ pub fn write_table_styled(
 
     // 3. 数据行（按行类型 + 列类型 + 斑马纹 + 缩进 + 数字格式精准套样式；零字符串键缓存 + 列向连续样式批量写入）
     let mut style_cache: FxHashMap<(u8, bool, bool, u8, Option<usize>), u16> = FxHashMap::default();
+    // 选了「无」样式时保持原来的近白底色，不额外加底纹。
+    let unstyled = opts.style_name.as_deref().is_some_and(|n| n.is_empty() || n.eq_ignore_ascii_case("None"));
+    let subtotal_fill = if unstyled { pal.subtotal_bg } else { pal.subtotal_row_bg() };
     let mut get_body_style = |styles: &mut StyleTable,
                               kind_code: u8,
                               is_num_col: bool,
@@ -13659,7 +13699,7 @@ pub fn write_table_styled(
             1 => {
                 cs.bold = true;
                 cs.color = pal.subtotal_fg;
-                cs.fill = Some(pal.subtotal_bg);
+                cs.fill = Some(subtotal_fill);
                 cs.border[BorderSide::Top.idx()] = thin_b;
             }
             // 2 = GrandTotal row
