@@ -175,17 +175,26 @@ function Get-CellanPerformanceRoot([string]$Repo) {
     return Split-Path -Parent $common
 }
 
-function Get-CellanSharedVerifyTargetDir([string]$Repo) {
-    $root = Get-CellanPerformanceRoot $Repo
-    return [IO.Path]::GetFullPath((Join-Path $root '.worktrees\.release-cache\verify-target'))
+# Every worktree builds into its own target directory. Cargo gives a workspace crate the same artifact
+# name in every worktree and judges freshness by file times alone, so in a shared directory one worktree
+# silently links and tests the sheetcore of another.
+function Get-CellanWorktreeTargetDir([string]$Repo) {
+    return [IO.Path]::GetFullPath((Join-Path $Repo 'target'))
 }
 
-function Resolve-CellanVerifyTargetDir([string]$Repo) {
+function Resolve-CellanVerifyTargetDir {
+    [CmdletBinding()]
+    param([string]$Repo)
     $current = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
     if (![string]::IsNullOrWhiteSpace($current)) {
-        return [IO.Path]::GetFullPath($current)
+        $explicit = [IO.Path]::GetFullPath($current)
+        $own = [IO.Path]::GetFullPath($Repo).TrimEnd('\') + '\'
+        if (!$explicit.StartsWith($own, [StringComparison]::OrdinalIgnoreCase) -or $explicit.StartsWith("$own.worktrees\", [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Warning "CARGO_TARGET_DIR is outside this worktree: $explicit. If another worktree builds there too, this run may test its code."
+        }
+        return $explicit
     }
-    return Get-CellanSharedVerifyTargetDir $Repo
+    return Get-CellanWorktreeTargetDir $Repo
 }
 
 # Bundled stable references for checkouts without a local release archive. The first is the default.

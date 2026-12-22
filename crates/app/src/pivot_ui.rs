@@ -1596,6 +1596,7 @@ impl SheetApp {
             self.check_pivot_write(target_sheet_idx, est_rect)?;
             validate_output(&self.wb, target_sheet_idx, est_rect, same_sheet_source, None)?;
         }
+        let layout_was_shared = self.sheet_layout_is_shared(target_sheet_idx);
         let sheet = &mut self.wb.sheets[target_sheet_idx];
         let before = (!wiz.dest_new_sheet).then(|| (
             capture_rect_cells(sheet, est_rect),
@@ -1647,6 +1648,7 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        self.mark_sent_pivot_widths(layout_was_shared);
         self.sync_same_sheet_pivot_revs_after_recalc(
             target_sheet_idx,
             rev_after_write,
@@ -1742,8 +1744,9 @@ impl SheetApp {
             },
         );
         sheet.set_style(r0 + 1, c0, hint_st);
+        let widths_before = sheet.cols.revision();
         sheet.cols.set(c0, 220.0);
-        sheet.layout_dirty = true;
+        sheet.layout_dirty |= sheet.cols.revision() != widths_before;
         sheet.styles_dirty = true;
         (r0, c0, r0 + 3, c0 + 2)
     }
@@ -2412,6 +2415,7 @@ impl SheetApp {
                 && p.need_full_deltas == need_full_deltas
         });
 
+        let layout_was_shared = self.sheet_layout_is_shared(target_sheet);
         let (new_rect, full_r, prepared_diff, written_styles_recorded) = if can_adopt_prepared
             && let Some(p) = prepared
         {
@@ -2540,7 +2544,7 @@ impl SheetApp {
                 },
             );
         } else {
-            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let was_shared_only = self.only_shared_cell_edits();
             let (mut changed, sync_payload) = match prepared_diff {
                 PreparedPivotDiff::Full { deltas, col_widths } => {
                     let changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
@@ -2588,6 +2592,7 @@ impl SheetApp {
                 self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
             }
         }
+        self.mark_sent_pivot_widths(layout_was_shared);
         self.sync_same_sheet_pivot_revs_after_recalc(
             target_sheet,
             rev_after_write,

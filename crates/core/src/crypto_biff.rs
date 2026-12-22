@@ -60,8 +60,9 @@ pub(super) fn encrypted<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
 }
 
 /// Transparently decrypt a raw BIFF8 Workbook/Book stream in-memory if it is
-/// encrypted with the MS-XLS default password (`VelvetSweatshop`).
-pub(crate) fn decrypt_workbook_stream_if_default(raw: &mut [u8]) -> Result<()> {
+/// encrypted with the MS-XLS default password (`VelvetSweatshop`). Returns whether it was:
+/// on `false` the stream is untouched, and still ciphertext if it carries a `FILEPASS`.
+pub(crate) fn decrypt_workbook_stream_if_default(raw: &mut [u8]) -> Result<bool> {
     let mut at = 0usize;
     let mut fp_body: Option<Vec<u8>> = None;
     while at + 4 <= raw.len() {
@@ -84,8 +85,9 @@ pub(crate) fn decrypt_workbook_stream_if_default(raw: &mut [u8]) -> Result<()> {
         && let Ok(key) = verified_key(&info, DEFAULT_PASSWORD)
     {
         transform_stream(raw, &key, false)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 enum Key {
@@ -489,5 +491,25 @@ mod tests {
         assert!(!uses_default_password(&user_pw));
         assert!(password_mode(&user_pw).unwrap().is_some());
         assert!(crate::xlsx::load_diag(&user_pw).is_err());
+    }
+
+    /// A workbook with the user's own password must be refused by its FILEPASS record. It was once
+    /// taken for a decrypted one, so the loader parsed ciphertext: usually an error, but now and
+    /// then (depending on the random salt) it opened as a workbook of garbage without a password.
+    #[test]
+    fn user_password_biff8_is_refused_before_its_ciphertext_is_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_pw = dir.path().join("default.xls");
+        write_encrypted_xls(&default_pw, DEFAULT_PASSWORD);
+        let pf = crate::office_compat::preflight_biff(&default_pw).unwrap().unwrap();
+        assert!(pf.uses_default_password && !pf.is_password_encrypted);
+
+        let user_pw = dir.path().join("user.xls");
+        write_encrypted_xls(&user_pw, "real-secret");
+        let pf = crate::office_compat::preflight_biff(&user_pw).unwrap().unwrap();
+        assert!(pf.is_password_encrypted, "preflight must report the user's password");
+        assert!(!pf.uses_default_password);
+        let err = format!("{:#}", crate::xlsx::load_diag(&user_pw).unwrap_err());
+        assert!(err.contains("打开密码"), "must ask for the password, got: {err}");
     }
 }

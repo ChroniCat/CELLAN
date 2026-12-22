@@ -1511,6 +1511,49 @@ impl PivotTableModel {
             || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))
     }
 
+    /// 除落盘记录外是否为同一份定义。
+    ///
+    /// 保存回执会给实时模型补登 `imported_part` / `imported_cache` 并清除 `modified`。
+    /// 这三项记录部件写到了哪里，不是用户编辑，不能据此判定撤销前提已失效。
+    /// 完整解构保证新增字段时必须在此明确归类。
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            source_sheet,
+            source_sheet_id,
+            target_sheet,
+            anchor,
+            rect,
+            spec,
+            options,
+            last_source_rev,
+            imported_part: _,
+            imported_cache: _,
+            source_name,
+            modified: _,
+            preserved_formats_xml,
+            preserved_cf_xml,
+            preserved_chart_formats_xml,
+            last_meta,
+        } = self;
+        *id == other.id
+            && *name == other.name
+            && *source_sheet == other.source_sheet
+            && *source_sheet_id == other.source_sheet_id
+            && *target_sheet == other.target_sheet
+            && *anchor == other.anchor
+            && *rect == other.rect
+            && *spec == other.spec
+            && *options == other.options
+            && *last_source_rev == other.last_source_rev
+            && *source_name == other.source_name
+            && *preserved_formats_xml == other.preserved_formats_xml
+            && *preserved_cf_xml == other.preserved_cf_xml
+            && *preserved_chart_formats_xml == other.preserved_chart_formats_xml
+            && *last_meta == other.last_meta
+    }
+
     /// Lightweight clone for `compute_table*`: avoids pinning or CoW-forking the previous
     /// `Arc`-backed `last_meta` while preserving the only `last_meta` inputs consumed by
     /// computation (`theme_accent_palette`, `date_styles`).
@@ -13804,6 +13847,7 @@ pub fn write_table_styled(
         }
     }
     if opts.autofit_cols {
+        let widths_before = sheet.cols.revision();
         for (ci, &px) in col_max_px.iter().enumerate() {
             let cur = sheet.cols.size(c0 + ci as u32);
             // 仅扩大不缩窄，防止同表透视表压扁上方或用户手工调宽的源数据列
@@ -13811,7 +13855,9 @@ pub fn write_table_styled(
                 sheet.cols.set(c0 + ci as u32, px);
             }
         }
-        sheet.layout_dirty = true;
+        // A rewrite which keeps every width is no layout edit: a room guest has no width to sync
+        // for it, so the flag would keep its workbook unsaved after the room saved.
+        sheet.layout_dirty |= sheet.cols.revision() != widths_before;
     }
     sheet.styles_dirty = true;
     sheet.bump_display_style_revision();

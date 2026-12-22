@@ -91,7 +91,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 1. 查看 `report.md` 中的结论、对比覆盖和双人三表结果，再按指标名定位 `report.json` 中的每轮数据。`wave-1.json` 保存通用基准，`shared-1.json` 保存四组加入、各段编辑样本和汇总值。复测按轮次递增编号。采样失败时查看 `failure.json` 的失败阶段和命令输出。工作树有变更时本地结果仅供诊断。
 2. [通用基准](../scripts/arch-baseline.ps1)按 [M0](architecture-baseline-m0.json) 核对 19 项核心基准、5 项客户端基准、96 个原始字段及 5 组性能断言。包括百万格内存、重算、排序、撤销、文件读写、单格编辑和图表滚动。保留 47 个计时和 4 个内存指标用于比较。样本数、文件体积、XML 大小和空闲重绘延迟不参与百分比判定。
 3. [共享专项](shared-performance.md#如何判读结果)保留 14 个比较指标。每份 25 万行，四组加入分别取 5 轮单次轮询峰值和加入总时间的中位数。双向编辑持续 60 秒，记录各段帧 P95 和收敛 P95 的最大值、最慢帧、切页与输入峰值、采样工作集峰值。超 50 ms 帧数和完成的双向编辑轮数另列。
-4. 通用基准（含 `arch-baseline.ps1 -Mode Perf / Release`，除非显式传 `-FatLtoPerf`）使用 `release`，共享专项使用 `bench`。两者在子进程中关闭 LTO，使用 32 个代码生成单元，客户端用 Glow。数据用于同配置版本比较。正式打包切至独立 `dist-target` 并强制保留原有 `fat LTO` + `x86-64-v3` + `+crt-static` 静态构建配置。
+4. 通用基准（含 `arch-baseline.ps1 -Mode Perf / Release`，除非显式传 `-FatLtoPerf`）使用 `release`，共享专项使用 `bench`。两者在子进程中关闭 LTO，使用 32 个代码生成单元，客户端用 Glow。数据用于同配置版本比较。正式打包切至发布 worktree 独立的 `target/dist/` 并强制保留原有 `fat LTO` + `x86-64-v3` + `+crt-static` 静态构建配置。
 
 #### 两套比较基准
 

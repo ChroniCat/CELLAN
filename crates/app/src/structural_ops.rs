@@ -442,7 +442,6 @@ pub(crate) trait StructuralOpsHost {
 
     // 协作同步与事务提交钩子
     fn only_shared_cell_edits(&self) -> bool;
-    fn only_shared_or_pending_pivot_edits(&self) -> bool;
     fn is_delegated_collab_client(&self) -> bool;
     fn sheet_layout_is_synced(&self, sh: &Sheet) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
@@ -5698,7 +5697,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
 
     let is_filter_meta = next_changes_table_filter || next_changes_sheet_filter;
     let filter_undo_anchor = is_filter_meta.then(|| capture_filter_viewport_anchor(host, None));
-    let was_shared_only = host.only_shared_or_pending_pivot_edits();
+    let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
 
     let (
@@ -5769,8 +5768,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 Some((lbl.to_string(), edit.clone(), base_sheets))
             })
             .flatten();
-        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces whole `wb.pivots`
-        // and `wb.pivots_removed_parts` lists and removes/inserts sheets by index.
+        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces the whole `wb.pivots`
+        // list and removes/inserts sheets by index.
         // Pre-validate that current workbook pivot state & sheet layout still match the
         // undo/redo precondition before mutating `wb` or popping undo history.
         if let Some((_, ref edit, _)) = pivot_undo_snapshot {
@@ -5779,20 +5778,12 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 &edit.pivots_after
             };
-            let expected_removed = if redo {
-                &edit.removed_before
-            } else {
-                &edit.removed_after
-            };
-            let expected_digest = sheetcore::pivot_sync::pivots_digest_parts(
+            // A save in between only re-homes package parts; that is not a peer's change.
+            let pivots_ok = sheetcore::pivot_sync::pivot_definitions_match(
                 expected_models,
-                expected_removed,
-                &ctx.wb.pivot_calc_fields,
-                &ctx.wb.pivot_shifts,
                 ctx.wb,
                 &edit.inserted_sheets,
             );
-            let digest_ok = expected_digest == sheetcore::pivot_sync::pivots_digest(ctx.wb);
             let sheets_ok = if !edit.inserted_sheets.is_empty() {
                 let structure_locked = ctx
                     .wb
@@ -5853,7 +5844,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 true
             };
-            if !digest_ok || !sheets_ok || !prot_ok {
+            if !pivots_ok || !sheets_ok || !prot_ok {
                 *ctx.status = format!(
                     "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
                     if redo { "重做" } else { "撤销" }
@@ -6173,6 +6164,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             )
         };
         host.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+        let ctx = host.ctx_mut();
+        crate::collab_session::mark_sent_pivot_widths(ctx.doc_uid, ctx.wb, ctx.collab, |id| {
+            layout_ok_before_by_sheet
+                .iter()
+                .find(|&&(sheet, _)| sheet == id)
+                .is_none_or(|&(_, ok)| ok)
+        });
     } else {
         let peer_clock_before = host
             .ctx_mut()
@@ -7917,10 +7915,6 @@ mod tests {
         }
 
         fn only_shared_cell_edits(&self) -> bool {
-            false
-        }
-
-        fn only_shared_or_pending_pivot_edits(&self) -> bool {
             false
         }
 

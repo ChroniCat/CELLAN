@@ -159,6 +159,7 @@ impl SheetApp {
         let focus = (src, old.anchor.0, old.anchor.1);
         let before = self.wb.pivots.clone();
         let removed = self.wb.pivots_removed_parts.clone();
+        let layout_was_shared = new_sheet.is_some() || self.sheet_layout_is_shared(dst);
         let source_cells = capture_rect_cells(self.wb.sheet(src), from);
         let widths = capture_col_widths(self.wb.sheet(src), from.1, from.3);
         let destination_before = new_sheet.is_none().then(|| {
@@ -247,12 +248,13 @@ impl SheetApp {
             );
             self.wb.sheets[dst].set_style(nr, nc, *style);
         });
+        let widths_before = self.wb.sheets[dst].cols.revision();
         for (col, width) in widths {
             if let Some(width) = width {
                 self.wb.sheets[dst].cols.set(c + (col - from.1), width);
             }
         }
-        self.wb.sheets[dst].layout_dirty = true;
+        self.wb.sheets[dst].layout_dirty |= self.wb.sheets[dst].cols.revision() != widths_before;
         for d in &rewrites {
             self.wb.sheets[d.sheet].set_with_dynamic_declaration(
                 d.row,
@@ -341,6 +343,7 @@ impl SheetApp {
                 removed_after: removed,
             },
         );
+        self.mark_sent_pivot_widths(layout_was_shared);
         self.load_sheet_view(dst);
         self.sel = anchor;
         self.sel_end = anchor;

@@ -27510,7 +27510,7 @@ mod calc_sheet_tests {
         wb.sheets[0].set(1, 2, f("=SUMIFS(B1:B1300,A1:A1300,4)+5"));
         let mut deps_mut = deps.clone();
         deps_mut.update_cell(&wb, (0, 1, 2));
-        let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let seed_ok = eval_formula_seeds_until_deadline(&mut wb, &[(0, 1, 2)], deadline, Some(&deps_mut));
         assert!(seed_ok);
         let plan = recalc_interactive_plan_with_deadline(
@@ -27562,7 +27562,7 @@ mod calc_sheet_tests {
         // 4. Defense-in-depth: a leaf dynamic-ref cell (`INDIRECT`) must NOT skip `deps_watch`
         //    recording even when `seeds_already_evaluated = true`.
         wb.sheets[0].set(2, 2, f("=INDIRECT(\"B1\")"));
-        let dyn_deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
+        let dyn_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         assert!(eval_formula_seeds_until_deadline(&mut wb, &[(0, 2, 2)], dyn_deadline, None));
         deps_mut.update_cell(&wb, (0, 2, 2));
         let plan_dyn = recalc_interactive_plan_with_deadline(
@@ -27582,7 +27582,7 @@ mod calc_sheet_tests {
             &deps_mut,
             &[(0, 0, 1)],
             true,
-            std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
             false,
         );
         assert_eq!(plan_dyn_follow, InteractiveRecalc::Complete);
@@ -27649,30 +27649,36 @@ mod calc_sheet_tests {
             }
         };
 
+        // This test is about values, so a busy machine must not run into the 8ms frame budget.
+        let plan = |wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey]| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            recalc_interactive_plan_with_deadline(wb, deps, seeds, true, deadline, false)
+        };
+
         // 1. Edit a single cell in the middle (row 1000 > row 0) -> populates and reuses SlabAgg.
         for &(row, val) in &[(1000u32, 77.0), (1000, -123.5), (10, -0.0), (2000, 9_007_199_254_740_990.0)] {
             wb.sheets[0].set(row, 0, Cell { value: crate::Value::Number(val), formula: None });
-            let plan = recalc_interactive_plan(&mut wb, &deps, &[(0, row, 0)], true);
-            assert_eq!(plan, InteractiveRecalc::Complete, "edit ({row}, 0) = {val}");
+            let outcome = plan(&mut wb, &deps, &[(0, row, 0)]);
+            assert_eq!(outcome, InteractiveRecalc::Complete, "edit ({row}, 0) = {val}");
             assert_parity(&wb, &format!("edit({row},{val})"));
         }
 
         // 2. Introduce a formula error mid-range and then clear it back to a number.
         wb.sheets[0].set(777, 1, f("=1/0"));
         deps.update_cell(&wb, (0, 777, 1));
-        assert_eq!(recalc_interactive_plan(&mut wb, &deps, &[(0, 777, 1)], true), InteractiveRecalc::Complete);
+        assert_eq!(plan(&mut wb, &deps, &[(0, 777, 1)]), InteractiveRecalc::Complete);
         assert_eq!(wb.sheets[0].value(0, 5), crate::Value::Error(ErrKind::Div0));
         assert_parity(&wb, "mid-range error");
 
         wb.sheets[0].set(777, 1, f("=A778*2"));
         deps.update_cell(&wb, (0, 777, 1));
-        assert_eq!(recalc_interactive_plan(&mut wb, &deps, &[(0, 777, 1)], true), InteractiveRecalc::Complete);
+        assert_eq!(plan(&mut wb, &deps, &[(0, 777, 1)]), InteractiveRecalc::Complete);
         assert_parity(&wb, "after clearing mid-range error");
 
         // 3. Direct circular reference inside the summed column must not panic or hang.
         wb.sheets[0].set(10, 5, f("=SUM(F1:F20)"));
         deps.update_cell(&wb, (0, 10, 5));
-        let _ = recalc_interactive_plan(&mut wb, &deps, &[(0, 10, 5)], true);
+        let _ = plan(&mut wb, &deps, &[(0, 10, 5)]);
     }
 
     #[test]

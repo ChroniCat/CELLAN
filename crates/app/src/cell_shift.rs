@@ -66,7 +66,6 @@ pub(super) struct RejoinMergeEntry {
 pub(super) struct PendingPivotSync {
     pub(super) id: u64,
     pub(super) already_local: bool,
-    pub(super) local_doc_gen: Option<u64>,
     pub(super) base_sheet_names: Vec<String>,
     pub(super) after_sheet_names: Vec<String>,
     pub(super) patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
@@ -134,6 +133,38 @@ fn sanitize_tsv_field(s: &str) -> String {
         .collect()
 }
 
+/// A completed save rewrites which package parts the host's pivots live in, so the host's
+/// `pivots_digest` moves although nobody edited a pivot. Guests are not told and keep sending
+/// the digest from before the save as the causal base of their next pivot operation.
+#[derive(Default)]
+struct PivotSaveBases {
+    current: [u8; 32],
+    earlier: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl PivotSaveBases {
+    /// Saves a guest may lag behind without any pivot edit in between.
+    const MAX_EARLIER: usize = 16;
+
+    fn record_save(&mut self, before: [u8; 32], after: [u8; 32]) {
+        if before == after {
+            return;
+        }
+        if self.current != before {
+            self.earlier.clear();
+        }
+        self.earlier.push_back(before);
+        if self.earlier.len() > Self::MAX_EARLIER {
+            self.earlier.pop_front();
+        }
+        self.current = after;
+    }
+
+    fn accepts(&self, base: &[u8; 32], live: &[u8; 32]) -> bool {
+        base == live || (self.current == *live && self.earlier.contains(base))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ShiftIntro {
     pub(super) overlay: Option<(u64, Arc<sheetcore::cell_shift_patch::CellShiftOverlay>)>,
@@ -169,6 +200,8 @@ pub(super) struct ShiftIntro {
     pub(super) synced_pivots_digest: Option<[u8; 32]>,
     /// Causal chain head of `pivots_digest(&self.wb)` across confirmed & in-flight pivot ops.
     pub(super) last_known_pivots_digest: Option<[u8; 32]>,
+    /// Host only: digests which differ from the current one by save bookkeeping alone.
+    pivot_save_bases: PivotSaveBases,
     /// In-flight guest `PivotSyncRequest`s awaiting `PivotSyncCommitted` / `PivotSyncRejected`.
     pub(super) pending_pivot_sync: std::collections::VecDeque<PendingPivotSync>,
     /// Monotonic client-local ID generator for `PivotSyncRequest` messages.
@@ -219,6 +252,21 @@ impl ShiftIntro {
         self.next_pivot_sync_id
     }
 
+    /// Carry pivot digests across the host's own save receipt.
+    pub(super) fn rebase_pivots_after_save(&mut self, before: [u8; 32], after: [u8; 32]) {
+        for digest in [&mut self.synced_pivots_digest, &mut self.last_known_pivots_digest] {
+            if *digest == Some(before) {
+                *digest = Some(after);
+            }
+        }
+        self.pivot_save_bases.record_save(before, after);
+    }
+
+    /// Whether a guest operation based on `base` still applies to the host's `live` pivots.
+    pub(super) fn accepts_pivot_base(&self, base: &[u8; 32], live: &[u8; 32]) -> bool {
+        self.pivot_save_bases.accepts(base, live)
+    }
+
     pub(super) fn begin_welcome(&mut self, room_id: String) {
         self.overlay = None;
         self.receipt = None;
@@ -229,6 +277,7 @@ impl ShiftIntro {
         self.room_id = room_id;
         self.synced_pivots_digest = None;
         self.last_known_pivots_digest = None;
+        self.pivot_save_bases = PivotSaveBases::default();
         self.pending_pivot_sync.clear();
         self.replay_pivot_queue.clear();
         self.applying_room_sheet_tab = false;

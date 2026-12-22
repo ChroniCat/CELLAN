@@ -330,6 +330,47 @@ pub(crate) fn doc_only_shared_or_pending_outbox_edits(
             }))
 }
 
+/// Record the layouts a guest's pivot edit shares with the room. Call it right after the edit was
+/// broadcast, with the layout state its sheets (by identity) had before the edit: the patch carries
+/// the pivot's own column widths, so an earlier unsent layout edit stays unsynced. Doing this only
+/// once the host confirms would also claim layout edits made in between.
+pub(crate) fn mark_sent_pivot_widths(
+    doc_uid: u64,
+    wb: &Workbook,
+    collab: &mut DocCollabState,
+    layout_was_shared: impl Fn(u64) -> bool,
+) {
+    if collab.room_lost {
+        return;
+    }
+    let Some(sent) = collab.shift_intro.pending_pivot_sync.back().filter(|p| p.already_local)
+    else {
+        return;
+    };
+    let sheets: std::collections::BTreeSet<usize> =
+        sent.patch.col_widths.iter().map(|&(si, _, _)| si).collect();
+    for sh in sheets.into_iter().filter_map(|si| wb.sheets.get(si)) {
+        let key = (doc_uid, sh.identity);
+        if layout_was_shared(sh.identity) {
+            collab.synced_layout_revs.insert(key, sheet_layout_revs(sh));
+        } else {
+            collab.synced_layout_revs.remove(&key);
+        }
+    }
+}
+
+/// Forget the pivot edits still waiting for the host, because the room will not confirm them.
+/// Edits count as shared from when they are sent, so losing a pivot edit which the workbook
+/// already shows (`local_lost`, or any still queued) takes that back.
+pub(crate) fn drop_pending_pivots(collab: &mut DocCollabState, local_lost: bool) {
+    if local_lost || collab.shift_intro.pending_pivot_sync.iter().any(|p| p.already_local) {
+        collab.shared_cell_generation = None;
+        collab.outbox.clear_pending_delegated_coverage();
+    }
+    collab.shift_intro.pending_pivot_sync.clear();
+    collab.shift_intro.replay_pivot_queue.clear();
+}
+
 /// Certify a broadcast-backed delegated guest edit at `(doc_uid, doc_gen)`:
 /// - If `collab.outbox` already drained cleanly to the live transport, require the cell ACK (when
 ///   cell ops were signed) and advance `shared_cell_generation` immediately.
@@ -782,7 +823,8 @@ pub(crate) fn doc_shared_source_requires_host(
             || is_doc_shared_client_source(doc_uid, wb_path, collab))
 }
 
-/// 目标文档是否仅包含已通过协作同步的单元格修改。
+/// 目标文档是否仅包含已发送给协作房间的修改。其中的透视表修改可能仍在等待主持人确认
+/// （见 `pending_pivot_sync`），确认前不算已保存。
 pub(crate) fn doc_only_shared_cell_edits(
     doc_uid: u64,
     doc_gen: u64,
@@ -832,6 +874,7 @@ pub(crate) fn doc_host_receipt_covers_workbook(
     };
     !wb.dirty
         || (doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
+            && collab.shift_intro.pending_pivot_sync.is_empty()
             && names_covered
             && pivots_covered
             && wb_protection_covered

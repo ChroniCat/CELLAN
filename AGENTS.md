@@ -13,7 +13,7 @@
   - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`）。
   - **若当前 Agent 运行在 WSL / Linux Bash 环境**：必须通过 `powershell.exe` 调用 Windows 侧的 `cargo` 与脚本，并始终附带 `-NoProfile -NonInteractive -InputFormat None` 及 `< /dev/null` 防止标准输入挂起。
   - 优先追加 `--offline` 使用本地依赖缓存构建与测试。
-  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。`scripts/verify-main.ps1`、`scripts/arch-baseline.ps1`、`scripts/test-data-integrity.ps1`、`scripts/test-performance.ps1`、`scripts/test-shared-performance.ps1`、`scripts/test-workbook-cycles.ps1` 在调用方未显式设置 `CARGO_TARGET_DIR` 时，默认复用仓库共享验证缓存（`<主仓库>\.worktrees\.release-cache\verify-target`），并与 `scripts/publish.ps1` 的验证阶段共享同一份缓存，同时自动补齐 `%USERPROFILE%\.cargo\bin` 到 `PATH`；正式发版由 `scripts/publish.ps1` 将正式 `fat LTO` 产物缓存隔离在 `<主仓库>\.worktrees\.release-cache\dist-target`（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免跨 worktree 重复冷编第三方依赖，又防止测试/性能 `lto=off` 与正式 `fat LTO` 产物互踩缓存。多 worktree 并发跑 `cargo` 指向同一共享缓存时，Cargo 会通过目录锁自动排队（安全但会串行等待），如需隔离可显式覆盖 `CARGO_TARGET_DIR`。`.worktrees/.release-cache/` 跨任务与发版持久化且不随 `git worktree remove` 自动删除，磁盘空间紧张或升级 Rust 工具链后可安全整目录清理。
+  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。`scripts/verify-main.ps1`、`scripts/arch-baseline.ps1`、`scripts/test-data-integrity.ps1`、`scripts/test-performance.ps1`、`scripts/test-shared-performance.ps1`、`scripts/test-workbook-cycles.ps1` 在调用方未显式设置 `CARGO_TARGET_DIR` 时，默认使用当前 worktree 自己的 `target/`，同时自动补齐 `%USERPROFILE%\.cargo\bin` 到 `PATH`。`scripts/publish.ps1` 的验证产物同样写入发布 worktree 的 `target/`，正式 `fat LTO` 产物单独写入其 `target/dist/`，两类产物互不覆盖。**禁止让多个 worktree 共用同一个 `CARGO_TARGET_DIR`**：Cargo 为各 worktree 的 `sheetcore` 和 `app` 生成同名产物，只按文件时间判断新旧，目录锁只能排队，不能防止混用。共用时，一个 worktree 会在没有任何报错的情况下链接并测试另一个 worktree 的核心代码。显式设置到当前 worktree 之外时脚本会给出警告。代价是每个新 worktree 首次构建需冷编第三方依赖（2026-12-22 实测 Gate 所需的测试程序冷编约 10 分钟，依赖就绪后约 1.5 分钟），完整跑过一次 Gate 后 `target/` 约占 30 GB 以上，任务合入后应及时 `git worktree remove`，`target/` 会随之删除。旧的 `<主仓库>\.worktrees\.release-cache\verify-target` 与 `dist-target` 已停用，确认没有旧分支仍在使用后可整目录删除。同级的 `admission\` 仍保存准入记录，不要一并删除。
 
 ### 每个任务使用独立 worktree
 
@@ -32,16 +32,15 @@
 
 以下命令均从当前任务的 worktree 根目录运行。
 
-- **在 Windows PowerShell 中**（手动跑 `cargo test` 时建议一并指向共享验证缓存 `.worktrees\.release-cache\verify-target`，避免每个 worktree 重复冷编译）：
+- **在 Windows PowerShell 中**（默认写入当前 worktree 的 `target/`，不要把 `CARGO_TARGET_DIR` 指向多个 worktree 共用的目录）：
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  $env:CARGO_TARGET_DIR = Join-Path (Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir)) ".worktrees\.release-cache\verify-target"
   cargo test --offline -p sheetcore
   cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>
   ```
 - **在 WSL / Bash 中**：
   ```bash
-  powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"; $env:CARGO_TARGET_DIR = Join-Path (Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir)) ".worktrees\.release-cache\verify-target"; cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>' < /dev/null
+  powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"; cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>' < /dev/null
   ```
 - **测试隔离约束**：客户端测试必须使用 `crates/app/src/test_env.rs` 中的 `TestEnv` / `scratch` 隔离 `TEMP` 与 `LOCALAPPDATA`，严禁污染本机真实的 `%LOCALAPPDATA%\CELLAN`。
 
@@ -92,13 +91,13 @@
 
 当用户要求 **“发版”、“发布新版本”、“打包更新”、“打个新包”**，或在改完需求/Bug 后要求直接发布给同事时，**必须且只能通过 `scripts/publish.ps1` 完成**。
 
-正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至专用 `dist-target` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。`verify-main.ps1` 通过后按提交号把 Gate 报告和性能成绩单记录在 `<主仓库>\.worktrees\.release-cache\admission\<完整提交号>\`。`publish.ps1` 发布同一提交时，如果记录文件未被改动、本机 CPU/内存/系统/Rust 工具链与记录一致、Gate 的比较起点是该提交的祖先，就直接复用 Gate 而不重跑；成绩单还须是与当前稳定版比较得出的，才一并复用，否则只重测性能。`Metrics` 每次都重跑（约 20 秒）。发版中途失败时，已通过的部分同样会记录，重试时跳过。需要强制全量重跑时追加 `-ForceGate`；仅当用户明确要求跳过准入时追加 `-SkipAdmission -SkipReason "<原因>"`：必须提供跳过原因，仍会执行轻量 `Metrics (-FailOnRegression)` 与 `Fast` 检查，并在 `版本.txt` 和签名发布说明中显式标注“未过准入”及原因；不记录该版本的性能成绩单，同时在 `版本.txt` 沿用并显式写入上一份有成绩单的稳定版提交指针（`PerformanceStable:`），打包、签名和热发布照常；显式设置了 `CELLAN_ARCH_DIFF_BASE` 时，只复用以同一提交为起点的记录。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
+正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至发布 worktree 的 `target/dist/` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。`verify-main.ps1` 通过后按提交号把 Gate 报告和性能成绩单记录在 `<主仓库>\.worktrees\.release-cache\admission\<完整提交号>\`。`publish.ps1` 发布同一提交时，如果记录文件未被改动、本机 CPU/内存/系统/Rust 工具链与记录一致、Gate 的比较起点是该提交的祖先，就直接复用 Gate 而不重跑；成绩单还须是与当前稳定版比较得出的，才一并复用，否则只重测性能。`Metrics` 每次都重跑（约 20 秒）。发版中途失败时，已通过的部分同样会记录，重试时跳过。需要强制全量重跑时追加 `-ForceGate`；仅当用户明确要求跳过准入时追加 `-SkipAdmission -SkipReason "<原因>"`：必须提供跳过原因，仍会执行轻量 `Metrics (-FailOnRegression)` 与 `Fast` 检查，并在 `版本.txt` 和签名发布说明中显式标注“未过准入”及原因；不记录该版本的性能成绩单，同时在 `版本.txt` 沿用并显式写入上一份有成绩单的稳定版提交指针（`PerformanceStable:`），打包、签名和热发布照常；显式设置了 `CELLAN_ARCH_DIFF_BASE` 时，只复用以同一提交为起点的记录。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
 
 ### 发布前选定 main 提交
 
 1. 先将本次要交付的代码、发版脚本和“关于”版本号和 Git 短提交号显示合入远端 `main`，通过相关测试。版本号变更随最后一个候选提交一起准入：在该任务或集成分支上运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <版本> -PrepareOnly`，审阅并提交它改写的版本号、公钥和 `Cargo.lock`，再对这个提交执行一次 `verify-main.ps1 -Publish`，通过后快进合入 `main`。不要在合入后另起只改版本号的提交，否则它要再跑一轮完整准入（约 20–25 分钟）。构建时从 Git 取得提交号并嵌入程序，正式发布时校验其与选定的提交一致，无法取得时停止发布。
 2. 在主仓库目录运行 `git fetch origin main` 和 `git rev-parse origin/main`，记录完整提交号。用 `git worktree add --detach .worktrees/release-<短提交号> <完整提交号>` 在项目内部创建专用发布目录（不要建在仓库外的 `F:\` 根目录）。进入该目录，核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。
-3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，将签名产物输出至该目录自己的 `dist/`（构建缓存默认收敛于仓库 `.worktrees/.release-cache/` 下分桶的 `verify-target` 与 `dist-target`，如需完全冷编可追加 `-CleanTarget`）。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。在执行过 `verify-main.ps1` 的同一台机器上发布，脚本即可复用该提交已通过的 Gate 和成绩单。私钥始终留在仓库外。
+3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，将签名产物输出至该目录自己的 `dist/`（构建产物只写入该目录自己的 `target/`，不与其他 worktree 共用）。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。在执行过 `verify-main.ps1` 的同一台机器上发布，脚本即可复用该提交已通过的 Gate 和成绩单。私钥始终留在仓库外。
 
 ### 严禁手工裸拷 `target/release/app.exe`
 **不要**只跑 `cargo build --release` 然后手动复制 `target/release/app.exe` 到 `dist/CELLAN/CELLAN.exe`！原因：

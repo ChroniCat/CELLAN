@@ -22,15 +22,23 @@ impl SheetApp {
         self.doc.collab.rejoin_pivot_outbox.iter().any(|e| e.doc_uid == uid)
     }
 
-    /// Returns `true` if every unsaved local edit so far is either already a shared
-    /// cell/pivot edit or a pipelined `PendingPivotSync` awaiting host confirmation.
-    pub(crate) fn only_shared_or_pending_pivot_edits(&self) -> bool {
-        self.only_shared_cell_edits()
-            || self
-                .doc.collab.shift_intro
-                .pending_pivot_sync
-                .back()
-                .is_some_and(|p| p.local_doc_gen == Some(self.doc_gen))
+    /// Whether the room already has every layout edit of the sheet. Take this before a pivot
+    /// edit changes column widths: afterwards its own change looks like an unsynced one.
+    pub(crate) fn sheet_layout_is_shared(&self, si: usize) -> bool {
+        self.wb
+            .sheets
+            .get(si)
+            .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh))
+    }
+
+    /// [`crate::collab_session::mark_sent_pivot_widths`] for an edit with a single target sheet.
+    pub(crate) fn mark_sent_pivot_widths(&mut self, layout_was_shared: bool) {
+        crate::collab_session::mark_sent_pivot_widths(
+            self.doc_uid,
+            &self.wb,
+            &mut self.doc.collab,
+            |_| layout_was_shared,
+        );
     }
 
     /// Capture current workbook sheet names before a pivot mutation (or reconstruct
@@ -234,8 +242,9 @@ impl SheetApp {
     /// and in-flight offline outbox replays) back into `rejoin_pivot_outbox` in causal
     /// order ahead of remaining `replay_pivot_queue` entries on `NetEvent::Disconnected`.
     pub(crate) fn rescue_pending_pivot_sync_on_disconnect(&mut self) {
-        let pending = std::mem::take(&mut self.doc.collab.shift_intro.pending_pivot_sync);
+        let pending = self.doc.collab.shift_intro.pending_pivot_sync.clone();
         let queued = std::mem::take(&mut self.doc.collab.shift_intro.replay_pivot_queue);
+        crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
         let mut rescued = false;
         let coord = self.current_outbox_coord();
         for p in pending {
@@ -388,11 +397,15 @@ impl SheetApp {
                         .push_back(cell_shift::PendingPivotSync {
                             id,
                             already_local: true,
-                            local_doc_gen: was_shared_only.then_some(self.doc_gen),
                             base_sheet_names,
                             after_sheet_names,
                             patch: patch_arc,
                         });
+                    // Later edits build on this one, so they must not see it as unshared. Until
+                    // the host confirms, the pending entry keeps the workbook unsaved.
+                    if was_shared_only {
+                        self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    }
                 }
                 Err(_) => {
                     // Connection dropped mid-flight: preserve offline edit cleanly without blocking UI.
@@ -452,7 +465,7 @@ impl SheetApp {
         }
         if let Some(expected_digest) = patch.base_pivots_digest {
             let actual = sheetcore::pivot_sync::pivots_digest(&self.wb);
-            if expected_digest != actual {
+            if !self.doc.collab.shift_intro.accepts_pivot_base(&expected_digest, &actual) {
                 return Err("透视表已由其他成员更新，已自动同步最新状态".into());
             }
         }
@@ -674,9 +687,8 @@ impl SheetApp {
             .is_some_and(|n| !n.hosting && n.site == site);
 
         let mark_patch_sheets_synced = |app: &mut SheetApp, p: &sheetcore::pivot_sync::PivotSyncPatch| {
-            let mut layout_sheets = std::collections::BTreeSet::new();
             for ins in &p.inserted_sheets {
-                layout_sheets.insert(ins.index);
+                app.mark_sheet_layout_synced(ins.index, true);
                 if let Some(sh) = app.wb.sheets.get(ins.index) {
                     if sh.filter_dirty || sh.tables_dirty {
                         app.doc.collab.synced_tables.insert(
@@ -685,12 +697,6 @@ impl SheetApp {
                         );
                     }
                 }
-            }
-            for &(si, _, _) in &p.col_widths {
-                layout_sheets.insert(si);
-            }
-            for si in layout_sheets {
-                app.mark_sheet_layout_synced(si, true);
             }
         };
 
@@ -725,9 +731,6 @@ impl SheetApp {
                             self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
                         }
                         mark_patch_sheets_synced(self, &patch);
-                        if pending.local_doc_gen == Some(self.doc_gen) {
-                            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-                        }
                         if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
                             && self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
                         {
@@ -738,8 +741,7 @@ impl SheetApp {
                         return;
                     }
                     // Host canonicalized differently from our optimistic local state: resync cleanly.
-                    self.doc.collab.shift_intro.pending_pivot_sync.clear();
-                    self.doc.collab.shift_intro.replay_pivot_queue.clear();
+                    crate::collab_session::drop_pending_pivots(&mut self.doc.collab, true);
                     self.resync_room_cell_shift();
                     return;
                 }
@@ -753,8 +755,7 @@ impl SheetApp {
             {
                 // A remote peer's pivot commit arrived while we had optimistic unconfirmed local pivot edits:
                 // force an authoritative full snapshot so we converge cleanly without clobbering.
-                self.doc.collab.shift_intro.pending_pivot_sync.clear();
-                self.doc.collab.shift_intro.replay_pivot_queue.clear();
+                crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
                 self.resync_room_cell_shift();
                 return;
             }
@@ -762,14 +763,17 @@ impl SheetApp {
 
         // Apply `patch` to `self.wb` (remote peer, host applying guest commit, or guest applying outbox replay).
         let shared_cells_only = self.only_shared_cell_edits();
+        let unshared_layouts: Vec<u64> = (0..self.wb.sheets.len())
+            .filter(|&si| !self.sheet_layout_is_shared(si))
+            .map(|si| self.wb.sheets[si].identity)
+            .collect();
         let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
         let apply_res = match patch.apply_to_workbook(&mut self.wb) {
             Ok(res) => res,
             Err(reason) => {
                 eprintln!("[pivot_sync] apply_to_workbook failed: {reason}");
                 if is_guest {
-                    self.doc.collab.shift_intro.pending_pivot_sync.clear();
-                    self.doc.collab.shift_intro.replay_pivot_queue.clear();
+                    crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
                     self.resync_room_cell_shift();
                 }
                 return;
@@ -859,6 +863,12 @@ impl SheetApp {
             (sheetcore::tx::RecalcScope::None, false)
         };
         self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+        let resized: std::collections::BTreeSet<usize> =
+            patch.col_widths.iter().map(|&(si, _, _)| si).collect();
+        for si in resized {
+            let id = self.wb.sheets.get(si).map(|sh| sh.identity);
+            self.mark_sheet_layout_synced(si, id.is_some_and(|id| !unshared_layouts.contains(&id)));
+        }
         mark_patch_sheets_synced(self, &patch);
         if shared_cells_only {
             self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
@@ -885,8 +895,7 @@ impl SheetApp {
                 matched_local = removed.already_local;
             }
         }
-        self.doc.collab.shift_intro.pending_pivot_sync.clear();
-        self.doc.collab.shift_intro.replay_pivot_queue.clear();
+        crate::collab_session::drop_pending_pivots(&mut self.doc.collab, matched_local);
         self.status = reason;
         if self.net.as_ref().is_some_and(|n| !n.hosting) && matched_local {
             // Guest mutated optimistically locally; resync to authoritative host state cleanly.
@@ -954,7 +963,6 @@ impl SheetApp {
                 .push_back(cell_shift::PendingPivotSync {
                     id,
                     already_local: false,
-                    local_doc_gen: None,
                     base_sheet_names: entry.base_sheet_names,
                     after_sheet_names: entry.after_sheet_names,
                     patch,

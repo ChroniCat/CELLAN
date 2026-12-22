@@ -293,3 +293,139 @@ fn deleting_source_region_saves_without_attachment_and_undo_restores_it_on_disk(
     assert_eq!(tables(), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn add_saved_pivot_fixture(wb: &mut Workbook) -> (u32, u32, u32, u32) {
+    for row in 0..4 {
+        wb.sheets[0].set(row, 0, number(row as f64));
+        wb.sheets[0].set(row, 1, number(10.0));
+    }
+    let spec = PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: Some("Value".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut model = PivotTableModel::new(
+        "PTDel".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (6, 3),
+        spec,
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (6, 3), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
+    rect
+}
+
+/// 盘上每张透视表的（数据源引用, 输出区域）。
+fn disk_pivot_refs(path: &std::path::Path) -> Vec<(String, String)> {
+    let quoted = |xml: &str, key: &str| {
+        let at = xml.find(key).unwrap_or_else(|| panic!("{key} missing: {xml}")) + key.len();
+        xml[at..].split('"').next().unwrap().to_owned()
+    };
+    let read = |part: &str| {
+        String::from_utf8(sheetcore::fixups::read_part_file(path, part).unwrap()).unwrap()
+    };
+    let mut parts = sheetcore::fixups::parts(path);
+    parts.sort();
+    let tables: Vec<_> = parts.iter().filter(|p| p.starts_with("xl/pivotTables/pivotTable") && p.ends_with(".xml")).collect();
+    let caches: Vec<_> = parts.iter().filter(|p| p.starts_with("xl/pivotCache/pivotCacheDefinition") && p.ends_with(".xml")).collect();
+    assert_eq!(tables.len(), caches.len(), "fixture pivots each own one cache: {parts:?}");
+    tables.iter().map(|table| {
+        let rels = read(&format!("xl/pivotTables/_rels/{}.rels", table.rsplit('/').next().unwrap()));
+        let cache = quoted(&rels, "pivotCache/");
+        (quoted(&read(&format!("xl/pivotCache/{cache}")), "<worksheetSource ref=\""), quoted(&read(table), "<location ref=\""))
+    }).collect()
+}
+
+/// 新建透视表后做行列编辑，保存回执会给实时模型补登部件路径并清除 `modified`。
+/// 这些只是落盘记录，不是用户改动，保存后仍须能撤销和重做。
+#[test]
+fn structural_edits_on_a_never_saved_pivot_stay_undoable_after_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pivot.xlsx");
+    let mut wb = Workbook::new_blank();
+    let rect = add_saved_pivot_fixture(&mut wb);
+    let save = |wb: &mut Workbook| {
+        sheetcore::xlsx::save_atomic_with_receipt(&path, wb).unwrap().apply_to(wb);
+        wb.path = Some(path.clone());
+    };
+    let mut undo = UndoStack::new();
+    apply(&mut wb, &mut undo, Structural::InsertRows { at: 0, n: 2 });
+    assert!(wb.pivots[0].imported_part.is_none());
+    save(&mut wb);
+    assert!(wb.pivots[0].imported_part.is_some());
+    undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("save must not block structural undo");
+    assert_eq!(wb.pivots[0].rect, rect);
+    assert_eq!(wb.pivots[0].spec.source, (0, 0, 3, 1));
+    save(&mut wb);
+    assert_eq!(disk_pivot_refs(&path), vec![("A1:B4".to_owned(), "D7:E11".to_owned())]);
+    undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("save must not block structural redo");
+    save(&mut wb);
+    assert_eq!(disk_pivot_refs(&path), vec![("A3:B6".to_owned(), "D9:E13".to_owned())]);
+}
+
+/// 从文件导入的透视表同样如此：保存后撤销、重做行编辑，磁盘上的引用随之更新。
+#[test]
+fn structural_edits_on_an_imported_pivot_stay_undoable_after_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("imported.xlsx");
+    let mut wb = Workbook::new_blank();
+    let rect = add_saved_pivot_fixture(&mut wb);
+    let model = wb.pivots.pop().unwrap();
+    sheetcore::xlsx::save(&path, &wb).unwrap();
+    sheetcore::pivot_xml::attach_model_wb(&path, &wb, &model).unwrap();
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(wb.pivots.len(), 1);
+    let save = |wb: &mut Workbook| {
+        sheetcore::xlsx::save_atomic_with_receipt(&path, wb).unwrap().apply_to(wb);
+    };
+    let original = vec![("A1:B4".to_owned(), "D7:E11".to_owned())];
+    let mut undo = UndoStack::new();
+    apply(&mut wb, &mut undo, Structural::DeleteCols { at: 0, n: 2 });
+    assert!(wb.pivots.is_empty());
+    save(&mut wb);
+    assert!(disk_pivot_refs(&path).is_empty());
+    undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("save must not block restoring the pivot");
+    assert_eq!(wb.pivots[0].rect, rect);
+    for _ in 0..2 {
+        save(&mut wb);
+        assert_eq!(disk_pivot_refs(&path), original);
+    }
+    undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("save must not block redo");
+    save(&mut wb);
+    assert!(disk_pivot_refs(&path).is_empty());
+    undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    save(&mut wb);
+    assert_eq!(disk_pivot_refs(&path), original);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().pivots.len(), 1);
+}
+
+/// 保存之后又改了透视表定义，就是真正的冲突，结构撤销仍须拒绝且不改动工作簿。
+#[test]
+fn structural_undo_still_rejects_a_pivot_changed_after_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pivot.xlsx");
+    let mut wb = Workbook::new_blank();
+    add_saved_pivot_fixture(&mut wb);
+    let mut undo = UndoStack::new();
+    apply(&mut wb, &mut undo, Structural::InsertRows { at: 0, n: 2 });
+    sheetcore::xlsx::save_atomic_with_receipt(&path, &wb).unwrap().apply_to(&mut wb);
+    wb.pivots[0].spec.values[0].agg = Agg::Count;
+    let live = wb.pivots.clone();
+    assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+    assert_eq!(wb.pivots, live);
+    assert_eq!(undo.depth(), (1, 0));
+}

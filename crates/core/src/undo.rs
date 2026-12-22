@@ -2303,11 +2303,13 @@ impl PivotUndoEdit {
         } else {
             self.pivots_before.clone()
         };
-        wb.pivots_removed_parts = if redo {
-            self.removed_after.clone()
+        let (expected, target) = if redo {
+            (&self.removed_before, &self.removed_after)
         } else {
-            self.removed_before.clone()
+            (&self.removed_after, &self.removed_before)
         };
+        let stripped = replay_removed_parts(&mut wb.pivots_removed_parts, expected, target);
+        mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
         wb.dirty = true;
         let total_touched = touched.len();
         let focus = if redo {
@@ -9378,10 +9380,12 @@ impl StructureSnapshot {
             && (wb.biff8_source.is_some()
                 || self.pivot_shifts == desired.pivot_shifts
                 || wb.pivot_shifts == self.pivot_shifts)
-            && (self.pivots == desired.pivots || wb.pivots == self.pivots)
+            // 保存只改写部件归属并清空已落盘的 `pivots_removed_parts`，不算实时改动。
+            // 后者由 `replay_removed_parts` 按差异合并，不要求与快照相同。
+            && (self.pivots == desired.pivots
+                || (wb.pivots.len() == self.pivots.len()
+                    && wb.pivots.iter().zip(&self.pivots).all(|(live, p)| live.same_definition(p))))
             && (self.external_pivots == desired.external_pivots || wb.external_pivots == self.external_pivots)
-            && (self.pivots_removed_parts == desired.pivots_removed_parts
-                || wb.pivots_removed_parts == self.pivots_removed_parts)
             && self.foreign.iter().all(|expected| {
                 let Some(sheet) = wb.sheets.get(expected.sheet) else { return false };
                 sheet.identity == expected.identity
@@ -9467,6 +9471,37 @@ fn apply_biff8_journal_delta<T: PartialEq + Clone>(
             live.push(op);
         }
     }
+}
+
+/// 与恢复已删工作表一致：部件已不在磁盘上时，下次保存必须重新生成。
+fn mark_stripped_pivots_modified(
+    pivots: &mut [crate::pivot_engine::PivotTableModel],
+    stripped: &[String],
+) {
+    for pivot in pivots {
+        if pivot.imported_part.as_ref().is_some_and(|part| stripped.contains(part)) {
+            pivot.modified = true;
+        }
+    }
+}
+
+/// 把一次编辑对 `pivots_removed_parts` 的增减（`expected -> snap`）作用到实时清单。
+/// 清单可能已被中间的保存清空，也可能多出保存回执补登的部件，因此不能整体覆盖。
+/// 返回这次编辑登记过、但已被保存从磁盘剥离的部件。
+fn replay_removed_parts(live: &mut Vec<String>, expected: &[String], snap: &[String]) -> Vec<String> {
+    let mut stripped = Vec::new();
+    for part in expected.iter().filter(|p| !snap.contains(p)) {
+        match live.iter().position(|p| p == part) {
+            Some(at) => { live.remove(at); }
+            None => stripped.push(part.clone()),
+        }
+    }
+    for part in snap.iter().filter(|p| !expected.contains(p)) {
+        if !live.contains(part) {
+            live.push(part.clone());
+        }
+    }
+    stripped
 }
 
 fn restore_structure(
@@ -9895,9 +9930,12 @@ fn restore_structure(
     if expected.external_pivots != snap.external_pivots {
         wb.external_pivots.clone_from(&snap.external_pivots);
     }
-    if expected.pivots_removed_parts != snap.pivots_removed_parts {
-        wb.pivots_removed_parts.clone_from(&snap.pivots_removed_parts);
-    }
+    let stripped = replay_removed_parts(
+        &mut wb.pivots_removed_parts,
+        &expected.pivots_removed_parts,
+        &snap.pivots_removed_parts,
+    );
+    mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
     wb.dirty = true;
     touched.sort_unstable();
     touched.dedup();

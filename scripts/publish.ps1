@@ -286,12 +286,11 @@ Ensure-CellanCargoPath
 
 # Separate verification cache (debug + lto=off release/bench) from the official fat-LTO release binary cache
 # so test/perf runs never invalidate the +crt-static x86-64-v3 fat-LTO dependency tree.
+# Both live in this worktree: a cache shared between worktrees can put another commit's sheetcore into the signed package.
+$verifyTargetDir = Get-CellanWorktreeTargetDir $repoRoot
+$distTargetDir = Join-Path $verifyTargetDir "dist"
 if ($CleanTarget) {
-    $verifyTargetDir = Join-Path $repoRoot "target\verify"
-    $distTargetDir = Join-Path $repoRoot "target\dist"
-} else {
-    $verifyTargetDir = Get-CellanSharedVerifyTargetDir $repoRoot
-    $distTargetDir = [IO.Path]::GetFullPath((Join-Path (Get-CellanPerformanceRoot $repoRoot) ".worktrees\.release-cache\dist-target"))
+    Write-Host "[cache] -CleanTarget is no longer needed: every release worktree already builds in its own target directory." -ForegroundColor DarkGray
 }
 [void][IO.Directory]::CreateDirectory($verifyTargetDir)
 [void][IO.Directory]::CreateDirectory($distTargetDir)

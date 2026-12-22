@@ -1599,10 +1599,6 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::only_shared_cell_edits(self)
     }
 
-    fn only_shared_or_pending_pivot_edits(&self) -> bool {
-        SheetApp::only_shared_or_pending_pivot_edits(self)
-    }
-
     fn is_delegated_collab_client(&self) -> bool {
         SheetApp::is_delegated_collab_client(self)
     }
