@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 repository.workspace = true
 description = "CELLAN Core Spreadsheet & Peer Sync Engine"
+autotests = false
 
 [lib]
 name = "sheetcore"
@@ -42,3 +43,63 @@ windows-sys = { version = "0.52", features = ["Win32_System_ProcessStatus", "Win
 
 [target.'cfg(windows)'.dev-dependencies]
 mimalloc = "0.1.52"
+
+[[test]]
+name = "core_biff8"
+path = "tests/core_biff8.rs"
+
+[[test]]
+name = "core_office_compat"
+path = "tests/core_office_compat.rs"
+
+[[test]]
+name = "core_formula"
+path = "tests/core_formula.rs"
+
+[[test]]
+name = "core_pivot"
+path = "tests/core_pivot.rs"
+
+[[test]]
+name = "core_tx_sync"
+path = "tests/core_tx_sync.rs"
+
+[[test]]
+name = "core_io"
+path = "tests/core_io.rs"
+
+[[test]]
+name = "core_features"
+path = "tests/core_features.rs"
+
+[[test]]
+name = "save_failure_injection"
+path = "tests/save_failure_injection.rs"
+
+[[test]]
+name = "formula_diff_regression"
+path = "tests/formula_diff_regression.rs"
+
+[[test]]
+name = "perf_calc_regressions"
+path = "tests/perf_calc_regressions.rs"
+
+[[test]]
+name = "perf_formula_regressions"
+path = "tests/perf_formula_regressions.rs"
+
+[[test]]
+name = "perf_io_regressions"
+path = "tests/perf_io_regressions.rs"
+
+[[test]]
+name = "perf_storage_regressions"
+path = "tests/perf_storage_regressions.rs"
+
+[[test]]
+name = "perf_data_ops_regressions"
+path = "tests/perf_data_ops_regressions.rs"
+
+[[test]]
+name = "perf_blindspot_regressions"
+path = "tests/perf_blindspot_regressions.rs"

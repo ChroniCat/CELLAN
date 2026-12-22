@@ -602,6 +602,147 @@ function Invoke-CargoTestSuite {
     }
 }
 
+function Build-GateTestExecutables {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string[]]$CargoArgs,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+    Write-Host ("==> [{0}] cargo {1}" -f $Name, ($CargoArgs -join " ")) -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $cargo @CargoArgs --message-format=json 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    $sw.Stop()
+    $lines = @($output | ForEach-Object { $_.ToString() })
+    if ($exitCode -ne 0) {
+        $lines | Where-Object { -not $_.StartsWith('{') } | ForEach-Object { Write-Host $_ }
+        throw ("Build failed [{0}] (exit={1})" -f $Name, $exitCode)
+    }
+    $executables = @{}
+    foreach ($line in $lines) {
+        if (-not $line.StartsWith('{')) { continue }
+        try { $msg = $line | ConvertFrom-Json } catch { continue }
+        if ($msg.reason -cne 'compiler-artifact' -or -not $msg.executable -or -not $msg.profile.test) { continue }
+        $pkgName = [string]$msg.target.name
+        $kinds = @($msg.target.kind)
+        $manifestDir = if ($msg.manifest_path) { Split-Path -Parent ([string]$msg.manifest_path) } else { $RepoRoot }
+        $info = @{ exe = [string]$msg.executable; dir = $manifestDir }
+        if ($kinds -contains 'lib' -and $pkgName -ceq 'sheetcore') {
+            $executables['core-lib'] = $info
+        } elseif ($kinds -contains 'lib' -and $pkgName -ceq 'epaint') {
+            $executables['epaint-lib'] = $info
+        } elseif ($kinds -contains 'bin' -and $pkgName -ceq 'app') {
+            $executables['app-bin'] = $info
+        } elseif ($kinds -contains 'test') {
+            $executables["core-test:$pkgName"] = $info
+        }
+    }
+    Write-Host ("    build ok ({0:F2}s, {1} test binaries)" -f $sw.Elapsed.TotalSeconds, $executables.Count) -ForegroundColor DarkGray
+    return @{
+        Suite = [ordered]@{
+            suite   = $Name
+            passed  = 0
+            failed  = 0
+            ignored = 0
+            seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+            status  = "BUILD_OK"
+        }
+        Executables = $executables
+    }
+}
+
+function Invoke-PrebuiltTestSuite {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$TargetKey,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$TargetInfo,
+        [string[]]$TestArgs = @(),
+        [System.Collections.Generic.List[string]]$PassedCollector = $null
+    )
+    Write-Host ("==> [{0}] {1} {2}" -f $Name, (Split-Path -Leaf $TargetInfo.exe), ($TestArgs -join " ")) -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevPref = $ErrorActionPreference
+    $prevManifestDir = [Environment]::GetEnvironmentVariable("CARGO_MANIFEST_DIR", "Process")
+    $ErrorActionPreference = "Continue"
+    Push-Location -LiteralPath $TargetInfo.dir
+    try {
+        [Environment]::SetEnvironmentVariable("CARGO_MANIFEST_DIR", $TargetInfo.dir, "Process")
+        $output = & $TargetInfo.exe @TestArgs 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        if ($null -eq $prevManifestDir) {
+            Remove-Item -LiteralPath "Env:CARGO_MANIFEST_DIR" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable("CARGO_MANIFEST_DIR", $prevManifestDir, "Process")
+        }
+        $ErrorActionPreference = $prevPref
+    }
+    $sw.Stop()
+    $lines = @($output | ForEach-Object { $_.ToString() })
+
+    $passed = 0
+    $failed = 0
+    $ignored = 0
+    $ignoredNames = New-Object System.Collections.Generic.List[string]
+    $passedNames = New-Object System.Collections.Generic.List[string]
+    $summaryHits = 0
+    foreach ($line in $lines) {
+        if ($line -match '^test (\S+) \.\.\. ok$') {
+            $passedNames.Add($Matches[1])
+        } elseif ($line -match '^test (\S+) \.\.\. ignored(?:,.*)?$') {
+            $ignoredNames.Add($Matches[1])
+        }
+        if ($line -match 'test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;') {
+            $passed += [int]$Matches[1]
+            $failed += [int]$Matches[2]
+            $ignored += [int]$Matches[3]
+            $summaryHits += 1
+        }
+    }
+
+    $matched = $passed + $failed + $ignored
+    $status = if ($exitCode -ne 0 -or $failed -gt 0) {
+        "FAIL"
+    } elseif ($summaryHits -eq 0) {
+        "FAIL(NO_SUMMARY)"
+    } elseif ($matched -eq 0) {
+        "FAIL(0_MATCH)"
+    } elseif ($passed -eq 0) {
+        "FAIL(0_PASSED)"
+    } else {
+        "PASS"
+    }
+
+    if ($status -ne "PASS") {
+        $lines | ForEach-Object { Write-Host $_ }
+        throw ("Test suite [{0}] failed with status {1} (exit={2})" -f $Name, $status, $exitCode)
+    }
+
+    if ($null -ne $PassedCollector) {
+        foreach ($pn in $passedNames) {
+            $PassedCollector.Add("$TargetKey`t$pn")
+        }
+    }
+
+    Write-Host ("    ok: {0} passed, {1} ignored ({2:F2}s)" -f $passed, $ignored, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    return [ordered]@{
+        suite   = $Name
+        passed  = $passed
+        failed  = $failed
+        ignored = $ignored
+        ignored_names = $ignoredNames.ToArray()
+        seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        status  = $status
+    }
+}
+
 function Run-FastSuites {
     param([string]$RepoRoot)
     $strict = $env:CELLAN_ARCH_STRICT_RATCHET
@@ -641,30 +782,33 @@ function Run-GateSuites {
                 [ordered]@{ name = "sheetcore::lib::sync::protocol"; filter = "sync::tests::protocol_" }
             )
 
-            $coreTestsList = New-Object System.Collections.Generic.List[string]
-            foreach ($t in @(
-                "tx_invariants",
-                "workbook_tx",
-                "search_matches",
-                "formula_state_machine",
-                "room_transaction_state_machine",
-                "peer_delivery_state_machine",
-                "layout_state_machine",
-                "multi_table_filters",
-                "biff8_rich_source",
-                "biff8_validation",
-                "biff8_semantic_roundtrip",
-                "biff_formula_state_machine"
+            # Consolidated sheetcore integration test suites: each Gate suite filters its module inside
+            # the domain hub binary, avoiding compiling/linking dozens of fragmented executables while
+            # keeping every Gate suite entry and exact check count intact.
+            $coreTestSpecs = New-Object System.Collections.Generic.List[object]
+            foreach ($spec in @(
+                [ordered]@{ suite = "sheetcore::tx_invariants"; target = "core_tx_sync"; filter = "tx_invariants::" },
+                [ordered]@{ suite = "sheetcore::workbook_tx"; target = "core_tx_sync"; filter = "workbook_tx::" },
+                [ordered]@{ suite = "sheetcore::search_matches"; target = "core_features"; filter = "search_matches::" },
+                [ordered]@{ suite = "sheetcore::formula_state_machine"; target = "core_formula"; filter = "formula_state_machine::" },
+                [ordered]@{ suite = "sheetcore::room_transaction_state_machine"; target = "core_tx_sync"; filter = "room_transaction_state_machine::" },
+                [ordered]@{ suite = "sheetcore::peer_delivery_state_machine"; target = "core_tx_sync"; filter = "peer_delivery_state_machine::" },
+                [ordered]@{ suite = "sheetcore::layout_state_machine"; target = "core_tx_sync"; filter = "layout_state_machine::" },
+                [ordered]@{ suite = "sheetcore::multi_table_filters"; target = "core_features"; filter = "multi_table_filters::" },
+                [ordered]@{ suite = "sheetcore::biff8_rich_source"; target = "core_biff8"; filter = "biff8_rich_source::" },
+                [ordered]@{ suite = "sheetcore::biff8_validation"; target = "core_biff8"; filter = "biff8_validation::" },
+                [ordered]@{ suite = "sheetcore::biff8_semantic_roundtrip"; target = "core_biff8"; filter = "biff8_semantic_roundtrip::" },
+                [ordered]@{ suite = "sheetcore::biff_formula_state_machine"; target = "core_biff8"; filter = "biff_formula_state_machine::" }
             )) {
-                $coreTestsList.Add($t)
+                $coreTestSpecs.Add($spec)
             }
 
             # Auto-detect M4 core suites when present (required to run with passed > 0 once landed)
             $m4Detections = New-Object System.Collections.Generic.List[object]
             $m4SuiteIndex = @{}
             $m4CoreSpecs = @(
-                [ordered]@{ target = "format_contracts"; rel = "crates/core/tests/format_contracts.rs"; suite = "sheetcore::format_contracts" },
-                [ordered]@{ target = "m4_cross_invariants"; rel = "crates/core/tests/m4_cross_invariants.rs"; suite = "sheetcore::m4_cross_invariants" }
+                [ordered]@{ target = "core_io"; filter = "format_contracts::"; rel = "crates/core/tests/format_contracts.rs"; suite = "sheetcore::format_contracts" },
+                [ordered]@{ target = "core_tx_sync"; filter = "m4_cross_invariants::"; rel = "crates/core/tests/m4_cross_invariants.rs"; suite = "sheetcore::m4_cross_invariants" }
             )
             foreach ($spec in $m4CoreSpecs) {
                 $fullPath = Join-Path $RepoRoot ($spec.rel.Replace('/', '\'))
@@ -682,44 +826,61 @@ function Run-GateSuites {
                 $m4SuiteIndex[$spec.suite] = $entry
                 if ($exists) {
                     Write-Host ("==> [Gate] Auto-detected M4 core suite: {0} ({1})" -f $spec.suite, $spec.rel) -ForegroundColor Cyan
-                    $coreTestsList.Add($spec.target)
+                    $coreTestSpecs.Add([ordered]@{ suite = $spec.suite; target = $spec.target; filter = $spec.filter })
                 } else {
                     Write-Host ("    [Gate] M4 core suite not present yet (auto-enrolled when added): {0}" -f $spec.rel) -ForegroundColor DarkGray
                 }
             }
-            $coreTests = $coreTestsList.ToArray()
 
-            # Pre-compile sheetcore lib and selected core integration targets once so runtime measurements are cleaner
+            # Pre-compile sheetcore lib + all consolidated hubs needed by both Gate and test-data-integrity.ps1
+            # in ONE single parallel Cargo build so sheetcore is never compiled twice.
+            $prebuiltTargets = [ordered]@{}
+            $verifiedPassRecords = New-Object System.Collections.Generic.List[string]
+            $coreBuildTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($spec in $coreTestSpecs) { [void]$coreBuildTargets.Add($spec.target) }
+            foreach ($extraHub in @('core_biff8', 'core_formula', 'core_pivot', 'core_tx_sync', 'core_io', 'core_features', 'save_failure_injection')) {
+                [void]$coreBuildTargets.Add($extraHub)
+            }
             $buildCoreArgsList = New-Object System.Collections.Generic.List[string]
             foreach ($a in @("test", "--locked", "--offline", "-p", "sheetcore", "--no-run", "--lib")) {
                 $buildCoreArgsList.Add($a)
             }
-            foreach ($t in $coreTests) {
+            foreach ($t in ($coreBuildTargets | Sort-Object)) {
                 $buildCoreArgsList.Add("--test")
                 $buildCoreArgsList.Add($t)
             }
-            $suites.Add((Invoke-CargoTestSuite -Name "sheetcore (compile gate tests)" -CargoArgs $buildCoreArgsList.ToArray() -BuildOnly))
-
-            foreach ($libSpec in $coreLibFilters) {
-                $suites.Add((Invoke-CargoTestSuite -Name $libSpec.name -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--lib", $libSpec.filter)))
+            $coreBuildRes = Build-GateTestExecutables -Name "sheetcore (compile gate tests)" -CargoArgs $buildCoreArgsList.ToArray() -RepoRoot $RepoRoot
+            $suites.Add($coreBuildRes.Suite)
+            foreach ($kv in $coreBuildRes.Executables.GetEnumerator()) {
+                $prebuiltTargets[$kv.Key] = $kv.Value
             }
 
-            foreach ($t in $coreTests) {
-                $suiteName = "sheetcore::{0}" -f $t
-                $res = Invoke-CargoTestSuite -Name $suiteName -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--test", $t)
+            foreach ($libSpec in $coreLibFilters) {
+                $suites.Add((Invoke-PrebuiltTestSuite -Name $libSpec.name -TargetKey 'core-lib' -TargetInfo $prebuiltTargets['core-lib'] `
+                    -TestArgs @($libSpec.filter) -PassedCollector $verifiedPassRecords))
+            }
+
+            foreach ($spec in $coreTestSpecs) {
+                $targetKey = "core-test:$($spec.target)"
+                $res = Invoke-PrebuiltTestSuite -Name $spec.suite -TargetKey $targetKey -TargetInfo $prebuiltTargets[$targetKey] `
+                    -TestArgs @($spec.filter) -PassedCollector $verifiedPassRecords
                 $suites.Add($res)
-                if ($m4SuiteIndex.ContainsKey($suiteName)) {
-                    $m4SuiteIndex[$suiteName].status = $res.status
-                    $m4SuiteIndex[$suiteName].passed = $res.passed
-                    $m4SuiteIndex[$suiteName].ignored = $res.ignored
-                    $m4SuiteIndex[$suiteName].seconds = $res.seconds
+                if ($m4SuiteIndex.ContainsKey($spec.suite)) {
+                    $m4SuiteIndex[$spec.suite].status = $res.status
+                    $m4SuiteIndex[$spec.suite].passed = $res.passed
+                    $m4SuiteIndex[$spec.suite].ignored = $res.ignored
+                    $m4SuiteIndex[$spec.suite].seconds = $res.seconds
                 }
             }
 
-            # Pre-compile app test binary once
-            $suites.Add((Invoke-CargoTestSuite -Name "app (compile glow tests)" -CargoArgs @(
+            # Pre-compile app test binary ONCE and run all app suites directly against the compiled executable.
+            $appBuildRes = Build-GateTestExecutables -Name "app (compile glow tests)" -CargoArgs @(
                 "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", "--no-run"
-            ) -BuildOnly))
+            ) -RepoRoot $RepoRoot
+            $suites.Add($appBuildRes.Suite)
+            foreach ($kv in $appBuildRes.Executables.GetEnumerator()) {
+                $prebuiltTargets[$kv.Key] = $kv.Value
+            }
 
             $appFiltersList = New-Object System.Collections.Generic.List[string]
             foreach ($flt in @(
@@ -768,9 +929,8 @@ function Run-GateSuites {
 
             foreach ($flt in $appFilters) {
                 $suiteName = "app::{0}" -f $flt
-                $res = Invoke-CargoTestSuite -Name $suiteName -CargoArgs @(
-                    "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", $flt, "--", "--test-threads=1"
-                )
+                $res = Invoke-PrebuiltTestSuite -Name $suiteName -TargetKey 'app-bin' -TargetInfo $prebuiltTargets['app-bin'] `
+                    -TestArgs @($flt, "--test-threads=1") -PassedCollector $verifiedPassRecords
                 $suites.Add($res)
                 if ($m4SuiteIndex.ContainsKey($suiteName)) {
                     $m4SuiteIndex[$suiteName].status = $res.status
@@ -780,17 +940,27 @@ function Run-GateSuites {
                 }
             }
 
-            # Also execute the release data-integrity gate script so Gate stays a strict superset (inherits CELLAN_ARCH_STRICT_RATCHET=1)
+            # Also execute the release data-integrity gate script so Gate stays a strict superset (inherits CELLAN_ARCH_STRICT_RATCHET=1),
+            # passing pre-built executables and tests already verified in this Gate pass to eliminate redundant builds and re-runs.
             Write-Host "==> [release-gate] scripts/test-data-integrity.ps1" -ForegroundColor Cyan
             $swDi = [System.Diagnostics.Stopwatch]::StartNew()
             $diScript = Join-Path $RepoRoot "scripts\test-data-integrity.ps1"
+            $gateMetaDir = Join-Path $env:TEMP ("cellan-gate-handoff-" + [guid]::NewGuid().ToString("N"))
+            [void][IO.Directory]::CreateDirectory($gateMetaDir)
+            $alreadyVerifiedPath = Join-Path $gateMetaDir "already-verified.tsv"
+            $prebuiltJsonPath = Join-Path $gateMetaDir "prebuilt-targets.json"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllLines($alreadyVerifiedPath, $verifiedPassRecords.ToArray(), $utf8NoBom)
+            [System.IO.File]::WriteAllText($prebuiltJsonPath, ($prebuiltTargets | ConvertTo-Json -Depth 4), $utf8NoBom)
             $prevPrefDi = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                $diOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diScript 2>&1
+                $diOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diScript `
+                    -AlreadyVerifiedFile $alreadyVerifiedPath -PrebuiltTargetsJson $prebuiltJsonPath 2>&1
                 $diExit = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevPrefDi
+                Remove-Item -LiteralPath $gateMetaDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             $swDi.Stop()
             $diLines = @($diOut | ForEach-Object { $_.ToString() })
@@ -799,14 +969,16 @@ function Run-GateSuites {
                 throw ("scripts/test-data-integrity.ps1 failed with exit code {0}" -f $diExit)
             }
             $diPassed = 0
+            $diDeduped = 0
             foreach ($dl in $diLines) {
                 if ($dl -match '^test .+ \.\.\. ok$') { $diPassed += 1 }
+                elseif ($dl -match '^\[gate-dedup\] Reused (\d+) tests') { $diDeduped = [int]$Matches[1] }
             }
             if ($diPassed -le 0) {
                 $diLines | ForEach-Object { Write-Host $_ }
                 throw "scripts/test-data-integrity.ps1 reported 0 passing checks"
             }
-            Write-Host ("    ok: data-integrity gate passed ({0} checks, {1:F2}s)" -f $diPassed, $swDi.Elapsed.TotalSeconds) -ForegroundColor Green
+            Write-Host ("    ok: data-integrity gate passed ({0} executed, {1} deduped from Gate, {2:F2}s)" -f $diPassed, $diDeduped, $swDi.Elapsed.TotalSeconds) -ForegroundColor Green
             $suites.Add([ordered]@{
                 suite   = "scripts/test-data-integrity.ps1"
                 passed  = $diPassed
@@ -823,8 +995,8 @@ function Run-GateSuites {
             # These pre-existing probes require separate environments or explicit benchmarks.
             # Never let another test silently take a probe's place in the ignored count.
             $optionalProbes = @{
-                'sheetcore::biff8_rich_source' = 'enabling_office_still_opens_supported_character_formats_natively'
-                'sheetcore::biff8_validation' = 'excel_structural_save_of_validation_workbook_preserves_real_ole_properties'
+                'sheetcore::biff8_rich_source' = 'biff8_rich_source::enabling_office_still_opens_supported_character_formats_natively'
+                'sheetcore::biff8_validation' = 'biff8_validation::excel_structural_save_of_validation_workbook_preserves_real_ole_properties'
                 'app::find_navigation' = 'find_navigation::tests::benchmark_large_replace_ui_commit'
                 'app::ai_sandbox::tests' = 'ai_sandbox::tests::release_binary_real_subprocess_smoke_security_and_oom'
             }
@@ -1005,10 +1177,20 @@ function Compare-AgainstBaseline {
     $structuralWarnings = New-Object System.Collections.Generic.List[string]
     $perfWarnings = New-Object System.Collections.Generic.List[string]
     $allWarnings = New-Object System.Collections.Generic.List[string]
-    Write-Host ""
-    Write-Host ("================ Baseline Comparison vs {0} ================" -f $BaselinePath) -ForegroundColor White
+    $structuralBasePath = $BaselinePath
+    $structuralBase = $base
+    if ((Split-Path -Leaf $BaselinePath) -ceq "architecture-baseline-m0.json") {
+        $tightCandidate = Join-Path (Split-Path -Parent $BaselinePath) "architecture-baseline-structural.json"
+        if (Test-Path -LiteralPath $tightCandidate) {
+            $structuralBasePath = $tightCandidate
+            $structuralBase = Get-Content -LiteralPath $tightCandidate -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+    }
 
-    $baseMetricsProp = $base.PSObject.Properties["metrics"]
+    Write-Host ""
+    Write-Host ("================ Baseline Comparison vs {0} ================" -f $structuralBasePath) -ForegroundColor White
+
+    $baseMetricsProp = $structuralBase.PSObject.Properties["metrics"]
     if ($Current.Contains("metrics") -and $null -ne $baseMetricsProp -and $null -ne $baseMetricsProp.Value) {
         $cm = $Current["metrics"]
         $bm = $baseMetricsProp.Value
@@ -1289,11 +1471,18 @@ $runGate = ($Mode -eq "Gate" -or $Mode -eq "All" -or $Mode -eq "Release")
 $runPerf = ($Mode -eq "Perf" -or $Mode -eq "All" -or $Mode -eq "Release")
 
 $effectiveCompareJson = $CompareJson
-if ($Mode -eq "Release" -and [string]::IsNullOrWhiteSpace($effectiveCompareJson)) {
-    $defaultBaseline = Join-Path $WorktreePath "docs\architecture-baseline-m0.json"
-    if (Test-Path -LiteralPath $defaultBaseline) {
-        $effectiveCompareJson = $defaultBaseline
-        Write-Host ("==> [Release] Using default baseline for comparison: {0}" -f $effectiveCompareJson) -ForegroundColor Cyan
+if ([string]::IsNullOrWhiteSpace($effectiveCompareJson)) {
+    if ($Mode -eq "Release") {
+        $defaultBaseline = Join-Path $WorktreePath "docs\architecture-baseline-m0.json"
+        if (Test-Path -LiteralPath $defaultBaseline) {
+            $effectiveCompareJson = $defaultBaseline
+            Write-Host ("==> [Release] Using default baseline for comparison: {0}" -f $effectiveCompareJson) -ForegroundColor Cyan
+        }
+    } elseif ($Mode -eq "Metrics") {
+        $defaultStruct = Join-Path $WorktreePath "docs\architecture-baseline-structural.json"
+        if (Test-Path -LiteralPath $defaultStruct) {
+            $effectiveCompareJson = $defaultStruct
+        }
     }
 }
 

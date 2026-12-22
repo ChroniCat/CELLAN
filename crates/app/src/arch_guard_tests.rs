@@ -4923,3 +4923,66 @@ fn app_struct_size_of_ratchets() {
         "Box<SheetApp> must stay a single pointer on the stack"
     );
 }
+
+#[test]
+fn all_core_integration_test_files_are_registered_in_cargo_or_hubs() {
+    let root = repo_root();
+    let cargo_toml = fs::read_to_string(root.join("crates/core/Cargo.toml"))
+        .expect("read crates/core/Cargo.toml");
+    assert!(
+        cargo_toml.contains("autotests = false"),
+        "crates/core/Cargo.toml must set `autotests = false` so integration tests stay consolidated"
+    );
+
+    let mut registered: HashSet<String> = HashSet::new();
+    let mut hub_files: Vec<String> = Vec::new();
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("path = \"tests/")
+            && let Some(file) = rest.strip_suffix('"')
+        {
+            registered.insert(file.to_owned());
+            if file.starts_with("core_") {
+                hub_files.push(file.to_owned());
+            }
+        }
+    }
+    assert!(
+        !hub_files.is_empty(),
+        "expected consolidated `core_*.rs` hub targets in crates/core/Cargo.toml"
+    );
+
+    let tests_dir = root.join("crates/core/tests");
+    for hub in &hub_files {
+        let src = fs::read_to_string(tests_dir.join(hub))
+            .unwrap_or_else(|e| panic!("read hub {hub}: {e}"));
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("#[path = \"")
+                && let Some(file) = rest.strip_suffix("\"]")
+            {
+                assert!(
+                    registered.insert(file.to_owned()),
+                    "duplicate registration of crates/core/tests/{file} across hubs/Cargo.toml"
+                );
+            }
+        }
+    }
+
+    let mut orphans = Vec::new();
+    for entry in fs::read_dir(&tests_dir).expect("read crates/core/tests") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !registered.contains(&name) {
+                orphans.push(name);
+            }
+        }
+    }
+    orphans.sort();
+    assert!(
+        orphans.is_empty(),
+        "crates/core/tests/*.rs contains unregistered test files (add to an appropriate core_*.rs hub or Cargo.toml [[test]]): {orphans:?}"
+    );
+}

@@ -15,7 +15,7 @@ fn out_path(name: &str, ext: &str) -> PathBuf {
         .expect("test executable path")
         .parent()
         .expect("test executable directory")
-        .join(format!("qa02_pivot_{}_{}.{}", name, std::process::id(), ext))
+        .join(format!("qa02_pivot_real_{}_{}.{}", name, std::process::id(), ext))
 }
 
 fn build_and_write(
