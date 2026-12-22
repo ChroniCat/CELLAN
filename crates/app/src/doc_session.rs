@@ -713,6 +713,8 @@ pub(crate) struct DocCollabState {
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
     pub(crate) rejoin_outbox_meta: Option<cell_shift::RejoinOutboxMeta>,
+    /// 接管连接失败后仍要保留的核对基线，供自动重试时确认接任者已包含本机未保存的修改
+    pub(crate) guest_rejoin: Option<Box<GuestRejoin>>,
     /// 断线瞬间工作簿 O(pages) CoW 样式基线，用于重连补发样式时的 CAS 冲突检测
     pub(crate) rejoin_style_baseline: Option<Box<sheetcore::Workbook>>,
     /// 断线期间暂存的本地样式、合并与透视表变更
@@ -747,6 +749,20 @@ pub(crate) struct DocCollabState {
     pub(crate) pending_dispatch: Option<(egui::Context, Instant)>,
     /// 协作二进制媒体通道（浮动图片与单元格图片）按需优先拉取、去重缓存与另存完整性守卫状态。
     pub(crate) media: crate::collab_media::GuestMediaState,
+}
+
+/// 已入房的访客更换连接时的核对依据。连接本身可能反复失败，依据必须留到核对完成。
+pub(crate) struct GuestRejoin {
+    pub(crate) room_id: String,
+    /// 连接失败时从 `Net` 收回，下次尝试再交给新连接。
+    pub(crate) takeover: net::GuestTakeover,
+    /// 离开原房间时的内容，当时的修改均已由原宿主确认。此后的改动都要单独核对。
+    pub(crate) confirmed: Vec<sheetcore::Sheet>,
+    /// 最近一次尝试的占用卡 `(会话号, 地址)`
+    pub(crate) card: (String, String),
+    pub(crate) failures: u32,
+    pub(crate) retrying: bool,
+    pub(crate) next_try: Instant,
 }
 
 impl DocCollabState {
@@ -812,6 +828,7 @@ impl DocCollabState {
             peer_range_grants: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
+            guest_rejoin: None,
             rejoin_style_baseline: None,
             rejoin_style_outbox: Vec::new(),
             rejoin_merge_outbox: Vec::new(),

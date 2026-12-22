@@ -187,8 +187,13 @@ pub(crate) fn parked_tab_has_pending_outbox(doc: &DocSession) -> bool {
 pub(crate) fn parked_tab_needs_failover_monitor(doc: &DocSession) -> bool {
     doc.core.wb.path.is_some()
         && doc.state.collab.auto_share
-        && doc.state.collab.room_lost
-        && doc.core.net.is_some()
+        && ((doc.state.collab.room_lost && doc.core.net.is_some())
+            || parked_tab_awaits_rejoin(doc))
+}
+
+/// 后台标签的接管连接失败后没有网络对象，但仍须继续寻找接任的主持人。
+pub(crate) fn parked_tab_awaits_rejoin(doc: &DocSession) -> bool {
+    doc.core.net.is_none() && doc.core.wb.dirty && doc.state.collab.guest_rejoin.is_some()
 }
 
 /// 统一计算文档标签标题（兼容无本地路径的邀请码远端访客标签与未保存自定义草稿名）。

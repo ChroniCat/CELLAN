@@ -47,6 +47,7 @@ impl SheetApp {
         }
         self.doc.collab.shift_intro = Default::default();
         self.doc.collab.shift_intro.conditional_queue = queue;
+        self.doc.collab.guest_rejoin = None;
     }
     pub(crate) fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
         (carry && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone())

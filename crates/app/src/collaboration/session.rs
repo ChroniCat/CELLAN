@@ -1330,6 +1330,7 @@ impl SheetApp {
             n.cancel_media(0);
             n.shutdown();
         }
+        self.doc.collab.guest_rejoin = None;
         self.doc.collab.media.clear();
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
@@ -2150,6 +2151,7 @@ impl SheetApp {
                     n.set_wake_ctx(&ctx);
                 }
                 self.net = Some(n);
+                self.doc.collab.guest_rejoin = None;
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
@@ -2332,6 +2334,95 @@ impl SheetApp {
             && (n.has_unconfirmed_guest_edits() || !self.doc.collab.outbox.is_empty()))
     }
 
+    /// 接管失败的访客能否用保留的基线核对这张占用卡上的主持人。
+    fn can_retry_guest_rejoin(&self, info: &session_lock::LockInfo) -> bool {
+        self.net.is_none()
+            && self.wb.dirty
+            && self.is_shared_client_source()
+            && !info.session.is_empty()
+            && self.doc.collab.guest_rejoin.as_ref()
+                .is_some_and(|r| r.room_id == self.doc.collab.shift_intro.room_id)
+    }
+
+    /// 换了主持人立即重试；同一张卡刚失败过则退避，避免反复敲打错误的地址。
+    fn guest_rejoin_due(&self, info: &session_lock::LockInfo) -> bool {
+        self.doc.collab.guest_rejoin.as_ref().is_some_and(|r| {
+            std::time::Instant::now() >= r.next_try || r.card != (info.session.clone(), info.join_spec())
+        })
+    }
+
+    /// 换连接时把核对基线交给新连接，并记下离开原房间时的内容，以便连接失败后重试。
+    fn carry_guest_takeover(&mut self, info: &session_lock::LockInfo) -> net::GuestTakeover {
+        let card = (info.session.clone(), info.join_spec());
+        if let Some(prior) = self.net.as_mut() {
+            let takeover = prior.takeover.for_replacement();
+            self.doc.collab.guest_rejoin = (self.wb.dirty && !prior.hosting).then(|| {
+                Box::new(crate::doc_session::GuestRejoin {
+                    room_id: self.doc.collab.shift_intro.room_id.clone(),
+                    takeover: Default::default(),
+                    confirmed: self.wb.sheets.clone(),
+                    card,
+                    failures: 0,
+                    retrying: false,
+                    next_try: std::time::Instant::now(),
+                })
+            });
+            takeover
+        } else if self.wb.dirty && let Some(r) = self.doc.collab.guest_rejoin.as_mut() {
+            if r.card != card {
+                r.card = card;
+                r.failures = 0;
+            }
+            r.takeover.for_replacement()
+        } else {
+            self.doc.collab.guest_rejoin = None;
+            Default::default()
+        }
+    }
+
+    /// 当前访客连接失效后，未保存的内容是否还能凭基线与接任者核对。
+    pub(crate) fn can_keep_guest_rejoin(&self) -> bool {
+        let room = &self.doc.collab.shift_intro.room_id;
+        self.wb.dirty
+            && self.is_shared_client_source()
+            && !self.doc.collab.in_snapshot
+            && !room.is_empty()
+            && self.net.as_ref().is_some_and(|n| {
+                !n.hosting
+                    && if n.takeover.replacing_connection {
+                        self.doc.collab.guest_rejoin.as_ref().is_some_and(|r| r.room_id == *room)
+                    } else {
+                        !self.has_unsent_or_unconfirmed_guest_edits()
+                    }
+            })
+    }
+
+    /// 丢弃失效的访客连接前收回核对基线。返回后台是否会继续寻找接任的主持人。
+    pub(crate) fn keep_guest_rejoin(&mut self) -> bool {
+        if !self.can_keep_guest_rejoin() {
+            self.doc.collab.guest_rejoin = None;
+            return false;
+        }
+        let Some(n) = self.net.as_mut() else { return false };
+        if !n.takeover.replacing_connection {
+            self.doc.collab.guest_rejoin = Some(Box::new(crate::doc_session::GuestRejoin {
+                room_id: self.doc.collab.shift_intro.room_id.clone(),
+                takeover: Default::default(),
+                confirmed: self.wb.sheets.clone(),
+                card: Default::default(),
+                failures: 0,
+                retrying: false,
+                next_try: std::time::Instant::now(),
+            }));
+        }
+        let Some(r) = self.doc.collab.guest_rejoin.as_mut() else { return false };
+        r.takeover = n.takeover.for_replacement();
+        r.retrying = true;
+        r.failures = (r.failures + 1).min(5);
+        r.next_try = std::time::Instant::now() + Duration::from_secs((1 << r.failures).min(30));
+        self.doc.collab.auto_share
+    }
+
     fn cannot_verify_guest_replacement(&self, successor: &str) -> bool {
         let Some(n) = self.net.as_ref().filter(|n| !n.hosting) else { return false };
         // Only a known shared file and room can be checked against the
@@ -2344,7 +2435,9 @@ impl SheetApp {
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
-        if (self.net.is_none() && self.wb.dirty)
+        // 上次接管失败的访客留有核对基线，可以再试；替换前仍会逐项核对接任者的完整快照。
+        if (self.net.is_none() && self.wb.dirty
+            && !(self.can_retry_guest_rejoin(info) && self.guest_rejoin_due(info)))
             || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some()
         {
             return;
@@ -2412,9 +2505,7 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
-                if let Some(prior) = self.net.as_mut() {
-                    n.takeover = prior.takeover.for_replacement();
-                }
+                n.takeover = self.carry_guest_takeover(info);
                 self.doc.collab.outbox.clear();
                 if let Some(ctx) = self.async_host_start_wake_ctx() {
                     n.set_wake_ctx(&ctx);
@@ -2777,19 +2868,23 @@ impl SheetApp {
                     return None;
                 }
                 let p_net = doc.core.net.as_ref();
+                // 等待重试的后台标签按“已断线的访客”监控，原房间号用于识别旧主持人的占用卡。
+                let awaits_rejoin = crate::collab_session::parked_tab_awaits_rejoin(doc);
                 Some(SessionMonitorConfig {
                     doc_uid: doc.core.doc_uid,
                     path: doc.core.wb.path.clone(),
                     auto_share: doc.state.collab.auto_share,
                     auto_share_forced: forced,
-                    connected: p_net.is_some(),
+                    connected: p_net.is_some() || awaits_rejoin,
                     hosting: p_net.is_some_and(|n| n.hosting),
-                    room_lost: doc.state.collab.room_lost,
+                    room_lost: doc.state.collab.room_lost || awaits_rejoin,
                     my_session: p_net
                         .filter(|n| n.hosting)
                         .map(|n| n.session_id.clone()),
                     cur_addr: p_net.map(|n| n.addr.clone()).unwrap_or_default(),
-                    cur_room_id: p_net.map(|n| n.connected_room_id()).unwrap_or_default(),
+                    cur_room_id: p_net.map(|n| n.connected_room_id()).unwrap_or_else(|| {
+                        if awaits_rejoin { doc.state.collab.shift_intro.room_id.clone() } else { String::new() }
+                    }),
                     my_name: self.app.my_name.clone(),
                     failover_nonce: doc.state.collab.failover_nonce,
                     host_closed_gracefully: doc.state.collab.host_closed_gracefully,
@@ -2951,7 +3046,9 @@ impl SheetApp {
                     }
                 }
                 SessionMonitorEvent::FailoverJoin(info) => {
-                    if app.doc.collab.room_lost && app.net.is_some() && app.doc.collab.auto_share {
+                    if app.net.is_none() && app.doc.collab.guest_rejoin.is_some() && app.doc.collab.auto_share {
+                        app.join_lock(&info);
+                    } else if app.doc.collab.room_lost && app.net.is_some() && app.doc.collab.auto_share {
                         let cur_addr = app.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
                         let cur_room = app
                             .net
@@ -3172,7 +3269,9 @@ impl SheetApp {
         // 仅当不是强制新标签、不是外部邀请链接、当前文件没有尚未同步的独立未保存改动，
         // 且文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入；
         // 有未保存本地修改时保留原标签并在新标签接收快照，绝不覆盖用户编辑。
-        let has_unsynced_local_edits = self.wb.dirty && self.net.is_none();
+        // 接管失败的访客仍留有核对基线，手动重连同样就地核对，不另开标签。
+        let has_unsynced_local_edits = self.wb.dirty && self.net.is_none()
+            && !matching_lock.as_ref().is_some_and(|info| self.can_retry_guest_rejoin(info));
         // 断线访客既可重连原地址，也可通过同一共享文件的占用卡核对接任者的新地址。
         let shared_reconnect = self.is_shared_client_source() && matching_lock.is_some();
         let reconnecting_guest = !force_new_tab
@@ -3311,8 +3410,10 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
-                if same_shared_doc && let Some(prior) = self.net.as_mut() {
-                    n.takeover = prior.takeover.for_replacement();
+                if same_shared_doc && let Some(info) = matching_lock.as_ref() {
+                    n.takeover = self.carry_guest_takeover(info);
+                } else {
+                    self.doc.collab.guest_rejoin = None;
                 }
                 self.doc.collab.outbox.clear();
                 if let Some(ctx) = join_wake_ctx

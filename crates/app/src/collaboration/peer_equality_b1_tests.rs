@@ -742,6 +742,199 @@ fn b1_takeover_interrupted_snapshot_keeps_local_cells_and_layout() {
     host.leave_session();
 }
 
+/// 旧占用卡指向的端口已被别人占用时，访客的首次接管会以哪种方式失败。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StaleAddress {
+    Rejects,
+    Drops,
+    RejectsLiveConnection,
+}
+
+/// 访客持有已同步但未保存的修改，且第一次接管失败。返回原宿主的最终内容。
+fn guest_after_failed_takeover(
+    path: &std::path::Path,
+    mode: StaleAddress,
+    edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
+) -> (Workbook, Box<SheetApp>) {
+    let mut base = Workbook::new_blank();
+    base.sheets[0].set(0, 1, cell_num(3.0));
+    sheetcore::xlsx::save_atomic(path, &base).unwrap();
+    let (mut old, mut guest, _) =
+        connect_room(sheetcore::xlsx::load(path).unwrap(), "takeover.xlsx", Some(path.to_owned()));
+    guest.doc.collab.room_password = "b1pw".into();
+    edit(&mut old, &mut guest);
+    guest.drain_collab_outbox_all();
+    poll_until(&mut [&mut old, &mut guest], 8000, "old room acknowledged", |p| {
+        p[0].net.as_ref().unwrap().current_watermark_cursor().is_some_and(|(seq, _)|
+            p[1].net.as_ref().unwrap().received_watermark_for_test() == seq
+                && p[1].net.as_ref().unwrap().save_watermark_satisfied(Some(seq)))
+    });
+    assert!(guest.wb.dirty);
+    old.net.take().unwrap().shutdown();
+    poll_until(&mut [&mut guest], 8000, "guest loses old room", |p| p[0].doc.collab.room_lost);
+    if mode == StaleAddress::RejectsLiveConnection {
+        guest.doc.collab.pending_bg_net_events.push(net::NetEvent::Denied("共享地址已变更".into()));
+        guest.poll_net();
+    } else {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::session_lock::write_session(
+            path, &addr.to_string(), "Stale", "stale-room", crate::session_lock::now_ms(),
+        ).unwrap();
+        let stranger = if mode == StaleAddress::Rejects {
+            Some(net::host_on_with_session(
+                listener, 9, "Stranger".into(), "other.xlsx".into(), "other-password".into(),
+                "stranger".into(), crate::session_lock::now_ms(),
+            ).unwrap())
+        } else {
+            std::thread::spawn(move || drop(listener.accept()));
+            None
+        };
+        let card = crate::session_lock::read(path).unwrap();
+        guest.join_lock(&card);
+        assert!(guest.net.is_some(), "首次接管应当真正发起连接");
+        poll_until(&mut [&mut guest], 8000, "first takeover fails", |p| p[0].net.is_none());
+        guest.join_lock(&card);
+        assert!(guest.net.is_none(), "刚失败的同一地址要先退避，不能连续重试");
+        if let Some(stranger) = stranger { stranger.shutdown(); }
+    }
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    (old.wb.clone(), guest)
+}
+
+fn successor(path: &std::path::Path, wb: Workbook, room: &str) -> Box<SheetApp> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let now = crate::session_lock::now_ms();
+    crate::session_lock::write_session(
+        path, &listener.local_addr().unwrap().to_string(), "Host", room, now,
+    ).unwrap();
+    let n = net::host_on_with_session(
+        listener, 1, "Host".into(), "takeover.xlsx".into(), "b1pw".into(), room.into(), now,
+    ).unwrap();
+    make_host(wb, n)
+}
+
+fn retry_joins_successor(mode: StaleAddress) {
+    let env = crate::test_env::TestEnv::new("takeover-retry");
+    let path = env.path("takeover.xlsx");
+    let (wb, mut guest) = guest_after_failed_takeover(&path, mode, sync_cell_and_guest_freeze);
+    let mut host = successor(&path, wb, "room-b");
+    guest.join_lock(&crate::session_lock::read(&path).unwrap());
+    finish_takeover(&mut host, &mut guest);
+    assert!(guest.wb.dirty, "接管成功不等于已经保存");
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    assert!(guest.doc.collab.guest_rejoin.is_none(), "接管完成后不得留下旧基线");
+    save_on_successor(&mut host, &mut guest);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(saved.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_retries_after_stale_address_rejects_guest() {
+    retry_joins_successor(StaleAddress::Rejects);
+}
+
+#[test]
+fn b1_takeover_retries_after_stale_address_drops_connection() {
+    retry_joins_successor(StaleAddress::Drops);
+}
+
+#[test]
+fn b1_takeover_retries_after_established_connection_is_denied() {
+    retry_joins_successor(StaleAddress::RejectsLiveConnection);
+}
+
+#[test]
+fn b1_takeover_retry_never_overwrites_edits_made_while_disconnected() {
+    let env = crate::test_env::TestEnv::new("takeover-retry-offline-edit");
+    let path = env.path("takeover.xlsx");
+    let (wb, mut guest) = guest_after_failed_takeover(&path, StaleAddress::Rejects, |old, guest| {
+        old.sel = (0, 1);
+        old.sel_end = old.sel;
+        old.begin_edit(Some("9".into()));
+        assert!(old.commit_edit(None));
+        poll_until(&mut [old, guest], 8000, "room edit", |p| {
+            p[1].wb.sheet(0).value(0, 1) == Value::Number(9.0)
+        });
+    });
+    // 断开后改回磁盘上的旧值。只与已保存的文件比较会误以为没有本地修改。
+    guest.sel = (0, 1);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("3".into()));
+    assert!(guest.commit_edit(None));
+    let mut host = successor(&path, wb, "room-b");
+    let card = crate::session_lock::read(&path).unwrap();
+    guest.join_lock(&card);
+    assert!(guest.net.is_some());
+    poll_until(&mut [&mut host, &mut guest], 8000, "unsynced edit is protected", |p| p[1].net.is_none());
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Number(3.0));
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.status, format!("加入失败：{}", net::UNCONFIRMED_TAKEOVER));
+    guest.join_lock(&card);
+    assert!(guest.net.is_none(), "核对不通过后不得反复自动加入");
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_failed_first_join_keeps_independent_edits_offline() {
+    let env = crate::test_env::TestEnv::new("takeover-first-join-failed");
+    let path = env.path("takeover.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    crate::session_lock::write_session(
+        &path, &listener.local_addr().unwrap().to_string(), "Stale", "stale-room",
+        crate::session_lock::now_ms(),
+    ).unwrap();
+    std::thread::spawn(move || drop(listener.accept()));
+    let mut guest = make_app(sheetcore::xlsx::load(&path).unwrap(), "Guest");
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.join_lock(&crate::session_lock::read(&path).unwrap());
+    assert!(guest.net.is_some());
+    poll_until(&mut [&mut guest], 8000, "first join fails", |p| p[0].net.is_none());
+    guest.begin_edit(Some("independent".into()));
+    assert!(guest.commit_edit(None));
+    let mut host = successor(&path, Workbook::new_blank(), "room-b");
+    guest.join_lock(&crate::session_lock::read(&path).unwrap());
+    assert!(guest.net.is_none(), "从未入房的独立修改不得被自动加入替换");
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Text("independent".into()));
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_retry_reaches_successor_from_a_background_tab() {
+    let env = crate::test_env::TestEnv::new("takeover-retry-parked");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("takeover.xlsx");
+    let (wb, mut guest) =
+        guest_after_failed_takeover(&path, StaleAddress::Rejects, sync_cell_and_guest_freeze);
+    guest.doc.collab.auto_share = true;
+    let uid = guest.doc_uid;
+    guest.open_in_new_tab(std::path::PathBuf::new());
+    assert_ne!(guest.doc_uid, uid);
+    let mut host = successor(&path, wb, "room-b");
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        host.poll_net();
+        guest.tick_session_monitor(&ctx);
+        guest.poll_net();
+        let joined = guest.workspace.tabs.iter().any(|t| matches!(t, crate::TabSlot::Parked(d)
+            if d.core.doc_uid == uid && d.state.collab.joined_doc && !d.state.collab.in_snapshot
+                && d.state.collab.shift_intro.room_id == "room-b"
+                && d.core.wb.sheet(0).value(0, 0) == Value::Number(17.0)
+                && d.core.wb.sheet(0).freeze == Some((2, 1))));
+        if joined { break; }
+        assert!(Instant::now() < deadline, "后台标签没有自动连回接任的主持人");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.leave_session();
+}
+
 #[test]
 fn b1_takeover_new_address_preserves_pending_guest_freeze() {
     let env = crate::test_env::TestEnv::new("takeover-new-address");
