@@ -1153,7 +1153,8 @@ fn sort_items(items: &mut [String]) {
         .iter_mut()
         .map(|s| {
             let owned = std::mem::take(s);
-            let num = owned.parse::<f64>().ok();
+            // `"NaN"` / `"inf"` 也能解析成 f64；按文本处理，否则比较器不满足全序，`sort_by` 会 panic。
+            let num = owned.parse::<f64>().ok().filter(|n| n.is_finite());
             (num, owned)
         })
         .collect();

@@ -3092,6 +3092,14 @@ impl Walker<'_> {
     }
 
     fn walk(&mut self, node: &Node, si: usize, dr: i64, dc: i64) {
+        if node.is_nested() {
+            super::grow_stack(|| self.walk_node(node, si, dr, dc));
+        } else {
+            self.walk_node(node, si, dr, dc);
+        }
+    }
+
+    fn walk_node(&mut self, node: &Node, si: usize, dr: i64, dc: i64) {
         let wb = self.wb;
         // Only position/layout/visibility-observing functions or dynamic indirections
         // can change result when all referenced cell/range inputs remain identical.

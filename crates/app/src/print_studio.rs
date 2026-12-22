@@ -51,6 +51,8 @@ impl HfDraft {
 /// - 容量 >= 128，逐条淘汰最久未使用项，彻底消除 49+ 张图文档 60 FPS 全清重解码抖动；
 /// - 退出打印预览 / 切换工作簿标签 / 原位恢复 / 关闭标签时整表清空并释放 `TextureHandle` 显存。
 pub(crate) const PREVIEW_TEXTURE_LRU_CAP: usize = 160;
+/// 预览纹理单边像素上限，与网格图片缓存一致。
+const PREVIEW_TEXTURE_MAX_SIDE: usize = 4096;
 
 pub(crate) struct PreviewTextureCache {
     cap: usize,
@@ -122,13 +124,12 @@ impl PreviewTextureCache {
             *last_used = now;
             std::sync::Arc::clone(cached)
         } else {
-            let img = image::load_from_memory(bytes).ok()?;
-            let rgba = img.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let ci = std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-                size,
-                rgba.as_raw(),
-            ));
+            // 超过显卡单边上限的纹理会让渲染后端直接 panic；长截图按比例缩小后再上传。
+            let max_side = ctx.input(|i| i.max_texture_side).clamp(1, PREVIEW_TEXTURE_MAX_SIDE);
+            let ci = std::sync::Arc::new(crate::image_cache::ImgCache::decode_color_image(
+                bytes,
+                max_side as u32,
+            )?);
             if self.decoded.len() >= self.cap
                 && let Some(victim) = self
                     .decoded
@@ -4880,6 +4881,24 @@ mod tests {
             stream.renderer.is_none(),
             "renderer must be dropped once stream completes"
         );
+    }
+
+    #[test]
+    fn preview_texture_cache_downscales_images_beyond_gpu_side_limit() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(20, 9_000)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        for (gpu_side, expected) in [(16_384, PREVIEW_TEXTURE_MAX_SIDE), (2_048, 2_048)] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput { max_texture_side: Some(gpu_side), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                let mut cache = PreviewTextureCache::default();
+                let tex = cache.get_or_load(ctx, "long", png.get_ref()).unwrap();
+                assert_eq!(tex.size()[1], expected);
+                assert!(tex.size()[0] >= 1);
+            });
+        }
     }
 
     #[test]

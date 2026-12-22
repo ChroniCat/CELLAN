@@ -2927,9 +2927,13 @@ pub(super) fn call_by_id_in(
             if n < 0 {
                 return Err(ErrKind::Num);
             }
-            let mut v = 1.0;
+            let mut v = 1.0f64;
             for i in 2..=n {
                 v *= i as f64;
+                // 171! 起溢出；不提前退出时，误填手机号之类的大数会空转数十亿次。
+                if v.is_infinite() {
+                    return Err(ErrKind::Num);
+                }
             }
             Ok(FValue::number(v))
         }),
@@ -2989,9 +2993,13 @@ pub(super) fn call_by_id_in(
             if n < 0 || k < 0 || k > n {
                 return Err(ErrKind::Num);
             }
+            // C(n,k)=C(n,n-k)。取较小一侧后逐项递增，溢出前最多约千步，也避免中间值先溢出。
             let mut v = 1.0f64;
-            for i in 0..k {
+            for i in 0..k.min(n - k) {
                 v = v * (n - i) as f64 / (i + 1) as f64;
+                if v.is_infinite() {
+                    return Err(ErrKind::Num);
+                }
             }
             Ok(FValue::number(v))
         }),

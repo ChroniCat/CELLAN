@@ -10,6 +10,12 @@ const WRAP_ROW_PAD_Y: f32 = 6.0;
 const MAX_WRAP_SYNC_ROWS: usize = 16_384;
 const MAX_COL_RESIZE_WRAP_ROWS: usize = 4_096;
 
+/// 自动行高上限。文件可声明高于 409 的默认行高，此时以默认行高为准，避免 `clamp` 上下界颠倒而 panic。
+#[inline]
+fn auto_row_h_cap(def_h: f32) -> f32 {
+    def_h.max(409.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WrapUndoMode {
     Attach(u64),
@@ -266,7 +272,7 @@ impl SheetApp {
                 if lines <= 1 && max_run_px <= 16.5 {
                     return (!only_wrapped).then_some(def_h);
                 }
-                return Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0));
+                return Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)));
             } else {
                 for run in runs {
                     let plain = run.is_plain();
@@ -294,7 +300,7 @@ impl SheetApp {
                     return (!only_wrapped).then_some(def_h);
                 }
                 let line_h = (max_run_px * 1.24).max(16.0);
-                return Some((lines as f32 * line_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0));
+                return Some((lines as f32 * line_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)));
             }
         }
 
@@ -322,7 +328,7 @@ impl SheetApp {
         if st.vertical_text {
             let h = (eff_px * 1.35 * (txt.chars().count() as f32) + WRAP_ROW_PAD_Y)
                 .ceil()
-                .clamp(def_h, 409.0);
+                .clamp(def_h, auto_row_h_cap(def_h));
             return Some(h);
         }
         let fname = if st.font.trim().is_empty() {
@@ -352,7 +358,7 @@ impl SheetApp {
                     .sum();
                 est_w * rad.sin() + eff_px * 1.24 * rad.cos()
             };
-            return Some((content_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0));
+            return Some((content_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)));
         }
         let multiline = st.wrap && (!is_num_display || txt.contains('\n'));
         if !multiline {
@@ -377,7 +383,7 @@ impl SheetApp {
             } else {
                 (eff_px * 1.24).max(16.0)
             };
-            return Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0));
+            return Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)));
         }
 
         // 多行自动换行测量：字体表就绪时使用与 retained.rs 同源的 LayoutJob 真实字形折行
@@ -415,14 +421,14 @@ impl SheetApp {
             if lines <= 1 && eff_px <= 16.5 {
                 return (!only_wrapped).then_some(def_h);
             }
-            Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0))
+            Some((gh + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)))
         } else {
             let lines = estimate_wrapped_lines_fallback(&txt, wrap_max_w, eff_px, st.bold);
             if lines <= 1 && eff_px <= 16.5 {
                 return (!only_wrapped).then_some(def_h);
             }
             let line_h = (eff_px * 1.24).max(16.0);
-            Some((lines as f32 * line_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, 409.0))
+            Some((lines as f32 * line_h + WRAP_ROW_PAD_Y).ceil().clamp(def_h, auto_row_h_cap(def_h)))
         }
     }
 
@@ -2571,6 +2577,29 @@ mod tests {
     use crate::test_env::TestEnv;
     use eframe::egui;
     use sheetcore::{Cell, Value};
+
+    #[test]
+    fn wrapped_autofit_survives_default_row_height_above_409() {
+        let _env = TestEnv::new("autofit-tall-default-row");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let wrap = app.wb.styles.intern(sheetcore::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        }) as u16;
+        let sheet = app.wb.sheet_mut(0);
+        sheet.rows.set_default(600.0);
+        sheet.set(1, 0, Cell { value: Value::Text("one\ntwo\nthree".into()), formula: None });
+        sheet.set_style(1, 0, wrap);
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        // 先不带字体走估算分支，再在真实帧里走排版分支；两者过去都会因上下界颠倒而 panic。
+        let cell = app.wb.sheet(0).get_view(1, 0).expect("cell");
+        let estimated = app.measure_cell_row_height(1, 0, &cell, true, false, None);
+        assert_eq!(estimated, Some(600.0));
+        let _ = ctx.run(Default::default(), |ctx| app.ribbon_action("AutofitRowHeight", ctx));
+        assert!(app.wb.sheet(0).rows.size(1) > 0.0);
+    }
 
     #[test]
     fn ribbon_autofit_selected_rows_limits_changes_and_undoes_once() {
