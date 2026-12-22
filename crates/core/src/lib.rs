@@ -71,6 +71,7 @@ pub mod pivot_field_filter;
 pub mod pivot_parse;
 pub mod refs;
 pub mod sheet_ops;
+pub mod lookup_fill;
 pub mod sheet_split;
 pub mod pivot_parts2;
 pub mod pivot_sync;

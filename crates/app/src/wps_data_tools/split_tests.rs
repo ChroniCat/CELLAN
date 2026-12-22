@@ -36,7 +36,7 @@ fn new_app(ctx: &egui::Context) -> Box<SheetApp> {
     SheetApp::new_with_context(ctx, None)
 }
 
-fn fill(sh: &mut Sheet, top: u32, rows: &[&[&str]]) {
+pub(super) fn fill(sh: &mut Sheet, top: u32, rows: &[&[&str]]) {
     for (r, row) in rows.iter().enumerate() {
         for (c, text) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
             let cell = match text.parse::<f64>() {
@@ -52,7 +52,7 @@ fn names(wb: &Workbook) -> Vec<&str> {
     wb.sheets.iter().map(|s| s.name.as_str()).collect()
 }
 
-fn screen_texts(out: &egui::FullOutput) -> Vec<String> {
+pub(super) fn screen_texts(out: &egui::FullOutput) -> Vec<String> {
     fn walk(shape: &egui::epaint::Shape, acc: &mut Vec<String>) {
         match shape {
             egui::epaint::Shape::Text(t) => acc.push(t.galley.text().to_owned()),
@@ -65,7 +65,7 @@ fn screen_texts(out: &egui::FullOutput) -> Vec<String> {
     acc
 }
 
-fn frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+pub(super) fn frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366.0, 768.0))),
         events,
@@ -74,14 +74,14 @@ fn frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> e
     ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
 }
 
-fn draw(app: &mut SheetApp, ctx: &egui::Context) -> Vec<String> {
+pub(super) fn draw(app: &mut SheetApp, ctx: &egui::Context) -> Vec<String> {
     let _ = frame(app, ctx, vec![]);
     let _ = frame(app, ctx, vec![]);
     screen_texts(&frame(app, ctx, vec![]))
 }
 
 /// 用真实指针事件点击屏幕上的文字。文字必须在窗口内，否则算按钮不可达。
-fn click(app: &mut SheetApp, ctx: &egui::Context, label: &str) {
+pub(super) fn click(app: &mut SheetApp, ctx: &egui::Context, label: &str) {
     fn find(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::epaint::Shape::Text(t) if t.galley.text() == label => {
@@ -110,7 +110,7 @@ fn click(app: &mut SheetApp, ctx: &egui::Context, label: &str) {
     let _ = frame(app, ctx, vec![press(false)]);
 }
 
-fn frames_until(
+pub(super) fn frames_until(
     app: &mut SheetApp,
     ctx: &egui::Context,
     done: impl Fn(&SheetApp) -> bool,

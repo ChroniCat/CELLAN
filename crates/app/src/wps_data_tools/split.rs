@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const POLL: Duration = Duration::from_millis(50);
+pub(super) const POLL: Duration = Duration::from_millis(50);
 /// 预览很快就出来时不闪「正在统计」。
 const BUSY_HINT_AFTER: Duration = Duration::from_millis(250);
 const MAX_PART_ROWS: f64 = 1_048_576.0;
@@ -32,7 +32,7 @@ pub(super) struct SplitView<'a> {
 }
 
 impl SplitView<'_> {
-    fn sheet(&self, identity: u64) -> Option<(usize, &Sheet)> {
+    pub(super) fn sheet(&self, identity: u64) -> Option<(usize, &Sheet)> {
         self.book
             .sheets
             .iter()
@@ -84,7 +84,7 @@ impl<T> Drop for SplitJob<T> {
 }
 
 impl<T: Send + 'static> SplitJob<T> {
-    fn spawn(work: impl FnOnce(&SplitControl) -> anyhow::Result<T> + Send + 'static) -> Self {
+    pub(super) fn spawn(work: impl FnOnce(&SplitControl) -> anyhow::Result<T> + Send + 'static) -> Self {
         let ctl = Arc::new(SplitControl::default());
         let (tx, rx) = mpsc::channel();
         let worker = ctl.clone();
@@ -94,7 +94,16 @@ impl<T: Send + 'static> SplitJob<T> {
         Self { ctl, rx, since: Instant::now() }
     }
 
-    fn poll(&self) -> Option<Result<T, String>> {
+    pub(super) fn cancel(&self) {
+        self.ctl.cancel();
+    }
+
+    /// 已经跑了一会儿，值得提示「正在统计」。
+    pub(super) fn slow(&self) -> bool {
+        self.since.elapsed() > BUSY_HINT_AFTER
+    }
+
+    pub(super) fn poll(&self) -> Option<Result<T, String>> {
         match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -603,20 +612,7 @@ impl SplitPanel {
         };
         let weak = crate::theme::palette().text_weak;
         ui_kit::field(ui, pick("表头行", "Header Row"), |ui| {
-            let mut row = layout.header.map_or(0.0, |h| f64::from(h + 1));
-            let top = f64::from(layout.rows.1 + 1);
-            if ui_kit::spin(ui, &mut row, 0.0, top, 1.0, 84.0) {
-                let row = row as u32;
-                let first = layout.rows.0 + 1;
-                // 内容从第 3 行才开始时，从「没有表头」往上调应直接到第 3 行，反之亦然。
-                let header = match (row, layout.header) {
-                    (0, _) => None,
-                    (r, None) => Some(r.max(first) - 1),
-                    (r, Some(_)) if r < first => None,
-                    (r, Some(_)) => Some(r - 1),
-                };
-                self.header = (header != auto.header).then_some(header);
-            }
+            header_spin(ui, &layout, &auto, &mut self.header);
             if self.header.is_some()
                 && ui_kit::small_action(ui, pick("恢复自动识别", "Detect Again")).clicked()
             {
@@ -780,7 +776,7 @@ impl SplitPanel {
         let weak = crate::theme::palette().text_weak;
         ui.horizontal(|ui| {
             ui_kit::dialog_section_title(ui, pick("拆分预览", "Preview"));
-            let slow = self.planning.as_ref().is_some_and(|(_, j)| j.since.elapsed() > BUSY_HINT_AFTER);
+            let slow = self.planning.as_ref().is_some_and(|(_, j)| j.slow());
             if slow {
                 ui.spinner();
             }
@@ -928,6 +924,29 @@ impl SplitPanel {
     }
 }
 
+/// 表头行的调节框，0 表示没有表头。调回自动识别的结果时清掉手动设置。
+pub(super) fn header_spin(
+    ui: &mut egui::Ui,
+    layout: &SplitLayout,
+    auto: &SplitLayout,
+    manual: &mut Option<Option<u32>>,
+) {
+    let mut row = layout.header.map_or(0.0, |h| f64::from(h + 1));
+    let top = f64::from(layout.rows.1 + 1);
+    if ui_kit::spin(ui, &mut row, 0.0, top, 1.0, 84.0) {
+        let row = row as u32;
+        let first = layout.rows.0 + 1;
+        // 内容从第 3 行才开始时，从「没有表头」往上调应直接到第 3 行，反之亦然。
+        let header = match (row, layout.header) {
+            (0, _) => None,
+            (r, None) => Some(r.max(first) - 1),
+            (r, Some(_)) if r < first => None,
+            (r, Some(_)) => Some(r - 1),
+        };
+        *manual = (header != auto.header).then_some(header);
+    }
+}
+
 fn loss_en(name: &'static str) -> &'static str {
     match name {
         "图表" => "charts",
@@ -959,7 +978,7 @@ fn column_name(c: &SplitColumn) -> String {
     }
 }
 
-fn column_caption(c: &SplitColumn) -> String {
+pub(super) fn column_caption(c: &SplitColumn) -> String {
     if c.title.is_empty() {
         column_name(c)
     } else {

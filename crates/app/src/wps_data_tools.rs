@@ -1,8 +1,10 @@
+mod lookup;
 mod split;
 
 use crate::SheetApp;
 use anyhow::{Result, ensure};
 use eframe::egui;
+use lookup::{LookupEvent, LookupPanel};
 use sheetcore::model::{Sheet, Value};
 use sheetcore::wps_data;
 use split::{SplitEvent, SplitOutput, SplitPanel, SplitTarget, SplitView};
@@ -36,6 +38,7 @@ pub(super) struct ToolsDialog {
     key: u32,
     other_key: u32,
     split: Option<Box<SplitPanel>>,
+    lookup: Option<Box<LookupPanel>>,
     prefix: String,
     management: u8,
     error: String,
@@ -129,6 +132,8 @@ impl SheetApp {
             let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
             Box::new(SplitPanel::new(left, self.sel, folder))
         });
+        let lookup = (action == "LookupFill")
+            .then(|| Box::new(LookupPanel::new(left, self.sel, &self.split_view())));
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
             action: action.into(),
@@ -142,6 +147,7 @@ impl SheetApp {
             key: self.sel.1,
             other_key: self.sel.1,
             split,
+            lookup,
             ..Default::default()
         });
     }
@@ -634,6 +640,99 @@ impl SheetApp {
         Ok(())
     }
 
+    fn show_lookup_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.lookup.as_mut() else { return };
+        let active = self.wb.sheet(self.sheet_idx).identity;
+        match panel.show(ctx, &self.split_view(), active) {
+            LookupEvent::None => {}
+            LookupEvent::Close => return,
+            LookupEvent::Commit => match self.commit_lookup(d.document, panel) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    /// 内容、数字格式和新列的宽度是一笔事务，一次撤销全部还原。
+    fn commit_lookup(&mut self, doc_uid: u64, panel: &LookupPanel) -> Result<()> {
+        use crate::tx_exec::{AccessRequirements, ValuesBatchOutcome};
+        use sheetcore::tx::{PasteCellWrite, PasteRichWrite, PasteStyleWrite, SheetPasteIntent, TxError};
+        const LABEL: &str = "查找录入";
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        let si = self.sheet_idx;
+        let sheet = self.wb.sheet(si);
+        // 刚提交的编辑可能改了数据，按最新状态确认预览仍然有效。
+        let plan = panel
+            .ready(&self.split_view(), sheet.identity)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        let mut styles = self.wb.styles.clone();
+        let mut ids = std::collections::HashMap::new();
+        let mut intent = SheetPasteIntent::new(si);
+        let mut req = AccessRequirements::for_sheet(si);
+        intent.writes.reserve(plan.writes.len());
+        let mut rich = false;
+        for w in &plan.writes {
+            let style = match w.style {
+                Some(pair) => Some(match ids.get(&pair) {
+                    Some(&id) => id,
+                    None => {
+                        let id = sheetcore::lookup_fill::merged_style(&mut styles, pair.0, pair.1)?;
+                        ids.insert(pair, id);
+                        id
+                    }
+                }),
+                None => None,
+            };
+            if w.value.is_some() {
+                req.content_cells.push((w.row, w.col));
+                rich |= sheet.rich.contains_key(&(w.row, w.col));
+            }
+            if style.is_some() {
+                req.format_cell_coords.push((w.row, w.col));
+            }
+            intent.writes.push(PasteCellWrite {
+                row: w.row,
+                col: w.col,
+                cell: w.value.clone().map(|value| sheetcore::model::Cell { value, formula: None }),
+                dynamic: None,
+                style: style.map(PasteStyleWrite::Id),
+                rich: if w.value.is_some() {
+                    PasteRichWrite::Clear
+                } else {
+                    PasteRichWrite::Preserve
+                },
+            });
+        }
+        intent.col_widths = plan
+            .new_columns
+            .iter()
+            .copied()
+            .filter(|&(col, width)| (sheet.cols.size(col) - width).abs() > 0.01)
+            .collect();
+        req.format_cells = rich;
+        req.format_cols = !intent.col_widths.is_empty();
+        let focus = plan.writes.first().map_or(self.sel, |w| (w.row, w.col));
+        let previous = std::mem::replace(&mut self.wb.styles, styles);
+        let result = self.execute_sheet_paste_edit(intent, &req, LABEL, (si, focus.0, focus.1));
+        // 没有落到本机工作簿时，不留下没人用的样式。
+        if !matches!(result, Ok(ValuesBatchOutcome::Committed(_))) {
+            self.wb.styles = previous;
+        }
+        match result {
+            Ok(ValuesBatchOutcome::Committed(_)) => {
+                self.status = lookup::done_message(&plan);
+                Ok(())
+            }
+            Ok(ValuesBatchOutcome::QueuedInRoom | ValuesBatchOutcome::NoOp) => Ok(()),
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                Err(anyhow::anyhow!("{}", self.status))
+            }
+            Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+        }
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
@@ -643,6 +742,9 @@ impl SheetApp {
         }
         if d.split.is_some() {
             return self.show_split_panel(ctx, d);
+        }
+        if d.lookup.is_some() {
+            return self.show_lookup_panel(ctx, d);
         }
         if let Some(job) = d.bg_job.take() {
             match job.rx.try_recv() {
@@ -902,6 +1004,8 @@ impl SheetApp {
     }
 }
 
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 pub(crate) mod split_tests;
 

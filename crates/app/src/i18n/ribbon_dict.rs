@@ -635,6 +635,8 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("合并/拆分多表、核对、工作表批量管理、文本与数值批处理及单元格图片", "Merge/split sheets, reconcile tables, batch manage sheets, transform text/numbers, and insert cell images"),
     ("合并多表…", "Merge Sheets…"),
     ("按列拆分…", "Split by Column…"),
+    ("查找录入…", "Look Up and Fill…"),
+    ("按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式", "Match rows in another sheet by ID or name and fill the chosen columns, no formulas needed"),
     ("两表核对…", "Compare Two Sheets…"),
     ("生成超链接目录", "Create Sheet Index"),
     ("批量管理工作表…", "Manage Worksheets…"),
