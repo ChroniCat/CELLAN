@@ -2317,3 +2317,81 @@ fn pivot_collab_lost_pending_pivot_never_counts_as_saved() {
         host.leave_session();
     }
 }
+
+/// Copies the validated cell M31 to M33 through the clipboard commands users run.
+fn paste_validated_cell(app: &mut SheetApp) {
+    let ctx = eframe::egui::Context::default();
+    app.sel = (30, 12);
+    app.sel_end = (30, 12);
+    app.clip_copy(false, &ctx);
+    app.sel = (32, 12);
+    app.sel_end = (32, 12);
+    app.clip_paste(false, None);
+}
+
+/// A pasted block that carries validations can reach a guest while the guest's own pivot edit is
+/// still waiting for the host. Once both are confirmed the next save must cover them. A paste by
+/// the host lands while it checks the pivot edit, which must not get that edit rejected.
+#[test]
+fn pivot_collab_block_paste_during_a_pending_pivot_is_covered_by_room_saves() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-pending-paste");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let pasted = |a: &SheetApp| {
+        a.wb.sheet(0).dv.iter().any(|d| {
+            d.ranges.iter().any(|&(r0, c0, r1, c1)| {
+                (r0..=r1).contains(&32) && (c0..=c1).contains(&12)
+            })
+        })
+    };
+    for case in ["guest pivot, guest paste", "guest paste, guest pivot", "guest pivot, host paste"] {
+        let path = env.path(&format!("{}.xlsx", case.replace([' ', ','], "-")));
+        let mut wb = make_sales_workbook();
+        wb.sheet_mut(0).set(30, 12, cell_text("是"));
+        wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(30, 12, 30, 12)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: "\"是,否\"".into(),
+            ..Default::default()
+        });
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (_, name) = create_preset_pivot(&mut guest, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, true);
+
+        let edit_pivot = |guest: &mut SheetApp| {
+            guest.wb.pivots[0].spec.values[0].label = Some("销售合计".into());
+            let pid = guest.wb.pivots[0].id;
+            assert!(guest.recompute_pivot_by_id_checked(pid, "修改标题", true), "{case}");
+            assert!(!guest.doc.collab.shift_intro.pending_pivot_sync.is_empty(), "{case}");
+        };
+        match case {
+            "guest pivot, guest paste" => {
+                edit_pivot(&mut guest);
+                paste_validated_cell(&mut guest);
+            }
+            "guest paste, guest pivot" => {
+                paste_validated_cell(&mut guest);
+                edit_pivot(&mut guest);
+            }
+            _ => {
+                edit_pivot(&mut guest);
+                paste_validated_cell(&mut host);
+            }
+        }
+        let mut early = false;
+        poll_all(&mut [&mut host, &mut guest], |apps| {
+            let waiting = !apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty();
+            early |= waiting && apps[1].host_receipt_covers_workbook();
+            !waiting && apps.iter().all(|a| pasted(a))
+        });
+        assert!(!early, "{case}: an unconfirmed pivot edit counted as saved");
+        assert!(guest.host_receipt_covers_workbook(), "{case}: everything is in the room");
+        save_room(&mut host, &mut guest, true);
+        let saved = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
+        assert!(pasted(&saved), "{case}: the pasted validation is on disk");
+        assert_eq!(saved.wb.pivots[0].spec.values[0].label.as_deref(), Some("销售合计"), "{case}");
+        guest.leave_session();
+        host.leave_session();
+    }
+}

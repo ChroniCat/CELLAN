@@ -846,7 +846,21 @@ pub(crate) fn doc_host_receipt_covers_workbook(
     wb: &Workbook,
     collab: &DocCollabState,
 ) -> bool {
-    let pivots_covered = collab.shift_intro.synced_pivots_digest
+    !wb.dirty
+        || (collab.shift_intro.pending_pivot_sync.is_empty()
+            && doc_room_has_every_edit(doc_uid, doc_gen, wb, collab))
+}
+
+/// 目标文档的全部改动是否都已发到协作房间。与保存回执的区别仅在于：等待主持人确认的
+/// 透视表修改也算已发出，它们被拒绝或丢失时由 `drop_pending_pivots` 撤回。
+pub(crate) fn doc_room_has_every_edit(
+    doc_uid: u64,
+    doc_gen: u64,
+    wb: &Workbook,
+    collab: &DocCollabState,
+) -> bool {
+    let pivots_covered = !collab.shift_intro.pending_pivot_sync.is_empty()
+        || collab.shift_intro.synced_pivots_digest
         == Some(sheetcore::pivot_sync::pivots_digest(wb))
         || (!wb.pivots.iter().any(|p| p.needs_rebuild(wb))
             && wb.pivots_removed_parts.is_empty()
@@ -879,7 +893,6 @@ pub(crate) fn doc_host_receipt_covers_workbook(
     };
     !wb.dirty
         || (doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
-            && collab.shift_intro.pending_pivot_sync.is_empty()
             && names_covered
             && pivots_covered
             && wb_protection_covered

@@ -3603,7 +3603,10 @@ impl SheetApp {
             RoomTxPatch::ConditionalPaste(p) => {
                 let record_move = patch.needs_record_move_sync();
                 let carries_formula_values = p.carries_formula_values();
-                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || p.uses_cf() || record_move) && self.host_receipt_covers_workbook();
+                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || p.uses_cf() || record_move)
+                    && crate::collab_session::doc_room_has_every_edit(
+                        self.doc_uid, self.doc_gen, &self.wb, &self.doc.collab,
+                    );
                 if local && !p.cells.is_empty() {
                     self.doc.collab.shift_intro
                         .committed_shift_ts_ranges
