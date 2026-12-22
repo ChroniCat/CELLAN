@@ -8,6 +8,8 @@ mod biff_formula_state_machine;
 mod biff_record_boundaries;
 #[path = "biff8_advanced.rs"]
 mod biff8_advanced;
+#[path = "biff8_af_hlink_inplace.rs"]
+mod biff8_af_hlink_inplace;
 #[path = "biff8_cf12_structural.rs"]
 mod biff8_cf12_structural;
 #[path = "biff8_cfb_wps_compat.rs"]
@@ -60,6 +62,10 @@ mod xls_af_read_save_fixes;
 mod xls_defined_name_scope;
 #[path = "xls_formula_cache.rs"]
 mod xls_formula_cache;
+#[path = "xls_p0_data_safety.rs"]
+mod xls_p0_data_safety;
+#[path = "xls_p1_inplace_and_guards.rs"]
+mod xls_p1_inplace_and_guards;
 #[path = "xls_pagesetup_and_shapes.rs"]
 mod xls_pagesetup_and_shapes;
 #[path = "xls_pseudo_import.rs"]
