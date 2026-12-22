@@ -259,3 +259,245 @@ fn lookup_real_tcp_lock_commit_undo_and_redo() {
         }
     }
 }
+
+/// 像主界面那样每帧收一轮、发一批，直到对方也收到最后一格。返回双方最慢的一帧。
+fn sync(host: &mut SheetApp, guest: &mut SheetApp, row: u32, col: u32) -> (f64, f64) {
+    let start = std::time::Instant::now();
+    let mut slow = (0f64, 0f64);
+    let step = |a: &mut SheetApp| {
+        let t = std::time::Instant::now();
+        a.poll_net();
+        a.drain_collab_outbox_frame();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    while guest.wb.sheet(0).value(row, col) == Value::Empty
+        || host.doc.collab.outbox.pending_ops() > 0
+    {
+        slow = (slow.0.max(step(host)), slow.1.max(step(guest)));
+        assert!(start.elapsed().as_secs() < 60, "H={} G={}", host.status, guest.status);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    slow
+}
+
+/// 协作时带列宽的整包提交最多二十万格。超出后仍要能填，不能整单拒绝。
+#[test]
+fn lookup_large_room_fill_goes_in_chunks_instead_of_being_refused() {
+    let env = TestEnv::new("lookup-room-chunks");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    let (rows, cols) = (67_000, 3);
+    for a in [&mut host, &mut guest] {
+        seed_large(&mut a.wb, rows, cols, Load::Styled);
+    }
+    let last = cols + 23;
+    run(&mut host, |p| (1..=cols).for_each(|c| p.choose(c, None))).unwrap();
+    assert!(host.status.contains("201000 格") && host.status.contains("列宽"), "{}", host.status);
+    sync(&mut host, &mut guest, rows, last);
+    for r in [1, 33_000, rows] {
+        for c in last - 2..=last {
+            let shown = |wb: &Workbook| {
+                sheetcore::style::format_cell_display(wb.sheet(0), &wb.styles, wb.date_system, r, c)
+            };
+            assert!(!shown(&host.wb).is_empty());
+            assert_eq!(shown(&host.wb), shown(&guest.wb), "{r},{c}");
+        }
+    }
+    assert!(host.apply_undo(false), "{}", host.status);
+    assert_eq!(host.wb.sheet(0).value(rows, last), Value::Empty);
+}
+
+/// 画一帧完整主界面，不只是弹窗。
+fn main_frame(app: &mut SheetApp, ctx: &egui::Context) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366.0, 768.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest())
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Load {
+    Plain,
+    /// 来源带日期格式和不同列宽
+    Styled,
+    /// 另一张表有十万条公式引用录入表
+    Formulas,
+    /// 录入表的目标列上有两万个数组公式
+    Arrays,
+    /// 数据源有两万个合并区域
+    Merges,
+    /// 所有行都是同一个编号
+    SameKey,
+}
+
+fn seed_large(wb: &mut Workbook, rows: u32, cols: u32, load: Load) {
+    let number = |n: u32| Cell { value: Value::Number(f64::from(n)), formula: None };
+    let mut date = wb.styles.get(0).clone();
+    date.format = DATE.into();
+    let date = wb.styles.intern(date);
+    wb.sheets.truncate(1);
+    wb.sheets.push(Sheet::new("档案"));
+    let key = |id: u32| if load == Load::SameKey { 7 } else { id };
+    for (i, sh) in wb.sheets.iter_mut().enumerate() {
+        sh.set(0, 0, wps_data::text_cell("编号"));
+        for c in 1..=cols {
+            sh.set(0, c, wps_data::text_cell(format!("列{c}")));
+        }
+        for r in 1..=rows {
+            if i == 0 {
+                sh.set(r, 0, number(key(r)));
+                continue;
+            }
+            let id = rows + 1 - r;
+            sh.set(r, 0, wps_data::text_cell(key(id).to_string()));
+            for c in 1..=cols {
+                if c % 2 == 0 {
+                    sh.set(r, c, number(key(id)));
+                    if load == Load::Styled {
+                        sh.set_style(r, c, date);
+                    }
+                } else {
+                    sh.set(r, c, wps_data::text_cell(format!("值{}", key(id))));
+                }
+            }
+        }
+        // 右侧远处另有备注，列名识别也要面对大表。
+        sh.set(rows, cols + 20, wps_data::text_cell("备注"));
+    }
+    match load {
+        Load::Styled => wb.sheets[1].cols.set_many((1..=cols).map(|c| (c, 140.0)).collect::<Vec<_>>()),
+        Load::Arrays => {
+            for r in (1..=40_000).step_by(2) {
+                wb.sheets[0].arrays.push((sheetcore::CellRef::new(r, 1), (r, 1, r, 1)));
+            }
+        }
+        Load::Merges => {
+            for r in (1..=40_000).step_by(2) {
+                wb.sheets[1].merges.push((r, 1, r + 1, 1));
+            }
+        }
+        Load::Formulas => {
+            let mut sh = Sheet::new("公式");
+            for r in 0..100_000u32 {
+                let formula = Some(format!("Sheet1!B{}&1", r + 2).into());
+                sh.set(r, 0, Cell { value: Value::Number(0.0), formula });
+            }
+            wb.sheets.push(sh);
+        }
+        Load::Plain | Load::SameKey => {}
+    }
+}
+
+/// 大表实测：打开、预览期间的每一帧、提交、之后的主界面、撤销和重做分别占用界面线程多久。
+#[test]
+#[ignore = "explicit large-workload performance measurement"]
+fn perf_lookup_large_tables() {
+    use std::time::Instant;
+    let _env = TestEnv::new("lookup-perf");
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    for (rows, cols, fresh, load) in [
+        (10_000u32, 3u32, true, Load::Styled),
+        (100_000, 5, true, Load::Plain),
+        (100_000, 5, false, Load::Plain),
+        (100_000, 5, true, Load::Styled),
+        (100_000, 5, false, Load::Formulas),
+        (100_000, 5, false, Load::Arrays),
+        (100_000, 5, false, Load::Merges),
+        (100_000, 5, true, Load::SameKey),
+        (500_000, 3, true, Load::Styled),
+        (500_000, 3, false, Load::Plain),
+    ] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        app.app.autosave = false;
+        seed_large(&mut app.wb, rows, cols, load);
+        (0..6).for_each(|_| main_frame(&mut app, &ctx));
+        let t = Instant::now();
+        app.ribbon_action("LookupFill", &ctx);
+        let open = ms(t);
+        main_frame(&mut app, &ctx);
+        if fresh {
+            (1..=cols).for_each(|c| panel(&mut app).choose(c, None));
+        }
+        let (start, mut worst, mut frames) = (Instant::now(), 0f64, 0);
+        loop {
+            let t = Instant::now();
+            main_frame(&mut app, &ctx);
+            worst = worst.max(ms(t));
+            frames += 1;
+            let d = app.dialogs.data.wps_data_dialog.as_ref().unwrap();
+            if d.lookup.as_ref().unwrap().ready(&app.split_view(), app.wb.sheet(0).identity).is_ok() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 60, "预览超时 {load:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let preview = ms(start);
+        let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+        let t = Instant::now();
+        app.commit_lookup(d.document, d.lookup.as_mut().unwrap()).unwrap();
+        let commit = ms(t);
+        drop(d);
+        let settle = |app: &mut SheetApp| {
+            let mut worst = 0f64;
+            for _ in 0..40 {
+                let t = Instant::now();
+                main_frame(app, &ctx);
+                worst = worst.max(ms(t));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            worst
+        };
+        let after = settle(&mut app);
+        assert!(app.wb.sheet(0).value(rows, if fresh { cols + 21 } else { 2 }) != Value::Empty);
+        let t = Instant::now();
+        assert!(app.apply_undo(false));
+        let undo = ms(t);
+        let after_undo = settle(&mut app);
+        let t = Instant::now();
+        assert!(app.apply_undo(true));
+        println!(
+            "LOOKUP_PERF {load:?} rows={rows} cols={cols} fresh={fresh} open={open:.1} preview={preview:.0} worst_frame={worst:.1}/{frames} commit={commit:.0} after={after:.1} undo={undo:.0} after_undo={after_undo:.1} redo={:.0}",
+            ms(t)
+        );
+    }
+}
+
+/// 两人协作时的大批量填写：提交占用多久、收发期间单次轮询最慢多久、多久同步完。
+#[test]
+#[ignore = "explicit large-workload performance measurement"]
+fn perf_lookup_large_room() {
+    use std::time::Instant;
+    let env = TestEnv::new("lookup-room-perf");
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    for (rows, cols, fresh) in [(20_000u32, 3u32, false), (20_000, 3, true), (100_000, 3, true)] {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        for a in [&mut host, &mut guest] {
+            seed_large(&mut a.wb, rows, cols, Load::Styled);
+        }
+        host.ribbon_action("LookupFill", &egui::Context::default());
+        let mut d = host.dialogs.data.wps_data_dialog.take().expect(&host.status);
+        let panel = d.lookup.as_mut().unwrap();
+        panel.settle(&host.split_view());
+        if fresh {
+            (1..=cols).for_each(|c| panel.choose(c, None));
+        }
+        panel.settle(&host.split_view());
+        let t = Instant::now();
+        host.commit_lookup(d.document, panel).unwrap();
+        let commit = ms(t);
+        let start = Instant::now();
+        let last = if fresh { cols + 23 } else { cols };
+        let (slow_host, slow_guest) = sync(&mut host, &mut guest, rows, last);
+        println!(
+            "LOOKUP_ROOM rows={rows} cols={cols} fresh={fresh} commit={commit:.0} host_poll={slow_host:.1} guest_poll={slow_guest:.1} synced={:.0}",
+            ms(start)
+        );
+    }
+}

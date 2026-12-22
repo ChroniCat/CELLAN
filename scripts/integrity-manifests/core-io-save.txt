@@ -13,6 +13,7 @@ core-lib lookup_fill::tests::lookup_new_columns_carry_title_format_and_width_and
 core-lib lookup_fill::tests::lookup_merged_keys_cover_every_row_and_no_match_adds_nothing
 core-lib lookup_fill::tests::lookup_suggests_id_before_name_and_rejects_bad_requests
 core-lib lookup_fill::tests::lookup_heavy_duplicates_stay_linear
+core-lib lookup_fill::tests::lookup_keeps_every_array_block_and_writes_column_by_column
 core-lib sheet_split::tests::header_is_found_below_blank_rows_titles_and_info_rows
 core-lib sheet_split::tests::grouped_headers_name_columns_with_their_parent_and_follow_every_part
 core-lib sheet_split::tests::table_and_filter_headers_win_over_guessing

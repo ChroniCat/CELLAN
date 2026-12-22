@@ -689,12 +689,20 @@ fn summary_lines(plan: &LookupPlan) -> Vec<String> {
 }
 
 /// 状态栏上的完成提示。
-pub(super) fn done_message(plan: &LookupPlan) -> String {
+pub(super) fn done_message(plan: &LookupPlan, skipped_widths: bool) -> String {
     let left = plan.unmatched + plan.conflicts;
-    match (left, is_en()) {
+    let mut message = match (left, is_en()) {
         (0, false) => format!("查找录入：已填写 {} 格", plan.filled),
         (n, false) => format!("查找录入：已填写 {} 格，{n} 行没有填，请核对", plan.filled),
         (0, true) => format!("Filled {} cells", plan.filled),
         (n, true) => format!("Filled {} cells; {n} rows were left for you to check", plan.filled),
+    };
+    if skipped_widths {
+        message.push_str(if is_en() {
+            ". Column widths were left as is because this shared fill is large"
+        } else {
+            "。协作中数据较多，新列的列宽没有调整"
+        });
     }
+    message
 }

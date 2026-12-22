@@ -301,6 +301,7 @@ pub fn plan_lookup(
         plan.new_columns.push((col, src.cols.size(from)));
     }
 
+    let arrays: Vec<_> = columns.iter().map(|&(_, col, _)| array_rows(dst, col)).collect();
     let mut listed = HashSet::new();
     for (i, &(row, id)) in rows.iter().enumerate() {
         ensure!(i % CHECK_ROWS != 0 || !cancelled(), "已取消查找");
@@ -321,7 +322,7 @@ pub fn plan_lookup(
             }
         };
         plan.matched += 1;
-        for &(from, col, fresh) in &columns {
+        for (i, &(from, col, fresh)) in columns.iter().enumerate() {
             let (sr, sc) = anchor(src, from_row, from);
             let value = src.value(sr, sc);
             if is_blank(&value) {
@@ -350,9 +351,7 @@ pub fn plan_lookup(
                 let state = dst.input_state(row, col);
                 if state.is_spill_tail()
                     || state.input.as_ref().is_some_and(|c| c.formula.is_some())
-                    || dst.arrays.iter().any(|(_, a)| {
-                        (a.0..=a.2).contains(&row) && (a.1..=a.3).contains(&col)
-                    })
+                    || in_array(&arrays[i], row)
                 {
                     plan.kept_formulas += 1;
                     continue;
@@ -407,7 +406,26 @@ pub fn plan_lookup(
             }
         }
     }
+    // 单元格按列存放，同一列连着写最快。在这里排好，提交时不占用界面。
+    plan.writes.sort_unstable_by_key(|w| (w.col, w.row));
     Ok(plan)
+}
+
+/// 某一列上被数组公式占用的行段，按起始行排好。数组区域互不重叠。
+fn array_rows(sh: &Sheet, col: u32) -> Vec<(u32, u32)> {
+    let mut rows: Vec<_> = sh
+        .arrays
+        .iter()
+        .filter(|(_, a)| (a.1..=a.3).contains(&col))
+        .map(|(_, a)| (a.0, a.2))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn in_array(rows: &[(u32, u32)], row: u32) -> bool {
+    let after = rows.partition_point(|r| r.0 <= row);
+    after > 0 && rows[after - 1].1 >= row
 }
 
 /// 在独立快照上匹配。工作簿还有没算完的公式时先在快照里补算，取到的才是最新结果。
@@ -710,6 +728,32 @@ mod tests {
     }
 
     /// 重复关键字多时，工作量仍随行数线性增长。
+    #[test]
+    fn lookup_keeps_every_array_block_and_writes_column_by_column() {
+        let mut target = sheet("名单", 0, &[&["编号", "甲", "乙"]]);
+        let mut source = sheet("档案", 0, &[&["编号", "甲", "乙"]]);
+        for r in 1..=60 {
+            target.set(r, 0, cell(&r.to_string()));
+            for c in 0..3 {
+                source.set(61 - r, c, cell(&r.to_string()));
+            }
+        }
+        // 甲列每 10 行有一段 3 行的数组，登记顺序故意打乱；乙列没有数组。
+        for top in [41, 1, 21, 51, 11, 31] {
+            target.arrays.push((crate::CellRef::new(top, 1), (top, 1, top + 2, 1)));
+        }
+        let wb = book(target, source);
+        let plan = run(&wb, &request(&wb, &[(0, 0)], &[(1, Some(1)), (2, Some(2))]));
+        for r in 1..=60 {
+            let want = Some(Value::Number(f64::from(r)));
+            let kept = r % 10 >= 1 && r % 10 <= 3;
+            assert_eq!(at(&plan, r, 1), if kept { None } else { want.clone() }, "第 {r} 行");
+            assert_eq!(at(&plan, r, 2), want, "第 {r} 行");
+        }
+        assert_eq!((plan.filled, plan.kept_formulas), (102, 18));
+        assert!(plan.writes.is_sorted_by(|a, b| (a.col, a.row) < (b.col, b.row)));
+    }
+
     #[test]
     fn lookup_heavy_duplicates_stay_linear() {
         let fill = |name: &str| {

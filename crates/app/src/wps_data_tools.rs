@@ -685,9 +685,10 @@ impl SheetApp {
                 }),
                 None => None,
             };
+            let old_rich = w.value.is_some() && sheet.rich.contains_key(&(w.row, w.col));
+            rich |= old_rich;
             if w.value.is_some() {
                 req.content_cells.push((w.row, w.col));
-                rich |= sheet.rich.contains_key(&(w.row, w.col));
             }
             if style.is_some() {
                 req.format_cell_coords.push((w.row, w.col));
@@ -698,11 +699,7 @@ impl SheetApp {
                 cell: w.value.clone().map(|value| sheetcore::model::Cell { value, formula: None }),
                 dynamic: None,
                 style: style.map(PasteStyleWrite::Id),
-                rich: if w.value.is_some() {
-                    PasteRichWrite::Clear
-                } else {
-                    PasteRichWrite::Preserve
-                },
+                rich: if old_rich { PasteRichWrite::Clear } else { PasteRichWrite::Preserve },
             });
         }
         intent.col_widths = plan
@@ -711,6 +708,14 @@ impl SheetApp {
             .copied()
             .filter(|&(col, width)| (sheet.cols.size(col) - width).abs() > 0.01)
             .collect();
+        // 协作时带列宽的提交要整包校验，格数有上限。超出时只填内容，走分批发送。
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let skip_widths = in_room
+            && !intent.col_widths.is_empty()
+            && intent.writes.len() > sheetcore::cell_shift_patch::MAX_CONDITIONAL_PASTE_ENTRIES;
+        if skip_widths {
+            intent.col_widths.clear();
+        }
         req.format_cells = rich;
         req.format_cols = !intent.col_widths.is_empty();
         let focus = plan.writes.first().map_or(self.sel, |w| (w.row, w.col));
@@ -722,7 +727,7 @@ impl SheetApp {
         }
         match result {
             Ok(ValuesBatchOutcome::Committed(_)) => {
-                self.status = lookup::done_message(&plan);
+                self.status = lookup::done_message(&plan, skip_widths);
                 Ok(())
             }
             Ok(ValuesBatchOutcome::QueuedInRoom | ValuesBatchOutcome::NoOp) => Ok(()),
