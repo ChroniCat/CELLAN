@@ -4792,6 +4792,9 @@ mod overlay_capture_async_tests {
         let (tx2, rx2) = std::sync::mpsc::channel();
         net_host.inject_event_for_test(net::NetEvent::CaptureCellShiftOverlay(tx1));
         net_host.inject_event_for_test(net::NetEvent::CaptureCellShiftOverlay(tx2));
+        // 旧版访客没有媒体通道，仍由内联快照携带图片字节
+        let (tx_inline, rx_inline) = std::sync::mpsc::channel();
+        net_host.inject_event_for_test(net::NetEvent::CaptureLegacyInlineOverlay(tx_inline));
         host.net = Some(net_host);
 
         let started = Instant::now();
@@ -4817,8 +4820,11 @@ mod overlay_capture_async_tests {
         let ov2 = rx2
             .recv_timeout(Duration::from_secs(5))
             .expect("同帧合并的第二个 CaptureCellShiftOverlay 请求也应异步收到快照");
+        let inline = rx_inline
+            .recv_timeout(Duration::from_secs(5))
+            .expect("CaptureLegacyInlineOverlay 请求也应异步收到快照");
 
-        for (idx, ov) in [(1, ov1), (2, ov2)] {
+        for (idx, ov) in [(1, ov1), (2, ov2), (3, inline)] {
             assert!(ov.wire_valid(), "overlay #{idx} 必须通过合法性校验");
             let mut restored = sheetcore::model::Workbook::new_blank();
             assert!(
@@ -4838,15 +4844,29 @@ mod overlay_capture_async_tests {
                 1,
                 "overlay #{idx} 应包含完整图片资产"
             );
-            let restored_bytes = restored.sheets[0].pictures[0]
-                .data
-                .as_deref()
-                .expect("应用 overlay 后应还原图片字节");
+            let restored_bytes = restored.sheets[0].pictures[0].data.as_deref();
+            if idx == 3 {
+                assert!(!ov.uses_media_channel());
+                assert_eq!(
+                    restored_bytes.expect("内联快照应还原图片字节").as_slice(),
+                    pic_bytes.as_slice(),
+                    "overlay #{idx} 图片字节必须与原图逐字节一致"
+                );
+                continue;
+            }
+            // Gen 9 起快照只带内容摘要，字节随后由媒体通道送达（见 collab_media_room_tests）；
+            // 摘要必须是清空前那张原图的，且图片保持待拉取状态。
+            let manifest = ov.picture_media_manifest().expect("快照应使用媒体通道");
+            assert_eq!(manifest.len(), 1, "overlay #{idx} 应登记这张图片");
+            let want = sheetcore::pic::MediaDigest::of_bytes(&pic_bytes);
+            assert_eq!(manifest[0].part, "xl/media/image1.png");
             assert_eq!(
-                restored_bytes.as_slice(),
-                pic_bytes.as_slice(),
-                "overlay #{idx} 图片字节必须与原图逐字节一致"
+                (manifest[0].sha256, manifest[0].byte_len, manifest[0].in_memory),
+                (want.sha256, want.byte_len, true),
+                "overlay #{idx} 摘要必须对应原图，并要求访客从主持人内存拉取"
             );
+            assert_eq!(ov.skipped_pictures(), 0);
+            assert!(restored_bytes.is_none(), "overlay #{idx} 图片应等待媒体通道送达");
         }
 
         host.leave_session();

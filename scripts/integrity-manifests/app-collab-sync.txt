@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-collab-sync.txt (190 required regressions)
+# Domain data-integrity manifest: app-collab-sync.txt (191 required regressions)
 app-bin net::integrity_tests::fast_snapshot_handoff_retains_queued_full_base_across_delta_reconnect
 app-bin net::integrity_tests::legacy_gen9_axis_styles_use_legacy_snapshots_and_live_frames
 app-bin net::integrity_tests::guest_axis_styles_fall_back_to_legacy_gen9_host
@@ -189,3 +189,4 @@ app-bin collaboration::peer_equality_b2_tests::auto_row_heights_meta_edit_same_h
 app-bin collaboration::sheet_filter_room_tests::collab_sheet_filter_expanded_duplicates_user_hidden_and_color_clear_converge_and_undo
 app-bin collaboration::canvas_object_room_tests::collab_canvas_chart_free_size_mode_ratio_lock_undo_and_xlsx_roundtrip
 app-bin collaboration::canvas_object_room_tests::collab_canvas_chart_surface_style_and_cross_sheet_move_undo_roundtrip
+app-bin collaboration::events::overlay_capture_async_tests::capture_cell_shift_overlay_runs_off_ui_thread_with_pictures_and_coalesces_burst
