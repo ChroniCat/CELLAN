@@ -20,6 +20,58 @@ use scope::{PendingScope, ScopeJob};
 use sheetcore::pivot_engine::has_filter_outside_field;
 use sheetcore::pivot_field_filter::date::{DateFilter, format_input};
 
+const SUBTOTAL_STRIP_H: f32 = 34.0;
+
+/// 分类汇总条：整行以主题色调底纹与普通菜单行区分，当前位置在分段选择器里高亮。
+fn draw_subtotal_strip(ui: &mut egui::Ui, width: f32, current: SubtotalPos) -> Option<SubtotalPos> {
+    let pal = theme::palette();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SUBTOTAL_STRIP_H), Sense::hover());
+    let tint = if pal.theme.is_dark() { 0.20 } else { 0.12 };
+    ui.painter().rect_filled(
+        rect.shrink2(Vec2::new(6.0, 1.0)),
+        4.0,
+        ui_kit::lerp_color(pal.card_bg, pal.accent, tint),
+    );
+    ui_icons::draw_mono(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(14.0)),
+        Icon::Sum,
+        pal.accent,
+    );
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 36.0, rect.top() + 2.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 2.0),
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.label(
+        egui::RichText::new(pick("分类汇总", "Subtotals"))
+            .size(12.0)
+            .strong()
+            .color(pal.text),
+    )
+    .on_hover_text(pick(
+        "设置整张透视表的分类汇总显示位置",
+        "Set where subtotals appear across the whole PivotTable",
+    ));
+    // 靠右排布时按从右到左摆放，因此选项倒序给出，屏幕上仍是「底部、顶部、不显示」。
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui_kit::dialog_segmented_pills(
+            ui,
+            Some(current),
+            &[
+                (SubtotalPos::Off, pick("不显示", "Off")),
+                (SubtotalPos::Top, pick("顶部", "Top")),
+                (SubtotalPos::Bottom, pick("底部", "Bottom")),
+            ],
+        )
+    })
+    .inner
+}
+
 fn tree_caret_button(ui: &mut egui::Ui, expanded: bool) -> bool {
     let pal = theme::palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
@@ -2076,12 +2128,15 @@ impl SheetApp {
         let max_w = (bounds.width() - 8.0).clamp(220.0, 560.0);
         let min_w = 240.0_f32.min(max_w);
         let popup_w = st.popup_width.clamp(min_w, max_w);
+        // 多级透视表多一行「分类汇总」，列表让出同样的高度，避免小窗口里挤掉底部按钮。
+        let spec = &self.wb.pivots[pidx].spec;
+        let strip_h = if spec.rows.len() > 1 || spec.cols.len() > 1 { SUBTOTAL_STRIP_H + 2.0 } else { 0.0 };
         let default_list_h = if is_page {
-            (bounds.height() - 180.0).clamp(110.0, 240.0)
+            (bounds.height() - 180.0 - strip_h).clamp(110.0, 240.0)
         } else {
-            (bounds.height() - 330.0).clamp(100.0, 210.0)
+            (bounds.height() - 330.0 - strip_h).clamp(100.0, 210.0)
         };
-        let max_list_h = (bounds.height() - 200.0).clamp(100.0, 440.0);
+        let max_list_h = (bounds.height() - 200.0 - strip_h).clamp(100.0, 440.0);
         let list_h = st
             .popup_list_height
             .unwrap_or(default_list_h)
@@ -2142,6 +2197,8 @@ impl SheetApp {
             ExpandToLevel(bool, usize),
         }
         let mut quick_expand: Option<QuickExpandAction> = None;
+        let subtotal_state = self.pivot_filter_subtotal_state(pidx, target);
+        let mut pick_subtotal = None;
 
         // 预采集透视表层级信息，用于筛选弹窗内一键展开/折叠与按层级展开
         let (any_collapsible, any_collapsed, field_axis, level_menu_axis, level_names) = {
@@ -2463,6 +2520,7 @@ impl SheetApp {
                                 st.submenu_anchor = row_rect.right_top();
                                 st.date_period_open = false;
                             }
+                            pick_subtotal = draw_subtotal_strip(ui, popup_w, subtotal_state);
                             menu_separator(ui);
                         }
 
@@ -3506,6 +3564,10 @@ impl SheetApp {
             }
         }
 
+        if let Some(pos) = pick_subtotal {
+            self.pivot_set_subtotal_pos_from_filter(st.pivot_id, target, pos);
+            return;
+        }
         if let Some(exp_act) = quick_expand {
             match exp_act {
                 QuickExpandAction::ExpandAll => {
@@ -4070,6 +4132,8 @@ mod tests {
         }
         app.wb.pivots[0].options.row_ext[1].label_filter = None;
         app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), egui::pos2(50.0, 50.0));
+        draw(&mut app, vec![]);
+        // 日期字段的弹窗比上次更高，多等一帧让它上移到屏幕内的最终位置。
         draw(&mut app, vec![]);
         let output = draw(&mut app, vec![]);
         let output = click(&mut app, label_position(&output, "日期筛选(F)"));
@@ -5619,5 +5683,70 @@ mod tests {
         // 剩下的 1 月 15 日只对应一条记录，按当前筛选结果应算唯一项。
         cascade_click(&mut app, &ctx, "唯一项");
         assert_eq!(checked(&app), ["2025/1/15", "2025/10/5"]);
+    }
+
+    #[test]
+    fn pivot_filter_popup_sets_subtotals_with_current_state_and_undo() {
+        let _env = TestEnv::new("pivot-filter-popup-subtotals");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Compact);
+        let at = Pos2::new(60.0, 40.0);
+        let region = PivotFilterTarget::RowField(0);
+        let state = |app: &SheetApp| app.pivot_filter_subtotal_state(0, region);
+        let height = |app: &SheetApp| app.wb.pivots[0].rect.2;
+        assert_eq!(state(&app), SubtotalPos::Bottom);
+        let (depth, full) = (app.undo.depth().0, height(&app));
+
+        // 点当前状态不产生撤销记录。
+        app.open_pivot_grid_filter(pid, region, at);
+        cascade_click(&mut app, &ctx, "底部");
+        assert_eq!(app.undo.depth().0, depth);
+
+        // 关闭后报表少掉汇总行，可撤销、重做。
+        app.open_pivot_grid_filter(pid, region, at);
+        cascade_click(&mut app, &ctx, "不显示");
+        assert!(app.pivot_ui.grid_filter.is_none());
+        assert_eq!(state(&app), SubtotalPos::Off);
+        assert!(height(&app) < full);
+        assert_eq!(app.undo.depth().0, depth + 1);
+        app.do_undo(false);
+        assert_eq!((state(&app), height(&app)), (SubtotalPos::Bottom, full));
+        app.do_undo(true);
+        assert_eq!(state(&app), SubtotalPos::Off);
+        app.open_pivot_grid_filter(pid, region, at);
+        cascade_click(&mut app, &ctx, "顶部");
+        assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Top);
+
+        // 该字段被单独关闭时显示为「不显示」，再选位置即可恢复。
+        app.wb.pivots[0].options.row_ext[0].set_subtotal_mode(SubtotalMode::None);
+        app.recompute_pivot_by_id(pid, "field off", false);
+        assert_eq!(state(&app), SubtotalPos::Off);
+        app.open_pivot_grid_filter(pid, region, at);
+        cascade_click(&mut app, &ctx, "底部");
+        assert_eq!(state(&app), SubtotalPos::Bottom);
+        assert_eq!(height(&app), full);
+
+        // 受保护的报表拒绝修改且无副作用。
+        app.wb.sheets[1].protection = Some(Default::default());
+        let depth = app.undo.depth().0;
+        app.pivot_set_subtotal_pos_from_filter(pid, region, SubtotalPos::Off);
+        assert_eq!((state(&app), height(&app), app.undo.depth().0), (SubtotalPos::Bottom, full, depth));
+    }
+
+    #[test]
+    fn pivot_filter_popup_hides_subtotals_for_single_level_reports() {
+        let _env = TestEnv::new("pivot-filter-popup-subtotals-single");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Compact);
+        app.wb.pivots[0].spec.rows.truncate(1);
+        app.wb.pivots[0].options.row_ext.truncate(1);
+        app.recompute_pivot_by_id(pid, "single", false);
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(60.0, 40.0));
+        cascade_frame(&mut app, &ctx, vec![]);
+        let out = cascade_frame(&mut app, &ctx, vec![]);
+        assert!(locate_text_rect(&out, &|t| t == "确定").is_some());
+        assert!(locate_text_rect(&out, &|t| t == "分类汇总").is_none());
     }
 }

@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-pivot-table.txt (51 required regressions)
+# Domain data-integrity manifest: app-pivot-table.txt (53 required regressions)
 app-bin pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report
 app-bin pivot_ui::refresh_tests::parked_refresh_remote_model_supersedes_local_output_without_losing_save
 app-bin pivot_ui::refresh_tests::parked_refresh_resumes_save_deferred_by_formulas
@@ -50,3 +50,5 @@ app-bin pivot_ui::grid_filter::tests::pivot_report_filter_and_field_dialogs_list
 app-bin pivot_ui::grid_filter::tests::pivot_filter_cascade_loads_large_sources_in_background
 app-bin pivot_ui::grid_filter::tests::pivot_date_filter_tree_cascades_and_supports_duplicate_unique_actions
 app-bin pivot_collab_sync_tests::pivot_collab_block_paste_during_a_pending_pivot_is_covered_by_room_saves
+app-bin pivot_ui::grid_filter::tests::pivot_filter_popup_sets_subtotals_with_current_state_and_undo
+app-bin pivot_ui::grid_filter::tests::pivot_filter_popup_hides_subtotals_for_single_level_reports
