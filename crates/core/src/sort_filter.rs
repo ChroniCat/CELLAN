@@ -5305,7 +5305,7 @@ fn group_filter_choices<'a>(
     Some(())
 }
 
-/// 级联筛选候选项：仅收集满足**其他列**筛选条件的行，同时返回 `(原始显示键, 带数字/日期格式展示标签)`。
+/// 级联筛选候选项：仅收集满足**其他列**筛选条件的行，同时返回 `(格式化显示键, 展示标签)`。
 pub fn cascading_column_choices(
     sheet: &Sheet,
     filter: &Filter,

@@ -80,7 +80,16 @@ fn autofilter_wildcards_compound_top10_dynamic_cascading_and_xlsx_roundtrip() {
     assert_eq!(prod_raw, vec!["手机Pro", "电脑Air", "耳机Max"]);
     let (amt_choices, numeric) = cascading_column_choices(&wb.sheets[0], &f, 2, &wb.styles, DateSystem::default());
     assert!(numeric);
-    assert!(amt_choices.iter().any(|(raw, lbl)| raw == "400" && lbl == "400.00"));
+    // 候选键与 Excel 一致，取格式化后的显示文本；同一显示值归为一项。
+    assert_eq!(
+        amt_choices,
+        ["50.00", "100.00", "400.00"].map(|v| (v.to_string(), v.to_string())).to_vec()
+    );
+    // 选中该候选键，只留下 400 所在的行。
+    let mut picked = Filter::new(0, 0, 5, 2);
+    picked.allows.insert(2, ["400.00".to_string()].into_iter().collect());
+    let hidden = picked.hidden_row_intervals_with_styles(&wb.sheets[0], &wb.styles, DateSystem::default());
+    assert_eq!((1..=5u32).filter(|r| !hidden.contains(r)).collect::<Vec<_>>(), [2]);
 
     // 2) 复合条件 (OR) + 通配符
     let mut f2 = Filter::new(0, 0, 5, 2);

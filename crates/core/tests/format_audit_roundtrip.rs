@@ -46,17 +46,27 @@ fn biff_macro_storage_preserves_existing_amounts_and_refuses_lossy_exports() {
     let reopened = xlsx::load(&source).unwrap();
     assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(123.75));
     assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(475.50));
-    let mut container = cfb::open(&source).unwrap();
-    for (part, expected) in macro_parts {
-        let mut actual = Vec::new();
-        container.open_stream(part).unwrap().read_to_end(&mut actual).unwrap();
-        assert_eq!(actual, expected);
-    }
-    drop(container);
-    // Even a supported amount edit cannot migrate a binary macro project to a new file.
+    let assert_macros_kept = |path: &Path| {
+        let mut container = cfb::open(path).unwrap();
+        for (part, expected) in macro_parts {
+            let mut actual = Vec::new();
+            container.open_stream(part).unwrap().read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected, "{part}");
+        }
+    };
+    assert_macros_kept(&source);
     book.sheets[0].set(0, 0, num(10.25));
+    // An .xls copy carries the original container, macro project included.
+    let copy = dir.path().join("new.xls");
+    xlsx::save_atomic(&copy, &book).unwrap();
+    assert_macros_kept(&copy);
+    let copied = xlsx::load(&copy).unwrap();
+    assert!(copied.has_vba);
+    assert_eq!(copied.sheets[0].value(0, 0), Value::Number(10.25));
+    assert_eq!(copied.sheets[0].value(0, 1), Value::Number(475.50));
+    assert_eq!(std::fs::read(&source).unwrap(), saved, "Save As must not touch the original");
+    // The binary macro project cannot be migrated to an OOXML package.
     for target in [
-        &dir.path().join("new.xls"),
         &dir.path().join("new.xlsx"),
         &dir.path().join("new.xlsm"),
     ] {

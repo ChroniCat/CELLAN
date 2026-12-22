@@ -472,10 +472,29 @@ fn issue_12_async_biff8_save_receipt_preserves_post_snapshot_dv_cf_hyperlink_nam
             "post-snapshot hyperlink edit must keep hyperlinks_dirty = true"
         );
         assert!(live.dirty, "post-snapshot hyperlink edit must keep wb.dirty = true");
-        assert!(
-            xlsx::save_atomic_with_receipt(&work, &live).is_err(),
-            "Save #2 with post-snapshot hyperlink edit must reject"
+        // HLINK records are re-encoded in place, so Save #2 must write the edit and lose no other link.
+        let links = |wb: &Workbook| -> std::collections::BTreeMap<(u32, u32), Hyperlink> {
+            wb.sheets[0].hyperlinks.iter().map(|(at, link)| (*at, link.clone())).collect()
+        };
+        let expected = links(&live);
+        let receipt = xlsx::save_atomic_with_receipt(&work, &live)
+            .expect("Save #2 must write the post-snapshot hyperlink in place");
+        receipt.apply_to(&mut live);
+        assert!(!live.sheets[0].hyperlinks_dirty, "written hyperlink edit must be acknowledged");
+        assert_eq!(links(&xlsx::load(&work).unwrap()), expected);
+
+        // A link the .xls writer cannot encode must still reject, stay dirty and leave the file alone.
+        let saved_bytes = std::fs::read(&work).unwrap();
+        live.sheets[0].hyperlinks.insert(
+            (6, 0),
+            Hyperlink { target: "\\\\server\\share\\ledger.xls".into(), external: true, ..Default::default() },
         );
+        live.sheets[0].hyperlinks_dirty = true;
+        let err = xlsx::save_atomic_with_receipt(&work, &live)
+            .expect_err("Save #3 with an unsupported hyperlink must reject");
+        assert!(format!("{err:#}").contains("超链接"), "unexpected rejection: {err:#}");
+        assert!(live.sheets[0].hyperlinks_dirty, "rejected edit must stay dirty");
+        assert_eq!(std::fs::read(&work).unwrap(), saved_bytes);
     }
 
     // Variant D: post-snapshot Defined Name edit (`wb.names_dirty`)

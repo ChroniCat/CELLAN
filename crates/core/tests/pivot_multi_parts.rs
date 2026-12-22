@@ -468,7 +468,7 @@ fn calculated_field_lands_in_cache_definition_like_excel() {
         use std::io::Read;
         let name = z
             .file_names()
-            .find(|n| n.contains("pivotCacheDefinition"))
+            .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
             .unwrap()
             .to_string();
         z.by_name(&name).unwrap().read_to_string(&mut xml).unwrap();
@@ -502,7 +502,7 @@ fn calculated_item_writes_cache_items_and_calculated_items_block() {
         use std::io::Read;
         let cd = z
             .file_names()
-            .find(|n| n.contains("pivotCacheDefinition"))
+            .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
             .unwrap()
             .to_string();
         z.by_name(&cd).unwrap().read_to_string(&mut cache).unwrap();
@@ -589,7 +589,8 @@ fn calc_field_survives_save_and_reload() {
     let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     let cd = z
         .file_names()
-        .find(|n| n.contains("pivotCacheDefinition"))
+        // 新部件在 ZIP 里的先后次序不固定，须排除同名的 `_rels/*.rels`。
+        .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
         .unwrap()
         .to_string();
     let mut cache = String::new();

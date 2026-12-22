@@ -67,8 +67,14 @@ fn relations(path: &Path, owner: &str) -> HashMap<String, String> {
 }
 
 #[derive(Debug)]
-struct Cache { id: String, part: String, sheet: String, range: String, marker: String }
+struct Cache { id: String, part: String, sheet: String, range: String, marker: String, tables: usize }
+/// 每张透视表各占一份缓存。
 fn inventory(path: &Path, expected: usize) -> Vec<Cache> {
+    let caches = inventory_shared(path, expected, expected);
+    assert!(caches.iter().all(|c| c.tables == 1), "each cache serves exactly one pivot: {caches:?}");
+    caches
+}
+fn inventory_shared(path: &Path, expected: usize, expected_tables: usize) -> Vec<Cache> {
     let parts: HashSet<_> = sheetcore::fixups::parts(path).into_iter().collect();
     let cache_parts: HashSet<_> = parts.iter().filter(|p| p.contains("pivotCacheDefinition") && p.ends_with(".xml")).cloned().collect();
     assert_eq!(cache_parts.len(), expected, "all cache definitions: {cache_parts:?}");
@@ -92,11 +98,11 @@ fn inventory(path: &Path, expected: usize) -> Vec<Cache> {
             let records = &relations(path, part)[rid];
             assert!(parts.contains(records), "cache records relationship must resolve");
         }
-        result.push(Cache { id: id.clone(), part: part.clone(), sheet: source["sheet"].clone(), range: source["ref"].clone(), marker: root.get("refreshedBy").cloned().unwrap_or_default() });
+        result.push(Cache { id: id.clone(), part: part.clone(), sheet: source["sheet"].clone(), range: source["ref"].clone(), marker: root.get("refreshedBy").cloned().unwrap_or_default(), tables: 0 });
     }
     assert_eq!(referenced, cache_parts, "no orphan cache definitions");
     let table_parts: HashSet<_> = parts.iter().filter(|p| p.starts_with("xl/pivotTables/") && p.ends_with(".xml")).cloned().collect();
-    assert_eq!(table_parts.len(), expected, "no orphan or duplicate pivot tables");
+    assert_eq!(table_parts.len(), expected_tables, "no orphan or duplicate pivot tables");
     let mut attached = HashSet::new();
     for sheet in sheetcore::patch::sheet_targets(path).unwrap().values() {
         for part in relations(path, sheet).values().filter(|p| table_parts.contains(*p)) { attached.insert(part.clone()); }
@@ -105,10 +111,12 @@ fn inventory(path: &Path, expected: usize) -> Vec<Cache> {
     for table in table_parts {
         let root = tags(&bytes(path, &table), "pivotTableDefinition").pop().unwrap();
         assert!(ids.contains(&root["cacheId"]), "pivot table cacheId resolves");
-        let cache = result.iter().find(|c| c.id == root["cacheId"]).unwrap();
+        let cache = result.iter_mut().find(|c| c.id == root["cacheId"]).unwrap();
+        cache.tables += 1;
         let table_rels = relations(path, &table);
         assert!(table_rels.values().any(|part| part == &cache.part), "table {table} must point to the definition registered for cacheId {}", cache.id);
     }
+    assert!(result.iter().all(|c| c.tables > 0), "every registered cache is used: {result:?}");
     result.sort_by(|a, b| a.id.cmp(&b.id));
     result
 }
@@ -174,10 +182,15 @@ fn first_and_later_pivots_remain_registered_after_repeated_save_and_save_as() {
         if save_empty_first { save(&path, &mut wb); wb = xlsx::load(&path).unwrap(); }
         add(&mut wb, 0, 6);
         let token = wb.pivot_session.token().to_owned();
+        let mut signature = None;
         for _ in 0..3 {
             save(&path, &mut wb);
             let caches = inventory(&path, 1);
-            assert_eq!(caches[0].marker, format!("sheetcore:{token}"));
+            // 标识 = 会话令牌 + 所含透视表的内容签名；内容不变时反复保存须得到同一签名。
+            let found = caches[0].marker.strip_prefix(&format!("sheetcore:{token}:"))
+                .unwrap_or_else(|| panic!("marker must belong to this session: {}", caches[0].marker)).to_owned();
+            assert!(found.len() == 16 && found.bytes().all(|b| b.is_ascii_hexdigit()), "content signature: {found}");
+            assert_eq!(signature.get_or_insert_with(|| found.clone()), &found, "unchanged pivot keeps its signature");
             assert_eq!(caches[0].range, "A1:B4");
             assert_eq!(wb.pivots.len(), 1, "logical model is not consumed by save");
         }
@@ -209,6 +222,7 @@ fn direct_save_and_atomic_save_are_idempotent_without_acknowledgement() {
 
 #[test]
 fn imported_and_multiple_new_pivots_keep_independent_caches_and_relationships() {
+    // 导入的缓存独立保留；同一数据源的新透视表共用一份缓存，不同数据源各自独立。
     let f = Fixture::new();
     let path = f.file("multiple.xlsx");
     let mut wb = imported(&path);
@@ -222,9 +236,12 @@ fn imported_and_multiple_new_pivots_keep_independent_caches_and_relationships() 
     add(&mut wb, 1, 6);
     for _ in 0..3 {
         save(&path, &mut wb);
-        let caches = inventory(&path, 4);
-        assert_eq!(caches.iter().filter(|c| c.sheet == "Sheet1").count(), 3);
-        assert_eq!(caches.iter().filter(|c| c.sheet == "Second").count(), 1);
+        let caches = inventory_shared(&path, 3, 4);
+        let (kept, created): (Vec<_>, Vec<_>) = caches.iter().partition(|c| c.part == imported.part);
+        assert_eq!(kept.iter().map(|c| (c.sheet.as_str(), c.tables)).collect::<Vec<_>>(), [("Sheet1", 1)]);
+        let mut created: Vec<_> = created.iter().map(|c| (c.sheet.as_str(), c.tables)).collect();
+        created.sort();
+        assert_eq!(created, [("Second", 1), ("Sheet1", 2)]);
         assert_eq!(bytes(&path, &imported.part), original, "session rebuild must not overwrite imported definition");
     }
 }
