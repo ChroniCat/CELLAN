@@ -341,6 +341,126 @@ pub fn tr_dynamic_label(raw: &str) -> String {
     raw.to_string()
 }
 
+/// 翻译状态栏与消息历史中的常见运行态提示（简体中文模式零开销返回原文，保持内部状态字符串与既有测试零回归）。
+pub fn tr_status(raw: &str) -> String {
+    if !is_en() {
+        return raw.to_string();
+    }
+    match raw {
+        "" | "就绪" => return "Ready".to_string(),
+        "已连接" => return "Connected".to_string(),
+        "已保存" => return "Saved".to_string(),
+        "正在保存…" => return "Saving…".to_string(),
+        "已保存并重新签名" => return "Saved & re-signed".to_string(),
+        "原文件已同步保存" => return "Shared workbook saved".to_string(),
+        "主持人已保存共享工作簿" => return "Host saved shared workbook".to_string(),
+        "已向主持人发送保存请求…" => return "Save request sent to host…".to_string(),
+        "已退出局域网协作会话" => return "Left LAN collaboration session".to_string(),
+        "已取消保存" => return "Save cancelled".to_string(),
+        "已取消打开" => return "Open cancelled".to_string(),
+        "正在取消重算…" => return "Cancelling recalculation…".to_string(),
+        "已取消重算（未写回，保持原值）" => return "Recalculation cancelled".to_string(),
+        "正在检测协作会话并开启共享…" => return "Detecting session and starting share…".to_string(),
+        "另一个窗口正在建立共享会话，稍后将自动连入" => {
+            return "Another window is starting the share session; joining shortly".to_string();
+        }
+        "已打开，已复用公式缓存" => return "Opened (reused formula cache)".to_string(),
+        "当前已是协作主持人，请直接按 Ctrl+S 保存" => {
+            return "You are the host — press Ctrl+S to save".to_string();
+        }
+        "所有已打开工作簿均已保存" => return "All open workbooks saved".to_string(),
+        "协作会话已关闭，已保留输入" => {
+            return "Collaboration session closed — local edits kept".to_string();
+        }
+        "工作表已受保护，该单元格已锁定，无法编辑" => {
+            return "Sheet is protected — cell is locked".to_string();
+        }
+        "当前单元格位于筛选隐藏行，无法编辑（筛选隐藏行已保留）" => {
+            return "Cannot edit a filtered hidden row".to_string();
+        }
+        "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）" => {
+            return "Cannot edit PivotTable cells directly — use the Field List".to_string();
+        }
+        "所选行或列中有其他人正在编辑，格式修改已撤回" => {
+            return "Peer is editing selected rows/columns — formatting reverted".to_string();
+        }
+        "排序区域有协作者正在编辑，本次排序已撤回" => {
+            return "Peer is editing the sort range — sort reverted".to_string();
+        }
+        _ => {}
+    }
+    if let Some((holder, rest)) = raw.split_once(" 正在编辑 ") {
+        if let Some(cell) = rest.strip_suffix("，当前单元格已锁定禁用") {
+            return format!("{holder} is editing {cell} — cell locked");
+        }
+        if let Some(cell) = rest.strip_suffix("，请稍后") {
+            return format!("{holder} is editing {cell}, please wait");
+        }
+        if let Some(cell) = rest.strip_suffix("，同一格只能一个人改") {
+            return format!("{holder} is editing {cell} — one editor per cell");
+        }
+        if let Some(cell) = rest.strip_suffix("，不能设置格式") {
+            return format!("{holder} is editing {cell} — cannot format");
+        }
+        if let Some(cell) = rest.strip_suffix("，无法移动行或列") {
+            return format!("{holder} is editing {cell} — cannot move rows/columns");
+        }
+        if let Some((cell, _)) = rest.split_once("，请待其完成后再") {
+            return format!("{holder} is editing {cell} — wait until finished");
+        }
+        if let Some((cell, _)) = rest.split_once("，不能") {
+            return format!("{holder} is editing {cell} — cell locked");
+        }
+        return format!("{holder} is editing {rest}");
+    }
+    if let Some(n) = raw.strip_prefix("正在保存 ").and_then(|s| s.strip_suffix(" 个工作簿…")) {
+        return format!("Saving {n} workbooks…");
+    }
+    if let Some(n) = raw.strip_prefix("在线 ").and_then(|s| s.strip_suffix(" 人")) {
+        return format!("{n} online");
+    }
+    if let Some(n) = raw.strip_prefix("已加入，在线 ").and_then(|s| s.strip_suffix(" 人")) {
+        return format!("Joined · {n} online");
+    }
+    if let Some(n) = raw.strip_prefix("成员离开，当前在线 ").and_then(|s| s.strip_suffix(" 人")) {
+        return format!("Peer left · {n} online");
+    }
+    if let Some(cell) = raw.strip_prefix("正在编辑 ") {
+        return format!("Editing {cell}");
+    }
+    if let Some((who, cell)) = raw.split_once(" 开始编辑 ") {
+        return format!("{who} is editing {cell}");
+    }
+    if let Some(who) = raw.strip_suffix(" 更新了显示名称") {
+        return format!("{who} updated display name");
+    }
+    if let Some(n) = raw
+        .strip_prefix("已打开（")
+        .and_then(|s| s.strip_suffix(" 个非空单元格，手动计算：按 F9 重算）"))
+    {
+        return format!("Opened ({n} cells, manual calc: press F9)");
+    }
+    if let Some(n) = raw
+        .strip_prefix("已打开（")
+        .and_then(|s| s.strip_suffix(" 个非空单元格），正在更新公式…"))
+    {
+        return format!("Opened ({n} cells), updating formulas…");
+    }
+    if let Some(n) = raw
+        .strip_prefix("已打开（")
+        .and_then(|s| s.strip_suffix(" 个非空单元格）"))
+    {
+        return format!("Opened ({n} cells)");
+    }
+    if let Some(rest) = raw.strip_prefix("正在打开 ").and_then(|s| s.strip_suffix('…')) {
+        return format!("Opening {rest}…");
+    }
+    if let Some(rest) = raw.strip_prefix("正在重算 ").and_then(|s| s.strip_suffix("（Esc 取消）")) {
+        return format!("Recalculating {rest} (Esc to cancel)");
+    }
+    tr_dynamic_label(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +637,35 @@ mod tests {
             missing.len(),
             missing.join("\n")
         );
+    }
+
+    #[test]
+    fn tr_status_translates_collab_and_save_messages_in_english() {
+        let orig = current_lang();
+        set_current_lang(AppLang::EnUs);
+        assert_eq!(tr_status("在线 2 人"), "2 online");
+        assert_eq!(tr_status("已加入，在线 3 人"), "Joined · 3 online");
+        assert_eq!(tr_status("成员离开，当前在线 1 人"), "Peer left · 1 online");
+        assert_eq!(tr_status("正在编辑 C7"), "Editing C7");
+        assert_eq!(tr_status("Alice 开始编辑 C7"), "Alice is editing C7");
+        assert_eq!(
+            tr_status("Bob 正在编辑 C5，当前单元格已锁定禁用"),
+            "Bob is editing C5 — cell locked"
+        );
+        assert_eq!(
+            tr_status("Alice 正在编辑 C7，请稍后"),
+            "Alice is editing C7, please wait"
+        );
+        assert_eq!(
+            tr_status("Bob 正在编辑 C5，同一格只能一个人改"),
+            "Bob is editing C5 — one editor per cell"
+        );
+        assert_eq!(tr_status("已保存"), "Saved");
+        assert_eq!(tr_status("原文件已同步保存"), "Shared workbook saved");
+        assert_eq!(tr_status("已打开（42 个非空单元格）"), "Opened (42 cells)");
+
+        set_current_lang(AppLang::ZhCn);
+        assert_eq!(tr_status("在线 2 人"), "在线 2 人");
+        set_current_lang(orig);
     }
 }

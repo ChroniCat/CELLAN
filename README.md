@@ -15,11 +15,21 @@
   <p>
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ Download Latest Windows Single-EXE (GitHub Releases)</strong></a>
   </p>
+  <p>
+    <sub><strong>313 ms</strong> launch + open 100k-row <code>.xlsx</code> (8.4× faster than Excel) &nbsp;·&nbsp; <strong>~9 MiB RSS</strong> for 1M numeric cells &nbsp;·&nbsp; <strong>29 ms</strong> 100k-formula recalc &nbsp;·&nbsp; <strong>9.1 ms</strong> P95 LAN sync</sub>
+  </p>
 </div>
 
 ---
 
 ## Preview
+
+<p align="center">
+  <img src="assets/screenshots/lan-collab-demo.gif" alt="CELLAN Real-Time Zero-Config LAN Collaboration — Alice (Light) & Bob (Dark) editing the same shared .xlsx with no read-only lock" width="100%" />
+</p>
+<p align="center"><sub>Real-time lock-free LAN collaboration (10s): Alice (Light theme) and Bob (Dark theme) open the same shared-folder <code>.xlsx</code> with no central server and no read-only lock—peer cursors, <code>IF</code>/<code>SUM</code> formulas, conditional formatting, embedded charts, and <code>Ctrl+S</code> saves sync live</sub></p>
+
+<br />
 
 <p align="center">
   <img src="assets/screenshots/light-pivot.png" alt="CELLAN Light Theme — PivotTable, Slicer & Timeline" width="100%" />
@@ -32,6 +42,47 @@
   <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN Dark Theme — Dark-Adaptive Charts & Built-in AI Assistant" width="100%" />
 </p>
 <p align="center"><sub>Dark theme: dark-adaptive embedded charts and built-in AI assistant with streaming reasoning, collapsible tool calls, TSV table copy, read-only sandbox mounts, 3 execution safety modes, and one-click undo</sub></p>
+
+---
+
+## Benchmarks
+
+All numbers below are reproducible from this repository on the same Windows machine (Intel Core Ultra 9 285K, 24 logical cores, 128 GiB RAM, Windows 11 Pro for Workstations build 26300).
+
+### Desktop GUI: 100,000-Row × 10-Column `.xlsx` (CELLAN vs. Microsoft Excel)
+
+Measured on a generated financial ledger `.xlsx` (**1,000,000 data cells**, **200,000 formulas** with cached values, **6.14 MiB** on disk), median of 3 warm GUI runs with isolated user profiles via [`scripts/bench-office-compare.py`](scripts/bench-office-compare.py) (also auto-benchmarks LibreOffice Calc when installed):
+
+| Metric | CELLAN v2.13.2 (Native Rust GUI) | Microsoft Excel 16 (Desktop GUI) |
+| --- | ---: | ---: |
+| Blank GUI launch → first interactive frame | **330 ms** *(55 MiB Private WS)* | 1,203 ms |
+| Launch + open 100k-row `.xlsx` → editable | **313 ms** *(8.4× faster)* | 2,623 ms *(1,319 ms if already running)* |
+| Settled GUI memory (Task Manager Private WS) | **118 MiB** | 131 MiB |
+| Settled Total Working Set | **174 MiB** | 274 MiB |
+
+### Core Engine & Multi-Workbook LAN Sync
+
+From the automated release admission scorecard ([`scripts/test-performance.ps1`](scripts/test-performance.ps1), `lto=off/codegen-32`, `glow` backend):
+
+| Workload | Result | Suite Entry |
+| --- | --- | --- |
+| 1,000,000 numeric cells (`100k × 10`) in columnar sparse store | **8.3 MiB** payload / **+9 MiB** RSS (**34 ms** fill) | `cell_memory_1m_num` |
+| 200,000 × 10 `.xlsx` (1.81M cells, 10k formulas) streaming I/O | **47 ms** load · **57 ms** fresh save | `xlsx_open_save_delta_200k_x10` |
+| 100,000 mixed formulas full dependency recalc | **12 ms** dep-graph + **29 ms** recalc | `recalc_full_100k_mixed` |
+| 2 peers × 3 shared 250k-row workbooks (750k rows, 60s live edit) | **1.5 ms** frame P95 · **9.1 ms** sync P95 · **97 MiB** peak RSS | `shared.*` |
+
+<details>
+<summary>Reproduce locally</summary>
+
+```powershell
+# 1. Real desktop GUI comparison (CELLAN vs. Excel / LibreOffice Calc)
+python scripts/bench-office-compare.py --cellan dist/CELLAN/CELLAN.exe --runs 3
+
+# 2. Core engine + 60s two-peer 3×250k-row shared workbook admission scorecard
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performance.ps1
+```
+
+</details>
 
 ---
 
@@ -94,7 +145,7 @@ Download the latest portable **`CELLAN.exe`** from [**GitHub Releases**](https:/
 | `crates/app` (`app`) | Native Windows desktop client: GPU UI & theme system, ribbon, Chart Studio, PivotTable/Print views, LAN collaboration, signed self-updater, and built-in AI assistant |
 | `vendor/` | Self-hosted `epaint` / `egui-wgpu` / `egui_glow` patches (DirectWrite ClearType 3×1 subpixel & hardware dual-source blending pipeline) |
 | `assets/` | Vector brand logo (`logo.svg`), multi-size app icon (`app.ico`), live screenshots, and SIL OFL embedded font subsets |
-| `scripts/` | One-click signed release packager (`publish.ps1`), Windows admission gate (`verify-main.ps1`), and PGO / regression scripts |
+| `scripts/` | One-click signed release packager (`publish.ps1`), Windows admission gate (`verify-main.ps1`), reproducible GUI comparison (`bench-office-compare.py`), and performance / regression scripts |
 | `packaging/` | Static distribution build guide, user manual, and third-party open-source license notices |
 
 ---

@@ -7,7 +7,7 @@
     <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
   </p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v2.1-107C41?style=flat-square" alt="Version v2.1" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v2.13.2-107C41?style=flat-square" alt="Version v2.13.2" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
@@ -15,11 +15,21 @@
   <p>
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ 下载最新 Windows 单文件版（GitHub Releases）</strong></a>
   </p>
+  <p>
+    <sub><strong>313 ms</strong> 启动并打开 10 万行 <code>.xlsx</code>（较 Excel 快 8.4×）&nbsp;·&nbsp; 100 万数值格仅占 <strong>~9 MiB RSS</strong> &nbsp;·&nbsp; 10 万公式全量重算 <strong>29 ms</strong> &nbsp;·&nbsp; 局域网同步 P95 <strong>9.1 ms</strong></sub>
+  </p>
 </div>
 
 ---
 
 ## 界面预览 | Preview
+
+<p align="center">
+  <img src="assets/screenshots/lan-collab-demo.gif" alt="CELLAN 双窗口局域网零配置实时协同：左侧浅色主题 Alice 与右侧深色主题 Bob 同时打开同一共享目录 .xlsx，无只读锁实时同步" width="100%" />
+</p>
+<p align="center"><sub>10 秒实机演示 · 双窗口局域网无锁实时协同：左侧 Alice（浅色主题）与右侧 Bob（深色主题）同时打开共享目录中的同一份 <code>.xlsx</code>，无需中心服务器、无只读锁，协作者光标、<code>IF</code>/<code>SUM</code> 公式、条件格式、嵌入式图表与 <code>Ctrl+S</code> 保存实时同步</sub></p>
+
+<br />
 
 <p align="center">
   <img src="assets/screenshots/light-pivot.png" alt="CELLAN 浅色主题 · 数据透视表、切片器与日程表" width="100%" />
@@ -32,6 +42,47 @@
   <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN 深色主题 · 深色自适应图表与内置 AI 助手" width="100%" />
 </p>
 <p align="center"><sub>深色主题：深色自适应嵌入式图表与内置 AI 助手（支持流式思考链、工具调用折叠、表格 TSV 复制、沙箱附件挂载、三档执行模式与一键撤销）</sub></p>
+
+---
+
+## 性能实测 | Benchmarks
+
+以下数据均在同一台 Windows 机器上通过本仓库脚本实测可复现（Intel Core Ultra 9 285K / 24 逻辑核 / 128 GiB RAM / Windows 11 专业工作站版 Build 26300）。
+
+### 桌面端 GUI 对比：10 万行 × 10 列 `.xlsx`（CELLAN vs Microsoft Excel）
+
+使用 [`scripts/bench-office-compare.py`](scripts/bench-office-compare.py) 现场生成标准财务明细表（**100 万数据格**、含 **20 万条带缓存公式**、磁盘体积 **6.14 MiB**），隔离配置目录热缓存测 3 轮取中位数（如本机安装了 LibreOffice Calc 也会自动纳入同机对比）：
+
+| 实测指标 | CELLAN v2.13.2（原生 Rust GUI） | Microsoft Excel 16（桌面 GUI） |
+| --- | ---: | ---: |
+| 空白窗口启动 → 首帧可交互 | **330 ms** *（私有工作集 55 MiB）* | 1,203 ms |
+| 启动并打开 10 万行 `.xlsx` → 可编辑 | **313 ms** *（快 8.4×）* | 2,623 ms *（已启动时单打开 1,319 ms）* |
+| 稳定内存（任务管理器私有工作集） | **118 MiB** | 131 MiB |
+| 稳定总工作集（Working Set） | **174 MiB** | 274 MiB |
+
+### 核心引擎与多表局域网协同基准
+
+来自发版准入自动化成绩单（[`scripts/test-performance.ps1`](scripts/test-performance.ps1)，`lto=off/codegen-32`，`glow` 后端）：
+
+| 负载场景 | 实测结果 | 基准项 |
+| --- | --- | --- |
+| 100 万数值格（`100k × 10`）列式稀疏存储 | **8.3 MiB** payload / **+9 MiB** RSS（填充 **34 ms**） | `cell_memory_1m_num` |
+| 20 万行 × 10 列 `.xlsx`（181 万格含 1 万公式）流式读写 | 加载 **47 ms** · 全量保存 **57 ms** | `xlsx_open_save_delta_200k_x10` |
+| 10 万条混合公式全量依赖重算 | 建图 **12 ms** + 重算 **29 ms** | `recalc_full_100k_mixed` |
+| 双端 × 3 份 25 万行共享表（总 75 万行，60 秒连续互编） | 帧 P95 **1.5 ms** · 双向同步 P95 **9.1 ms** · 峰值 RSS **97 MiB** | `shared.*` |
+
+<details>
+<summary>本机复现命令</summary>
+
+```powershell
+# 1. 同机桌面端 GUI 对比（CELLAN vs Excel / LibreOffice Calc）
+python scripts/bench-office-compare.py --cellan dist/CELLAN/CELLAN.exe --runs 3
+
+# 2. 核心引擎 + 60 秒双端 3×25 万行共享表准入成绩单
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performance.ps1
+```
+
+</details>
 
 ---
 
@@ -94,7 +145,7 @@
 | `crates/app` (`app`) | Windows 原生桌面客户端：GPU 界面与主题系统、功能区、图表/透视表/打印视图、局域网协作、签名自更新与内置 AI 助手 |
 | `vendor/` | 自托管的 `epaint` / `egui-wgpu` / `egui_glow` 补丁（DirectWrite ClearType 3×1 亚像素与硬件双源混合管线） |
 | `assets/` | 矢量品牌标志（`logo.svg`）、多尺寸图标（`app.ico`）、实机截图与 SIL OFL 内嵌字体子集 |
-| `scripts/` | 一键签名发版脚本（`publish.ps1`）、门禁校验脚本（`verify-main.ps1`）、PGO 采集与回归验收脚本 |
+| `scripts/` | 一键签名发版脚本（`publish.ps1`）、门禁校验脚本（`verify-main.ps1`）、同机 GUI 对比脚本（`bench-office-compare.py`）与性能/回归脚本 |
 | `packaging/` | 发行版构建指南、用户使用说明与第三方开源组件许可声明 |
 
 ---

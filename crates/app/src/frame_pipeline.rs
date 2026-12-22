@@ -4533,7 +4533,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let cur = idle_cur
                         .clone()
                         .unwrap_or_else(|| resolve_formula_bar_idle_text(host, r, c));
-                    let badge_txt = format!("{holder} 正在编辑 · 此格已锁定禁用");
+                    let badge_txt = if crate::i18n::is_en() {
+                        format!("{holder} is editing · Cell locked")
+                    } else {
+                        format!("{holder} 正在编辑 · 此格已锁定禁用")
+                    };
                     let bg = painter.layout_no_wrap(
                         badge_txt.clone(),
                         FontId::proportional(11.0),
@@ -4616,7 +4620,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     }
                     let _ = ui.ctx().accesskit_node_builder(lresp.id, |node| {
                         node.set_role(egui::accesskit::Role::TextInput);
-                        node.set_label(format!("编辑栏（已锁定：{holder} 正在编辑）"));
+                        node.set_label(if crate::i18n::is_en() {
+                            format!("Formula bar (locked: {holder} is editing)")
+                        } else {
+                            format!("编辑栏（已锁定：{holder} 正在编辑）")
+                        });
                         node.set_value(cur.as_ref().to_string());
                     });
                 } else {
@@ -6174,7 +6182,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 .inner
                             })
                             .inner
-                            .on_hover_text("点击重新查看工作簿加载诊断详情")
+                            .on_hover_text(crate::i18n::pick(
+                                "点击重新查看工作簿加载诊断详情",
+                                "Click to view workbook load diagnostics",
+                            ))
                             .clicked();
                         if clicked {
                             host.ctx_mut().doc.load.show_load_diag = true;
@@ -6217,7 +6228,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     } else if rd.status.is_empty() || rd.status == "就绪" {
                         crate::i18n::pick("就绪", "Ready").to_string()
                     } else {
-                        rd.status.to_string()
+                        crate::i18n::tr_status(rd.status)
                     }
                 };
                 ui.label(
@@ -6294,7 +6305,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         if drafts_len > 0 || drafts_dropped > 0 {
                             ui.add_space(8.0);
                             let label = host.conflict_drafts_button_label();
-                            let hover = if drafts_dropped > 0 {
+                            let hover = if crate::i18n::is_en() {
+                                if drafts_dropped > 0 {
+                                    format!(
+                                        "Local conflict drafts at limit: kept {drafts_len}, dropped {drafts_dropped}; click to copy as TSV, right-click to clear"
+                                    )
+                                } else {
+                                    "Export cancelled offline edits as TSV to clipboard; right-click to clear"
+                                        .into()
+                                }
+                            } else if drafts_dropped > 0 {
                                 format!(
                                     "本地冲突草稿已达上限：已保留 {} 条，超出上限已丢弃 {} 条；点击导出为 TSV 并复制到剪贴板，右键可清空",
                                     drafts_len, drafts_dropped,
@@ -6343,11 +6363,25 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 copy_drafts = true;
                             }
                             btn.context_menu(|ui| {
-                                if ui_kit::popup_item(ui, "复制冲突草稿 (TSV)", true, 0.0).clicked() {
+                                if ui_kit::popup_item(
+                                    ui,
+                                    crate::i18n::pick("复制冲突草稿 (TSV)", "Copy Conflict Drafts (TSV)"),
+                                    true,
+                                    0.0,
+                                )
+                                .clicked()
+                                {
                                     copy_drafts = true;
                                     ui.close_menu();
                                 }
-                                if ui_kit::popup_item(ui, "清空冲突草稿", true, 0.0).clicked() {
+                                if ui_kit::popup_item(
+                                    ui,
+                                    crate::i18n::pick("清空冲突草稿", "Clear Conflict Drafts"),
+                                    true,
+                                    0.0,
+                                )
+                                .clicked()
+                                {
                                     clear_drafts = true;
                                     ui.close_menu();
                                 }
@@ -6553,12 +6587,13 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             }
                             let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
                             if let Some(txt) = status_text {
-                                    let msg_tip = if crate::i18n::is_en() {
-                                        format!("{txt}\nClick to view message history")
-                                    } else {
-                                        format!("{txt}\n点击查看消息历史")
-                                    };
-                                    let msg_resp = ui
+                                let txt = crate::i18n::tr_status(&txt);
+                                let msg_tip = if crate::i18n::is_en() {
+                                    format!("{txt}\nClick to view message history")
+                                } else {
+                                    format!("{txt}\n点击查看消息历史")
+                                };
+                                let msg_resp = ui
                                     .add_sized(
                                         [max_width, 18.0],
                                         egui::Label::new(
