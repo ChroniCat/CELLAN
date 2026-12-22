@@ -3,6 +3,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
+# Windows PowerShell started below PowerShell 7 may lack this command: no check may depend on it.
+function Get-FileHash { throw 'Get-FileHash is not available' }
 
 function Assert-ReportTest($Condition, [string]$Message) {
     if (!$Condition) { throw "Performance test failed: $Message" }
@@ -15,7 +17,7 @@ function Assert-ReportFailure([scriptblock]$Action, [string]$Expected) {
     throw "Expected failure: $Expected"
 }
 foreach ($path in 'Cargo.toml','crates/app/src/main.rs','crates/core/src/model.rs','vendor/x','scripts/verify-main.ps1',
-    'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/integrity-manifests/app-arch-ui.txt','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
+    'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/publish.ps1','scripts/update-service.ps1','scripts/integrity-manifests/app-arch-ui.txt','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
     Assert-ReportTest (Test-CellanPerformanceImpact @('README.md',$path)) $path
 }
 Assert-ReportTest (!(Test-CellanPerformanceImpact @('AGENTS.md','docs/performance-governance.md'))) 'documentation only'
@@ -178,7 +180,7 @@ $pubScript = Join-Path $PSScriptRoot 'publish.ps1'
 Invoke-ScriptExpectFailure $pubScript @('-SkipAdmission') '-SkipAdmission requires -SkipReason'
 Invoke-ScriptExpectFailure $pubScript @('-SkipReason', 'urgent') '-SkipReason is only valid together with -SkipAdmission'
 # Syntax parse verification for modified PowerShell scripts
-foreach ($psName in 'arch-baseline.ps1','performance-inventory.ps1','performance-report.ps1','test-performance.ps1','test-performance-ab.ps1','verify-main.ps1','publish.ps1') {
+foreach ($psName in 'arch-baseline.ps1','performance-inventory.ps1','performance-report.ps1','test-performance.ps1','test-performance-ab.ps1','verify-main.ps1','publish.ps1','update-service.ps1') {
     $parseErrs = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $psName), [ref]$null, [ref]$parseErrs)
     Assert-ReportTest ($parseErrs.Count -eq 0) "PowerShell syntax check failed for $psName"
@@ -213,6 +215,10 @@ Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'no pointer, no 
 $bundled = @(Get-CellanBundledStableReferences (Join-Path $PSScriptRoot '..'))
 Assert-ReportTest ($bundled.Count -eq 2 -and $bundled[0].commit -ceq '0059d6773fe97fbc4a28563063ab2ccf96118b66') 'bundled default is the archived v2.11 scorecard'
 Assert-CellanReferenceCoverage $bundled[0]
+
+$abc = Join-Path $root 'abc.txt'
+[IO.File]::WriteAllText($abc, 'abc')
+Assert-ReportTest ((Get-CellanFileSha256 $abc) -ceq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') 'SHA-256 of a known text'
 
 # Per-worktree verification target resolution & cargo PATH helper checks
 $expectedVerifyTarget = [IO.Path]::GetFullPath((Join-Path $root 'target'))

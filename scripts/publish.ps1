@@ -284,6 +284,7 @@ if ($unsyncedFiles.Count -gt 0) {
 }
 
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
+. (Join-Path $PSScriptRoot 'update-service.ps1')
 Ensure-CellanCargoPath
 
 # Separate verification cache (debug + lto=off release/bench) from the official fat-LTO release binary cache
@@ -691,35 +692,7 @@ if (-not $NoServe) {
     }
 
     $serverBin = Join-Path $hostDir "cellan-update-server.exe"
-    $alive = $false
-    try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:${Port}/healthz" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-        if ($resp.Content -match "CELLAN-UPDATE-OK") {
-            $alive = $true
-        }
-    } catch {
-        $alive = $false
-    }
-
-    # A daemon from an older release keeps running its old code and cuts slow downloads off.
-    # Replace it once; the daemon advertises resumable downloads as "resume".
-    if ($alive -and $resp.Content -notmatch "CELLAN-UPDATE-OK resume") {
-        $oldServers = @(Get-Process -Name "cellan-update-server" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $serverBin })
-        if ($oldServers.Count -gt 0) {
-            Write-Host "[serve] Restarting the update service to enable resumable downloads" -ForegroundColor Cyan
-            $oldServers | Stop-Process -Force
-            $oldServers | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-            $alive = $false
-        } else {
-            Write-Warning "[serve] Port $Port is served by an older update service that is not $serverBin; it was left running and cannot resume downloads."
-        }
-    }
-
-    if (-not $alive) {
-        Copy-Item $distExe $serverBin -Force
-        Start-Process -FilePath $serverBin -ArgumentList @("--serve-updates=$serveDir", "--port=$Port") -WindowStyle Hidden
-        Start-Sleep -Milliseconds 450
-    }
+    Install-CellanUpdateService -SourceExe $distExe -ServerBin $serverBin -ServeDir $serveDir -Port $Port
 
     # Register HKCU Run so reboots keep the silent update server alive automatically
     try {

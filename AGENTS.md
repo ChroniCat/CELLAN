@@ -151,6 +151,7 @@ powershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Byp
    - 计算原始二进制的字节大小与 SHA-256，使用本机 ECDSA P-256 私钥签名生成 `manifest.txt`，并将 `manifest + 长度 + CLNUPD01` 追加到 `dist/CELLAN/CELLAN.exe` 末尾。
 5. **热发布至本机后台静默 HTTP 服务**：
    - 原子替换 `%LOCALAPPDATA%\CELLAN\publish-server\CELLAN.exe` 与 `manifest.txt`（后台发版进程每次请求按需读盘，热替换即刻生效）。
+   - 若后台静默服务 `cellan-update-server.exe` 版本过旧，脚本（`scripts/update-service.ps1`）会先备好新程序再停旧服务并替换；文件仍被占用时自动重试，始终无法替换则重新拉起旧服务并告警。
    - 若后台静默服务 `cellan-update-server.exe` 未运行，脚本会自动无窗口拉起、注册 `HKCU\...\Run\CELLANUpdateServer` 开机自启，并在管理员权限下放行内网 TCP `48768` 防火墙规则。
 
 ### 发版成功的判定标准
