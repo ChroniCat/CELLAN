@@ -74,6 +74,9 @@ pub(crate) struct PreparedEdit {
     intent: CellBatchIntent,
     strip_rich: bool,
     rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)>,
+    /// More sheets committed in the same undo step. Only
+    /// [`SheetApp::prepare_sheet_batches`] fills this, for [`SheetApp::commit_sheet_batches`].
+    more: Vec<(CommitGuard, CellBatchIntent)>,
 }
 
 /// Multi-sheet anti-drift guard captured when a Find & Replace scan begins
@@ -2753,6 +2756,7 @@ impl SheetApp {
             intent,
             strip_rich,
             rich_updates: Vec::new(),
+            more: Vec::new(),
         })
     }
 
@@ -2925,6 +2929,35 @@ impl SheetApp {
         focus: (usize, u32, u32),
     ) -> Result<TxBatchOutcome, TxError> {
         let prepared = self.prepare_cell_batch_edit(intent, label)?;
+        self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)
+    }
+
+    /// Check permissions, protection and collaboration locks for one batch per sheet.
+    /// Nothing is written, so a caller can still give up without side effects.
+    /// Returns `None` when there is nothing to write.
+    pub(crate) fn prepare_sheet_batches(
+        &mut self,
+        batches: Vec<CellBatchIntent>,
+        label: &str,
+    ) -> Result<Option<PreparedEdit>, TxError> {
+        let mut all: Option<PreparedEdit> = None;
+        for batch in batches.into_iter().filter(|b| !b.is_empty()) {
+            let next = self.prepare_cell_batch_edit(batch, label)?;
+            match &mut all {
+                Some(first) => first.more.push((next.guard, next.intent)),
+                None => all = Some(next),
+            }
+        }
+        Ok(all)
+    }
+
+    /// Commit [`Self::prepare_sheet_batches`] as one undo step and one sync receipt.
+    pub(crate) fn commit_sheet_batches(
+        &mut self,
+        prepared: PreparedEdit,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<TxBatchOutcome, TxError> {
         self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)
     }
 
@@ -3442,20 +3475,27 @@ impl SheetApp {
         broadcast_touched: bool,
     ) -> Result<TxBatchOutcome, TxError> {
         batch.guard.verify(self)?;
-        let batch_sheet = batch.intent.sheet;
-        let (_, rich_ok_before, _) = self
-            .wb
-            .sheets
-            .get(batch_sheet)
-            .map(|sh| {
-                crate::collab_session::sheet_record_metadata_covered(
-                    self.doc_uid,
-                    sh,
-                    &self.doc.collab,
-                )
+        for (guard, _) in &batch.more {
+            guard.verify(self)?;
+        }
+        let rich_covered: Vec<_> = std::iter::once(&batch.intent)
+            .chain(batch.more.iter().map(|(_, intent)| intent))
+            .map(|intent| {
+                let covered = self.wb.sheets.get(intent.sheet).is_some_and(|sh| {
+                    crate::collab_session::sheet_record_metadata_covered(
+                        self.doc_uid,
+                        sh,
+                        &self.doc.collab,
+                    )
+                    .1
+                });
+                (intent.sheet, covered)
             })
-            .unwrap_or((false, false, false));
-        let tx_intent = if batch.strip_rich {
+            .collect();
+        let tx_intent = if !batch.more.is_empty() {
+            let more = batch.more.into_iter().map(|(_, intent)| intent);
+            TxIntent::CellBatches(std::iter::once(batch.intent).chain(more).collect())
+        } else if batch.strip_rich {
             TxIntent::CellBatchStripRich(batch.intent)
         } else if !batch.rich_updates.is_empty() {
             TxIntent::CellBatchRich {
@@ -3500,15 +3540,17 @@ impl SheetApp {
             && (!has_sent_cell_ops || self.doc.collab.peer.is_some())
             && self.doc.collab.outbox.latest_commit_seq() > seq
         {
-            if !sync.rich.is_empty()
-                && let Some(sh) = self.wb.sheets.get(batch_sheet)
-            {
-                crate::collab_session::mark_sheet_rich_synced(
-                    self.doc_uid,
-                    sh,
-                    &mut self.doc.collab,
-                    rich_ok_before,
-                );
+            for (sheet, rich_ok_before) in rich_covered {
+                if !sync.rich.is_empty()
+                    && let Some(sh) = self.wb.sheets.get(sheet)
+                {
+                    crate::collab_session::mark_sheet_rich_synced(
+                        self.doc_uid,
+                        sh,
+                        &mut self.doc.collab,
+                        rich_ok_before,
+                    );
+                }
             }
             let _ = self.certify_delegated_edit(has_sent_cell_ops);
         }

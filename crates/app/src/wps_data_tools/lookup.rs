@@ -2,33 +2,21 @@
 //!
 //! 这里只读工作簿快照，写入由宿主通过统一事务提交。
 
-use super::split::{POLL, SplitJob, SplitView, column_caption, header_spin};
+use super::pair::{Refresh, SheetPair, SheetStamps, listed};
+use super::split::{POLL, SplitJob, SplitView, column_caption};
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 use eframe::egui;
-use sheetcore::lookup_fill::{
-    self, Duplicates, LookupColumn, LookupPlan, LookupRequest, MAX_KEYS,
-};
-use sheetcore::sheet_split::{self, SplitColumn, SplitLayout};
+use sheetcore::lookup_fill::{self, Duplicates, LookupColumn, LookupPlan, LookupRequest};
 use std::sync::Arc;
 
 const TARGET: usize = 0;
 const SOURCE: usize = 1;
-/// 自动挑选数据源时最多看这么多张表，打开弹窗不随表的数量变慢。
-const GUESS_SHEETS: usize = 50;
 
 pub(super) enum LookupEvent {
     None,
     Close,
     Commit,
-}
-
-/// 一张表的表头和列名，内容没变就不重新识别。
-struct Table {
-    stamp: (u64, u64, Option<Option<u32>>),
-    auto: SplitLayout,
-    layout: SplitLayout,
-    columns: Vec<SplitColumn>,
 }
 
 /// 数据源里的一列。
@@ -41,8 +29,7 @@ struct Choice {
 
 #[derive(Clone, PartialEq)]
 struct PlanKey {
-    /// 每张表的 (身份, 内容版本, 样式版本, 隐藏行版本)
-    sheets: [(u64, u64, u64, u64); 2],
+    sheets: SheetStamps,
     recalc: bool,
     request: LookupRequest,
 }
@@ -53,15 +40,8 @@ struct Preview {
 }
 
 pub(super) struct LookupPanel {
-    pub target: u64,
-    pub source: u64,
-    active: (u32, u32),
-    tables: [Option<Table>; 2],
-    /// 手动指定的表头行；`None` 自动识别，`Some(None)` 没有表头
-    pub headers: [Option<Option<u32>>; 2],
-    /// 默认选项对应的两张表，换表后重新给出默认值
-    defaults_for: Option<(u64, u64)>,
-    pub keys: Vec<(u32, u32)>,
+    /// 录入表和数据源表
+    pub pair: SheetPair,
     choices: Vec<Choice>,
     pub duplicates: Duplicates,
     pub overwrite: bool,
@@ -73,13 +53,7 @@ pub(super) struct LookupPanel {
 impl LookupPanel {
     pub(super) fn new(target: u64, active: (u32, u32), view: &SplitView<'_>) -> Self {
         Self {
-            target,
-            source: guess_source(target, active, view),
-            active,
-            tables: [None, None],
-            headers: [None, None],
-            defaults_for: None,
-            keys: Vec::new(),
+            pair: SheetPair::new("lookup", target, active, view),
             choices: Vec::new(),
             duplicates: Duplicates::default(),
             overwrite: false,
@@ -89,75 +63,38 @@ impl LookupPanel {
         }
     }
 
-    fn columns(&self, side: usize) -> &[SplitColumn] {
-        self.tables[side].as_ref().map_or(&[], |t| &t.columns)
+    /// 工作簿里没有别的表可用。
+    fn no_source(&self) -> bool {
+        self.pair.ids[SOURCE] == self.pair.ids[TARGET]
     }
 
     fn refresh_tables(&mut self, view: &SplitView<'_>) {
-        let mut changed = false;
-        for (side, id) in [(TARGET, self.target), (SOURCE, self.source)] {
-            let Some((_, sh)) = view.sheet(id) else {
-                changed |= self.tables[side].take().is_some();
-                continue;
-            };
-            let stamp = (sh.identity, sh.cell_revision(), self.headers[side]);
-            if self.tables[side].as_ref().is_some_and(|t| t.stamp == stamp) {
-                continue;
-            }
-            let active = if side == TARGET { self.active } else { (0, 0) };
-            let had = self.tables[side].take().is_some();
-            self.tables[side] = sheet_split::detect_layout(sh, active).map(|auto| {
-                let layout = self.headers[side].map_or(auto, |h| auto.with_header(h));
-                let book = view.book;
-                let columns = sheet_split::columns(sh, &book.styles, book.date_system, &layout);
-                Table { stamp, auto, layout, columns }
-            });
-            changed |= had || self.tables[side].is_some();
-        }
-        if changed {
-            self.refresh_choices();
+        match self.pair.refresh(view) {
+            Refresh::Same => {}
+            change => self.refresh_choices(change == Refresh::Fresh),
         }
     }
 
     /// 换了表就重新给默认值；只是内容或表头变化时保留用户的选择。
-    fn refresh_choices(&mut self) {
-        let [Some(target), Some(source)] = &self.tables else {
-            self.defaults_for = None;
+    fn refresh_choices(&mut self, fresh: bool) {
+        if self.pair.layouts().is_none() {
             return;
-        };
-        let pair = (self.target, self.source);
-        let fresh = self.defaults_for != Some(pair);
-        self.defaults_for = Some(pair);
-        let has = |columns: &[SplitColumn], col: u32| columns.iter().any(|c| c.col == col);
+        }
         if fresh {
-            self.keys.clear();
             self.choices.clear();
         }
-        self.keys.retain(|k| has(&target.columns, k.0) && has(&source.columns, k.1));
-        if self.keys.is_empty() {
-            let fallback = || {
-                let own = target
-                    .columns
-                    .iter()
-                    .find(|c| c.col == self.active.1)
-                    .or(target.columns.first())?;
-                Some((own.col, source.columns.first()?.col))
-            };
-            self.keys.extend(
-                lookup_fill::suggest_key(&target.columns, &source.columns).or_else(fallback),
-            );
-        }
         let old = std::mem::take(&mut self.choices);
-        self.choices = source
-            .columns
+        self.choices = self
+            .pair
+            .columns(SOURCE)
             .iter()
             .map(|c| {
-                let same = lookup_fill::same_title(&target.columns, &c.title);
+                let same = lookup_fill::same_title(self.pair.columns(TARGET), &c.title);
                 match old.iter().find(|o| o.source == c.col) {
                     Some(o) => Choice {
                         source: c.col,
                         on: o.on,
-                        target: o.target.filter(|&t| has(&target.columns, t)),
+                        target: o.target.filter(|&t| self.pair.has_column(TARGET, t)),
                     },
                     // 录入表里已有同名列，多半就是等着填的。
                     None => Choice { source: c.col, on: fresh && same.is_some(), target: same },
@@ -166,23 +103,19 @@ impl LookupPanel {
             .collect();
     }
 
-    fn is_key(&self, side: usize, col: u32) -> bool {
-        self.keys.iter().any(|k| [k.0, k.1][side] == col)
-    }
-
     fn request(&self) -> Option<LookupRequest> {
-        let [Some(target), Some(source)] = &self.tables else { return None };
+        let [target, source] = self.pair.layouts()?;
         Some(LookupRequest {
-            target: target.layout,
-            source: source.layout,
-            keys: self.keys.clone(),
+            target,
+            source,
+            keys: self.pair.keys.clone(),
             columns: self
                 .choices
                 .iter()
-                .filter(|c| c.on && !self.is_key(SOURCE, c.source))
+                .filter(|c| c.on && !self.pair.is_key(SOURCE, c.source))
                 .map(|c| LookupColumn {
                     source: c.source,
-                    target: c.target.filter(|&t| !self.is_key(TARGET, t)),
+                    target: c.target.filter(|&t| !self.pair.is_key(TARGET, t)),
                 })
                 .collect(),
             duplicates: self.duplicates,
@@ -191,21 +124,10 @@ impl LookupPanel {
     }
 
     fn plan_key(&self, view: &SplitView<'_>) -> Option<PlanKey> {
-        let request = self.request()?;
-        let stamp = |id| {
-            view.sheet(id).map(|(_, sh)| {
-                (
-                    sh.identity,
-                    sh.cell_revision(),
-                    sh.display_style_revision(),
-                    sh.hidden_rows.revision(),
-                )
-            })
-        };
         Some(PlanKey {
-            sheets: [stamp(self.target)?, stamp(self.source)?],
+            request: self.request()?,
+            sheets: self.pair.stamps(view)?,
             recalc: view.recalc,
-            request,
         })
     }
 
@@ -233,7 +155,7 @@ impl LookupPanel {
             return;
         }
         let (Some((target, _)), Some((source, _))) =
-            (view.sheet(self.target), view.sheet(self.source))
+            (view.sheet(self.pair.ids[TARGET]), view.sheet(self.pair.ids[SOURCE]))
         else {
             return;
         };
@@ -255,17 +177,17 @@ impl LookupPanel {
         active_sheet: u64,
     ) -> Result<Arc<LookupPlan>, String> {
         let text = |zh: &str, en: &str| Err(pick_owned(zh, en));
-        let Some((_, sheet)) = view.sheet(self.target) else {
+        let Some((_, sheet)) = view.sheet(self.pair.ids[TARGET]) else {
             return text("录入表已被删除或隐藏", "The sheet to fill was deleted or hidden");
         };
-        if active_sheet != self.target {
+        if active_sheet != self.pair.ids[TARGET] {
             return Err(if is_en() {
                 format!("Switch back to \"{}\" to continue", sheet.name)
             } else {
                 format!("请切回「{}」再继续", sheet.name)
             });
         }
-        if self.source == self.target || view.sheet(self.source).is_none() {
+        if self.no_source() || view.sheet(self.pair.ids[SOURCE]).is_none() {
             return text("请选择数据源表", "Choose a source sheet");
         }
         let Some(key) = self.plan_key(view) else {
@@ -298,7 +220,7 @@ impl LookupPanel {
         }
         let mut open = true;
         let mut event = LookupEvent::None;
-        ui_kit::window(ctx, pick("查找录入", "Look Up and Fill"), 560.0)
+        ui_kit::window(ctx, pick("查找录入", "Look Up and Fill"), 600.0)
             .id_salt("lookup_fill")
             .open(&mut open)
             .show(ctx, |ui| {
@@ -310,7 +232,7 @@ impl LookupPanel {
 
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>, active_sheet: u64) -> LookupEvent {
         self.sheet_rows(ui, view);
-        if self.source == self.target {
+        if self.no_source() {
             ui_kit::state_banner(
                 ui,
                 ui_kit::StateKind::Empty,
@@ -320,7 +242,7 @@ impl LookupPanel {
                     "Put the source data on another sheet of this workbook.",
                 ),
             );
-        } else if self.tables.iter().any(Option::is_none) {
+        } else if self.pair.layouts().is_none() {
             ui_kit::state_banner(
                 ui,
                 ui_kit::StateKind::Empty,
@@ -328,7 +250,13 @@ impl LookupPanel {
                 pick("两张表都要有表头和数据。", "Both sheets need headers and data."),
             );
         } else {
-            self.key_rows(ui);
+            self.pair.key_rows(
+                ui,
+                pick(
+                    "有重名时，可以再加部门等一起匹配",
+                    "Add another column, such as department, to tell duplicates apart",
+                ),
+            );
             self.choice_list(ui);
             self.option_rows(ui);
             self.summary(ui);
@@ -364,105 +292,29 @@ impl LookupPanel {
     }
 
     fn sheet_rows(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) {
-        let name = |id| view.sheet(id).map_or("", |(_, s)| s.name.as_str());
         ui_kit::field(ui, pick("录入到", "Fill Into"), |ui| {
-            let text = name(self.target);
+            let text = view.sheet(self.pair.ids[TARGET]).map_or("", |(_, s)| s.name.as_str());
             // 与下一行的下拉框等宽，两行的「表头行」才能对齐。
             let layout = egui::Layout::left_to_right(egui::Align::Center);
             ui.allocate_ui_with_layout(egui::vec2(250.0, 26.0), layout, |ui| {
                 ui.set_min_width(250.0);
                 ui.add(egui::Label::new(text).truncate()).on_hover_text(text);
             });
-            self.header_row(ui, TARGET);
+            self.pair.header_row(ui, TARGET);
         });
-        let mut picked = None;
         ui_kit::field(ui, pick("数据源表", "Source"), |ui| {
-            let current = if self.source == self.target { "" } else { name(self.source) };
-            let _ = ui_kit::combo_box_custom(ui, "lookup_source", current, 250.0, |ui, close| {
-                for s in view.book.sheets.iter().filter(|s| !s.hidden && s.identity != self.target) {
-                    if ui_kit::combo_option_row(ui, &s.name, s.identity == self.source, 238.0)
-                        .clicked()
-                    {
-                        picked = Some(s.identity);
-                        *close = true;
-                    }
-                }
-            });
-            self.header_row(ui, SOURCE);
+            if self.pair.sheet_combo(ui, view, SOURCE, self.pair.ids[TARGET]) {
+                self.error.clear();
+            }
+            self.pair.header_row(ui, SOURCE);
         });
-        if let Some(id) = picked.filter(|&id| id != self.source) {
-            self.source = id;
-            self.headers[SOURCE] = None;
-            self.error.clear();
-        }
         self.refresh_tables(view);
-    }
-
-    fn header_row(&mut self, ui: &mut egui::Ui, side: usize) {
-        let Some(table) = &self.tables[side] else { return };
-        ui.label(
-            egui::RichText::new(pick("表头行", "Header row"))
-                .color(crate::theme::palette().text_weak),
-        );
-        ui.push_id(("lookup_header", side), |ui| {
-            header_spin(ui, &table.layout, &table.auto, &mut self.headers[side]);
-        });
-    }
-
-    fn key_rows(&mut self, ui: &mut egui::Ui) {
-        let mut remove = None;
-        let count = self.keys.len();
-        for i in 0..count {
-            let label = if i == 0 { pick("匹配列", "Match") } else { pick("并且", "And") };
-            ui_kit::field(ui, label, |ui| {
-                let (own, theirs) = self.keys[i];
-                if let Some(c) = column_combo(ui, ("lookup_own", i), self.columns(TARGET), own, 170.0) {
-                    self.keys[i].0 = c;
-                }
-                ui.label("=");
-                if let Some(c) =
-                    column_combo(ui, ("lookup_theirs", i), self.columns(SOURCE), theirs, 170.0)
-                {
-                    self.keys[i].1 = c;
-                }
-                if count > 1 && ui_kit::small_action(ui, pick("移除", "Remove")).clicked() {
-                    remove = Some(i);
-                }
-                if i + 1 == count
-                    && count < MAX_KEYS
-                    && let Some(next) = self.spare_key()
-                    && ui_kit::small_action(ui, pick("+ 再加一列", "+ Add Column"))
-                        .on_hover_text(pick(
-                            "有重名时，可以再加部门等一起匹配",
-                            "Add another column, such as department, to tell duplicates apart",
-                        ))
-                        .clicked()
-                {
-                    self.keys.push(next);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            self.keys.remove(i);
-        }
-    }
-
-    /// 还没用来匹配的一对列，优先同名。
-    fn spare_key(&self) -> Option<(u32, u32)> {
-        let free = |side: usize| self.columns(side).iter().filter(move |c| !self.is_key(side, c.col));
-        free(TARGET)
-            .find_map(|t| {
-                let s = lookup_fill::same_title(self.columns(SOURCE), &t.title)?;
-                (!self.is_key(SOURCE, s)).then_some((t.col, s))
-            })
-            .or_else(|| Some((free(TARGET).next()?.col, free(SOURCE).next()?.col)))
     }
 
     fn choice_list(&mut self, ui: &mut egui::Ui) {
         ui_kit::dialog_section_title(ui, pick("要录入的列", "Columns to Fill"));
-        let keys = self.keys.clone();
-        let target = self.tables[TARGET].as_ref().map_or(&[][..], |t| &t.columns);
-        let source = self.tables[SOURCE].as_ref().map_or(&[][..], |t| &t.columns);
+        let keys = self.pair.keys.clone();
+        let (target, source) = (self.pair.columns(TARGET), self.pair.columns(SOURCE));
         // 小屏上先压缩列表，保证底部按钮不用滚动就能看到。
         let extra = keys.len().saturating_sub(1) + 3 * usize::from(!self.error.is_empty());
         let room = ui.ctx().screen_rect().height() - 560.0 - 34.0 * extra as f32;
@@ -600,50 +452,6 @@ impl LookupPanel {
 
 fn pick_owned(zh: &str, en: &str) -> String {
     if is_en() { en } else { zh }.to_owned()
-}
-
-fn column_combo(
-    ui: &mut egui::Ui,
-    salt: (&str, usize),
-    columns: &[SplitColumn],
-    current: u32,
-    width: f32,
-) -> Option<u32> {
-    let text = columns.iter().find(|c| c.col == current).map(column_caption).unwrap_or_default();
-    let mut picked = None;
-    let _ = ui_kit::combo_box_custom(ui, salt, &text, width, |ui, close| {
-        for c in columns {
-            if ui_kit::combo_option_row(ui, &column_caption(c), c.col == current, width - 12.0)
-                .clicked()
-            {
-                picked = Some(c.col);
-                *close = true;
-            }
-        }
-    });
-    picked
-}
-
-/// 默认的数据源：第一张和录入表有同名列的表，编号列优先；都没有就取第一张其他表。
-fn guess_source(target: u64, active: (u32, u32), view: &SplitView<'_>) -> u64 {
-    let book = view.book;
-    let columns = |sh, active| {
-        sheet_split::detect_layout(sh, active)
-            .map(|l| sheet_split::columns(sh, &book.styles, book.date_system, &l))
-            .unwrap_or_default()
-    };
-    let own = view.sheet(target).map(|(_, sh)| columns(sh, active)).unwrap_or_default();
-    let others = || book.sheets.iter().filter(|s| !s.hidden && s.identity != target);
-    others()
-        .take(GUESS_SHEETS)
-        .find(|sh| lookup_fill::suggest_key(&own, &columns(sh, (0, 0))).is_some())
-        .or_else(|| others().next())
-        .map_or(target, |s| s.identity)
-}
-
-fn listed(samples: &[String], count: usize) -> String {
-    let more = if count > samples.len() { pick(" 等", ", …") } else { "" };
-    format!("{}{more}", samples.join(pick("、", ", ")))
 }
 
 fn summary_lines(plan: &LookupPlan) -> Vec<String> {

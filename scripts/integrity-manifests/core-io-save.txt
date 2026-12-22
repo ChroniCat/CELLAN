@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-io-save.txt (55 required regressions)
+# Domain data-integrity manifest: core-io-save.txt (61 required regressions)
 core-lib csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields
 core-lib csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures
 core-lib csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input
@@ -14,6 +14,12 @@ core-lib lookup_fill::tests::lookup_merged_keys_cover_every_row_and_no_match_add
 core-lib lookup_fill::tests::lookup_suggests_id_before_name_and_rejects_bad_requests
 core-lib lookup_fill::tests::lookup_heavy_duplicates_stay_linear
 core-lib lookup_fill::tests::lookup_keeps_every_array_block_and_writes_column_by_column
+core-lib reconcile::tests::reconcile_lists_every_kind_of_problem_without_stopping_at_duplicates
+core-lib reconcile::tests::reconcile_several_key_columns_pair_rows_that_one_column_cannot
+core-lib reconcile::tests::reconcile_tolerance_covers_amounts_but_never_dates_text_or_errors
+core-lib reconcile::tests::reconcile_again_clears_only_the_colors_it_left_behind
+core-lib reconcile::tests::reconcile_handles_merges_hidden_rows_and_bad_requests
+core-lib reconcile::tests::reconcile_uses_fresh_results_and_explains_the_room_limit
 core-lib sheet_split::tests::header_is_found_below_blank_rows_titles_and_info_rows
 core-lib sheet_split::tests::grouped_headers_name_columns_with_their_parent_and_follow_every_part
 core-lib sheet_split::tests::table_and_filter_headers_win_over_guessing

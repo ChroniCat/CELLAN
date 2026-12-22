@@ -638,6 +638,7 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("查找录入…", "Look Up and Fill…"),
     ("按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式", "Match rows in another sheet by ID or name and fill the chosen columns, no formulas needed"),
     ("两表核对…", "Compare Two Sheets…"),
+    ("按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色", "Pair rows of two sheets by ID or date, then list different, missing and duplicate records or highlight them in place"),
     ("生成超链接目录", "Create Sheet Index"),
     ("批量管理工作表…", "Manage Worksheets…"),
     ("去除首尾空格", "Trim Whitespace"),

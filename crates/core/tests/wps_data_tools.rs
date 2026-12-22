@@ -84,21 +84,36 @@ fn combine_split_reconcile_and_index_keep_sources_and_report_duplicate_keys() {
             .iter()
             .any(|sh| sh.name == "研发_一" && sh.value(1, 2).display() == "003")
     );
-    let report =
-        wps_data::reconcile(&first.sheets[0], 0, &other.sheets[0], 1, &mut styles).unwrap();
+    // 核对用同一个工作簿里的两张表；重复的编号单独列出，不影响其余记录。
+    let mut pair = first.clone();
+    pair.sheets.push(other.sheets[0].clone());
+    let check = |pair: &Workbook| {
+        use sheetcore::reconcile::{ReconcileRequest, plan_reconcile};
+        let request = ReconcileRequest {
+            layouts: [0, 1]
+                .map(|i| sheetcore::sheet_split::detect_layout(&pair.sheets[i], (0, 0)).unwrap()),
+            keys: vec![(0, 1)],
+            columns: vec![(1, 2), (2, 0)],
+            tolerance: 0.0,
+        };
+        plan_reconcile(pair, [0, 1], &request, &|| false).unwrap()
+    };
+    let plan = check(&pair);
+    let report = &plan.reports[0];
     assert_eq!(
         (
             report.value(1, 0).display(),
-            report.value(1, 3).display(),
-            report.value(1, 4).display()
+            report.value(1, 2).display(),
+            report.value(1, 3).display()
         ),
         ("001".into(), "35".into(), "36".into())
     );
-    assert_ne!(report.style_of(1, 3), 0);
+    assert_ne!(report.style_of(1, 1), 0);
     let links = wps_data::directory(&first.sheets);
     assert_eq!(links.hyperlinks[&(1, 0)].location, "'施工''一'!A1");
-    other.sheets[0].set(2, 1, text_cell("001"));
-    assert!(wps_data::reconcile(&first.sheets[0], 0, &other.sheets[0], 1, &mut styles).is_err());
+    pair.sheets[1].set(2, 1, text_cell("001"));
+    let plan = check(&pair);
+    assert_eq!((plan.paired, plan.duplicate, plan.single), (0, [1, 2], [1, 0]));
 }
 
 #[test]

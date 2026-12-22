@@ -503,6 +503,7 @@ pub(crate) fn check_tx_intent_bounds(
         TxIntent::CellBatch(b)
         | TxIntent::CellBatchStripRich(b)
         | TxIntent::CellBatchRich { batch: b, .. } => check_cell_batch(wb, b, label),
+        TxIntent::CellBatches(all) => all.iter().try_for_each(|b| check_cell_batch(wb, b, label)),
         TxIntent::SheetPaste(p) => check_sheet_paste(wb, p, label),
         TxIntent::StructuralWithCells {
             sheet, op, writes, ..
