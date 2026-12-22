@@ -7680,7 +7680,16 @@ mod tests {
         };
 
         run_frame(&mut app);
-        let (arc_ptr_0, font_ptr_r5_0, cap_seen_0) = {
+        // CF 求值有单帧时间预算，机器繁忙时首帧可能只算了一部分。
+        while app.caches.cf_cache.as_ref().is_some_and(|(key, _, _)| key.6 == Some(u32::MAX)) {
+            run_frame(&mut app);
+        }
+        // 新建的 HashSet 会换一套随机哈希种子，用它识别容器是否被复用。
+        // 不比较容量下限：retain 之后的剩余容量随哈希分布而变。
+        let probe = |seen: &std::collections::HashSet<(u32, u32)>| {
+            std::hash::BuildHasher::hash_one(seen.hasher(), (0u32, 0u32))
+        };
+        let (arc_ptr_0, font_ptr_r5_0, cap_seen_0, seen_id_0) = {
             let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
             assert!(map_arc.contains_key(&(0, 0)));
             let f_ptr = map_arc
@@ -7688,13 +7697,13 @@ mod tests {
                 .and_then(|ov| ov.font.as_ref())
                 .map(|a| Arc::as_ptr(a) as *const u8 as usize)
                 .expect("row 5 CF overlay carries Arc<str> font");
-            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity(), probe(seen))
         };
 
         // Scroll down by 2 rows: cf_key changes, but containers and still-visible overlays are reused in place.
         app.doc.view.scroll.y += 45.0;
         run_frame(&mut app);
-        let (arc_ptr_1, font_ptr_r5_1, cap_seen_1) = {
+        let (arc_ptr_1, font_ptr_r5_1, cap_seen_1, seen_id_1) = {
             let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
             assert!(!map_arc.contains_key(&(0, 0)), "scrolled-out row 0 must be pruned");
             assert!(!seen.contains(&(0, 0)), "scrolled-out row 0 must be pruned from seen set");
@@ -7703,11 +7712,12 @@ mod tests {
                 .and_then(|ov| ov.font.as_ref())
                 .map(|a| Arc::as_ptr(a) as *const u8 as usize)
                 .expect("still-visible row 5 must keep overlay");
-            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity(), probe(seen))
         };
         assert_eq!(arc_ptr_1, arc_ptr_0, "scroll must reuse cf_cache Arc<HashMap> in place");
         assert_eq!(font_ptr_r5_1, font_ptr_r5_0, "still-visible row must keep exact Arc<str> font without re-cloning");
-        assert!(cap_seen_1 >= cap_seen_0 && cap_seen_1 <= cap_seen_0 * 2 + 64, "seen HashSet capacity reused");
+        assert_eq!(seen_id_1, seen_id_0, "scroll must reuse the seen HashSet in place");
+        assert!(cap_seen_1 <= cap_seen_0 * 2 + 64, "seen HashSet must not grow without bound");
     }
 
     #[test]
