@@ -4284,7 +4284,9 @@ impl CellShiftHost {
         Ok((first_ts, seq))
     }
 
-    /// Guest-originated `PivotSyncRequest` validation & commit path on host.
+    /// Guest-originated `PivotSyncRequest` validation & commit path on host. An edit that lands
+    /// during the check only makes it stale, so check again against the current workbook. Real
+    /// conflicts still fail there.
     pub(super) fn validate_and_commit_pivot_sync(
         &self,
         site: u32,
@@ -4293,6 +4295,23 @@ impl CellShiftHost {
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         conn: Option<u64>,
     ) -> Result<(), String> {
+        for _ in 0..3 {
+            if self.try_commit_pivot_sync(site, id, revision, patch.clone(), conn)? {
+                return Ok(());
+            }
+        }
+        Err("核对期间工作簿已有新编辑，已自动同步最新状态".into())
+    }
+
+    /// Returns `Ok(false)` when another edit landed between the check and the commit.
+    fn try_commit_pivot_sync(
+        &self,
+        site: u32,
+        id: u64,
+        revision: usize,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        conn: Option<u64>,
+    ) -> Result<bool, String> {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
@@ -4379,7 +4398,7 @@ impl CellShiftHost {
         self.check_pivot_sync_locks(site, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
-            return Err("核对期间工作簿已有新编辑，已自动同步最新状态".into());
+            return Ok(false);
         }
         let op_count = canonical.cell_op_count();
         let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
@@ -4418,7 +4437,7 @@ impl CellShiftHost {
         } else {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Synchronize host shadow cell/style state after applying an oversize `recompute_targets` pivot patch.
