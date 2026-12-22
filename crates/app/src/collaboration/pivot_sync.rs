@@ -33,6 +33,25 @@ impl SheetApp {
                 .is_some_and(|p| p.local_doc_gen == Some(self.doc_gen))
     }
 
+    /// Whether the room already has every layout edit of the sheet. Take this before a pivot
+    /// edit changes column widths: afterwards its own change looks like an unsynced one.
+    pub(crate) fn sheet_layout_is_shared(&self, si: usize) -> bool {
+        self.wb
+            .sheets
+            .get(si)
+            .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh))
+    }
+
+    /// [`crate::collab_session::mark_sent_pivot_widths`] for an edit with a single target sheet.
+    pub(crate) fn mark_sent_pivot_widths(&mut self, layout_was_shared: bool) {
+        crate::collab_session::mark_sent_pivot_widths(
+            self.doc_uid,
+            &self.wb,
+            &mut self.doc.collab,
+            |_| layout_was_shared,
+        );
+    }
+
     /// Capture current workbook sheet names before a pivot mutation (or reconstruct
     /// pre-mutation sheet names from a `PivotSyncPatch` and post-mutation `wb`).
     pub(crate) fn pre_pivot_sheet_names(
@@ -674,9 +693,8 @@ impl SheetApp {
             .is_some_and(|n| !n.hosting && n.site == site);
 
         let mark_patch_sheets_synced = |app: &mut SheetApp, p: &sheetcore::pivot_sync::PivotSyncPatch| {
-            let mut layout_sheets = std::collections::BTreeSet::new();
             for ins in &p.inserted_sheets {
-                layout_sheets.insert(ins.index);
+                app.mark_sheet_layout_synced(ins.index, true);
                 if let Some(sh) = app.wb.sheets.get(ins.index) {
                     if sh.filter_dirty || sh.tables_dirty {
                         app.doc.collab.synced_tables.insert(
@@ -685,12 +703,6 @@ impl SheetApp {
                         );
                     }
                 }
-            }
-            for &(si, _, _) in &p.col_widths {
-                layout_sheets.insert(si);
-            }
-            for si in layout_sheets {
-                app.mark_sheet_layout_synced(si, true);
             }
         };
 
@@ -762,6 +774,10 @@ impl SheetApp {
 
         // Apply `patch` to `self.wb` (remote peer, host applying guest commit, or guest applying outbox replay).
         let shared_cells_only = self.only_shared_cell_edits();
+        let unshared_layouts: Vec<u64> = (0..self.wb.sheets.len())
+            .filter(|&si| !self.sheet_layout_is_shared(si))
+            .map(|si| self.wb.sheets[si].identity)
+            .collect();
         let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
         let apply_res = match patch.apply_to_workbook(&mut self.wb) {
             Ok(res) => res,
@@ -859,6 +875,12 @@ impl SheetApp {
             (sheetcore::tx::RecalcScope::None, false)
         };
         self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+        let resized: std::collections::BTreeSet<usize> =
+            patch.col_widths.iter().map(|&(si, _, _)| si).collect();
+        for si in resized {
+            let id = self.wb.sheets.get(si).map(|sh| sh.identity);
+            self.mark_sheet_layout_synced(si, id.is_some_and(|id| !unshared_layouts.contains(&id)));
+        }
         mark_patch_sheets_synced(self, &patch);
         if shared_cells_only {
             self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));

@@ -2162,3 +2162,85 @@ fn pivot_collab_guest_move_without_widths_is_covered_by_room_saves() {
     guest.leave_session();
     host.leave_session();
 }
+
+/// The state a row resize leaves on a guest when its message could not be sent: the edit counts
+/// as shared, and only the layout mark tells that the room never received it.
+fn unsent_row_height(guest: &mut SheetApp, row: u32) {
+    let shared = guest.only_shared_or_pending_pivot_edits();
+    let sheet = guest.wb.sheet_mut(0);
+    sheet.rows.set(row, 55.0);
+    sheet.layout_dirty = true;
+    guest.wb.dirty = true;
+    guest.doc_gen = guest.doc_gen.wrapping_add(1);
+    if shared {
+        guest.doc.collab.shared_cell_generation = Some((guest.doc_uid, guest.doc_gen));
+    }
+    assert!(!guest.host_receipt_covers_workbook());
+}
+
+/// A pivot edit which changes column widths, by anyone in the room, syncs those widths only.
+/// It must not make a guest's unsent row height count as saved.
+#[test]
+fn pivot_collab_width_changes_do_not_hide_an_unsent_layout_edit() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-width-mask");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for (case, by_guest) in [("guest", true), ("host", false)] {
+        let path = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        unsent_row_height(&mut guest, 20);
+
+        let width_before = guest.wb.sheet(0).cols.size(4);
+        let actor = if by_guest { &mut guest } else { &mut host };
+        let (_, name) = create_preset_pivot(actor, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        assert_ne!(guest.wb.sheet(0).cols.size(4), width_before, "{case}: must widen a column");
+        assert!(!guest.host_receipt_covers_workbook(), "{case}: creation hid the unsent edit");
+
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(false), "{case}: undo refused: {}", actor.status);
+        settle_pivots(&mut host, &mut guest, &[]);
+        assert_eq!(guest.wb.sheet(0).cols.size(4), width_before);
+        assert!(!guest.host_receipt_covers_workbook(), "{case}: undo hid the unsent edit");
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+/// Edits made while the host has not yet confirmed a width-changing pivot edit keep their own
+/// layout state: what was sent counts as synced, what was not does not.
+#[test]
+fn pivot_collab_layout_edits_during_a_pending_width_change_keep_their_own_state() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-width-pending");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+
+    let (pid, name) = create_preset_pivot(&mut guest, false, "E1");
+    assert!(!guest.doc.collab.shift_intro.pending_pivot_sync.is_empty());
+    // A second width change on top of the unconfirmed one.
+    guest.wb.pivots[0].spec.values[0].label = Some("一个明显更宽的销售金额合计标题".into());
+    assert!(guest.recompute_pivot_by_id_checked(pid, "修改标题", true));
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, true);
+
+    assert!(guest.apply_undo(false), "undo refused: {}", guest.status);
+    guest.apply_row_heights_undoable(vec![(20, 48.0)], "调整行高".into());
+    assert!(!guest.doc.collab.shift_intro.pending_pivot_sync.is_empty());
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    assert_eq!(host.wb.sheet(0).rows.size(20), 48.0);
+    assert!(guest.sheet_layout_is_synced(guest.wb.sheet(0)), "the room has the row height");
+
+    guest.wb.pivots[0].spec.values[0].label = Some("另一个明显更宽更宽的销售金额合计标题文字".into());
+    assert!(guest.recompute_pivot_by_id_checked(pid, "修改标题", true));
+    assert!(!guest.doc.collab.shift_intro.pending_pivot_sync.is_empty());
+    unsent_row_height(&mut guest, 21);
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    assert!(
+        !guest.sheet_layout_is_synced(guest.wb.sheet(0)),
+        "confirming the width change hid an edit made after it"
+    );
+    guest.leave_session();
+    host.leave_session();
+}

@@ -330,6 +330,35 @@ pub(crate) fn doc_only_shared_or_pending_outbox_edits(
             }))
 }
 
+/// Record the layouts a guest's pivot edit shares with the room. Call it right after the edit was
+/// broadcast, with the layout state its sheets (by identity) had before the edit: the patch carries
+/// the pivot's own column widths, so an earlier unsent layout edit stays unsynced. Doing this only
+/// once the host confirms would also claim layout edits made in between.
+pub(crate) fn mark_sent_pivot_widths(
+    doc_uid: u64,
+    wb: &Workbook,
+    collab: &mut DocCollabState,
+    layout_was_shared: impl Fn(u64) -> bool,
+) {
+    if collab.room_lost {
+        return;
+    }
+    let Some(sent) = collab.shift_intro.pending_pivot_sync.back().filter(|p| p.already_local)
+    else {
+        return;
+    };
+    let sheets: std::collections::BTreeSet<usize> =
+        sent.patch.col_widths.iter().map(|&(si, _, _)| si).collect();
+    for sh in sheets.into_iter().filter_map(|si| wb.sheets.get(si)) {
+        let key = (doc_uid, sh.identity);
+        if layout_was_shared(sh.identity) {
+            collab.synced_layout_revs.insert(key, sheet_layout_revs(sh));
+        } else {
+            collab.synced_layout_revs.remove(&key);
+        }
+    }
+}
+
 /// Certify a broadcast-backed delegated guest edit at `(doc_uid, doc_gen)`:
 /// - If `collab.outbox` already drained cleanly to the live transport, require the cell ACK (when
 ///   cell ops were signed) and advance `shared_cell_generation` immediately.

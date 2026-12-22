@@ -6165,6 +6165,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             )
         };
         host.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+        let ctx = host.ctx_mut();
+        crate::collab_session::mark_sent_pivot_widths(ctx.doc_uid, ctx.wb, ctx.collab, |id| {
+            layout_ok_before_by_sheet
+                .iter()
+                .find(|&&(sheet, _)| sheet == id)
+                .is_none_or(|&(_, ok)| ok)
+        });
     } else {
         let peer_clock_before = host
             .ctx_mut()
