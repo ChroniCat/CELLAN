@@ -1149,10 +1149,23 @@ fn read_bounded_http_line(
     Ok(Some(line))
 }
 
+struct HttpResponseHead {
+    code: u16,
+    content_len: Option<u64>,
+    /// `Content-Range: bytes <start>-<end>/<total>` 的起点与总长。
+    range: Option<(u64, u64)>,
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, _) = span.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
 fn read_http_response_head(
     reader: &mut BufReader<TcpStream>,
     deadline: std::time::Instant,
-) -> Result<(u16, Option<u64>), String> {
+) -> Result<HttpResponseHead, String> {
     let Some(status_line) = read_bounded_http_line(reader, MAX_HTTP_LINE_BYTES, deadline)? else {
         return Err("更新服务提前关闭了连接".into());
     };
@@ -1163,6 +1176,7 @@ fn read_http_response_head(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
     let mut content_len: Option<u64> = None;
+    let mut range = None;
     let mut header_bytes = 0usize;
     loop {
         let Some(line) = read_bounded_http_line(reader, MAX_HTTP_LINE_BYTES, deadline)? else {
@@ -1178,10 +1192,12 @@ fn read_http_response_head(
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_len = val.trim().parse::<u64>().ok();
+            } else if name.trim().eq_ignore_ascii_case("content-range") {
+                range = parse_content_range(val);
             }
         }
     }
-    Ok((code, content_len))
+    Ok(HttpResponseHead { code, content_len, range })
 }
 
 fn check_http_with_pubkey(
@@ -1204,7 +1220,7 @@ fn check_http_with_pubkey(
 
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut reader = BufReader::new(stream);
-    let (code, content_len) = read_http_response_head(&mut reader, deadline)?;
+    let HttpResponseHead { code, content_len, .. } = read_http_response_head(&mut reader, deadline)?;
     if code != 200 {
         return Err(match code {
             404 => "更新服务暂未发布安装包，请联系管理员检查更新源".into(),
@@ -1488,6 +1504,49 @@ pub fn download_and_verify(
     Ok(verified_path)
 }
 
+/// 单次连接里多久收不到任何数据就算断开。
+const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+/// 整个传输的宽松上限，只用来兜底极慢的连接；正常下载靠 [`DOWNLOAD_STALL`] 判断是否卡住。
+const TRANSFER_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// 连续多少次重连都没有新增数据才放弃。
+const DOWNLOAD_MAX_IDLE_RETRIES: u32 = 5;
+/// 旧版更新服务不支持续传，每次都从头发送；最多从头再来这么多次。
+const DOWNLOAD_MAX_RESTARTS: u32 = 3;
+
+enum DownloadError {
+    /// 连接中断或服务繁忙，可重连续传。
+    Retry(String),
+    Fatal(String),
+}
+
+struct DownloadSink<'a> {
+    out: std::fs::File,
+    hash: PrefixSha256,
+    received: u64,
+    total: Option<u64>,
+    restarts: u32,
+    manifest: &'a SignedManifest,
+}
+
+impl DownloadSink<'_> {
+    fn restart(&mut self) -> Result<(), DownloadError> {
+        use std::io::Seek;
+        self.restarts += 1;
+        if self.restarts > DOWNLOAD_MAX_RESTARTS {
+            return Err(DownloadError::Fatal("下载更新包多次中断，请稍后重试".into()));
+        }
+        self.out
+            .set_len(0)
+            .and_then(|_| self.out.rewind())
+            .map_err(|e| DownloadError::Fatal(format!("重置临时安装包失败：{e}")))?;
+        self.hash = PrefixSha256::new(self.manifest.size);
+        self.received = 0;
+        self.total = None;
+        Ok(())
+    }
+}
+
+/// 下载安装包。中途断线时从已收到的位置继续；完整性仍由调用方按签名清单核验。
 fn download_from_http(
     base_url: &str,
     manifest: &SignedManifest,
@@ -1495,67 +1554,136 @@ fn download_from_http(
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<Option<String>, String> {
     let parsed = parse_http_base(base_url)?;
-    let mut stream = connect_http_direct(&parsed, Duration::from_secs(4))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     if !is_safe_exe_filename(&manifest.exe) {
         return Err("非法可执行文件名".into());
     }
-    let req_path = format!("{}/{}", parsed.prefix, manifest.exe);
+    let deadline = std::time::Instant::now() + TRANSFER_LIMIT;
+    let mut stream = connect_http_direct(&parsed, Duration::from_secs(4))?;
+    let mut sink = DownloadSink {
+        out: std::fs::File::create(dest).map_err(|e| format!("创建临时安装包失败：{e}"))?,
+        hash: PrefixSha256::new(manifest.size),
+        received: 0,
+        total: None,
+        restarts: 0,
+        manifest,
+    };
+    let mut best = 0u64;
+    let mut idle = 0u32;
+    loop {
+        let err = match fetch_http_part(stream, &parsed, &mut sink, deadline, on_progress) {
+            Ok(()) => break,
+            Err(DownloadError::Fatal(e)) => return Err(e),
+            Err(DownloadError::Retry(e)) => e,
+        };
+        if sink.received > best {
+            best = sink.received;
+            idle = 0;
+        }
+        // 重连；连不上也计入无进展次数。
+        stream = loop {
+            idle += 1;
+            if idle > DOWNLOAD_MAX_IDLE_RETRIES || std::time::Instant::now() >= deadline {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(500u64 << (idle - 1)));
+            if let Ok(stream) = connect_http_direct(&parsed, Duration::from_secs(4)) {
+                break stream;
+            }
+        };
+    }
+    sink.out
+        .flush()
+        .map_err(|e| format!("刷新临时安装包失败：{e}"))?;
+    let _ = sink.out.sync_all();
+    Ok(sink.hash.finalize_hex())
+}
+
+/// 用一条连接从 `sink.received` 处接着下载，直到收完或连接中断。
+fn fetch_http_part(
+    mut stream: TcpStream,
+    parsed: &ParsedHttpBase,
+    sink: &mut DownloadSink<'_>,
+    deadline: std::time::Instant,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<(), DownloadError> {
+    use DownloadError::{Fatal, Retry};
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(DOWNLOAD_STALL));
+    let range = if sink.received > 0 {
+        format!("Range: bytes={}-\r\n", sink.received)
+    } else {
+        String::new()
+    };
     let req = format!(
-        "GET {req_path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\nConnection: close\r\n\r\n",
-        parsed.host_header
+        "GET {}/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\n{range}Connection: close\r\n\r\n",
+        parsed.prefix, sink.manifest.exe, parsed.host_header
     );
     stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("请求下载更新包失败：{e}"))?;
+        .map_err(|e| Retry(format!("请求下载更新包失败：{e}")))?;
 
     let head_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let total_deadline = std::time::Instant::now() + Duration::from_secs(300);
     let mut reader = BufReader::new(stream);
-    let (code, content_len) = read_http_response_head(&mut reader, head_deadline)?;
-    if code != 200 {
-        return Err("下载更新包失败，更新服务响应异常，请稍后重试或联系管理员".into());
+    let head = read_http_response_head(&mut reader, head_deadline).map_err(Retry)?;
+    let bad_response =
+        || "下载更新包失败，更新服务响应异常，请稍后重试或联系管理员".to_string();
+    let full_len = match head.code {
+        200 => {
+            if sink.received > 0 {
+                sink.restart()?;
+            }
+            head.content_len
+        }
+        206 if sink.received > 0 => match head.range {
+            // 总长变了说明服务器已换成另一个安装包，不能拼接。
+            Some((start, total)) if start == sink.received && sink.total == Some(total) => {
+                Some(total)
+            }
+            _ => return Err(Fatal("更新包在下载期间发生变化，请重新检查更新".into())),
+        },
+        416 => return Err(Fatal("更新包在下载期间发生变化，请重新检查更新".into())),
+        500..=599 => return Err(Retry(bad_response())),
+        _ => return Err(Fatal(bad_response())),
+    };
+    sink.total = full_len;
+    let total = full_len.unwrap_or(sink.manifest.size).max(sink.manifest.size);
+    let max_bytes = MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64;
+    if total > max_bytes {
+        return Err(Fatal("远端更新包大小超出安全上限".into()));
     }
-    let total = content_len.unwrap_or(manifest.size).max(manifest.size);
-    if total > MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64 {
-        return Err("远端更新包大小超出安全上限".into());
-    }
-    let mut out = std::fs::File::create(dest).map_err(|e| format!("创建临时安装包失败：{e}"))?;
     let mut buf = vec![0u8; IO_BUF_BYTES];
-    let mut prefix_hash = PrefixSha256::new(manifest.size);
-    let mut received = 0u64;
-    on_progress(0, total);
-    loop {
-        let Some(remaining) = total_deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Err("下载更新包总耗时超时".into());
-        };
+    on_progress(sink.received.min(total), total);
+    while full_len.is_none_or(|len| sink.received < len) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err("下载更新包总耗时超时".into());
+            return Err(Fatal("下载更新包总耗时超时".into()));
         }
         let _ = reader
             .get_ref()
-            .set_read_timeout(Some(remaining.min(Duration::from_secs(30))));
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("下载中断：{e}"))?;
+            .set_read_timeout(Some(remaining.min(DOWNLOAD_STALL)));
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Retry(format!("下载中断：{e}"))),
+        };
         if n == 0 {
+            if full_len.is_some() {
+                return Err(Retry("下载中断：更新服务提前关闭了连接".into()));
+            }
             break;
         }
-        received += n as u64;
-        if received > MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64 {
-            return Err("下载数据超过大小上限".into());
+        if sink.received + n as u64 > max_bytes {
+            return Err(Fatal("下载数据超过大小上限".into()));
         }
-        prefix_hash.update(&buf[..n]);
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("写入临时安装包失败：{e}"))?;
-        on_progress(received.min(total), total);
+        sink.out
+            .write_all(&buf[..n])
+            .map_err(|e| Fatal(format!("写入临时安装包失败：{e}")))?;
+        sink.hash.update(&buf[..n]);
+        sink.received += n as u64;
+        on_progress(sink.received.min(total), total);
     }
-    out.flush()
-        .map_err(|e| format!("刷新临时安装包失败：{e}"))?;
-    let _ = out.sync_all();
-    Ok(prefix_hash.finalize_hex())
+    Ok(())
 }
 
 fn copy_from_shared_dir(
@@ -1820,7 +1948,7 @@ pub fn wait_for_old_process_and_cleanup(old_pid: Option<u32>) {
 // 只读暴露 `manifest.txt` 与其指向的 `.exe`，零控制台弹窗、每次请求按需读盘无需重启
 // ---------------------------------------------------------------------------
 
-const SERVER_MAX_CONNS: usize = 16;
+const SERVER_MAX_CONNS: usize = 64;
 const SERVER_MAX_CONNS_PER_IP: usize = 4;
 
 struct ConnPermit {
@@ -1967,13 +2095,19 @@ fn resolve_allowed_exe_cached(
     allowed
 }
 
+/// 只支持续传用的 `bytes=<起点>-`；其他写法按规范忽略，返回整个文件。
+fn parse_range_start(value: &str) -> Option<u64> {
+    value.trim().strip_prefix("bytes=")?.strip_suffix('-')?.trim().parse().ok()
+}
+
 fn handle_update_http_conn(
     mut stream: TcpStream,
     dir: &Path,
     cache: &std::sync::Mutex<ServerManifestCache>,
 ) -> std::io::Result<()> {
     let head_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let transfer_deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // 卡住的连接由下面 30 秒的写超时清走；总时限只兜底，不能按安装包大小和人数去猜。
+    let transfer_deadline = std::time::Instant::now() + TRANSFER_LIMIT;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -1983,6 +2117,7 @@ fn handle_update_http_conn(
     };
     // 消费剩余请求头（受总字节数、单行上限与总截止时间三重约束）
     let mut hdr_bytes = 0usize;
+    let mut range_start = None;
     loop {
         let Ok(Some(line)) = read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, head_deadline)
         else {
@@ -1994,6 +2129,11 @@ fn handle_update_http_conn(
         hdr_bytes += line.len();
         if hdr_bytes > 16 * 1024 {
             return Ok(());
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("range")
+        {
+            range_start = parse_range_start(val);
         }
     }
 
@@ -2007,7 +2147,8 @@ fn handle_update_http_conn(
     }
 
     if path_only == "/healthz" {
-        let body = b"CELLAN-UPDATE-OK\n";
+        // `resume` 供 publish.ps1 判断正在运行的服务是否已支持续传。
+        let body = b"CELLAN-UPDATE-OK resume\n";
         return write_http_bytes(&mut stream, 200, "OK", "text/plain; charset=utf-8", body, method == "HEAD");
     }
 
@@ -2042,9 +2183,24 @@ fn handle_update_http_conn(
         return write_simple_http(&mut stream, 404, "Not Found", b"exe missing");
     };
     let len = f.metadata()?.len();
+    let start = range_start.unwrap_or(0);
+    if range_start.is_some() && start >= len {
+        let header = format!(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes())?;
+        return stream.flush();
+    }
+    let status = if range_start.is_some() {
+        format!("206 Partial Content\r\nContent-Range: bytes {start}-{}/{len}", len - 1)
+    } else {
+        "200 OK".to_string()
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        len - start
     );
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start))?;
     stream.write_all(header.as_bytes())?;
     if method != "HEAD" {
         let mut buf = vec![0u8; IO_BUF_BYTES];
@@ -2216,6 +2372,109 @@ mod tests {
             "user_name=王五\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 读掉请求头，返回其中的 `Range` 值。
+    #[cfg(windows)]
+    fn read_test_request(stream: &TcpStream) -> Option<String> {
+        let mut range = None;
+        for line in BufReader::new(stream).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Range: ") {
+                range = Some(v.to_string());
+            }
+        }
+        range
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_update_download_resumes_where_it_stopped() {
+        let env = crate::test_env::TestEnv::new("update-resume");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+        let payload: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
+        let (manifest, full) = make_test_signed_release(&kp, "99.1", &payload, "续传");
+        let serve_dir = env.path("publish-server");
+        std::fs::create_dir_all(&serve_dir).unwrap();
+        std::fs::write(serve_dir.join("manifest.txt"), manifest.to_manifest_text()).unwrap();
+        std::fs::write(serve_dir.join("CELLAN.exe"), &full).unwrap();
+
+        // 第一条连接只发一半就断开，之后交给真正的更新服务续传。
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let half = full.len() / 2;
+        let bytes = full.clone();
+        let ranges = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_range = read_test_request(&first);
+            write!(first, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+            first.write_all(&bytes[..half]).unwrap();
+            drop(first);
+            let (second, _) = listener.accept().unwrap();
+            let mut peek = [0u8; 1024];
+            std::thread::sleep(Duration::from_millis(100));
+            let n = second.peek(&mut peek).unwrap();
+            let second_head = String::from_utf8_lossy(&peek[..n]).into_owned();
+            let cache = std::sync::Mutex::new(ServerManifestCache::default());
+            handle_update_http_conn(second, &serve_dir, &cache).unwrap();
+            (first_range, second_head)
+        });
+        let avail = AvailableUpdate {
+            manifest,
+            source: UpdateSource::Http { base_url },
+        };
+        let mut seen = Vec::new();
+        let path = download_and_verify(&avail, |done, _| seen.push(done)).expect("断线后应续传成功");
+        let (first_range, second_head) = ranges.join().unwrap();
+        assert_eq!(first_range, None);
+        assert!(second_head.contains(&format!("Range: bytes={half}-")), "{second_head}");
+        assert_eq!(std::fs::read(path).unwrap(), full);
+        assert!(seen.is_sorted(), "续传时进度不应回退");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_download_restarts_cleanly_on_servers_without_resume() {
+        let env = crate::test_env::TestEnv::new("update-legacy-server");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let (manifest, full) = make_test_signed_release(&kp, "99.1", &payload, "旧服务");
+        // `complete_on`：第几条连接才发完整文件；旧服务始终忽略 Range、返回 200。
+        let run = |complete_on: usize| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let bytes = full.clone();
+            let served = Arc::new(AtomicUsize::new(0));
+            let served_bg = served.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let nth = served_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = read_test_request(&stream);
+                    let end = if nth >= complete_on { bytes.len() } else { bytes.len() / 2 };
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                    let _ = stream.write_all(&bytes[..end]);
+                }
+            });
+            let avail = AvailableUpdate {
+                manifest: manifest.clone(),
+                source: UpdateSource::Http { base_url },
+            };
+            let result = download_and_verify(&avail, |_, _| {});
+            (result, served.load(Ordering::SeqCst))
+        };
+        let (ok, served) = run(2);
+        assert_eq!(std::fs::read(ok.expect("从头重下应成功")).unwrap(), full);
+        assert_eq!(served, 2);
+        let (failed, served) = run(usize::MAX);
+        assert!(failed.is_err());
+        // 首次 + 允许的重下次数；最后一条连接只读到响应头就放弃。
+        assert_eq!(served as u32, DOWNLOAD_MAX_RESTARTS + 2, "不能无限从头重下");
     }
 
     #[cfg(windows)]

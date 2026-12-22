@@ -1,0 +1,7 @@
+# UI-thread hang guards: dead shares, compare loading, firewall prompt, resumable updates.
+app-bin hang_guard_tests::stopping_heartbeats_stuck_on_a_dead_share_is_bounded_and_leaves_no_card
+app-bin hang_guard_tests::ui_lock_flush_waits_once_for_a_stalled_share_and_recovers
+app-bin hang_guard_tests::compare_file_loads_in_background_and_last_choice_wins
+app-bin hang_guard_tests::firewall_authorization_does_not_block_and_clears_only_its_document
+app-bin update::tests::interrupted_update_download_resumes_where_it_stopped
+app-bin update::tests::update_download_restarts_cleanly_on_servers_without_resume

@@ -191,6 +191,8 @@ mod flash_result_tests;
 #[cfg(test)]
 mod audit_fix_tests;
 #[cfg(test)]
+mod hang_guard_tests;
+#[cfg(test)]
 mod arch_guard_tests;
 #[cfg(test)]
 mod test_env;
@@ -2736,6 +2738,7 @@ impl SheetApp {
                 update_done: false,
                 update_ui: UpdateUiState::default(),
                 update_ready_restart: false,
+                firewall_job: None,
                 session_monitor: None,
                 audit_keypair: None,
                 revision_writer: RevisionLogWriter::default(),
@@ -4179,6 +4182,7 @@ impl SheetApp {
 
     /// 轮询已移出主线程的异步交互作业（打印、打印机枚举、单变量求解、大透视表、大剪贴板解析）。
     pub(crate) fn poll_async_ui_jobs(&mut self) {
+        self.poll_firewall_job();
         if let Some(rx) = &self.app.bg_print_rx {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
@@ -14340,8 +14344,8 @@ impl SheetApp {
     fn open_compare(&mut self) {
         small_dialogs::workspace_info::open_compare(
             &mut self.doc.compare,
-            &mut self.caches,
             &mut self.status,
+            self.caches.ui_ctx.clone(),
         );
     }
 
@@ -15432,7 +15436,9 @@ fn report_office_editor(
 
 /// 独立宿主后台心跳线程：与活动标签页渲染解耦，即使切到其他标签页（`TabSlot::Parked`）、
 /// 窗口最小化或弹出系统阻塞对话框，仍每 5 秒续期 `.lock`/`.elect` 并执行双宿主脑裂裁决；
-/// `stop()` 会先同步唤醒并回收后台线程，杜绝退出/关闭/降级后“复活”已删除的 `.lock`。
+/// `stop()` 会先同步唤醒并回收后台线程，杜绝退出/关闭/降级后“复活”已删除的 `.lock`；
+/// 共享盘断线时线程可能卡在系统文件调用里，此时最多等 [`HostHeartbeat::STOP_WAIT`] 就放手，
+/// 线程恢复后会自行撤掉本会话刚写下的卡片再退出。
 pub(crate) struct HostHeartbeat {
     pub(crate) path: PathBuf,
     pub(crate) session_id: String,
@@ -15440,10 +15446,15 @@ pub(crate) struct HostHeartbeat {
     #[allow(dead_code)]
     beat_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// 线程退出时断开，用来限时等待回收。
+    exited: std::sync::mpsc::Receiver<()>,
+    stop_deadline: Option<std::time::Instant>,
 }
 
 impl HostHeartbeat {
     pub(crate) const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    /// `stop()` 在界面线程上最多等待的时间。
+    pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
@@ -15511,7 +15522,10 @@ impl HostHeartbeat {
                     .as_ref()
                     .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
         };
+        let (exit_tx, exited) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
+            // 最先声明、最后析构：写入占用等都释放完才算退出。
+            let _exit_signal = exit_tx;
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
@@ -15669,6 +15683,8 @@ impl HostHeartbeat {
             shared,
             beat_count,
             handle: Some(handle),
+            exited,
+            stop_deadline: None,
         }
     }
 
@@ -15710,16 +15726,30 @@ impl HostHeartbeat {
         }
     }
 
+    /// 只发停止信号、不等待。关窗时先通知全部心跳，再逐个 `stop()`，等待时间就不会按标签数累加。
+    pub(crate) fn request_stop(&mut self) {
+        if self.stop_deadline.is_some() {
+            return;
+        }
+        self.stop_deadline = Some(std::time::Instant::now() + Self::STOP_WAIT);
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.stopped = true;
+        cvar.notify_all();
+    }
+
     pub(crate) fn stop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.stopped = true;
-            cvar.notify_all();
+        self.request_stop();
+        let Some(handle) = self.handle.take() else { return };
+        let wait = self
+            .stop_deadline
+            .map(|end| end.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default();
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = self.exited.recv_timeout(wait) {
+            eprintln!("[net] 共享盘无响应，不再等待心跳线程退出");
+            return;
         }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = handle.join();
     }
 }
 
@@ -16149,6 +16179,16 @@ impl Drop for SheetApp {
         if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }
+        if let Some(hb) = self.doc.collab.host_heartbeat.as_mut() {
+            hb.request_stop();
+        }
+        for tab in &mut self.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab
+                && let Some(hb) = doc.state.collab.host_heartbeat.as_mut()
+            {
+                hb.request_stop();
+            }
+        }
         // 统一走五类主动退出状态机（CloseWindow）：先排空 CollabOutbox -> Net -> 访客 ACK，
         // 仅撤掉归属自身的占用卡与选主卡，绝不误删其他宿主的活跃卡片。
         let _ = self.exit_collab_session(collab_outbox::SessionExitReason::CloseWindow);
@@ -16166,7 +16206,7 @@ impl Drop for SheetApp {
         }
         // Drain any queued async session_lock withdrawals/writes before process teardown
         // so closed tabs never leave stale `.lock`/`.elect` files behind.
-        session_lock::flush_io_queue_timeout(std::time::Duration::from_secs(2));
+        session_lock::flush_io_queue_bounded();
     }
 }
 
@@ -16797,6 +16837,11 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_chart_inline_title_modal(ctx);
         self.draw_chart_template_save_modal(ctx);
         self.draw_chart_popover(ctx);
+        small_dialogs::workspace_info::poll_compare_load(
+            &mut self.doc.compare,
+            &mut self.caches,
+            &mut self.status,
+        );
         self.show_compare_window(ctx);
         self.show_workbook_windows(ctx);
         self.macro_window(ctx);

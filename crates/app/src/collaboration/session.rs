@@ -448,7 +448,7 @@ fn flush_and_shutdown_session_net(
         if let Some((path, sess)) = withdraw_target {
             session_lock::enqueue_withdraw_host_session(path, sess);
             if !async_lock_io {
-                session_lock::flush_io_queue();
+                session_lock::flush_io_queue_bounded();
             }
         }
         net.shutdown();
@@ -481,6 +481,27 @@ fn flush_and_shutdown_session_net(
             elapsed: started.elapsed(),
         },
     )
+}
+
+/// 弹出管理员授权并添加入站规则，阻塞到用户处理完为止；只能在后台线程调用。
+fn add_firewall_rule() -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        let rule = "advfirewall firewall add rule name=\"CELLAN 协作\" dir=in action=allow protocol=TCP localport=7878-7898";
+        hidden_console_cmd("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Start-Process netsh -ArgumentList '{rule}' -Verb RunAs -WindowStyle Hidden -Wait"
+                ),
+            ])
+            .status()
+            .map(|s| s.success())
+    }
+    #[cfg(not(windows))]
+    Err(std::io::Error::other("仅 Windows"))
 }
 
 impl SheetApp {
@@ -932,7 +953,7 @@ impl SheetApp {
             if !my_session.is_empty() {
                 session_lock::enqueue_withdraw_host_session(p.to_path_buf(), my_session);
                 if doc.state.collab.host_start_wake_ctx.is_none() {
-                    session_lock::flush_io_queue();
+                    session_lock::flush_io_queue_bounded();
                 }
             }
         }
@@ -1219,7 +1240,7 @@ impl SheetApp {
         {
             session_lock::enqueue_withdraw_host_session(p, my_session);
             if self.async_host_start_wake_ctx().is_none() {
-                session_lock::flush_io_queue();
+                session_lock::flush_io_queue_bounded();
             }
         }
         self.doc.collab.outbox.clear();
@@ -1860,34 +1881,58 @@ impl SheetApp {
 
     /// 放行协作端口：弹 UAC 让用户确认，成功后同事才连得进来。
     /// 只在用户点按钮时执行，不改任何安全设置里的其它项。
+    /// 授权窗口可能停留很久，因此在后台等待，结果由 [`Self::poll_firewall_job`] 接收。
     pub(crate) fn open_firewall_port(&mut self) {
-        let port = self.active_net_port();
-        let rule = format!(
-            "advfirewall firewall add rule name=\"CELLAN 协作\" dir=in action=allow protocol=TCP localport=7878-7898"
-        );
-        #[cfg(windows)]
-        let res = hidden_console_cmd("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Start-Process netsh -ArgumentList '{rule}' -Verb RunAs -WindowStyle Hidden -Wait"
-                ),
-            ])
-            .status();
-        #[cfg(not(windows))]
-        let res: std::io::Result<std::process::ExitStatus> =
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "仅 Windows"));
-        if res.as_ref().is_ok_and(|s| s.success()) {
-            self.doc.collab.fw_blocked_peer = None;
-            if let Some(p) = self.wb.path.clone() {
+        if self.app.firewall_job.is_some() {
+            self.status = "正在等待管理员授权，请在弹出的 Windows 窗口中确认".into();
+            return;
+        }
+        let (tx, result) = std::sync::mpsc::channel();
+        let wake = self.caches.ui_ctx.clone();
+        crate::bg_gate::spawn_named("cellan-firewall", move || {
+            let _ = tx.send(add_firewall_rule());
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        });
+        self.app.firewall_job = Some(crate::app_state::FirewallJob {
+            doc_uid: self.doc_uid,
+            path: self.wb.path.clone(),
+            port: self.active_net_port(),
+            result,
+        });
+        self.status = "正在请求管理员授权放行协作端口，请在弹出的 Windows 窗口中确认".into();
+    }
+
+    pub(crate) fn poll_firewall_job(&mut self) {
+        let Some(job) = self.app.firewall_job.as_ref() else { return };
+        let res = match job.result.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("后台任务异常退出"))
+            }
+        };
+        let Some(job) = self.app.firewall_job.take() else { return };
+        if matches!(res, Ok(true)) {
+            // 等待授权期间可能已切换标签，提示只从发起放行的文档上撤下。
+            if self.doc_uid == job.doc_uid {
+                self.doc.collab.fw_blocked_peer = None;
+            }
+            for tab in &mut self.workspace.tabs {
+                if let TabSlot::Parked(doc) = tab
+                    && doc.core.doc_uid == job.doc_uid
+                {
+                    doc.state.collab.fw_blocked_peer = None;
+                }
+            }
+            if let Some(p) = job.path {
                 session_lock::enqueue_clear_join_blocked_hint(p);
             }
         }
         self.status = match res {
-            Ok(s) if s.success() => format!("已为协作端口段 7878-7898（当前 {port}）添加防火墙入站规则"),
-            Ok(_) => "未添加防火墙规则（可能已取消管理员授权）".into(),
+            Ok(true) => format!("已为协作端口段 7878-7898（当前 {}）添加防火墙入站规则", job.port),
+            Ok(false) => "未添加防火墙规则（可能已取消管理员授权）".into(),
             Err(e) => format!("打开防火墙设置失败：{e}"),
         };
         eprintln!("[net] {}", self.status);
@@ -2138,7 +2183,7 @@ impl SheetApp {
                             true,
                         );
                         if wake_ctx.is_none() {
-                            session_lock::flush_io_queue();
+                            session_lock::flush_io_queue_bounded();
                         }
                     } else {
                         session_lock::invalidate_read_cache(&p);

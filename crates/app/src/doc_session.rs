@@ -1010,10 +1010,18 @@ pub(crate) struct DocAnalysisState {
     pub(crate) range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
 }
 
-/// 单文档并排比较状态（3 字段）。
+/// 后台读取中的并排比较文件。
+pub(crate) struct CompareLoad {
+    pub(crate) path: PathBuf,
+    pub(crate) result: std::sync::mpsc::Receiver<Result<Box<sheetcore::model::Workbook>, String>>,
+}
+
+/// 单文档并排比较状态（4 字段）。
 pub(crate) struct DocCompareState {
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
     pub(crate) compare: Option<(Box<sheetcore::model::Workbook>, usize, Vec2)>,
+    /// 正在后台读取的比较文件；重新选择文件时直接替换，旧结果随通道丢弃
+    pub(crate) loading: Option<CompareLoad>,
     /// 同步滚动
     pub(crate) compare_sync: bool,
     /// 用独立窗口显示比较文件（否则同窗左右分栏）
@@ -1024,6 +1032,7 @@ impl DocCompareState {
     pub(crate) fn new_blank() -> Self {
         Self {
             compare: None,
+            loading: None,
             compare_sync: true,
             compare_window: false,
         }

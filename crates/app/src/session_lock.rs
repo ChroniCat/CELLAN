@@ -3313,8 +3313,39 @@ pub(crate) fn enqueue_clear_join_blocked_hint(file: PathBuf) {
     dispatch_lock_io(LockIoOp::ClearJoinBlockedHint { file });
 }
 
+/// Longest a UI-thread caller waits for queued lock-file I/O.
+const UI_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// UI-thread variant of [`flush_io_queue_timeout`]. A disconnected share can block the worker
+/// inside a system call for minutes. After one timed-out wait, later calls return `false` at once
+/// until the worker moves again, so closing several tabs or the window does not add up the waits.
+pub(crate) fn flush_io_queue_bounded() -> bool {
+    static STALLED: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+        std::sync::Mutex::new(None);
+    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
+        return true;
+    };
+    let mut stalled = STALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pending) = stalled.as_ref()
+        && matches!(pending.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+    {
+        return false;
+    }
+    *stalled = None;
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if tx.send(LockIoOp::Flush(ack_tx)).is_err() {
+        return true;
+    }
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(UI_FLUSH_WAIT) {
+        *stalled = Some(ack_rx);
+        return false;
+    }
+    true
+}
+
 /// Wait until all previously enqueued `session_lock` background I/O operations have finished.
-/// No-op if the worker was never started.
+/// Unbounded, so tests only: production code must use a bounded variant.
+#[cfg(test)]
 pub(crate) fn flush_io_queue() {
     let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
         return;
