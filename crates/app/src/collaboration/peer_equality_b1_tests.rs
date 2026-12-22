@@ -787,7 +787,7 @@ fn guest_after_failed_takeover(
                 "stranger".into(), crate::session_lock::now_ms(),
             ).unwrap())
         } else {
-            std::thread::spawn(move || drop(listener.accept()));
+            std::thread::spawn(move || listener.accept().is_ok());
             None
         };
         let card = crate::session_lock::read(path).unwrap();
@@ -890,7 +890,7 @@ fn b1_takeover_failed_first_join_keeps_independent_edits_offline() {
         &path, &listener.local_addr().unwrap().to_string(), "Stale", "stale-room",
         crate::session_lock::now_ms(),
     ).unwrap();
-    std::thread::spawn(move || drop(listener.accept()));
+    std::thread::spawn(move || listener.accept().is_ok());
     let mut guest = make_app(sheetcore::xlsx::load(&path).unwrap(), "Guest");
     guest.doc.collab.room_password = "b1pw".into();
     guest.join_lock(&crate::session_lock::read(&path).unwrap());
