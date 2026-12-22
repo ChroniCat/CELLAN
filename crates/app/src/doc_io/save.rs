@@ -1552,6 +1552,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
                     let biff8_receipt = c.tasks.last_biff8_save_receipt.take();
                     let ooxml_charts = c.tasks.last_ooxml_chart_save_receipt.take();
+                    if let Some((before, after)) = c.tasks.last_save_pivots_rebase.take() {
+                        c.doc.collab.shift_intro.rebase_pivots_after_save(before, after);
+                    }
                     if c.wb.path.as_deref() == Some(path.as_path()) {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
@@ -1768,6 +1771,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // 已经修好的旧缺口挡住保存。
                         let biff8_receipt = doc.core.tasks.last_biff8_save_receipt.take();
                         let ooxml_charts = doc.core.tasks.last_ooxml_chart_save_receipt.take();
+                        if let Some((before, after)) =
+                            doc.core.tasks.last_save_pivots_rebase.take()
+                        {
+                            doc.state.collab.shift_intro.rebase_pivots_after_save(before, after);
+                        }
                         if doc.core.wb.path.as_deref() == Some(path.as_path()) {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()

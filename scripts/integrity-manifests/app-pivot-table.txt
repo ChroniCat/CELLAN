@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-pivot-table.txt (32 required regressions)
+# Domain data-integrity manifest: app-pivot-table.txt (38 required regressions)
 app-bin pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report
 app-bin pivot_ui::refresh_tests::parked_refresh_remote_model_supersedes_local_output_without_losing_save
 app-bin pivot_ui::refresh_tests::parked_refresh_resumes_save_deferred_by_formulas
@@ -31,3 +31,9 @@ app-bin pivot_ui::tests::f48_visible_auto_refresh_respects_200ms_debounce_and_so
 app-bin pivot_ui::tests::f48_background_pivot_refresh_prepares_writeback_and_deltas_off_ui_with_undo_parity
 app-bin pivot_ui::slicer_ui::tests::f54_distinct_items_cache_overwrites_in_place_shares_summary_arc_and_enforces_byte_cap
 app-bin pivot_ui::slicer_ui::tests::f54_high_cardinality_slicer_scans_in_background_showing_loading_then_stale_with_no_fake_buttons
+app-bin pivot_collab_sync_tests::pivot_collab_host_created_pivot_undo_redo_survives_saves
+app-bin pivot_collab_sync_tests::pivot_collab_guest_created_pivot_undo_redo_survives_delegated_saves
+app-bin pivot_collab_sync_tests::pivot_collab_new_sheet_pivot_undo_redo_survives_saves
+app-bin pivot_collab_sync_tests::pivot_collab_host_deleted_disk_pivot_undo_redo_survives_saves
+app-bin pivot_collab_sync_tests::pivot_collab_guest_deleted_disk_pivot_undo_redo_survives_delegated_saves
+app-bin pivot_collab_sync_tests::pivot_collab_undo_after_save_still_refuses_a_peer_change

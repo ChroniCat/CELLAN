@@ -452,7 +452,7 @@ impl SheetApp {
         }
         if let Some(expected_digest) = patch.base_pivots_digest {
             let actual = sheetcore::pivot_sync::pivots_digest(&self.wb);
-            if expected_digest != actual {
+            if !self.doc.collab.shift_intro.accepts_pivot_base(&expected_digest, &actual) {
                 return Err("透视表已由其他成员更新，已自动同步最新状态".into());
             }
         }

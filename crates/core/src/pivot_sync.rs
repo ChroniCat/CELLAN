@@ -288,6 +288,14 @@ impl PortablePivotModel {
         }
     }
 
+    /// Drop what a save rewrites on live models: where the parts were written and whether they
+    /// are current. What remains is the definition a user can edit.
+    pub(crate) fn clear_save_bookkeeping(&mut self) {
+        self.imported_part = None;
+        self.imported_cache = None;
+        self.modified = false;
+    }
+
     /// Reconstruct a live [`PivotTableModel`] on `wb`, bumping the process-local
     /// pivot ID counter and rehydrating `last_meta` for interactive controls.
     pub fn to_model(&self, wb: &Workbook) -> PivotTableModel {
@@ -621,6 +629,30 @@ pub fn pivots_digest(wb: &Workbook) -> [u8; 32] {
         wb,
         &[],
     )
+}
+
+/// Whether `wb.pivots` still is what an undo/redo step expects, apart from save bookkeeping.
+///
+/// A save between the edit and its undo assigns package parts and drains
+/// `pivots_removed_parts`; neither is a peer's change, and [`crate::undo::PivotUndoEdit`] merges
+/// the removals. [`pivots_digest`] keeps covering both, because peers must converge on them.
+/// `inserted_sheets` resolves sheets the step is about to re-insert.
+pub fn pivot_definitions_match(
+    expected: &[PivotTableModel],
+    wb: &Workbook,
+    inserted_sheets: &[(usize, Sheet)],
+) -> bool {
+    let definition = |model: &PivotTableModel| {
+        let mut portable =
+            PortablePivotModel::from_model_with_extra_sheets(model, wb, inserted_sheets);
+        portable.clear_save_bookkeeping();
+        serde_json::to_vec(&portable).ok()
+    };
+    expected.len() == wb.pivots.len()
+        && expected
+            .iter()
+            .zip(&wb.pivots)
+            .all(|(e, live)| definition(e).is_some_and(|e| Some(e) == definition(live)))
 }
 
 pub fn pivots_digest_parts(

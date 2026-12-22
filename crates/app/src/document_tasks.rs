@@ -636,6 +636,9 @@ pub(crate) struct DocumentTasks {
     /// OOXML chart disk-part receipt from the most recent completed `poll_save`, consumed by
     /// `doc_io::save::poll_save` to broadcast `Msg::Saved { ooxml_charts }`.
     pub(crate) last_ooxml_chart_save_receipt: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+    /// `pivots_digest` right before and after the most recent completed room save adopted its
+    /// receipt, consumed by `doc_io::save::poll_save` to keep peers' causal bases valid.
+    pub(crate) last_save_pivots_rebase: Option<([u8; 32], [u8; 32])>,
     /// Pre-adoption save-receipt check from the most recent `Ok` `poll_save`.
     last_save_receipt_check: Option<SaveReceiptCheck>,
     /// Count of consecutive close-time saves that completed without a concurrent edit yet still
@@ -2219,6 +2222,7 @@ impl DocumentTasks {
         self.autosave_paused_for_format = None;
         self.last_biff8_save_receipt = None;
         self.last_ooxml_chart_save_receipt = None;
+        self.last_save_pivots_rebase = None;
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
@@ -2915,6 +2919,7 @@ impl DocumentTasks {
         self.last_save_adoption = SaveCalcAdoption::None;
         self.last_biff8_save_receipt = None;
         self.last_ooxml_chart_save_receipt = None;
+        self.last_save_pivots_rebase = None;
         self.last_save_receipt_check = None;
         Some(match result {
             Ok((receipt, calculated, write_elapsed)) => {
@@ -3042,11 +3047,16 @@ impl DocumentTasks {
                     save_start_gen,
                     bg_adopted_gen_bumps,
                 });
+                let room_pivots_before = (pending.host.is_some()
+                    && !(wb.pivots.is_empty() && wb.pivots_removed_parts.is_empty()))
+                .then(|| sheetcore::pivot_sync::pivots_digest(wb));
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,
                     !calculated_on_save || applied,
                 );
+                self.last_save_pivots_rebase = room_pivots_before
+                    .map(|before| (before, sheetcore::pivot_sync::pivots_digest(wb)));
                 self.last_ooxml_chart_save_receipt = receipt.ooxml_chart_save_receipt(wb);
                 self.last_save_was_autosave = was_autosave;
                 self.last_saved_target_digest = wb

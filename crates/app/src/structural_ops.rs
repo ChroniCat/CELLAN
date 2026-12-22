@@ -5769,8 +5769,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 Some((lbl.to_string(), edit.clone(), base_sheets))
             })
             .flatten();
-        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces whole `wb.pivots`
-        // and `wb.pivots_removed_parts` lists and removes/inserts sheets by index.
+        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces the whole `wb.pivots`
+        // list and removes/inserts sheets by index.
         // Pre-validate that current workbook pivot state & sheet layout still match the
         // undo/redo precondition before mutating `wb` or popping undo history.
         if let Some((_, ref edit, _)) = pivot_undo_snapshot {
@@ -5779,20 +5779,12 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 &edit.pivots_after
             };
-            let expected_removed = if redo {
-                &edit.removed_before
-            } else {
-                &edit.removed_after
-            };
-            let expected_digest = sheetcore::pivot_sync::pivots_digest_parts(
+            // A save in between only re-homes package parts; that is not a peer's change.
+            let pivots_ok = sheetcore::pivot_sync::pivot_definitions_match(
                 expected_models,
-                expected_removed,
-                &ctx.wb.pivot_calc_fields,
-                &ctx.wb.pivot_shifts,
                 ctx.wb,
                 &edit.inserted_sheets,
             );
-            let digest_ok = expected_digest == sheetcore::pivot_sync::pivots_digest(ctx.wb);
             let sheets_ok = if !edit.inserted_sheets.is_empty() {
                 let structure_locked = ctx
                     .wb
@@ -5853,7 +5845,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 true
             };
-            if !digest_ok || !sheets_ok || !prot_ok {
+            if !pivots_ok || !sheets_ok || !prot_ok {
                 *ctx.status = format!(
                     "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
                     if redo { "重做" } else { "撤销" }

@@ -1876,3 +1876,201 @@ fn pivot_collab_filter_expand_collapse_and_header_subtotals_sync_and_undo() {
     guest.leave_session();
     host.leave_session();
 }
+
+/// Starts a disk-backed room on `path`, with one host and one guest sharing the file.
+fn start_disk_room(path: &std::path::Path) -> (Box<SheetApp>, Box<SheetApp>) {
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(path).unwrap());
+    host.app.my_name = "Host".into();
+    host.start_host();
+    let info = session_lock::read(path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(path).unwrap());
+    guest.app.my_name = "Guest".into();
+    guest.join_lock(&info);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].doc.collab.joined_doc && !apps[1].doc.collab.in_snapshot
+    });
+    (host, guest)
+}
+
+/// Waits until every in-flight pivot request settled and both peers show the same pivots,
+/// ignoring which package parts the last save assigned to them.
+fn settle_pivots(host: &mut SheetApp, guest: &mut SheetApp, names: &[&str]) {
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    poll_all(&mut [host, guest], |apps| {
+        apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            && !apps[1].doc.collab.in_snapshot
+            && apps.iter().all(|a| {
+                a.wb.pivots.iter().map(|p| p.name.clone()).collect::<Vec<_>>() == names
+            })
+    });
+}
+
+/// Saves the shared file (the host writes it) and waits for both peers to become clean.
+fn save_room(host: &mut SheetApp, guest: &mut SheetApp, from_guest: bool) {
+    if from_guest {
+        assert!(guest.host_receipt_covers_workbook(), "delegated save must be covered");
+        guest.save(false);
+    } else {
+        host.save(false);
+    }
+    poll_all(&mut [host, guest], |apps| {
+        apps[0].poll_save();
+        !apps[0].wb.dirty && !apps[1].wb.dirty
+    });
+}
+
+fn disk_pivot_names(path: &std::path::Path) -> Vec<String> {
+    let wb = sheetcore::xlsx::load(path).expect("reload shared xlsx");
+    wb.pivots.iter().map(|p| p.name.clone()).collect()
+}
+
+/// Creates a laid-out pivot (Region x Sum(Amount)) in a single undo step, the way the wizard does
+/// when the user picks a suggested layout.
+fn create_preset_pivot(app: &mut SheetApp, new_sheet: bool, cell: &str) -> (u64, String) {
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (3, 2);
+    app.open_pivot_create_wizard(None);
+    let mut wiz = app.pivot_ui.create_wizard.take().expect("wizard should open");
+    wiz.source_text = "Data!A1:C4".into();
+    wiz.dest_new_sheet = new_sheet;
+    wiz.dest_cell_text = cell.into();
+    wiz.selected_preset = Some(0);
+    let depth = app.wb.pivots.len();
+    app.try_create_pivot_from_plan(&wiz, None).expect("pivot creation must succeed");
+    assert_eq!(app.wb.pivots.len(), depth + 1);
+    let pivot = app.wb.pivots.last().unwrap();
+    assert!(!pivot.spec.values.is_empty(), "preset must lay out the pivot");
+    (pivot.id, pivot.name.clone())
+}
+
+/// Undo and redo of a pivot created in the room must survive a save in between, whoever
+/// created it and whoever saved, and the file must follow every step.
+fn created_pivot_undo_redo_across_saves(tag: &str, by_guest: bool, new_sheet: bool) {
+    let env = crate::test_env::TestEnv::new(tag);
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+
+    let actor = if by_guest { &mut guest } else { &mut host };
+    let (_, name) = create_preset_pivot(actor, new_sheet, "E1");
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, by_guest);
+    assert_eq!(disk_pivot_names(&path), [name.clone()]);
+
+    for round in 0..2 {
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(false), "round {round}: undo refused: {}", actor.status);
+        settle_pivots(&mut host, &mut guest, &[]);
+        save_room(&mut host, &mut guest, by_guest);
+        assert!(disk_pivot_names(&path).is_empty(), "round {round}: undone pivot left on disk");
+
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(true), "round {round}: redo refused: {}", actor.status);
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, by_guest);
+        assert_eq!(disk_pivot_names(&path), [name.clone()], "round {round}: redo lost on save");
+    }
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_host_created_pivot_undo_redo_survives_saves() {
+    created_pivot_undo_redo_across_saves("pivot-collab-save-undo-host", false, false);
+}
+
+#[test]
+fn pivot_collab_guest_created_pivot_undo_redo_survives_delegated_saves() {
+    created_pivot_undo_redo_across_saves("pivot-collab-save-undo-guest", true, false);
+}
+
+#[test]
+fn pivot_collab_new_sheet_pivot_undo_redo_survives_saves() {
+    created_pivot_undo_redo_across_saves("pivot-collab-save-undo-new-sheet", false, true);
+}
+
+/// Deleting a pivot that is already in the file, saving, then undoing must bring it back in the
+/// room and in the file, and the redo must remove it from both again.
+fn deleted_disk_pivot_undo_redo_across_saves(tag: &str, by_guest: bool) {
+    let env = crate::test_env::TestEnv::new(tag);
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    let mut author = make_app_with_wb(make_sales_workbook());
+    let (_, name) = create_preset_pivot(&mut author, false, "E1");
+    sheetcore::xlsx::save_atomic(&path, &author.wb).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+
+    let actor = if by_guest { &mut guest } else { &mut host };
+    let pid = actor.wb.pivots[0].id;
+    actor.delete_pivot_by_id(pid);
+    settle_pivots(&mut host, &mut guest, &[]);
+    save_room(&mut host, &mut guest, by_guest);
+    assert!(disk_pivot_names(&path).is_empty());
+
+    for round in 0..2 {
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(false), "round {round}: undo refused: {}", actor.status);
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, by_guest);
+        assert_eq!(disk_pivot_names(&path), [name.clone()], "round {round}: restored pivot lost");
+
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(true), "round {round}: redo refused: {}", actor.status);
+        settle_pivots(&mut host, &mut guest, &[]);
+        save_room(&mut host, &mut guest, by_guest);
+        assert!(disk_pivot_names(&path).is_empty(), "round {round}: deleted pivot left on disk");
+    }
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_host_deleted_disk_pivot_undo_redo_survives_saves() {
+    deleted_disk_pivot_undo_redo_across_saves("pivot-collab-save-undelete-host", false);
+}
+
+#[test]
+fn pivot_collab_guest_deleted_disk_pivot_undo_redo_survives_delegated_saves() {
+    deleted_disk_pivot_undo_redo_across_saves("pivot-collab-save-undelete-guest", true);
+}
+
+/// A save must not hide a real concurrent change: the stale undo is still refused.
+#[test]
+fn pivot_collab_undo_after_save_still_refuses_a_peer_change() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-save-undo-conflict");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+    let (pid, name) = create_preset_pivot(&mut host, false, "E1");
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, false);
+
+    let banded = !guest.wb.pivots[0].options.banded_rows;
+    guest.wb.pivots[0].options.banded_rows = banded;
+    assert!(guest.recompute_pivot_by_id_checked(pid, "切换斑马纹", true));
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            && apps
+                .iter()
+                .all(|a| a.wb.pivots.len() == 1 && a.wb.pivots[0].options.banded_rows == banded)
+    });
+    for saved in [false, true] {
+        if saved {
+            host.save(false);
+            poll_all(&mut [&mut host, &mut guest], |apps| {
+                apps[0].poll_save();
+                !apps[0].wb.dirty
+            });
+        }
+        assert!(!host.apply_undo(false), "saved={saved}: stale undo must be refused");
+        assert!(host.status.contains("已由其他成员更新"), "{}", host.status);
+        assert_eq!(host.wb.pivots.len(), 1);
+        assert_eq!(host.wb.pivots[0].options.banded_rows, banded);
+        assert!(host.undo.next_is_pivot(false), "refusal must keep the undo step");
+    }
+    guest.leave_session();
+    host.leave_session();
+}

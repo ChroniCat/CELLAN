@@ -79,9 +79,7 @@ pub(crate) fn pivot_content_sig(
         sheet_calc_fields: Vec<(&'a str, &'a str)>,
     }
     let mut portable = crate::pivot_sync::PortablePivotModel::from_model(model, wb);
-    portable.imported_part = None;
-    portable.imported_cache = None;
-    portable.modified = false;
+    portable.clear_save_bookkeeping();
     if let Some(sid) = model.source_sheet_id
         && let Some(sh) = wb.sheets.iter().find(|s| s.identity == sid)
     {

@@ -2303,11 +2303,13 @@ impl PivotUndoEdit {
         } else {
             self.pivots_before.clone()
         };
-        wb.pivots_removed_parts = if redo {
-            self.removed_after.clone()
+        let (expected, target) = if redo {
+            (&self.removed_before, &self.removed_after)
         } else {
-            self.removed_before.clone()
+            (&self.removed_after, &self.removed_before)
         };
+        let stripped = replay_removed_parts(&mut wb.pivots_removed_parts, expected, target);
+        mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
         wb.dirty = true;
         let total_touched = touched.len();
         let focus = if redo {
@@ -9471,7 +9473,19 @@ fn apply_biff8_journal_delta<T: PartialEq + Clone>(
     }
 }
 
-/// 把一次结构编辑对 `pivots_removed_parts` 的增减（`expected -> snap`）作用到实时清单。
+/// 与恢复已删工作表一致：部件已不在磁盘上时，下次保存必须重新生成。
+fn mark_stripped_pivots_modified(
+    pivots: &mut [crate::pivot_engine::PivotTableModel],
+    stripped: &[String],
+) {
+    for pivot in pivots {
+        if pivot.imported_part.as_ref().is_some_and(|part| stripped.contains(part)) {
+            pivot.modified = true;
+        }
+    }
+}
+
+/// 把一次编辑对 `pivots_removed_parts` 的增减（`expected -> snap`）作用到实时清单。
 /// 清单可能已被中间的保存清空，也可能多出保存回执补登的部件，因此不能整体覆盖。
 /// 返回这次编辑登记过、但已被保存从磁盘剥离的部件。
 fn replay_removed_parts(live: &mut Vec<String>, expected: &[String], snap: &[String]) -> Vec<String> {
@@ -9921,12 +9935,7 @@ fn restore_structure(
         &expected.pivots_removed_parts,
         &snap.pivots_removed_parts,
     );
-    // 与恢复已删工作表一致：部件已不在磁盘上时，下次保存必须重新生成。
-    for pivot in &mut wb.pivots {
-        if pivot.imported_part.as_ref().is_some_and(|part| stripped.contains(part)) {
-            pivot.modified = true;
-        }
-    }
+    mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
     wb.dirty = true;
     touched.sort_unstable();
     touched.dedup();
