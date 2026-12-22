@@ -89,6 +89,7 @@ pub(crate) fn effective<'a>(
     let mut changed = follow_selections(sheet, styles, &mut out.model);
     changed |= follow_number_ranges(sheet, &mut out.model);
     changed |= merge_page_slicers(&mut out.model);
+    changed |= show_empty_axes(&mut out.model);
     let fields = member_columns(&out.model);
     for col in fields {
         if let Some(variants) = case_variants(sheet, source, col) {
@@ -102,6 +103,32 @@ pub(crate) fn effective<'a>(
         changed |= add_calculated_items(&mut out, styles.unwrap_or(&fallback));
     }
     changed.then_some(out)
+}
+
+/// The used part of a source given as whole columns: from its header to the last filled row,
+/// stopping above any of the `reports` placed in the same columns.
+pub fn whole_column_source(sheet: &Sheet, source: Range, reports: &[Range]) -> Range {
+    let (r1, c1, _, c2) = source;
+    let limit = reports.iter()
+        .filter(|r| r.0 > r1 && r.1 <= c2 && r.3 >= c1)
+        .map(|r| r.0 - 1)
+        .min()
+        .unwrap_or(crate::sync::MAX_ROWS - 1);
+    let last = crate::pivot_parts2::trim_trailing_empty_rows(sheet, r1, c1, limit, c2);
+    (r1, c1, last.max(r1.saturating_add(1)).min(crate::sync::MAX_ROWS - 1), c2)
+}
+
+/// "Show items with no data on rows / columns" sets the option of every field on that axis.
+fn show_empty_axes(model: &mut PivotTableModel) -> bool {
+    let options = &mut model.options;
+    let mut changed = false;
+    for (all, exts) in [(options.show_empty_rows, &mut options.row_ext), (options.show_empty_cols, &mut options.col_ext)] {
+        for ext in exts.iter_mut().filter(|ext| all && !ext.show_all_items) {
+            ext.show_all_items = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The sheet with one spelling per item in `col`, as the pivot table lists them.
@@ -844,4 +871,75 @@ impl PivotTableModel {
         }
         changed
     }
+}
+
+/// Why a calculated item would not appear in the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalcItemProblem {
+    Syntax,
+    /// The formula names something that is no item of a row or column field.
+    UnknownItem(String),
+    /// The field already has an item with this name.
+    NameTaken,
+    /// The formula combines items of different fields.
+    SeveralFields,
+    /// The field is grouped or placed more than once.
+    FieldNotUsable,
+    /// Items of this field can only be combined when every value is a sum.
+    NeedsSum,
+}
+
+/// Checks the calculated item `name` of a model that already contains it.
+pub fn calculated_item_problem(sheet: &Sheet, styles: &StyleTable, model: &PivotTableModel, name: &str) -> Option<CalcItemProblem> {
+    let same = |other: &str| fold_case(other.trim()) == fold_case(name.trim());
+    let real = effective(sheet, Some(styles), model);
+    let (sheet, open) = real.as_ref().map_or((sheet, model), |real| (real.sheet.as_ref(), &real.model));
+    let (_, formula) = open.options.calc_items.iter().find(|(other, _)| same(other))?;
+    let used = std::cell::RefCell::new(Vec::<(Option<String>, String)>::new());
+    let note = |owner: Option<&str>, item: &str| {
+        // The parser also asks about numbers. They are only items when a field has them.
+        used.borrow_mut().push((owner.map(str::to_owned), item.trim().to_owned()));
+        item.trim().trim_end_matches('%').parse::<f64>().is_err().then_some(0)
+    };
+    if crate::pivot_multi::parse_item_formula(formula, &note).is_none() {
+        return Some(CalcItemProblem::Syntax);
+    }
+    let used: Vec<_> = used.into_inner().into_iter()
+        .filter(|(owner, item)| owner.is_some() || item.trim_end_matches('%').parse::<f64>().is_err()).collect();
+    let headers = source_field_names(sheet, model.spec.source);
+    let fields: Vec<(&crate::pivot_multi::AxisField, FxHashSet<String>)> = open.spec.rows.iter().chain(&open.spec.cols).map(|field| {
+        let items = crate::pivot_engine::distinct_field_items_with_styles(sheet, Some(styles), open.spec.source, field.col, &field.group);
+        (field, items.iter().map(|item| fold_case(&member_caption(&item.key)).into_owned()).collect())
+    }).collect();
+    let owners = |(owner, item): &(Option<String>, String)| -> Vec<usize> {
+        (0..fields.len()).filter(|&i| {
+            let header = headers.get(fields[i].0.col.saturating_sub(model.spec.source.1) as usize);
+            owner.as_ref().is_none_or(|owner| header.is_some_and(|h| fold_case(h.trim()) == fold_case(owner.trim())))
+                && (fields[i].1.contains(fold_case(item).as_ref())
+                    || open.options.calc_items.iter().any(|(other, _)| !same(other) && fold_case(other.trim()) == fold_case(item)))
+        }).collect()
+    };
+    if let Some((_, item)) = used.iter().find(|item| owners(item).is_empty()) {
+        return Some(CalcItemProblem::UnknownItem(item.clone()));
+    }
+    let common = (0..fields.len()).find(|i| used.iter().all(|item| owners(item).contains(i)));
+    let Some(field) = common else { return Some(CalcItemProblem::SeveralFields) };
+    if !used.is_empty() && fields[field].1.contains(fold_case(name.trim()).as_ref()) {
+        return Some(CalcItemProblem::NameTaken);
+    }
+    // Without records of its own the item can still be a line below the outermost row field.
+    let shown = crate::pivot_engine::compute_table_with_styles(sheet, styles, open);
+    let shown = shown.grid.rows.iter().zip(&shown.row_kinds_data).any(|(line, kind)| {
+        *kind == crate::pivot_engine::PivotRowKind::CalcItem && line.first().is_some_and(|label| same(&label.display()))
+    });
+    if shown {
+        return None;
+    }
+    let spec = &open.spec;
+    let sums_only = !spec.values.is_empty() && spec.values.iter().all(|v| v.agg == Agg::Sum);
+    Some(if !used.is_empty() && !sums_only && fields[field].0.group == GroupBy::None {
+        CalcItemProblem::NeedsSum
+    } else {
+        CalcItemProblem::FieldNotUsable
+    })
 }

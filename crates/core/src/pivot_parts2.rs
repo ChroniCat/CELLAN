@@ -149,6 +149,7 @@ pub(crate) struct CacheShareKey {
     source_sheet_lower: String,
     source: (u32, u32, u32, u32),
     source_name: Option<String>,
+    whole_columns: bool,
     save_data: bool,
     refresh_on_load: bool,
     missing_items_limit: Option<u32>,
@@ -187,6 +188,7 @@ pub(crate) fn cache_share_key(
         source_sheet_lower: source_sheet_name.to_ascii_lowercase(),
         source: model.spec.source,
         source_name: model.source_name.clone(),
+        whole_columns: model.options.source_whole_columns,
         save_data: model.options.save_data,
         refresh_on_load: model.options.refresh_on_load,
         missing_items_limit: model.options.missing_items_limit,
@@ -231,6 +233,7 @@ fn model_items(model: &crate::pivot_engine::PivotTableModel, wb: &Workbook) -> V
 pub(crate) struct PreparedSharedCache {
     source_sheet_idx: usize,
     source: (u32, u32, u32, u32),
+    whole_columns: bool,
     n_fields: usize,
     names: Vec<String>,
     shared: Vec<CacheItems>,
@@ -250,7 +253,8 @@ pub(crate) struct PreparedSharedCache {
 impl PreparedSharedCache {
     pub(crate) fn build_cache_def_xml(&self, wb: &Workbook, refreshed_by: &str) -> String {
         let source_sheet = &wb.sheets[self.source_sheet_idx];
-        let (r1, c1, r2, c2) = self.source;
+        let (r1, c1, last, c2) = self.source;
+        let r2 = if self.whole_columns { crate::sync::MAX_ROWS - 1 } else { last };
         let src = format!("{}{}:{}{}", col_name(c1), r1 + 1, col_name(c2), r2 + 1);
         let refresh_on_load = u8::from(self.refresh_on_load);
         let (rid_attr, save_data_attr, record_count) = if self.save_data {
@@ -528,6 +532,7 @@ pub(crate) fn build_shared_cache(
     Ok(PreparedSharedCache {
         source_sheet_idx,
         source: spec.source,
+        whole_columns: opts.source_whole_columns,
         n_fields,
         names,
         shared,
@@ -851,7 +856,11 @@ pub(crate) fn build_table_xml_from_cache(
                 row_pos.is_some()
                     && opts.report_layout != crate::pivot_engine::ReportLayout::Tabular,
             );
-            let pf_show_all = u8::from(ext.is_some_and(|e| e.show_all_items));
+            let pf_show_all = u8::from(
+                ext.is_some_and(|e| e.show_all_items)
+                    || row_pos.is_some() && opts.show_empty_rows
+                    || col_pos.is_some() && opts.show_empty_cols,
+            );
             let repeat = row_pos.and_then(|p| opts.row_ext.get(p))
                 .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))).is_some_and(|f| f.repeat_labels)
                 || opts.repeat_labels && (row_pos.is_some() || col_pos.is_some());
@@ -1461,7 +1470,7 @@ enum RecCol {
     Shared { ids: Vec<u32>, blank_id: Option<u32> },
 }
 
-fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
+pub(crate) fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
     let first_rec = r1.saturating_add(1);
     if first_rec > r2 {
         return r1;

@@ -724,6 +724,8 @@ pub struct PivotTableOptions {
     /// The native cache option to refresh when an Office application opens the file.
     pub refresh_on_load: bool,
     pub auto_expand_source: bool,
+    /// The source was given as whole columns (`A:E`). `spec.source` ends at their last used row.
+    pub source_whole_columns: bool,
     pub auto_refresh: bool,
     pub defer_layout_update: bool,
     /// Page fields with WPS “选择多项” enabled, including a single remaining checked item.
@@ -799,6 +801,7 @@ impl Default for PivotTableOptions {
             highlight_outliers: false,
             refresh_on_load: false,
             auto_expand_source: true,
+            source_whole_columns: false,
             auto_refresh: true,
             defer_layout_update: false,
             page_multiple: HashSet::new(),
@@ -6435,8 +6438,8 @@ struct PreaggregatedShared {
     date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
     page_col: u32,
     page_col_items: Option<Vec<DistinctFieldItem>>,
-    row0_all_items: Option<Vec<DistinctFieldItem>>,
-    col0_all_items: Option<Vec<DistinctFieldItem>>,
+    row_members: Option<Vec<Vec<DistinctFieldItem>>>,
+    col_members: Option<Vec<Vec<DistinctFieldItem>>>,
 }
 
 struct PreaggregatedPivot {
@@ -7915,8 +7918,6 @@ pub fn compute_filter_pages_with_styles(
             let n_r = spec.rows.len();
             let n_c = spec.cols.len();
             let single_col_mode = n_c == 0;
-            let need_row_index =
-                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
 
             let mut global_row_keys: Vec<Vec<String>> = (0..n_r).map(|_| Vec::new()).collect();
             let mut global_row_hidden: Vec<Vec<bool>> = (0..n_r).map(|_| Vec::new()).collect();
@@ -8204,7 +8205,7 @@ pub fn compute_filter_pages_with_styles(
                                     rpath,
                                     RowCols::Single(Vec::new(), bucket),
                                     ord,
-                                    need_row_index,
+                                    false,
                                 );
                             }
                         } else {
@@ -8212,7 +8213,7 @@ pub fn compute_filter_pages_with_styles(
                                 rpath,
                                 RowCols::Single(Vec::new(), bucket),
                                 ord,
-                                need_row_index,
+                                false,
                             );
                         }
                     }
@@ -8259,7 +8260,7 @@ pub fn compute_filter_pages_with_styles(
                                 decoded_rows[gr as usize].clone(),
                                 RowCols::Empty,
                                 ord,
-                                need_row_index,
+                                false,
                             );
                             id
                         });
@@ -8278,36 +8279,16 @@ pub fn compute_filter_pages_with_styles(
     let page_col_items = need_page_col_items.then(|| {
         distinct_field_items_with_styles(source_sheet, styles, spec.source, page_col, &GroupBy::None)
     });
-    let row0_all_items = (spec.rows.len() == 1
-        && opts.row_ext.first().is_some_and(|e| e.show_all_items))
-    .then(|| {
-        distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.rows[0].col,
-            &spec.rows[0].group,
-        )
-    });
-    let col0_all_items = (spec.cols.len() == 1
-        && opts.col_ext.first().is_some_and(|e| e.show_all_items))
-    .then(|| {
-        distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.cols[0].col,
-            &spec.cols[0].group,
-        )
-    });
+    let row_members = crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.rows, &opts.row_ext);
+    let col_members = crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.cols, &opts.col_ext);
     let shared = PreaggregatedShared {
         src_headers,
         date_cols,
         date_styles,
         page_col,
         page_col_items,
-        row0_all_items,
-        col0_all_items,
+        row_members,
+        col_members,
     };
 
     let n_fin_workers = if k_pages >= 4 {
@@ -9753,8 +9734,6 @@ fn compute_table_with_preagg(
             for c in &chunks {
                 matched_row_count += c.matched_row_count;
             }
-            let need_row_index =
-                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
 
             if !non_empty_indices.is_empty() {
                 // 1. Unify per-level key dictionaries across chunks (moving first non-empty chunk's keys).
@@ -10176,7 +10155,7 @@ fn compute_table_with_preagg(
                                     rpath,
                                     RowCols::Single(Vec::new(), bucket),
                                     global_row_first[gr],
-                                    need_row_index,
+                                    false,
                                 );
                             }
                         } else {
@@ -10184,7 +10163,7 @@ fn compute_table_with_preagg(
                                 rpath,
                                 RowCols::Single(Vec::new(), bucket),
                                 global_row_first[gr],
-                                need_row_index,
+                                false,
                             );
                         }
                     }
@@ -10248,7 +10227,7 @@ fn compute_table_with_preagg(
                                     decode_global_row(gr),
                                     RowCols::Empty,
                                     global_row_first[gr],
-                                    need_row_index,
+                                    false,
                                 );
                                 data_rid_of[gr] = Some(id);
                                 id
@@ -10360,77 +10339,6 @@ fn compute_table_with_preagg(
             row_totals_vec.push(rtot);
         }
     }
-    // 「显示无数据的项目」(showAll="1")：确保源数据中未隐藏的项即使筛选后无记录也能在轴上占位
-    if spec.rows.len() == 1
-        && opts.row_ext.first().is_some_and(|e| e.show_all_items)
-    {
-        data.ensure_index();
-        let owned_items;
-        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
-            && let Some(cached) = &s.row0_all_items
-        {
-            cached.as_slice()
-        } else {
-            owned_items = distinct_field_items_with_styles(
-                source_sheet,
-                styles,
-                spec.source,
-                spec.rows[0].col,
-                &spec.rows[0].group,
-            );
-            &owned_items
-        };
-        for (idx, it) in items.iter().enumerate() {
-            let field = &spec.rows[0];
-            if member_is_selected(&it.key, &row_hidden[0])
-                || !matches_axis_label(
-                    opts.row_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
-                )
-            {
-                continue;
-            }
-            let rp = vec![it.key.clone()];
-            if !data.index.contains_key(&rp) {
-                data.push_unique(rp, RowCols::Empty, matched_row_count + idx + 1, true);
-                if !spec.cols.is_empty() {
-                    row_totals_vec.push(make_bucket());
-                }
-            }
-        }
-    }
-    if spec.cols.len() == 1
-        && opts.col_ext.first().is_some_and(|e| e.show_all_items)
-    {
-        let owned_items;
-        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
-            && let Some(cached) = &s.col0_all_items
-        {
-            cached.as_slice()
-        } else {
-            owned_items = distinct_field_items_with_styles(
-                source_sheet,
-                styles,
-                spec.source,
-                spec.cols[0].col,
-                &spec.cols[0].group,
-            );
-            &owned_items
-        };
-        for (idx, it) in items.iter().enumerate() {
-            let field = &spec.cols[0];
-            if member_is_selected(&it.key, &col_hidden[0])
-                || !matches_axis_label(
-                    opts.col_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
-                )
-            {
-                continue;
-            }
-            let cp = vec![it.key.clone()];
-            col_first.entry(cp.clone()).or_insert(matched_row_count + idx + 1);
-            col_totals_map.entry(cp).or_insert_with(make_bucket);
-        }
-    }
-
     // WPS ranks the children of each parent separately. Work from inner fields
     // outward so an outer field's subtotal aggregates its remaining members.
     let ranked_indices = |items: &[(&[String], &CellBucket)], fields: &[AxisFieldExt]| -> Option<Vec<usize>> {
@@ -10658,6 +10566,51 @@ fn compute_table_with_preagg(
                 });
                 row_totals_vec.push(rtot);
             }
+        }
+    }
+
+    // 「显示无数据的项目」：在排名与值筛选之后补齐，空项目没有数值，不参与也不受其影响。
+    let visible_members = |members: &[Vec<DistinctFieldItem>], fields: &[AxisField], exts: &[AxisFieldExt], hidden: &[FxHashSet<&str>]| -> Vec<Vec<String>> {
+        fields.iter().enumerate().map(|(d, field)| {
+            let ext = exts.get(d);
+            if ext.is_some_and(|e| e.top_n.is_some() || e.value_filter.is_some()) {
+                return Vec::new();
+            }
+            members[d].iter().filter(|item| {
+                !member_is_selected(&item.key, &hidden[d])
+                    && matches_axis_label(ext, &item.key, date_cols.contains(&field.col), &field.group)
+            }).map(|item| item.key.clone()).collect()
+        }).collect()
+    };
+    let shows_empty = |exts: &[AxisFieldExt], n: usize| -> Vec<bool> { (0..n).map(|d| exts.get(d).is_some_and(|e| e.show_all_items)).collect() };
+    let owned_row_members = if pre_shared.is_some() { None } else {
+        crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.rows, &opts.row_ext)
+    };
+    if let Some(members) = pre_shared.map_or(owned_row_members.as_ref(), |s| s.row_members.as_ref()) {
+        let items = visible_members(members, &spec.rows, &opts.row_ext, &row_hidden);
+        let items: Vec<Vec<&str>> = items.iter().map(|list| list.iter().map(String::as_str).collect()).collect();
+        let added = crate::pivot_empty_items::missing_paths(
+            data.rows.iter().map(|(path, _)| path.as_slice()), &shows_empty(&opts.row_ext, spec.rows.len()), &items, crate::sync::MAX_ROWS as usize,
+        );
+        for (idx, path) in added.into_iter().enumerate() {
+            data.push_unique(path, RowCols::Empty, matched_row_count + idx + 1, false);
+            if !spec.cols.is_empty() {
+                row_totals_vec.push(make_bucket());
+            }
+        }
+    }
+    let owned_col_members = if pre_shared.is_some() { None } else {
+        crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.cols, &opts.col_ext)
+    };
+    if let Some(members) = pre_shared.map_or(owned_col_members.as_ref(), |s| s.col_members.as_ref()) {
+        let items = visible_members(members, &spec.cols, &opts.col_ext, &col_hidden);
+        let items: Vec<Vec<&str>> = items.iter().map(|list| list.iter().map(String::as_str).collect()).collect();
+        let added = crate::pivot_empty_items::missing_paths(
+            col_totals_map.keys().map(Vec::as_slice), &shows_empty(&opts.col_ext, spec.cols.len()), &items, crate::sync::MAX_COLS as usize,
+        );
+        for (idx, path) in added.into_iter().enumerate() {
+            col_first.entry(path.clone()).or_insert(matched_row_count + idx + 1);
+            col_totals_map.entry(path).or_insert_with(make_bucket);
         }
     }
 
@@ -13610,6 +13563,8 @@ pub fn write_table_styled(
         }
         (w + 22.0 + extra).clamp(72.0, 260.0)
     };
+    // The grid moves a label by two characters per indent level, whatever its length.
+    const INDENT_PX: f32 = 11.0 * 4.0 / 3.0 * 2.0;
 
     let mut r = r0;
     let override_style = |r: u32, c: u32, default_st: u16, styles: &mut StyleTable| -> u16 {
@@ -13872,19 +13827,16 @@ pub fn write_table_styled(
                     sheet.remove(r, col);
                 }
             } else {
-                if opts.autofit_cols && col_max_px[ci] < 260.0 {
-                    let extra = if ci == 0 || has_collapse {
-                        18.0 + cell_indent as f32 * 8.0
-                    } else {
-                        12.0
-                    };
+                let indent_px = cell_indent as f32 * INDENT_PX;
+                if opts.autofit_cols && col_max_px[ci] < 260.0 + indent_px {
+                    let extra = if ci == 0 { 18.0 } else { 12.0 };
                     match &v {
                         Value::Number(_) if !fmt.is_empty() => {
                             let disp_len = crate::style::format_value(&v, fmt);
-                            col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra));
+                            col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra) + indent_px);
                         }
                         other => {
-                            let px = other.with_display_str(|s| measure_px(s, extra));
+                            let px = other.with_display_str(|s| measure_px(s, extra) + indent_px);
                             col_max_px[ci] = col_max_px[ci].max(px);
                         }
                     }

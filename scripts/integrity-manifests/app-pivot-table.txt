@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-pivot-table.txt (64 required regressions)
+# Domain data-integrity manifest: app-pivot-table.txt (70 required regressions)
 app-bin pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report
 app-bin pivot_ui::refresh_tests::parked_refresh_remote_model_supersedes_local_output_without_losing_save
 app-bin pivot_ui::refresh_tests::parked_refresh_resumes_save_deferred_by_formulas
@@ -63,3 +63,9 @@ app-bin pivot_ui::accuracy_tests::timeline_picks_up_new_dates_until_its_selectio
 app-bin pivot_ui::accuracy_tests::deleting_a_source_column_drops_rankings_that_used_it
 app-bin pivot_ui::accuracy_tests::removing_a_calculated_field_does_not_move_rankings_to_its_neighbour
 app-bin pivot_ui::accuracy_tests::reordered_source_columns_are_followed_by_header
+app-bin pivot_ui::accuracy_tests::sorting_a_value_orders_the_level_of_the_clicked_row
+app-bin pivot_ui::accuracy_tests::duplicating_a_sheet_copies_its_report_and_can_be_undone
+app-bin pivot_ui::accuracy_tests::reports_sharing_a_slicer_are_filtered_and_cleared_together
+app-bin pivot_ui::accuracy_tests::choosing_the_active_option_adds_no_undo_step
+app-bin pivot_ui::accuracy_tests::a_whole_column_source_follows_new_rows
+app-bin pivot_collab_sync_tests::pivot_collab_long_names_and_duplicated_sheets_reach_every_peer

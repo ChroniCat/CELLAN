@@ -129,6 +129,14 @@ pub fn parse_a1_range(raw: &str) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
+/// Columns written without rows, such as `A:E`.
+fn parse_whole_columns(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    let clean = raw.trim().replace('$', "");
+    let (a, b) = clean.split_once(':')?;
+    let ((_, c1), (_, c2)) = (parse_cell_a1(&format!("{a}1"))?, parse_cell_a1(&format!("{b}1"))?);
+    Some((0, c1.min(c2), crate::sync::MAX_ROWS - 1, c1.max(c2)))
+}
+
 /// Resolve a structured table or a defined name referring to a single worksheet range.
 pub fn named_pivot_source(
     wb: &Workbook,
@@ -162,6 +170,7 @@ pub fn named_pivot_source(
 struct ParsedCache {
     source_sheet: String,
     source_name: Option<String>,
+    whole_columns: bool,
     refresh_on_load: bool,
     save_data: bool,
     missing_items_limit: Option<u32>,
@@ -230,7 +239,7 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
                         source_sheet = s;
                     }
                     if let Some(rf) = attr(&e, "ref") {
-                        source_rect = parse_a1_range(&rf);
+                        source_rect = parse_a1_range(&rf).or_else(|| parse_whole_columns(&rf));
                     }
                 }
                 "cacheField" => {
@@ -256,7 +265,7 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
                         source_sheet = s;
                     }
                     if let Some(rf) = attr(&e, "ref") {
-                        source_rect = parse_a1_range(&rf);
+                        source_rect = parse_a1_range(&rf).or_else(|| parse_whole_columns(&rf));
                     }
                 }
                 "cacheField" => {
@@ -283,9 +292,16 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
         source_sheet = wb.sheets[si].name.clone();
         source_rect = Some(rect);
     }
-    let rect = source_rect?;
+    let mut rect = source_rect?;
     if source_sheet.is_empty() {
         return None;
+    }
+    let whole_columns = rect.2 >= crate::sync::MAX_ROWS - 1;
+    if whole_columns {
+        rect = match wb.sheets.iter().find(|s| s.name == source_sheet) {
+            Some(source) => crate::pivot_source::whole_column_source(source, rect, &[]),
+            None => rect,
+        };
     }
     // Older CELLAN caches stored worksheet dates as numeric shared items. Preserve a
     // historical selection of either representation if that serial was saved without a type.
@@ -360,6 +376,7 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
         save_data,
         missing_items_limit,
         source_rect: rect,
+        whole_columns,
         fields,
         groups: crate::formula::with_date_system(wb.date_system, || crate::pivot_groups::parse_levels(xml, wb.date_system)),
         calc_items,
@@ -1048,7 +1065,8 @@ fn parse_pivot_table_xml(
                 ext.item_captions.insert(k.clone(), cap.clone());
             }
         }
-        ext.show_all_items = matches!(pf.attribute("showAll"), Some("1" | "true"));
+        // The attribute defaults to true, and Excel leaves it out when the option is on.
+        ext.show_all_items = !matches!(pf.attribute("showAll"), Some("0" | "false"));
         let mut custom_subs = Vec::new();
         for &(attr_name, agg) in &[
             ("sumSubtotal", Agg::Sum),
@@ -1506,11 +1524,20 @@ fn parse_pivot_table_xml(
     let subtotal_hidden_items = matches!(root_el.attribute("subtotalHiddenItems"), Some("1" | "true"));
     let use_custom_lists = !matches!(root_el.attribute("customListSort"), Some("0" | "false"));
     let classic_layout = matches!(root_el.attribute("gridDropZones"), Some("1" | "true"));
-    let show_empty_rows = matches!(root_el.attribute("showEmptyRow"), Some("1" | "true"));
-    let show_empty_cols = matches!(root_el.attribute("showEmptyCol"), Some("1" | "true"));
+    // Excel honors the report option only for OLAP sources. Elsewhere the fields decide, so the
+    // option stands for "every field on the axis" and the fields go back to their own setting.
+    let axis_option = |name: &str, exts: &mut [AxisFieldExt]| {
+        let on = matches!(root_el.attribute(name), Some("1" | "true")) && exts.iter().all(|ext| ext.show_all_items);
+        if on {
+            exts.iter_mut().for_each(|ext| ext.show_all_items = false);
+        }
+        on
+    };
+    let show_empty_rows = axis_option("showEmptyRow", &mut row_ext);
+    let show_empty_cols = axis_option("showEmptyCol", &mut col_ext);
     let field_list_sort_az = matches!(root_el.attribute("fieldListSortAscending"), Some("1" | "true"));
     let print_drill = matches!(root_el.attribute("printDrill"), Some("1" | "true"));
-    let item_print_titles = !matches!(root_el.attribute("itemPrintTitles"), Some("0" | "false"));
+    let item_print_titles = matches!(root_el.attribute("itemPrintTitles"), Some("1" | "true"));
     let field_print_titles = matches!(root_el.attribute("fieldPrintTitles"), Some("1" | "true"));
     let enable_drill = !matches!(root_el.attribute("enableDrill"), Some("0" | "false"));
     let (alt_title, alt_desc) = document
@@ -1629,6 +1656,7 @@ fn parse_pivot_table_xml(
         calc_items,
         refresh_on_load: cache.refresh_on_load,
         auto_refresh: refresh_policy.is_some_and(|n| n.attribute("onSourceEdit") == Some("1")),
+        source_whole_columns: cache.whole_columns,
         auto_expand_source: refresh_policy.is_some_and(|n| n.attribute("expandRange") == Some("1")),
         ..PivotTableOptions::default()
     };

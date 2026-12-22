@@ -331,3 +331,126 @@ fn reordered_source_columns_are_followed_by_header() {
     assert_eq!(app.wb.pivots[0].spec.values[0].col, 3);
     assert_eq!(total(&app), 78.0);
 }
+
+fn select_row(app: &mut SheetApp, label: &str, col: u32) {
+    let row = (0..200).find(|&r| (0..col).any(|c| app.wb.sheet(1).value(r, c).display() == label)).unwrap();
+    app.sel = (row, col);
+    app.sel_end = app.sel;
+}
+
+#[test]
+fn sorting_a_value_orders_the_level_of_the_clicked_row() {
+    let _env = TestEnv::new("pivot-sort-level");
+    let mut app = app_with_data(12);
+    add_report(&mut app, 12, &[0, 1], &[2]);
+    let sorts = |app: &SheetApp| app.wb.pivots[0].options.row_ext.iter().map(|e| e.sort).collect::<Vec<_>>();
+    let start = sorts(&app);
+    select_row(&mut app, "Pen", 2);
+    app.pivot_quick_sort(FieldSortMode::ValueDesc(0));
+    assert_eq!(sorts(&app), [start[0], FieldSortMode::ValueDesc(0)]);
+    assert_matches_model(&app);
+    select_row(&mut app, "East 汇总", 2);
+    app.pivot_quick_sort(FieldSortMode::ValueAsc(0));
+    assert_eq!(sorts(&app), [FieldSortMode::ValueAsc(0), FieldSortMode::ValueDesc(0)]);
+    assert_matches_model(&app);
+}
+
+#[test]
+fn duplicating_a_sheet_copies_its_report_and_can_be_undone() {
+    let _env = TestEnv::new("pivot-duplicate-sheet");
+    let mut app = app_with_data(12);
+    add_report(&mut app, 12, &[0], &[2]);
+    let shown = lines(&app);
+    app.duplicate_sheet(1);
+    assert_eq!(app.wb.pivots.iter().map(|p| p.target_sheet).collect::<Vec<_>>(), [1, 2]);
+    let copy = app.wb.pivots[1].id;
+    app.wb.sheets[0].set(1, 2, number(1001.0));
+    app.recompute_pivot_by_id(copy, "刷新", false);
+    let rect = app.wb.pivots[1].rect;
+    assert_eq!(app.wb.sheet(2).value(rect.2, rect.3), Value::Number(1078.0), "the copy refreshes by itself");
+    assert_eq!(lines(&app), shown, "the original stays as it was");
+    app.wb.sheets[0].set(1, 2, number(1.0));
+    app.recompute_pivot_by_id(copy, "刷新", false);
+    app.do_undo(false);
+    assert_eq!((app.wb.sheets.len(), app.wb.pivots.len()), (2, 1));
+    app.do_undo(true);
+    assert_eq!((app.wb.sheets.len(), app.wb.pivots.len()), (3, 2));
+    assert_eq!((app.wb.pivots[1].id, app.wb.pivots[1].target_sheet), (copy, 2));
+    app.recompute_pivot_by_id(copy, "刷新", false);
+    assert_eq!(app.wb.sheet(2).value(rect.2, rect.3), Value::Number(78.0));
+}
+
+/// 两张报表共用一个“地区”切片器，第二张放在第 10 列。
+fn connected_reports() -> Box<SheetApp> {
+    let mut app = app_with_data(12);
+    add_report(&mut app, 12, &[1], &[2]);
+    add_report(&mut app, 12, &[3], &[2]);
+    app.wb.sheets.push(Sheet::new("Report2"));
+    let mut second = app.wb.pivots.pop().unwrap();
+    second.name = "P2".into();
+    second.target_sheet = 2;
+    let id = second.id;
+    app.wb.pivots.push(second);
+    for model in &mut app.wb.pivots {
+        model.options.slicers.push(PivotSlicerSpec { cache_name: "Slicer_Region".into(), ..slicer(0) });
+    }
+    app.recompute_pivot_by_id(id, "init", false);
+    let first = app.wb.pivots[0].id;
+    app.recompute_pivot_by_id(first, "init", false);
+    app
+}
+
+fn total_of(app: &SheetApp, index: usize) -> Value {
+    let model = &app.wb.pivots[index];
+    app.wb.sheet(model.target_sheet).value(model.rect.2, model.rect.3)
+}
+
+#[test]
+fn reports_sharing_a_slicer_are_filtered_and_cleared_together() {
+    let _env = TestEnv::new("pivot-connected-slicer");
+    let mut app = connected_reports();
+    assert_eq!((total_of(&app, 0), total_of(&app, 1)), (Value::Number(78.0), Value::Number(78.0)));
+    click_slicer(&mut app, 0, &["East"]);
+    assert_eq!((total_of(&app, 0), total_of(&app, 1)), (Value::Number(30.0), Value::Number(30.0)));
+    app.clear_pivot_items(0, false);
+    assert!(app.wb.pivots.iter().all(|p| p.options.slicer_filters.is_empty()));
+    assert_eq!((total_of(&app, 0), total_of(&app, 1)), (Value::Number(78.0), Value::Number(78.0)));
+}
+
+#[test]
+fn choosing_the_active_option_adds_no_undo_step() {
+    let _env = TestEnv::new("pivot-empty-undo");
+    let mut app = app_with_data(12);
+    add_report(&mut app, 12, &[0, 1], &[2]);
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.wb.pivots[0].modified = false;
+    let top = app.undo.top_undo_id();
+    for action in ["PivotLayoutTabular", "PivotSubtotalsBottom", "PivotGrandBoth"] {
+        app.run_pivot_command(action);
+        assert_eq!(app.undo.top_undo_id(), top, "{action}");
+    }
+    app.clear_pivot_items(0, false);
+    assert_eq!(app.undo.top_undo_id(), top, "there was no filter to clear");
+    assert!(!app.wb.pivots[0].modified);
+    app.run_pivot_command("PivotLayoutOutline");
+    assert_ne!(app.undo.top_undo_id(), top);
+    app.do_undo(false);
+    assert_eq!(app.wb.pivots[0].options.report_layout, ReportLayout::Tabular);
+    assert_matches_model(&app);
+}
+
+#[test]
+fn a_whole_column_source_follows_new_rows() {
+    let _env = TestEnv::new("pivot-whole-columns");
+    let mut app = app_with_data(12);
+    assert!(is_whole_column_text("Data!A:E") && is_whole_column_text("$A:$E") && !is_whole_column_text("Data!A1:E13"));
+    let id = add_report(&mut app, 12, &[0], &[2]);
+    app.wb.pivots[0].options.source_whole_columns = true;
+    assert_eq!(pivot_model_source_text(&app.wb.pivots[0]), "A:E");
+    app.wb.sheets[0].set(20, 0, text("South"));
+    app.wb.sheets[0].set(20, 2, number(100.0));
+    app.recompute_pivot_by_id(id, "刷新", false);
+    assert_eq!(app.wb.pivots[0].spec.source.2, 20);
+    assert_eq!(total(&app), 178.0);
+}

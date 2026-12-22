@@ -4415,7 +4415,7 @@ impl TxAction {
                         wb.calc_pending_sheets.retain(|i| i < index);
                         wb.bump_coord_epoch();
                     }
-                    SheetTabChange::Insert { removed } if redo => {
+                    SheetTabChange::Insert { removed, pivots } if redo => {
                         if *index > wb.sheets.len()
                             || !removed
                                 .as_ref()
@@ -4427,9 +4427,10 @@ impl TxAction {
                         if !crate::sheet_ops::insert_sheet(wb, *index, sh) {
                             return None;
                         }
+                        crate::sheet_ops::restore_sheet_pivots(wb, *index, pivots);
                         focus = (*index, 0, 0);
                     }
-                    SheetTabChange::Insert { removed } => {
+                    SheetTabChange::Insert { removed, pivots } => {
                         if wb.sheets.len() <= 1
                             || *index >= wb.sheets.len()
                             || wb.sheets[*index].identity != *identity
@@ -4438,6 +4439,7 @@ impl TxAction {
                         }
                         let rec = crate::sheet_ops::delete_with_history(wb, *index)?;
                         *removed = Some(Box::new(rec.sheet));
+                        *pivots = rec.pivots;
                         wb.calc_pending_sheets.remove(index);
                     }
                     SheetTabChange::Delete {
@@ -11734,7 +11736,7 @@ impl UndoStack {
     pub fn record_inserted_sheet(&mut self, wb: &Workbook, index: usize, label: &str, previous_focus: (usize, u32, u32)) {
         if let Some(sh) = wb.sheets.get(index) {
             self.push_sheet_tab(index, sh.identity, previous_focus, label,
-                crate::tx::SheetTabChange::Insert { removed: None });
+                crate::tx::SheetTabChange::Insert { removed: None, pivots: Default::default() });
         }
     }
 

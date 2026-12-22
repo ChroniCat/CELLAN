@@ -89,6 +89,7 @@ pub(crate) fn globals(
 struct Field<'a> {
     axis: u16,
     ext: Option<&'a AxisFieldExt>,
+    show_all: bool,
     parent: Option<u16>,
     calendar: Option<(usize, u16)>,
     numeric_group: Option<&'a GroupBy>,
@@ -653,7 +654,7 @@ fn view_field(out: &mut Vec<u8>, field: &mut Field, n_values: usize) -> Result<(
     let mut sort = 0xffff;
     let mut show = 0xffff;
     if let Some(ext) = field.ext {
-        flags |= u16::from(ext.show_all_items);
+        flags |= u16::from(field.show_all);
         match ext.sort {
             FieldSortMode::Source | FieldSortMode::Manual => {}
             // SxRng items are already chronological. Excel would otherwise
@@ -1360,6 +1361,8 @@ pub(crate) fn encode_one(
                     ".xls 透视表暂不支持计算筛选后隐藏项目的分类汇总"
                 );
                 field.ext = Some(ext);
+                field.show_all = ext.show_all_items
+                    || if axis == 1 { options.show_empty_rows } else { options.show_empty_cols };
                 field
                     .closed_keys
                     .extend(ext.collapsed_items.iter().map(String::as_str));

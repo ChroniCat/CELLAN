@@ -601,7 +601,10 @@ fn pivot_plan(
         return Err("透视表的源区域或起点超出工作表边界".into());
     }
     model.ensure_ext_synced();
-    if model.options.auto_expand_source
+    if model.options.source_whole_columns {
+        let reports: Vec<_> = wb.pivots.iter().filter(|p| p.target_sheet == source_idx).map(|p| p.rect).collect();
+        model.spec.source = sheetcore::pivot_source::whole_column_source(source, model.spec.source, &reports);
+    } else if model.options.auto_expand_source
         && let Some(expanded) = detect_expanded_source(source, model.spec.source)
     {
         model.spec.source = expanded;

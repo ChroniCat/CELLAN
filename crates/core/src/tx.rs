@@ -1088,6 +1088,8 @@ pub enum SheetTabChange {
     },
     Insert {
         removed: Option<Box<Sheet>>,
+        /// Pivot tables that left with the sheet when a duplicated sheet was undone.
+        pivots: DeletedSheetPivots,
     },
     Delete {
         sheet: Option<Box<Sheet>>,
@@ -5346,7 +5348,7 @@ impl WorkbookTx {
                         index,
                         identity,
                         previous_focus: focus,
-                        change: SheetTabChange::Insert { removed: None },
+                        change: SheetTabChange::Insert { removed: None, pivots: DeletedSheetPivots::default() },
                     },
                     changes: TxChangeSet {
                         meta: TxMetaChanges {
@@ -5578,7 +5580,7 @@ impl WorkbookTx {
                         index: to,
                         identity,
                         previous_focus: focus,
-                        change: SheetTabChange::Insert { removed: None },
+                        change: SheetTabChange::Insert { removed: None, pivots: DeletedSheetPivots::default() },
                     },
                     changes: TxChangeSet {
                         meta: TxMetaChanges {

@@ -354,3 +354,133 @@ fn month_groups_stay_in_calendar_order() {
         assert_eq!(grid(&loaded, 0), shown, "{group:?}");
     }
 }
+
+fn labels(wb: &Workbook, index: usize) -> Vec<String> {
+    grid(wb, index).iter().map(|r| r.iter().map(Value::display).collect::<Vec<_>>().join("|")).collect()
+}
+
+#[test]
+fn items_without_data_are_shown_when_asked_for() {
+    let mut wb = book();
+    for r in 1..=12 {
+        if wb.sheets[0].value(r, 0) == Value::text("华南") {
+            set(&mut wb.sheets[0], r, 1, Value::text("梨"));
+        } else {
+            set(&mut wb.sheets[0], r, 1, Value::text("苹果"));
+        }
+    }
+    let mut report = model(plain(&[0, 1]), Vec::new(), 3);
+    report.options.subtotal_pos = SubtotalPos::Off;
+    report.options.repeat_labels = true;
+    for ext in &mut report.options.row_ext {
+        ext.repeat_labels = true;
+    }
+    put(&mut wb, report);
+    assert_eq!(grid(&wb, 0).len(), 4, "{:?}", labels(&wb, 0));
+    wb.pivots[0].options.show_empty_rows = true;
+    let all = labels(&wb, 0);
+    assert_eq!(all.len(), 6, "{all:?}");
+    for pair in ["华东|梨|", "华南|苹果|"] {
+        assert!(all.iter().any(|line| line == pair), "{pair} in {all:?}");
+    }
+    assert_eq!(all.last().unwrap(), "总计||78");
+    wb.pivots[0].modified = true;
+    let (loaded, _) = save_and_open(&wb);
+    assert!(loaded.pivots[0].options.show_empty_rows);
+    assert_eq!(labels(&loaded, 0), all);
+}
+
+#[test]
+fn months_without_data_are_listed_when_asked_for() {
+    let mut wb = book();
+    for r in 1..=12u32 {
+        set(&mut wb.sheets[0], r, 2, Value::Number(46023.0 + f64::from(r % 2) * 90.0));
+    }
+    let mut month = AxisField::plain(2);
+    month.group = GroupBy::MonthOfYear;
+    let mut report = model(vec![month], Vec::new(), 3);
+    report.options.row_ext[0].show_all_items = true;
+    put(&mut wb, report);
+    let shown = labels(&wb, 0);
+    assert_eq!(shown.len(), 14, "header, twelve months and the total: {shown:?}");
+}
+
+#[test]
+fn a_whole_column_source_takes_in_new_records() {
+    let mut wb = book();
+    let mut report = model(plain(&[0]), Vec::new(), 3);
+    report.options.source_whole_columns = true;
+    put(&mut wb, report);
+    let (mut loaded, part) = save_and_open(&wb);
+    assert!(cache(&part).contains("ref=\"A1:D1048576\""), "{}", cache(&part));
+    assert!(loaded.pivots[0].options.source_whole_columns);
+    assert_eq!(loaded.pivots[0].spec.source, (0, 0, 12, 3));
+    assert_eq!(labels(&loaded, 0), labels(&wb, 0));
+    set(&mut loaded.sheets[0], 13, 0, Value::text("华北"));
+    set(&mut loaded.sheets[0], 13, 3, Value::Number(100.0));
+    loaded.pivots[0].spec.source =
+        sheetcore::pivot_source::whole_column_source(&loaded.sheets[0], loaded.pivots[0].spec.source, &[]);
+    assert_eq!(loaded.pivots[0].spec.source.2, 13);
+    assert_eq!(row(&grid(&loaded, 0), "总计")[1], Value::Number(178.0));
+}
+
+#[test]
+fn unusable_calculated_items_are_explained() {
+    use sheetcore::pivot_source::{CalcItemProblem as P, calculated_item_problem};
+    let wb = book();
+    let check = |rows: &[u32], cols: &[u32], name: &str, formula: &str| {
+        let mut m = model(plain(rows), plain(cols), 3);
+        m.options.calc_items = vec![(name.into(), formula.into())];
+        calculated_item_problem(&wb.sheets[0], &wb.styles, &m, name)
+    };
+    assert_eq!(check(&[0], &[], "合计", "华东+华南"), None);
+    assert_eq!(check(&[1], &[0], "合计", "华东+华南"), None, "items of a column field count too");
+    assert_eq!(check(&[0], &[], "合计", "华东+华中"), Some(P::UnknownItem("华中".into())));
+    assert_eq!(check(&[0], &[], "合计", "华东+("), Some(P::Syntax));
+    assert_eq!(check(&[0], &[], "华东", "华南*2"), Some(P::NameTaken));
+    assert_eq!(check(&[0, 1], &[], "合计", "华东+梨"), Some(P::SeveralFields));
+}
+
+#[test]
+fn compact_labels_fit_their_column() {
+    let mut wb = book();
+    let long = "二零二五年度华东区域重点客户直营渠道";
+    for r in 1..=12 {
+        set(&mut wb.sheets[0], r, 1, Value::text(long));
+    }
+    let mut report = model(plain(&[0, 2, 1]), Vec::new(), 3);
+    report.options.report_layout = ReportLayout::Compact;
+    put(&mut wb, report);
+    let sheet = &wb.sheets[1];
+    let rect = wb.pivots[0].rect;
+    let row = (rect.0..=rect.2).find(|&r| sheet.value(r, rect.1).display() == long).unwrap();
+    let indent = f32::from(wb.styles.get(sheet.style_of(row, rect.1)).indent);
+    assert!(indent >= 2.0);
+    // 与网格绘制一致：每级缩进两个字符，中文按字号 11 磅的全宽计算。
+    let needed = indent * 11.0 * 4.0 / 3.0 * 2.0 + long.chars().count() as f32 * 13.5;
+    assert!(sheet.cols.size(rect.1) >= needed, "{} < {needed}", sheet.cols.size(rect.1));
+}
+
+#[test]
+fn a_duplicated_sheet_keeps_live_reports() {
+    let mut wb = book();
+    put(&mut wb, model(plain(&[0]), Vec::new(), 3));
+    let original = wb.pivots[0].clone();
+    let mut slicer = PivotSlicerSpec { id: original.id + 1, col: 0, title: "地区".into(), ..Default::default() };
+    slicer.cache_name = "Slicer_a".into();
+    slicer.display_sheet = Some(wb.sheets[1].identity);
+    wb.pivots[0].options.slicers.push(slicer);
+    assert!(sheetcore::sheet_ops::duplicate_sheet_in_workbook(&mut wb, 1, 1, "Copy"));
+    assert_eq!(wb.pivots.len(), 2);
+    let (old, copy) = (&wb.pivots[0], &wb.pivots[1]);
+    assert_eq!((old.target_sheet, copy.target_sheet), (2, 1));
+    assert_ne!(old.id, copy.id);
+    assert_ne!(old.name, copy.name);
+    assert_ne!(old.options.slicers[0].id, copy.options.slicers[0].id);
+    assert_ne!(old.options.slicers[0].cache_name, copy.options.slicers[0].cache_name);
+    assert_eq!((&copy.source_sheet, copy.spec.source, copy.rect), (&old.source_sheet, old.spec.source, old.rect));
+    let (loaded, _) = save_and_open(&wb);
+    let names: Vec<_> = loaded.pivots.iter().map(|p| loaded.sheets[p.target_sheet].name.clone()).collect();
+    assert!(names.contains(&"Copy".to_owned()) && names.contains(&"Report".to_owned()), "{names:?}");
+    assert!(loaded.pivots.iter().all(|p| p.options.slicers.len() == 1));
+}

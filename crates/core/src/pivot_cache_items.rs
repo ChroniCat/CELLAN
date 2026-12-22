@@ -92,12 +92,6 @@ impl CacheItems {
         self.calculated_from.is_some_and(|first| index >= first)
     }
 
-    pub fn index(&self, value: &Value, is_date: bool) -> Option<usize> {
-        self.by_value
-            .get(&CacheKey::from_value(value, is_date))
-            .copied()
-    }
-
     pub fn uses_date_format(&self) -> bool {
         self.is_date.contains(&true)
             && self

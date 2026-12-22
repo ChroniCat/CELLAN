@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-pivot-table.txt (46 required regressions)
+# Domain data-integrity manifest: core-pivot-table.txt (52 required regressions)
 core-lib table_calculated_column_formulas_match_ordered_insertions
 core-lib table_sync::tests::table_palette_uses_inline_wire_and_rebases_only_against_matching_styles
 core-lib table_filters::tests::gen6_sheet_filter_coexists_with_legacy_table_slot_and_rejects_overlap
@@ -45,3 +45,9 @@ core-test:core_pivot pivot_accuracy::timeline_and_automatic_ranges_follow_new_re
 core-test:core_pivot pivot_accuracy::timeline_on_a_row_field_is_not_imported_as_a_second_filter
 core-test:core_pivot pivot_accuracy::slicers_work_with_blank_repeated_and_multi_line_headers
 core-test:core_pivot pivot_accuracy::month_groups_stay_in_calendar_order
+core-test:core_pivot pivot_accuracy::items_without_data_are_shown_when_asked_for
+core-test:core_pivot pivot_accuracy::months_without_data_are_listed_when_asked_for
+core-test:core_pivot pivot_accuracy::a_whole_column_source_takes_in_new_records
+core-test:core_pivot pivot_accuracy::unusable_calculated_items_are_explained
+core-test:core_pivot pivot_accuracy::compact_labels_fit_their_column
+core-test:core_pivot pivot_accuracy::a_duplicated_sheet_keeps_live_reports
