@@ -555,7 +555,7 @@ pub(crate) fn draw_status_history_popup(
                                                         {
                                                             action = Some(
                                                                 StatusHistoryPopupAction::CopyOne(
-                                                                    entry.text.clone(),
+                                                                    crate::i18n::tr_status(&entry.text),
                                                                 ),
                                                             );
                                                         }
@@ -563,9 +563,10 @@ pub(crate) fn draw_status_history_popup(
                                                 );
                                             });
                                             ui.add_space(2.0);
+                                            let display_text = crate::i18n::tr_status(&entry.text);
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(&entry.text)
+                                                    egui::RichText::new(&display_text)
                                                         .size(12.0)
                                                         .color(pal.text),
                                                 )

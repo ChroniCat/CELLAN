@@ -6217,7 +6217,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     } else if rd.status.is_empty() || rd.status == "就绪" {
                         crate::i18n::pick("就绪", "Ready").to_string()
                     } else {
-                        rd.status.to_string()
+                        crate::i18n::tr_status(rd.status)
                     }
                 };
                 ui.label(
@@ -6553,12 +6553,13 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             }
                             let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
                             if let Some(txt) = status_text {
-                                    let msg_tip = if crate::i18n::is_en() {
-                                        format!("{txt}\nClick to view message history")
-                                    } else {
-                                        format!("{txt}\n点击查看消息历史")
-                                    };
-                                    let msg_resp = ui
+                                let txt = crate::i18n::tr_status(&txt);
+                                let msg_tip = if crate::i18n::is_en() {
+                                    format!("{txt}\nClick to view message history")
+                                } else {
+                                    format!("{txt}\n点击查看消息历史")
+                                };
+                                let msg_resp = ui
                                     .add_sized(
                                         [max_width, 18.0],
                                         egui::Label::new(
