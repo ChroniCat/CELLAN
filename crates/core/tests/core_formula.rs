@@ -32,6 +32,8 @@ mod calc_ux_fixes;
 mod comparison_semantics;
 #[path = "conditional_financial_regressions.rs"]
 mod conditional_financial_regressions;
+#[path = "crash_hang_guards.rs"]
+mod crash_hang_guards;
 #[path = "criteria_lookup_parity.rs"]
 mod criteria_lookup_parity;
 #[path = "displayed_precision_incremental.rs"]

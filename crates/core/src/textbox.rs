@@ -2372,7 +2372,7 @@ fn collect_anchor_display_shapes(
                 }
             }
             "grpSp" => {
-                collect_grp_sp_node(xml, child, from, to, edit_as, [0.0, 0.0, 1.0, 1.0], palette, out);
+                collect_grp_sp_node(xml, child, from, to, edit_as, [0.0, 0.0, 1.0, 1.0], palette, 0, out);
             }
             _ => {}
         }
@@ -2416,6 +2416,10 @@ fn map_sub_rect(parent: [f32; 4], ch: (f64, f64, f64, f64), item: (f64, f64, f64
     [fx0, fy0, fx1, fy1]
 }
 
+/// 组合图形展开的最大嵌套层数；更深的内容不展示（原始部件仍原样保留），防止畸形文件爆栈。
+const MAX_GROUP_DEPTH: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
 fn collect_grp_sp_node(
     xml: &str,
     grp: roxmltree::Node<'_, '_>,
@@ -2424,8 +2428,12 @@ fn collect_grp_sp_node(
     edit_as: AnchorEditAs,
     parent_rect: [f32; 4],
     palette: &[[u8; 3]],
+    depth: usize,
     out: &mut Vec<DisplayShape>,
 ) {
+    if depth >= MAX_GROUP_DEPTH {
+        return;
+    }
     let Some(grp_pr) = grp
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "grpSpPr")
@@ -2546,7 +2554,7 @@ fn collect_grp_sp_node(
                     continue;
                 };
                 let nested_rect = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
-                collect_grp_sp_node(xml, child, from, to, edit_as, nested_rect, palette, out);
+                collect_grp_sp_node(xml, child, from, to, edit_as, nested_rect, palette, depth + 1, out);
             }
             _ => {}
         }
@@ -3885,6 +3893,35 @@ mod tests {
     use super::*;
 
     const SHEET: &str = "<worksheet><sheetData/><drawing r:id=\"rId1\"/></worksheet>";
+
+    /// `depth` 层组合图形，每层各带一个矩形。
+    fn nested_groups(depth: usize) -> String {
+        let xfrm = r#"<a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/><a:chOff x="0" y="0"/><a:chExt cx="100" cy="100"/></a:xfrm>"#;
+        let open = format!(
+            r#"<xdr:grpSp><xdr:grpSpPr>{xfrm}</xdr:grpSpPr><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="s"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="50" cy="50"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr></xdr:sp>"#
+        );
+        format!(
+            r#"<xdr:wsDr {NS}><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>{}{}<xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#,
+            open.repeat(depth),
+            "</xdr:grpSp>".repeat(depth)
+        )
+    }
+
+    #[test]
+    fn deeply_nested_groups_stop_at_limit_without_stack_overflow() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                assert_eq!(parse_display_shapes_with_theme(&nested_groups(3), &[]).len(), 3);
+                assert_eq!(
+                    parse_display_shapes_with_theme(&nested_groups(20_000), &[]).len(),
+                    MAX_GROUP_DEPTH
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn rewrite_keeps_pictures() {

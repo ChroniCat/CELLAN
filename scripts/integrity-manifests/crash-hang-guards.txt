@@ -1,0 +1,12 @@
+# Crash/hang guards: formula stack depth, unbounded numeric loops, dropdown sort total order, nested drawing groups, iteration cap, oversized preview textures, tall default rows.
+core-test:core_formula crash_hang_guards::nested_parentheses_with_long_chains_stay_within_main_thread_stack
+core-test:core_formula crash_hang_guards::flattened_nested_chains_keep_operator_order
+core-test:core_formula crash_hang_guards::factorial_and_combination_functions_return_promptly_for_huge_arguments
+core-test:core_formula crash_hang_guards::factorial_and_combination_functions_keep_ordinary_results
+core-test:core_formula crash_hang_guards::large_range_algorithms_agree_with_term_by_term_results
+core-test:core_formula crash_hang_guards::dropdown_sort_survives_nan_and_infinity_text
+core-test:core_formula crash_hang_guards::oversized_iteration_limit_is_capped_during_recalc
+core-lib patch::tests::calc_iteration_count_is_clamped_to_excel_limit
+core-lib textbox::tests::deeply_nested_groups_stop_at_limit_without_stack_overflow
+app-bin print_studio::tests::preview_texture_cache_downscales_images_beyond_gpu_side_limit
+app-bin autofit::tests::wrapped_autofit_survives_default_row_height_above_409

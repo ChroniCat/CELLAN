@@ -887,6 +887,18 @@ pub fn replace_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calc_iteration_count_is_clamped_to_excel_limit() {
+        let count = |attr: &str| {
+            calc_iteration_xml(&format!(r#"<workbook><calcPr iterate="1" {attr}/></workbook>"#))
+                .map(|(_, n, _)| n)
+        };
+        assert_eq!(count(r#"iterateCount="4294967295""#), Some(32_767));
+        assert_eq!(count(r#"maxIterations="10000000""#), Some(32_767));
+        assert_eq!(count(r#"iterateCount="0""#), Some(1));
+        assert_eq!(count(r#"iterateCount="250""#), Some(250));
+    }
     use std::io::Read;
 
     #[test]
@@ -5719,12 +5731,12 @@ pub(crate) fn calc_iteration_xml(xml: &str) -> Option<(bool, u32, f64)> {
                         "iterate" => iterate = Some(v == "1" || v.eq_ignore_ascii_case("true")),
                         "iterateCount" => {
                             if let Ok(n) = v.parse::<u32>() {
-                                std_iter = Some(n.max(1));
+                                std_iter = Some(n.clamp(1, crate::formula::MAX_CALC_ITERATIONS));
                             }
                         }
                         "maxIterations" => {
                             if let Ok(n) = v.parse::<u32>() {
-                                legacy_iter = Some(n.max(1));
+                                legacy_iter = Some(n.clamp(1, crate::formula::MAX_CALC_ITERATIONS));
                             }
                         }
                         "iterateDelta" => {

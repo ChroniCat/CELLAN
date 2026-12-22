@@ -283,6 +283,111 @@ pub(super) fn munit(args: &[Arg]) -> Result<FValue, ErrKind> {
     Ok(FValue::Array(Arc::new(super::value::Array::new(n, n, out))))
 }
 
+/// 逐项累加（概率区间、VDB 逐期递推）的直接计算上限；更长的输入改用下面的有界算法。
+const MAX_DIRECT_TERMS: f64 = 100_000.0;
+/// `unimodal_range_mass` 的总步数上限，超出返回 #NUM!，保证单次求值有界。
+const MAX_UNIMODAL_STEPS: usize = 5_000_000;
+/// f64 能逐一表示的最大整数；超过后 `i + 1.0 == i`，逐项递推不再前进。
+const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
+
+/// 先增后减的离散分布在 `range` 内的概率。从峰值按相邻项之比向两侧递推，再以总质量归一，
+/// 只走峰值附近的有效项，也不经过大参数下会丢精度的 `gamma_ln` 相减。
+/// `up(i)` = 质量(i+1)/质量(i)，`down(i)` = 质量(i-1)/质量(i)。
+fn unimodal_range_mass(
+    support: (f64, f64),
+    range: (f64, f64),
+    mode: f64,
+    up: impl Fn(f64) -> f64,
+    down: impl Fn(f64) -> f64,
+) -> Result<f64, ErrKind> {
+    const NEGLIGIBLE: f64 = f64::EPSILON / 16.0;
+    if support.1 > MAX_EXACT_INT {
+        return Err(ErrKind::Num);
+    }
+    let peak = mode.floor().clamp(support.0, support.1);
+    let inside = |i: f64| i >= range.0 && i <= range.1;
+    let mut total = 1.0f64;
+    let mut part = if inside(peak) { 1.0f64 } else { 0.0 };
+    let mut steps = 0usize;
+    for upward in [true, false] {
+        let mut i = peak;
+        let mut mass = 1.0f64;
+        while if upward { i < support.1 } else { i > support.0 } {
+            mass *= if upward { up(i) } else { down(i) };
+            i += if upward { 1.0 } else { -1.0 };
+            total += mass;
+            if inside(i) {
+                part += mass;
+            }
+            let range_done = if upward { i >= range.1 } else { i <= range.0 };
+            if mass == 0.0
+                || (mass <= total * NEGLIGIBLE && (range_done || mass <= part * NEGLIGIBLE))
+            {
+                break;
+            }
+            steps += 1;
+            if steps > MAX_UNIMODAL_STEPS {
+                return Err(ErrKind::Num);
+            }
+        }
+    }
+    Ok(part / total)
+}
+
+/// 在整数 `[0, hi]` 上找第一个使单调条件成立的值；都不成立时返回 `hi`。
+fn first_period(hi: f64, holds: impl Fn(f64) -> bool) -> f64 {
+    if holds(0.0) {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (0.0f64, hi);
+    while hi - lo > 1.0 {
+        let mid = ((lo + hi) / 2.0).floor();
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if holds(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// 期数极多时的 VDB：余额递减段是等比数列，转直线后是常数，直接取两端累计折旧之差。
+/// 要求 `0 < rate < 1`、`cost > salvage`。
+fn vdb_closed_form(
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    (start, end): (f64, f64),
+    rate: f64,
+    no_switch: bool,
+) -> f64 {
+    let decay = (-rate).ln_1p();
+    let book = |p: f64| cost * (p * decay).exp();
+    let last = (life.ceil() - 1.0).max(0.0);
+    // 余额触及残值的那一期；转直线只可能发生在它之前（含当期）。
+    let exhausted = first_period(last, |p| book(p) * (1.0 - rate) <= salvage);
+    let switches = |p: f64| book(p) - salvage > book(p) * rate * (life - p);
+    let switch = if no_switch { exhausted } else { first_period(exhausted, switches) };
+    let switched = !no_switch && switches(switch);
+    let declining = |t: f64| {
+        let p = t.floor();
+        let left = book(p).max(salvage);
+        cost - left + (left * rate).min(left - salvage) * (t - p)
+    };
+    let accumulated = |t: f64| {
+        if switched && t > switch {
+            let left = book(switch).max(salvage);
+            cost - left + (left - salvage) * ((t - switch) / (life - switch))
+        } else {
+            declining(t)
+        }
+    };
+    accumulated(end) - accumulated(start)
+}
+
 fn binom_pmf_safe(k: f64, n: f64, p: f64) -> f64 {
     if p == 0.0 {
         return if k == 0.0 { 1.0 } else { 0.0 };
@@ -1026,10 +1131,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if x >= hi {
                 return Ok(FValue::number(1.0));
             }
+            if x > MAX_EXACT_INT {
+                return Err(ErrKind::Num);
+            }
+            let pmf = |i: f64| (ln_c(k, i) + ln_c(big - k, n - i) - ln_c(big, n)).exp();
+            if x - lo > MAX_DIRECT_TERMS {
+                let rest = big - k - n;
+                let mass = unimodal_range_mass(
+                    (lo, hi),
+                    (lo, x),
+                    (n + 1.0) * ((k + 1.0) / (big + 2.0)),
+                    |i| (k - i) / (i + 1.0) * ((n - i) / (rest + i + 1.0)),
+                    |i| i / (k - i + 1.0) * ((rest + i) / (n - i + 1.0)),
+                )?;
+                return Ok(FValue::number(mass));
+            }
             let mut s = 0.0;
             let mut i = x;
             while i >= lo {
-                s += (ln_c(k, i) + ln_c(big - k, n - i) - ln_c(big, n)).exp();
+                s += pmf(i);
                 i -= 1.0;
             }
             Ok(FValue::number(s.min(1.0)))
@@ -2026,10 +2146,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < -1 {
                 return Err(ErrKind::Num);
             }
-            let mut v = 1.0;
+            let mut v = 1.0f64;
             let mut i = n;
             while i > 1 {
                 v *= i as f64;
+                if v.is_infinite() {
+                    return Err(ErrKind::Num);
+                }
                 i -= 2;
             }
             Ok(FValue::number(v))
@@ -2040,10 +2163,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 0 || k < 0 || (n == 0 && k > 0) {
                 return Err(ErrKind::Num);
             }
-            let nn = n + k - 1;
+            // C(n+k-1, k) = C(n+k-1, n-1)，取较小一侧。
+            let nn = n.saturating_add(k).saturating_sub(1);
             let mut v = 1.0f64;
-            for i in 0..k {
+            for i in 0..k.min((n - 1).max(0)) {
                 v = v * (nn - i) as f64 / (i + 1) as f64;
+                if v.is_infinite() {
+                    return Err(ErrKind::Num);
+                }
             }
             Ok(FValue::number(v.round()))
         }),
@@ -2053,9 +2180,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 0 || k < 0 || k > n {
                 return Err(ErrKind::Num);
             }
-            let mut v = 1.0;
+            let mut v = 1.0f64;
             for i in 0..k {
                 v *= (n - i) as f64;
+                if v.is_infinite() {
+                    return Err(ErrKind::Num);
+                }
             }
             Ok(FValue::number(v))
         }),
@@ -2751,6 +2881,16 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Ok(FValue::number(0.0));
             }
             let rate = (factor / life).min(1.0);
+            if end > MAX_DIRECT_TERMS && rate < 1.0 {
+                return Ok(FValue::number(vdb_closed_form(
+                    cost,
+                    salvage,
+                    life,
+                    (start, end),
+                    rate,
+                    no_switch,
+                )));
+            }
             let mut book = cost;
             let mut total = 0.0;
             let mut period = 0.0f64;
@@ -3445,6 +3585,23 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             if n < 0 || s1 < 0 || s1 > s2 || s2 > n {
                 return Err(ErrKind::Num);
+            }
+            if (s2 - s1) as f64 > MAX_DIRECT_TERMS && p > 0.0 && p < 1.0 {
+                let trials = n as f64;
+                let odds = p / (1.0 - p);
+                let mass = unimodal_range_mass(
+                    (0.0, trials),
+                    (s1 as f64, s2 as f64),
+                    (trials + 1.0) * p,
+                    |k| (trials - k) / (k + 1.0) * odds,
+                    |k| k / (trials - k + 1.0) / odds,
+                )?;
+                return Ok(FValue::number(mass));
+            }
+            if p == 0.0 || p == 1.0 {
+                // 全部质量集中在一个点上，不必逐项扫描。
+                let point = if p == 0.0 { 0 } else { n };
+                return Ok(FValue::number(if (s1..=s2).contains(&point) { 1.0 } else { 0.0 }));
             }
             let mut acc = 0.0;
             for k in s1..=s2 {

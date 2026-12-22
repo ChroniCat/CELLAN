@@ -161,7 +161,7 @@ impl ImgCache {
         4096
     }
 
-    fn decode_color_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
+    pub(crate) fn decode_color_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
         let mut img = image::load_from_memory(bytes).ok()?;
         let (w, h) = (img.width(), img.height());
         if max_dim > 0 && (w > max_dim || h > max_dim) {

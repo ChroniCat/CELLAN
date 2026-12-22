@@ -240,6 +240,32 @@ const MAX_PARSE_DEPTH: usize = 128;
 const MAX_AST_HEIGHT: usize = 256;
 /// 扁平二元链最大项数（支持 Excel 8,192 字符及 65,536 字节内所有长公式如 4,096 项连加，保持 O(1) 栈深度）
 const MAX_BINARY_CHAIN: usize = 16_384;
+/// 迭代计算遍数上限（与 Excel 一致）；文件或协作对端给出的更大值按此截断，避免不收敛的环近似死循环。
+pub(crate) const MAX_CALC_ITERATIONS: u32 = 32_767;
+
+/// 递归处理语法树前确保剩余栈充足。公式可能在只有 1 MiB 栈的主线程上、较深的界面调用里求值。
+#[inline]
+fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, f)
+}
+
+impl Node {
+    /// 是否含子表达式，即继续下探会加深递归。
+    #[inline]
+    fn is_nested(&self) -> bool {
+        matches!(
+            self,
+            Node::Binary(..)
+                | Node::Unary(..)
+                | Node::Percent(..)
+                | Node::Implicit(..)
+                | Node::Func(..)
+                | Node::Union(..)
+                | Node::DynRange(..)
+                | Node::Intersect(..)
+        )
+    }
+}
 
 #[inline]
 fn binop_to_code(op: BinOp) -> f64 {
@@ -624,6 +650,57 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     depth: usize,
+    /// 最近一次 `parse_*` 返回的子树高度。括号不产生节点但会叠加内层链高，
+    /// 只看语法深度会漏算，必须按真实高度限制。
+    height: usize,
+}
+
+/// 左结合二元链。累计高度将超过 `MAX_AST_HEIGHT` 时改存为扁平 `InternalBinChain`，此后整条链只占一层。
+struct BinaryChain {
+    left: Node,
+    flat: Option<Vec<Node>>,
+    terms: usize,
+    base_height: usize,
+    rhs_height: usize,
+    height: usize,
+}
+
+impl BinaryChain {
+    fn new(left: Node, height: usize) -> Self {
+        Self { left, flat: None, terms: 0, base_height: height, rhs_height: 0, height }
+    }
+
+    fn push(&mut self, op: BinOp, right: Node, right_height: usize) -> Result<(), ErrKind> {
+        self.terms += 1;
+        if self.terms > MAX_BINARY_CHAIN {
+            return Err(ErrKind::Value);
+        }
+        self.rhs_height = self.rhs_height.max(right_height);
+        let nested_height = self.height.max(right_height) + 1;
+        if self.flat.is_none() {
+            let left = std::mem::replace(&mut self.left, Node::Empty);
+            if nested_height <= MAX_AST_HEIGHT {
+                self.left = Node::Binary(op, Box::new(left), Box::new(right));
+                self.height = nested_height;
+                return Ok(());
+            }
+            self.flat = Some(Parser::flatten_left_binary_chain(left, self.terms - 1));
+        }
+        if let Some(items) = &mut self.flat {
+            items.push(Node::Number(binop_to_code(op)));
+            items.push(right);
+        }
+        self.height = self.base_height.max(self.rhs_height) + 1;
+        Ok(())
+    }
+
+    fn finish(self, parser: &mut Parser) -> Node {
+        parser.height = self.height;
+        match self.flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => self.left,
+        }
+    }
 }
 
 impl Parser {
@@ -683,7 +760,7 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Node, ErrKind> {
         self.enter()?;
-        let res = self.parse_cmp();
+        let res = grow_stack(|| self.parse_cmp());
         self.leave();
         res
     }
@@ -714,10 +791,18 @@ impl Parser {
         flat
     }
 
+    /// 给最近返回的子树再包一层；后缀与引用运算符没有扁平表示，超高时拒绝。
+    fn wrap_height(&mut self, inner: usize) -> Result<(), ErrKind> {
+        self.height = inner + 1;
+        if self.height > MAX_AST_HEIGHT * 2 {
+            return Err(ErrKind::Value);
+        }
+        Ok(())
+    }
+
     fn parse_cmp(&mut self) -> Result<Node, ErrKind> {
-        let mut left = self.parse_concat()?;
-        let mut chain = 0usize;
-        let mut flat: Option<Vec<Node>> = None;
+        let left = self.parse_concat()?;
+        let mut chain = BinaryChain::new(left, self.height);
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("=")) => BinOp::Eq,
@@ -728,80 +813,34 @@ impl Parser {
                 Some(Tok::Op(">=")) => BinOp::Ge,
                 _ => break,
             };
-            chain += 1;
-            if chain > MAX_BINARY_CHAIN {
-                return Err(ErrKind::Value);
-            }
             self.pos += 1;
             let right = self.parse_concat()?;
-            if let Some(items) = &mut flat {
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-            } else if self.depth + chain > MAX_AST_HEIGHT {
-                let mut items = Self::flatten_left_binary_chain(
-                    std::mem::replace(&mut left, Node::Empty),
-                    chain - 1,
-                );
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-                flat = Some(items);
-            } else {
-                left = Node::Binary(op, Box::new(left), Box::new(right));
-            }
+            chain.push(op, right, self.height)?;
         }
-        Ok(match flat {
-            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
-            None => left,
-        })
+        Ok(chain.finish(self))
     }
 
     fn parse_concat(&mut self) -> Result<Node, ErrKind> {
-        let mut left = self.parse_add()?;
-        let mut chain = 0usize;
-        let mut flat: Option<Vec<Node>> = None;
+        let left = self.parse_add()?;
+        let mut chain = BinaryChain::new(left, self.height);
         while matches!(self.peek(), Some(Tok::Op("&"))) {
-            chain += 1;
-            if chain > MAX_BINARY_CHAIN {
-                return Err(ErrKind::Value);
-            }
             self.pos += 1;
             let right = self.parse_add()?;
-            if let Some(items) = &mut flat {
-                items.push(Node::Number(binop_to_code(BinOp::Concat)));
-                items.push(right);
-            } else if self.depth + chain > MAX_AST_HEIGHT {
-                let mut items = Self::flatten_left_binary_chain(
-                    std::mem::replace(&mut left, Node::Empty),
-                    chain - 1,
-                );
-                items.push(Node::Number(binop_to_code(BinOp::Concat)));
-                items.push(right);
-                flat = Some(items);
-            } else {
-                left = Node::Binary(BinOp::Concat, Box::new(left), Box::new(right));
-            }
+            chain.push(BinOp::Concat, right, self.height)?;
         }
-        Ok(match flat {
-            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
-            None => left,
-        })
+        Ok(chain.finish(self))
     }
 
     fn parse_add(&mut self) -> Result<Node, ErrKind> {
         let starts_formula = self.pos == 0;
-        let mut left = self.parse_mul()?;
-        let mut chain = 0usize;
-        let mut flat: Option<Vec<Node>> = None;
+        let left = self.parse_mul()?;
+        let mut chain = BinaryChain::new(left, self.height);
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("+")) => BinOp::Add,
                 Some(Tok::Op("-")) => BinOp::Sub,
                 _ => break,
             };
-            chain += 1;
-            if chain > MAX_BINARY_CHAIN {
-                return Err(ErrKind::Value);
-            }
             self.pos += 1;
             let right = self.parse_mul()?;
             let op = if starts_formula && self.depth == 1 && self.pos == self.toks.len() {
@@ -809,94 +848,36 @@ impl Parser {
             } else {
                 op
             };
-            if let Some(items) = &mut flat {
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-            } else if self.depth + chain > MAX_AST_HEIGHT {
-                let mut items = Self::flatten_left_binary_chain(
-                    std::mem::replace(&mut left, Node::Empty),
-                    chain - 1,
-                );
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-                flat = Some(items);
-            } else {
-                left = Node::Binary(op, Box::new(left), Box::new(right));
-            }
+            chain.push(op, right, self.height)?;
         }
-        Ok(match flat {
-            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
-            None => left,
-        })
+        Ok(chain.finish(self))
     }
 
     fn parse_mul(&mut self) -> Result<Node, ErrKind> {
-        let mut left = self.parse_pow()?;
-        let mut chain = 0usize;
-        let mut flat: Option<Vec<Node>> = None;
+        let left = self.parse_pow()?;
+        let mut chain = BinaryChain::new(left, self.height);
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("*")) => BinOp::Mul,
                 Some(Tok::Op("/")) => BinOp::Div,
                 _ => break,
             };
-            chain += 1;
-            if chain > MAX_BINARY_CHAIN {
-                return Err(ErrKind::Value);
-            }
             self.pos += 1;
             let right = self.parse_pow()?;
-            if let Some(items) = &mut flat {
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-            } else if self.depth + chain > MAX_AST_HEIGHT {
-                let mut items = Self::flatten_left_binary_chain(
-                    std::mem::replace(&mut left, Node::Empty),
-                    chain - 1,
-                );
-                items.push(Node::Number(binop_to_code(op)));
-                items.push(right);
-                flat = Some(items);
-            } else {
-                left = Node::Binary(op, Box::new(left), Box::new(right));
-            }
+            chain.push(op, right, self.height)?;
         }
-        Ok(match flat {
-            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
-            None => left,
-        })
+        Ok(chain.finish(self))
     }
 
     fn parse_pow(&mut self) -> Result<Node, ErrKind> {
-        let mut left = self.parse_unary()?;
-        let mut chain = 0usize;
-        let mut flat: Option<Vec<Node>> = None;
+        let left = self.parse_unary()?;
+        let mut chain = BinaryChain::new(left, self.height);
         while matches!(self.peek(), Some(Tok::Op("^"))) {
-            chain += 1;
-            if chain > MAX_BINARY_CHAIN {
-                return Err(ErrKind::Value);
-            }
             self.pos += 1;
             let right = self.parse_unary()?;
-            if let Some(items) = &mut flat {
-                items.push(Node::Number(binop_to_code(BinOp::Pow)));
-                items.push(right);
-            } else if self.depth + chain > MAX_AST_HEIGHT {
-                let mut items = Self::flatten_left_binary_chain(
-                    std::mem::replace(&mut left, Node::Empty),
-                    chain - 1,
-                );
-                items.push(Node::Number(binop_to_code(BinOp::Pow)));
-                items.push(right);
-                flat = Some(items);
-            } else {
-                left = Node::Binary(BinOp::Pow, Box::new(left), Box::new(right));
-            }
+            chain.push(BinOp::Pow, right, self.height)?;
         }
-        Ok(match flat {
-            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
-            None => left,
-        })
+        Ok(chain.finish(self))
     }
 
     fn parse_postfix(&mut self) -> Result<Node, ErrKind> {
@@ -919,6 +900,7 @@ impl Parser {
                     return Err(ErrKind::Value);
                 }
                 let mut call = vec![node];
+                let mut inner = self.height;
                 if !self.eat(&Tok::RParen) {
                     loop {
                         if matches!(self.peek(), Some(Tok::Comma)) {
@@ -929,6 +911,7 @@ impl Parser {
                             break;
                         } else {
                             call.push(self.parse_expr()?);
+                            inner = inner.max(self.height);
                         }
                         if self.eat(&Tok::Comma) {
                             continue;
@@ -939,6 +922,7 @@ impl Parser {
                         return Err(ErrKind::Value);
                     }
                 }
+                self.wrap_height(inner)?;
                 node = Node::Func(FuncName::from_id(FuncId::InternalCall), call);
             }
         }
@@ -948,7 +932,9 @@ impl Parser {
             if self.depth + postfix_chain > MAX_AST_HEIGHT {
                 return Err(ErrKind::Value);
             }
+            let inner = self.height;
             let rhs = self.parse_primary()?;
+            self.wrap_height(inner.max(self.height))?;
             node = Node::DynRange(Box::new(node), Box::new(rhs));
         }
         // 空格交集运算符：`A1:C5 B2:D6` / `RowName ColName` / `E1# E2:E5` / `A1:C3 INDEX(...)` / `(D1:D3) (D2:D3)`
@@ -968,15 +954,19 @@ impl Parser {
                 if self.depth + postfix_chain > MAX_AST_HEIGHT {
                     return Err(ErrKind::Value);
                 }
+                let left_height = self.height;
                 let mut rhs = self.parse_primary()?;
                 while self.eat(&Tok::Colon) {
                     postfix_chain += 1;
                     if self.depth + postfix_chain > MAX_AST_HEIGHT {
                         return Err(ErrKind::Value);
                     }
+                    let inner = self.height;
                     let tail = self.parse_primary()?;
+                    self.wrap_height(inner.max(self.height))?;
                     rhs = Node::DynRange(Box::new(rhs), Box::new(tail));
                 }
+                self.wrap_height(left_height.max(self.height))?;
                 node = Node::Intersect(Box::new(node), Box::new(rhs));
             }
         }
@@ -989,6 +979,7 @@ impl Parser {
             if matches!(self.peek(), Some(Tok::Op("-"))) {
                 self.pos += 1;
                 let e = self.parse_unary()?;
+                self.wrap_height(self.height)?;
                 return Ok(Node::Unary(true, Box::new(e)));
             }
             if matches!(self.peek(), Some(Tok::Op("+"))) {
@@ -1002,6 +993,7 @@ impl Parser {
                 } else {
                     self.parse_postfix()?
                 };
+                self.wrap_height(self.height)?;
                 Node::Implicit(Box::new(inner))
             } else {
                 self.parse_postfix()?
@@ -1013,6 +1005,7 @@ impl Parser {
                     return Err(ErrKind::Value);
                 }
                 self.pos += 1;
+                self.wrap_height(self.height)?;
                 node = Node::Percent(Box::new(node));
             }
             Ok(node)
@@ -1022,6 +1015,8 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Node, ErrKind> {
+        // 叶子高 1；含子表达式的分支在返回前改写为自己的高度。
+        self.height = 1;
         match self.next() {
             Some(Tok::Num(n)) => Ok(Node::Number(n)),
             Some(Tok::Str(s)) => Ok(Node::Text(crate::model::intern_short_str(&s))),
@@ -1030,8 +1025,10 @@ impl Parser {
                 if self.eat(&Tok::Comma) {
                     // 逗号联合运算符：`(A1:A3, C1:C3)`
                     let mut items = vec![e];
+                    let mut inner = self.height;
                     loop {
                         items.push(self.parse_expr()?);
+                        inner = inner.max(self.height);
                         if self.eat(&Tok::RParen) {
                             break;
                         }
@@ -1039,6 +1036,7 @@ impl Parser {
                             return Err(ErrKind::Value);
                         }
                     }
+                    self.wrap_height(inner)?;
                     return Ok(Node::Union(items));
                 }
                 if !self.eat(&Tok::RParen) {
@@ -1133,6 +1131,7 @@ impl Parser {
                 if matches!(self.peek(), Some(Tok::LParen)) {
                     self.pos += 1;
                     let mut args = Vec::new();
+                    let mut inner = 0;
                     if !self.eat(&Tok::RParen) {
                         loop {
                             // 允许省略参数（如 IF(A1,,1)）
@@ -1145,6 +1144,7 @@ impl Parser {
                                 break;
                             } else {
                                 args.push(self.parse_expr()?);
+                                inner = inner.max(self.height);
                             }
                             if self.eat(&Tok::Comma) {
                                 continue;
@@ -1155,6 +1155,7 @@ impl Parser {
                             return Err(ErrKind::Value);
                         }
                     }
+                    self.wrap_height(inner)?;
                     return Ok(Node::Func(FuncName::from_raw(&name), args));
                 }
                 // TRUE / FALSE（若后接 `!` 或 `:Sheet!` 则为工作表名 `'TRUE'!A1` / `'FALSE'!A1`）
@@ -1241,6 +1242,7 @@ impl Parser {
                     }
                     return Err(ErrKind::Ref);
                 }
+                self.wrap_height(self.height)?;
                 return Ok(Node::DynRange(Box::new(Node::Ref(start)), Box::new(rhs)));
             }
             let Some(Tok::Ident(cell2)) = self.next() else {
@@ -1305,6 +1307,7 @@ impl Parser {
             };
             if is_dyn_rhs {
                 let rhs = self.parse_primary()?;
+                self.wrap_height(self.height)?;
                 return Ok(Node::DynRange(Box::new(Node::Ref(start)), Box::new(rhs)));
             }
             let Some(Tok::Ident(cell2)) = self.next() else {
@@ -6443,11 +6446,14 @@ impl<'a> Calc<'a> {
             Node::Percent(e) => {
                 self.eval_numeric_unary(e, si, |n| n / 100.0)
             }
+            Node::Binary(op, l, r) if l.is_nested() || r.is_nested() => {
+                grow_stack(|| self.eval_binary(*op, l, r, si))
+            }
             Node::Binary(op, l, r) => self.eval_binary(*op, l, r, si),
             Node::Array(rows, cols, data) => {
                 FValue::Array(std::sync::Arc::new(value::Array::new(*rows, *cols, data.iter().map(to_fvalue).collect())))
             }
-            Node::Func(name, nodes) => self.eval_func(name, nodes, si, reference),
+            Node::Func(name, nodes) => grow_stack(|| self.eval_func(name, nodes, si, reference)),
         }
     }
 
@@ -22944,6 +22950,7 @@ pub(crate) fn parse_normalized(src: &str) -> Result<Node, ErrKind> {
         toks,
         pos: 0,
         depth: 0,
+        height: 0,
     };
     let node = p.parse_expr()?;
     if p.pos != p.toks.len() {
@@ -24422,7 +24429,7 @@ fn recalc_dirty_impl(
         // Match the pass budget and convergence rule of `recalc_selected` (at least two passes
         // once a cycle is met; stop when cycle cells move by at most `calc_max_change`), so an
         // incremental edit converges to the same values as F9.
-        let passes = wb.calc_max_iterations.max(2) as usize;
+        let passes = wb.calc_max_iterations.clamp(2, MAX_CALC_ITERATIONS) as usize;
         #[cfg(test)]
         TEST_ITER_DIRTY_PASSES.with(|n| n.set(0));
         // 迭代重算前先清理上一轮残留的错误值，防止上次循环引用 #REF! 污染收敛
@@ -25761,7 +25768,7 @@ fn recalc_selected(
     // 无环的溢出依赖链每遍至少推进一个公式；再多一遍确认稳定。
     // 迭代计算：环上按上一轮值反复推进，最多 calc_max_iterations 遍（Excel 默认 100）
     let passes = if wb.calc_iterate {
-        (wb.calc_max_iterations.max(2)) as usize
+        wb.calc_max_iterations.clamp(2, MAX_CALC_ITERATIONS) as usize
     } else {
         formula_count.saturating_add(2).max(3)
     };
