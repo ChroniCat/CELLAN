@@ -98,7 +98,7 @@ fn lookup_clicks_fill_columns_as_one_undo_step_and_survive_reopen() {
     app.ribbon_action("LookupFill", &ctx);
     // 同名的部门列默认勾上，编号自动作为匹配列；财务已有内容，保留。
     let _ = draw(&mut app, &ctx);
-    assert_eq!(panel(&mut app).keys, [(0, 0)]);
+    assert_eq!(panel(&mut app).pair.keys, [(0, 0)]);
     assert_eq!(panel(&mut app).chosen(), [(1, Some(2))]);
     click(&mut app, &ctx, "C · 入职日期");
     assert_eq!(panel(&mut app).chosen(), [(1, Some(2)), (2, None)]);
@@ -170,7 +170,7 @@ fn lookup_rejects_locked_stale_and_foreign_targets_without_side_effects() {
     assert!(e.contains("保护"), "{e}");
     app.wb.sheets[0].protection = None;
 
-    let e = assert_unchanged(&mut app, |a| run(a, |p| p.keys.clear()));
+    let e = assert_unchanged(&mut app, |a| run(a, |p| p.pair.keys.clear()));
     assert!(e.contains("匹配"), "{e}");
     let e = assert_unchanged(&mut app, |a| run(a, |p| p.choose(1, Some(1))));
     assert!(e.contains("没有可填写"), "姓名列已有内容，默认不覆盖：{e}");

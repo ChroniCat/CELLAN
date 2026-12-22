@@ -920,7 +920,7 @@
             <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
             <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
             <button id="LookupFill" label="查找录入…" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
-            <button id="ReconcileTables" label="两表核对…" onAction="ReconcileTables"/>
+            <button id="ReconcileTables" label="两表核对…" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
             <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
             <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
             <menuSeparator id="WpsDataSepTrim"/>

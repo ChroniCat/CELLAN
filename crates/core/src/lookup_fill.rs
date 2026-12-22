@@ -20,9 +20,9 @@ pub const MAX_KEYS: usize = 3;
 /// 一次最多填写的单元格数。
 pub const MAX_WRITES: usize = 2_000_000;
 /// 结果里列出的示例个数。
-const SAMPLES: usize = 5;
+pub(crate) const SAMPLES: usize = 5;
 /// 每处理这么多行看一次是否已取消。
-const CHECK_ROWS: usize = 4096;
+pub(crate) const CHECK_ROWS: usize = 4096;
 
 /// 数据源里同一关键字有多行，且要录入的内容不一致时怎么办。内容一致时直接录入。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -94,7 +94,7 @@ pub struct LookupPlan {
 }
 
 /// 比较列名时忽略空白和大小写。
-fn title_key(title: &str) -> String {
+pub(crate) fn title_key(title: &str) -> String {
     title.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
@@ -130,19 +130,19 @@ pub fn suggest_key(target: &[SplitColumn], source: &[SplitColumn]) -> Option<(u3
 }
 
 /// 合并区域里的格子都按左上角算。
-fn anchor(sh: &Sheet, row: u32, col: u32) -> (u32, u32) {
+pub(crate) fn anchor(sh: &Sheet, row: u32, col: u32) -> (u32, u32) {
     if sh.merges.is_empty() {
         return (row, col);
     }
     sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1))
 }
 
-fn cell_value(sh: &Sheet, row: u32, col: u32) -> Value {
+pub(crate) fn cell_value(sh: &Sheet, row: u32, col: u32) -> Value {
     let (r, c) = anchor(sh, row, col);
     sh.value(r, c)
 }
 
-fn is_blank(value: &Value) -> bool {
+pub(crate) fn is_blank(value: &Value) -> bool {
     match value {
         Value::Empty => true,
         Value::Text(t) => t.trim().is_empty(),
@@ -175,7 +175,7 @@ fn push_key(out: &mut String, value: &Value) -> bool {
     true
 }
 
-fn row_key(sh: &Sheet, row: u32, cols: impl Iterator<Item = u32>) -> Option<String> {
+pub(crate) fn row_key(sh: &Sheet, row: u32, cols: impl Iterator<Item = u32>) -> Option<String> {
     let mut key = String::new();
     for col in cols {
         if !push_key(&mut key, &cell_value(sh, row, col)) {
@@ -186,7 +186,7 @@ fn row_key(sh: &Sheet, row: u32, cols: impl Iterator<Item = u32>) -> Option<Stri
 }
 
 /// 数据行，不含表头和末尾的合计、落款。
-fn data_rows(sh: &Sheet, layout: &SplitLayout) -> std::ops::Range<u32> {
+pub(crate) fn data_rows(sh: &Sheet, layout: &SplitLayout) -> std::ops::Range<u32> {
     let end = detect_footer(sh, layout).map_or(layout.rows.1.saturating_add(1), |f| f.0);
     let first = layout.first_data_row();
     first..end.max(first)
@@ -316,7 +316,7 @@ pub fn plan_lookup(
                 };
                 *count += 1;
                 if samples.len() < SAMPLES && listed.insert(id) {
-                    samples.push(caption(book, dst, row, req));
+                    samples.push(caption(book, dst, row, req.keys.iter().map(|k| k.0)));
                 }
                 continue;
             }
@@ -464,12 +464,16 @@ fn is_general(styles: &StyleTable, id: u16) -> bool {
     f.is_empty() || f.eq_ignore_ascii_case("General")
 }
 
-fn caption(book: &Workbook, sh: &Sheet, row: u32, req: &LookupRequest) -> String {
-    let parts: Vec<_> = req
-        .keys
-        .iter()
-        .map(|k| {
-            let (r, c) = anchor(sh, row, k.0);
+/// 一行在匹配列上显示的内容，用来告诉用户是哪一条。
+pub(crate) fn caption(
+    book: &Workbook,
+    sh: &Sheet,
+    row: u32,
+    cols: impl Iterator<Item = u32>,
+) -> String {
+    let parts: Vec<_> = cols
+        .map(|col| {
+            let (r, c) = anchor(sh, row, col);
             format_cell_display(sh, &book.styles, book.date_system, r, c).trim().to_owned()
         })
         .collect();

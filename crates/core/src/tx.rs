@@ -388,6 +388,8 @@ pub enum TxIntent {
     SheetTab(SheetTabIntent),
     DefinedNames(DefinedNameIntent),
     CellBatch(CellBatchIntent),
+    /// One batch per sheet, committed as a single undo step and sync receipt.
+    CellBatches(Vec<CellBatchIntent>),
     /// Single-sheet value batch that explicitly strips target character-level rich text runs
     /// (`Sheet::rich`) even when plain text is unchanged (e.g. Paste Values to Visible Cells).
     CellBatchStripRich(CellBatchIntent),
@@ -696,9 +698,10 @@ impl TxIntent {
                 DefinedNameIntent::Remove { .. } => "删除名称".into(),
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
-            Self::CellBatch(_) | Self::CellBatchStripRich(_) | Self::CellBatchRich { .. } => {
-                "批量写入".into()
-            }
+            Self::CellBatch(_)
+            | Self::CellBatches(_)
+            | Self::CellBatchStripRich(_)
+            | Self::CellBatchRich { .. } => "批量写入".into(),
             Self::SheetPaste(_) => "粘贴".into(),
             Self::StructuralWithCells { op, .. } => op.label().into(),
             Self::InsertCopiedAxis(intent) => {
@@ -1288,6 +1291,7 @@ impl TxPatch {
             }
             TxIntent::SheetTabPatchLocal(patch) => Some(Self::SheetTab((**patch).clone())),
             TxIntent::CellBatch(_)
+            | TxIntent::CellBatches(_)
             | TxIntent::CellBatchStripRich(_)
             | TxIntent::CellBatchRich { .. }
             | TxIntent::SheetPaste(_)
@@ -3296,6 +3300,8 @@ impl WorkbookTx {
                     Ok(())
                 }
             },
+            // `execute_cell_batches` checks every sheet before the first write.
+            TxIntent::CellBatches(_) => Ok(()),
             TxIntent::CellBatch(batch) | TxIntent::CellBatchStripRich(batch) => {
                 if wb.sheets.get(batch.sheet).is_none() {
                     return Err(TxError::InvalidSheet);
@@ -3773,6 +3779,9 @@ impl WorkbookTx {
             TxIntent::SheetTab(tab) => Self::execute_sheet_tab(wb, tab, label, focus),
             TxIntent::DefinedNames(names) => Self::execute_defined_names(wb, names, label, focus),
             TxIntent::CellBatch(batch) => Self::execute_cell_batch(wb, batch, label, focus),
+            TxIntent::CellBatches(batches) => {
+                Self::execute_cell_batches(wb, batches, label, focus)
+            }
             TxIntent::CellBatchStripRich(batch) => {
                 Self::execute_cell_batch_impl(wb, batch, label, focus, true, &[])
             }

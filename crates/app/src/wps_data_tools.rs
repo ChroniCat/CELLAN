@@ -1,10 +1,13 @@
 mod lookup;
+mod pair;
+mod reconcile;
 mod split;
 
 use crate::SheetApp;
 use anyhow::{Result, ensure};
 use eframe::egui;
 use lookup::{LookupEvent, LookupPanel};
+use reconcile::{ReconcileEvent, ReconcilePanel};
 use sheetcore::model::{Sheet, Value};
 use sheetcore::wps_data;
 use split::{SplitEvent, SplitOutput, SplitPanel, SplitTarget, SplitView};
@@ -33,12 +36,9 @@ pub(super) struct ToolsDialog {
     action: String,
     sheets: Vec<u64>,
     files: Vec<PathBuf>,
-    left: u64,
-    right: u64,
-    key: u32,
-    other_key: u32,
     split: Option<Box<SplitPanel>>,
     lookup: Option<Box<LookupPanel>>,
+    reconcile: Option<Box<ReconcilePanel>>,
     prefix: String,
     management: u8,
     error: String,
@@ -127,27 +127,22 @@ impl SheetApp {
             .filter(|s| !s.hidden)
             .map(|s| s.identity)
             .collect();
-        let left = self.wb.sheets[self.sheet_idx].identity;
+        let current = self.wb.sheets[self.sheet_idx].identity;
         let split = (action == "SplitTable").then(|| {
             let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-            Box::new(SplitPanel::new(left, self.sel, folder))
+            Box::new(SplitPanel::new(current, self.sel, folder))
         });
         let lookup = (action == "LookupFill")
-            .then(|| Box::new(LookupPanel::new(left, self.sel, &self.split_view())));
+            .then(|| Box::new(LookupPanel::new(current, self.sel, &self.split_view())));
+        let reconcile = (action == "ReconcileTables")
+            .then(|| Box::new(ReconcilePanel::new(current, self.sel, &self.split_view())));
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
             action: action.into(),
-            left,
-            right: visible
-                .iter()
-                .copied()
-                .find(|&id| id != left)
-                .unwrap_or(left),
             sheets: visible,
-            key: self.sel.1,
-            other_key: self.sel.1,
             split,
             lookup,
+            reconcile,
             ..Default::default()
         });
     }
@@ -278,13 +273,6 @@ impl SheetApp {
     fn run_data_dialog(&mut self, d: &ToolsDialog) -> Result<()> {
         ensure!(d.document == self.doc_uid, "操作所属工作簿已切换");
         ensure!(self.finish_pending_edit(), "{}", self.status);
-        let sheet_index = |id| {
-            self.wb
-                .sheets
-                .iter()
-                .position(|s| s.identity == id && !s.hidden)
-                .ok_or_else(|| anyhow::anyhow!("所选工作表已被删除或隐藏"))
-        };
         match d.action.as_str() {
             "MergeTables" => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
@@ -337,21 +325,6 @@ impl SheetApp {
                 self.wb.styles = styles;
                 self.wb.cell_images = assets;
                 self.add_tool_sheets(vec![sheet], "已生成合并总表")
-            }
-            "ReconcileTables" => {
-                let (a, b) = (sheet_index(d.left)?, sheet_index(d.right)?);
-                ensure!(a != b, "请选择两张不同的工作表");
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                let mut styles = self.wb.styles.clone();
-                let report = wps_data::reconcile(
-                    &self.wb.sheets[a],
-                    d.key,
-                    &self.wb.sheets[b],
-                    d.other_key,
-                    &mut styles,
-                )?;
-                self.wb.styles = styles;
-                self.add_tool_sheets(vec![report], "已生成核对差异")
             }
             "ManageWorksheets" => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
@@ -738,6 +711,110 @@ impl SheetApp {
         }
     }
 
+    fn show_reconcile_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.reconcile.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            ReconcileEvent::None => {}
+            ReconcileEvent::Close => return,
+            ReconcileEvent::Commit => match self.commit_reconcile(d.document, panel) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    /// 两张原表的标色是一笔事务，结果表是另一笔。先确认能标色再动手，任何一步被拒都不会只做一半。
+    fn commit_reconcile(&mut self, doc_uid: u64, panel: &ReconcilePanel) -> Result<()> {
+        use sheetcore::tx::{CellBatchIntent, CellWrite, SheetTabIntent, TxError, TxIntent};
+        const LABEL: &str = "两表核对标色";
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        // 刚提交的编辑可能改了数据，按最新状态确认预览仍然有效。
+        let work = panel.ready(&self.split_view()).map_err(|reason| anyhow::anyhow!(reason))?;
+        let plan = &work.plan;
+        ensure!(!work.report || self.can_change_sheets(), "{}", self.status);
+        let mut styles = self.wb.styles.clone();
+        let mut ids = std::collections::HashMap::new();
+        let mut batches = Vec::new();
+        for (side, marks) in plan.marks.iter().enumerate().filter(|_| work.mark) {
+            let mut writes = Vec::with_capacity(marks.len());
+            for m in marks {
+                let id = match ids.get(&(m.base, m.issue)) {
+                    Some(&id) => id,
+                    None => {
+                        let id = sheetcore::reconcile::mark_style(&mut styles, m.base, m.issue)?;
+                        ids.insert((m.base, m.issue), id);
+                        id
+                    }
+                };
+                writes.push(CellWrite::style(m.row, m.col, id));
+            }
+            batches.push(CellBatchIntent::new(work.sheets[side], writes));
+        }
+        // 后台核对期间可能有人加了样式或同名表，按当前状态换算。
+        let sheets = if work.report {
+            sheetcore::sheet_split::settle_sheets(
+                plan.reports.clone(),
+                &plan.styles,
+                &self.wb.sheets,
+                &mut styles,
+            )
+        } else {
+            Vec::new()
+        };
+        let previous = std::mem::replace(&mut self.wb.styles, styles);
+        let explain = |app: &Self, e: TxError| match e {
+            TxError::WriteBlocked | TxError::CollabRejected => anyhow::anyhow!("{}", app.status),
+            e => anyhow::anyhow!("{}", e.message()),
+        };
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let prepared = match self.prepare_sheet_batches(batches, LABEL) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.wb.styles = previous;
+                return Err(explain(self, e));
+            }
+        };
+        let done = reconcile::done_message(&work);
+        let append = |app: &mut Self| -> Result<()> {
+            if sheets.is_empty() {
+                return Ok(());
+            }
+            let intent = TxIntent::from_sheet_tab(SheetTabIntent::AppendMany { sheets });
+            app.execute_local_tx(intent, Some("两表核对结果".into()), focus)
+                .map(|_| ())
+                .map_err(|e| explain(app, e))
+        };
+        if self.net.is_some() {
+            // 房间里加表要等主持人核对，期间再有编辑就会作废，所以先发标色。
+            if let Some(prepared) = prepared {
+                if let Err(e) = self.commit_sheet_batches(prepared, LABEL, focus) {
+                    self.wb.styles = previous;
+                    return Err(explain(self, e));
+                }
+                self.status = done;
+            }
+            if let Err(e) = append(self) {
+                if !work.mark {
+                    self.wb.styles = previous;
+                    return Err(e);
+                }
+                self.status = format!("已在原表标色，结果表没有加上：{e}");
+            }
+            return Ok(());
+        }
+        if let Err(e) = append(self) {
+            self.wb.styles = previous;
+            return Err(e);
+        }
+        if let Some(prepared) = prepared {
+            self.commit_sheet_batches(prepared, LABEL, focus).map_err(|e| explain(self, e))?;
+        }
+        self.status = done;
+        Ok(())
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
@@ -750,6 +827,9 @@ impl SheetApp {
         }
         if d.lookup.is_some() {
             return self.show_lookup_panel(ctx, d);
+        }
+        if d.reconcile.is_some() {
+            return self.show_reconcile_panel(ctx, d);
         }
         if let Some(job) = d.bg_job.take() {
             match job.rx.try_recv() {
@@ -775,13 +855,11 @@ impl SheetApp {
         let title = if en {
             match d.action.as_str() {
                 "MergeTables" => "Merge Worksheets",
-                "ReconcileTables" => "Reconcile Two Sheets",
                 _ => "Batch Worksheet Manager",
             }
         } else {
             match d.action.as_str() {
                 "MergeTables" => "合并多表",
-                "ReconcileTables" => "两表核对",
                 _ => "批量工作表管理",
             }
         };
@@ -857,7 +935,7 @@ impl SheetApp {
                     if let Some(i) = remove {
                         d.files.remove(i);
                     }
-                } else if d.action == "ManageWorksheets" {
+                } else {
                     let modes = if en {
                         ["Add Prefix", "Add Suffix", "Numbered", "Duplicate Sheets"]
                     } else {
@@ -881,90 +959,6 @@ impl SheetApp {
                         );
                         crate::ui_kit::autofocus(ui, &resp);
                     }
-                } else {
-                    let select =
-                        |ui: &mut egui::Ui, label: &str, id: &mut u64, col: &mut u32| {
-                            let current = visible.iter().find(|(i, _)| i == id).map_or("", |v| v.1);
-                            ui.horizontal(|ui| {
-                                ui.label(label);
-                                let _ = crate::ui_kit::combo_box_custom(
-                                    ui,
-                                    ("wps_dt_sheet", label),
-                                    current,
-                                    240.0,
-                                    |ui, close| {
-                                        for &(i, n) in &visible {
-                                            if crate::ui_kit::combo_option_row(ui, n, *id == i, 228.0)
-                                                .clicked()
-                                            {
-                                                *id = i;
-                                                *close = true;
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                            if let Some(sh) = self.wb.sheets.iter().find(|s| s.identity == *id) {
-                                if let Some((row, first, _, last)) = sh.used_bounds() {
-                                    *col = (*col).clamp(first, last);
-                                    let caption = |c| {
-                                        format!(
-                                            "{} · {}",
-                                            sheetcore::model::col_label(c),
-                                            sheetcore::style::format_cell_display(
-                                                sh,
-                                                &self.wb.styles,
-                                                self.wb.date_system,
-                                                row,
-                                                c,
-                                            )
-                                        )
-                                    };
-                                    let cur_cap = caption(*col);
-                                    ui.horizontal(|ui| {
-                                        ui.label(if en {
-                                            format!("{label} Column")
-                                        } else {
-                                            format!("{label}列")
-                                        });
-                                        let _ = crate::ui_kit::combo_box_custom(
-                                            ui,
-                                            ("wps_dt_col", label),
-                                            &cur_cap,
-                                            240.0,
-                                            |ui, close| {
-                                                for c in first..=last {
-                                                    let cap = caption(c);
-                                                    if crate::ui_kit::combo_option_row(
-                                                        ui,
-                                                        &cap,
-                                                        *col == c,
-                                                        228.0,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        *col = c;
-                                                        *close = true;
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            }
-                        };
-                    select(
-                        ui,
-                        if en { "Left Sheet" } else { "左表" },
-                        &mut d.left,
-                        &mut d.key,
-                    );
-                    select(
-                        ui,
-                        if en { "Right Sheet" } else { "右表" },
-                        &mut d.right,
-                        &mut d.other_key,
-                    );
                 }
                 if let Some(ref msg) = busy_label {
                     ui.horizontal(|ui| {
@@ -1011,6 +1005,8 @@ impl SheetApp {
 
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod reconcile_tests;
 #[cfg(test)]
 pub(crate) mod split_tests;
 
@@ -1067,10 +1063,10 @@ mod tests {
         app.wb.sheets.push(sh);
         app.ribbon_action("ReconcileTables", &ctx);
         let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
-        dlg.key = 0;
-        dlg.other_key = 0;
-        app.run_data_dialog(&dlg).unwrap();
-        assert_eq!(app.wb.sheets.last().unwrap().value(1, 2).display(), "金额");
+        let panel = dlg.reconcile.as_mut().unwrap();
+        panel.settle(&app.split_view());
+        app.commit_reconcile(dlg.document, panel).unwrap();
+        assert_eq!(app.wb.sheets.last().unwrap().value(1, 1).display(), "金额");
         app.do_undo(false);
         assert_eq!(app.wb.sheets.len(), 2);
         app.wb.sheets[0].set(0, 3, wps_data::text_cell("照片"));
