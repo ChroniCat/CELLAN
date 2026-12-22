@@ -1379,7 +1379,6 @@ fn pivot_collab_double_disconnect_preserves_inflight_outbox_replay_chain() {
         .push_back(crate::cell_shift::PendingPivotSync {
             id,
             already_local: false,
-            local_doc_gen: None,
             base_sheet_names: first.base_sheet_names,
             after_sheet_names: first.after_sheet_names,
             patch: first.patch,
@@ -2166,7 +2165,7 @@ fn pivot_collab_guest_move_without_widths_is_covered_by_room_saves() {
 /// The state a row resize leaves on a guest when its message could not be sent: the edit counts
 /// as shared, and only the layout mark tells that the room never received it.
 fn unsent_row_height(guest: &mut SheetApp, row: u32) {
-    let shared = guest.only_shared_or_pending_pivot_edits();
+    let shared = guest.only_shared_cell_edits();
     let sheet = guest.wb.sheet_mut(0);
     sheet.rows.set(row, 55.0);
     sheet.layout_dirty = true;
@@ -2243,4 +2242,78 @@ fn pivot_collab_layout_edits_during_a_pending_width_change_keep_their_own_state(
     );
     guest.leave_session();
     host.leave_session();
+}
+
+/// Edits by either side while the host has not yet confirmed a guest's pivot edit reach the room
+/// as usual. Once the pivot is confirmed too, the next save must cover all of them.
+#[test]
+fn pivot_collab_edits_during_a_pending_pivot_are_covered_by_room_saves() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-pending-edits");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+
+    // The guest resizes a row, then changes the pivot again.
+    let (pid, name) = create_preset_pivot(&mut guest, false, "E1");
+    guest.apply_row_heights_undoable(vec![(20, 48.0)], "调整行高".into());
+    guest.wb.pivots[0].spec.values[0].label = Some("销售合计".into());
+    assert!(guest.recompute_pivot_by_id_checked(pid, "修改标题", true));
+    assert_eq!(guest.doc.collab.shift_intro.pending_pivot_sync.len(), 2);
+    assert!(!guest.host_receipt_covers_workbook(), "the host has not confirmed the pivot");
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, true);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert!((saved.sheet(0).rows.size(20) - 48.0).abs() < 1.0);
+    assert_eq!(saved.pivots[0].spec.values[0].label.as_deref(), Some("销售合计"));
+
+    // The host resizes a row while the guest's undo is on its way.
+    assert!(guest.apply_undo(false), "undo refused: {}", guest.status);
+    host.apply_row_heights_undoable(vec![(21, 52.0)], "调整行高".into());
+    let mut early = false;
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        let waiting = !apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty();
+        early |= waiting && apps[1].host_receipt_covers_workbook();
+        !waiting && apps[1].wb.sheet(0).rows.size(21) == 52.0
+    });
+    assert!(!early, "an unconfirmed pivot edit counted as saved");
+    save_room(&mut host, &mut guest, true);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert!((saved.sheet(0).rows.size(21) - 52.0).abs() < 1.0);
+    guest.leave_session();
+    host.leave_session();
+}
+
+/// A pivot edit the host rejected, or which was still unconfirmed when the connection dropped or
+/// the guest left, is not in the room. Later synced edits must not make it count as saved.
+#[test]
+fn pivot_collab_lost_pending_pivot_never_counts_as_saved() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-pending-lost");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for case in ["rejected", "disconnected", "left"] {
+        let path = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (_, name) = create_preset_pivot(&mut guest, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, true);
+
+        assert!(guest.apply_undo(false), "{case}: undo refused: {}", guest.status);
+        guest.apply_row_heights_undoable(vec![(20, 48.0)], "调整行高".into());
+        assert!(!guest.host_receipt_covers_workbook(), "{case}: still unconfirmed");
+        match case {
+            "rejected" => {
+                let id = guest.doc.collab.shift_intro.pending_pivot_sync[0].id;
+                guest.handle_pivot_sync_rejected(id, "rejected".into());
+            }
+            "disconnected" => guest.rescue_pending_pivot_sync_on_disconnect(),
+            _ => guest.leave_session(),
+        }
+        assert!(guest.doc.collab.shift_intro.pending_pivot_sync.is_empty());
+        assert!(!guest.only_shared_cell_edits(), "{case}: the lost edit counted as shared");
+        guest.promote_completed_outbox_delegated_coverage();
+        assert!(!guest.host_receipt_covers_workbook(), "{case}: the lost edit counted as saved");
+        guest.leave_session();
+        host.leave_session();
+    }
 }

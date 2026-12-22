@@ -302,6 +302,7 @@ fn is_live_collab_guest_synced_base(
         && collab.rejoin_style_outbox.is_empty()
         && collab.rejoin_merge_outbox.is_empty()
         && collab.rejoin_pivot_outbox.is_empty()
+        && collab.shift_intro.pending_pivot_sync.is_empty()
 }
 
 /// Fast O(sheets) per-frame check (zero allocations, zero digest hashing) for whether a live
@@ -403,6 +404,7 @@ fn live_collab_guest_ack_grace_wait(
         || !collab.rejoin_style_outbox.is_empty()
         || !collab.rejoin_merge_outbox.is_empty()
         || !collab.rejoin_pivot_outbox.is_empty()
+        || !collab.shift_intro.pending_pivot_sync.is_empty()
         || !net.is_some_and(|n| n.is_live() && n.has_unconfirmed_guest_edits())
         || !crate::collab_session::doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
     {

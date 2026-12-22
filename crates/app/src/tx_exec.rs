@@ -1906,7 +1906,7 @@ impl SheetApp {
         edit: PivotUndoEdit,
     ) -> u64 {
         let label = label.into();
-        let was_shared_only = self.only_shared_or_pending_pivot_edits();
+        let was_shared_only = self.only_shared_cell_edits();
         let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
             let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
                 &label, &edit, &self.wb, true,

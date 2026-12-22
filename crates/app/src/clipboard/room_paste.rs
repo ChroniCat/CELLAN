@@ -45,6 +45,7 @@ impl SheetApp {
             q.state =
                 State::Conflict("协作会话已切换，此笔编辑仍保留在原协作会话的坐标与内容上".into());
         }
+        crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
         self.doc.collab.shift_intro = Default::default();
         self.doc.collab.shift_intro.conditional_queue = queue;
     }

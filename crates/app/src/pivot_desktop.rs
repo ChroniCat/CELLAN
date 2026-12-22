@@ -120,7 +120,7 @@ impl SheetApp {
             }
             let (r1, c1, r2, c2) = ext.rect;
             let si = self.sheet_idx;
-            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let was_shared_only = self.only_shared_cell_edits();
             let base_sheets: Vec<String> =
                 self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             let removed_before = self.wb.pivots_removed_parts.clone();

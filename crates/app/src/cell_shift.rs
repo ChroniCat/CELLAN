@@ -66,7 +66,6 @@ pub(super) struct RejoinMergeEntry {
 pub(super) struct PendingPivotSync {
     pub(super) id: u64,
     pub(super) already_local: bool,
-    pub(super) local_doc_gen: Option<u64>,
     pub(super) base_sheet_names: Vec<String>,
     pub(super) after_sheet_names: Vec<String>,
     pub(super) patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,

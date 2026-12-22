@@ -442,7 +442,6 @@ pub(crate) trait StructuralOpsHost {
 
     // 协作同步与事务提交钩子
     fn only_shared_cell_edits(&self) -> bool;
-    fn only_shared_or_pending_pivot_edits(&self) -> bool;
     fn is_delegated_collab_client(&self) -> bool;
     fn sheet_layout_is_synced(&self, sh: &Sheet) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
@@ -5698,7 +5697,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
 
     let is_filter_meta = next_changes_table_filter || next_changes_sheet_filter;
     let filter_undo_anchor = is_filter_meta.then(|| capture_filter_viewport_anchor(host, None));
-    let was_shared_only = host.only_shared_or_pending_pivot_edits();
+    let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
 
     let (
@@ -7916,10 +7915,6 @@ mod tests {
         }
 
         fn only_shared_cell_edits(&self) -> bool {
-            false
-        }
-
-        fn only_shared_or_pending_pivot_edits(&self) -> bool {
             false
         }
 

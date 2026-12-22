@@ -2544,7 +2544,7 @@ impl SheetApp {
                 },
             );
         } else {
-            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let was_shared_only = self.only_shared_cell_edits();
             let (mut changed, sync_payload) = match prepared_diff {
                 PreparedPivotDiff::Full { deltas, col_widths } => {
                     let changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();

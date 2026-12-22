@@ -2584,6 +2584,7 @@ impl SheetApp {
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
                     let wb_matched_epoch = self.workspace.polling_parked_collab
                         || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
+                    crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
                     self.doc.collab.shift_intro.begin_welcome(new_room);
                     if let Some(net) = self.net.as_ref() {
                         self.doc
