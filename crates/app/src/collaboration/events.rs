@@ -2593,7 +2593,12 @@ impl SheetApp {
                     let wb_matched_epoch = self.workspace.polling_parked_collab
                         || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
+                    let lost_pivot = self.doc.collab.shift_intro.lost_pivot_generation;
                     self.doc.collab.shift_intro.begin_welcome(new_room);
+                    // The full snapshot replaces the lost pivot edit, the only one the room lacked.
+                    if !delta_sync && same_room && lost_pivot == Some((self.doc_uid, self.doc_gen)) {
+                        self.doc.collab.shared_cell_generation = lost_pivot;
+                    }
                     if let Some(net) = self.net.as_ref() {
                         self.doc
                             .collab

@@ -366,10 +366,13 @@ pub(crate) fn mark_sent_pivot_widths(
 
 /// Forget the pivot edits still waiting for the host, because the room will not confirm them.
 /// Edits count as shared from when they are sent, so losing a pivot edit which the workbook
-/// already shows (`local_lost`, or any still queued) takes that back.
+/// already shows (`local_lost`, or any still queued) takes that back until a full snapshot
+/// replaces the edit.
 pub(crate) fn drop_pending_pivots(collab: &mut DocCollabState, local_lost: bool) {
     if local_lost || collab.shift_intro.pending_pivot_sync.iter().any(|p| p.already_local) {
-        collab.shared_cell_generation = None;
+        if let Some(shared) = collab.shared_cell_generation.take() {
+            collab.shift_intro.lost_pivot_generation = Some(shared);
+        }
         collab.outbox.clear_pending_delegated_coverage();
     }
     collab.shift_intro.pending_pivot_sync.clear();

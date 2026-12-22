@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-pivot-table.txt (45 required regressions)
+# Domain data-integrity manifest: app-pivot-table.txt (46 required regressions)
 app-bin pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report
 app-bin pivot_ui::refresh_tests::parked_refresh_remote_model_supersedes_local_output_without_losing_save
 app-bin pivot_ui::refresh_tests::parked_refresh_resumes_save_deferred_by_formulas
@@ -44,3 +44,4 @@ app-bin pivot_collab_sync_tests::pivot_collab_layout_edits_during_a_pending_widt
 app-bin pivot_collab_sync_tests::pivot_collab_edits_during_a_pending_pivot_are_covered_by_room_saves
 app-bin pivot_collab_sync_tests::pivot_collab_lost_pending_pivot_never_counts_as_saved
 app-bin pivot_collab_sync_tests::pivot_collab_block_paste_during_a_pending_pivot_is_covered_by_room_saves
+app-bin pivot_collab_sync_tests::pivot_collab_rejected_pivot_edit_recovers_the_saved_state

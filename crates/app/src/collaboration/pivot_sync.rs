@@ -15,6 +15,18 @@ use crate::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Tells a guest that the room refused its pivot edit, which the following resync undoes.
+fn pivot_refused_notice(doc_uid: u64, reason: &str) -> NoticeBanner {
+    NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: "透视表改动未生效".into(),
+        detail: format!("主持人没有接受这次改动：{reason}。透视表会恢复为房间里的内容，如仍需要请重新操作。"),
+        actions: Vec::new(),
+        tag: Some("collab_pivot_refused"),
+        target_doc_uid: Some(doc_uid),
+    }
+}
+
 impl SheetApp {
     /// Returns `true` when the active document has queued offline pivot edits awaiting replay.
     pub(crate) fn has_doc_rejoin_pivot_outbox(&self) -> bool {
@@ -756,6 +768,7 @@ impl SheetApp {
                 // A remote peer's pivot commit arrived while we had optimistic unconfirmed local pivot edits:
                 // force an authoritative full snapshot so we converge cleanly without clobbering.
                 crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
+                self.set_notice(pivot_refused_notice(self.doc_uid, "透视表已由其他成员更新"));
                 self.resync_room_cell_shift();
                 return;
             }
@@ -896,6 +909,10 @@ impl SheetApp {
             }
         }
         crate::collab_session::drop_pending_pivots(&mut self.doc.collab, matched_local);
+        if matched_local {
+            // The resync below replaces the status line at once.
+            self.set_notice(pivot_refused_notice(self.doc_uid, &reason));
+        }
         self.status = reason;
         if self.net.as_ref().is_some_and(|n| !n.hosting) && matched_local {
             // Guest mutated optimistically locally; resync to authoritative host state cleanly.
