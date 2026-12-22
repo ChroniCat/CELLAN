@@ -701,6 +701,39 @@ fn format_painter_headers_and_autoscroll_release_via_raw_input() {
 }
 
 #[test]
+fn format_painter_select_all_with_filter_hidden_row_and_no_column_styles() {
+    let _env = TestEnv::new("edit-filter-painter-select-all-hidden-row");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let src_sid = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([210, 235, 255]),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..4 {
+            sh.set(r, 0, text("DATA"));
+        }
+        sh.set_style(0, 0, src_sid);
+        sh.hidden_rows.insert(2);
+        assert!(sh.col_styles.is_empty());
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.ribbon_action("FormatPainter", &ctx);
+    app.sel = (0, 0);
+    app.sel_end = (1_048_575, 16_383);
+    app.apply_format_painter();
+
+    let styles = |app: &SheetApp| [0, 1, 2, 3].map(|r| app.wb.sheet(0).style_of(r, 0));
+    assert_eq!(styles(&app), [src_sid, src_sid, 0, src_sid], "status={}", app.status);
+    assert_eq!(app.undo.depth(), (1, 0));
+    assert!(app.apply_undo(false));
+    assert_eq!(styles(&app), [src_sid, 0, 0, 0]);
+}
+
+#[test]
 fn format_painter_atomic_undo_filter_extra_sel_and_wrap_row_height() {
     let env = TestEnv::new("edit-filter-9-painter-atomic-filter-wrap");
     let ctx = egui::Context::default();

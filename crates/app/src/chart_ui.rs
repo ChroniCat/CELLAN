@@ -10186,6 +10186,93 @@ mod tests {
     }
 
     #[test]
+    fn chart_context_menu_opens_when_hidden_rows_or_columns_follow_the_chart() {
+        type HideFn = fn(&mut sheetcore::Sheet);
+        let cases: [(&str, HideFn); 3] = [
+            ("filter-hidden row", |sh| {
+                sh.hidden_rows.insert(60);
+            }),
+            ("user-hidden row", |sh| {
+                sh.hidden_rows_user.insert(60);
+            }),
+            ("hidden column", |sh| {
+                sh.hidden_cols.insert(20);
+            }),
+        ];
+        for (name, hide) in cases {
+            let _env = TestEnv::new("chart_ctx_menu_hidden_axis");
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            seed_sales_sheet(&mut app);
+            let ch = build_smart_chart(
+                app.wb.sheet(0),
+                &app.wb.sheet(0).name,
+                (0, 0, 4, 2),
+                "汇率走势",
+                ChartKind::Line,
+                false,
+                Some(&app.wb.styles),
+                app.wb.date_system,
+            );
+            let ci = app.insert_chart_in_memory(ch).expect("insert chart");
+            {
+                let sh = app.wb.sheet_mut(0);
+                sh.charts[ci].anchor = (6, 1, 20, 7);
+                sh.charts[ci].placement = ChartPlacement::CellFit;
+                hide(sh);
+            }
+            app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+
+            let run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+                let mut frame = eframe::Frame::_new_kittest();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+            };
+            run_frame(&mut app, vec![]);
+            run_frame(&mut app, vec![]);
+            let hit_pos = app
+                .chart_studio
+                .last_selected_chart_rect
+                .expect("selected chart rect must be recorded")
+                .center();
+            for pressed in [true, false] {
+                run_frame(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(hit_pos),
+                        egui::Event::PointerButton {
+                            pos: hit_pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            // 菜单在打开后的下一帧才计算图表尺寸并绘制
+            run_frame(&mut app, vec![]);
+            assert!(app.interaction.chart_ctx_menu.is_some(), "{name}: menu must stay open");
+
+            let before = app.wb.sheet(0).charts[ci].size_px_on_sheet(app.wb.sheet(0));
+            app.apply_chart_ctx_action(
+                ci,
+                crate::chart_ctx_menu::ChartCtxAction::SetPlacementFree(true),
+            );
+            let chart = &app.wb.sheet(0).charts[ci];
+            assert!(chart.placement.is_free(), "{name}");
+            let after = chart.size_px_on_sheet(app.wb.sheet(0));
+            assert!(
+                (before.0 - after.0).abs() < 0.1 && (before.1 - after.1).abs() < 0.1,
+                "{name}: size changed from {before:?} to {after:?}"
+            );
+        }
+    }
+
+    #[test]
     fn chart_context_menu_right_click_mini_toolbar_submenus_templates_png_and_move() {
         let _env = TestEnv::new("chart_ctx_menu_e2e");
         let ctx = egui::Context::default();

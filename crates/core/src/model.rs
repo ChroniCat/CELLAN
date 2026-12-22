@@ -4352,7 +4352,7 @@ impl Sheet {
         (spans.len() == 1
             && spans[0].start == 0
             && spans[0].end >= crate::sync::MAX_COLS - 1)
-            .then_some(spans[0].style_id)
+            .then(|| spans[0].style_id)
     }
 
     /// Span-compressed whole-column range style setter (`id == 0` clears the range).

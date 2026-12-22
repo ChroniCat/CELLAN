@@ -2976,7 +2976,7 @@ pub(crate) struct ParsedChartAnchor {
 fn next_hidden_end(idx: u32, h1: &[(u32, u32)], h2: &[(u32, u32)]) -> Option<u32> {
     let find = |iv: &[(u32, u32)]| -> Option<u32> {
         let p = iv.partition_point(|&(lo, _)| lo <= idx);
-        (p > 0 && idx <= iv[p - 1].1).then_some(iv[p - 1].1)
+        (p > 0 && idx <= iv[p - 1].1).then(|| iv[p - 1].1)
     };
     match (find(h1), find(h2)) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -6297,6 +6297,52 @@ mod tests {
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
+
+    #[test]
+    fn chart_geometry_with_hidden_bands_matches_visible_axis_sum() {
+        type Bands = &'static [(u32, u32)];
+        // 图表占 10..30 行、2..8 列；(筛选隐藏行, 手动隐藏行, 隐藏列)
+        let cases: [(&str, Bands, Bands, Bands); 7] = [
+            ("filter rows below chart", &[(40, 45)], &[], &[]),
+            ("user rows below chart", &[], &[(40, 45)], &[]),
+            ("columns right of chart", &[], &[], &[(12, 14)]),
+            ("rows and columns inside chart", &[(15, 17)], &[], &[(4, 5)]),
+            ("rows and columns before chart", &[(3, 5)], &[], &[(0, 0)]),
+            ("overlapping filter and user rows", &[(12, 14), (50, 60)], &[(13, 18)], &[]),
+            ("bands on every side", &[(3, 5), (28, 35)], &[(20, 20)], &[(0, 0), (6, 6), (9, 9)]),
+        ];
+        for (name, filter_rows, user_rows, cols) in cases {
+            let mut sheet = Sheet::new("S");
+            sheet.hidden_rows = filter_rows.to_vec().into();
+            sheet.hidden_rows_user = user_rows.to_vec().into();
+            sheet.hidden_cols = cols.to_vec().into();
+            let mut chart = Chart {
+                anchor: (10, 2, 30, 8),
+                placement: ChartPlacement::CellFit,
+                ..Default::default()
+            };
+            let want_w: f64 = (2..8)
+                .filter(|c| !sheet.hidden_cols.contains(c))
+                .map(|c| sheet.cols.size(c) as f64)
+                .sum();
+            let want_h: f64 = (10..30)
+                .filter(|r| !sheet.hidden_rows.contains(r) && !sheet.hidden_rows_user.contains(r))
+                .map(|r| sheet.rows.size(r) as f64)
+                .sum();
+            let check = |chart: &Chart, step: &str| {
+                let (w, h) = chart.size_px_on_sheet(&sheet);
+                assert!((w - want_w).abs() < 0.1, "{name} / {step}: width {w}, want {want_w}");
+                assert!((h - want_h).abs() < 0.1, "{name} / {step}: height {h}, want {want_h}");
+            };
+            check(&chart, "cell fit");
+            assert!(chart.switch_to_free_size_on_sheet(&sheet), "{name}");
+            check(&chart, "free size");
+            chart.snap_free_to_grid_on_sheet(&sheet);
+            check(&chart, "snapped to grid");
+            assert!(chart.switch_to_cell_fit_on_sheet(&sheet), "{name}");
+            check(&chart, "back to cell fit");
+        }
+    }
 
     #[test]
     fn one_cell_anchor() {

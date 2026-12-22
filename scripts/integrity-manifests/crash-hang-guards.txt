@@ -10,3 +10,6 @@ core-lib patch::tests::calc_iteration_count_is_clamped_to_excel_limit
 core-lib textbox::tests::deeply_nested_groups_stop_at_limit_without_stack_overflow
 app-bin print_studio::tests::preview_texture_cache_downscales_images_beyond_gpu_side_limit
 app-bin autofit::tests::wrapped_autofit_survives_default_row_height_above_409
+core-lib charts::anchor_tests::chart_geometry_with_hidden_bands_matches_visible_axis_sum
+app-bin chart_ui::tests::chart_context_menu_opens_when_hidden_rows_or_columns_follow_the_chart
+app-bin edit_filter_regression_tests::format_painter_select_all_with_filter_hidden_row_and_no_column_styles
