@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-editing-clipboard.txt (526 required regressions)
+# Domain data-integrity manifest: app-editing-clipboard.txt (528 required regressions)
 app-bin cell_edit::ctrl_enter_tests::cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit
 app-bin cell_edit::ctrl_enter_tests::cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order
 app-bin slow_frame::tests::numeric_only_and_bounded_rotation
@@ -526,3 +526,4 @@ app-bin ux_grid_regression_tests::item12b_f4_repeat_ctx_menu_format_dlg_font_siz
 app-bin ux_grid_regression_tests::item12c_fill_down_limit_merges_hidden_user_fallback_and_multi_interval_shortcuts
 app-bin ux_grid_regression_tests::item12d_bottom_tab_plus_button_inserts_after_active_sheet
 app-bin wps_regression_tests::autosum_protected_sheet_allows_locked_source_into_unlocked_dest_and_blocks_locked_dest
+app-bin wps_chrome::sheet_tab_tests::switching_sheet_tabs_restores_each_sheets_own_horizontal_scroll

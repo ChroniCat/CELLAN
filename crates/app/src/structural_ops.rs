@@ -7101,6 +7101,8 @@ fn restore_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
     ctx.view.extra_sel = view.extra_sel;
     ctx.view.bump_extra_sel_rev();
     ctx.view.scroll = view.scroll;
+    // 上一张表未走完的平滑滚动不能带到这张表继续。
+    *ctx.scroll_target = None;
     ctx.view.zoom = view.zoom.clamp(0.1, 4.0);
     ctx.view.view_mode = view.view_mode;
     ctx.view.split_panes = view.split_panes;

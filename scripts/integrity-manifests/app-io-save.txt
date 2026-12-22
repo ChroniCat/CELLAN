@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-io-save.txt (126 required regressions)
+# Domain data-integrity manifest: app-io-save.txt (133 required regressions)
 app-bin xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again
 app-bin document_tests::closing_and_replacing_workbooks_retire_only_discarded_dependencies
 app-bin document_tests::parking_reclaims_empty_buffers_and_preserves_live_document_state

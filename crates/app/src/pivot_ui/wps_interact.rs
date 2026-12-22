@@ -1735,6 +1735,56 @@ impl SheetApp {
         }
     }
 
+    /// 筛选下拉中分类汇总的当前状态：外层字段单独关闭时按「不显示」呈现，与报表所见一致。
+    pub(super) fn pivot_filter_subtotal_state(
+        &self,
+        pidx: usize,
+        target: PivotFilterTarget,
+    ) -> SubtotalPos {
+        let model = &self.wb.pivots[pidx];
+        let (exts, len, fi) = match target {
+            PivotFilterTarget::RowField(fi) => (&model.options.row_ext, model.spec.rows.len(), fi),
+            PivotFilterTarget::ColField(fi) => (&model.options.col_ext, model.spec.cols.len(), fi),
+            PivotFilterTarget::PageFilter(_) => return model.options.subtotal_pos,
+        };
+        let field_off = fi + 1 < len
+            && exts
+                .get(fi)
+                .is_some_and(|e| !e.effective_subtotal_mode().is_enabled());
+        if field_off { SubtotalPos::Off } else { model.options.subtotal_pos }
+    }
+
+    /// 从筛选下拉设置分类汇总位置；选择顶部或底部时，同时恢复该字段被单独关闭的分类汇总。
+    pub(super) fn pivot_set_subtotal_pos_from_filter(
+        &mut self,
+        pid: u64,
+        target: PivotFilterTarget,
+        pos: SubtotalPos,
+    ) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        if self.pivot_filter_subtotal_state(pidx, target) == pos || self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        self.capture_pivot_undo_before();
+        let model = &mut self.wb.pivots[pidx];
+        model.ensure_ext_synced();
+        model.options.subtotal_pos = pos;
+        let ext = match target {
+            PivotFilterTarget::RowField(fi) => model.options.row_ext.get_mut(fi),
+            PivotFilterTarget::ColField(fi) => model.options.col_ext.get_mut(fi),
+            PivotFilterTarget::PageFilter(_) => None,
+        };
+        if pos != SubtotalPos::Off
+            && let Some(ext) = ext
+            && !ext.effective_subtotal_mode().is_enabled()
+        {
+            ext.set_subtotal_mode(SubtotalMode::Auto);
+        }
+        self.recompute_pivot_by_id(pid, "调整透视表分类汇总", true);
+    }
+
     /// 设置当前活动轴字段的分类汇总模式为「自动」或「无」。
     pub(crate) fn pivot_set_subtotal_mode_at_sel(&mut self, auto: bool) {
         if self.edit_blocked() {
@@ -2515,6 +2565,7 @@ impl SheetApp {
                     search: String::new(),
                     selected,
                     distinct_items: items,
+                    scope: Default::default(),
                 });
             }
             PivotCellContext::PageFilter { filter_idx } => {
@@ -2527,6 +2578,7 @@ impl SheetApp {
                         selected,
                         search: String::new(),
                         distinct_items: items,
+                        scope: Default::default(),
                     });
                 }
             }

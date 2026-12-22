@@ -2,8 +2,8 @@ use sheetcore::{
     Cell, Sheet, Value, Workbook,
     pivot::Agg,
     pivot_engine::{
-        PivotTableModel, ReportLayout, SubtotalPos, compute_table, drill_down_row_indices,
-        write_table_styled,
+        PIVOT_STYLE_GALLERY, PivotRowKind, PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalMode,
+        SubtotalPos, compute_table, drill_down_row_indices, write_table_styled,
     },
     pivot_field_filter::PivotPredicate,
     pivot_multi::{AxisField, PivotSpec2, ValueField},
@@ -680,4 +680,289 @@ fn custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter() {
     );
     assert_eq!(counts.get("2025-12月"), Some(&2));
     assert_eq!(counts.get("2025-1月"), Some(&1));
+}
+
+/// 每个字段的联动计数都必须等于「只选中该项目」时报表实际汇总的源记录数。
+#[test]
+fn cascading_field_item_counts_match_rows_kept_by_every_other_filter() {
+    use sheetcore::pivot::GroupBy;
+    use sheetcore::pivot_engine::{
+        AxisFieldExt, PivotFilterTarget as Target, TopNFilter, TopNKind, cascading_field_item_counts,
+        compute_table_with_styles, distinct_field_items_with_styles, has_filter_outside_field,
+    };
+    use sheetcore::pivot_field_filter::date::{DateFilter, DateFilterKind};
+    use sheetcore::pivot_multi::FilterField;
+
+    let mut wb = Workbook::new_blank();
+    let date_style = wb.styles.intern(sheetcore::style::CellStyle {
+        format: "yyyy-mm-dd".into(),
+        ..Default::default()
+    });
+    let sh = wb.sheet_mut(0);
+    sh.name = "Source".into();
+    for (c, h) in ["地区", "客户", "日期", "渠道", "业务员", "金额"].into_iter().enumerate() {
+        sh.set(0, c as u32, Cell { value: Value::text(h), formula: None });
+    }
+    // 第 300 行以外留空，数据跨越两个存储页，并保留空白项与数字型客户编号。
+    for i in 0..300u32 {
+        let r = i + 1;
+        let mut put = |c: u32, value: Value| sh.set(r, c, Cell { value, formula: None });
+        put(0, Value::text(["华东", "华南", "华北"][(i % 3) as usize]));
+        match i % 11 {
+            0 => {}
+            1 => put(1, Value::Number(f64::from(i % 5))),
+            n => put(1, Value::text(format!("客户{}", (n * 7 + i / 40) % 13).as_str())),
+        }
+        put(2, Value::Number(46000.0 + f64::from(i % 90)));
+        put(3, Value::text(["线上", "门店"][(i / 7 % 2) as usize]));
+        put(4, Value::text(format!("员工{}", i % 4).as_str()));
+        put(5, Value::Number(f64::from(i * 37 % 101) + 1.0));
+    }
+    for r in 1..=300 {
+        sh.set_style(r, 2, date_style);
+    }
+    let id = sh.identity;
+    let mut base = PivotTableModel::new(
+        "联动".into(),
+        "Source".into(),
+        Some(id),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 400, 5),
+            rows: vec![
+                AxisField::plain(0),
+                AxisField::plain(1),
+                AxisField { col: 2, group: GroupBy::Month },
+            ],
+            cols: vec![AxisField::plain(3)],
+            values: vec![ValueField {
+                col: 5,
+                agg: Agg::Sum,
+                label: None,
+                show_as: Default::default(),
+                base: None,
+            }],
+            filters: vec![FilterField { col: 4, keep: Vec::new() }],
+            layout: Default::default(),
+        },
+    );
+    base.ensure_ext_synced();
+    let targets = [
+        Target::RowField(0), Target::RowField(1), Target::RowField(2),
+        Target::ColField(0), Target::PageFilter(0),
+    ];
+    for target in targets {
+        assert!(!has_filter_outside_field(&base, target));
+        assert!(cascading_field_item_counts(wb.sheet(0), &wb.styles, &base, target).is_none());
+    }
+
+    let mut cases: Vec<(&str, PivotTableModel)> = Vec::new();
+    let mut add = |name, edit: &dyn Fn(&mut PivotTableModel)| {
+        let mut model = base.clone();
+        edit(&mut model);
+        cases.push((name, model));
+    };
+    add("手动隐藏", &|m| m.options.row_ext[0].hidden_items = vec!["华东".into(), "华北".into()]);
+    add("页筛选", &|m| m.spec.filters[0].keep = vec!["员工1".into()]);
+    add("切片器", &|m| {
+        m.options.slicer_filters.insert(4, vec!["员工0".into()]);
+        m.options.slicer_filters.insert(3, vec!["门店".into()]);
+    });
+    add("标签筛选", &|m| {
+        m.options.row_ext[1].label_filter = Some(PivotPredicate::new(CmpOp::Contains, "客户1"));
+    });
+    add("值筛选", &|m| {
+        m.options.row_ext[1].value_filter = Some((0, PivotPredicate::new(CmpOp::Gt, "700")));
+    });
+    add("前 N 项", &|m| {
+        m.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 1, 0));
+    });
+    add("日期筛选", &|m| {
+        m.options.row_ext[2].date_filter = Some(DateFilter {
+            kind: DateFilterKind::Between,
+            first: Some(46010.0),
+            last: Some(46040.0),
+        });
+    });
+    add("多重条件", &|m| {
+        m.options.col_ext[0].hidden_items = vec!["线上".into()];
+        m.options.row_ext[0].hidden_items = vec!["华南".into()];
+        m.spec.filters[0].keep = vec!["员工1".into(), "员工2".into()];
+    });
+
+    let mut narrowed = 0;
+    for (name, model) in &cases {
+        for target in targets {
+            let (col, group) = match target {
+                Target::RowField(i) => (model.spec.rows[i].col, model.spec.rows[i].group.clone()),
+                Target::ColField(i) => (model.spec.cols[i].col, model.spec.cols[i].group.clone()),
+                Target::PageFilter(i) => (model.spec.filters[i].col, GroupBy::None),
+            };
+            let counts = cascading_field_item_counts(wb.sheet(0), &wb.styles, model, target);
+            assert_eq!(counts.is_some(), has_filter_outside_field(model, target), "{name} {target:?}");
+            let Some(counts) = counts else { continue };
+            let items = distinct_field_items_with_styles(
+                wb.sheet(0), Some(&wb.styles), model.spec.source, col, &group,
+            );
+            assert!(counts.keys().all(|k| items.iter().any(|it| it.key == *k)), "{name} {target:?}");
+            narrowed += usize::from(counts.len() < items.len());
+            for item in &items {
+                // 对照：清掉目标字段自己的条件，只留这一项，直接看报表汇总了多少行。
+                let mut only = model.clone();
+                let others = || items.iter().filter(|it| it.key != item.key).map(|it| it.key.clone());
+                let clear = |ext: &mut AxisFieldExt| {
+                    ext.top_n = None;
+                    ext.label_filter = None;
+                    ext.value_filter = None;
+                    ext.date_filter = None;
+                };
+                match target {
+                    Target::RowField(i) => {
+                        clear(&mut only.options.row_ext[i]);
+                        only.options.row_ext[i].hidden_items = others().collect();
+                    }
+                    Target::ColField(i) => {
+                        clear(&mut only.options.col_ext[i]);
+                        only.options.col_ext[i].hidden_items = others().collect();
+                    }
+                    Target::PageFilter(i) => only.spec.filters[i].keep = vec![item.key.clone()],
+                }
+                // 值筛选和前 N 项会随目标字段的取舍重新排名，单选一项不能作为对照。
+                if matches!(*name, "值筛选" | "前 N 项") {
+                    continue;
+                }
+                let rows = compute_table_with_styles(wb.sheet(0), &wb.styles, &only).meta.matched_row_count;
+                assert_eq!(
+                    counts.get(&item.key).copied().unwrap_or(0) as usize, rows,
+                    "{name} {target:?} {}", item.label
+                );
+            }
+        }
+    }
+    assert!(narrowed >= 6, "联动用例应当真的缩小候选列表，实际 {narrowed}");
+
+    // 排名条件：第一名地区之外的客户不再计入，地区列表自身仍完整可选。
+    let ranked = &cases.iter().find(|(name, _)| *name == "前 N 项").unwrap().1;
+    let shown = compute_table_with_styles(wb.sheet(0), &wb.styles, ranked).meta.matched_row_count;
+    let customers =
+        cascading_field_item_counts(wb.sheet(0), &wb.styles, ranked, Target::RowField(1)).unwrap();
+    assert_eq!(customers.values().map(|&n| n as usize).sum::<usize>(), shown);
+    assert_eq!(shown, 100);
+    assert!(cascading_field_item_counts(wb.sheet(0), &wb.styles, ranked, Target::RowField(0)).is_none());
+}
+
+/// 大数据量手工测速：`cargo test --release -p sheetcore --test core_pivot cascading -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn cascading_field_item_counts_large_source_timing() {
+    use sheetcore::pivot_engine::{PivotFilterTarget, TopNFilter, TopNKind, cascading_field_item_counts};
+    let (mut wb, mut model) = sales();
+    const ROWS: u32 = 1_000_000;
+    let sh = wb.sheet_mut(0);
+    for r in 1..=ROWS {
+        sh.set(r, 0, Cell { value: Value::text(format!("R{}", r % 40).as_str()), formula: None });
+        sh.set(r, 1, Cell { value: Value::text(format!("I{}", r % 60_000).as_str()), formula: None });
+        sh.set(r, 2, Cell { value: Value::Number(f64::from(r % 977)), formula: None });
+    }
+    model.spec.source = (0, 0, ROWS, 2);
+    model.options.row_ext[0].hidden_items = vec!["R1".into()];
+    let time = |label: &str, model: &PivotTableModel| {
+        let start = std::time::Instant::now();
+        let counts =
+            cascading_field_item_counts(wb.sheet(0), &wb.styles, model, PivotFilterTarget::RowField(1));
+        println!("{label}: {:?}, {} items", start.elapsed(), counts.unwrap().len());
+    };
+    time("hidden", &model);
+    model.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 5, 0));
+    time("top-n", &model);
+}
+
+/// 两个底色最明显的通道差；低于 10 时在屏幕上基本看不出区别。
+fn fill_gap(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()
+}
+
+#[test]
+fn subtotal_rows_stand_out_from_details_in_every_builtin_style() {
+    const WHITE: [u8; 3] = [255; 3];
+    let palettes = PIVOT_STYLE_GALLERY.iter().map(|p| (p.ooxml_name, p.palette)).chain(
+        [
+            PivotStyleTheme::Blue, PivotStyleTheme::Green, PivotStyleTheme::Slate,
+            PivotStyleTheme::Amber, PivotStyleTheme::Dark, PivotStyleTheme::Minimal,
+        ]
+        .map(|t| ("theme", t.palette())),
+    );
+    for (name, pal) in palettes {
+        let fill = pal.subtotal_row_bg();
+        assert!(fill_gap(fill, WHITE) >= 12, "{name}: {fill:?} 与空白底太接近");
+        assert!(fill_gap(fill, pal.banded_bg) >= 10, "{name}: {fill:?} 与隔行底纹 {:?} 太接近", pal.banded_bg);
+    }
+
+    // 导入报表没有写死的底色，由样式名实时解析。
+    let (wb, mut model) = sales();
+    for pos in [SubtotalPos::Top, SubtotalPos::Bottom] {
+        model.options.subtotal_pos = pos;
+        model.options.banded_rows = true;
+        model.last_meta = compute_table(wb.sheet(0), &model).meta;
+        let kinds = model.last_meta.row_kinds.clone();
+        let (r0, c0) = model.last_meta.anchor;
+        for (tier, n) in ["Light", "Medium", "Dark"].iter().flat_map(|t| (1..=28).map(move |n| (*t, n))) {
+            let name = format!("PivotStyle{tier}{n}");
+            model.options.style_name = Some(name.clone());
+            let fill = |row: usize| model.render_cell_style(r0 + row as u32, c0).and_then(|v| v.fill);
+            let subtotal = kinds.iter().position(|k| matches!(k, PivotRowKind::Subtotal(_))).unwrap();
+            let subtotal = fill(subtotal).unwrap_or_else(|| panic!("{name} 汇总行没有底色"));
+            assert!(fill_gap(subtotal, WHITE) >= 12, "{name}");
+            for (row, _) in kinds.iter().enumerate().filter(|(_, k)| **k == PivotRowKind::Detail) {
+                assert!(fill_gap(subtotal, fill(row).unwrap_or(WHITE)) >= 10, "{name} {pos:?}");
+            }
+        }
+        model.options.style_name = Some("None".into());
+        assert!((0..kinds.len()).all(|r| model.render_cell_style(r0 + r as u32, c0).is_none()));
+    }
+}
+
+#[test]
+fn refreshed_reports_write_a_visible_subtotal_fill_and_keep_none_style_plain() {
+    let (mut wb, mut model) = sales();
+    for (style, shaded) in [(None, true), (Some("None"), false)] {
+        model.options.style_name = style.map(Into::into);
+        let computed = compute_table(wb.sheet(0), &model);
+        write_table_styled(&mut wb.sheets[1], &mut wb.styles, computed.meta.anchor, &computed, &model);
+        let meta = &computed.meta;
+        let fill = |kind: fn(&PivotRowKind) -> bool| {
+            let row = meta.row_kinds.iter().position(kind).unwrap() as u32 + meta.anchor.0;
+            wb.styles.get(wb.sheet(1).style_of(row, meta.anchor.1)).fill.unwrap_or([255; 3])
+        };
+        let subtotal = fill(|k| matches!(k, PivotRowKind::Subtotal(_)));
+        assert_eq!(fill_gap(subtotal, [255; 3]) >= 12, shaded, "{style:?} {subtotal:?}");
+        assert_eq!(fill_gap(subtotal, fill(|k| *k == PivotRowKind::Detail)) >= 10, shaded, "{style:?}");
+    }
+}
+
+#[test]
+fn imported_top_subtotals_on_group_headers_are_shaded_like_subtotals() {
+    let (wb, mut model) = sales();
+    model.last_meta = compute_table(wb.sheet(0), &model).meta;
+    let row = model.last_meta.row_kinds.iter().position(|k| *k == PivotRowKind::Subtotal(0)).unwrap();
+    let (r, c) = (model.last_meta.anchor.0 + row as u32, model.last_meta.anchor.1);
+    let refreshed = model.render_cell_style(r, c);
+    assert!(refreshed.is_some_and(|v| v.fill.is_some()));
+
+    // Excel 把组顶部汇总写在分组标题行上，读入后、刷新前就是 GroupHeader。
+    model.last_meta.row_kinds[row] = PivotRowKind::GroupHeader(0);
+    assert_eq!(model.render_cell_style(r, c), refreshed);
+
+    // 汇总不在这一行时，分组标题不加底色。
+    let fill = |m: &PivotTableModel| m.render_cell_style(r, c).and_then(|v| v.fill);
+    let mut other = model.clone();
+    other.options.subtotal_pos = SubtotalPos::Bottom;
+    assert_eq!(fill(&other), None);
+    let mut other = model.clone();
+    other.options.row_ext[0].show_subtotal = false;
+    assert_eq!(fill(&other), None);
+    let mut other = model.clone();
+    other.options.row_ext[0].subtotal_mode = SubtotalMode::Custom(vec![Agg::Sum, Agg::Max]);
+    assert_eq!(fill(&other), None);
 }

@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-io-save.txt (46 required regressions)
+# Domain data-integrity manifest: core-io-save.txt (55 required regressions)
 core-lib csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields
 core-lib csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures
 core-lib csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input

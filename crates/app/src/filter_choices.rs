@@ -1617,7 +1617,7 @@ pub(crate) fn date_day_matches_query(year: i32, month: u32, day: u32, raw_query:
     date_day_matches_substring_zero_alloc(year, month, day, q)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChoiceAction {
     SelectAll,
     Duplicates,
