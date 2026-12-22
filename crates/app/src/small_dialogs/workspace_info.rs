@@ -1663,10 +1663,9 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
 /// 选一个文件放到右半边并排比较。
 pub(crate) fn open_compare(
     compare: &mut DocCompareState,
-    caches: &mut RenderCacheState,
     status: &mut String,
+    wake: Option<egui::Context>,
 ) {
-    let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let picked = rfd::FileDialog::new()
         .add_filter(tr("Excel 文件", "Excel Files"), &["xlsx", "xlsm", "xls"])
@@ -1675,20 +1674,66 @@ pub(crate) fn open_compare(
             "Select File to Compare Side by Side",
         ))
         .pick_file();
-    let Some(path) = picked else { return };
-    match sheetcore::xlsx::load(&path) {
+    if let Some(path) = picked {
+        start_compare_load(compare, status, path, wake);
+    }
+}
+
+/// 在后台读取比较文件；大文件或网络盘文件不能占住界面线程。
+pub(crate) fn start_compare_load(
+    compare: &mut DocCompareState,
+    status: &mut String,
+    path: std::path::PathBuf,
+    wake: Option<egui::Context>,
+) {
+    let (tx, result) = std::sync::mpsc::channel();
+    let source = path.clone();
+    crate::bg_gate::spawn_named("cellan-compare-load", move || {
+        let loaded = sheetcore::xlsx::load(&source)
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+        let _ = tx.send(loaded);
+        if let Some(ctx) = wake {
+            ctx.request_repaint();
+        }
+    });
+    *status = if crate::i18n::is_en() {
+        format!("Opening file to compare: {}", path.display())
+    } else {
+        format!("正在打开比较文件：{}", path.display())
+    };
+    compare.loading = Some(crate::doc_session::CompareLoad { path, result });
+}
+
+/// 接收后台读取结果。随文档保存，读取期间切到其他标签也不会错放到别的工作簿。
+pub(crate) fn poll_compare_load(
+    compare: &mut DocCompareState,
+    caches: &mut RenderCacheState,
+    status: &mut String,
+) {
+    let en = crate::i18n::is_en();
+    let Some(load) = compare.loading.as_ref() else { return };
+    let loaded = match load.result.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Ok(loaded) => loaded,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err(crate::i18n::pick("读取文件时出错", "The file could not be read").to_owned())
+        }
+    };
+    let Some(load) = compare.loading.take() else { return };
+    match loaded {
         Ok(wb) => {
             let n = wb.sheets.len();
-            compare.compare = Some((Box::new(wb), 0, Vec2::ZERO));
+            compare.compare = Some((wb, 0, Vec2::ZERO));
             caches.normal_page_breaks.reset_compare_cache();
             *status = if en {
                 let unit = if n == 1 { "sheet" } else { "sheets" };
                 format!(
                     "Comparing side by side: {} ({n} {unit}, read-only)",
-                    path.display()
+                    load.path.display()
                 )
             } else {
-                format!("并排比较：{}（{n} 张表，只读）", path.display())
+                format!("并排比较：{}（{n} 张表，只读）", load.path.display())
             };
         }
         Err(e) => {

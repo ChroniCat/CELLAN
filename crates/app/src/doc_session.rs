@@ -713,6 +713,8 @@ pub(crate) struct DocCollabState {
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
     pub(crate) rejoin_outbox_meta: Option<cell_shift::RejoinOutboxMeta>,
+    /// 接管连接失败后仍要保留的核对基线，供自动重试时确认接任者已包含本机未保存的修改
+    pub(crate) guest_rejoin: Option<Box<GuestRejoin>>,
     /// 断线瞬间工作簿 O(pages) CoW 样式基线，用于重连补发样式时的 CAS 冲突检测
     pub(crate) rejoin_style_baseline: Option<Box<sheetcore::Workbook>>,
     /// 断线期间暂存的本地样式、合并与透视表变更
@@ -747,6 +749,20 @@ pub(crate) struct DocCollabState {
     pub(crate) pending_dispatch: Option<(egui::Context, Instant)>,
     /// 协作二进制媒体通道（浮动图片与单元格图片）按需优先拉取、去重缓存与另存完整性守卫状态。
     pub(crate) media: crate::collab_media::GuestMediaState,
+}
+
+/// 已入房的访客更换连接时的核对依据。连接本身可能反复失败，依据必须留到核对完成。
+pub(crate) struct GuestRejoin {
+    pub(crate) room_id: String,
+    /// 连接失败时从 `Net` 收回，下次尝试再交给新连接。
+    pub(crate) takeover: net::GuestTakeover,
+    /// 离开原房间时的内容，当时的修改均已由原宿主确认。此后的改动都要单独核对。
+    pub(crate) confirmed: Vec<sheetcore::Sheet>,
+    /// 最近一次尝试的占用卡 `(会话号, 地址)`
+    pub(crate) card: (String, String),
+    pub(crate) failures: u32,
+    pub(crate) retrying: bool,
+    pub(crate) next_try: Instant,
 }
 
 impl DocCollabState {
@@ -812,6 +828,7 @@ impl DocCollabState {
             peer_range_grants: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
+            guest_rejoin: None,
             rejoin_style_baseline: None,
             rejoin_style_outbox: Vec::new(),
             rejoin_merge_outbox: Vec::new(),
@@ -1010,10 +1027,18 @@ pub(crate) struct DocAnalysisState {
     pub(crate) range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
 }
 
-/// 单文档并排比较状态（3 字段）。
+/// 后台读取中的并排比较文件。
+pub(crate) struct CompareLoad {
+    pub(crate) path: PathBuf,
+    pub(crate) result: std::sync::mpsc::Receiver<Result<Box<sheetcore::model::Workbook>, String>>,
+}
+
+/// 单文档并排比较状态（4 字段）。
 pub(crate) struct DocCompareState {
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
     pub(crate) compare: Option<(Box<sheetcore::model::Workbook>, usize, Vec2)>,
+    /// 正在后台读取的比较文件；重新选择文件时直接替换，旧结果随通道丢弃
+    pub(crate) loading: Option<CompareLoad>,
     /// 同步滚动
     pub(crate) compare_sync: bool,
     /// 用独立窗口显示比较文件（否则同窗左右分栏）
@@ -1024,6 +1049,7 @@ impl DocCompareState {
     pub(crate) fn new_blank() -> Self {
         Self {
             compare: None,
+            loading: None,
             compare_sync: true,
             compare_window: false,
         }

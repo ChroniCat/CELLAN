@@ -547,7 +547,16 @@ pub(crate) struct NameOnboardingDialog {
     pub(crate) pending: NameOnboardingAction,
 }
 
-/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（62 字段）。
+/// 后台等待用户处理管理员授权窗口的防火墙放行任务。
+pub(crate) struct FirewallJob {
+    pub(crate) doc_uid: u64,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) port: u16,
+    /// `Ok(true)` 已添加规则，`Ok(false)` 用户取消或命令失败
+    pub(crate) result: Receiver<std::io::Result<bool>>,
+}
+
+/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（63 字段）。
 pub(crate) struct AppRuntimeState {
     /// 界面偏好（简繁变体、校对分组等，持久化）
     pub(crate) prefs: ui_prefs::UiPrefs,
@@ -603,6 +612,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) update_ui: UpdateUiState,
     /// 更新完成待重启标志
     pub(crate) update_ready_restart: bool,
+    /// 等待管理员授权的防火墙放行任务
+    pub(crate) firewall_job: Option<FirewallJob>,
     /// 常驻后台会话监控线程
     pub(crate) session_monitor: Option<SessionMonitor>,
     /// 本机 ECDSA P-256 审计签名密钥（懒加载）

@@ -1297,7 +1297,11 @@ impl SheetApp {
                         _ => None,
                     }).is_some_and(|overlay| overlay.covers_pending_edits(
                         &self.wb, &snapshot.sheets, &n.takeover.saved,
-                    ))
+                    )
+                    // 重试前的断线期间可能又改过内容，甚至改回已保存的值。
+                    // 与离开原房间时相比有变化的地方，接任者也必须一致。
+                    && self.doc.collab.guest_rejoin.as_ref().filter(|r| r.retrying).is_none_or(|r|
+                        overlay.covers_pending_edits(&self.wb, &snapshot.sheets, &r.confirmed)))
                 } else {
                     false
                 };
@@ -1311,6 +1315,9 @@ impl SheetApp {
                 } else if first_file_join && failed {
                     // 首次握手失败保留原来的断线重试、协议升级和拒绝原因处理。
                     e = pending.pop().expect("pending join failure");
+                } else if failed && self.can_keep_guest_rejoin() {
+                    // 还没核对就断开，不能认定接任者缺少修改。按连接失败处理，稍后重试。
+                    e = pending.pop().expect("pending takeover failure");
                 } else {
                     e = NetEvent::Denied(net::UNCONFIRMED_TAKEOVER.into());
                 }
@@ -2532,6 +2539,7 @@ impl SheetApp {
                     if let Some(n) = self.net.as_mut() {
                         n.takeover.replacing_connection = false;
                     }
+                    self.doc.collab.guest_rejoin = None;
                     // Capture the clean local file before the first incoming snapshot
                     // can overlay unsaved changes from the room.
                     if !self.wb.dirty && self.is_shared_client_source()
@@ -3564,12 +3572,13 @@ impl SheetApp {
                     if !self.doc.collab.joined_doc {
                         // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态；
                         // 若明确是端口拒绝或主持人已优雅关闭，不误写防火墙受阻提示。
+                        let retrying = self.keep_guest_rejoin();
                         let is_refused = host_closed_gracefully
                             || msg.contains("10061")
                             || msg.to_ascii_lowercase().contains("refused")
                             || msg.contains("积极拒绝")
                             || msg.contains("拒绝连接");
-                        if !is_refused {
+                        if !is_refused && !retrying {
                             if let Some(p) = self.wb.path.clone() {
                                 let me_hint = self.app.my_name.clone();
                                 crate::bg_gate::spawn_named("cellan-collaboration-events", move || {
@@ -3602,6 +3611,8 @@ impl SheetApp {
                             let err_msg = format!("连接失败：{msg}");
                             self.status = err_msg.clone();
                             self.revert_pending_home_join(Some(err_msg));
+                        } else if retrying {
+                            self.status = format!("{msg}，当前改动已保留在本地，正在自动重新加入");
                         } else if is_refused {
                             self.status = format!("{msg}（原主持人可能已退出，正在重新发现会话）");
                             if self.dialogs.collab_chart_app.members_open {
@@ -3708,6 +3719,13 @@ impl SheetApp {
                     if is_protocol_rejection {
                         self.handle_protocol_mismatch_rejection(reason);
                     } else {
+                        // 核对不通过说明接任者缺少本机修改，重试没有意义。其余原因可能只是连到了旧地址。
+                        let retrying = if reason == net::UNCONFIRMED_TAKEOVER {
+                            self.doc.collab.guest_rejoin = None;
+                            false
+                        } else {
+                            self.keep_guest_rejoin()
+                        };
                         // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
                         // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
                         if self.doc.collab.joined_doc || self.doc.collab.room_lost {
@@ -3734,7 +3752,11 @@ impl SheetApp {
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
                         self.doc.collab.media.clear();
-                        let err_msg = format!("加入失败：{reason}");
+                        let err_msg = if retrying {
+                            format!("加入失败：{reason}。当前改动已保留在本地，正在自动重新加入")
+                        } else {
+                            format!("加入失败：{reason}")
+                        };
                         self.status = err_msg.clone();
                         self.revert_pending_home_join(Some(err_msg));
                     }

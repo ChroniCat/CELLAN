@@ -481,7 +481,8 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             update::download_and_verify(&avail, |done, total| {
                 let pct = (done.saturating_mul(100)) / total.max(1);
-                if done == total || pct >= last_pct.saturating_add(2) {
+                // 从头重下时进度会回退，也要如实显示。
+                if done == total || pct < last_pct || pct >= last_pct.saturating_add(2) {
                     last_pct = pct;
                     let _ = tx_prog.send(UpdateWorkerMsg::Progress {
                         received: done,

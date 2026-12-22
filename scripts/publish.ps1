@@ -699,6 +699,20 @@ if (-not $NoServe) {
         $alive = $false
     }
 
+    # A daemon from an older release keeps running its old code and cuts slow downloads off.
+    # Replace it once; the daemon advertises resumable downloads as "resume".
+    if ($alive -and $resp.Content -notmatch "CELLAN-UPDATE-OK resume") {
+        $oldServers = @(Get-Process -Name "cellan-update-server" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $serverBin })
+        if ($oldServers.Count -gt 0) {
+            Write-Host "[serve] Restarting the update service to enable resumable downloads" -ForegroundColor Cyan
+            $oldServers | Stop-Process -Force
+            $oldServers | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+            $alive = $false
+        } else {
+            Write-Warning "[serve] Port $Port is served by an older update service that is not $serverBin; it was left running and cannot resume downloads."
+        }
+    }
+
     if (-not $alive) {
         Copy-Item $distExe $serverBin -Force
         Start-Process -FilePath $serverBin -ArgumentList @("--serve-updates=$serveDir", "--port=$Port") -WindowStyle Hidden

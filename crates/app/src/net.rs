@@ -12907,7 +12907,7 @@ impl Net {
                     return outcome;
                 }
                 crate::session_lock::enqueue_withdraw_host_session(path, sess);
-                crate::session_lock::flush_io_queue();
+                crate::session_lock::flush_io_queue_bounded();
             }
             if can_send_closing {
                 self.send_host_closing_and_flush(closing_wait);
