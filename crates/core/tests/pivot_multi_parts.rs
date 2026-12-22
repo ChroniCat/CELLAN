@@ -433,7 +433,7 @@ fn show_as_difference_percent_diff_and_index_match_excel() {
 fn show_as_labels_and_xml_names_are_stable() {
     assert_eq!(ShowAs::Normal.xml(), None);
     assert_eq!(ShowAs::PercentOfRow.xml(), Some("percentOfRow"));
-    assert_eq!(ShowAs::PercentOfColumn.xml(), Some("percentOfColumn"));
+    assert_eq!(ShowAs::PercentOfColumn.xml(), Some("percentOfCol"));
     assert_eq!(ShowAs::PercentOfTotal.xml(), Some("percentOfTotal"));
     assert_eq!(ShowAs::Normal.label(), "值");
     assert_eq!(ShowAs::PercentOfRow.label(), "占行合计%");

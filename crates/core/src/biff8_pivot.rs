@@ -1284,6 +1284,8 @@ pub(crate) fn encode_one(
                 .find(|s| s.name.eq_ignore_ascii_case(&model.source_sheet))
         })
         .context(".xls 透视表源工作表不存在")?;
+    let source = crate::pivot_source::canonical_fields(source, model);
+    let source = source.as_ref();
     ensure!(spec.values.len() <= 256, ".xls 透视表值字段超过 256 个");
     ensure!(
         options.calc_items.is_empty() && model.source_name.is_none(),

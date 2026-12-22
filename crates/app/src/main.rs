@@ -7296,16 +7296,19 @@ impl SheetApp {
     }
 
     fn do_undo(&mut self, redo: bool) {
+        self.settle_pivot_refresh_before_undo();
         structural_ops::do_undo(self, redo);
     }
 
     /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
     fn apply_undo_steps(&mut self, redo: bool, count: usize) -> usize {
+        self.settle_pivot_refresh_before_undo();
         structural_ops::apply_undo_steps(self, redo, count)
     }
 
     /// True when the complete entry was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
+        self.settle_pivot_refresh_before_undo();
         structural_ops::apply_undo(self, redo)
     }
 

@@ -457,7 +457,8 @@ impl SheetApp {
             && !self.edit_blocked()
         {
             self.capture_pivot_undo_before();
-            let removed = self.wb.pivots[pidx].options.calc_fields.remove(pos).0;
+            let value_fields = self.wb.pivots[pidx].spec.values.len();
+            let removed = self.wb.pivots[pidx].options.remove_calc_field(pos, value_fields).0;
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算字段「{removed}」"), true);
             let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
             dlg.name = if en {

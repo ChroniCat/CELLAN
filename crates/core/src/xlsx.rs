@@ -102,6 +102,7 @@ pub(crate) mod sheets;
 mod delta;
 #[path = "xlsx_fresh.rs"]
 mod fresh;
+pub(crate) use fresh::decode_xstring;
 #[path = "xlsx_dynamic.rs"]
 mod dynamic;
 #[path = "xlsx_rich_errors.rs"]
@@ -9447,7 +9448,9 @@ fn save_plain_at(
             )> = Vec::new();
             for (idx, model) in &models_to_rebuild {
                 let key = crate::pivot_parts2::cache_share_key(model, wb);
-                if let Some((_, group)) = grouped.iter_mut().find(|(k, _)| *k == key) {
+                if let Some((_, group)) = grouped.iter_mut().find(|(k, group)| {
+                    *k == key && group.iter().all(|(_, other)| crate::pivot_parts2::can_share_cache(model, other, wb))
+                }) {
                     group.push((*idx, *model));
                 } else {
                     grouped.push((key, vec![(*idx, *model)]));

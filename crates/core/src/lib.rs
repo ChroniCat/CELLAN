@@ -65,6 +65,7 @@ pub mod richtext;
 pub mod pivot;
 pub mod pivot_multi;
 mod pivot_groups;
+pub mod pivot_source;
 mod pivot_row_layout;
 pub mod pivot_engine;
 pub mod pivot_field_filter;

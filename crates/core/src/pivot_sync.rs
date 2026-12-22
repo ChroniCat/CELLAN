@@ -112,6 +112,11 @@ fn valid_group_by(g: &GroupBy) -> bool {
             step_days,
             ..
         } => start.is_finite() && end.is_finite() && *step_days > 0,
+        GroupBy::DateBounds { part, start, end } => {
+            !matches!(part.as_ref(), GroupBy::DateBounds { .. } | GroupBy::Manual(_))
+                && valid_group_by(part)
+                && [start, end].iter().all(|edge| edge.is_none_or(f64::is_finite))
+        }
         GroupBy::Bucket(step) => step.is_finite() && *step > 0.0,
         GroupBy::BoundedBucket {
             start, end, step, ..

@@ -74,7 +74,7 @@ impl ShowAs {
         match self {
             ShowAs::Normal => None,
             ShowAs::PercentOfRow => Some("percentOfRow"),
-            ShowAs::PercentOfColumn => Some("percentOfColumn"),
+            ShowAs::PercentOfColumn => Some("percentOfCol"),
             ShowAs::PercentOfTotal => Some("percentOfTotal"),
             ShowAs::PercentOfParentRow => Some("percentOfParentRow"),
             ShowAs::PercentOfParentCol => Some("percentOfParentCol"),
@@ -93,7 +93,8 @@ impl ShowAs {
     pub fn from_ooxml(s: Option<&str>) -> Self {
         match s {
             Some("percentOfRow") => ShowAs::PercentOfRow,
-            Some("percentOfColumn") => ShowAs::PercentOfColumn,
+            // Earlier CELLAN versions wrote a spelling that Excel ignores.
+            Some("percentOfCol" | "percentOfColumn") => ShowAs::PercentOfColumn,
             Some("percentOfTotal") => ShowAs::PercentOfTotal,
             Some("percentOfParentRow") => ShowAs::PercentOfParentRow,
             Some("percentOfParentCol") => ShowAs::PercentOfParentCol,
@@ -320,48 +321,32 @@ pub fn append_calc_item_expr(
 }
 
 #[derive(Clone, Debug)]
-enum CalcItemAst {
+pub(crate) enum CalcItemAst {
     Num(f64),
     Item(usize),
     Neg(Box<CalcItemAst>),
     Bin(ItemOp, Box<CalcItemAst>, Box<CalcItemAst>),
 }
 
-/// 解析并求值完整计算项公式（支持括号、正负号、数字常量、带单引号项名及 `+ - * /` 优先级）。
-///
-/// 项查找优先匹配一级分类汇总行（`"<项> 汇总"`），找不到则返回 `None`。
-/// 除零输出 `#DIV/0!` 错误值（对齐 Excel / WPS）。
-pub fn append_calc_item_formula(
-    grid: &mut PivotGrid,
-    name: &str,
-    expr: &str,
-) -> Option<usize> {
-    let rd = grid.row_depth.max(1);
-    let expr = expr.trim().trim_start_matches('=').trim();
-    if name.trim().is_empty() || expr.is_empty() {
-        return None;
-    }
-    let find = |item: &str| -> Option<usize> {
-        let item = item.trim();
-        let sub_label = format!("{item} 汇总");
-        let is_live = |r: usize| Some(r) != grid.grand_total_row;
-        if let Some(r) = grid.rows.iter().enumerate().position(|(r, row)| {
-            is_live(r) && row.first().is_some_and(|v| v.display() == sub_label)
-        }) {
-            return Some(r);
-        }
-        grid.rows.iter().enumerate().position(|(r, row)| {
-            is_live(r) && row.first().is_some_and(|v| v.display() == item)
-        })
-    };
+/// Resolves an item, given the field name written in front of it if there is one.
+pub(crate) type FindItem<'a> = dyn Fn(Option<&str>, &str) -> Option<usize> + 'a;
 
+fn unquote(name: &str) -> String {
+    let name = name.trim();
+    name.strip_prefix('\'').and_then(|n| n.strip_suffix('\''))
+        .map_or_else(|| name.to_owned(), |n| n.replace("''", "'"))
+}
+
+/// 解析计算项公式（支持括号、正负号、数字常量、带单引号项名、`字段[项]` 及 `+ - * /` 优先级）。
+pub(crate) fn parse_item_formula(expr: &str, find: &FindItem<'_>) -> Option<CalcItemAst> {
+    let expr = expr.trim().trim_start_matches('=').trim();
     #[derive(Clone, Debug)]
     enum Tok {
         LParen,
         RParen,
         Op(ItemOp),
         Num(f64),
-        Ident(String),
+        Ident(Option<String>, String),
     }
 
     let mut toks = Vec::new();
@@ -415,11 +400,18 @@ pub fn append_calc_item_formula(
                     buf.push(chars[i]);
                     i += 1;
                 }
-                toks.push(Tok::Ident(buf));
+                // `Field[Item]`: the bracket names an item of the field in front of it.
+                match toks.pop() {
+                    Some(Tok::Ident(None, owner)) if end_ch == ']' => toks.push(Tok::Ident(Some(owner), unquote(&buf))),
+                    before => {
+                        toks.extend(before);
+                        toks.push(Tok::Ident(None, buf));
+                    }
+                }
             }
             _ => {
                 let start = i;
-                while i < chars.len() && !matches!(chars[i], '+' | '-' | '*' | '/' | '(' | ')') {
+                while i < chars.len() && !matches!(chars[i], '+' | '-' | '*' | '/' | '(' | ')' | '[') {
                     i += 1;
                 }
                 let raw: String = chars[start..i].iter().collect();
@@ -427,8 +419,8 @@ pub fn append_calc_item_formula(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if find(trimmed).is_some() {
-                    toks.push(Tok::Ident(trimmed.to_owned()));
+                if chars.get(i) == Some(&'[') || find(None, trimmed).is_some() {
+                    toks.push(Tok::Ident(None, trimmed.to_owned()));
                 } else if let Ok(n) = trimmed.parse::<f64>()
                     && n.is_finite()
                 {
@@ -439,7 +431,7 @@ pub fn append_calc_item_formula(
                 {
                     toks.push(Tok::Num(n / 100.0));
                 } else {
-                    toks.push(Tok::Ident(trimmed.to_owned()));
+                    toks.push(Tok::Ident(None, trimmed.to_owned()));
                 }
             }
         }
@@ -448,7 +440,7 @@ pub fn append_calc_item_formula(
         return None;
     }
 
-    fn parse_add(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+    fn parse_add(toks: &[Tok], pos: &mut usize, find: &FindItem<'_>) -> Option<CalcItemAst> {
         let mut lhs = parse_mul(toks, pos, find)?;
         while let Some(Tok::Op(op @ (ItemOp::Add | ItemOp::Sub))) = toks.get(*pos) {
             *pos += 1;
@@ -457,7 +449,7 @@ pub fn append_calc_item_formula(
         }
         Some(lhs)
     }
-    fn parse_mul(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+    fn parse_mul(toks: &[Tok], pos: &mut usize, find: &FindItem<'_>) -> Option<CalcItemAst> {
         let mut lhs = parse_unary(toks, pos, find)?;
         while let Some(Tok::Op(op @ (ItemOp::Mul | ItemOp::Div))) = toks.get(*pos) {
             *pos += 1;
@@ -466,7 +458,7 @@ pub fn append_calc_item_formula(
         }
         Some(lhs)
     }
-    fn parse_unary(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+    fn parse_unary(toks: &[Tok], pos: &mut usize, find: &FindItem<'_>) -> Option<CalcItemAst> {
         match toks.get(*pos) {
             Some(Tok::Op(ItemOp::Add)) => {
                 *pos += 1;
@@ -479,7 +471,7 @@ pub fn append_calc_item_formula(
             _ => parse_atom(toks, pos, find),
         }
     }
-    fn parse_atom(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+    fn parse_atom(toks: &[Tok], pos: &mut usize, find: &FindItem<'_>) -> Option<CalcItemAst> {
         match toks.get(*pos)? {
             Tok::LParen => {
                 *pos += 1;
@@ -494,71 +486,110 @@ pub fn append_calc_item_formula(
                 *pos += 1;
                 Some(CalcItemAst::Num(*n))
             }
-            Tok::Ident(s) => {
+            Tok::Ident(owner, s) => {
                 *pos += 1;
-                Some(CalcItemAst::Item(find(s)?))
+                Some(CalcItemAst::Item(find(owner.as_deref(), s)?))
             }
             _ => None,
         }
     }
 
     let mut pos = 0;
-    let ast = parse_add(&toks, &mut pos, &find)?;
+    let ast = parse_add(&toks, &mut pos, find)?;
     if pos != toks.len() {
         return None;
     }
+    Some(ast)
+}
 
-    fn eval_ast(
-        ast: &CalcItemAst,
-        rows: &[Vec<Value>],
-        col: usize,
-        saw_item_num: &mut bool,
-    ) -> Result<f64, crate::formula::ErrKind> {
-        match ast {
-            CalcItemAst::Num(n) => Ok(*n),
-            CalcItemAst::Item(r) => match rows[*r].get(col) {
-                Some(Value::Number(n)) if n.is_finite() => {
-                    *saw_item_num = true;
-                    Ok(*n)
-                }
-                Some(Value::Error(e)) => {
-                    *saw_item_num = true;
-                    Err(*e)
-                }
-                _ => Ok(0.0),
-            },
-            CalcItemAst::Neg(inner) => Ok(-eval_ast(inner, rows, col, saw_item_num)?),
-            CalcItemAst::Bin(op, a, b) => {
-                let x = eval_ast(a, rows, col, saw_item_num)?;
-                let y = eval_ast(b, rows, col, saw_item_num)?;
-                match op {
-                    ItemOp::Add => Ok(x + y),
-                    ItemOp::Sub => Ok(x - y),
-                    ItemOp::Mul => Ok(x * y),
-                    ItemOp::Div => {
-                        if y == 0.0 {
-                            Err(crate::formula::ErrKind::Div0)
-                        } else {
-                            Ok(x / y)
-                        }
-                    }
-                }
+/// The formula in Excel's notation, with only the parentheses it needs.
+pub(crate) fn native_item_formula(ast: &CalcItemAst, outer: u8, item: &dyn Fn(usize) -> String) -> String {
+    match ast {
+        CalcItemAst::Num(n) => n.to_string(),
+        CalcItemAst::Item(i) => item(*i),
+        CalcItemAst::Neg(inner) => format!("(-{})", native_item_formula(inner, 3, item)),
+        CalcItemAst::Bin(op, a, b) => {
+            let (sign, level, right) = match op {
+                ItemOp::Add => ("+", 1, 1),
+                ItemOp::Sub => ("-", 1, 2),
+                ItemOp::Mul => ("*", 2, 2),
+                ItemOp::Div => ("/", 2, 3),
+            };
+            let text = format!("{}{sign}{}", native_item_formula(a, level, item), native_item_formula(b, right, item));
+            if level < outer { format!("({text})") } else { text }
+        }
+    }
+}
+
+pub(crate) fn eval_item_formula(
+    ast: &CalcItemAst,
+    item: &dyn Fn(usize) -> Result<f64, crate::formula::ErrKind>,
+) -> Result<f64, crate::formula::ErrKind> {
+    match ast {
+        CalcItemAst::Num(n) => Ok(*n),
+        CalcItemAst::Item(i) => item(*i),
+        CalcItemAst::Neg(inner) => Ok(-eval_item_formula(inner, item)?),
+        CalcItemAst::Bin(op, a, b) => {
+            let x = eval_item_formula(a, item)?;
+            let y = eval_item_formula(b, item)?;
+            match op {
+                ItemOp::Add => Ok(x + y),
+                ItemOp::Sub => Ok(x - y),
+                ItemOp::Mul => Ok(x * y),
+                ItemOp::Div if y == 0.0 => Err(crate::formula::ErrKind::Div0),
+                ItemOp::Div => Ok(x / y),
             }
         }
     }
+}
+
+/// 按公式追加一行计算项。
+///
+/// 项查找优先匹配一级分类汇总行（`"<项> 汇总"`），找不到则返回 `None`。
+/// 除零输出 `#DIV/0!` 错误值（对齐 Excel / WPS）。
+pub fn append_calc_item_formula(
+    grid: &mut PivotGrid,
+    name: &str,
+    expr: &str,
+) -> Option<usize> {
+    let rd = grid.row_depth.max(1);
+    if name.trim().is_empty() {
+        return None;
+    }
+    let has_item_ref = std::cell::Cell::new(false);
+    let find = |_: Option<&str>, item: &str| -> Option<usize> {
+        let item = item.trim();
+        let sub_label = format!("{item} 汇总");
+        let labelled = |label: &str| grid.rows.iter().enumerate().position(|(r, row)| {
+            Some(r) != grid.grand_total_row && row.first().is_some_and(|v| v.display() == label)
+        });
+        let row = labelled(&sub_label).or_else(|| labelled(item))?;
+        has_item_ref.set(true);
+        Some(row)
+    };
+    let ast = parse_item_formula(expr, &find)?;
 
     let width = grid.rows.first().map(|r| r.len()).unwrap_or(0);
     let mut line = vec![Value::Empty; width];
     if !line.is_empty() {
         line[0] = Value::Text(name.trim().into());
     }
-    let has_item_ref = matches!(ast, CalcItemAst::Item(_))
-        || toks.iter().any(|t| matches!(t, Tok::Ident(_)));
     for c in rd..width {
-        let mut saw_item_num = !has_item_ref;
-        match eval_ast(&ast, &grid.rows, c, &mut saw_item_num) {
-            Ok(v) if saw_item_num && v.is_finite() => line[c] = Value::Number(v),
-            Err(e) if saw_item_num => line[c] = Value::Error(e),
+        let seen = std::cell::Cell::new(!has_item_ref.get());
+        let result = eval_item_formula(&ast, &|r| match grid.rows[r].get(c) {
+            Some(Value::Number(n)) if n.is_finite() => {
+                seen.set(true);
+                Ok(*n)
+            }
+            Some(Value::Error(e)) => {
+                seen.set(true);
+                Err(*e)
+            }
+            _ => Ok(0.0),
+        });
+        match result {
+            Ok(v) if seen.get() && v.is_finite() => line[c] = Value::Number(v),
+            Err(e) if seen.get() => line[c] = Value::Error(e),
             _ => {}
         }
     }

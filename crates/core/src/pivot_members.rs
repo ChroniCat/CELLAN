@@ -10,6 +10,18 @@ use crate::{formula::ErrKind, model::Value};
 const PREFIX: &str = "\u{e000}pt:";
 const BLANK: &str = "(空白)";
 
+/// Letter-case folding used to identify members. Excel treats `abc` and `ABC` as one item, while
+/// accents and full-width forms stay distinct.
+pub fn fold_case(text: &str) -> Cow<'_, str> {
+    if text.chars().all(|c| {
+        let mut lower = c.to_lowercase();
+        lower.next() == Some(c) && lower.next().is_none()
+    }) {
+        return text.into();
+    }
+    text.chars().flat_map(char::to_lowercase).collect::<String>().into()
+}
+
 fn text_needs_tag(text: &str) -> bool {
     text.is_empty()
         || text == BLANK

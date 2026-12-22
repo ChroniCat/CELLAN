@@ -210,7 +210,8 @@ fn checked_grid_keeps_non_native_calculations_and_rejects_changed_cells() {
         assert!(!cfb::open(&path).unwrap().exists("/_SX_DB_CUR/0001"));
         if i == 0 {
             assert_eq!(second.sheets[1].value(5, 2), Value::Number(80.));
-            assert_eq!(second.sheets[1].value(6, 2), Value::Number(200.));
+            // Excel counts a calculated item in the totals: 200 plus the difference of 80.
+            assert_eq!(second.sheets[1].value(6, 2), Value::Number(280.));
         }
         let bytes = std::fs::read(&path).unwrap();
         second.sheets[1].set(

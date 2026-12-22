@@ -1392,96 +1392,9 @@ impl CoordTransform {
                     changed = true;
                 }
                 if axis == Axis::Col {
-                    let mut keep_rows = Vec::new();
-                    let mut keep_rext = Vec::new();
-                    for (i, mut f) in std::mem::take(&mut p.spec.rows).into_iter().enumerate() {
-                        if let Some(nc) = self.map_index(f.col) {
-                            changed |= nc != f.col;
-                            f.col = nc;
-                            keep_rows.push(f);
-                            if let Some(ext) = p.options.row_ext.get(i).cloned() {
-                                keep_rext.push(ext);
-                            }
-                        } else {
-                            changed = true;
-                        }
-                    }
-                    p.spec.rows = keep_rows;
-                    p.options.row_ext = keep_rext;
-
-                    let mut keep_cols = Vec::new();
-                    let mut keep_cext = Vec::new();
-                    for (i, mut f) in std::mem::take(&mut p.spec.cols).into_iter().enumerate() {
-                        if let Some(nc) = self.map_index(f.col) {
-                            changed |= nc != f.col;
-                            f.col = nc;
-                            keep_cols.push(f);
-                            if let Some(ext) = p.options.col_ext.get(i).cloned() {
-                                keep_cext.push(ext);
-                            }
-                        } else {
-                            changed = true;
-                        }
-                    }
-                    p.spec.cols = keep_cols;
-                    p.options.col_ext = keep_cext;
-
-                    let mut keep_vals = Vec::new();
-                    let mut keep_vext = Vec::new();
-                    for (i, mut f) in std::mem::take(&mut p.spec.values).into_iter().enumerate() {
-                        if let Some(nc) = self.map_index(f.col) {
-                            changed |= nc != f.col;
-                            f.col = nc;
-                            if let Some((bc, item)) = f.base.take() {
-                                let mapped_base = self.map_index(bc).map(|nbc| (nbc, item));
-                                changed |= mapped_base.as_ref().map(|(c, _)| *c) != Some(bc);
-                                f.base = mapped_base;
-                            }
-                            keep_vals.push(f);
-                            if let Some(ext) = p.options.val_ext.get(i).cloned() {
-                                keep_vext.push(ext);
-                            }
-                        } else {
-                            changed = true;
-                        }
-                    }
-                    p.spec.values = keep_vals;
-                    p.options.val_ext = keep_vext;
-
-                    p.options.page_multiple = p.options.page_multiple.iter().filter_map(|&col| self.map_index(col)).collect();
-                    p.spec.filters.retain_mut(|f| match self.map_index(f.col) {
-                        Some(nc) => {
-                            changed |= nc != f.col;
-                            f.col = nc;
-                            true
-                        }
-                        None => {
-                            changed = true;
-                            false
-                        }
-                    });
-                    p.options.slicers.retain_mut(|s| match self.map_index(s.col) {
-                        Some(nc) => {
-                            changed |= nc != s.col;
-                            s.col = nc;
-                            true
-                        }
-                        None => {
-                            changed = true;
-                            false
-                        }
-                    });
-                    if !p.options.slicer_filters.is_empty() {
-                        let old = std::mem::take(&mut p.options.slicer_filters);
-                        for (col, keep) in old {
-                            if let Some(nc) = self.map_index(col) {
-                                changed |= nc != col;
-                                p.options.slicer_filters.insert(nc, keep);
-                            } else {
-                                changed = true;
-                            }
-                        }
-                    }
+                    // Positions of the recorded headers moved with their columns.
+                    p.options.source_fields.clear();
+                    changed |= p.remap_source_columns(&|col| self.map_index(col));
                 }
                 if p.imported_part.is_none() || (is_permute && changed) {
                     p.modified = true;

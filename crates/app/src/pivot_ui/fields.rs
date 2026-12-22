@@ -1,9 +1,9 @@
 use super::{
-    AxisField, AxisFieldExt, FieldSortMode, FilterField, GroupBy, PivotDragPayload,
+    AxisField, AxisFieldExt, FilterField, GroupBy, PivotDragPayload,
     PivotDragSource, PivotTableModel, PivotZone, Sheet, ShowAs, Value, ValueField, ValueFieldExt,
     egui, theme,
 };
-use sheetcore::pivot_engine::{PivotTableOptions, default_value_aggregation};
+use sheetcore::pivot_engine::default_value_aggregation;
 use sheetcore::style::StyleTable;
 use std::collections::{BTreeSet, HashSet};
 
@@ -483,29 +483,6 @@ pub(super) fn draw_values_virtual_chip(
     frame.response.rect.center().y
 }
 
-pub(super) fn remap_value_indices(
-    options: &mut PivotTableOptions,
-    lookup: impl Fn(usize) -> Option<usize>,
-) {
-    for ext in options.row_ext.iter_mut().chain(&mut options.col_ext) {
-        ext.sort = match ext.sort {
-            FieldSortMode::ValueAsc(i) => {
-                lookup(i).map_or(FieldSortMode::Source, FieldSortMode::ValueAsc)
-            }
-            FieldSortMode::ValueDesc(i) => {
-                lookup(i).map_or(FieldSortMode::Source, FieldSortMode::ValueDesc)
-            }
-            other => other,
-        };
-        ext.top_n = ext.top_n.and_then(|mut filter| {
-            filter.value_idx = lookup(filter.value_idx)?;
-            Some(filter)
-        });
-        ext.value_filter = ext.value_filter.take()
-            .and_then(|(old, rule)| lookup(old).map(|new| (new, rule)));
-    }
-}
-
 pub(super) fn remove_from_zone(model: &mut PivotTableModel, zone: PivotZone, index: usize) {
     if index >= zone.len(model) {
         return;
@@ -528,7 +505,7 @@ pub(super) fn remove_from_zone(model: &mut PivotTableModel, zone: PivotZone, ind
         PivotZone::Value => {
             model.spec.values.remove(index);
             model.options.val_ext.remove(index);
-            remap_value_indices(&mut model.options, |old| match old.cmp(&index) {
+            model.options.remap_value_indices(|old| match old.cmp(&index) {
                 std::cmp::Ordering::Less => Some(old),
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Greater => Some(old - 1),
@@ -638,7 +615,7 @@ fn reorder(model: &mut PivotTableModel, zone: PivotZone, from: usize, boundary: 
         PivotZone::Value => {
             move_to(&mut model.spec.values, from, to);
             move_to(&mut model.options.val_ext, from, to);
-            remap_value_indices(&mut model.options, |old| {
+            model.options.remap_value_indices(|old| {
                 Some(if old == from {
                     to
                 } else if from < old && old <= to {
@@ -683,6 +660,7 @@ fn visible_raw_items(
     if source.0 >= source.2 {
         return Vec::new();
     }
+    let sheet = &*sheetcore::pivot_source::canonical_source(sheet, source, field.col);
     let mut kept = BTreeSet::new();
     let hidden: HashSet<&str> = hidden.iter().map(String::as_str).collect();
     let mut visit = |row: Option<u32>| {
@@ -711,7 +689,7 @@ pub(super) fn insert_value(model: &mut PivotTableModel, col: u32, index: usize, 
     model.ensure_ext_synced();
     model.spec.values.insert(pos, ValueField { col, agg, label: None, show_as: ShowAs::Normal, base: None });
     model.options.val_ext.insert(pos, ValueFieldExt::default());
-    remap_value_indices(&mut model.options, |old| Some(old + usize::from(old >= pos)));
+    model.options.remap_value_indices(|old| Some(old + usize::from(old >= pos)));
 }
 
 pub(super) fn apply_field_drop(
@@ -856,7 +834,7 @@ mod tests {
     use super::*;
     use sheetcore::model::Cell;
     use sheetcore::pivot::Agg;
-    use sheetcore::pivot_engine::{TopNFilter, TopNKind};
+    use sheetcore::pivot_engine::{FieldSortMode, TopNFilter, TopNKind};
     use sheetcore::pivot_multi::PivotSpec2;
 
     #[test]

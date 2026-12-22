@@ -2221,7 +2221,28 @@ impl PivotUndoEdit {
     ) -> Applied {
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
-        let (old_reports, new_reports) = if redo { (&self.pivots_before,&self.pivots_after) } else { (&self.pivots_after,&self.pivots_before) };
+        let (recorded, new_reports) = if redo { (&self.pivots_before,&self.pivots_after) } else { (&self.pivots_after,&self.pivots_before) };
+        // An automatic refresh is not an undo step, so a report can be larger than this entry
+        // recorded. Its extra cells belong to no delta and have to be cleared here.
+        for live in &wb.pivots {
+            let Some(old) = recorded.iter().find(|p| p.id == live.id && p.target_sheet == live.target_sheet) else { continue };
+            if old.rect == live.rect || new_reports.iter().any(|p| p == old) {
+                continue;
+            }
+            let Some(sheet) = wb.sheets.get_mut(live.target_sheet) else { continue };
+            for (r1, c1, r2, c2) in crate::cf::subtract_rect(&[live.rect], old.rect) {
+                let cells: Vec<_> = sheet.iter_rect_views((r1, c1, r2, c2)).map(|(pos, _)| (live.target_sheet, pos.row, pos.col)).collect();
+                sheet.clear_cells_rect(r1, c1, r2, c2);
+                sheet.set_style_rect(r1, c1, r2, c2, 0);
+                style_changes.extend(cells.iter().copied());
+                touched.extend(cells);
+            }
+        }
+        // Merged labels follow the report as it is now, not as it was recorded.
+        let current: Vec<_> = recorded.iter()
+            .map(|old| wb.pivots.iter().find(|p| p.id == old.id && p.target_sheet == old.target_sheet).unwrap_or(old).clone())
+            .collect();
+        let old_reports = &current;
         let differs = |p: &crate::pivot_engine::PivotTableModel, others: &[crate::pivot_engine::PivotTableModel]| {
             !p.last_meta.label_merges.is_empty() && !others.iter().any(|q| p.id == q.id && p.target_sheet == q.target_sheet
                 && p.anchor == q.anchor && p.last_meta.label_merges == q.last_meta.label_merges)
@@ -2298,11 +2319,15 @@ impl PivotUndoEdit {
                 }
             }
         }
-        wb.pivots = if redo {
-            self.pivots_after.clone()
-        } else {
-            self.pivots_before.clone()
-        };
+        // Reports this entry did not change keep what a later refresh gave them.
+        let mut live = std::mem::take(&mut wb.pivots);
+        wb.pivots = new_reports.iter().map(|p| {
+            let untouched = recorded.iter().any(|old| old == p);
+            match live.iter().position(|l| untouched && l.id == p.id && l.target_sheet == p.target_sheet) {
+                Some(i) => live.swap_remove(i),
+                None => p.clone(),
+            }
+        }).collect();
         let (expected, target) = if redo {
             (&self.removed_before, &self.removed_after)
         } else {
