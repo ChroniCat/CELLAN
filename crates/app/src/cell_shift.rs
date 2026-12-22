@@ -204,6 +204,10 @@ pub(super) struct ShiftIntro {
     pivot_save_bases: PivotSaveBases,
     /// In-flight guest `PivotSyncRequest`s awaiting `PivotSyncCommitted` / `PivotSyncRejected`.
     pub(super) pending_pivot_sync: std::collections::VecDeque<PendingPivotSync>,
+    /// `(doc_uid, doc_gen)` when a pivot edit was lost and nothing else was missing from the room.
+    /// The next full snapshot replaces that edit. If nothing changed until then, everything the
+    /// workbook shows is shared again.
+    pub(super) lost_pivot_generation: Option<(u64, u64)>,
     /// Monotonic client-local ID generator for `PivotSyncRequest` messages.
     pub(super) next_pivot_sync_id: u64,
     /// Sequential replay queue populated from `rejoin_pivot_outbox` after `SnapshotDone`.
@@ -268,6 +272,7 @@ impl ShiftIntro {
     }
 
     pub(super) fn begin_welcome(&mut self, room_id: String) {
+        self.lost_pivot_generation = None;
         self.overlay = None;
         self.receipt = None;
         self.room_tx_receipt = None;

@@ -2395,3 +2395,67 @@ fn pivot_collab_block_paste_during_a_pending_pivot_is_covered_by_room_saves() {
         host.leave_session();
     }
 }
+
+/// The host refuses a guest's pivot edit which conflicts with its own, and the guest falls back to
+/// the room's workbook. The refused edit is gone then, so it must not keep the guest unsaved. Any
+/// edit made after the refusal still does. The guest learns that its pivot edit did not go through.
+#[test]
+fn pivot_collab_rejected_pivot_edit_recovers_the_saved_state() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-rejected");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for case in ["label", "new pivot sheet", "unsent before", "unsent after"] {
+        let path = env.path(&format!("{}.xlsx", case.replace(' ', "-")));
+        sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (pid, name) = create_preset_pivot(&mut guest, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, true);
+
+        if case == "unsent before" {
+            unsent_row_height(&mut guest, 20);
+        }
+        let relabel = |app: &mut SheetApp, label: &str| {
+            app.wb.pivots[0].spec.values[0].label = Some(label.into());
+            assert!(app.recompute_pivot_by_id_checked(pid, "修改标题", true), "{case}");
+        };
+        if case == "new pivot sheet" {
+            create_preset_pivot(&mut guest, true, "A1");
+        } else {
+            relabel(&mut guest, "访客标题");
+        }
+        relabel(&mut host, "主机标题");
+        let mut early = false;
+        poll_all(&mut [&mut host, &mut guest], |apps| {
+            let refused = apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty();
+            if case == "unsent after" && refused && !early {
+                early = true;
+                unsent_row_height(apps[1], 20);
+            }
+            refused
+                && !apps[1].doc.collab.in_snapshot
+                && !apps[1].doc.collab.room_lost
+                && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)
+        });
+        assert_eq!(guest.wb.pivots[0].spec.values[0].label.as_deref(), Some("主机标题"), "{case}");
+        assert_eq!(sheet_names(&guest), sheet_names(&host), "{case}");
+        assert!(
+            guest.doc.load.notice.iter().chain(&guest.doc.load.notice_queue).any(|n| n.tag == Some("collab_pivot_refused")),
+            "{case}: the guest must learn that its edit was refused"
+        );
+        // The snapshot also replaces an unsent row height from before, so the books are equal.
+        assert_eq!(guest.wb.sheet(0).rows.size(20), host.wb.sheet(0).rows.size(20), "{case}");
+        if case == "unsent after" {
+            assert!(!guest.host_receipt_covers_workbook(), "{case}: an edit after the refusal");
+        } else {
+            assert!(guest.host_receipt_covers_workbook(), "{case}: the refused edit is gone");
+            save_room(&mut host, &mut guest, true);
+            relabel(&mut guest, "再次修改");
+            settle_pivots(&mut host, &mut guest, &[&name]);
+            save_room(&mut host, &mut guest, true);
+            let saved = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(saved.pivots[0].spec.values[0].label.as_deref(), Some("再次修改"), "{case}");
+        }
+        guest.leave_session();
+        host.leave_session();
+    }
+}
