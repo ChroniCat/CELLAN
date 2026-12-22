@@ -1742,8 +1742,9 @@ impl SheetApp {
             },
         );
         sheet.set_style(r0 + 1, c0, hint_st);
+        let widths_before = sheet.cols.revision();
         sheet.cols.set(c0, 220.0);
-        sheet.layout_dirty = true;
+        sheet.layout_dirty |= sheet.cols.revision() != widths_before;
         sheet.styles_dirty = true;
         (r0, c0, r0 + 3, c0 + 2)
     }

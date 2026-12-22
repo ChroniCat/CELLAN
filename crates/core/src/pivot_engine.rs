@@ -13847,6 +13847,7 @@ pub fn write_table_styled(
         }
     }
     if opts.autofit_cols {
+        let widths_before = sheet.cols.revision();
         for (ci, &px) in col_max_px.iter().enumerate() {
             let cur = sheet.cols.size(c0 + ci as u32);
             // 仅扩大不缩窄，防止同表透视表压扁上方或用户手工调宽的源数据列
@@ -13854,7 +13855,9 @@ pub fn write_table_styled(
                 sheet.cols.set(c0 + ci as u32, px);
             }
         }
-        sheet.layout_dirty = true;
+        // A rewrite which keeps every width is no layout edit: a room guest has no width to sync
+        // for it, so the flag would keep its workbook unsaved after the room saved.
+        sheet.layout_dirty |= sheet.cols.revision() != widths_before;
     }
     sheet.styles_dirty = true;
     sheet.bump_display_style_revision();

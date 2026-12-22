@@ -247,12 +247,13 @@ impl SheetApp {
             );
             self.wb.sheets[dst].set_style(nr, nc, *style);
         });
+        let widths_before = self.wb.sheets[dst].cols.revision();
         for (col, width) in widths {
             if let Some(width) = width {
                 self.wb.sheets[dst].cols.set(c + (col - from.1), width);
             }
         }
-        self.wb.sheets[dst].layout_dirty = true;
+        self.wb.sheets[dst].layout_dirty |= self.wb.sheets[dst].cols.revision() != widths_before;
         for d in &rewrites {
             self.wb.sheets[d.sheet].set_with_dynamic_declaration(
                 d.row,

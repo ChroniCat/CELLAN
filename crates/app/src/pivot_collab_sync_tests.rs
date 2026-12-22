@@ -1927,6 +1927,15 @@ fn disk_pivot_names(path: &std::path::Path) -> Vec<String> {
 /// Creates a laid-out pivot (Region x Sum(Amount)) in a single undo step, the way the wizard does
 /// when the user picks a suggested layout.
 fn create_preset_pivot(app: &mut SheetApp, new_sheet: bool, cell: &str) -> (u64, String) {
+    create_preset_pivot_with(app, new_sheet, cell, |_| {})
+}
+
+fn create_preset_pivot_with(
+    app: &mut SheetApp,
+    new_sheet: bool,
+    cell: &str,
+    adjust: impl FnOnce(&mut sheetcore::pivot_engine::PivotTableOptions),
+) -> (u64, String) {
     app.sheet_idx = 0;
     app.sel = (0, 0);
     app.sel_end = (3, 2);
@@ -1936,6 +1945,7 @@ fn create_preset_pivot(app: &mut SheetApp, new_sheet: bool, cell: &str) -> (u64,
     wiz.dest_new_sheet = new_sheet;
     wiz.dest_cell_text = cell.into();
     wiz.selected_preset = Some(0);
+    adjust(&mut wiz.presets[0].options);
     let depth = app.wb.pivots.len();
     app.try_create_pivot_from_plan(&wiz, None).expect("pivot creation must succeed");
     assert_eq!(app.wb.pivots.len(), depth + 1);
@@ -2070,6 +2080,84 @@ fn pivot_collab_undo_after_save_still_refuses_a_peer_change() {
         assert_eq!(host.wb.pivots.len(), 1);
         assert_eq!(host.wb.pivots[0].options.banded_rows, banded);
         assert!(host.undo.next_is_pivot(false), "refusal must keep the undo step");
+    }
+    guest.leave_session();
+    host.leave_session();
+}
+
+/// Toggles banded rows on the guest: a pivot rewrite which changes no column width.
+fn restyle_from_guest(host: &mut SheetApp, guest: &mut SheetApp, pid: u64) {
+    let banded = !guest.wb.pivots[0].options.banded_rows;
+    guest.wb.pivots[0].options.banded_rows = banded;
+    assert!(guest.recompute_pivot_by_id_checked(pid, "切换斑马纹", true));
+    poll_all(&mut [host, guest], |apps| {
+        apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            && apps.iter().all(|a| a.wb.pivots[0].options.banded_rows == banded)
+    });
+}
+
+/// A guest's pivot restyle reaches the file with the next room save, so the guest must stop
+/// showing unsaved changes. A layout change the room never received must keep it unsaved.
+#[test]
+fn pivot_collab_guest_restyle_is_covered_by_room_saves() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-restyle-covered");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+    let (pid, name) = create_preset_pivot(&mut host, false, "E1");
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, false);
+
+    for from_guest in [false, true] {
+        restyle_from_guest(&mut host, &mut guest, pid);
+        assert!(guest.wb.dirty);
+        save_room(&mut host, &mut guest, from_guest);
+        assert_eq!(
+            sheetcore::xlsx::load(&path).unwrap().pivots[0].options.banded_rows,
+            guest.wb.pivots[0].options.banded_rows,
+            "from_guest={from_guest}: restyle must be in the file"
+        );
+    }
+
+    guest.wb.sheet_mut(0).rows.set(20, 55.0);
+    guest.wb.sheet_mut(0).layout_dirty = true;
+    restyle_from_guest(&mut host, &mut guest, pid);
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "a row height the room never received must still count as unsaved"
+    );
+    guest.leave_session();
+    host.leave_session();
+}
+
+/// Moving a report whose columns all have the default width changes no width either.
+#[test]
+fn pivot_collab_guest_move_without_widths_is_covered_by_room_saves() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-move-covered");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+    let (pid, name) =
+        create_preset_pivot_with(&mut host, false, "E1", |options| options.autofit_cols = false);
+    settle_pivots(&mut host, &mut guest, &[&name]);
+    save_room(&mut host, &mut guest, false);
+
+    for (cell, anchor, from_guest) in [("K1", (0, 10), false), ("E1", (0, 4), true)] {
+        guest.open_pivot_create_wizard(None);
+        let mut wiz = guest.pivot_ui.create_wizard.take().expect("wizard should open");
+        wiz.moving = Some(pid);
+        wiz.dest_new_sheet = false;
+        wiz.dest_sheet_idx = 0;
+        wiz.dest_cell_text = cell.into();
+        guest.try_create_pivot_from_plan(&wiz, None).expect("move must succeed");
+        poll_all(&mut [&mut host, &mut guest], |apps| {
+            apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty()
+                && apps.iter().all(|a| a.wb.pivots[0].anchor == anchor)
+        });
+        save_room(&mut host, &mut guest, from_guest);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().pivots[0].anchor, anchor);
     }
     guest.leave_session();
     host.leave_session();
