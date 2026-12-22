@@ -26,6 +26,7 @@ pub(crate) use slicer_ui::{
     PivotReportConnectionsDialog, PivotSlicerSettingsDialog, TimelineCacheEntry,
 };
 pub(crate) use wps_interact::{PivotGroupDialog, PivotMoreSortDialog};
+use grid_filter::scope::DialogScope;
 use fields::{
     ChipAct, apply_field_drop, draw_values_virtual_chip, draw_zone_chip, field_placement_menu,
     remove_col_everywhere, remove_from_zone,
@@ -492,6 +493,7 @@ pub(crate) enum FieldSettingsPopup {
         search: String,
         selected: std::collections::HashSet<String>,
         distinct_items: Vec<DistinctFieldItem>,
+        scope: DialogScope,
     },
     Filter {
         pivot_id: u64,
@@ -499,6 +501,7 @@ pub(crate) enum FieldSettingsPopup {
         selected: std::collections::HashSet<String>,
         search: String,
         distinct_items: Vec<DistinctFieldItem>,
+        scope: DialogScope,
     },
 }
 
@@ -6486,6 +6489,7 @@ impl SheetApp {
                             selected,
                             search: String::new(),
                             distinct_items: items,
+                            scope: Default::default(),
                         });
                     }
                     ChipAct::FilterSort => {
@@ -6600,6 +6604,7 @@ impl SheetApp {
                             search: String::new(),
                             selected,
                             distinct_items: items,
+                            scope: Default::default(),
                         });
                     }
                     ChipAct::FilterSort => {
@@ -6752,6 +6757,7 @@ impl SheetApp {
                             search: String::new(),
                             selected,
                             distinct_items: items,
+                            scope: Default::default(),
                         });
                     }
                     ChipAct::FilterSort => {
@@ -7998,6 +8004,7 @@ impl SheetApp {
                 search,
                 selected: sel_set,
                 distinct_items,
+                scope,
             } => {
                 let fi = *field_idx;
                 let row_flag = *is_row;
@@ -8007,6 +8014,16 @@ impl SheetApp {
                     return;
                 }
                 let model_snap = Self::clone_pivot_light(&edited);
+                scope.sync(ctx, distinct_items, || {
+                    let mut model = Self::clone_pivot_light(&edited);
+                    let (axis, target) = if row_flag {
+                        (&mut model.spec.rows[fi], PivotFilterTarget::RowField(fi))
+                    } else {
+                        (&mut model.spec.cols[fi], PivotFilterTarget::ColField(fi))
+                    };
+                    axis.group = field.group.clone();
+                    self.pivot_scope_job(model, target)
+                });
                 let fname = self.field_header_name(&model_snap, field.col);
                 let val_names = self.source_sheet_index_of(&model_snap)
                     .map(|si| model_snap.all_value_captions(self.wb.sheet(si))).unwrap_or_default();
@@ -8480,6 +8497,10 @@ impl SheetApp {
                             );
                             ui.add_space(4.0);
                             let flt_w = ui.available_width().max(200.0);
+                            let Some(shown_items) = scope.list(distinct_items) else {
+                                grid_filter::scope::draw_loading(ui, flt_w, 150.0);
+                                return;
+                            };
                             let flt_out = ui_kit::filter_list_box(
                                 ui,
                                 ui_kit::FilterListConfig {
@@ -8491,7 +8512,7 @@ impl SheetApp {
                                     row_height: 22.0,
                                 },
                                 search,
-                                distinct_items,
+                                shown_items,
                                 |it| it.key.as_str(),
                                 |it| it.label.as_str(),
                                 pivot_item_matches_query,
@@ -8577,6 +8598,7 @@ impl SheetApp {
                 } else if group_changed {
                     let new_items = self.distinct_items_for_col(&model_snap, field.col, &field.group);
                     *distinct_items = new_items;
+                    *scope = DialogScope::NotStarted;
                     ext.hidden_items.clear();
                     *sel_set = grid_filter::selected_member_keys(distinct_items, &ext.hidden_items, false);
                 }
@@ -8587,6 +8609,7 @@ impl SheetApp {
                 selected,
                 search,
                 distinct_items,
+                scope,
             } => {
                 let fi = *filter_idx;
                 if fi >= edited.spec.filters.len() {
@@ -8594,6 +8617,12 @@ impl SheetApp {
                 }
                 let col = edited.spec.filters[fi].col;
                 let fname = self.field_header_name(&edited, col);
+                scope.sync(ctx, distinct_items, || {
+                    self.pivot_scope_job(
+                        Self::clone_pivot_light(&edited),
+                        PivotFilterTarget::PageFilter(fi),
+                    )
+                });
 
                 let win_title = if en {
                     format!("Report Filter · {fname}")
@@ -8606,27 +8635,36 @@ impl SheetApp {
                     .open(&mut open)
                     .show(ctx, |ui| {
                         let flt_w = ui.available_width().max(220.0);
-                        let _ = ui_kit::filter_list_box(
-                            ui,
-                            ui_kit::FilterListConfig {
-                                scroll_salt: "pfs_scroll",
-                                width: flt_w,
-                                list_height: 210.0,
-                                search_hint: crate::i18n::pick(
-                                    "搜索筛选值…",
-                                    "Search filter values…",
-                                ),
-                                empty_text: crate::i18n::pick("无匹配项", "No matching items"),
-                                row_height: 22.0,
-                            },
-                            search,
-                            distinct_items,
-                            |it| it.key.as_str(),
-                            |it| it.label.as_str(),
-                            pivot_item_matches_query,
-                            selected,
-                        );
-                        let can_confirm = !selected.is_empty() || distinct_items.is_empty();
+                        let shown_items = scope.list(distinct_items);
+                        if let Some(shown_items) = shown_items {
+                            let _ = ui_kit::filter_list_box(
+                                ui,
+                                ui_kit::FilterListConfig {
+                                    scroll_salt: "pfs_scroll",
+                                    width: flt_w,
+                                    list_height: 210.0,
+                                    search_hint: crate::i18n::pick(
+                                        "搜索筛选值…",
+                                        "Search filter values…",
+                                    ),
+                                    empty_text: crate::i18n::pick("无匹配项", "No matching items"),
+                                    row_height: 22.0,
+                                },
+                                search,
+                                shown_items,
+                                |it| it.key.as_str(),
+                                |it| it.label.as_str(),
+                                pivot_item_matches_query,
+                                selected,
+                            );
+                        } else {
+                            grid_filter::scope::draw_loading(ui, flt_w, 210.0);
+                        }
+                        // 列表已收窄时，至少要勾选一个看得见的项目，避免报表变成空表。
+                        let can_confirm = distinct_items.is_empty()
+                            || shown_items.is_some_and(|items| {
+                                items.iter().any(|it| selected.contains(&it.key))
+                            });
                         ui_kit::footer(ui, |ui| {
                             if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel"))
                                 .clicked()

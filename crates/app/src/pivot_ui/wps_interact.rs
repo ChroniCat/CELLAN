@@ -2515,6 +2515,7 @@ impl SheetApp {
                     search: String::new(),
                     selected,
                     distinct_items: items,
+                    scope: Default::default(),
                 });
             }
             PivotCellContext::PageFilter { filter_idx } => {
@@ -2527,6 +2528,7 @@ impl SheetApp {
                         selected,
                         search: String::new(),
                         distinct_items: items,
+                        scope: Default::default(),
                     });
                 }
             }

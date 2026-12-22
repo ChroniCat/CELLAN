@@ -1686,6 +1686,15 @@ impl PivotTableModel {
         m
     }
 
+    /// 报表是否有任何筛选在生效（页筛选、非侵入式切片器或行/列字段筛选）。
+    pub fn has_active_filter(&self) -> bool {
+        self.spec.filters.iter().any(|f| !f.keep.is_empty())
+            || self.options.slicer_filters.iter().any(|(col, keep)| {
+                !keep.is_empty() && !self.spec.filters.iter().any(|f| f.col == *col)
+            })
+            || self.options.row_ext.iter().chain(&self.options.col_ext).any(AxisFieldExt::is_filtered)
+    }
+
     pub fn ensure_ext_synced(&mut self) {
         self.options.page_multiple.retain(|col| self.spec.filters.iter().any(|field| field.col == *col));
         self.options
@@ -14911,6 +14920,77 @@ pub fn build_drill_down_sheet(
     detail_sh.styles_dirty = true;
     detail_sh.bump_display_style_revision();
     (detail_sh, data_rows)
+}
+
+/// 统计透视表某字段的候选项在「其他字段的筛选」之后各剩多少条源记录，供筛选列表逐级联动。
+///
+/// 目标字段自己的筛选不计入，否则用户无法重新勾选已隐藏的项目。页筛选、切片器、手动隐藏项、
+/// 标签/日期/值筛选与前 N 项均按报表当前口径生效。没有其他筛选时返回 `None`，调用方沿用整列统计；
+/// 返回 `Some` 时，未出现在结果中的项目表示在当前筛选下没有任何记录。
+pub fn cascading_field_item_counts(
+    source_sheet: &Sheet,
+    styles: &StyleTable,
+    model: &PivotTableModel,
+    target: PivotFilterTarget,
+) -> Option<HashMap<String, u32>> {
+    let (mut scoped, col, group) = model_without_field_filter(model, target)?;
+    if !scoped.has_active_filter() {
+        return None;
+    }
+    let needs_members = scoped.options.row_ext.iter().chain(&scoped.options.col_ext).any(|f| {
+        f.top_n.is_some() || f.value_filter.is_some() || f.label_filter.is_some() || f.date_filter.is_some()
+    });
+    if needs_members {
+        scoped.last_meta = compute_table_with_styles(source_sheet, styles, &scoped).meta;
+    }
+    scoped.last_meta.date_styles = Some(crate::pivot_field_filter::date::DateStyles::new(styles));
+    let every_record = DrillFilter {
+        row_path: Vec::new(),
+        col_path: Vec::new(),
+        is_grand_row: true,
+        is_grand_col: true,
+        label: String::new(),
+    };
+    let mut members = SourceMembers::new(source_sheet, styles, col, &group);
+    let mut counts: Vec<u32> = Vec::new();
+    for row in drill_down_row_indices(source_sheet, &scoped, &every_record) {
+        let id = members.id(row) as usize;
+        if id >= counts.len() {
+            counts.resize(id + 1, 0);
+        }
+        counts[id] = counts[id].saturating_add(1);
+    }
+    Some(members.ids.into_iter().map(|(key, id)| (key, counts[id as usize])).collect())
+}
+
+/// 除目标字段外是否还有筛选在生效。只读取模型，不扫描源数据。
+pub fn has_filter_outside_field(model: &PivotTableModel, target: PivotFilterTarget) -> bool {
+    model_without_field_filter(model, target).is_some_and(|(scoped, _, _)| scoped.has_active_filter())
+}
+
+fn model_without_field_filter(
+    model: &PivotTableModel,
+    target: PivotFilterTarget,
+) -> Option<(PivotTableModel, u32, GroupBy)> {
+    let mut scoped = model.clone_for_compute();
+    scoped.ensure_ext_synced();
+    let (axis, ext) = match target {
+        PivotFilterTarget::PageFilter(i) => {
+            let field = scoped.spec.filters.get_mut(i)?;
+            field.keep.clear();
+            let col = field.col;
+            return Some((scoped, col, GroupBy::None));
+        }
+        PivotFilterTarget::RowField(i) => (scoped.spec.rows.get(i)?, scoped.options.row_ext.get_mut(i)?),
+        PivotFilterTarget::ColField(i) => (scoped.spec.cols.get(i)?, scoped.options.col_ext.get_mut(i)?),
+    };
+    let (col, group) = (axis.col, axis.group.clone());
+    ext.hidden_items.clear();
+    ext.top_n = None;
+    ext.label_filter = None;
+    ext.date_filter = None;
+    ext.value_filter = None;
+    Some((scoped, col, group))
 }
 
 /// 返回构成下钻汇总格的全部源数据行号（0-based，不含表头行）。

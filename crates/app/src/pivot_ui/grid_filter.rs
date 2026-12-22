@@ -1,4 +1,5 @@
 use super::*;
+use crate::filter_choices::{ChoiceAction, choice_header};
 use crate::i18n::{is_en, pick};
 use crate::ui_icons::{self, Icon};
 use sheetcore::pivot_field_filter::{PivotPredicate, operator_label};
@@ -7,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 mod date;
 mod dialogs;
+pub(super) mod scope;
 
 use date::{DateDraft, DateSubmenuAction, draw_date_view_toggle};
 use dialogs::{
@@ -14,6 +16,8 @@ use dialogs::{
     VALUE_MENU_GROUPS, draw_active_rule_pills, draw_rule_dialog, item_date_ymd, menu_row,
     menu_separator,
 };
+use scope::{PendingScope, ScopeJob};
+use sheetcore::pivot_engine::has_filter_outside_field;
 use sheetcore::pivot_field_filter::date::{DateFilter, format_input};
 
 fn tree_caret_button(ui: &mut egui::Ui, expanded: bool) -> bool {
@@ -33,41 +37,6 @@ fn tree_caret_button(ui: &mut egui::Ui, expanded: bool) -> bool {
     } else {
         ui_kit::caret_right(ui, rect.center(), col);
     }
-    resp.clicked()
-}
-
-/// Compact content-sized tri-state checkbox used in the Select All / Invert toolbar so it never
-/// stretches over right-aligned toolbar buttons.
-fn compact_tristate_checkbox(
-    ui: &mut egui::Ui,
-    label: &str,
-    checked: bool,
-    mixed: bool,
-) -> bool {
-    let pal = theme::palette();
-    let wt: egui::WidgetText = egui::RichText::new(label).size(12.0).color(pal.text).into();
-    let galley = wt.into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        140.0,
-        egui::TextStyle::Body,
-    );
-    let w = 14.0 + 6.0 + galley.size().x + 6.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 3.0, pal.hover);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let cb = Rect::from_center_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Vec2::splat(13.5),
-    );
-    ui_kit::paint_tristate_check(ui.painter(), cb, pal, checked, mixed && !checked);
-    ui.painter().galley(
-        Pos2::new(cb.right() + 6.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        pal.text,
-    );
     resp.clicked()
 }
 
@@ -461,6 +430,21 @@ pub(super) struct GridFilterField {
     pub(super) sort_value_idx: usize,
     pub(super) filter_value_idx: usize,
     pub(super) last_scroll_y: f32,
+    /// 其他字段筛选之后仍有记录的候选项下标（升序）；`None` 表示不受其他字段限制。
+    scope: Option<Vec<usize>>,
+    pending_scope: Option<PendingScope>,
+}
+
+/// 筛选列表上方靠右的次要操作行（展开/折叠、仅选结果）。
+fn draw_list_tools(ui: &mut egui::Ui, width: f32, content: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.set_width((width - 16.0).max(120.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            content(ui);
+        });
+    });
 }
 
 impl GridFilterField {
@@ -528,6 +512,8 @@ impl GridFilterField {
             sort_value_idx,
             filter_value_idx,
             last_scroll_y: 0.0,
+            scope: None,
+            pending_scope: None,
         }
     }
 
@@ -547,11 +533,15 @@ impl GridFilterField {
         let searching = !self.search.trim().is_empty();
         self.flat_cache.matched.clear();
         if searching {
-            for (i, it) in self.items.iter().enumerate() {
-                if pivot_item_matches_query(it, &self.search) {
+            for pos in 0..self.scope_len() {
+                let i = self.scope_index(pos);
+                if pivot_item_matches_query(&self.items[i], &self.search) {
                     self.flat_cache.matched.push(i);
                 }
             }
+            self.flat_cache.is_unfiltered = false;
+        } else if let Some(scope) = &self.scope {
+            self.flat_cache.matched.extend_from_slice(scope);
             self.flat_cache.is_unfiltered = false;
         } else {
             self.flat_cache.is_unfiltered = true;
@@ -571,11 +561,7 @@ impl GridFilterField {
         {
             return;
         }
-        let total_sel = self
-            .items
-            .iter()
-            .filter(|it| self.selected.contains(&it.key))
-            .count();
+        let total_sel = self.count_in_scope(&self.selected);
         let matched_checked = if self.flat_cache.is_unfiltered {
             total_sel
         } else {
@@ -608,7 +594,7 @@ impl GridFilterField {
                     .iter()
                     .map(|it| item_date_ymd(it, date_system))
                     .collect();
-                self.has_date_items = self.item_dates.iter().any(Option::is_some);
+                self.refresh_has_date_items();
                 self.date_system = Some(date_system);
             }
             let mut tree: std::collections::BTreeMap<
@@ -617,8 +603,9 @@ impl GridFilterField {
             > = std::collections::BTreeMap::new();
             let mut non_dates: Vec<usize> = Vec::new();
             let searching = !self.search.trim().is_empty();
-            for (idx, it) in self.items.iter().enumerate() {
-                if searching && !pivot_item_matches_query(it, &self.search) {
+            for pos in 0..self.scope_len() {
+                let idx = self.scope_index(pos);
+                if searching && !pivot_item_matches_query(&self.items[idx], &self.search) {
                     continue;
                 }
                 if let Some((y, m, d)) = self.item_dates[idx] {
@@ -814,9 +801,8 @@ impl GridFilterField {
         if is_single_page || self.search.trim().is_empty() {
             return self.selected.clone();
         }
-        let matched_checked: HashSet<String> = self
-            .items
-            .iter()
+        let matched_checked: HashSet<String> = (0..self.scope_len())
+            .map(|pos| &self.items[self.scope_index(pos)])
             .filter(|it| pivot_item_matches_query(it, &self.search) && self.selected.contains(&it.key))
             .map(|it| it.key.clone())
             .collect();
@@ -832,11 +818,30 @@ impl GridFilterField {
         }
     }
 
+    /// 确定后在当前候选列表中保持勾选的项目数（不含被其他字段筛掉、列表中看不到的项目）。
     fn effective_selected_count(&self) -> usize {
         let is_single_page =
             matches!(self.target, PivotFilterTarget::PageFilter(_)) && !self.page_multiple;
         if is_single_page || self.search.trim().is_empty() {
-            return self.selected.len();
+            if self.scope.is_none() {
+                return self.selected.len();
+            }
+            if self.flat_cache.valid
+                && self.flat_cache.counts_valid
+                && self.flat_cache.cached_sel_rev == self.selection_rev
+                && self.flat_cache.cached_sel_len == self.selected.len()
+            {
+                return self.flat_cache.total_sel;
+            }
+            if self.date_cache.valid
+                && self.date_cache.cached_query.trim().is_empty()
+                && self.date_cache.counts_valid
+                && self.date_cache.cached_sel_rev == self.selection_rev
+                && self.date_cache.cached_sel_len == self.selected.len()
+            {
+                return self.date_cache.vis_sel;
+            }
+            return self.count_in_scope(&self.selected);
         }
         if !self.append_search {
             if self.flat_cache.valid
@@ -871,9 +876,8 @@ impl GridFilterField {
                     .filter(|&&i| self.selected.contains(&self.items[i].key))
                     .count();
             }
-            return self
-                .items
-                .iter()
+            return (0..self.scope_len())
+                .map(|pos| &self.items[self.scope_index(pos)])
                 .filter(|it| {
                     self.selected.contains(&it.key) && pivot_item_matches_query(it, &self.search)
                 })
@@ -899,8 +903,8 @@ impl GridFilterField {
                 })
                 .count()
         } else {
-            self.items
-                .iter()
+            (0..self.scope_len())
+                .map(|pos| &self.items[self.scope_index(pos)])
                 .filter(|it| {
                     self.selected.contains(&it.key)
                         && !base.contains(&it.key)
@@ -908,11 +912,14 @@ impl GridFilterField {
                 })
                 .count()
         };
-        base.len() + extra
+        self.count_in_scope(base) + extra
     }
 
     fn valid(&self) -> bool {
-        (self.effective_selected_count() > 0 || self.items.is_empty())
+        // 其他字段的筛选可能让本字段可见的项目恰好全部未勾选。用户没有改动勾选时不拦截其余操作。
+        let untouched_scope =
+            self.scope.is_some() && !self.selection_changed && self.search.trim().is_empty();
+        (untouched_scope || self.effective_selected_count() > 0 || self.scope_len() == 0)
             && self.date.as_ref().is_none_or(DateDraft::valid)
             && self
                 .label_filter
@@ -984,7 +991,7 @@ impl GridFilterField {
                     .iter()
                     .map(|it| item_date_ymd(it, date_system))
                     .collect();
-                self.has_date_items = self.item_dates.iter().any(Option::is_some);
+                self.refresh_has_date_items();
                 self.date_system = Some(date_system);
             }
             if !self.has_date_items {
@@ -1010,100 +1017,55 @@ impl GridFilterField {
 
         let vis_len = self.date_cache.visible_indices.len();
         let vis_sel = self.date_cache.vis_sel;
-        let all_on = vis_len > 0 && vis_sel == vis_len;
-        let mixed_all = vis_sel > 0 && vis_sel < vis_len;
         let all_fully_expanded = self.date_cache.all_fully_expanded;
         let any_expanded = self.date_cache.any_expanded;
 
-        let mut select_all_clicked = false;
-        let mut invert_clicked = false;
         let mut expand_all_clicked = false;
         let mut collapse_all_clicked = false;
 
-        // 顶部快捷栏：(全选) + 一键展开/折叠全部（年→月→日） + 反选 + 计数
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.set_width((width - 16.0).max(120.0));
-            let all_lbl = if searching {
-                pick("(全选搜索结果)", "(Select All Matches)")
-            } else {
-                pick("(全选)", "(Select All)")
-            };
-            if compact_tristate_checkbox(ui, all_lbl, all_on, mixed_all) {
-                select_all_clicked = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(format!("{vis_sel}/{vis_len}"))
-                        .size(11.0)
-                        .color(pal.text_weak),
-                );
-                if vis_len > 0
-                    && ui_kit::small_action(ui, pick("反选", "Invert"))
-                        .on_hover_text(pick("反选当前列表中的所有项目", "Invert selection of visible items"))
+        // 顶部快捷栏：与普通筛选同一组 (全选) / 重复项 / 唯一项 / 反选
+        let bulk = self.draw_choice_header(ui, width, pick("(全选)", "(Select All)"), vis_sel, vis_len);
+        // 一键展开/折叠全部（年→月→日）
+        if !searching && !self.date_cache.years.is_empty() {
+            draw_list_tools(ui, width, |ui| {
+                let partial = any_expanded && !all_fully_expanded;
+                if any_expanded {
+                    let col_lbl = if partial {
+                        pick("折叠", "Collapse")
+                    } else {
+                        pick("全部折叠", "Collapse All")
+                    };
+                    if ui_kit::small_action(ui, col_lbl)
+                        .on_hover_text(pick(
+                            "一键折叠全部年/月/日层级",
+                            "Collapse all year/month/day levels",
+                        ))
                         .clicked()
-                {
-                    invert_clicked = true;
-                }
-                if !searching && !self.date_cache.years.is_empty() {
-                    let partial = any_expanded && !all_fully_expanded;
-                    if any_expanded {
-                        let col_lbl = if partial {
-                            pick("折叠", "Collapse")
-                        } else {
-                            pick("全部折叠", "Collapse All")
-                        };
-                        if ui_kit::small_action(ui, col_lbl)
-                            .on_hover_text(pick(
-                                "一键折叠全部年/月/日层级",
-                                "Collapse all year/month/day levels",
-                            ))
-                            .clicked()
-                        {
-                            collapse_all_clicked = true;
-                        }
+                    {
+                        collapse_all_clicked = true;
                     }
-                    if !all_fully_expanded {
-                        let exp_lbl = if partial {
-                            pick("展开", "Expand")
-                        } else {
-                            pick("全部展开", "Expand All")
-                        };
-                        if ui_kit::small_action(ui, exp_lbl)
-                            .on_hover_text(pick(
-                                "一键展开全部年/月/日层级",
-                                "Expand all year/month/day levels",
-                            ))
-                            .clicked()
-                        {
-                            expand_all_clicked = true;
-                        }
+                }
+                if !all_fully_expanded {
+                    let exp_lbl = if partial {
+                        pick("展开", "Expand")
+                    } else {
+                        pick("全部展开", "Expand All")
+                    };
+                    if ui_kit::small_action(ui, exp_lbl)
+                        .on_hover_text(pick(
+                            "一键展开全部年/月/日层级",
+                            "Expand all year/month/day levels",
+                        ))
+                        .clicked()
+                    {
+                        expand_all_clicked = true;
                     }
                 }
             });
-        });
-
-        if select_all_clicked {
-            self.mark_selection_changed();
-            for &i in &self.date_cache.visible_indices {
-                if all_on {
-                    self.selected.remove(&self.items[i].key);
-                } else {
-                    self.selected.insert(self.items[i].key.clone());
-                }
-            }
         }
-        if invert_clicked {
-            self.mark_selection_changed();
-            for &i in &self.date_cache.visible_indices {
-                let k = &self.items[i].key;
-                if self.selected.contains(k) {
-                    self.selected.remove(k);
-                } else {
-                    self.selected.insert(k.clone());
-                }
-            }
+
+        if let Some(action) = bulk {
+            self.apply_choice_action(action);
         }
         if collapse_all_clicked {
             self.expanded_years.clear();
@@ -1118,7 +1080,7 @@ impl GridFilterField {
             }
             self.mark_date_expand_changed();
         }
-        if select_all_clicked || invert_clicked || expand_all_clicked || collapse_all_clicked {
+        if bulk.is_some() || expand_all_clicked || collapse_all_clicked {
             self.ensure_date_tree_cache(date_system);
         }
         ui.add_space(3.0);
@@ -1414,96 +1376,29 @@ impl GridFilterField {
         } else {
             self.flat_cache.matched.len()
         };
-        let matched_checked = self.flat_cache.matched_checked;
-        let total_sel = self.flat_cache.total_sel;
-        let all_matched_on = matched_len > 0 && matched_checked == matched_len;
-        let mixed_matched = matched_checked > 0 && matched_checked < matched_len;
-
-        let mut select_all_clicked = false;
-        let mut invert_clicked = false;
         let mut matches_only_clicked = false;
 
-        // 顶部快捷操作栏：(全选) + 反选 + 仅选结果 + 选中数
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.set_width((width - 16.0).max(120.0));
-            let all_lbl = if searching {
-                pick("(全选搜索结果)", "(Select All Matches)")
-            } else {
-                pick("全部", "(Select All)")
-            };
-            if compact_tristate_checkbox(ui, all_lbl, all_matched_on, mixed_matched) {
-                select_all_clicked = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(format!("{}/{}", total_sel, self.items.len()))
-                        .size(11.0)
-                        .color(pal.text_weak),
-                );
-                if matched_len > 0
-                    && ui_kit::small_action(ui, pick("反选", "Invert"))
-                        .on_hover_text(pick(
-                            "反选当前列表中的所有项目",
-                            "Invert selection of visible items",
-                        ))
-                        .clicked()
-                {
-                    invert_clicked = true;
-                }
-                if searching
-                    && matched_len > 0
-                    && ui_kit::small_action(ui, pick("仅选结果", "Matches Only"))
-                        .on_hover_text(pick(
-                            "仅勾选当前搜索匹配到的项目，取消其余全部项目",
-                            "Check only matching items and uncheck all others",
-                        ))
-                        .clicked()
-                {
-                    matches_only_clicked = true;
-                }
+        // 顶部快捷操作栏：与普通筛选同一组 (全选) / 重复项 / 唯一项 / 反选
+        let bulk = self.draw_choice_header(
+            ui,
+            width,
+            pick("全部", "(Select All)"),
+            self.flat_cache.matched_checked,
+            matched_len,
+        );
+        if searching && matched_len > 0 {
+            draw_list_tools(ui, width, |ui| {
+                matches_only_clicked = ui_kit::small_action(ui, pick("仅选结果", "Matches Only"))
+                    .on_hover_text(pick(
+                        "仅勾选当前搜索匹配到的项目，取消其余全部项目",
+                        "Check only matching items and uncheck all others",
+                    ))
+                    .clicked();
             });
-        });
-
-        if select_all_clicked {
-            self.mark_selection_changed();
-            if is_unfiltered {
-                if all_matched_on {
-                    self.selected.clear();
-                } else {
-                    self.selected = self.items.iter().map(|it| it.key.clone()).collect();
-                }
-            } else {
-                for &idx in &self.flat_cache.matched {
-                    if all_matched_on {
-                        self.selected.remove(&self.items[idx].key);
-                    } else {
-                        self.selected.insert(self.items[idx].key.clone());
-                    }
-                }
-            }
         }
-        if invert_clicked {
-            self.mark_selection_changed();
-            if is_unfiltered {
-                for it in &self.items {
-                    if self.selected.contains(&it.key) {
-                        self.selected.remove(&it.key);
-                    } else {
-                        self.selected.insert(it.key.clone());
-                    }
-                }
-            } else {
-                for &idx in &self.flat_cache.matched {
-                    let k = &self.items[idx].key;
-                    if self.selected.contains(k) {
-                        self.selected.remove(k);
-                    } else {
-                        self.selected.insert(k.clone());
-                    }
-                }
-            }
+
+        if let Some(action) = bulk {
+            self.apply_choice_action(action);
         }
         if matches_only_clicked {
             self.mark_selection_changed();
@@ -1631,7 +1526,7 @@ impl GridFilterField {
             allow_enter,
         );
         ui.add_space(4.0);
-        self.ensure_flat_query_cache();
+        self.ensure_flat_counts_cache();
         let is_unfiltered = self.flat_cache.is_unfiltered;
         let visible_len = if is_unfiltered {
             self.items.len()
@@ -1791,6 +1686,7 @@ impl SheetApp {
         &mut self,
         pidx: usize,
         target: PivotFilterTarget,
+        drafts: &[GridFilterField],
     ) -> Option<GridFilterField> {
         let model = Self::clone_pivot_light(&self.wb.pivots[pidx]);
         let settings = FieldFilterSettings::read(&model, target)?;
@@ -1798,7 +1694,7 @@ impl SheetApp {
             &model,
             settings.col,
             &settings.group,
-            100_000,
+            scope::COUNT_IMMEDIATE_ROWS,
         );
         let mut items = summary.items.to_vec();
         // 尊重用户对透视项目设置的自定义重命名标签（保留原始 key 不变）
@@ -1828,14 +1724,71 @@ impl SheetApp {
             PivotFilterTarget::ColField(i) => self.pivot_axis_field_display_name(&model, false, i),
             PivotFilterTarget::PageFilter(_) => self.field_header_name(&model, settings.col),
         };
-        Some(GridFilterField::new(
+        let mut field = GridFilterField::new(
             target,
             field_name,
             settings,
             items,
             item_counts,
             has_dates.then_some(self.wb.date_system),
-        ))
+        );
+        self.refresh_grid_filter_scope(pidx, &mut field, drafts);
+        Some(field)
+    }
+
+    /// 按其他字段当前的筛选（含本弹窗内尚未确定的草稿）重新收窄 `field` 的候选项。
+    fn refresh_grid_filter_scope(
+        &mut self,
+        pidx: usize,
+        field: &mut GridFilterField,
+        drafts: &[GridFilterField],
+    ) {
+        let mut model = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        model.ensure_ext_synced();
+        for draft in drafts {
+            if draft.target != field.target && draft.valid() {
+                draft.settings().write(&mut model, draft.target);
+            }
+        }
+        let Some(job) = self.pivot_scope_job(model, field.target) else {
+            return;
+        };
+        if !job.narrows && job.rows as usize <= scope::COUNT_IMMEDIATE_ROWS {
+            let summary = self.distinct_field_summary_for_col(
+                &job.model,
+                job.col,
+                &job.group,
+                scope::COUNT_IMMEDIATE_ROWS,
+            );
+            field.set_scope(summary.item_counts.clone(), false);
+            return;
+        }
+        field.start_scope(job);
+    }
+
+    /// 为 `target` 准备一次联动统计；`model` 须已包含要参与联动的草稿。
+    pub(super) fn pivot_scope_job(
+        &self,
+        model: PivotTableModel,
+        target: PivotFilterTarget,
+    ) -> Option<ScopeJob> {
+        let sheet = &self.wb.sheets[self.source_sheet_index_of(&model)?];
+        let settings = FieldFilterSettings::read(&model, target)?;
+        let source = model.spec.source;
+        let rows = sheet
+            .used_bounds()
+            .map_or(0, |(_, _, last, _)| last.min(source.2).saturating_sub(source.0));
+        Some(ScopeJob {
+            narrows: has_filter_outside_field(&model, target),
+            sheet: sheet.clone(),
+            styles: self.wb.styles.clone(),
+            date_system: self.wb.date_system,
+            target,
+            model,
+            col: settings.col,
+            group: settings.group,
+            rows,
+        })
     }
 
     pub(crate) fn open_pivot_grid_filter(
@@ -1859,7 +1812,7 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             return;
         };
-        let Some(field) = self.grid_filter_field(pidx, target) else {
+        let Some(field) = self.grid_filter_field(pidx, target, &[]) else {
             return;
         };
         let model = &self.wb.pivots[pidx];
@@ -2011,8 +1964,12 @@ impl SheetApp {
         st.date_period_open = false;
         st.active_dialog = None;
         if let Some(i) = st.fields.iter().position(|f| f.target == target) {
+            // 其他字段的草稿可能在离开期间变过，重新收窄后保留本字段已做的勾选。
+            let mut field = st.fields.remove(i);
+            self.refresh_grid_filter_scope(pidx, &mut field, &st.fields);
+            st.fields.insert(i, field);
             st.active = i;
-        } else if let Some(field) = self.grid_filter_field(pidx, target) {
+        } else if let Some(field) = self.grid_filter_field(pidx, target, &st.fields) {
             st.active = st.fields.len();
             st.fields.push(field);
         }
@@ -2093,6 +2050,11 @@ impl SheetApp {
         };
         if self.wb.pivots[pidx].target_sheet != self.sheet_idx || st.fields.is_empty() {
             return;
+        }
+        for field in &mut st.fields {
+            if field.poll_scope() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            }
         }
         let en = is_en();
         let target = st.fields[st.active].target;
@@ -2737,7 +2699,10 @@ impl SheetApp {
                         let was_searching = !field.search.trim().is_empty();
                         let rev_before = field.selection_rev;
                         let allow_enter = !modal_open && !child_popup_open;
-                        let enter_confirm = if is_page && !field.page_multiple {
+                        let enter_confirm = if field.scope_loading() {
+                            scope::draw_loading(ui, popup_w, list_h);
+                            false
+                        } else if is_page && !field.page_multiple {
                             field.draw_single_page_items(
                                 ui,
                                 popup_w,
@@ -2815,7 +2780,9 @@ impl SheetApp {
                         ui.add_space(2.0);
                         menu_separator(ui);
                         let eff_count = field.effective_selected_count();
-                        let total_items = field.items.len();
+                        let total_items = field.scope_len();
+                        let scope_hint = field.scope_hint();
+                        let scope_loading = field.scope_loading();
                         let valid = st.fields.iter().all(GridFilterField::valid);
                         if enter_confirm && valid {
                             confirm = true;
@@ -2842,7 +2809,9 @@ impl SheetApp {
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let (summary, col) = if eff_count == 0 && total_items > 0 {
+                                        let (summary, col) = if scope_loading {
+                                            (String::new(), pal.text_weak)
+                                        } else if eff_count == 0 && total_items > 0 {
                                             (pick("至少勾选 1 项", "Select ≥ 1 item").to_owned(), pal.err_fg)
                                         } else if eff_count == total_items {
                                             if en {
@@ -2855,7 +2824,7 @@ impl SheetApp {
                                         } else {
                                             (format!("已选 {eff_count}/{total_items}"), pal.accent)
                                         };
-                                        ui.add(
+                                        let resp = ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(summary)
                                                     .size(11.0)
@@ -2863,6 +2832,9 @@ impl SheetApp {
                                             )
                                             .truncate(),
                                         );
+                                        if let Some(hint) = scope_hint {
+                                            resp.on_hover_text(hint);
+                                        }
                                     },
                                 );
                             });
@@ -5234,5 +5206,418 @@ mod tests {
         assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
         assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
         assert_eq!(app.undo.depth(), depth_prot);
+    }
+
+    /// 地区 / 客户 / 渠道 为行字段，业务员为页筛选。华东：甲×2 乙×1；华南：甲×1 丙×2；华北：丁×1。
+    fn cascade_sample(ctx: &egui::Context, layout: ReportLayout) -> (Box<SheetApp>, u64) {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        let source = app.wb.sheet_mut(0);
+        source.name = "明细".into();
+        for (r, values) in [
+            ["地区", "客户", "渠道", "业务员", "金额"],
+            ["华东", "甲", "线上", "张", "1"],
+            ["华东", "甲", "门店", "张", "2"],
+            ["华东", "乙", "门店", "李", "4"],
+            ["华南", "甲", "线上", "李", "8"],
+            ["华南", "丙", "线上", "李", "16"],
+            ["华南", "丙", "电话", "王", "32"],
+            ["华北", "丁", "电话", "王", "64"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (c, v) in values.into_iter().enumerate() {
+                let value = v.parse().map_or_else(|_| Value::text(v), Value::Number);
+                source.set(r as u32, c as u32, Cell { value, formula: None });
+            }
+        }
+        let id = source.identity;
+        let mut model = PivotTableModel::new(
+            "联动".into(),
+            "明细".into(),
+            Some(id),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 7, 4),
+                rows: vec![AxisField::plain(0), AxisField::plain(1), AxisField::plain(2)],
+                cols: vec![],
+                values: vec![ValueField {
+                    col: 4,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                filters: vec![FilterField { col: 3, keep: Vec::new() }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.options.report_layout = layout;
+        let pid = model.id;
+        app.wb.sheets.push(Sheet::new("报表"));
+        app.wb.pivots.push(model);
+        app.load_sheet_view(1);
+        app.recompute_pivot_by_id(pid, "init", false);
+        (app, pid)
+    }
+
+    fn cascade_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.draw_pivot_grid_filter_popup(ctx);
+                app.draw_pivot_field_settings_popup(ctx);
+            },
+        )
+    }
+
+    fn cascade_click(app: &mut SheetApp, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+        cascade_frame(app, ctx, vec![]);
+        let out = cascade_frame(app, ctx, vec![]);
+        let pos = locate_text_rect(&out, &|t| t == label)
+            .unwrap_or_else(|| panic!("缺少界面文字：{label}"))
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        cascade_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        cascade_frame(app, ctx, vec![button(true)]);
+        cascade_frame(app, ctx, vec![button(false)]);
+        // 移开指针，悬停出现的「仅此」不影响下一次定位。
+        cascade_frame(app, ctx, vec![egui::Event::PointerMoved(Pos2::new(2.0, 2.0))]);
+        cascade_frame(app, ctx, vec![])
+    }
+
+    /// 当前列表按顺序展示的 (名称, 计数, 是否勾选)。
+    fn listed(app: &mut SheetApp) -> Vec<(String, u32, bool)> {
+        let st = app.pivot_ui.grid_filter.as_ref().expect("筛选弹窗应打开");
+        let f = st.active_field();
+        (0..f.scope_len())
+            .map(|pos| {
+                let it = &f.items[f.scope_index(pos)];
+                (it.label.clone(), f.item_counts[&it.key], f.selected.contains(&it.key))
+            })
+            .collect()
+    }
+
+    fn rows(expected: &[(&str, u32, bool)]) -> Vec<(String, u32, bool)> {
+        let mut v: Vec<_> = expected.iter().map(|&(l, n, on)| (l.to_owned(), n, on)).collect();
+        v.sort();
+        v
+    }
+
+    fn sorted(mut v: Vec<(String, u32, bool)>) -> Vec<(String, u32, bool)> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn pivot_filter_lists_cascade_across_fields_and_offer_duplicate_unique_actions() {
+        let _env = TestEnv::new("pivot-filter-cascade");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Tabular);
+        let at = Pos2::new(60.0, 40.0);
+        let matched = |app: &SheetApp| app.wb.pivots[0].last_meta.matched_row_count;
+
+        // 没有任何筛选时仍列出整列。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        assert_eq!(
+            sorted(listed(&mut app)),
+            rows(&[("甲", 3, true), ("乙", 1, true), ("丙", 2, true), ("丁", 1, true)])
+        );
+        app.pivot_ui.grid_filter = None;
+
+        // 第一次筛选：地区去掉「华东」以外，只剩华东。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), at);
+        cascade_click(&mut app, &ctx, "华南");
+        cascade_click(&mut app, &ctx, "华北");
+        cascade_click(&mut app, &ctx, "确定");
+        assert_eq!(matched(&app), 3);
+
+        // 第二次筛选：客户只列出华东下的甲、乙，计数也按华东统计。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, true), ("乙", 1, true)]));
+        cascade_frame(&mut app, &ctx, vec![]);
+        let out = cascade_frame(&mut app, &ctx, vec![]);
+        for gone in ["丙", "丁"] {
+            assert!(locate_text_rect(&out, &|t| t == gone).is_none(), "{gone} 不应再出现在列表中");
+        }
+        for action in ["重复项", "唯一项", "反选"] {
+            assert!(locate_text_rect(&out, &|t| t == action).is_some(), "缺少 {action}");
+        }
+        assert!(locate_text_rect(&out, &|t| t == "共 2 项").is_some());
+
+        cascade_click(&mut app, &ctx, "唯一项");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, false), ("乙", 1, true)]));
+        cascade_click(&mut app, &ctx, "反选");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, true), ("乙", 1, false)]));
+        cascade_click(&mut app, &ctx, "重复项");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, true), ("乙", 1, false)]));
+        let depth = app.undo.depth().0;
+        cascade_click(&mut app, &ctx, "确定");
+        assert_eq!(app.undo.depth().0, depth + 1);
+        assert_eq!(matched(&app), 2);
+
+        // 第三次筛选：渠道同时受地区和客户限制。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(2), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("线上", 1, true), ("门店", 1, true)]));
+        app.pivot_ui.grid_filter = None;
+        // 页筛选同样联动；回到第一个字段时不受自己的筛选限制，仍可重新勾选。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::PageFilter(0), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("张", 2, true)]));
+        app.pivot_ui.grid_filter = None;
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("华东", 2, true), ("华南", 1, false)]));
+        app.pivot_ui.grid_filter = None;
+
+        // 撤销第二次筛选后，候选项随之恢复。
+        app.do_undo(false);
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(2), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("线上", 1, true), ("门店", 2, true)]));
+    }
+
+    #[test]
+    fn pivot_filter_cascade_keeps_unlisted_choices_and_full_field_select_all() {
+        let _env = TestEnv::new("pivot-filter-cascade-unlisted");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Tabular);
+        let at = Pos2::new(60.0, 40.0);
+        let hidden = |app: &SheetApp| {
+            let mut v = app.wb.pivots[0].options.row_ext[1].hidden_items.clone();
+            v.sort();
+            v
+        };
+        // 先隐藏华北的客户「丁」，再把地区缩到华东。
+        app.wb.pivots[0].options.row_ext[1].hidden_items = vec!["丁".into()];
+        app.wb.pivots[0].options.row_ext[0].hidden_items = vec!["华南".into(), "华北".into()];
+        app.recompute_pivot_by_id(pid, "filters", false);
+
+        // 逐项勾选只改看得见的项目：「丁」仍隐藏，「丙」没有被顺带隐藏。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, true), ("乙", 1, true)]));
+        cascade_click(&mut app, &ctx, "乙");
+        cascade_click(&mut app, &ctx, "确定");
+        assert_eq!(hidden(&app), ["丁", "乙"]);
+
+        // 全部取消时不允许确定，否则报表会变成空表。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        cascade_click(&mut app, &ctx, "甲");
+        assert!(!app.pivot_ui.grid_filter.as_ref().unwrap().active_field().valid());
+        // 「全部」针对整个字段：先后点两次分别为全选和清空，清空后只勾「乙」即只留「乙」。
+        cascade_click(&mut app, &ctx, "全部");
+        assert_eq!(app.pivot_ui.grid_filter.as_ref().unwrap().active_field().selected.len(), 4);
+        cascade_click(&mut app, &ctx, "全部");
+        cascade_click(&mut app, &ctx, "乙");
+        cascade_click(&mut app, &ctx, "确定");
+        assert_eq!(hidden(&app), ["丁", "丙", "甲"]);
+        // 从筛选状态点「全部」再确定，等于取消本字段的筛选。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        cascade_click(&mut app, &ctx, "全部");
+        cascade_click(&mut app, &ctx, "确定");
+        assert!(hidden(&app).is_empty());
+
+        // 可见项目恰好都未勾选时，未改动本字段不应妨碍操作。
+        app.wb.pivots[0].options.row_ext[1].hidden_items = vec!["甲".into(), "乙".into()];
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 2, false), ("乙", 1, false)]));
+        assert!(app.pivot_ui.grid_filter.as_ref().unwrap().active_field().valid());
+
+        // 搜索只在联动后的列表内进行。
+        app.wb.pivots[0].options.row_ext[1].hidden_items.clear();
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        let field = &mut app.pivot_ui.grid_filter.as_mut().unwrap().fields[0];
+        field.search = "丙".into();
+        field.ensure_flat_counts_cache();
+        assert!(field.flat_cache.matched.is_empty());
+        assert_eq!(field.effective_selected_count(), 0);
+        assert!(!field.valid());
+        field.search = "甲".into();
+        field.apply_choice_action(ChoiceAction::Unique);
+        assert_eq!(field.effective_selected_count(), 0);
+        field.apply_choice_action(ChoiceAction::Duplicates);
+        assert_eq!(field.effective_selected(), HashSet::from(["甲".to_owned()]));
+    }
+
+    #[test]
+    fn pivot_filter_cascade_follows_drafts_when_switching_compact_fields() {
+        let _env = TestEnv::new("pivot-filter-cascade-drafts");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Compact);
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(60.0, 40.0));
+        cascade_click(&mut app, &ctx, "华东");
+        cascade_click(&mut app, &ctx, "华北");
+        // 尚未确定就切换到「客户」：列表应已按草稿缩到华南。
+        cascade_click(&mut app, &ctx, "地区");
+        cascade_click(&mut app, &ctx, "客户");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 1, true), ("丙", 2, true)]));
+        cascade_click(&mut app, &ctx, "重复项");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("甲", 1, false), ("丙", 2, true)]));
+        // 回到「地区」：反过来受客户草稿限制，原有勾选保持不变。
+        cascade_click(&mut app, &ctx, "客户");
+        cascade_click(&mut app, &ctx, "地区  ●");
+        assert_eq!(sorted(listed(&mut app)), rows(&[("华南", 2, true)]));
+        let depth = app.undo.depth().0;
+        cascade_click(&mut app, &ctx, "确定");
+        assert_eq!(app.undo.depth().0, depth + 1, "两个字段的改动应合为一步撤销");
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 2);
+        app.do_undo(false);
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 7);
+    }
+
+    #[test]
+    fn pivot_report_filter_and_field_dialogs_list_only_items_left_by_other_fields() {
+        let _env = TestEnv::new("pivot-filter-cascade-dialogs");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Tabular);
+        app.wb.pivots[0].options.row_ext[0].hidden_items = vec!["华南".into(), "华北".into()];
+        app.recompute_pivot_by_id(pid, "filters", false);
+        let items = |app: &mut SheetApp, col| {
+            let model = SheetApp::clone_pivot_light(&app.wb.pivots[0]);
+            app.distinct_items_for_col(&model, col, &GroupBy::None)
+        };
+
+        let sellers = items(&mut app, 3);
+        app.pivot_ui.field_settings = Some(FieldSettingsPopup::Filter {
+            pivot_id: pid,
+            filter_idx: 0,
+            selected: selected_member_keys(&sellers, &[], true),
+            search: String::new(),
+            distinct_items: sellers,
+            scope: Default::default(),
+        });
+        cascade_frame(&mut app, &ctx, vec![]);
+        let out = cascade_frame(&mut app, &ctx, vec![]);
+        assert!(locate_text_rect(&out, &|t| t == "张").is_some());
+        assert!(locate_text_rect(&out, &|t| t == "王").is_none(), "华东没有业务员「王」的记录");
+        cascade_click(&mut app, &ctx, "张");
+        cascade_click(&mut app, &ctx, "确定");
+        let mut keep = app.wb.pivots[0].spec.filters[0].keep.clone();
+        keep.sort();
+        assert_eq!(keep, ["李", "王"], "未列出的「王」保留原有勾选");
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 1);
+
+        let customers = items(&mut app, 1);
+        app.pivot_ui.field_settings = Some(FieldSettingsPopup::Axis {
+            pivot_id: pid,
+            is_row: true,
+            field_idx: 1,
+            field: AxisField::plain(1),
+            ext: AxisFieldExt::default(),
+            field_kind: FieldKind::Text,
+            bucket_step: "100".into(),
+            top_n_count: "10".into(),
+            search: String::new(),
+            selected: selected_member_keys(&customers, &[], false),
+            distinct_items: customers,
+            scope: Default::default(),
+        });
+        cascade_frame(&mut app, &ctx, vec![]);
+        let out = cascade_frame(&mut app, &ctx, vec![]);
+        assert!(locate_text_rect(&out, &|t| t == "乙").is_some());
+        for gone in ["甲", "丙", "丁"] {
+            assert!(locate_text_rect(&out, &|t| t == gone).is_none(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn pivot_filter_cascade_loads_large_sources_in_background() {
+        let _env = TestEnv::new("pivot-filter-cascade-large");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = cascade_sample(&ctx, ReportLayout::Tabular);
+        const LAST: u32 = scope::COUNT_IMMEDIATE_ROWS as u32 + 7;
+        for r in 8..=LAST {
+            let source = app.wb.sheet_mut(0);
+            for (c, v) in [["华东", "华南"][(r % 2) as usize], "丙", "线上", "李"].into_iter().enumerate() {
+                source.set(r, c as u32, Cell { value: Value::text(v), formula: None });
+            }
+        }
+        app.wb.pivots[0].spec.source.2 = LAST;
+        app.wb.pivots[0].options.row_ext[0].hidden_items = vec!["华南".into()];
+        let settle = |app: &mut SheetApp| {
+            let start = std::time::Instant::now();
+            while app.pivot_ui.grid_filter.as_ref().unwrap().active_field().pending_scope.is_some() {
+                assert!(start.elapsed().as_secs() < 60, "后台统计未完成");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cascade_frame(app, &ctx, vec![]);
+            }
+        };
+
+        // 有其他筛选：结果出来之前显示统计提示，不能先摆出整列项目。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), Pos2::new(60.0, 40.0));
+        assert!(app.pivot_ui.grid_filter.as_ref().unwrap().active_field().scope_loading());
+        settle(&mut app);
+        let half = (LAST - 7) / 2;
+        assert_eq!(
+            sorted(listed(&mut app)),
+            rows(&[("甲", 2, true), ("乙", 1, true), ("丙", half, true), ("丁", 1, true)])
+        );
+
+        // 没有其他筛选：列表立即可用，计数补齐前点击的「唯一项」随后生效。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(60.0, 40.0));
+        let field = &mut app.pivot_ui.grid_filter.as_mut().unwrap().fields[0];
+        assert!(!field.scope_loading() && field.pending_scope.is_some());
+        assert_eq!(field.scope_len(), 3);
+        field.apply_choice_action(ChoiceAction::Unique);
+        assert_eq!(field.selected.len(), 2, "计数未就绪时不应误改勾选");
+        settle(&mut app);
+        let field = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+        assert_eq!(field.selected, HashSet::from(["华北".to_owned()]));
+
+        // 关闭弹窗会丢弃未取回的结果。
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), Pos2::new(60.0, 40.0));
+        app.pivot_ui.grid_filter = None;
+        cascade_frame(&mut app, &ctx, vec![]);
+        assert!(app.pivot_ui.grid_filter.is_none());
+    }
+
+    #[test]
+    fn pivot_date_filter_tree_cascades_and_supports_duplicate_unique_actions() {
+        let _env = TestEnv::new("pivot-filter-cascade-dates");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = sample_wps_months(&ctx);
+        // 1 月 15 日改为出现两次，其中一条属于 2 月分组。
+        let sys = app.wb.date_system;
+        let day = |m, d| sheetcore::formula::date_to_serial_in(sys, 2025, m, d).unwrap();
+        app.wb.sheets[0].set(2, 1, Cell { value: Value::Number(day(1, 15)), formula: None });
+        let at = Pos2::new(60.0, 40.0);
+        let checked = |app: &SheetApp| {
+            let f = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+            let mut v: Vec<_> = (0..f.scope_len())
+                .map(|p| &f.items[f.scope_index(p)])
+                .filter(|it| f.selected.contains(&it.key))
+                .map(|it| it.label.clone())
+                .collect();
+            v.sort();
+            v
+        };
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        cascade_click(&mut app, &ctx, "重复项");
+        assert_eq!(checked(&app), ["2025/1/15"]);
+        cascade_click(&mut app, &ctx, "唯一项");
+        assert_eq!(checked(&app), ["2025/10/5", "2025/12/20"]);
+
+        app.wb.pivots[0].options.row_ext[0].hidden_items = vec!["2025-1月".into(), "2025-12月".into()];
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), at);
+        cascade_frame(&mut app, &ctx, vec![]);
+        let field = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+        let months: Vec<_> = field.date_cache.years[0].months.iter().map(|m| m.month).collect();
+        assert_eq!(months, [1, 10], "12 月已被月份字段筛掉");
+        // 剩下的 1 月 15 日只对应一条记录，按当前筛选结果应算唯一项。
+        cascade_click(&mut app, &ctx, "唯一项");
+        assert_eq!(checked(&app), ["2025/1/15", "2025/10/5"]);
     }
 }

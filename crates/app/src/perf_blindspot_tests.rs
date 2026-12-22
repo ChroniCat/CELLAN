@@ -794,6 +794,7 @@ fn blindspot_pivot_ctx_menu_and_field_settings_high_card() {
         search: "Item_123".into(),
         selected,
         distinct_items: items,
+        scope: Default::default(),
     });
     let _ = draw_frame_with_pointer(&mut app, &ctx, Some(Pos2::new(500.0, 400.0)));
     let mut dlg_frames = Vec::with_capacity(30);
