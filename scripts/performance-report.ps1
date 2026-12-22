@@ -6,7 +6,7 @@
 function Invoke-CellanPerformanceAdmission {
     param([string]$Commit, [string]$Directory, [switch]$RequireSameEnvironment)
     $ErrorActionPreference = 'Stop'
-    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report')) {
+    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report','test-update-service')) {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }
@@ -30,7 +30,7 @@ function Assert-CellanPerformanceAdmissionReport([string]$Commit, [string]$Repor
 function Test-CellanPerformanceImpact([string[]]$Paths) {
     foreach ($path in $Paths) {
         # Both sides of a rename are supplied by git diff --no-renames.
-        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|test-data-integrity|.*performance.*)\.ps1$|scripts/integrity-manifests/[^/]+\.txt$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
+        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|(test-)?update-service|test-data-integrity|.*performance.*)\.ps1$|scripts/integrity-manifests/[^/]+\.txt$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
             return $true
         }
     }
@@ -255,7 +255,7 @@ function Save-CellanReleasePerformance([string]$Repo, [string]$Commit, [string]$
     if (!(Test-Path -LiteralPath $archived)) {
         $temp = "$archived.$([guid]::NewGuid().ToString('N')).tmp"
         [IO.File]::Copy($ReportPath, $temp, $false)
-        if ((Get-FileHash -LiteralPath $temp).Hash -ne (Get-FileHash -LiteralPath $ReportPath).Hash) { throw 'Performance archive copy failed' }
+        if ((Get-CellanFileSha256 $temp) -cne (Get-CellanFileSha256 $ReportPath)) { throw 'Performance archive copy failed' }
         [IO.File]::Move($temp, $archived)
     }
     $existing = Read-CellanPerformanceReference $archived
@@ -319,8 +319,13 @@ function Test-CellanAdmissionEnvironment($Recorded, $Current) {
     return $true
 }
 
+# Windows PowerShell started below PowerShell 7 (through cmd, say) inherits its module path and then lacks Get-FileHash.
 function Get-CellanFileSha256([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).ProviderPath)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 # Call only after every step of the admission passed on the clean commit. The record lets publish.ps1
