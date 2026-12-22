@@ -2459,3 +2459,62 @@ fn pivot_collab_rejected_pivot_edit_recovers_the_saved_state() {
         host.leave_session();
     }
 }
+
+#[test]
+fn pivot_collab_long_names_and_duplicated_sheets_reach_every_peer() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-long-names");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].doc.collab.joined_doc && !apps[1].doc.collab.in_snapshot
+    });
+    let settle = |host: &mut SheetApp, guest: &mut SheetApp| {
+        poll_all(&mut [host, guest], |apps| {
+            apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty()
+                && !apps[1].doc.collab.in_snapshot
+                && apps[0].wb.sheets.len() == apps[1].wb.sheets.len()
+                && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+        });
+    };
+    let pid = create_pivot_via_wizard(&mut host, true, "");
+    settle(&mut host, &mut guest);
+    // 100 个汉字，超过原来 256 字节的上限。
+    let long = "金额合计".repeat(25);
+    let rename = |app: &mut SheetApp, name: &str| {
+        app.capture_pivot_undo_before();
+        let model = app.wb.pivots.iter_mut().find(|p| p.id == pid).unwrap();
+        model.spec.values[0].label = Some(name.into());
+        app.recompute_pivot_by_id(pid, "重命名值字段", true);
+    };
+    rename(&mut host, &long);
+    settle(&mut host, &mut guest);
+    assert_eq!(guest.wb.pivots[0].spec.values[0].label.as_deref(), Some(long.as_str()));
+    assert_peers_converged(&host, &guest, "long value name");
+    rename(&mut guest, &format!("{long}二"));
+    settle(&mut host, &mut guest);
+    assert!(host.wb.pivots[0].spec.values[0].label.as_deref().unwrap().ends_with('二'));
+
+    let report = host.wb.pivots[0].target_sheet;
+    host.duplicate_sheet(report);
+    let sheets = host.wb.sheets.len() + 1;
+    poll_all(&mut [&mut host, &mut guest], |apps| apps.iter().all(|app| app.wb.sheets.len() == sheets));
+    settle(&mut host, &mut guest);
+    assert_eq!(guest.wb.pivots.len(), 2);
+    assert_peers_converged(&host, &guest, "duplicated report sheet");
+    let copy = guest.wb.pivots[1].id;
+    guest.capture_pivot_undo_before();
+    guest.wb.pivots[1].options.row_ext[0].sort = sheetcore::pivot_engine::FieldSortMode::PinyinDesc;
+    guest.recompute_pivot_by_id(copy, "排序", true);
+    settle(&mut host, &mut guest);
+    assert_eq!(host.wb.pivots[1].options.row_ext[0].sort, sheetcore::pivot_engine::FieldSortMode::PinyinDesc);
+    assert_peers_converged(&host, &guest, "edit of the duplicated report");
+
+    // 真正传不出去的内容要告诉作者。
+    host.capture_pivot_undo_before();
+    host.wb.pivots[0].options.alt_title = "长".repeat(40_000);
+    let first = host.wb.pivots[0].id;
+    host.recompute_pivot_by_id(first, "可选文字", true);
+    assert!(host.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("collab_pivot_not_shared")));
+    guest.leave_session();
+    host.leave_session();
+}

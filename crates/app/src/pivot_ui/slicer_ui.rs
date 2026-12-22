@@ -1814,7 +1814,6 @@ impl SheetApp {
                 }
 
                 let sl_col = sl.col;
-                let cache_name = sl.cache_name.clone();
                 if drag_started && self.pivot_ui.slicer_drag_before.is_none() {
                     self.pivot_ui.slicer_drag_before = Some(self.wb.pivots.clone());
                 }
@@ -1854,22 +1853,8 @@ impl SheetApp {
                         )
                         .is_ok()
                 {
-                    for model in &mut self.wb.pivots {
-                        let col = if model.id == pid {
-                            Some(sl_col)
-                        } else if !cache_name.is_empty() {
-                            model
-                                .options
-                                .slicers
-                                .iter()
-                                .find(|s| s.cache_name == cache_name)
-                                .map(|s| s.col)
-                        } else {
-                            None
-                        };
-                        let Some(col) = col else { continue };
-                        to_refresh.push((model.id, col, keep.clone(), tl_range_upd.clone()));
-                    }
+                    // Reports that share this slicer follow in `recompute_pivot_by_id`.
+                    to_refresh.push((pid, sl_col, keep, tl_range_upd));
                 }
             }
         }

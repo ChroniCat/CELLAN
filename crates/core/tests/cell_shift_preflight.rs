@@ -1613,15 +1613,17 @@ fn edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_an
         .push(PivotTableModel::new("PWhole".into(), "Src".into(), Some(src_sid), 1, (0, 0), pt_spec));
     sheetcore::xlsx::save(&base_path, &wb_save).expect("initial pivot xlsx save");
 
+    // Whole columns are kept as a setting, and the records in use as the current source.
     let mut wb_reloaded = sheetcore::xlsx::load(&base_path).expect("reload pivot xlsx");
-    assert_eq!(wb_reloaded.pivots[0].spec.source, (0, 0, last_r, 1));
+    assert_eq!(wb_reloaded.pivots[0].spec.source, (0, 0, 1, 1));
+    assert!(wb_reloaded.pivots[0].options.source_whole_columns);
     WorkbookTx::execute(
         &mut wb_reloaded,
         TxIntent::from_structural(0, &Structural::InsertRows { at: 1, n: 1 }),
         (0, 1, 0),
     )
     .expect("InsertRows on reloaded whole-column pivot workbook must succeed");
-    assert_eq!(wb_reloaded.pivots[0].spec.source, (0, 0, last_r, 1));
+    assert!(wb_reloaded.pivots[0].options.source_whole_columns);
 
     let out_path = tmp.path().join("whole_col_pivot_after_insert.xlsx");
     sheetcore::xlsx::save(&out_path, &wb_reloaded).expect("save after InsertRows must succeed");
@@ -1648,7 +1650,8 @@ fn edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_an
     assert!(saw_cache, "expected pivotCacheDefinition XML in saved xlsx");
 
     let wb_final = sheetcore::xlsx::load(&out_path).expect("reload saved xlsx after InsertRows");
-    assert_eq!(wb_final.pivots[0].spec.source, (0, 0, last_r, 1));
+    assert_eq!(wb_final.pivots[0].spec.source, (0, 0, 2, 1));
+    assert!(wb_final.pivots[0].options.source_whole_columns);
     assert_eq!(wb_final.sheets[0].value(2, 1), Value::Number(5.0));
 
     // --- F) Negative guard: bottom-pinned AutoFilter works, but isolated tail row value still rejects! ---

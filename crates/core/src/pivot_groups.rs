@@ -2,9 +2,10 @@
 //! group a source cache field in place or point a derived field at the source.
 use crate::{
     model::{DateSystem, Sheet, Value, Workbook},
-    pivot::{GroupBy, member_caption, member_is_selected, member_key},
+    pivot::{GroupBy, bucket_count, bucket_edge, bucket_index, member_caption, member_is_selected, member_key},
     pivot_engine::PivotTableModel,
     pivot_multi::AxisField,
+    pivot_parts2::esc,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -41,21 +42,29 @@ fn mode_name(mode: &GroupBy) -> &'static str {
         GroupBy::MonthOfYear => "monthOfYear",
         GroupBy::BoundedBucket { .. } => "bounded",
         GroupBy::Manual(_) => "manual",
+        GroupBy::DateBounds { part, .. } => mode_name(part),
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+/// Excel lists the derived fields of one date column from the finest to the coarsest part.
+fn coarseness(mode: &GroupBy) -> u8 {
+    match mode.part() {
+        GroupBy::Seconds => 0,
+        GroupBy::Minutes => 1,
+        GroupBy::Hours => 2,
+        GroupBy::Day | GroupBy::DayInterval { .. } => 3,
+        GroupBy::Week => 4,
+        GroupBy::Month | GroupBy::MonthOfYear => 5,
+        GroupBy::Quarter | GroupBy::QuarterOfYear => 6,
+        GroupBy::Year => 7,
+        _ => 8,
+    }
 }
 
 impl Level {
-    fn cache_field(&self, par: Option<usize>) -> String {
-        let par_attr = par.map(|p| format!(r#" par="{p}""#)).unwrap_or_default();
+    fn cache_field(&self) -> String {
         let mut out = format!(
-            r#"<cacheField name="{}" databaseField="0" numFmtId="0"><fieldGroup{par_attr} base="{}">{}<groupItems count="{}">"#,
+            r#"<cacheField name="{}" databaseField="0" numFmtId="0"><fieldGroup base="{}">{}<groupItems count="{}">"#,
             esc(&self.name),
             self.base,
             self.definition,
@@ -91,6 +100,15 @@ impl Level {
                     u8::from(auto_start),
                     u8::from(auto_end)
                 )
+            }
+            GroupBy::DateBounds { start, end, .. } => {
+                let mut limits = String::new();
+                for (name, edge) in [("start", start), ("end", end)] {
+                    if let Some(serial) = edge {
+                        let _ = write!(limits, r#" {name}="{serial}""#);
+                    }
+                }
+                limits
             }
             _ => String::new(),
         };
@@ -152,7 +170,7 @@ impl Groups {
                     // January in successive years. The native "months" range groups both together.
                     let calendar_part = axis
                         .iter()
-                        .any(|f| f.col == field.col && f.group == GroupBy::Year)
+                        .any(|f| f.col == field.col && *f.group.part() == GroupBy::Year)
                         && extras.get(i).is_none_or(|e| e.hidden_items.is_empty());
                     if let Some(entry) = requests
                         .iter_mut()
@@ -165,7 +183,9 @@ impl Groups {
                 }
             }
         }
-        requests.sort_by(|(a, x, _), (b, y, _)| a.cmp(b).then_with(|| x.label().cmp(&y.label())));
+        requests.sort_by(|(a, x, _), (b, y, _)| {
+            a.cmp(b).then_with(|| coarseness(x).cmp(&coarseness(y))).then_with(|| x.label().cmp(&y.label()))
+        });
         let mut used: HashSet<_> = names.iter().map(|s| s.to_lowercase()).collect();
         used.extend(
             model
@@ -302,19 +322,15 @@ impl Groups {
     pub fn base_group(&self, base: usize) -> Option<usize> {
         self.levels
             .iter()
-            .position(|g| g.base == base)
+            .rposition(|g| g.base == base)
             .map(|i| self.source_count + i)
     }
     pub fn date_items(&self, base: usize) -> bool {
         self.levels.iter().any(|g| g.base == base && g.dates)
     }
     pub fn write_fields(&self, out: &mut String) {
-        for (i, level) in self.levels.iter().enumerate() {
-            let par = self.levels[(i + 1)..]
-                .iter()
-                .position(|next| next.base == level.base)
-                .map(|rel| self.source_count + i + 1 + rel);
-            out.push_str(&level.cache_field(par));
+        for level in &self.levels {
+            out.push_str(&level.cache_field());
         }
     }
 }
@@ -358,47 +374,53 @@ fn make_level(
             && width.is_finite()
             && *width > 0.0
         {
+            // Excel closes the last interval at the end value. A plain step has no end, so it is
+            // written with an end past the data to keep a boundary value in its own interval.
             let (start, end, auto_start, auto_end) = match group {
-                GroupBy::BoundedBucket {
-                    start,
-                    end,
-                    auto_start,
-                    auto_end,
-                    ..
-                } => {
-                    let first = if *auto_start {
-                        start + ((lo - start) / width).floor() * width
+                GroupBy::BoundedBucket { start, end, auto_start, auto_end, .. } => (
+                    if *auto_start && lo < *start {
+                        bucket_edge(*start, *width, bucket_index(lo, group))
                     } else {
                         *start
-                    };
-                    (
-                        first,
-                        if *auto_end { hi } else { *end },
-                        u8::from(*auto_start),
-                        u8::from(*auto_end),
-                    )
-                }
-                _ => ((lo / width).floor() * width, hi, 0, 1),
+                    },
+                    if *auto_end { hi.max(*end) } else { *end },
+                    u8::from(*auto_start),
+                    u8::from(*auto_end),
+                ),
+                _ => (
+                    bucket_edge(0.0, *width, bucket_index(lo, group)),
+                    bucket_edge(0.0, *width, bucket_index(hi, group) + 1.0),
+                    0,
+                    0,
+                ),
             };
-            let count = ((end - start) / width).floor() + 1.0;
+            let count = bucket_count(start, end, *width);
             if (1.0..=65_536.0).contains(&count) {
                 let count = count as usize;
                 level.items.push(format!("<{start}"));
                 for i in 0..count {
-                    let begin = start + i as f64 * width;
-                    level.items.push(format!("{begin}~{}", begin + width));
+                    let edge = |i: usize| bucket_edge(start, *width, i as f64);
+                    level.items.push(format!("{}~{}", edge(i), edge(i + 1)));
                 }
                 level.items.push(format!(">{end}"));
                 level.definition = format!(
                     r#"<rangePr autoStart="{auto_start}" autoEnd="{auto_end}" startNum="{start}" endNum="{end}" groupInterval="{width}"/>"#
                 );
+                let first = crate::pivot::bucket_index(start, &GroupBy::Bucket(*width));
                 for (v, &n) in raw.iter().zip(numbers) {
                     let idx = if n < start {
                         0
                     } else if n > end {
                         count + 1
                     } else {
-                        (((n - start) / width).floor() as usize).saturating_add(1)
+                        let index = match group {
+                            GroupBy::BoundedBucket { start: anchor, .. } if start < *anchor => {
+                                bucket_index(n, group) - bucket_index(start, group)
+                            }
+                            GroupBy::Bucket(_) => bucket_index(n, group) - first,
+                            _ => bucket_index(n, group),
+                        };
+                        (index.max(0.0) as usize).min(count - 1) + 1
                     };
                     level.indices.insert(key(v, group), idx);
                 }
@@ -406,13 +428,18 @@ fn make_level(
             }
         } else if typed_dates
             && matches!(
-                group,
+                group.part(),
                 GroupBy::Year
                     | GroupBy::Month
                     | GroupBy::Quarter
                     | GroupBy::MonthOfYear
                     | GroupBy::QuarterOfYear
             )
+            && let (from, to) = match group {
+                GroupBy::DateBounds { start, end, .. } => (*start, *end),
+                _ => (None, None),
+            }
+            && let (lo, hi) = (from.unwrap_or(lo), to.unwrap_or(hi))
             && let (Some((first_year, _, _)), Some((last_year, _, _)), Some(start), Some(end)) = (
                 crate::formula::serial_to_date_in(sys, lo),
                 crate::formula::serial_to_date_in(sys, hi),
@@ -420,14 +447,14 @@ fn make_level(
                 crate::clipboard_xmlss::serial_to_iso(sys, hi),
             )
             && (matches!(
-                group,
+                group.part(),
                 GroupBy::Year | GroupBy::MonthOfYear | GroupBy::QuarterOfYear
             ) || first_year == last_year
                 || calendar_part)
         {
             level.dates = true;
             level.items.push(format!("<{}", &start[..10]));
-            match group {
+            match group.part() {
                 GroupBy::Year => level
                     .items
                     .extend((first_year..=last_year).map(|y| y.to_string())),
@@ -437,17 +464,26 @@ fn make_level(
                 _ => level.items.extend((1..=4).map(|q| format!("第{q}季度"))),
             }
             level.items.push(format!(">{}", &end[..10]));
-            let range_mode = match group {
+            let range_mode = match group.part() {
                 GroupBy::MonthOfYear => "months",
                 GroupBy::QuarterOfYear => "quarters",
                 _ => mode_name(group),
             };
+            let limits = match (from, to) {
+                (None, None) => "",
+                (Some(_), None) => r#" autoStart="0""#,
+                (None, Some(_)) => r#" autoEnd="0""#,
+                (Some(_), Some(_)) => r#" autoStart="0" autoEnd="0""#,
+            };
+            let last = level.items.len() - 1;
             level.definition = format!(
-                r#"<rangePr groupBy="{range_mode}" startDate="{start}" endDate="{end}" groupInterval="1"/>"#
+                r#"<rangePr{limits} groupBy="{range_mode}" startDate="{start}" endDate="{end}" groupInterval="1"/>"#
             );
             for (v, &serial) in raw.iter().zip(numbers) {
                 if let Some((year, month, _)) = crate::formula::serial_to_date_in(sys, serial) {
-                    let index = match group {
+                    let index = match group.part() {
+                        _ if serial < lo => 0,
+                        _ if serial > hi => last,
                         GroupBy::Year => (year - first_year + 1) as usize,
                         GroupBy::Month | GroupBy::MonthOfYear => month as usize,
                         _ => month.div_ceil(3) as usize,
@@ -549,6 +585,34 @@ fn number(n: roxmltree::Node<'_, '_>, attr: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+/// Restores the "starting at / ending at" limits of a calendar grouping. Excel marks an explicit
+/// edge with `autoStart="0"` or `autoEnd="0"`; discrete levels keep it in CELLAN's extension.
+fn with_date_limits(
+    mode: GroupBy,
+    extension: Option<roxmltree::Node<'_, '_>>,
+    range: Option<roxmltree::Node<'_, '_>>,
+    sys: DateSystem,
+) -> GroupBy {
+    if !matches!(
+        mode,
+        GroupBy::Year | GroupBy::Quarter | GroupBy::Month | GroupBy::QuarterOfYear | GroupBy::MonthOfYear
+            | GroupBy::Week | GroupBy::Day | GroupBy::Hours | GroupBy::Minutes | GroupBy::Seconds
+    ) {
+        return mode;
+    }
+    let edge = |auto: &str, date: &str, name: &str| {
+        extension.and_then(|e| number(e, name)).or_else(|| {
+            let range = range.filter(|r| matches!(r.attribute(auto), Some("0" | "false")))?;
+            crate::clipboard_xmlss::iso_to_serial(sys, range.attribute(date)?).map(|(serial, _)| serial)
+        })
+    };
+    let (start, end) = (edge("autoStart", "startDate", "start"), edge("autoEnd", "endDate", "end"));
+    if start.is_none() && end.is_none() {
+        return mode;
+    }
+    GroupBy::DateBounds { part: Box::new(mode), start, end }
+}
+
 pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, ParsedLevel> {
     let mut result = HashMap::new();
     if !xml.windows(10).any(|s| s == b"fieldGroup") {
@@ -584,7 +648,7 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
         let labels: Vec<_> = items
             .children()
             .filter(roxmltree::Node::is_element)
-            .map(|n| n.attribute("v").unwrap_or("(空白)").to_owned())
+            .map(|n| n.attribute("v").map_or_else(|| "(空白)".to_owned(), |v| crate::xlsx::decode_xstring(v).into_owned()))
             .collect();
         let Some(shared) = child(fields[base], "sharedItems") else {
             continue;
@@ -701,6 +765,7 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                 Some(GroupBy::Manual(std::sync::Arc::new(pairs)))
             });
         let Some(mode) = mode else { continue };
+        let mode = with_date_limits(mode, extension, range, sys);
         let mut keys = vec![Vec::new(); labels.len()];
         for (k, (v, is_date)) in raw.iter().enumerate() {
             let idx = discrete
@@ -722,23 +787,35 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                             } else if *value > end {
                                 labels.len().saturating_sub(1)
                             } else {
-                                (((*value - start) / step).floor() as usize).saturating_add(1)
+                                let range = GroupBy::BoundedBucket { start, end, step, auto_start: false, auto_end: false };
+                                (bucket_index(*value, &range).max(0.0) as usize).saturating_add(1)
                             })
                         }
                         part => {
-                            let (year, month, _) = crate::formula::serial_to_date_in(sys, *value)?;
+                            let (year, month, day) = crate::formula::serial_to_date_in(sys, *value)?;
                             let (start, (first_year, _, _)) =
                                 crate::clipboard_xmlss::iso_to_serial(
                                     sys,
                                     range.attribute("startDate")?,
                                 )?;
+                            if let GroupBy::DateBounds { start, end, .. } = &mode {
+                                match crate::pivot::date_bounds_side(v, *start, *end)? {
+                                    std::cmp::Ordering::Less => return Some(0),
+                                    std::cmp::Ordering::Greater => return labels.len().checked_sub(1),
+                                    std::cmp::Ordering::Equal => {}
+                                }
+                            }
                             Some(match part {
                                 "months" => month as usize,
                                 "quarters" => month.div_ceil(3) as usize,
                                 "years" => (year - first_year + 1).max(0) as usize,
                                 "days" => {
                                     let interval = number(range, "groupInterval").unwrap_or(1.0).max(1.0);
-                                    if *value < start {
+                                    if interval <= 1.0 && labels.len() == 368 {
+                                        // One item per calendar day of a leap year.
+                                        let jan1 = crate::formula::functions::days_from_civil(2000, 1, 1);
+                                        (crate::formula::functions::days_from_civil(2000, month, day) - jan1 + 1) as usize
+                                    } else if *value < start {
                                         0
                                     } else {
                                         (((*value - start) / interval).floor() as usize).saturating_add(1)

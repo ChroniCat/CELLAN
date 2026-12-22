@@ -6,6 +6,8 @@
 mod external_pivot;
 #[path = "perf_pivot_budget_tests.rs"]
 mod perf_pivot_budget_tests;
+#[path = "pivot_accuracy.rs"]
+mod pivot_accuracy;
 #[path = "pivot_analysis.rs"]
 mod pivot_analysis;
 #[path = "pivot_attachments.rs"]

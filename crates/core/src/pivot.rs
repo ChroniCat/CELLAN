@@ -7,7 +7,7 @@ use crate::model::Value;
 
 #[path = "pivot_members.rs"]
 mod members;
-pub use members::{member_caption, member_date, member_is_selected, member_key, member_matches, member_number, typed_member_key};
+pub use members::{fold_case, member_caption, member_date, member_is_selected, member_key, member_matches, member_number, typed_member_key};
 pub(crate) use members::{legacy_ambiguous, legacy_number_key, member_class, typed_member_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -156,6 +156,9 @@ pub enum GroupBy {
     /// 外部报表可指定不与零点对齐的数值分档起点和截止值。
     BoundedBucket { start: f64, end: f64, step: f64, auto_start: bool, auto_end: bool },
     Manual(std::sync::Arc<std::collections::BTreeMap<String, String>>),
+    /// A calendar part limited to an explicit "starting at / ending at" range. Dates outside it
+    /// fall into one `<start` or `>end` item, as in Excel.
+    DateBounds { part: Box<GroupBy>, start: Option<f64>, end: Option<f64> },
 }
 
 impl Default for GroupBy {
@@ -165,6 +168,11 @@ impl Default for GroupBy {
 }
 
 impl GroupBy {
+    /// The calendar part or grouping mode without its optional date limits.
+    pub fn part(&self) -> &GroupBy {
+        if let GroupBy::DateBounds { part, .. } = self { part } else { self }
+    }
+
     pub fn label(&self) -> String {
         match self {
             GroupBy::None => "不分组".into(),
@@ -182,6 +190,10 @@ impl GroupBy {
             GroupBy::QuarterOfYear => "按季度".into(),
             GroupBy::BoundedBucket { start, end, step, .. } => format!("{start} 至 {end}，每 {step} 一档"),
             GroupBy::Manual(_) => "手动组合".into(),
+            GroupBy::DateBounds { part, start, end } => {
+                let day = |edge: &Option<f64>| edge.map_or_else(|| "自动".to_owned(), day_label);
+                format!("{}，{} 至 {}", part.label(), day(start), day(end))
+            }
         }
     }
 }
@@ -283,6 +295,18 @@ pub fn parse_datetime_hms(v: &Value) -> Option<(u32, u32, u32)> {
     }
 }
 
+/// Position of a date label relative to the limits of its grouping: `<2026-01-01` comes before
+/// every period and `>2026-07-01` after, whatever the periods are called.
+pub fn date_limit_rank(raw: &str) -> u8 {
+    let text = member_caption(raw);
+    let outside = |rest: &str| rest.len() == 10 && parse_date_ymd(&Value::text(rest)).is_some();
+    match text.as_bytes().first() {
+        Some(b'<') if outside(&text[1..]) => 0,
+        Some(b'>') if outside(&text[1..]) => 2,
+        _ => 1,
+    }
+}
+
 /// 为数值区间 / 天数区间分组标签提取精确数值排序键：
 /// `<start` -> `(0, start)`，`a~b` -> `(1, a)`，`>end` -> `(2, end)`。
 pub fn bucket_sort_key(raw: &str) -> Option<(u8, f64)> {
@@ -327,9 +351,39 @@ pub fn bucket_sort_key(raw: &str) -> Option<(u8, f64)> {
     None
 }
 
+fn day_label(serial: f64) -> String {
+    crate::formula::serial_to_date_pub(serial)
+        .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"))
+        .unwrap_or_else(|| serial.to_string())
+}
+
+/// Position of a date relative to an explicit grouping range; `None` when it is not a date.
+pub(crate) fn date_bounds_side(v: &Value, start: Option<f64>, end: Option<f64>) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let serial = match v {
+        Value::Number(n) if parse_date_ymd(v).is_some() => *n,
+        _ => {
+            let (y, m, d) = parse_date_ymd(v)?;
+            crate::formula::date_to_serial_in(crate::formula::current_date_system(), y, m, d)?
+        }
+    };
+    Some(if start.is_some_and(|s| serial < s) {
+        Less
+    } else if end.is_some_and(|e| serial > e) {
+        Greater
+    } else {
+        Equal
+    })
+}
+
 /// 把行/列字段的原始值按分组方式变成标签
 pub fn group_key(v: &Value, g: &GroupBy) -> String {
     match g {
+        GroupBy::DateBounds { part, start, end } => match date_bounds_side(v, *start, *end) {
+            Some(std::cmp::Ordering::Less) => format!("<{}", day_label(start.unwrap_or_default())),
+            Some(std::cmp::Ordering::Greater) => format!(">{}", day_label(end.unwrap_or_default())),
+            _ => group_key(v, part),
+        },
         GroupBy::None => v.display(),
         GroupBy::Hours | GroupBy::Minutes | GroupBy::Seconds => {
             let Some((h, m, s)) = parse_datetime_hms(v) else {
@@ -418,25 +472,53 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
                 },
                 _ => return v.display(),
             };
-            let origin = if let GroupBy::BoundedBucket { start, end, auto_start, auto_end, .. } = g {
+            if let GroupBy::BoundedBucket { start, end, auto_start, auto_end, .. } = g {
                 if !auto_start && n < *start { return format!("<{start}") }
                 if !auto_end && n > *end { return format!(">{end}") }
-                *start
-            } else { 0.0 };
-            let b = origin + ((n - origin) / w).floor() * w;
+            }
+            let origin = bucket_origin(g);
+            let b = bucket_edge(origin, *w, bucket_index(n, g));
             if !b.is_finite() {
                 return v.display();
             }
-            let show = |v: f64| {
-                if v.fract().abs() < 1e-9 {
-                    format!("{}", v as i64)
-                } else {
-                    format!("{v}")
-                }
-            };
-            format!("{}~{}", show(b), show(b + w))
+            format!("{b}~{}", bucket_edge(origin, *w, bucket_index(n, g) + 1.0))
         }
     }
+}
+
+fn bucket_origin(group: &GroupBy) -> f64 {
+    if let GroupBy::BoundedBucket { start, .. } = group { *start } else { 0.0 }
+}
+
+/// Zero-based interval holding `n`. A quotient within rounding error of an integer sits exactly
+/// on that edge, so 0.3 with a 0.1 step starts the fourth interval. Excel closes the last
+/// interval at the end of the range instead of opening a new one for the end value itself.
+pub(crate) fn bucket_index(n: f64, group: &GroupBy) -> f64 {
+    let (GroupBy::Bucket(width) | GroupBy::BoundedBucket { step: width, .. }) = group else {
+        return 0.0;
+    };
+    let origin = bucket_origin(group);
+    let index = snap((n - origin) / width);
+    match group {
+        GroupBy::BoundedBucket { start, end, .. } if n == *end && n > *start && index.fract() == 0.0 => index - 1.0,
+        _ => index.floor(),
+    }
+}
+
+fn snap(quotient: f64) -> f64 {
+    let nearest = quotient.round();
+    if (quotient - nearest).abs() <= 1e-9 * nearest.abs().max(1.0) { nearest } else { quotient }
+}
+
+/// Interval edge without the binary noise of `0.1 * 3`.
+pub(crate) fn bucket_edge(origin: f64, width: f64, index: f64) -> f64 {
+    let edge = origin + index * width;
+    format!("{edge:.14e}").parse().map_or(edge, |v: f64| if v == 0.0 { 0.0 } else { v })
+}
+
+/// Number of intervals Excel lists between `start` and `end`.
+pub(crate) fn bucket_count(start: f64, end: f64, width: f64) -> f64 {
+    snap((end - start) / width).ceil().max(1.0)
 }
 
 /// Excel 值字段标题的前缀

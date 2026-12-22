@@ -682,9 +682,9 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
         assert_ne!(app.wb.biff8_source.unwrap(), before);
     }
 
-    fn check_reports(wb: &Workbook, expected: f64) {
+    fn check_reports(wb: &Workbook, expected: [f64; 2]) {
         assert_eq!(wb.pivots.len(), 2);
-        for (p, anchor) in wb.pivots.iter().zip([(2, 0), (22, 0)]) {
+        for ((p, anchor), expected) in wb.pivots.iter().zip([(2, 0), (22, 0)]).zip(expected) {
             assert_eq!(p.source_sheet_id, Some(wb.sheet(0).identity));
             assert_eq!(p.spec.source, (100, 0, 103, 1));
             assert_eq!(p.target_sheet, 1);
@@ -762,7 +762,7 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
         );
     }
     assert_eq!(app.wb.sheets.len(), original_count + 1);
-    check_reports(&app.wb, 60.0);
+    check_reports(&app.wb, [60.0; 2]);
 
     // Commit a classic note, then reply from the same cell to create a discussion.
     assert_eq!(app.sheet_idx, 1);
@@ -809,7 +809,7 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
 
     let mut reopened = new_test_app("财务复核");
     open_path_until_ready(&mut reopened, path.clone());
-    check_reports(&reopened.wb, 60.0);
+    check_reports(&reopened.wb, [60.0; 2]);
     assert_eq!(reopened.wb.sheet(1).threads[&key], thread);
     reopened.load_sheet_view(0);
     edit_cell_text(&mut reopened, 101, 1, "15");
@@ -821,10 +821,10 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
             reopened.status
         );
     }
-    check_reports(&reopened.wb, 65.0);
+    check_reports(&reopened.wb, [65.0; 2]);
     save_original(&mut reopened);
     let saved = sheetcore::xlsx::load(&path).unwrap();
-    check_reports(&saved, 65.0);
+    check_reports(&saved, [65.0; 2]);
     assert_eq!(saved.sheet(1).threads[&key], thread);
     assert_eq!(saved.sheet(0).notes, original_notes);
 
@@ -836,7 +836,8 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
     save_original(&mut reopened);
     assert_eq!(reopened.doc.load.notice.as_ref().and_then(|n| n.tag), Some("biff8_report_compat"));
     let saved = sheetcore::xlsx::load(&path).unwrap();
-    check_reports(&saved, 65.0);
+    // The total of the first report includes the calculated item: 45 + 20 + (45 - 20).
+    check_reports(&saved, [90.0, 65.0]);
     assert_eq!(saved.pivots[0].options.calc_items[0].0,"差额");
     assert_eq!(saved.sheet(1).threads[&key], thread);
 }

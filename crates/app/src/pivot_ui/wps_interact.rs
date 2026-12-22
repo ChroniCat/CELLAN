@@ -3411,7 +3411,13 @@ impl SheetApp {
                 let mut auto_start = true;
                 let mut auto_end = true;
                 for f in axes.iter().filter(|f| f.col == field.col) {
-                    match f.group {
+                    if let GroupBy::DateBounds { start, end, .. } = &f.group {
+                        auto_start = start.is_none();
+                        auto_end = end.is_none();
+                        min_d = start.or(min_d);
+                        max_d = end.or(max_d);
+                    }
+                    match *f.group.part() {
                         GroupBy::Seconds => seconds = true,
                         GroupBy::Minutes => minutes = true,
                         GroupBy::Hours => hours = true,
@@ -3902,6 +3908,25 @@ impl SheetApp {
                         }
                         if *seconds {
                             chosen.push(GroupBy::Seconds);
+                        }
+                        if !*auto_start || !*auto_end {
+                            let edge = |auto: bool, text: &str| {
+                                if auto { Ok(None) } else {
+                                    sheetcore::pivot_field_filter::date::parse_input(self.wb.date_system, text)
+                                        .map(Some).ok_or(())
+                                }
+                            };
+                            let (Ok(start), Ok(end)) = (edge(*auto_start, start_text), edge(*auto_end, end_text)) else {
+                                *error_msg = Some(crate::i18n::pick(
+                                    "起止日期格式无效（示例：2025-12-31）",
+                                    "Invalid start or end date (e.g. 2025-12-31)",
+                                ).into());
+                                self.pivot_ui.group_dialog = Some(dlg);
+                                return;
+                            };
+                            for part in &mut chosen {
+                                *part = GroupBy::DateBounds { part: Box::new(part.clone()), start, end };
+                            }
                         }
                     }
                     if chosen.is_empty() {

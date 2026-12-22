@@ -375,6 +375,37 @@ pub(crate) fn write_filter(
     ))
 }
 
+/// The date range a timeline applies to its source column `col`. Excel reads it from a filter in
+/// the report, not from the timeline, and drops the selection at refresh without it.
+pub(crate) fn timeline_filter(
+    model: &crate::pivot_engine::PivotTableModel,
+    col: u32,
+    members: &[String],
+    sys: DateSystem,
+) -> Option<DateFilter> {
+    let axes = model.spec.rows.iter().zip(&model.options.row_ext).chain(model.spec.cols.iter().zip(&model.options.col_ext));
+    if axes.into_iter().any(|(field, ext)| field.col == col && ext.date_filter.is_some())
+        || !model.options.slicer_filters.contains_key(&col)
+        || !members.iter().any(|key| crate::pivot::member_date(key).is_some())
+    {
+        return None;
+    }
+    let slicer = model.options.slicers.iter().find(|s| s.timeline && s.col == col)?;
+    between(slicer.timeline_range.as_ref()?, sys)
+}
+
+pub(crate) fn between((from, to): &(String, String), sys: DateSystem) -> Option<DateFilter> {
+    let day = |text: &str| parse_input(sys, text.trim().get(..10).unwrap_or(text.trim()));
+    let filter = DateFilter { kind: K::Between, first: Some(day(from)?), last: Some(day(to)?) };
+    filter.prepare(sys, 0.).map(|_| filter)
+}
+
+/// A timeline's range covers its last day up to midnight, unlike a plain date filter.
+pub(crate) fn write_timeline_filter(field: usize, id: usize, date: DateFilter, sys: DateSystem) -> Option<String> {
+    const WHOLE_DAY: &str = r#"</autoFilter><extLst><ext uri="{0605FD5F-26C8-4aeb-8148-2DB25E43C511}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:pivotFilter useWholeDay="1"/></ext></extLst></filter>"#;
+    write_filter(field, id, date, sys, 0.).map(|xml| xml.replace("</autoFilter></filter>", WHOLE_DAY))
+}
+
 pub fn parse_input(sys: DateSystem, s: &str) -> Option<f64> {
     let s = s.trim().replace('/', "-");
     let (date, time) = s.split_once(['T', ' ']).unwrap_or((&s, ""));

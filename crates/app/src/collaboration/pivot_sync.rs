@@ -27,6 +27,18 @@ fn pivot_refused_notice(doc_uid: u64, reason: &str) -> NoticeBanner {
     }
 }
 
+/// Tells the author that the other members do not get this pivot edit.
+fn pivot_not_shared_notice(doc_uid: u64, reason: &str) -> NoticeBanner {
+    NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: "透视表改动没有同步给其他成员".into(),
+        detail: format!("{reason}。这次改动只保留在你这里，其他成员看到的仍是原来的透视表。"),
+        actions: Vec::new(),
+        tag: Some("collab_pivot_not_shared"),
+        target_doc_uid: Some(doc_uid),
+    }
+}
+
 impl SheetApp {
     /// Returns `true` when the active document has queued offline pivot edits awaiting replay.
     pub(crate) fn has_doc_rejoin_pivot_outbox(&self) -> bool {
@@ -359,12 +371,19 @@ impl SheetApp {
                         }
                     }
                     self.doc.collab.shift_intro.synced_pivots_digest = Some(post_digest);
+                    self.clear_notice_tag("collab_pivot_not_shared");
                 }
                 Err(reason) => {
-                    eprintln!("[pivot_sync] host commit failed: {reason}");
+                    self.set_notice(pivot_not_shared_notice(self.doc_uid, &reason));
                 }
             }
             return;
+        }
+
+        if patch.wire_valid() {
+            self.clear_notice_tag("collab_pivot_not_shared");
+        } else {
+            self.set_notice(pivot_not_shared_notice(self.doc_uid, "透视表的名称或选项超出协作可传输的范围"));
         }
 
         // 2. Disconnected / `room_lost` guest.

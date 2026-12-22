@@ -457,7 +457,8 @@ impl SheetApp {
             && !self.edit_blocked()
         {
             self.capture_pivot_undo_before();
-            let removed = self.wb.pivots[pidx].options.calc_fields.remove(pos).0;
+            let value_fields = self.wb.pivots[pidx].spec.values.len();
+            let removed = self.wb.pivots[pidx].options.remove_calc_field(pos, value_fields).0;
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算字段「{removed}」"), true);
             let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
             dlg.name = if en {
@@ -571,6 +572,14 @@ impl SheetApp {
         dlg.selected_item_idx = dlg
             .selected_item_idx
             .min(field_items.len().saturating_sub(1));
+        // Items that another field has as well are inserted together with their field.
+        let shared_items: std::collections::HashSet<String> = axis_fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != dlg.axis_field_idx)
+            .flat_map(|(_, (_, col, grp))| self.distinct_items_for_col(&model, *col, grp))
+            .map(|it| it.label)
+            .collect();
 
         let existing_items = model.options.calc_items.clone();
         let trimmed_name = dlg.name.trim().to_string();
@@ -713,7 +722,7 @@ impl SheetApp {
                                     }
                                     if resp.double_clicked() {
                                         dlg.selected_item_idx = i;
-                                        append_formula_token(&mut dlg.formula, it_lbl);
+                                        append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it_lbl, &shared_items);
                                         dlg.error_msg = None;
                                     }
                                 }
@@ -725,7 +734,7 @@ impl SheetApp {
                                 .clicked()
                                 && let Some(it) = field_items.get(dlg.selected_item_idx)
                             {
-                                append_formula_token(&mut dlg.formula, it);
+                                append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it, &shared_items);
                                 dlg.error_msg = None;
                             }
                             ui.add_space(6.0);
@@ -810,6 +819,9 @@ impl SheetApp {
                     pick("计算项公式不能为空", "Calculated item formula cannot be empty").into(),
                 );
                 close_now = false;
+            } else if let Some(problem) = self.calc_item_problem(pidx, existing_pos, &cname, &raw_f) {
+                dlg.error_msg = Some(problem);
+                close_now = false;
             } else {
                 self.capture_pivot_undo_before();
                 let list = &mut self.wb.pivots[pidx].options.calc_items;
@@ -844,6 +856,43 @@ impl SheetApp {
         if !close_now && open {
             self.pivot_ui.calc_item_dialog = Some(dlg);
         }
+    }
+
+    /// What keeps the calculated item from showing up, in words for the dialog.
+    fn calc_item_problem(&self, pidx: usize, replaced: Option<usize>, name: &str, formula: &str) -> Option<String> {
+        use sheetcore::pivot_source::CalcItemProblem;
+        let mut model = self.wb.pivots[pidx].clone_for_compute();
+        let entry = (name.to_owned(), formula.to_owned());
+        match replaced {
+            Some(pos) => model.options.calc_items[pos] = entry,
+            None => model.options.calc_items.push(entry),
+        }
+        let source = &self.wb.sheets[self.source_sheet_index_of(&model)?];
+        let problem = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            sheetcore::pivot_source::calculated_item_problem(source, &self.wb.styles, &model, name)
+        })?;
+        Some(match problem {
+            CalcItemProblem::Syntax => pick(
+                "公式有误，请检查括号和运算符",
+                "The formula is incomplete. Check its brackets and operators",
+            ).into(),
+            CalcItemProblem::UnknownItem(item) if is_en() => format!("No row or column field has an item named \"{item}\""),
+            CalcItemProblem::UnknownItem(item) => format!("行、列字段中没有名为「{item}」的项目，请从右侧列表插入"),
+            CalcItemProblem::NameTaken if is_en() => format!("The field already has an item named \"{name}\""),
+            CalcItemProblem::NameTaken => format!("该字段已有名为「{name}」的项目，请换一个名称"),
+            CalcItemProblem::SeveralFields => pick(
+                "一个计算项只能引用同一个字段的项目",
+                "A calculated item can only use items of one field",
+            ).into(),
+            CalcItemProblem::FieldNotUsable => pick(
+                "该字段已分组，或在报表中重复使用，不能插入计算项",
+                "This field is grouped or used more than once, so it cannot have calculated items",
+            ).into(),
+            CalcItemProblem::NeedsSum => pick(
+                "该字段的计算项要求至少有一个值字段，且所有值字段的汇总方式都是「求和」",
+                "Calculated items of this field need at least one value field, and every value summarized by Sum",
+            ).into(),
+        })
     }
 
     pub(crate) fn draw_pivot_solve_order_dialog(&mut self, ctx: &egui::Context) {
@@ -974,12 +1023,26 @@ impl SheetApp {
     }
 }
 
+/// Adds an item to the formula, as `Field[Item]` when the name alone could mean another field.
+fn append_item_token(formula: &mut String, field: &str, item: &str, shared: &std::collections::HashSet<String>) {
+    let plain = |s: &str| !s.contains(['+', '-', '*', '/', '(', ')', '[', ']', '\'']);
+    if shared.contains(item) && plain(field) && plain(item) {
+        append_raw_token(formula, &format!("{field}[{item}]"));
+    } else {
+        append_formula_token(formula, item);
+    }
+}
+
 fn append_formula_token(formula: &mut String, name: &str) {
     let token = if name.contains([' ', '+', '-', '*', '/', '(', ')']) {
         format!("'{name}'")
     } else {
         name.to_string()
     };
+    append_raw_token(formula, &token);
+}
+
+fn append_raw_token(formula: &mut String, token: &str) {
     let trimmed = formula.trim();
     if trimmed.is_empty() || trimmed == "= 0" || trimmed == "=0" || trimmed == "=" {
         *formula = format!("={token}");
@@ -987,7 +1050,7 @@ fn append_formula_token(formula: &mut String, name: &str) {
         if !formula.ends_with(['=', '+', '-', '*', '/', '(', ',', ' ']) {
             formula.push(' ');
         }
-        formula.push_str(&token);
+        formula.push_str(token);
     }
 }
 

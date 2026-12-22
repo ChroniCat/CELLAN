@@ -810,6 +810,10 @@ fn cascading_field_item_counts_match_rows_kept_by_every_other_filter() {
             for item in &items {
                 // 对照：清掉目标字段自己的条件，只留这一项，直接看报表汇总了多少行。
                 let mut only = model.clone();
+                // 同字段的切片器与下拉是同一份选择，改了下拉，切片器随之更新。
+                if group == GroupBy::None {
+                    only.options.slicer_filters.remove(&col);
+                }
                 let others = || items.iter().filter(|it| it.key != item.key).map(|it| it.key.clone());
                 let clear = |ext: &mut AxisFieldExt| {
                     ext.top_n = None;

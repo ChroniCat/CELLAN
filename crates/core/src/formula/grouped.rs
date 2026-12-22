@@ -260,7 +260,7 @@ impl Calc<'_> {
             if composed.eq_ignore_ascii_case(query) || group_label.eq_ignore_ascii_case(query) {
                 return true;
             }
-            match field.group {
+            match field.group.part() {
                 crate::pivot::GroupBy::Year => matches!(query, "年" | "Years") || query.eq_ignore_ascii_case("years"),
                 crate::pivot::GroupBy::Quarter | crate::pivot::GroupBy::QuarterOfYear => {
                     matches!(query, "季度" | "季" | "Quarters") || query.eq_ignore_ascii_case("quarters")

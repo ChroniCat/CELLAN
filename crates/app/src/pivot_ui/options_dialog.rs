@@ -76,12 +76,7 @@ impl SheetApp {
                 .source_sheet_index_of(&p)
                 .unwrap_or_else(|| self.sheet_idx.min(self.wb.sheets.len().saturating_sub(1)));
             if self.pivot_ui.source_range_edit.trim().is_empty() {
-                self.pivot_ui.source_range_edit = p.source_name.clone().unwrap_or_else(|| {
-                    crate::range_label(
-                        (p.spec.source.0, p.spec.source.1),
-                        (p.spec.source.2, p.spec.source.3),
-                    )
-                });
+                self.pivot_ui.source_range_edit = super::pivot_model_source_text(&p);
             }
             self.pivot_ui.options_draft = Some(PivotOptionsDraft {
                 pivot_id: pid,
@@ -588,6 +583,14 @@ impl SheetApp {
                                                 };
                                             }
                                         });
+                                        ui.label(
+                                            egui::RichText::new(pick(
+                                                "此设置随文件保存，供 Excel 使用。CELLAN 的筛选列表始终只列出数据源现有的项目。",
+                                                "Saved with the file for Excel. CELLAN's filter lists always show only the items still in the source.",
+                                            ))
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text_weak),
+                                        );
                                     });
                             }
                             // 5. 可选文字
@@ -710,6 +713,8 @@ impl SheetApp {
             ) {
                 Ok((new_src_si, new_src_rect)) => {
                     let source_name = pivot_source_name(&self.pivot_ui.source_range_edit);
+                    next_model.options.source_whole_columns =
+                        super::is_whole_column_text(&self.pivot_ui.source_range_edit);
                     let source_changed = old_src_si != Some(new_src_si)
                         || old_src_rect != new_src_rect
                         || next_model.source_name != source_name;

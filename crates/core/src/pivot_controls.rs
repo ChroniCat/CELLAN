@@ -1,7 +1,7 @@
 use super::{parse_rels, read_zip_part, rels_path};
 use crate::{
     model::Workbook,
-    pivot::{GroupBy, member_is_selected},
+    pivot::member_is_selected,
     pivot_engine::{PivotSlicerSpec, PivotTableModel, next_pivot_id},
 };
 use anyhow::{Context, Result};
@@ -19,12 +19,8 @@ const X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/mai
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 const DRAW: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
-fn esc(v: &str) -> String {
-    v.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use crate::pivot_parts2::esc;
+
 fn attr<'a>(n: roxmltree::Node<'a, '_>, k: &str) -> &'a str {
     n.attribute(k).unwrap_or("")
 }
@@ -227,38 +223,37 @@ pub(super) fn load<R: Read + Seek>(
                     let Some(src) = wb.sheets.iter().find(|s| s.name == model.source_sheet) else {
                         continue;
                     };
-                    let Some(col) = (model.spec.source.1..=model.spec.source.3).find(|&c| {
-                        src.value(model.spec.source.0, c)
-                            .display()
-                            .eq_ignore_ascii_case(field)
-                    }) else {
+                    let Some(col) = crate::pivot_engine::source_field_names(src, model.spec.source).iter()
+                        .position(|name| name.eq_ignore_ascii_case(&crate::xlsx::decode_xstring(field)))
+                        .map(|i| model.spec.source.1 + i as u32)
+                    else {
                         continue;
                     };
                     let keep = if timeline {
-                        range.as_ref().map(|(lo, hi)| {
-                            let mut items = std::collections::BTreeSet::new();
-                            let has_dates = src.iter_rect_views((model.spec.source.0 + 1, col, model.spec.source.2, col))
-                                .any(|(p, cell)| matches!(cell.value().as_ref(), crate::Value::Number(_))
-                                    && crate::style::is_calendar_format(&wb.styles.get(src.style_of(p.row, col)).format));
-                            for r in model.spec.source.0 + 1..=model.spec.source.2 {
-                                let value = src.value(r, col);
-                                let label = value.display();
-                                let key = crate::pivot_engine::source_member_key(src, &wb.styles, r, col, &GroupBy::None);
-                                if (!has_dates || crate::pivot::member_date(&key).is_some())
-                                    && date(&label, wb.date_system)
-                                    .is_some_and(|d| &d >= lo && &d <= hi)
-                                {
-                                    items.insert(key);
-                                }
-                            }
-                            items.into_iter().collect()
-                        })
+                        range.as_ref().map(|(lo, hi)| crate::pivot_source::timeline_members(
+                            src,
+                            |row| crate::style::is_calendar_format(&wb.styles.get(src.style_of(row, col)).format),
+                            model.spec.source,
+                            col,
+                            (lo, hi),
+                            wb.date_system,
+                        ))
                     } else {
                         selected.clone()
                     };
                     if let Some(keep) = keep
                         && !keep.is_empty()
                     {
+                        // The report repeats the timeline's range as a filter of its own.
+                        let range = timeline_range.as_ref().and_then(|r| crate::pivot_field_filter::date::between(r, wb.date_system));
+                        let options = &mut model.options;
+                        for (field, ext) in model.spec.rows.iter().zip(&mut options.row_ext)
+                            .chain(model.spec.cols.iter().zip(&mut options.col_ext))
+                        {
+                            if timeline && field.col == col && ext.date_filter == range {
+                                ext.date_filter = None;
+                            }
+                        }
                         if let Some(f) = model.spec.filters.iter_mut().find(|f| f.col == col) {
                             f.keep = keep;
                         } else {
@@ -268,7 +263,7 @@ pub(super) fn load<R: Read + Seek>(
                     model.options.slicers.push(PivotSlicerSpec {
                         id: next_pivot_id(),
                         col,
-                        title: obj.attribute("caption").unwrap_or(name).to_owned(),
+                        title: crate::xlsx::decode_xstring(obj.attribute("caption").unwrap_or(name)).into_owned(),
                         pos,
                         width,
                         height,
@@ -619,7 +614,10 @@ pub(crate) fn save(
             pkg.put(WB, wx);
         }
         let name = esc(&name);
-        let field = source.value(model.spec.source.0, s.col).display();
+        // Blank and repeated headers have a generated cache field name.
+        let field = s.col.checked_sub(model.spec.source.1)
+            .and_then(|i| crate::pivot_engine::source_field_names(source, model.spec.source).into_iter().nth(i as usize))
+            .context("切片器字段不存在")?;
         let (ns, year, kind, root, obj, clist, cref, sguid, cguid, slist, sref) = if s.timeline {
             (
                 X15,
@@ -664,7 +662,7 @@ pub(crate) fn save(
         let d = roxmltree::Document::parse(&cache_def)?;
         let f = d
             .descendants()
-            .find(|n| n.has_tag_name("cacheField") && n.attribute("name") == Some(field.as_str()))
+            .find(|n| n.has_tag_name("cacheField") && crate::xlsx::decode_xstring(attr(*n, "name")) == field)
             .context("切片器字段不存在")?;
         let items = f
             .children()
@@ -713,37 +711,42 @@ pub(crate) fn save(
             } else {
                 String::new()
             };
-            let range = items.range();
-            let all_dates = valid_dates.len() == labels.len();
-            let field_items = parsed
-                .iter()
-                .map(|(raw, d)| match d {
-                    Some(v) => format!(r#"<d v="{v}"/>"#),
-                    None if raw.is_empty() => "<m/>".to_string(),
-                    None => format!(r#"<s v="{}"/>"#, esc(raw)),
-                })
-                .collect::<String>();
-            if all_dates {
+            // Date cells are already stored as dates. Dates typed as text or bare numbers are
+            // rewritten, because a timeline only accepts a date field.
+            if !has_dates {
+                let blank = labels.iter().any(String::is_empty);
+                let text = parsed.iter().any(|(raw, d)| d.is_none() && !raw.is_empty());
+                let mut flags = String::new();
+                if !blank && !text { flags.push_str(r#" containsSemiMixedTypes="0""#); }
+                if !text { flags.push_str(r#" containsNonDate="0" containsString="0""#); }
+                flags.push_str(r#" containsDate="1""#);
+                if blank { flags.push_str(r#" containsBlank="1""#); }
+                if text { flags.push_str(r#" containsMixedTypes="1""#); }
+                let field_items = parsed
+                    .iter()
+                    .map(|(raw, d)| match d {
+                        Some(v) => format!(r#"<d v="{v}"/>"#),
+                        None if raw.is_empty() => "<m/>".to_string(),
+                        None => format!(r#"<s v="{}"/>"#, esc(&crate::xlsx::decode_xstring(raw))),
+                    })
+                    .collect::<String>();
                 cache_def.replace_range(
-                    range,
+                    items.range(),
                     &format!(
-                        r#"<sharedItems xmlns="{MAIN}" count="{}" containsSemiMixedTypes="0" containsNonDate="0" containsDate="1" containsString="0" minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
-                        labels.len()
-                    ),
-                );
-            } else {
-                cache_def.replace_range(
-                    range,
-                    &format!(
-                        r#"<sharedItems xmlns="{MAIN}" count="{}" containsSemiMixedTypes="1" containsNonDate="1" containsDate="1" containsString="1" minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
+                        r#"<sharedItems xmlns="{MAIN}" count="{}"{flags} minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
                         labels.len()
                     ),
                 );
             }
             let lvl = s.timeline_level.min(3);
+            let filter_type = if crate::pivot_field_filter::date::timeline_filter(model, s.col, &member_keys, wb.date_system).is_some() {
+                "dateBetween"
+            } else {
+                "unknown"
+            };
             (
                 format!(
-                    r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="unknown">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#
+                    r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="{filter_type}">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#
                 ),
                 format!(r#"level="{lvl}" selectionLevel="{lvl}" scrollPosition="{min}" styleName="{style_name}""#),
             )
@@ -1149,19 +1152,26 @@ pub(crate) fn prune(
 /// Returns `(table_part, canonical_cache_part)` pairs for any tables whose cache was redirected,
 /// and removes any secondary caches that became unreferenced after redirection.
 pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>> {
-    let mut groups: BTreeMap<(&str, &str, (u32, u32, u32, u32)), Vec<&PivotTableModel>> =
-        BTreeMap::new();
+    let mut groups: Vec<(&str, crate::pivot_parts2::CacheShareKey, Vec<&PivotTableModel>)> = Vec::new();
     for p in &wb.pivots {
         if p.needs_rebuild(wb)
             && let Some(key) = p.imported_cache.as_deref()
         {
-            groups
-                .entry((key, &p.source_sheet, p.spec.source))
-                .or_default()
-                .push(p);
+            // A table's field numbers are only valid in a cache with the same field layout.
+            let layout = crate::pivot_parts2::cache_share_key(p, wb);
+            match groups.iter_mut().find(|(k, l, group)| {
+                *k == key && *l == layout && group.iter().all(|other| {
+                    other.options.calc_fields == p.options.calc_fields
+                        && other.options.calc_items == p.options.calc_items
+                        && crate::pivot_parts2::can_share_cache(p, other, wb)
+                })
+            }) {
+                Some((_, _, group)) => group.push(p),
+                None => groups.push((key, layout, vec![p])),
+            }
         }
     }
-    groups.retain(|_, g| g.len() > 1);
+    groups.retain(|(_, _, g)| g.len() > 1);
     if groups.is_empty() {
         return Ok(Vec::new());
     }
@@ -1193,7 +1203,7 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
     }
     let mut remapped: Vec<(String, String)> = Vec::new();
     let mut redirected_caches: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for group in groups.values() {
+    for (_, _, group) in &groups {
         let first = group
             .iter()
             .max_by_key(|m| (m.options.calc_fields.len(), m.options.slicers.len()))

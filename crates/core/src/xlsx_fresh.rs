@@ -190,7 +190,7 @@ pub(super) fn encode_cell_text_xml(text: &crate::model::CellText) -> Cow<'_, str
 }
 
 /// Decode OOXML `ST_Xstring` `_xHHHH_` escapes (matching `xlsx_load::office_text`).
-fn decode_xstring(s: &str) -> Cow<'_, str> {
+pub(crate) fn decode_xstring(s: &str) -> Cow<'_, str> {
     if !s.contains("_x") {
         return Cow::Borrowed(s);
     }

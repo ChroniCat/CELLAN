@@ -93,6 +93,15 @@ fn valid_shift_value(v: &ShiftValue) -> bool {
             .is_none_or(|f| f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
 }
 
+/// Names, captions and items come from cells, which hold far more than a short label.
+const MAX_PIVOT_TEXT_BYTES: usize = MAX_THREAD_ENTRY_TEXT_BYTES;
+
+/// The label of an undo step names its report, whose name may be long.
+fn short_label(mut label: String) -> String {
+    label.truncate(label.floor_char_boundary(MAX_SHORT_TEXT));
+    label
+}
+
 fn valid_group_by(g: &GroupBy) -> bool {
     match g {
         GroupBy::None
@@ -112,6 +121,11 @@ fn valid_group_by(g: &GroupBy) -> bool {
             step_days,
             ..
         } => start.is_finite() && end.is_finite() && *step_days > 0,
+        GroupBy::DateBounds { part, start, end } => {
+            !matches!(part.as_ref(), GroupBy::DateBounds { .. } | GroupBy::Manual(_))
+                && valid_group_by(part)
+                && [start, end].iter().all(|edge| edge.is_none_or(f64::is_finite))
+        }
         GroupBy::Bucket(step) => step.is_finite() && *step > 0.0,
         GroupBy::BoundedBucket {
             start, end, step, ..
@@ -120,7 +134,7 @@ fn valid_group_by(g: &GroupBy) -> bool {
             map.len() <= 10_000
                 && map
                     .iter()
-                    .all(|(k, v)| k.len() <= MAX_SHORT_TEXT && v.len() <= MAX_SHORT_TEXT)
+                    .all(|(k, v)| k.len() <= MAX_PIVOT_TEXT_BYTES && v.len() <= MAX_PIVOT_TEXT_BYTES)
         }
     }
 }
@@ -150,12 +164,12 @@ fn valid_axis_ext(ext: &AxisFieldExt) -> bool {
         && ext
             .custom_caption
             .as_ref()
-            .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+            .is_none_or(|s| s.len() <= MAX_PIVOT_TEXT_BYTES)
         && ext.item_captions.len() <= 100_000
         && ext
             .item_captions
             .iter()
-            .all(|(k, v)| k.len() <= MAX_SHORT_TEXT && v.len() <= MAX_SHORT_TEXT)
+            .all(|(k, v)| k.len() <= MAX_PIVOT_TEXT_BYTES && v.len() <= MAX_PIVOT_TEXT_BYTES)
         && ext.top_n.is_none_or(|t| {
             t.threshold.is_finite()
                 && t.threshold >= 0.0
@@ -178,18 +192,18 @@ fn valid_axis_ext(ext: &AxisFieldExt) -> bool {
 
 fn valid_slicer(s: &PivotSlicerSpec) -> bool {
     s.col < MAX_COLS
-        && s.title.len() <= MAX_SHORT_TEXT
+        && s.title.len() <= MAX_PIVOT_TEXT_BYTES
         && s.pos[0].is_finite()
         && s.pos[1].is_finite()
         && s.width.is_finite()
         && s.height.is_finite()
         && s.width >= 0.0
         && s.height >= 0.0
-        && s.native_name.len() <= MAX_SHORT_TEXT
-        && s.cache_name.len() <= MAX_SHORT_TEXT
+        && s.native_name.len() <= MAX_PIVOT_TEXT_BYTES
+        && s.cache_name.len() <= MAX_PIVOT_TEXT_BYTES
         && s.timeline_range
             .as_ref()
-            .is_none_or(|(a, b)| a.len() <= MAX_SHORT_TEXT && b.len() <= MAX_SHORT_TEXT)
+            .is_none_or(|(a, b)| a.len() <= MAX_PIVOT_TEXT_BYTES && b.len() <= MAX_PIVOT_TEXT_BYTES)
 }
 
 /// Wire-portable, process-identity-free representation of [`PivotTableModel`].
@@ -450,23 +464,23 @@ impl PortablePivotModel {
     pub fn valid(&self, sheet_count: usize) -> bool {
         let max_sheet = sheet_count.min(MAX_SHEET_INDEX);
         self.target_sheet < max_sheet
-            && self.name.len() <= MAX_SHORT_TEXT
-            && self.source_sheet.len() <= MAX_SHORT_TEXT
+            && self.name.len() <= MAX_PIVOT_TEXT_BYTES
+            && self.source_sheet.len() <= MAX_PIVOT_TEXT_BYTES
             && valid_point(self.anchor.0, self.anchor.1)
             && valid_rect(&self.rect)
             && valid_rect(&self.spec.source)
             && self
                 .imported_part
                 .as_ref()
-                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+                .is_none_or(|p| p.len() <= MAX_PIVOT_TEXT_BYTES)
             && self
                 .imported_cache
                 .as_ref()
-                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+                .is_none_or(|p| p.len() <= MAX_PIVOT_TEXT_BYTES)
             && self
                 .source_name
                 .as_ref()
-                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+                .is_none_or(|p| p.len() <= MAX_PIVOT_TEXT_BYTES)
             && self.last_meta_rect.as_ref().is_none_or(valid_rect)
             && self.date_reference_day.is_none_or(f64::is_finite)
             && self
@@ -493,10 +507,10 @@ impl PortablePivotModel {
                 .all(|f| f.col < MAX_COLS && valid_group_by(&f.group))
             && self.spec.values.iter().all(|v| {
                 v.col < MAX_COLS
-                    && v.label.as_ref().is_none_or(|l| l.len() <= MAX_SHORT_TEXT)
+                    && v.label.as_ref().is_none_or(|l| l.len() <= MAX_PIVOT_TEXT_BYTES)
                     && v.base
                         .as_ref()
-                        .is_none_or(|(c, item)| *c < MAX_COLS && item.len() <= MAX_SHORT_TEXT)
+                        .is_none_or(|(c, item)| *c < MAX_COLS && item.len() <= MAX_PIVOT_TEXT_BYTES)
             })
             && self.spec.filters.iter().all(|f| {
                 f.col < MAX_COLS
@@ -505,24 +519,24 @@ impl PortablePivotModel {
                         .iter()
                         .all(|item| item.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             })
-            && self.options.data_caption.len() <= MAX_SHORT_TEXT
+            && self.options.data_caption.len() <= MAX_PIVOT_TEXT_BYTES
             && self
                 .options
                 .grand_total_caption
                 .as_ref()
-                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
-            && self.options.empty_cell_text.len() <= MAX_SHORT_TEXT
+                .is_none_or(|s| s.len() <= MAX_PIVOT_TEXT_BYTES)
+            && self.options.empty_cell_text.len() <= MAX_PIVOT_TEXT_BYTES
             && self
                 .options
                 .error_cell_text
                 .as_ref()
-                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+                .is_none_or(|s| s.len() <= MAX_PIVOT_TEXT_BYTES)
             && self
                 .options
                 .style_name
                 .as_ref()
-                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
-            && self.options.alt_title.len() <= MAX_SHORT_TEXT
+                .is_none_or(|s| s.len() <= MAX_PIVOT_TEXT_BYTES)
+            && self.options.alt_title.len() <= MAX_PIVOT_TEXT_BYTES
             && self.options.alt_desc.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.options.page_multiple.len() <= MAX_PIVOT_FIELDS_PER_AXIS
             && self.options.page_multiple.iter().all(|&c| c < MAX_COLS)
@@ -534,7 +548,7 @@ impl PortablePivotModel {
             && self.options.val_ext.iter().all(|v| {
                 v.num_format
                     .as_ref()
-                    .is_none_or(|f| f.len() <= MAX_SHORT_TEXT)
+                    .is_none_or(|f| f.len() <= MAX_PIVOT_TEXT_BYTES)
             })
             && self.options.collapsed_rows.len() <= 100_000
             && self.options.collapsed_cols.len() <= 100_000
@@ -552,19 +566,19 @@ impl PortablePivotModel {
                 .options
                 .calc_fields
                 .iter()
-                .all(|(n, f)| n.len() <= MAX_SHORT_TEXT && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+                .all(|(n, f)| n.len() <= MAX_PIVOT_TEXT_BYTES && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             && self.options.calc_items.len() <= 1_024
             && self
                 .options
                 .calc_items
                 .iter()
-                .all(|(n, f)| n.len() <= MAX_SHORT_TEXT && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+                .all(|(n, f)| n.len() <= MAX_PIVOT_TEXT_BYTES && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             && self.options.solve_order.len() <= 1_024
             && self
                 .options
                 .solve_order
                 .iter()
-                .all(|(n, _)| n.len() <= MAX_SHORT_TEXT)
+                .all(|(n, _)| n.len() <= MAX_PIVOT_TEXT_BYTES)
             && self.options.slicers.len() <= MAX_PIVOT_SLICERS_PER_PIVOT
             && self.options.slicers.iter().all(valid_slicer)
             && self.slicer_display_sheets.len() <= self.options.slicers.len()
@@ -572,7 +586,7 @@ impl PortablePivotModel {
                 .slicer_display_sheets
                 .iter()
                 .flatten()
-                .all(|n| n.len() <= MAX_SHORT_TEXT)
+                .all(|n| n.len() <= MAX_PIVOT_TEXT_BYTES)
             && self.options.slicer_filters.len() <= MAX_PIVOT_FIELDS_PER_AXIS
             && self.options.slicer_filters.iter().all(|(&c, items)| {
                 c < MAX_COLS
@@ -824,7 +838,7 @@ impl PortableChartSeries {
         let opt_ok = |v: &[Option<f64>]| {
             v.len() <= 100_000 && v.iter().all(|o| o.is_none_or(f64::is_finite))
         };
-        self.name.len() <= MAX_SHORT_TEXT
+        self.name.len() <= MAX_PIVOT_TEXT_BYTES
             && self.name_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.cat_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.val_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
@@ -1463,7 +1477,7 @@ impl PivotSyncPatch {
             .map(|p| PortablePivotModel::from_model(p, wb_after))
             .collect();
         Some(Self {
-            label: label.into(),
+            label: short_label(label.into()),
             removed_sheets: Vec::new(),
             removed_sheet_digests: Vec::new(),
             refresh_after_replay: false,
@@ -1676,7 +1690,7 @@ impl PivotSyncPatch {
                 .unwrap_or_default()
         }).collect();
         let mut patch = Self {
-            label: label.into(),
+            label: short_label(label.into()),
             removed_sheets,
             removed_sheet_digests,
             refresh_after_replay: false,

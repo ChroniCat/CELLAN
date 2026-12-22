@@ -1,5 +1,5 @@
-use crate::model::{CellText, DateSystem, Value};
-use crate::pivot::{GroupBy, member_matches, typed_member_key};
+use crate::model::{DateSystem, Value};
+use crate::pivot::{GroupBy, fold_case, member_matches, typed_member_key};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -28,7 +28,7 @@ enum CacheKey {
     Missing,
     Number(u64),
     Date(u64),
-    Text(CellText),
+    Text(String),
     Bool(bool),
     Error(crate::formula::ErrKind),
 }
@@ -45,7 +45,7 @@ impl CacheKey {
                     Self::Number(bits)
                 }
             }
-            Value::Text(s) => Self::Text(s.clone()),
+            Value::Text(s) => Self::Text(fold_case(s).into_owned()),
             Value::Bool(b) => Self::Bool(*b),
             Value::Error(e) => Self::Error(*e),
         }
@@ -60,27 +60,36 @@ pub(crate) struct CacheItems {
     is_date: Vec<bool>,
     by_value: HashMap<CacheKey, usize>,
     by_key: HashMap<String, usize>,
+    /// Calculated items follow the source items from this index on.
+    calculated_from: Option<usize>,
 }
 
 impl CacheItems {
-    pub fn insert(&mut self, value: &Value, is_date: bool) {
+    /// Returns the item index; text that differs only in letter case shares one item, as in Excel.
+    pub fn insert(&mut self, value: &Value, is_date: bool) -> usize {
         let index = self.values.len();
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.by_value.entry(CacheKey::from_value(value, is_date))
-        {
-            entry.insert(index);
-            let key = typed_member_key(value, &GroupBy::None, is_date);
-            self.by_key.entry(key.clone()).or_insert(index);
-            self.member_keys.push(key);
-            self.is_date.push(is_date);
-            self.values.push(value.clone());
+        match self.by_value.entry(CacheKey::from_value(value, is_date)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+                let key = typed_member_key(value, &GroupBy::None, is_date);
+                self.by_key.entry(fold_case(&key).into_owned()).or_insert(index);
+                self.member_keys.push(key);
+                self.is_date.push(is_date);
+                self.values.push(value.clone());
+                index
+            }
         }
     }
 
-    pub fn index(&self, value: &Value, is_date: bool) -> Option<usize> {
-        self.by_value
-            .get(&CacheKey::from_value(value, is_date))
-            .copied()
+    pub fn insert_calculated(&mut self, name: &str) -> usize {
+        let index = self.insert(&Value::text(name), false);
+        self.calculated_from.get_or_insert(index);
+        index
+    }
+
+    pub fn is_calculated(&self, index: usize) -> bool {
+        self.calculated_from.is_some_and(|first| index >= first)
     }
 
     pub fn uses_date_format(&self) -> bool {
@@ -93,7 +102,7 @@ impl CacheItems {
     }
 
     pub fn member_index(&self, saved: &str) -> Option<usize> {
-        self.by_key.get(saved).copied().or_else(|| {
+        self.by_key.get(fold_case(saved).as_ref()).copied().or_else(|| {
             self.member_keys
                 .iter()
                 .position(|actual| member_matches(actual, saved))
@@ -101,78 +110,14 @@ impl CacheItems {
     }
 
     pub fn append_xml(&self, out: &mut String, sys: DateSystem, grouped_dates: bool) {
-        let mut has_blank = false;
-        let mut has_text = false;
-        let mut has_bool = false;
-        let mut has_error = false;
-        let mut integers = true;
-        let mut min = f64::INFINITY;
-        let mut max = f64::NEG_INFINITY;
-        let mut date_min = f64::INFINITY;
-        let mut date_max = f64::NEG_INFINITY;
+        let mut kinds = Kinds::default();
         for (value, &is_date) in self.values.iter().zip(&self.is_date) {
-            match value {
-                Value::Empty => has_blank = true,
-                Value::Text(_) => has_text = true,
-                Value::Bool(_) => has_bool = true,
-                Value::Error(_) => has_error = true,
-                Value::Number(n) if is_date || grouped_dates => {
-                    date_min = date_min.min(*n);
-                    date_max = date_max.max(*n);
-                }
-                Value::Number(n) => {
-                    integers &= n.fract() == 0.0;
-                    min = min.min(*n);
-                    max = max.max(*n);
-                }
-            }
+            kinds.add(value, is_date || grouped_dates);
         }
-
         out.push_str("<sharedItems");
-        let has_numbers = min <= max;
-        if date_min <= date_max {
-            out.push_str(r#" containsDate="1""#);
-            if !has_text && !has_bool && !has_error {
-                out.push_str(r#" containsString="0""#);
-                if !has_blank {
-                    out.push_str(r#" containsSemiMixedTypes="0""#);
-                }
-            }
-            if has_numbers || has_text || has_bool || has_error {
-                out.push_str(r#" containsMixedTypes="1""#);
-            } else if let (Some(lo), Some(hi)) =
-                (cache_date_iso(sys, date_min), cache_date_iso(sys, date_max))
-            {
-                let _ = write!(out, r#" containsNonDate="0" minDate="{lo}" maxDate="{hi}""#);
-            }
-        } else {
-            let non_numeric = has_text || has_bool || has_error;
-            if has_numbers && !non_numeric {
-                let _ = write!(
-                    out,
-                    r#" containsSemiMixedTypes="0" containsString="0" minValue="{min}" maxValue="{max}""#
-                );
-            } else if [has_numbers, has_text, has_bool, has_error]
-                .iter()
-                .filter(|&&v| v)
-                .count()
-                > 1
-            {
-                out.push_str(r#" containsMixedTypes="1""#);
-            }
-            if has_numbers {
-                let _ = write!(
-                    out,
-                    r#" containsNumber="1" containsInteger="{}""#,
-                    u8::from(integers)
-                );
-            }
-        }
-        if has_blank {
-            out.push_str(r#" containsBlank="1""#);
-        }
+        kinds.append_attributes(out, sys);
         let _ = write!(out, r#" count="{}">"#, self.values.len());
-        for (value, &is_date) in self.values.iter().zip(&self.is_date) {
+        for (index, (value, &is_date)) in self.values.iter().zip(&self.is_date).enumerate() {
             match value {
                 Value::Number(n) => {
                     if (is_date || grouped_dates)
@@ -180,13 +125,15 @@ impl CacheItems {
                     {
                         let _ = write!(out, r#"<d v="{date}"/>"#);
                     } else {
-                        let _ = write!(out, r#"<n v="{n}"/>"#);
+                        out.push_str("<n v=\"");
+                        super::push_number(out, *n);
+                        out.push_str("\"/>");
                     }
                 }
                 Value::Text(s) => {
                     out.push_str("<s v=\"");
                     super::push_esc(out, s);
-                    out.push_str("\"/>");
+                    out.push_str(if self.is_calculated(index) { "\" f=\"1\"/>" } else { "\"/>" });
                 }
                 Value::Empty => out.push_str("<m/>"),
                 Value::Bool(b) => {
@@ -201,9 +148,95 @@ impl CacheItems {
     }
 }
 
+/// Content flags of `<sharedItems>`. Excel rejects the whole workbook when they contradict the
+/// items: booleans and errors count as strings, and any blank or string rules out
+/// `containsSemiMixedTypes="0"`.
+#[derive(Default)]
+struct Kinds {
+    blank: bool,
+    string: bool,
+    long_text: bool,
+    fraction: bool,
+    numbers: Option<(f64, f64)>,
+    dates: Option<(f64, f64)>,
+}
+
+impl Kinds {
+    fn add(&mut self, value: &Value, is_date: bool) {
+        let widen = |range: &mut Option<(f64, f64)>, n: f64| {
+            *range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+        };
+        match value {
+            Value::Empty => self.blank = true,
+            Value::Text(text) => {
+                self.string = true;
+                self.long_text |= text.len() > 255 && text.encode_utf16().count() > 255;
+            }
+            Value::Bool(_) | Value::Error(_) => self.string = true,
+            Value::Number(n) if is_date => widen(&mut self.dates, *n),
+            Value::Number(n) => {
+                self.fraction |= n.fract() != 0.0;
+                widen(&mut self.numbers, *n);
+            }
+        }
+    }
+
+    fn append_attributes(&self, out: &mut String, sys: DateSystem) {
+        let (numbers, dates) = (self.numbers.is_some(), self.dates.is_some());
+        if !self.string && !self.blank && (numbers || dates) {
+            out.push_str(r#" containsSemiMixedTypes="0""#);
+        }
+        if !self.string && !numbers && (dates || self.blank) {
+            out.push_str(r#" containsNonDate="0""#);
+        }
+        if dates {
+            out.push_str(r#" containsDate="1""#);
+        }
+        if !self.string && (numbers || dates || self.blank) {
+            out.push_str(r#" containsString="0""#);
+        }
+        if self.blank {
+            out.push_str(r#" containsBlank="1""#);
+        }
+        if [self.string, numbers, dates].iter().filter(|&&kind| kind).count() > 1 {
+            out.push_str(r#" containsMixedTypes="1""#);
+        }
+        if let Some((lo, hi)) = self.dates {
+            if !numbers
+                && let (Some(lo), Some(hi)) = (cache_date_iso(sys, lo), cache_date_iso(sys, hi))
+            {
+                let _ = write!(out, r#" minDate="{lo}" maxDate="{hi}""#);
+            }
+        } else if let Some((lo, hi)) = self.numbers {
+            out.push_str(r#" containsNumber="1""#);
+            if !self.fraction {
+                out.push_str(r#" containsInteger="1""#);
+            }
+            out.push_str(r#" minValue=""#);
+            super::push_number(out, lo);
+            out.push_str(r#"" maxValue=""#);
+            super::push_number(out, hi);
+            out.push('"');
+        }
+        if self.long_text {
+            out.push_str(r#" longText="1""#);
+        }
+    }
+}
+
+/// A column used only for values keeps its numbers in the records.
+pub(crate) fn append_numeric_xml(
+    out: &mut String, bounds: Option<(f64, f64)>, has_blank: bool, sys: DateSystem,
+) {
+    let kinds = Kinds { blank: has_blank, numbers: bounds, fraction: true, ..Kinds::default() };
+    out.push_str("<sharedItems");
+    kinds.append_attributes(out, sys);
+    out.push_str("/>");
+}
+
 pub(crate) fn parse_cache_value(tag: &str, raw: &str, sys: DateSystem) -> Option<Value> {
     Some(match tag {
-        "s" => Value::text(raw),
+        "s" => Value::text(crate::xlsx::decode_xstring(raw).as_ref()),
         "n" => raw
             .parse()
             .ok()

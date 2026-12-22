@@ -20,7 +20,17 @@ fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == name)
-        .map(|a| crate::model::xml_unescape(&a.value))
+        .map(|a| crate::xlsx::decode_xstring(&crate::model::xml_unescape(&a.value)).into_owned())
+}
+
+/// Cached values are decoded together with their type.
+fn raw_attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
+    e.attributes().flatten().find(|a| a.key.as_ref() == name).map(|a| crate::model::xml_unescape(&a.value))
+}
+
+/// Attribute text with Excel's `_x000a_` escapes resolved.
+fn text_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.attribute(name).map(|text| crate::xlsx::decode_xstring(text).into_owned())
 }
 
 fn rel_id_attr(e: &BytesStart<'_>) -> Option<String> {
@@ -119,6 +129,14 @@ pub fn parse_a1_range(raw: &str) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
+/// Columns written without rows, such as `A:E`.
+fn parse_whole_columns(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    let clean = raw.trim().replace('$', "");
+    let (a, b) = clean.split_once(':')?;
+    let ((_, c1), (_, c2)) = (parse_cell_a1(&format!("{a}1"))?, parse_cell_a1(&format!("{b}1"))?);
+    Some((0, c1.min(c2), crate::sync::MAX_ROWS - 1, c1.max(c2)))
+}
+
 /// Resolve a structured table or a defined name referring to a single worksheet range.
 pub fn named_pivot_source(
     wb: &Workbook,
@@ -152,6 +170,7 @@ pub fn named_pivot_source(
 struct ParsedCache {
     source_sheet: String,
     source_name: Option<String>,
+    whole_columns: bool,
     refresh_on_load: bool,
     save_data: bool,
     missing_items_limit: Option<u32>,
@@ -159,6 +178,8 @@ struct ParsedCache {
     /// 每个缓存字段的 (名称, sharedItems 字符串表, 可选公式)
     fields: Vec<(String, Vec<String>, Option<String>)>,
     groups: HashMap<usize, crate::pivot_groups::ParsedLevel>,
+    /// Native calculated items: field, item name and formula in calculation order.
+    calc_items: Vec<(usize, String, String)>,
 }
 
 fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
@@ -171,13 +192,31 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
     let mut refresh_on_load = false;
     let mut save_data = true;
     let mut missing_items_limit: Option<u32> = None;
+    let mut calc_items: Vec<(usize, String, String)> = Vec::new();
+    let mut calc_formula: Option<String> = None;
+    let mut calc_field: Option<usize> = None;
 
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if calc_formula.is_some() && e.local_name().as_ref() == "reference" => {
+                calc_field = attr(&e, "field").and_then(|f| f.parse().ok());
+            }
+            Ok(Event::Start(e) | Event::Empty(e)) if calc_field.is_some() && e.local_name().as_ref() == "x" => {
+                let index = attr(&e, "v").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                if let (Some(formula), Some(field)) = (calc_formula.take(), calc_field.take())
+                    && let Some(key) = fields.get(field).and_then(|f| f.1.get(index))
+                {
+                    calc_items.push((field, crate::pivot::member_caption(key).into_owned(), formula));
+                }
+            }
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "calculatedItem" => {
+                calc_formula = attr(&e, "formula");
+                calc_field = None;
+            }
             Ok(Event::Start(e) | Event::Empty(e)) if in_shared && matches!(e.local_name().as_ref(), "s" | "n" | "d" | "b" | "e" | "m") => {
                 if let Some((_, items, _)) = fields.last_mut()
                     && let Some(key) = crate::pivot_parts2::cache_items::parse_member(
-                        e.local_name().as_ref(), &attr(&e, "v").unwrap_or_default(), wb.date_system)
+                        e.local_name().as_ref(), &raw_attr(&e, "v").unwrap_or_default(), wb.date_system)
                 {
                     items.push(key);
                 }
@@ -200,7 +239,7 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
                         source_sheet = s;
                     }
                     if let Some(rf) = attr(&e, "ref") {
-                        source_rect = parse_a1_range(&rf);
+                        source_rect = parse_a1_range(&rf).or_else(|| parse_whole_columns(&rf));
                     }
                 }
                 "cacheField" => {
@@ -226,7 +265,7 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
                         source_sheet = s;
                     }
                     if let Some(rf) = attr(&e, "ref") {
-                        source_rect = parse_a1_range(&rf);
+                        source_rect = parse_a1_range(&rf).or_else(|| parse_whole_columns(&rf));
                     }
                 }
                 "cacheField" => {
@@ -253,9 +292,16 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
         source_sheet = wb.sheets[si].name.clone();
         source_rect = Some(rect);
     }
-    let rect = source_rect?;
+    let mut rect = source_rect?;
     if source_sheet.is_empty() {
         return None;
+    }
+    let whole_columns = rect.2 >= crate::sync::MAX_ROWS - 1;
+    if whole_columns {
+        rect = match wb.sheets.iter().find(|s| s.name == source_sheet) {
+            Some(source) => crate::pivot_source::whole_column_source(source, rect, &[]),
+            None => rect,
+        };
     }
     // Older CELLAN caches stored worksheet dates as numeric shared items. Preserve a
     // historical selection of either representation if that serial was saved without a type.
@@ -330,8 +376,10 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
         save_data,
         missing_items_limit,
         source_rect: rect,
+        whole_columns,
         fields,
         groups: crate::formula::with_date_system(wb.date_system, || crate::pivot_groups::parse_levels(xml, wb.date_system)),
+        calc_items,
     })
 }
 
@@ -856,11 +904,12 @@ fn parse_pivot_table_xml(
         .descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "calcItem")))
         .filter_map(|n| {
-            let name = n.attribute("name")?.trim();
-            let expr = n.attribute("expr")?.trim();
+            let (name, expr) = (text_attr(n, "name")?, text_attr(n, "expr")?);
+            let (name, expr) = (name.trim(), expr.trim());
             (!name.is_empty() && !expr.is_empty()).then(|| (name.to_owned(), expr.to_owned()))
         })
         .collect();
+    let private_calc_items = calc_items;
     let refresh_policy = document.descendants().find(|n| {
         n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "refreshPolicy"))
     });
@@ -874,7 +923,7 @@ fn parse_pivot_table_xml(
                 continue;
             };
             let agg = Agg::from_ooxml_subtotal(n.attribute("subtotal"));
-            let label = n.attribute("name").map(str::to_owned);
+            let label = text_attr(n, "name");
             let show_as = ShowAs::from_ooxml(
                 n.descendants()
                     .find_map(|child| child.attribute("pivotShowAs"))
@@ -951,7 +1000,7 @@ fn parse_pivot_table_xml(
             let keys: Vec<String> = mo
                 .children()
                 .filter(|c| c.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "item")))
-                .filter_map(|c| c.attribute("key").map(str::to_owned))
+                .filter_map(|c| text_attr(c, "key"))
                 .collect();
             if !keys.is_empty() {
                 cellan_manual_orders.insert(fld, keys);
@@ -965,22 +1014,22 @@ fn parse_pivot_table_xml(
     {
         if let (Some(fld), Some(key), Some(cap)) = (
             ic.attribute("fld").and_then(|s| s.parse::<usize>().ok()),
-            ic.attribute("key"),
-            ic.attribute("caption"),
+            text_attr(ic, "key"),
+            text_attr(ic, "caption"),
         ) && !cap.is_empty()
         {
             cellan_item_captions
                 .entry(fld)
                 .or_default()
-                .push((key.to_owned(), cap.to_owned()));
+                .push((key, cap));
         }
     }
     for (&idx, ext) in row_axis_ids.iter().zip(&mut row_ext).chain(col_axis_ids.iter().zip(&mut col_ext)) {
         let Some(pf) = native_fields.get(idx) else { continue };
-        if let Some(cap) = pf.attribute("name").filter(|s| !s.is_empty()) {
-            let orig_name = cache.fields.get(idx).map(|(n, _, _)| n.as_str());
-            if orig_name != Some(cap) {
-                ext.custom_caption = Some(cap.to_owned());
+        if let Some(cap) = text_attr(*pf, "name").filter(|s| !s.is_empty()) {
+            let orig_name = cache.fields.get(idx).map(|(n, _, _)| n);
+            if orig_name != Some(&cap) {
+                ext.custom_caption = Some(cap);
             }
         }
         let mut raw_item_keys: Vec<String> = Vec::new();
@@ -997,10 +1046,10 @@ fn parse_pivot_table_xml(
             if let Some(ref k) = resolved_key {
                 raw_item_keys.push(k.clone());
                 if axis_group(idx).is_none()
-                    && let Some(n_cap) = item.attribute("n").filter(|s| !s.is_empty())
+                    && let Some(n_cap) = text_attr(item, "n").filter(|s| !s.is_empty())
                     && crate::pivot::member_caption(k) != n_cap
                 {
-                    ext.item_captions.insert(k.clone(), n_cap.to_owned());
+                    ext.item_captions.insert(k.clone(), n_cap);
                 }
             }
             if matches!(item.attribute("sd"), Some("0" | "false")) {
@@ -1016,7 +1065,8 @@ fn parse_pivot_table_xml(
                 ext.item_captions.insert(k.clone(), cap.clone());
             }
         }
-        ext.show_all_items = matches!(pf.attribute("showAll"), Some("1" | "true"));
+        // The attribute defaults to true, and Excel leaves it out when the option is on.
+        ext.show_all_items = !matches!(pf.attribute("showAll"), Some("0" | "false"));
         let mut custom_subs = Vec::new();
         for &(attr_name, agg) in &[
             ("sumSubtotal", Agg::Sum),
@@ -1103,9 +1153,71 @@ fn parse_pivot_table_xml(
                 value_idx: filter.attribute("iMeasureFld").and_then(|v| v.parse().ok()).unwrap_or(0),
         });
     }
-    let mut filters = Vec::new();
+    // CELLAN keeps the text the user typed; other files only have the native definition.
+    let calc_items = if private_calc_items.is_empty() {
+        cache.calc_items.iter()
+            .filter(|(field, _, _)| row_axis_ids.contains(field) || col_axis_ids.contains(field))
+            .map(|(_, name, formula)| (name.clone(), formula.clone()))
+            .collect()
+    } else {
+        private_calc_items
+    };
+    let mut filters: Vec<FilterField> = Vec::new();
     let mut page_multiple = std::collections::HashSet::new();
+    let mut page_groups: std::collections::BTreeMap<u32, (crate::pivot::GroupBy, Vec<String>)> = document.descendants()
+        .find(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "pageGroups")))
+        .and_then(|n| serde_json::from_str::<Vec<(u32, (crate::pivot::GroupBy, Vec<String>))>>(n.text()?).ok())
+        .into_iter().flatten()
+        .map(|(field, rule)| (c1 + field, rule))
+        .collect();
     for (fi, item_opt) in page_fields {
+        // A filter on the year, quarter or month of a date selects the dates in those periods.
+        if fi >= n_src_cols
+            && let Some(group) = axis_group(fi)
+            && group.base < n_src_cols
+        {
+            let pf = pivot_fields.get(fi);
+            let labels: Vec<String> = match item_opt {
+                Some(item) => {
+                    let index = pf.and_then(|pf| pf.item_indices.get(item)).copied().flatten().unwrap_or(item);
+                    group.keys.get(index).cloned().unwrap_or_default()
+                }
+                None => match pf.filter(|pf| !pf.hidden_indices.is_empty()) {
+                    Some(pf) => group.keys.iter().enumerate().filter(|(i, _)| !pf.hidden_indices.contains(i))
+                        .flat_map(|(_, keys)| keys.iter().cloned()).collect(),
+                    None => Vec::new(),
+                },
+            };
+            let col = c1 + group.base as u32;
+            let mut keep: Vec<String> = Vec::new();
+            if !labels.is_empty()
+                && let Some((_, members, _)) = cache.fields.get(group.base)
+            {
+                keep = crate::formula::with_date_system(wb.date_system, || members.iter().filter(|key| {
+                    let value = crate::pivot::member_number(key).map_or_else(
+                        || crate::Value::text(crate::pivot::member_caption(key).as_ref()), crate::Value::Number);
+                    labels.contains(&crate::pivot::member_key(&value, &group.mode))
+                }).cloned().collect());
+            }
+            if !keep.is_empty() {
+                page_groups.insert(col, (group.mode.clone(), labels));
+                page_multiple.insert(col);
+            }
+            match filters.iter_mut().find(|f| f.col == col) {
+                // Two levels of one date: both have to match.
+                Some(filter) if !keep.is_empty() => {
+                    if filter.keep.is_empty() {
+                        filter.keep = keep;
+                    } else {
+                        filter.keep.retain(|key| keep.contains(key));
+                        page_groups.remove(&col);
+                    }
+                }
+                Some(_) => {}
+                None => filters.push(FilterField { col, keep }),
+            }
+            continue;
+        }
         if fi < n_src_cols {
             if pivot_fields.get(fi).is_some_and(|pf| pf.page_multiple) { page_multiple.insert(c1 + fi as u32); }
             let mut keep = Vec::new();
@@ -1412,11 +1524,20 @@ fn parse_pivot_table_xml(
     let subtotal_hidden_items = matches!(root_el.attribute("subtotalHiddenItems"), Some("1" | "true"));
     let use_custom_lists = !matches!(root_el.attribute("customListSort"), Some("0" | "false"));
     let classic_layout = matches!(root_el.attribute("gridDropZones"), Some("1" | "true"));
-    let show_empty_rows = matches!(root_el.attribute("showEmptyRow"), Some("1" | "true"));
-    let show_empty_cols = matches!(root_el.attribute("showEmptyCol"), Some("1" | "true"));
+    // Excel honors the report option only for OLAP sources. Elsewhere the fields decide, so the
+    // option stands for "every field on the axis" and the fields go back to their own setting.
+    let axis_option = |name: &str, exts: &mut [AxisFieldExt]| {
+        let on = matches!(root_el.attribute(name), Some("1" | "true")) && exts.iter().all(|ext| ext.show_all_items);
+        if on {
+            exts.iter_mut().for_each(|ext| ext.show_all_items = false);
+        }
+        on
+    };
+    let show_empty_rows = axis_option("showEmptyRow", &mut row_ext);
+    let show_empty_cols = axis_option("showEmptyCol", &mut col_ext);
     let field_list_sort_az = matches!(root_el.attribute("fieldListSortAscending"), Some("1" | "true"));
     let print_drill = matches!(root_el.attribute("printDrill"), Some("1" | "true"));
-    let item_print_titles = !matches!(root_el.attribute("itemPrintTitles"), Some("0" | "false"));
+    let item_print_titles = matches!(root_el.attribute("itemPrintTitles"), Some("1" | "true"));
     let field_print_titles = matches!(root_el.attribute("fieldPrintTitles"), Some("1" | "true"));
     let enable_drill = !matches!(root_el.attribute("enableDrill"), Some("0" | "false"));
     let (alt_title, alt_desc) = document
@@ -1427,14 +1548,8 @@ fn parse_pivot_table_xml(
         })
         .map(|n| {
             (
-                n.attribute("title")
-                    .or_else(|| n.attribute("altTextSummary"))
-                    .unwrap_or("")
-                    .to_owned(),
-                n.attribute("desc")
-                    .or_else(|| n.attribute("altText"))
-                    .unwrap_or("")
-                    .to_owned(),
+                text_attr(n, "title").or_else(|| text_attr(n, "altTextSummary")).unwrap_or_default(),
+                text_attr(n, "desc").or_else(|| text_attr(n, "altText")).unwrap_or_default(),
             )
         })
         .unwrap_or_default();
@@ -1442,7 +1557,8 @@ fn parse_pivot_table_xml(
         .descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "entry")))
         .filter_map(|n| {
-            let nm = n.attribute("name")?.trim();
+            let nm = text_attr(n, "name")?;
+            let nm = nm.trim();
             let ord = n.attribute("order")?.parse::<i32>().ok()?;
             (!nm.is_empty()).then(|| (nm.to_owned(), ord))
         })
@@ -1456,7 +1572,7 @@ fn parse_pivot_table_xml(
             let keys: Vec<String> = sf
                 .children()
                 .filter(|c| c.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "k")))
-                .filter_map(|c| c.attribute("v").map(str::to_owned))
+                .filter_map(|c| text_attr(c, "v"))
                 .collect();
             if !keys.is_empty() {
                 slicer_filters.insert(c1 + fld, keys);
@@ -1503,6 +1619,8 @@ fn parse_pivot_table_xml(
         alt_title,
         alt_desc,
         solve_order,
+        page_groups,
+        source_fields: cache.fields.iter().take(n_src_cols).map(|(name, _, _)| name.clone()).collect(),
         slicer_filters,
         cell_style_overrides,
         merge_labels: matches!(root_el.attribute("mergeItem"), Some("1" | "true")),
@@ -1522,7 +1640,7 @@ fn parse_pivot_table_xml(
         },
         empty_cell_text: if matches!(document.root_element().attribute("showMissing"), Some("0" | "false")) { String::new() } else { empty_caption },
         error_cell_text: matches!(document.root_element().attribute("showError"), Some("1" | "true"))
-            .then(|| document.root_element().attribute("errorCaption").unwrap_or("").to_owned()),
+            .then(|| text_attr(document.root_element(), "errorCaption").unwrap_or_default()),
         autofit_cols: !matches!(document.root_element().attribute("useAutoFormatting"), Some("0" | "false")),
         style_theme,
         style_name,
@@ -1538,6 +1656,7 @@ fn parse_pivot_table_xml(
         calc_items,
         refresh_on_load: cache.refresh_on_load,
         auto_refresh: refresh_policy.is_some_and(|n| n.attribute("onSourceEdit") == Some("1")),
+        source_whole_columns: cache.whole_columns,
         auto_expand_source: refresh_policy.is_some_and(|n| n.attribute("expandRange") == Some("1")),
         ..PivotTableOptions::default()
     };

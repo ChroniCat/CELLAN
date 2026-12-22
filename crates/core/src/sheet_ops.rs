@@ -262,6 +262,25 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
     })
 }
 
+/// Puts the pivot tables of a removed sheet back at their original positions.
+pub(crate) fn restore_sheet_pivots(wb: &mut Workbook, idx: usize, deleted: &DeletedSheetPivots) {
+    for (orig_pos, p) in &deleted.pivots {
+        let mut p = p.clone();
+        p.target_sheet = idx;
+        if let Some(part) = &p.imported_part {
+            if let Some(pos) = wb.pivots_removed_parts.iter().position(|r| r == part) {
+                wb.pivots_removed_parts.remove(pos);
+            } else {
+                // If an intermediate save already stripped the imported part from disk,
+                // mark the restored pivot modified so the next save regenerates its XML.
+                p.modified = true;
+            }
+        }
+        let pos = (*orig_pos).min(wb.pivots.len());
+        wb.pivots.insert(pos, p);
+    }
+}
+
 pub(crate) fn restore_deleted_sheet(
     wb: &mut Workbook,
     idx: usize,
@@ -323,21 +342,7 @@ pub(crate) fn restore_deleted_sheet(
     }
 
     // Restore pivots and pivot metadata that belonged to the deleted sheet at original positions.
-    for (orig_pos, p) in deleted_pivots.pivots.iter() {
-        let mut p = p.clone();
-        p.target_sheet = idx;
-        if let Some(part) = &p.imported_part {
-            if let Some(pos) = wb.pivots_removed_parts.iter().position(|r| r == part) {
-                wb.pivots_removed_parts.remove(pos);
-            } else {
-                // If an intermediate save already stripped the imported part from disk,
-                // mark the restored pivot modified so the next save regenerates its XML.
-                p.modified = true;
-            }
-        }
-        let pos = (*orig_pos).min(wb.pivots.len());
-        wb.pivots.insert(pos, p);
-    }
+    restore_sheet_pivots(wb, idx, deleted_pivots);
     for (orig_pos, entry) in deleted_pivots.pivot_calc_fields.iter() {
         let mut entry = entry.clone();
         entry.0 = idx;
@@ -475,7 +480,75 @@ pub fn duplicate_sheet_in_workbook(wb: &mut Workbook, from: usize, to: usize, na
     copy.very_hidden = false;
     copy.source_part = None;
     prepare_cloned_sheet_objects(wb, &mut copy, &orig_name);
-    insert_sheet(wb, to, copy)
+    let mut reports = cloned_reports(wb, from, &mut copy);
+    if !insert_sheet(wb, to, copy) {
+        return false;
+    }
+    for report in &mut reports {
+        report.target_sheet = to;
+    }
+    wb.pivots.append(&mut reports);
+    true
+}
+
+/// The pivot tables of sheet `from` as independent reports for its `copy`. They keep their
+/// source and settings. Ids and names only depend on the workbook, so every peer that repeats
+/// the operation gets the same reports.
+fn cloned_reports(wb: &Workbook, from: usize, copy: &mut Sheet) -> Vec<crate::pivot_engine::PivotTableModel> {
+    use std::collections::{HashMap, HashSet};
+    let mut names: HashSet<String> = wb.pivots.iter().map(|p| p.name.to_lowercase())
+        .chain(wb.external_pivots.iter().map(|p| p.name.to_lowercase()))
+        .chain(wb.sheets.iter().map(|s| s.name.to_lowercase()))
+        .chain([copy.name.to_lowercase()])
+        .collect();
+    let mut last_id = wb.pivots.iter()
+        .flat_map(|p| p.options.slicers.iter().map(|s| s.id).chain([p.id]))
+        .max().unwrap_or(0);
+    let mut new_id = || { last_id += 1; last_id };
+    let mut number = wb.pivots.len() + 1;
+    let mut slicer_caches: HashMap<String, String> = HashMap::new();
+    let mut caches: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::new();
+    for original in wb.pivots.iter().filter(|p| p.target_sheet == from) {
+        let mut report = original.clone();
+        report.id = new_id();
+        report.name = loop {
+            let name = format!("数据透视表{number}");
+            number += 1;
+            if names.insert(name.to_lowercase()) {
+                break name;
+            }
+        };
+        report.imported_part = None;
+        report.modified = true;
+        // Reports of this sheet that share a cache or a slicer go on sharing one among the copies.
+        report.imported_cache = original.imported_cache.as_ref()
+            .filter(|key| wb.pivots.iter().filter(|p| p.target_sheet == from && p.imported_cache.as_ref() == Some(key)).count() > 1)
+            .map(|key| caches.entry(key.clone()).or_insert_with(|| format!("cellan:sheet-copy:{}", report.id)).clone());
+        for slicer in &mut report.options.slicers {
+            slicer.id = new_id();
+            slicer.native_name.clear();
+            slicer.display_sheet = None;
+            if !slicer.cache_name.is_empty() {
+                let cache = slicer_caches.entry(slicer.cache_name.clone()).or_insert_with(|| {
+                    format!("{}_{}_Cache", if slicer.timeline { "Timeline" } else { "Slicer" }, slicer.id)
+                });
+                slicer.cache_name = cache.clone();
+            }
+        }
+        for chart in &mut copy.charts {
+            let linked = match chart.pivot_source.rsplit_once('!') {
+                Some((_, name)) => name.eq_ignore_ascii_case(&original.name),
+                None => !chart.pivot_source.is_empty() && chart.pivot_source.eq_ignore_ascii_case(&original.name),
+            };
+            if linked {
+                chart.pivot_source = format!("{}!{}", copy.name, report.name);
+            }
+        }
+        out.push(report);
+    }
+    crate::pivot_engine::bump_pivot_id_past(last_id);
+    out
 }
 
 /// 切换工作表可见性，保证工作簿至少保留一张可见工作表；无变化时返回 `false`。

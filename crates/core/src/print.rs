@@ -1848,6 +1848,71 @@ fn draw_cell<'a>(
     }
 
     draw_view(wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, spark, out);
+    if let Some(collapsed) = printed_drill_button(wb, si, r, c) {
+        // The report leaves two indent levels in front of the label for this button.
+        let level = 3.0 * display::char_width('0', (view.size * scale).max(3.0));
+        let side = (ch * 0.55).clamp(4.0 * scale, 8.0 * scale).max(2.0);
+        let left = x + 2.0 * scale + f32::from(view.indent.saturating_sub(2)) * level + (2.0 * level - side).max(0.0) * 0.5;
+        let bottom = box_bottom + (ch - side) * 0.5;
+        let (right, up) = (left + side, bottom + side);
+        let ink = bw_color([90, 90, 90], setup.black_and_white);
+        for (x1, y1, x2, y2) in [(left, bottom, right, bottom), (left, up, right, up), (left, bottom, left, up), (right, bottom, right, up)] {
+            out.lines.push((x1, y1, x2, y2, 0.5, ink));
+        }
+        let (mx, my, arm) = (left + side * 0.5, bottom + side * 0.5, side * 0.27);
+        out.lines.push((mx - arm, my, mx + arm, my, 0.7, ink));
+        if collapsed {
+            out.lines.push((mx, my - arm, mx, my + arm, 0.7, ink));
+        }
+    }
+}
+
+/// The expand/collapse button of a cell when its report prints them: `Some(true)` for "+".
+fn printed_drill_button(wb: &Workbook, si: usize, r: u32, c: u32) -> Option<bool> {
+    let model = wb.pivots.iter()
+        .find(|p| p.options.print_drill && p.options.show_drill && p.contains_cell(si, r, c))?;
+    let buttons = &model.last_meta.collapse_buttons;
+    let first = buttons.partition_point(|b| b.row < r);
+    buttons[first..].iter().take_while(|b| b.row == r).find(|b| b.col == c).map(|b| b.collapsed)
+}
+
+/// Labels of the groups that began on an earlier page, as `(label row, column)`. They are
+/// printed again in the first row `r` of the page, where the report itself has blank cells.
+fn repeated_row_labels(wb: &Workbook, si: usize, r: u32) -> Vec<(u32, u32)> {
+    use crate::pivot_engine::{ReportLayout, ValuesAxis};
+    let mut out = Vec::new();
+    for model in wb.pivots.iter().filter(|p| {
+        p.target_sheet == si && p.options.item_print_titles && p.options.report_layout != ReportLayout::Compact
+    }) {
+        let meta = &model.last_meta;
+        let path_at = |row: u32| {
+            meta.row_paths_by_grid_row.get(row.checked_sub(meta.anchor.0)? as usize)?.as_deref()
+        };
+        if r > model.rect.2 {
+            continue;
+        }
+        let Some(path) = path_at(r) else { continue };
+        let values = model.spec.values.len() + model.options.calc_fields.len();
+        let values_col = (values >= 2 && model.options.values_axis == ValuesAxis::Row)
+            .then(|| model.options.values_pos.unwrap_or(model.spec.rows.len()).min(model.spec.rows.len()));
+        for rel in 0..meta.row_label_cols as usize {
+            let level = match values_col {
+                Some(at) if rel == at => continue,
+                Some(at) if rel > at => rel - 1,
+                _ => rel,
+            };
+            let col = meta.anchor.1 + rel as u32;
+            let filled = |row: u32| !matches!(wb.sheets[si].value_ref(row, col).as_ref(), crate::model::Value::Empty);
+            if level >= path.len() || filled(r) {
+                continue;
+            }
+            let label = (meta.anchor.0..r).rev()
+                .take_while(|&row| path_at(row).is_none_or(|p| p.len() <= level || p[..=level] == path[..=level]))
+                .find(|&row| filled(row) && path_at(row).is_some_and(|p| p.len() > level));
+            out.extend(label.map(|row| (row, col)));
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5347,11 +5412,13 @@ fn render_page<'a>(
                 span.cols.1,
             ));
 
+    let mut first_row: Option<(u32, f32)> = None;
     if page_has_body_work {
         let mut cursor_y = y;
         let has_any_row_styles = !sheet.row_styles.is_empty();
         for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
             let h = rsz * px;
+            first_row.get_or_insert((r, h));
             let pi = r / crate::store::PAGE_ROWS;
             let ro = r % crate::store::PAGE_ROWS;
             let page = sheet.cells().page(pi);
@@ -5404,6 +5471,17 @@ fn render_page<'a>(
             }
             cursor_y -= h;
         });
+    }
+
+    if has_page_pivots && let Some((r, h)) = first_row {
+        for (label_row, c) in repeated_row_labels(wb, sheet_idx, r) {
+            let visual = display::pivot_visual_at(wb, Some(sheet_idx), label_row, c);
+            if let Some(&(_, x, w)) = body_cols.iter().find(|col| col.0 == c)
+                && let Some(view) = display::view_with_merge(wb, sheet, label_row, c, None, None, None, None, visual)
+            {
+                draw_view(wb, sheet, sheet_idx, setup, label_row, c, x, y - h, w, h, layout.scale, &view, None, &mut out);
+            }
+        }
     }
 
     // 5. 网格线（覆盖标题区 + 正文区；跳过隐藏行列，避免筛选百万行生成百万条重叠网格线）

@@ -724,6 +724,8 @@ pub struct PivotTableOptions {
     /// The native cache option to refresh when an Office application opens the file.
     pub refresh_on_load: bool,
     pub auto_expand_source: bool,
+    /// The source was given as whole columns (`A:E`). `spec.source` ends at their last used row.
+    pub source_whole_columns: bool,
     pub auto_refresh: bool,
     pub defer_layout_update: bool,
     /// Page fields with WPS “选择多项” enabled, including a single remaining checked item.
@@ -739,6 +741,10 @@ pub struct PivotTableOptions {
     /// 计算项求解次序 `(calc_item_name, solve_order)`
     pub solve_order: Vec<(String, i32)>,
     pub slicers: Vec<PivotSlicerSpec>,
+    /// Source headers at the last refresh. Fields follow them when columns are reordered.
+    pub source_fields: Vec<String>,
+    /// Page filters imported on a date group such as the year: the grouping and its kept labels.
+    pub page_groups: BTreeMap<u32, (GroupBy, Vec<String>)>,
     /// 非侵入式切片器/日程表筛选（按源列索引存储允许键；不强行插入可见页筛选行）
     pub slicer_filters: BTreeMap<u32, Vec<String>>,
     #[serde(default, with = "style_overrides_serde")]
@@ -795,6 +801,7 @@ impl Default for PivotTableOptions {
             highlight_outliers: false,
             refresh_on_load: false,
             auto_expand_source: true,
+            source_whole_columns: false,
             auto_refresh: true,
             defer_layout_update: false,
             page_multiple: HashSet::new(),
@@ -807,6 +814,8 @@ impl Default for PivotTableOptions {
             calc_items: Vec::new(),
             solve_order: Vec::new(),
             slicers: Vec::new(),
+            source_fields: Vec::new(),
+            page_groups: BTreeMap::new(),
             slicer_filters: BTreeMap::new(),
             cell_style_overrides: BTreeMap::new(),
         }
@@ -925,7 +934,7 @@ pub struct PivotGridMetaInner {
     ranked_cols: Option<HashSet<Vec<String>>>,
     /// Frozen relative-date bounds used by this displayed report, also used when opening details.
     date_predicates: Vec<(u32, crate::pivot_field_filter::date::PreparedDate)>,
-    date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
+    pub(crate) date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
     pub(crate) date_reference_day: Option<f64>,
     /// Lazy O(1) lookup index for `GETPIVOTDATA` (invalidated on `PivotGridMeta::deref_mut`).
     lookup_index: PivotLookupIndexCell,
@@ -2869,13 +2878,33 @@ fn substitute_calc_field_tokens(
     raw: &str,
     field_vals: &[(String, f64)],
 ) -> String {
+    replace_calc_field_tokens(raw, field_vals.iter().map(|(name, value)| {
+        (name.as_str(), format!("({})", if value.is_finite() { *value } else { 0.0 }))
+    }))
+}
+
+/// The formula as Excel stores it: field names that are not plain identifiers are quoted.
+pub(crate) fn native_calc_formula(raw: &str, fields: &[String], calc_fields: &[String]) -> String {
+    replace_calc_field_tokens(raw, fields.iter().chain(calc_fields).map(|name| (name.as_str(), native_name(name))))
+}
+
+/// Quotes a pivot field or item name unless Excel reads it as one bare word.
+pub(crate) fn native_name(name: &str) -> String {
+    let word = name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !name.is_empty()
+        && !name.starts_with(|c: char| c.is_numeric())
+        && !(name.is_ascii() && name.ends_with(|c: char| c.is_ascii_digit()))
+        && !matches!(name.to_ascii_uppercase().as_str(), "R" | "C" | "TRUE" | "FALSE");
+    if word { name.to_owned() } else { format!("'{}'", name.replace('\'', "''")) }
+}
+
+fn replace_calc_field_tokens<'a>(
+    raw: &str,
+    replacements: impl Iterator<Item = (&'a str, String)>,
+) -> String {
     let s = raw.trim().trim_start_matches('=').trim();
     // 按字段名长度降序匹配，避免短字段名抢占长字段名前缀
-    let mut ordered: Vec<(&str, f64)> = field_vals
-        .iter()
-        .filter(|(n, _)| !n.is_empty())
-        .map(|(n, v)| (n.as_str(), *v))
-        .collect();
+    let mut ordered: Vec<(&str, String)> = replacements.filter(|(n, _)| !n.is_empty()).collect();
     ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
     let mut out = String::with_capacity(s.len() + 16);
@@ -2908,9 +2937,8 @@ fn substitute_calc_field_tokens(
             let close = if ch == '\'' { '\'' } else { ']' };
             if let Some(end_off) = rest[1..].find(close) {
                 let inner = rest[1..1 + end_off].trim();
-                if let Some(&(_, val)) = ordered.iter().find(|(n, _)| n.eq_ignore_ascii_case(inner)) {
-                    let num = if val.is_finite() { val } else { 0.0 };
-                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("({num})"));
+                if let Some((_, text)) = ordered.iter().find(|(n, _)| n.eq_ignore_ascii_case(inner)) {
+                    out.push_str(text);
                     i += 1 + end_off + close.len_utf8();
                     continue;
                 }
@@ -2924,7 +2952,7 @@ fn substitute_calc_field_tokens(
                 .is_none_or(is_ident_boundary);
         if at_start_boundary {
             let mut matched = false;
-            for &(fname, val) in &ordered {
+            for (fname, text) in &ordered {
                 if rest.len() >= fname.len()
                     && rest.is_char_boundary(fname.len())
                     && rest[..fname.len()].eq_ignore_ascii_case(fname)
@@ -2934,8 +2962,7 @@ fn substitute_calc_field_tokens(
                     let next_ch = after.chars().next();
                     let end_ok = next_ch.is_none_or(is_ident_boundary) && next_non_ws != Some('(');
                     if end_ok {
-                        let num = if val.is_finite() { val } else { 0.0 };
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("({num})"));
+                        out.push_str(text);
                         i += fname.len();
                         matched = true;
                         break;
@@ -3065,6 +3092,8 @@ pub fn custom_list_rank(caption: &str) -> Option<(usize, i64)> {
         &["q1", "q2", "q3", "q4"],
     ];
     let t = caption.trim();
+    // Month groups are labelled `01月`.
+    let t = t.strip_prefix('0').filter(|rest| rest.ends_with('月')).unwrap_or(t);
     if t.is_empty() {
         return None;
     }
@@ -5070,6 +5099,8 @@ fn collect_distinct_field_summary_raw(
     count_max_rows: usize,
     want_date_check: bool,
 ) -> (Vec<DistinctFieldItem>, HashMap<String, u32>, bool) {
+    let canonical = crate::pivot_source::canonical_source(sheet, source, col);
+    let sheet = canonical.as_ref();
     let (r1, _, r2, _) = source;
     let first = r1.saturating_add(1);
     if first > r2 {
@@ -5745,13 +5776,13 @@ fn compare_members(
     member_class(a).cmp(&member_class(b)).then_with(|| {
         match (member_number(a), member_number(b)) {
             (Some(x), Some(y)) => x.total_cmp(&y),
-            _ => match (crate::pivot::bucket_sort_key(a), crate::pivot::bucket_sort_key(b)) {
+            _ => crate::pivot::date_limit_rank(a).cmp(&crate::pivot::date_limit_rank(b)).then_with(|| match (crate::pivot::bucket_sort_key(a), crate::pivot::bucket_sort_key(b)) {
                 (Some((ga, xa)), Some((gb, xb))) => ga
                     .cmp(&gb)
                     .then_with(|| xa.total_cmp(&xb))
                     .then_with(|| a.cmp(b)),
                 _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
-            },
+            }),
         }
     })
 }
@@ -6407,8 +6438,8 @@ struct PreaggregatedShared {
     date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
     page_col: u32,
     page_col_items: Option<Vec<DistinctFieldItem>>,
-    row0_all_items: Option<Vec<DistinctFieldItem>>,
-    col0_all_items: Option<Vec<DistinctFieldItem>>,
+    row_members: Option<Vec<Vec<DistinctFieldItem>>>,
+    col_members: Option<Vec<Vec<DistinctFieldItem>>>,
 }
 
 struct PreaggregatedPivot {
@@ -6659,6 +6690,9 @@ pub fn compute_filter_pages_with_styles(
     }
     if k_pages == 1 {
         return vec![compute_table_inner(source_sheet, styles, &page_models[0], None)];
+    }
+    if crate::pivot_source::effective(source_sheet, styles, base_model).is_some() {
+        return page_models.iter().map(|model| compute_table_inner(source_sheet, styles, model, None)).collect();
     }
 
     let spec = &base_model.spec;
@@ -7884,8 +7918,6 @@ pub fn compute_filter_pages_with_styles(
             let n_r = spec.rows.len();
             let n_c = spec.cols.len();
             let single_col_mode = n_c == 0;
-            let need_row_index =
-                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
 
             let mut global_row_keys: Vec<Vec<String>> = (0..n_r).map(|_| Vec::new()).collect();
             let mut global_row_hidden: Vec<Vec<bool>> = (0..n_r).map(|_| Vec::new()).collect();
@@ -8173,7 +8205,7 @@ pub fn compute_filter_pages_with_styles(
                                     rpath,
                                     RowCols::Single(Vec::new(), bucket),
                                     ord,
-                                    need_row_index,
+                                    false,
                                 );
                             }
                         } else {
@@ -8181,7 +8213,7 @@ pub fn compute_filter_pages_with_styles(
                                 rpath,
                                 RowCols::Single(Vec::new(), bucket),
                                 ord,
-                                need_row_index,
+                                false,
                             );
                         }
                     }
@@ -8228,7 +8260,7 @@ pub fn compute_filter_pages_with_styles(
                                 decoded_rows[gr as usize].clone(),
                                 RowCols::Empty,
                                 ord,
-                                need_row_index,
+                                false,
                             );
                             id
                         });
@@ -8247,36 +8279,16 @@ pub fn compute_filter_pages_with_styles(
     let page_col_items = need_page_col_items.then(|| {
         distinct_field_items_with_styles(source_sheet, styles, spec.source, page_col, &GroupBy::None)
     });
-    let row0_all_items = (spec.rows.len() == 1
-        && opts.row_ext.first().is_some_and(|e| e.show_all_items))
-    .then(|| {
-        distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.rows[0].col,
-            &spec.rows[0].group,
-        )
-    });
-    let col0_all_items = (spec.cols.len() == 1
-        && opts.col_ext.first().is_some_and(|e| e.show_all_items))
-    .then(|| {
-        distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.cols[0].col,
-            &spec.cols[0].group,
-        )
-    });
+    let row_members = crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.rows, &opts.row_ext);
+    let col_members = crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.cols, &opts.col_ext);
     let shared = PreaggregatedShared {
         src_headers,
         date_cols,
         date_styles,
         page_col,
         page_col_items,
-        row0_all_items,
-        col0_all_items,
+        row_members,
+        col_members,
     };
 
     let n_fin_workers = if k_pages >= 4 {
@@ -8295,6 +8307,7 @@ pub fn compute_filter_pages_with_styles(
                     m,
                     date_reference_day,
                     Some((&shared, pa)),
+                    &[],
                 )
             })
             .collect()
@@ -8318,6 +8331,7 @@ pub fn compute_filter_pages_with_styles(
                     &page_models[pi],
                     date_reference_day,
                     Some((&shared, pa)),
+                    &[],
                 );
                 unsafe {
                     *(out_ptr as *mut Option<ComputedPivot>).add(pi) = Some(computed);
@@ -8334,7 +8348,10 @@ pub(crate) fn compute_table_inner(
     model: &PivotTableModel,
     cached_date: Option<f64>,
 ) -> ComputedPivot {
-    compute_table_with_preagg(source_sheet, styles, model, cached_date, None)
+    if let Some(real) = crate::pivot_source::effective(source_sheet, styles, model) {
+        return compute_table_with_preagg(&real.sheet, styles, &real.model, cached_date, None, &real.calc_members);
+    }
+    compute_table_with_preagg(source_sheet, styles, model, cached_date, None, &[])
 }
 
 fn compute_table_with_preagg(
@@ -8343,6 +8360,7 @@ fn compute_table_with_preagg(
     model: &PivotTableModel,
     cached_date: Option<f64>,
     preagg: Option<(&PreaggregatedShared, PreaggregatedPivot)>,
+    calc_members: &[String],
 ) -> ComputedPivot {
     let (pre_shared, pre_data) = match preagg {
         Some((s, d)) => (Some(s), Some(d)),
@@ -9716,8 +9734,6 @@ fn compute_table_with_preagg(
             for c in &chunks {
                 matched_row_count += c.matched_row_count;
             }
-            let need_row_index =
-                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
 
             if !non_empty_indices.is_empty() {
                 // 1. Unify per-level key dictionaries across chunks (moving first non-empty chunk's keys).
@@ -10139,7 +10155,7 @@ fn compute_table_with_preagg(
                                     rpath,
                                     RowCols::Single(Vec::new(), bucket),
                                     global_row_first[gr],
-                                    need_row_index,
+                                    false,
                                 );
                             }
                         } else {
@@ -10147,7 +10163,7 @@ fn compute_table_with_preagg(
                                 rpath,
                                 RowCols::Single(Vec::new(), bucket),
                                 global_row_first[gr],
-                                need_row_index,
+                                false,
                             );
                         }
                     }
@@ -10211,7 +10227,7 @@ fn compute_table_with_preagg(
                                     decode_global_row(gr),
                                     RowCols::Empty,
                                     global_row_first[gr],
-                                    need_row_index,
+                                    false,
                                 );
                                 data_rid_of[gr] = Some(id);
                                 id
@@ -10323,77 +10339,6 @@ fn compute_table_with_preagg(
             row_totals_vec.push(rtot);
         }
     }
-    // 「显示无数据的项目」(showAll="1")：确保源数据中未隐藏的项即使筛选后无记录也能在轴上占位
-    if spec.rows.len() == 1
-        && opts.row_ext.first().is_some_and(|e| e.show_all_items)
-    {
-        data.ensure_index();
-        let owned_items;
-        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
-            && let Some(cached) = &s.row0_all_items
-        {
-            cached.as_slice()
-        } else {
-            owned_items = distinct_field_items_with_styles(
-                source_sheet,
-                styles,
-                spec.source,
-                spec.rows[0].col,
-                &spec.rows[0].group,
-            );
-            &owned_items
-        };
-        for (idx, it) in items.iter().enumerate() {
-            let field = &spec.rows[0];
-            if member_is_selected(&it.key, &row_hidden[0])
-                || !matches_axis_label(
-                    opts.row_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
-                )
-            {
-                continue;
-            }
-            let rp = vec![it.key.clone()];
-            if !data.index.contains_key(&rp) {
-                data.push_unique(rp, RowCols::Empty, matched_row_count + idx + 1, true);
-                if !spec.cols.is_empty() {
-                    row_totals_vec.push(make_bucket());
-                }
-            }
-        }
-    }
-    if spec.cols.len() == 1
-        && opts.col_ext.first().is_some_and(|e| e.show_all_items)
-    {
-        let owned_items;
-        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
-            && let Some(cached) = &s.col0_all_items
-        {
-            cached.as_slice()
-        } else {
-            owned_items = distinct_field_items_with_styles(
-                source_sheet,
-                styles,
-                spec.source,
-                spec.cols[0].col,
-                &spec.cols[0].group,
-            );
-            &owned_items
-        };
-        for (idx, it) in items.iter().enumerate() {
-            let field = &spec.cols[0];
-            if member_is_selected(&it.key, &col_hidden[0])
-                || !matches_axis_label(
-                    opts.col_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
-                )
-            {
-                continue;
-            }
-            let cp = vec![it.key.clone()];
-            col_first.entry(cp.clone()).or_insert(matched_row_count + idx + 1);
-            col_totals_map.entry(cp).or_insert_with(make_bucket);
-        }
-    }
-
     // WPS ranks the children of each parent separately. Work from inner fields
     // outward so an outer field's subtotal aggregates its remaining members.
     let ranked_indices = |items: &[(&[String], &CellBucket)], fields: &[AxisFieldExt]| -> Option<Vec<usize>> {
@@ -10624,6 +10569,51 @@ fn compute_table_with_preagg(
         }
     }
 
+    // 「显示无数据的项目」：在排名与值筛选之后补齐，空项目没有数值，不参与也不受其影响。
+    let visible_members = |members: &[Vec<DistinctFieldItem>], fields: &[AxisField], exts: &[AxisFieldExt], hidden: &[FxHashSet<&str>]| -> Vec<Vec<String>> {
+        fields.iter().enumerate().map(|(d, field)| {
+            let ext = exts.get(d);
+            if ext.is_some_and(|e| e.top_n.is_some() || e.value_filter.is_some()) {
+                return Vec::new();
+            }
+            members[d].iter().filter(|item| {
+                !member_is_selected(&item.key, &hidden[d])
+                    && matches_axis_label(ext, &item.key, date_cols.contains(&field.col), &field.group)
+            }).map(|item| item.key.clone()).collect()
+        }).collect()
+    };
+    let shows_empty = |exts: &[AxisFieldExt], n: usize| -> Vec<bool> { (0..n).map(|d| exts.get(d).is_some_and(|e| e.show_all_items)).collect() };
+    let owned_row_members = if pre_shared.is_some() { None } else {
+        crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.rows, &opts.row_ext)
+    };
+    if let Some(members) = pre_shared.map_or(owned_row_members.as_ref(), |s| s.row_members.as_ref()) {
+        let items = visible_members(members, &spec.rows, &opts.row_ext, &row_hidden);
+        let items: Vec<Vec<&str>> = items.iter().map(|list| list.iter().map(String::as_str).collect()).collect();
+        let added = crate::pivot_empty_items::missing_paths(
+            data.rows.iter().map(|(path, _)| path.as_slice()), &shows_empty(&opts.row_ext, spec.rows.len()), &items, crate::sync::MAX_ROWS as usize,
+        );
+        for (idx, path) in added.into_iter().enumerate() {
+            data.push_unique(path, RowCols::Empty, matched_row_count + idx + 1, false);
+            if !spec.cols.is_empty() {
+                row_totals_vec.push(make_bucket());
+            }
+        }
+    }
+    let owned_col_members = if pre_shared.is_some() { None } else {
+        crate::pivot_empty_items::axis_members(source_sheet, styles, spec.source, &spec.cols, &opts.col_ext)
+    };
+    if let Some(members) = pre_shared.map_or(owned_col_members.as_ref(), |s| s.col_members.as_ref()) {
+        let items = visible_members(members, &spec.cols, &opts.col_ext, &col_hidden);
+        let items: Vec<Vec<&str>> = items.iter().map(|list| list.iter().map(String::as_str).collect()).collect();
+        let added = crate::pivot_empty_items::missing_paths(
+            col_totals_map.keys().map(Vec::as_slice), &shows_empty(&opts.col_ext, spec.cols.len()), &items, crate::sync::MAX_COLS as usize,
+        );
+        for (idx, path) in added.into_iter().enumerate() {
+            col_first.entry(path.clone()).or_insert(matched_row_count + idx + 1);
+            col_totals_map.entry(path).or_insert_with(make_bucket);
+        }
+    }
+
     // 预计算每层密集排序键（Pinyin -> 唯一项一次排序转 u32 秩；Source/Manual/Value -> 按需仅构建实际需要的层级），
     // 消除 O(N log N) HashMap/String/成员解析开销，并完全保持与 compare_members 一致的排序结果。
     enum AxisSortKey {
@@ -10639,6 +10629,7 @@ fn compute_table_with_preagg(
         class: u8,
         num: Option<f64>,
         bucket: Option<(u8, f64)>,
+        limit: u8,
         caption: Option<PivotCaptionSortKey>,
     }
     let sort_axis_indices = |paths_ref: &[&[String]],
@@ -10704,6 +10695,7 @@ fn compute_table_with_preagg(
                                 class,
                                 num,
                                 bucket,
+                                limit: if bucket.is_some() { crate::pivot::date_limit_rank(raw) } else { 1 },
                                 caption: None,
                             }
                         })
@@ -10723,7 +10715,7 @@ fn compute_table_with_preagg(
                         let base = a.class.cmp(&b.class).then_with(|| {
                             match (a.num, b.num) {
                                 (Some(x), Some(y)) => x.total_cmp(&y),
-                                _ => match (a.bucket, b.bucket) {
+                                _ => a.limit.cmp(&b.limit).then_with(|| match (a.bucket, b.bucket) {
                                     (Some((ga, xa)), Some((gb, xb))) => ga
                                         .cmp(&gb)
                                         .then_with(|| xa.total_cmp(&xb))
@@ -10734,12 +10726,15 @@ fn compute_table_with_preagg(
                                         .unwrap()
                                         .cmp(b.caption.as_ref().unwrap())
                                         .then_with(|| a.raw.cmp(b.raw)),
-                                },
+                                }),
                             }
                         });
                         let ord = if desc { base.reverse() } else { base };
                         ord.then_with(|| a.raw.cmp(b.raw))
                     });
+                    if !calc_members.is_empty() {
+                        pre.sort_by_key(|m| calc_members.iter().any(|name| name == m.raw));
+                    }
                     let mut uid_to_rank = vec![0u32; uniq_raw.len()];
                     for (rank, m) in pre.iter().enumerate() {
                         uid_to_rank[m.uid as usize] = rank as u32;
@@ -13568,6 +13563,8 @@ pub fn write_table_styled(
         }
         (w + 22.0 + extra).clamp(72.0, 260.0)
     };
+    // The grid moves a label by two characters per indent level, whatever its length.
+    const INDENT_PX: f32 = 11.0 * 4.0 / 3.0 * 2.0;
 
     let mut r = r0;
     let override_style = |r: u32, c: u32, default_st: u16, styles: &mut StyleTable| -> u16 {
@@ -13830,19 +13827,16 @@ pub fn write_table_styled(
                     sheet.remove(r, col);
                 }
             } else {
-                if opts.autofit_cols && col_max_px[ci] < 260.0 {
-                    let extra = if ci == 0 || has_collapse {
-                        18.0 + cell_indent as f32 * 8.0
-                    } else {
-                        12.0
-                    };
+                let indent_px = cell_indent as f32 * INDENT_PX;
+                if opts.autofit_cols && col_max_px[ci] < 260.0 + indent_px {
+                    let extra = if ci == 0 { 18.0 } else { 12.0 };
                     match &v {
                         Value::Number(_) if !fmt.is_empty() => {
                             let disp_len = crate::style::format_value(&v, fmt);
-                            col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra));
+                            col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra) + indent_px);
                         }
                         other => {
-                            let px = other.with_display_str(|s| measure_px(s, extra));
+                            let px = other.with_display_str(|s| measure_px(s, extra) + indent_px);
                             col_max_px[ci] = col_max_px[ci].max(px);
                         }
                     }
@@ -14991,7 +14985,8 @@ pub fn cascading_field_item_counts(
         is_grand_col: true,
         label: String::new(),
     };
-    let mut members = SourceMembers::new(source_sheet, styles, col, &group);
+    let canonical = crate::pivot_source::canonical_source(source_sheet, model.spec.source, col);
+    let mut members = SourceMembers::new(&canonical, styles, col, &group);
     let mut counts: Vec<u32> = Vec::new();
     for row in drill_down_row_indices(source_sheet, &scoped, &every_record) {
         let id = members.id(row) as usize;
@@ -15019,6 +15014,8 @@ fn model_without_field_filter(
             let field = scoped.spec.filters.get_mut(i)?;
             field.keep.clear();
             let col = field.col;
+            // A slicer on this field shows the same selection.
+            scoped.options.slicer_filters.remove(&col);
             return Some((scoped, col, GroupBy::None));
         }
         PivotFilterTarget::RowField(i) => (scoped.spec.rows.get(i)?, scoped.options.row_ext.get_mut(i)?),
@@ -15030,6 +15027,9 @@ fn model_without_field_filter(
     ext.label_filter = None;
     ext.date_filter = None;
     ext.value_filter = None;
+    if group == GroupBy::None {
+        scoped.options.slicer_filters.remove(&col);
+    }
     Some((scoped, col, group))
 }
 
@@ -15039,6 +15039,17 @@ pub fn drill_down_row_indices(
     model: &PivotTableModel,
     drill: &DrillFilter,
 ) -> Vec<u32> {
+    let mut real = crate::pivot_source::effective(source_sheet, None, model);
+    let (source_sheet, model) = match &mut real {
+        Some(real) => {
+            real.model.last_meta = model.last_meta.clone();
+            // Calculated items are no source records and have no detail rows.
+            real.model.spec.source = model.spec.source;
+            real.model.options.calc_items.clone_from(&model.options.calc_items);
+            (real.sheet.as_ref(), &real.model)
+        }
+        None => (source_sheet, model),
+    };
     let spec = &model.spec;
     let opts = &model.options;
     let (r1, c1, r2, c2) = spec.source;

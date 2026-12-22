@@ -12,7 +12,7 @@ use crate::pivot_multi::ShowAs;
 use crate::sort_filter::{FxHashMap, FxHashSet, data_pool};
 use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,35 +29,53 @@ fn col_name(mut c: u32) -> String {
     s
 }
 
-fn esc(s: &str) -> String {
-    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
-        return s.to_string();
-    }
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+/// Escapes text for an `ST_Xstring` attribute. Characters XML cannot carry in an attribute, and
+/// literal `_xHHHH_` runs, use Excel's `_xHHHH_` notation; [`crate::xlsx::decode_xstring`] reverses it.
+pub(crate) fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_esc(&mut out, s);
+    out
 }
 
 fn push_esc(out: &mut String, s: &str) {
-    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+    if !s.bytes().any(|b| b < b' ' || matches!(b, b'&' | b'<' | b'>' | b'"' | b'_' | 0xef)) {
         out.push_str(s);
         return;
     }
-    for ch in s.chars() {
+    let bytes = s.as_bytes();
+    for (i, ch) in s.char_indices() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '_' if bytes.get(i + 1) == Some(&b'x')
+                && bytes.get(i + 6) == Some(&b'_')
+                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) =>
+            {
+                out.push_str("_x005F_");
+            }
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                let _ = write!(out, "_x{:04X}_", c as u32);
+            }
             _ => out.push(ch),
         }
     }
 }
 
+/// Shortest round-trip form; large and tiny magnitudes use an exponent, which Excel requires.
+fn push_number(out: &mut String, n: f64) {
+    let mut buf = Vec::with_capacity(24);
+    push_f64_bytes(&mut buf, n);
+    out.push_str(std::str::from_utf8(&buf).unwrap_or("0"));
+}
+
 #[path = "pivot_cache_items.rs"]
 pub(crate) mod cache_items;
 use cache_items::CacheItems;
+
+/// Excel drops a calculated field on refresh unless its axis flags are switched off.
+const CALC_PIVOT_FIELD: &str = r#" compact="0" outline="0" dragToRow="0" dragToCol="0" dragToPage="0" showAll="0" defaultSubtotal="0"/>"#;
 
 pub(crate) const REFRESH_POLICY_NS: &str = "urn:cellan:spreadsheet:pivot";
 
@@ -131,10 +149,10 @@ pub(crate) struct CacheShareKey {
     source_sheet_lower: String,
     source: (u32, u32, u32, u32),
     source_name: Option<String>,
+    whole_columns: bool,
     save_data: bool,
     refresh_on_load: bool,
     missing_items_limit: Option<u32>,
-    calc_fields: Vec<(String, String)>,
     grouping_sig: Vec<u8>,
 }
 
@@ -159,7 +177,7 @@ pub(crate) fn cache_share_key(
         {
             let calendar_part = axis
                 .iter()
-                .any(|g| g.col == f.col && g.group == crate::pivot::GroupBy::Year)
+                .any(|g| g.col == f.col && *g.group.part() == crate::pivot::GroupBy::Year)
                 && extras.get(i).is_none_or(|e| e.hidden_items.is_empty());
             groupings.push((f.col, &f.group, calendar_part));
         }
@@ -170,24 +188,59 @@ pub(crate) fn cache_share_key(
         source_sheet_lower: source_sheet_name.to_ascii_lowercase(),
         source: model.spec.source,
         source_name: model.source_name.clone(),
+        whole_columns: model.options.source_whole_columns,
         save_data: model.options.save_data,
         refresh_on_load: model.options.refresh_on_load,
         missing_items_limit: model.options.missing_items_limit,
-        calc_fields: model.options.calc_fields.clone(),
         grouping_sig,
     }
+}
+
+/// Calculated fields and items live in the cache, so every table on it sees them. Tables may
+/// share one unless a name means two things or a table would gain an item it does not have.
+pub(crate) fn can_share_cache(
+    a: &crate::pivot_engine::PivotTableModel,
+    b: &crate::pivot_engine::PivotTableModel,
+    wb: &Workbook,
+) -> bool {
+    let conflict = a.options.calc_fields.iter().any(|(name, formula)| {
+        b.options.calc_fields.iter().any(|(n, f)| n.eq_ignore_ascii_case(name) && f != formula)
+    });
+    if conflict {
+        return false;
+    }
+    let (items_a, items_b) = (model_items(a, wb), model_items(b, wb));
+    let agrees = |items: &[crate::pivot_source::BoundItem], others: &[crate::pivot_source::BoundItem], other: &crate::pivot_engine::PivotTableModel| {
+        items.iter().all(|item| {
+            others.contains(item)
+                || !other.spec.rows.iter().chain(&other.spec.cols).map(|f| f.col)
+                    .chain(other.spec.filters.iter().map(|f| f.col))
+                    .chain(other.options.slicers.iter().map(|s| s.col))
+                    .any(|col| col == item.col)
+        })
+    };
+    agrees(&items_a, &items_b, b) && agrees(&items_b, &items_a, a)
+}
+
+fn model_items(model: &crate::pivot_engine::PivotTableModel, wb: &Workbook) -> Vec<crate::pivot_source::BoundItem> {
+    wb.sheets.iter()
+        .find(|s| model.source_sheet_id == Some(s.identity) || s.name.eq_ignore_ascii_case(&model.source_sheet))
+        .map(|sheet| crate::formula::with_date_system(wb.date_system, || crate::pivot_source::bound_items(sheet, &wb.styles, model)))
+        .unwrap_or_default()
 }
 
 /// Reusable pivot cache build shared across one or more compatible `PivotTableModel`s (F10).
 pub(crate) struct PreparedSharedCache {
     source_sheet_idx: usize,
     source: (u32, u32, u32, u32),
+    whole_columns: bool,
     n_fields: usize,
     names: Vec<String>,
     shared: Vec<CacheItems>,
     groups: crate::pivot_groups::Groups,
     calc_field_base_idx: usize,
     valid_calc_fields: Vec<(String, String)>,
+    calculated_items_xml: String,
     total_cache_fields: usize,
     save_data: bool,
     refresh_on_load: bool,
@@ -200,7 +253,8 @@ pub(crate) struct PreparedSharedCache {
 impl PreparedSharedCache {
     pub(crate) fn build_cache_def_xml(&self, wb: &Workbook, refreshed_by: &str) -> String {
         let source_sheet = &wb.sheets[self.source_sheet_idx];
-        let (r1, c1, r2, c2) = self.source;
+        let (r1, c1, last, c2) = self.source;
+        let r2 = if self.whole_columns { crate::sync::MAX_ROWS - 1 } else { last };
         let src = format!("{}{}:{}{}", col_name(c1), r1 + 1, col_name(c2), r2 + 1);
         let refresh_on_load = u8::from(self.refresh_on_load);
         let (rid_attr, save_data_attr, record_count) = if self.save_data {
@@ -213,11 +267,12 @@ impl PreparedSharedCache {
             .map(|lim| format!(" missingItemsLimit=\"{lim}\""))
             .unwrap_or_default();
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{rid_attr} refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"{refresh_on_load}\"{save_data_attr}{missing_limit_attr} recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{}</cacheFields></pivotCacheDefinition>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{rid_attr} refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"{refresh_on_load}\"{save_data_attr}{missing_limit_attr} recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{}</cacheFields>{}</pivotCacheDefinition>",
             esc(refreshed_by),
             esc(&source_sheet.name),
             self.total_cache_fields,
             self.caches_xml,
+            self.calculated_items_xml,
         )
     }
 }
@@ -338,6 +393,7 @@ pub(crate) fn build_shared_cache(
     let mut shared: Vec<CacheItems> = Vec::with_capacity(n_fields);
     let mut numeric = vec![false; n_fields];
     let mut bounds = vec![None::<(f64, f64)>; n_fields];
+    let mut blanks = vec![false; n_fields];
     let mut rec_cols: Vec<RecCol> = if opts.save_data {
         Vec::with_capacity(n_fields)
     } else {
@@ -345,7 +401,8 @@ pub(crate) fn build_shared_cache(
     };
     for (i, cd) in col_data.into_iter().enumerate() {
         match cd {
-            ColBuildOut::Numeric { vals, present, bounds: b } => {
+            ColBuildOut::Numeric { vals, present, bounds: b, has_blank } => {
+                blanks[i] = has_blank;
                 numeric[i] = true;
                 bounds[i] = b;
                 shared.push(CacheItems::default());
@@ -360,6 +417,28 @@ pub(crate) fn build_shared_cache(
                 }
             }
         }
+    }
+
+    let mut calculated_items = Vec::new();
+    for item in peers.iter().copied().chain([host]).flat_map(|p| model_items(p, wb)) {
+        if !calculated_items.contains(&item) {
+            calculated_items.push(item);
+        }
+    }
+    let mut calculated_items_xml = String::new();
+    for item in &calculated_items {
+        let field = (item.col - c1) as usize;
+        let index = shared[field].insert_calculated(&item.name);
+        let _ = write!(
+            calculated_items_xml,
+            r#"<calculatedItem formula="{}"><pivotArea cacheIndex="1" outline="0" fieldPosition="0"><references count="1"><reference field="{field}" count="1"><x v="{index}"/></reference></references></pivotArea></calculatedItem>"#,
+            esc(&item.formula)
+        );
+    }
+    if !calculated_items.is_empty() {
+        calculated_items_xml = format!(
+            r#"<calculatedItems count="{}">{calculated_items_xml}</calculatedItems>"#, calculated_items.len()
+        );
     }
 
     let groups = crate::pivot_groups::Groups::new(wb, source_sheet, host, &shared, &names);
@@ -383,6 +462,7 @@ pub(crate) fn build_shared_cache(
                     &names[i],
                     numeric[i],
                     bounds[i],
+                    blanks[i],
                     &shared[i],
                     wb.date_system,
                     groups.date_items(i),
@@ -408,6 +488,7 @@ pub(crate) fn build_shared_cache(
                 &names[i],
                 numeric[i],
                 bounds[i],
+                blanks[i],
                 &shared[i],
                 wb.date_system,
                 groups.date_items(i),
@@ -420,19 +501,22 @@ pub(crate) fn build_shared_cache(
     let calc_field_base_idx = n_fields + groups.levels.len();
     let mut valid_calc_fields: Vec<(String, String)> = Vec::new();
     let mut prev_calc_names: Vec<String> = Vec::new();
-    for cf in &opts.calc_fields {
+    for cf in opts.calc_fields.iter().chain(peers.iter().flat_map(|p| &p.options.calc_fields)) {
+        if prev_calc_names.iter().any(|name| name.eq_ignore_ascii_case(&cf.0)) {
+            continue;
+        }
         if crate::pivot_engine::is_valid_calc_formula_with_calcs(&cf.1, &names, &prev_calc_names) {
             valid_calc_fields.push(cf.clone());
             prev_calc_names.push(cf.0.clone());
         }
     }
     for (cname, cformula) in &valid_calc_fields {
-        let expr = cformula.trim().trim_start_matches('=').trim();
+        let expr = crate::pivot_engine::native_calc_formula(cformula, &names, &prev_calc_names);
         let _ = write!(
             caches,
             "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\" formula=\"{}\"/>",
             esc(cname),
-            esc(expr)
+            esc(&expr)
         );
     }
     let total_cache_fields = calc_field_base_idx + valid_calc_fields.len();
@@ -448,12 +532,14 @@ pub(crate) fn build_shared_cache(
     Ok(PreparedSharedCache {
         source_sheet_idx,
         source: spec.source,
+        whole_columns: opts.source_whole_columns,
         n_fields,
         names,
         shared,
         groups,
         calc_field_base_idx,
         valid_calc_fields,
+        calculated_items_xml,
         total_cache_fields,
         save_data: opts.save_data,
         refresh_on_load: opts.refresh_on_load,
@@ -480,7 +566,10 @@ pub(crate) fn build_table_xml_from_cache(
     let shared = &cache.shared;
     let groups = &cache.groups;
     let calc_field_base_idx = cache.calc_field_base_idx;
-    let valid_calc_fields = &cache.valid_calc_fields;
+    let valid_calc_fields: Vec<(usize, &String)> = cache.valid_calc_fields.iter().enumerate()
+        .filter(|(_, (name, _))| opts.calc_fields.iter().any(|(own, _)| own.eq_ignore_ascii_case(name)))
+        .map(|(i, (name, _))| (calc_field_base_idx + i, name))
+        .collect();
     let total_cache_fields = cache.total_cache_fields;
     let value_cols: Vec<u32> = spec.values.iter().map(|v| v.col).collect();
 
@@ -526,9 +615,12 @@ pub(crate) fn build_table_xml_from_cache(
     let mut filters = Vec::new();
     let mut manual_orders_xml = String::new();
     let mut item_captions_xml = String::new();
+    // References elsewhere in the part name a position in `<items>`, not a shared item index.
+    let mut item_positions: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..total_cache_fields {
         if i >= calc_field_base_idx {
-            pfields.push_str("<pivotField dataField=\"1\" compact=\"0\" outline=\"0\" showAll=\"0\"/>");
+            let used = valid_calc_fields.iter().any(|&(field, _)| field == i);
+            let _ = write!(pfields, "<pivotField{}{CALC_PIVOT_FIELD}", if used { r#" dataField="1""# } else { "" });
             continue;
         }
         let group = groups.at(i);
@@ -610,7 +702,11 @@ pub(crate) fn build_table_xml_from_cache(
                 FieldSortMode::PinyinAsc | FieldSortMode::ValueAsc(_) => "ascending",
                 FieldSortMode::Source | FieldSortMode::Manual => "manual",
             };
-            let _ = write!(attrs, r#" sortType="{sort_type}""#);
+            // Groups are listed in their natural order, which Excel keeps unless told to sort:
+            // it would sort their captions as text and put November before February.
+            if !(ext.sort == FieldSortMode::PinyinAsc && groups.at(i).is_some()) {
+                let _ = write!(attrs, r#" sortType="{sort_type}""#);
+            }
             if ext.sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
                 let _ = write!(manual_orders_xml, r#"<cellan:manualOrder fld="{i}">"#);
                 for key in &ext.manual_order {
@@ -667,15 +763,22 @@ pub(crate) fn build_table_xml_from_cache(
                 filters.push(format!(r#"<filter evalOrder="-1" fld="{i}" type="{mode}" id="{id}" iMeasureFld="{}"><autoFilter ref="A1"><filterColumn colId="0"><top10{direction}{percent} filterVal="{threshold}" val="{threshold}"/></filterColumn></autoFilter></filter>"#, rank.value_idx));
             }
         }
-        if row_pos.is_some() || col_pos.is_some() || page_pos.is_some() {
+        let timeline = (i < n_fields)
+            .then(|| crate::pivot_field_filter::date::timeline_filter(model, c1 + i as u32, &shared[i].member_keys, wb.date_system))
+            .flatten()
+            .and_then(|date| crate::pivot_field_filter::date::write_timeline_filter(i, filters.len() + 1, date, wb.date_system));
+        let on_timeline = timeline.is_some();
+        filters.extend(timeline);
+        if row_pos.is_some() || col_pos.is_some() || page_pos.is_some() || on_timeline {
             let (saved, ext, depth) = if let Some(r) = row_pos {
                 (&opts.collapsed_rows, opts.row_ext.get(r), r)
             } else {
                 let c = col_pos.unwrap_or(0);
                 (&opts.collapsed_cols, col_pos.and_then(|i| opts.col_ext.get(i)), c)
             };
+            let on_axis = row_pos.is_some() || col_pos.is_some();
             let closed: HashSet<&str> = ext.into_iter().flat_map(|e| &e.collapsed_items).map(String::as_str)
-                .chain(saved.iter().filter(|p| page_pos.is_none() && p.len() == depth + 1).map(|p| p[depth].as_str())).collect();
+                .chain(saved.iter().filter(|p| on_axis && p.len() == depth + 1).map(|p| p[depth].as_str())).collect();
             let ordered_indices: Vec<usize> = if let Some(ext) = ext
                 && ext.sort == FieldSortMode::Manual
                 && !ext.manual_order.is_empty()
@@ -683,7 +786,8 @@ pub(crate) fn build_table_xml_from_cache(
                 let mut order = Vec::with_capacity(items.len());
                 let mut seen = vec![false; items.len()];
                 for key in &ext.manual_order {
-                    if let Some(pos) = items.iter().position(|s| s == key)
+                    let position = group.map_or_else(|| shared[i].member_index(key), |g| g.item_index(key));
+                    if let Some(pos) = position
                         && !seen[pos]
                     {
                         seen[pos] = true;
@@ -699,6 +803,11 @@ pub(crate) fn build_table_xml_from_cache(
             } else {
                 (0..items.len()).collect()
             };
+            let mut positions = vec![0; items.len()];
+            for (position, &index) in ordered_indices.iter().enumerate() {
+                positions[index] = position;
+            }
+            item_positions.insert(i, positions);
             let mut items_xml = String::new();
             for k_idx in ordered_indices {
                 let s = &items[k_idx];
@@ -710,6 +819,11 @@ pub(crate) fn build_table_xml_from_cache(
                 } else {
                     String::new()
                 };
+                let caption = if group.is_none() && shared[i].is_calculated(k_idx) {
+                    format!(r#"{caption} f="1""#)
+                } else {
+                    caption
+                };
                 let folded = if group.map_or_else(|| member_is_selected(s, &closed), |g| g.hidden(k_idx, &closed)) { r#" sd="0""# } else { "" };
                 if group.map_or_else(|| member_is_selected(s, &hidden_set), |g| g.hidden(k_idx, &hidden_set)) {
                     let _ = write!(items_xml, "<item{caption}{folded} h=\"1\" x=\"{k_idx}\"/>");
@@ -719,6 +833,7 @@ pub(crate) fn build_table_xml_from_cache(
             }
             let mut extra_sub_items = 0usize;
             if let Some(ext) = ext
+                && opts.subtotal_pos != crate::pivot_engine::SubtotalPos::Off
                 && let Some(aggs) = ext.effective_subtotal_mode().custom_aggs()
             {
                 for &agg in aggs {
@@ -727,7 +842,9 @@ pub(crate) fn build_table_xml_from_cache(
                         extra_sub_items += 1;
                     }
                 }
-            } else {
+            } else if !on_axis || opts.subtotal_pos != crate::pivot_engine::SubtotalPos::Off
+                && ext.is_none_or(|e| e.effective_subtotal_mode().is_enabled())
+            {
                 items_xml.push_str("<item t=\"default\"/>");
                 extra_sub_items = 1;
             }
@@ -739,7 +856,11 @@ pub(crate) fn build_table_xml_from_cache(
                 row_pos.is_some()
                     && opts.report_layout != crate::pivot_engine::ReportLayout::Tabular,
             );
-            let pf_show_all = u8::from(ext.is_some_and(|e| e.show_all_items));
+            let pf_show_all = u8::from(
+                ext.is_some_and(|e| e.show_all_items)
+                    || row_pos.is_some() && opts.show_empty_rows
+                    || col_pos.is_some() && opts.show_empty_cols,
+            );
             let repeat = row_pos.and_then(|p| opts.row_ext.get(p))
                 .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))).is_some_and(|f| f.repeat_labels)
                 || opts.repeat_labels && (row_pos.is_some() || col_pos.is_some());
@@ -761,6 +882,9 @@ pub(crate) fn build_table_xml_from_cache(
     let values_on_rows = k > 1 && opts.values_axis == crate::pivot_engine::ValuesAxis::Row;
     let val_row_pos = opts.values_pos.unwrap_or(row_fields.len()).min(row_fields.len());
     let val_col_pos = opts.values_pos.unwrap_or(col_fields.len()).min(col_fields.len());
+    let position_of = |field: usize, index: usize| {
+        item_positions.get(&field).and_then(|positions| positions.get(index)).copied().unwrap_or(index)
+    };
     let axis_items = |fields: &[usize],
                       path: Option<&Vec<String>>,
                       kind: &str,
@@ -807,7 +931,8 @@ pub(crate) fn build_table_xml_from_cache(
                     .and_then(|key| match groups.at(f) {
                         Some(g) => g.item_index(key),
                         None => shared[f].member_index(key),
-                    });
+                    })
+                    .map(|index| position_of(f, index));
                 if let Some(idx) = idx {
                     let _ = write!(item, r#"<x v="{idx}"/>"#);
                 } else {
@@ -946,7 +1071,7 @@ pub(crate) fn build_table_xml_from_cache(
         let mut inner = String::new();
         for ((fi, field), selected) in page_fields.iter().zip(&page_selections) {
             if let [item_idx] = selected.as_slice() && !opts.page_multiple.contains(&field.col) {
-                let _ = write!(inner, "<pageField fld=\"{fi}\" item=\"{item_idx}\" hier=\"-1\"/>");
+                let _ = write!(inner, "<pageField fld=\"{fi}\" item=\"{}\" hier=\"-1\"/>", position_of(*fi, *item_idx));
             } else {
                 let _ = write!(inner, "<pageField fld=\"{fi}\" hier=\"-1\"/>");
             }
@@ -955,7 +1080,12 @@ pub(crate) fn build_table_xml_from_cache(
     };
 
     let mut data_fields_xml = String::new();
-    for (idx, (v, caption)) in spec.values.iter().zip(model.value_captions(source_sheet)).enumerate() {
+    let captions = model.value_captions(source_sheet);
+    // A data field may not reuse the name of a cache field, so the calculated one gets the usual
+    // trailing blank that keeps its caption looking the same.
+    let mut used_names: HashSet<String> = cache.names.iter().chain(&captions)
+        .chain(cache.valid_calc_fields.iter().map(|(name, _)| name)).map(|name| name.to_lowercase()).collect();
+    for (idx, (v, caption)) in spec.values.iter().zip(captions).enumerate() {
         let fi = v.col.saturating_sub(c1) as usize;
         if fi >= n_fields {
             continue;
@@ -980,7 +1110,7 @@ pub(crate) fn build_table_xml_from_cache(
                     crate::pivot_multi::NEXT_ITEM => 1_048_829,
                     _ => groups.at(idx).and_then(|g| g.item_index(item))
                         .or_else(|| shared.get(idx).and_then(|m| m.member_index(item)))
-                        .unwrap_or(0),
+                        .map_or(0, |index| position_of(idx, index)),
                 };
                 (idx.to_string(), pos.to_string())
             }
@@ -1020,12 +1150,15 @@ pub(crate) fn build_table_xml_from_cache(
             esc(&caption)
         );
     }
-    for (ci, (cname, _)) in valid_calc_fields.iter().enumerate() {
-        let fi = calc_field_base_idx + ci;
+    for (fi, cname) in &valid_calc_fields {
+        let mut caption = format!("{cname} ");
+        while !used_names.insert(caption.to_lowercase()) {
+            caption.push(' ');
+        }
         let _ = write!(
             data_fields_xml,
             "<dataField name=\"{}\" fld=\"{fi}\" baseField=\"0\" baseItem=\"0\"/>",
-            esc(cname)
+            esc(&caption)
         );
     }
     let data_fields_section = if k > 0 {
@@ -1161,6 +1294,16 @@ pub(crate) fn build_table_xml_from_cache(
             );
         }
         extensions.push_str("</cellan:solveOrder></ext>");
+    }
+    if !opts.page_groups.is_empty()
+        && let Ok(json) = serde_json::to_string(
+            &opts.page_groups.iter().filter_map(|(col, rule)| Some((col.checked_sub(c1)?, rule))).collect::<Vec<_>>())
+    {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{0B7D2C35-41C8-4E0B-9C0F-6D0E5A8F7721}}"><cellan:pageGroups xmlns:cellan="{REFRESH_POLICY_NS}">{}</cellan:pageGroups></ext>"#,
+            esc(&json)
+        );
     }
     if !opts.slicer_filters.is_empty() {
         let _ = write!(
@@ -1313,6 +1456,7 @@ enum ColBuildOut {
         vals: Vec<f64>,
         present: Vec<u64>,
         bounds: Option<(f64, f64)>,
+        has_blank: bool,
     },
     Shared {
         items: CacheItems,
@@ -1326,7 +1470,7 @@ enum RecCol {
     Shared { ids: Vec<u32>, blank_id: Option<u32> },
 }
 
-fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
+pub(crate) fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
     let first_rec = r1.saturating_add(1);
     if first_rec > r2 {
         return r1;
@@ -1490,6 +1634,7 @@ fn build_one_column(
                 vals: Vec::new(),
                 present: Vec::new(),
                 bounds: None,
+                has_blank: false,
             }
         } else {
             ColBuildOut::Shared {
@@ -1517,6 +1662,7 @@ fn build_one_column(
             Vec::new()
         };
         let mut bounds: Option<(f64, f64)> = None;
+        let mut found = 0usize;
         for (page_idx, slab_opt) in col_slabs.iter().enumerate() {
             let Some(slab) = *slab_opt else {
                 continue;
@@ -1550,6 +1696,7 @@ fn build_one_column(
                                 vals[row_idx] = n;
                                 present[row_idx / 64] |= 1u64 << (row_idx % 64);
                             }
+                            found += 1;
                             bounds = Some(match bounds {
                                 Some((mn, mx)) => (mn.min(n), mx.max(n)),
                                 None => (n, n),
@@ -1576,7 +1723,8 @@ fn build_one_column(
                                     vals[row_idx] = *n;
                                     present[row_idx / 64] |= 1u64 << (row_idx % 64);
                                 }
-                                bounds = Some(match bounds {
+                                found += 1;
+                            bounds = Some(match bounds {
                                     Some((mn, mx)) => (mn.min(*n), mx.max(*n)),
                                     None => (*n, *n),
                                 });
@@ -1606,7 +1754,8 @@ fn build_one_column(
                                     vals[row_idx] = n;
                                     present[row_idx / 64] |= 1u64 << (row_idx % 64);
                                 }
-                                bounds = Some(match bounds {
+                                found += 1;
+                            bounds = Some(match bounds {
                                     Some((mn, mx)) => (mn.min(n), mx.max(n)),
                                     None => (n, n),
                                 });
@@ -1616,7 +1765,7 @@ fn build_one_column(
                 }
             }
         }
-        return ColBuildOut::Numeric { vals, present, bounds };
+        return ColBuildOut::Numeric { vals, present, bounds, has_blank: found < n_records };
     }
 
     // Shared dictionary column: single columnar pass with fast FxHash dedup + cached date styles.
@@ -1637,8 +1786,7 @@ fn build_one_column(
     #[inline]
     fn ensure_blank(items: &mut CacheItems, blank_id: &mut Option<u32>) {
         if blank_id.is_none() {
-            let id = items.values.len() as u32;
-            items.insert(&Value::Empty, false);
+            let id = items.insert(&Value::Empty, false) as u32;
             *blank_id = Some(id);
         }
     }
@@ -1650,8 +1798,7 @@ fn build_one_column(
                 return id;
             }
             if crate::formula::serial_to_date_in(date_system, n).is_some() {
-                let id = items.values.len() as u32;
-                items.insert(&Value::Number(n), true);
+                let id = items.insert(&Value::Number(n), true) as u32;
                 date_cache.insert(bits, id);
                 return id;
             }
@@ -1659,8 +1806,7 @@ fn build_one_column(
         if let Some(&id) = num_cache.get(&bits) {
             return id;
         }
-        let id = items.values.len() as u32;
-        items.insert(&Value::Number(n), false);
+        let id = items.insert(&Value::Number(n), false) as u32;
         num_cache.insert(bits, id);
         id
     };
@@ -1739,8 +1885,7 @@ fn build_one_column(
                                     }
                                     existing
                                 } else {
-                                    let id = items.values.len() as u32;
-                                    items.insert(&dict[code], false);
+                                    let id = items.insert(&dict[code], false) as u32;
                                     str_cache.insert(s.as_ref(), id);
                                     if shared {
                                         ptr_cache.insert(ptr, id);
@@ -1749,8 +1894,7 @@ fn build_one_column(
                                 }
                             }
                             other => {
-                                let id = items.values.len() as u32;
-                                items.insert(other, false);
+                                let id = items.insert(other, false) as u32;
                                 id
                             }
                         };
@@ -1818,8 +1962,7 @@ fn build_one_column(
                                 }
                                 existing
                             } else {
-                                let id = items.values.len() as u32;
-                                items.insert(v, false);
+                                let id = items.insert(v, false) as u32;
                                 str_cache.insert(s.as_ref(), id);
                                 if shared {
                                     ptr_cache.insert(ptr, id);
@@ -1833,8 +1976,7 @@ fn build_one_column(
                         Value::Bool(b) => {
                             let slot = &mut bool_ids[usize::from(*b)];
                             let id = *slot.get_or_insert_with(|| {
-                                let id = items.values.len() as u32;
-                                items.insert(v, false);
+                                let id = items.insert(v, false) as u32;
                                 id
                             });
                             if collect_records {
@@ -1846,8 +1988,7 @@ fn build_one_column(
                             {
                                 id
                             } else {
-                                let id = items.values.len() as u32;
-                                items.insert(v, false);
+                                let id = items.insert(v, false) as u32;
                                 err_ids.push((*e, id));
                                 id
                             };
@@ -1894,8 +2035,7 @@ fn build_one_column(
                                 }
                                 existing
                             } else {
-                                let id = items.values.len() as u32;
-                                items.insert(&cell.value, false);
+                                let id = items.insert(&cell.value, false) as u32;
                                 str_cache.insert(s.as_ref(), id);
                                 if shared {
                                     ptr_cache.insert(ptr, id);
@@ -1909,8 +2049,7 @@ fn build_one_column(
                         Value::Bool(b) => {
                             let slot = &mut bool_ids[usize::from(*b)];
                             let id = *slot.get_or_insert_with(|| {
-                                let id = items.values.len() as u32;
-                                items.insert(&cell.value, false);
+                                let id = items.insert(&cell.value, false) as u32;
                                 id
                             });
                             if collect_records {
@@ -1922,8 +2061,7 @@ fn build_one_column(
                             {
                                 id
                             } else {
-                                let id = items.values.len() as u32;
-                                items.insert(&cell.value, false);
+                                let id = items.insert(&cell.value, false) as u32;
                                 err_ids.push((*e, id));
                                 id
                             };
@@ -2022,6 +2160,7 @@ fn write_cache_field_xml(
     name: &str,
     is_numeric: bool,
     bounds: Option<(f64, f64)>,
+    has_blank: bool,
     shared: &CacheItems,
     date_system: DateSystem,
     grouped_dates: bool,
@@ -2035,13 +2174,7 @@ fn write_cache_field_xml(
         if as_dates { 14 } else { 0 }
     );
     if is_numeric {
-        out.push_str(
-            r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1""#,
-        );
-        if let Some((lo, hi)) = bounds {
-            let _ = write!(out, r#" minValue="{lo}" maxValue="{hi}""#);
-        }
-        out.push_str("/>");
+        cache_items::append_numeric_xml(out, bounds, has_blank, date_system);
     } else {
         shared.append_xml(out, date_system, grouped_dates);
     }

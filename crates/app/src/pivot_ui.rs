@@ -20,6 +20,8 @@ mod slicer_ui;
 mod wps_interact;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod accuracy_tests;
 pub(crate) use calc_dialogs::{PivotCalcFieldDialog, PivotCalcItemDialog, PivotSolveOrderDialog};
 pub(crate) use output::validate_output;
 pub(crate) use slicer_ui::{
@@ -77,6 +79,48 @@ fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
         parts.into_iter().next().unwrap_or_default()
     } else {
         format!("({})", parts.join(","))
+    }
+}
+
+/// A slicer selection that a connected report has to take over.
+struct SlicerFollow {
+    pivot_id: u64,
+    col: u32,
+    cache_name: String,
+    keep: Vec<String>,
+    timeline_range: Option<(String, String)>,
+}
+
+/// The same report as far as a user can tell; refresh and save bookkeeping is left out.
+fn same_pivot_settings(a: &PivotTableModel, b: &PivotTableModel) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.source_sheet == b.source_sheet
+        && a.source_name == b.source_name
+        && a.target_sheet == b.target_sheet
+        && a.anchor == b.anchor
+        && a.rect == b.rect
+        && a.spec == b.spec
+        && a.options == b.options
+}
+
+/// The field a sort by value applies to when a cell without a field of its own is selected:
+/// the level that the clicked row belongs to, or the columns on the grand total row.
+fn value_sort_target(model: &PivotTableModel, rel_r: usize, rel_c: usize) -> Option<(bool, usize)> {
+    let meta = &model.last_meta;
+    let level = |paths: &[Option<Vec<String>>], at: usize, fields: usize| {
+        paths.get(at).and_then(Option::as_ref).map(Vec::len).filter(|&n| n > 0)
+            .unwrap_or(fields).min(fields).saturating_sub(1)
+    };
+    let (rows, cols) = (model.spec.rows.len(), model.spec.cols.len());
+    let on_columns = || (cols > 0).then(|| (false, level(&meta.col_paths_by_grid_col, rel_c, cols)));
+    let kind = meta.row_kinds.get(rel_r).copied();
+    match kind {
+        Some(PivotRowKind::GrandTotal) if cols > 0 => on_columns(),
+        _ if rows == 0 => on_columns(),
+        Some(PivotRowKind::Detail | PivotRowKind::CalcItem) => Some((true, level(&meta.row_paths_by_grid_row, rel_r, rows))),
+        Some(PivotRowKind::Subtotal(d) | PivotRowKind::GroupHeader(d)) => Some((true, d.min(rows - 1))),
+        _ => Some((true, 0)),
     }
 }
 
@@ -509,6 +553,8 @@ pub(crate) enum FieldSettingsPopup {
 /// A shared slicer can change several reports. A plain refresh changes none yet.
 #[derive(Default)]
 struct PivotRefreshBefore {
+    /// Whether the command recorded the reports before it edited them.
+    captured: bool,
     changed: std::collections::HashMap<u64, PivotTableModel>,
 }
 
@@ -519,10 +565,11 @@ impl PivotRefreshBefore {
             .filter(|p| current.get(&p.id).is_some_and(|&model| model != p))
             .map(|p| (p.id, p))
             .collect();
-        Self { changed }
+        Self { captured: true, changed }
     }
 
     fn coalesce(&mut self, later: Self) {
+        self.captured &= later.captured;
         for (id, model) in later.changed {
             self.changed.entry(id).or_insert(model);
         }
@@ -703,6 +750,7 @@ pub(crate) enum GroupByCacheKey {
         auto_end: bool,
     },
     Manual(std::sync::Arc<std::collections::BTreeMap<String, String>>),
+    DateBounds { part: Box<GroupByCacheKey>, start_bits: Option<u64>, end_bits: Option<u64> },
 }
 
 impl GroupByCacheKey {
@@ -747,6 +795,11 @@ impl GroupByCacheKey {
                 auto_end: *auto_end,
             },
             GroupBy::Manual(map) => Self::Manual(std::sync::Arc::clone(map)),
+            GroupBy::DateBounds { part, start, end } => Self::DateBounds {
+                part: Box::new(Self::from_group(part)),
+                start_bits: start.map(f64_cache_bits),
+                end_bits: end.map(f64_cache_bits),
+            },
         }
     }
 }
@@ -906,6 +959,8 @@ pub(crate) struct PivotUiState {
     pub slicer_drag_before: Option<Vec<PivotTableModel>>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
     ready_bg_writeback: Option<BgPreparedWriteback>,
+    /// Set for the next `commit_computed_pivot` when its command recorded the reports first.
+    before_captured: bool,
     bg_filter_pages_rx: Option<std::sync::mpsc::Receiver<filter_pages::BgFilterPagesDone>>,
     ready_bg_filter_pages: Option<filter_pages::ReadyBgFilterPages>,
     bg_drill_rx: Option<std::sync::mpsc::Receiver<BgDrillDownDone>>,
@@ -1319,7 +1374,10 @@ impl SheetApp {
                     profile_source_fields(sh, &self.wb.styles, rect)
                 };
                 let presets = suggest_presets(rect, &profiles);
-                let source_text = pivot_source_label(sh, rect);
+                let source_text = match moving {
+                    Some(i) => pivot_model_source_text(&self.wb.pivots[i]),
+                    None => picked_source_label(sh, explicit_rect.unwrap_or(sel_rect), rect),
+                };
                 (si, rect, source_text, true, profiles, presets)
             } else {
                 (
@@ -1575,6 +1633,7 @@ impl SheetApp {
         );
         model.options = opts;
         model.source_name = pivot_source_name(&wiz.source_text);
+        model.options.source_whole_columns = is_whole_column_text(&wiz.source_text);
         model.ensure_ext_synced();
         model.last_source_rev = src_rev;
 
@@ -1764,7 +1823,95 @@ impl SheetApp {
         let _ = self.recompute_pivot_by_id_checked(pivot_id, label, record_undo);
     }
 
+    fn settle_pivot_source(&self, src_idx: usize, model: &mut PivotTableModel) -> bool {
+        sheetcore::formula::with_date_system(self.wb.date_system, || {
+            sheetcore::pivot_source::settle(&self.wb.sheets[src_idx], &self.wb.styles, model)
+        })
+    }
+
+    /// Keeps a slicer and the item list of the same field in step after either was edited.
+    fn settle_pivot_selection(&mut self, pivot_id: u64) {
+        let Some(before) = self.pivot_ui.pending_undo_pivots_before.as_ref()
+            .and_then(|models| models.iter().find(|p| p.id == pivot_id)) else { return };
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else { return };
+        let Some(si) = self.source_sheet_index_of(&self.wb.pivots[pidx]) else { return };
+        if self.wb.pivots[pidx].spec == before.spec && self.wb.pivots[pidx].options == before.options {
+            return;
+        }
+        let mut model = self.wb.pivots[pidx].clone();
+        let changed = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            sheetcore::pivot_source::settle_selection(&self.wb.sheets[si], &self.wb.styles, before, &mut model)
+        });
+        if changed {
+            self.wb.pivots[pidx] = model;
+        }
+    }
+
+    /// The selections that reports sharing a slicer with `pivot_id` still have to follow.
+    fn shared_slicer_followers(&self, pivot_id: u64) -> Vec<SlicerFollow> {
+        let models = &self.wb.pivots;
+        let Some(before) = self.pivot_ui.pending_undo_pivots_before.as_ref()
+            .and_then(|models| models.iter().find(|p| p.id == pivot_id)) else { return Vec::new() };
+        let Some(edited) = models.iter().find(|p| p.id == pivot_id) else { return Vec::new() };
+        let mut out = Vec::new();
+        for slicer in edited.options.slicers.iter().filter(|s| !s.cache_name.is_empty()) {
+            let Some(old) = before.options.slicers.iter().find(|s| s.id == slicer.id) else { continue };
+            let keep = slicer_ui::slicer_active_keep_slice(edited, slicer.col);
+            if keep == slicer_ui::slicer_active_keep_slice(before, old.col) && slicer.timeline_range == old.timeline_range {
+                continue;
+            }
+            for peer in models.iter().filter(|p| p.id != pivot_id) {
+                let Some(linked) = peer.options.slicers.iter().find(|s| s.cache_name == slicer.cache_name) else { continue };
+                if slicer_ui::slicer_active_keep_slice(peer, linked.col) != keep || linked.timeline_range != slicer.timeline_range {
+                    out.push(SlicerFollow {
+                        pivot_id: peer.id,
+                        col: linked.col,
+                        cache_name: slicer.cache_name.clone(),
+                        keep: keep.to_vec(),
+                        timeline_range: slicer.timeline_range.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Recomputes one report, then every report that shares a slicer whose selection changed.
     pub(crate) fn recompute_pivot_by_id_checked(
+        &mut self,
+        pivot_id: u64,
+        label: &str,
+        record_undo: bool,
+    ) -> bool {
+        self.settle_pivot_selection(pivot_id);
+        let followers = self.shared_slicer_followers(pivot_id);
+        if !self.recompute_one_pivot(pivot_id, label, record_undo) {
+            return false;
+        }
+        let mut refused = None;
+        for follow in followers {
+            let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == follow.pivot_id) else { continue };
+            let model = &self.wb.pivots[pidx];
+            if let Err(reason) = self.check_pivot_write(model.target_sheet, model.rect) {
+                refused = Some(format!("共用切片器的透视表「{}」没有同步筛选：{reason}", model.name));
+                continue;
+            }
+            self.capture_pivot_undo_before();
+            let model = &mut self.wb.pivots[pidx];
+            slicer_ui::set_slicer_keep_non_intrusive(model, follow.col, follow.keep);
+            for slicer in model.options.slicers.iter_mut().filter(|s| s.cache_name == follow.cache_name) {
+                slicer.timeline_range.clone_from(&follow.timeline_range);
+            }
+            self.settle_pivot_selection(follow.pivot_id);
+            self.recompute_one_pivot(follow.pivot_id, label, record_undo);
+        }
+        if let Some(reason) = refused {
+            self.status = reason;
+        }
+        true
+    }
+
+    fn recompute_one_pivot(
         &mut self,
         pivot_id: u64,
         label: &str,
@@ -1797,7 +1944,8 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             return false;
         };
-        let pending_before = self.pivot_ui.pending_undo_pivots_before.take();
+        let mut pending_before = self.pivot_ui.pending_undo_pivots_before.take();
+        let captured = pending_before.is_some();
         let Some(src_idx) = self.source_sheet_index_of(&self.wb.pivots[pidx]) else {
             self.status = format!("找不到透视表源工作表「{}」", self.wb.pivots[pidx].source_sheet);
             if let Some(before) = pending_before {
@@ -1817,11 +1965,19 @@ impl SheetApp {
                 }
                 return false;
             };
-            let cols_fit = model_snap.spec.rows.iter().chain(&model_snap.spec.cols).map(|f| f.col)
-                .chain(model_snap.spec.values.iter().map(|f| f.col))
-                .chain(model_snap.spec.filters.iter().map(|f| f.col))
-                .all(|col| (rect.1..=rect.3).contains(&col));
-            if si != src_idx || rect.2 <= rect.0 || rect.1 != model_snap.spec.source.1 || !cols_fit {
+            let same_place = si == src_idx && rect.2 > rect.0 && rect.1 == model_snap.spec.source.1;
+            let field_count = |m: &PivotTableModel| m.spec.rows.len() + m.spec.cols.len() + m.spec.values.len() + m.spec.filters.len();
+            let cols_fit = same_place && {
+                let mut moved = model_snap.clone_for_compute();
+                moved.spec.source = rect;
+                self.settle_pivot_source(src_idx, &mut moved);
+                field_count(&moved) == field_count(&model_snap)
+                    && moved.spec.rows.iter().chain(&moved.spec.cols).map(|f| f.col)
+                        .chain(moved.spec.values.iter().map(|f| f.col))
+                        .chain(moved.spec.filters.iter().map(|f| f.col))
+                        .all(|col| (rect.1..=rect.3).contains(&col))
+            };
+            if !cols_fit {
                 self.status = format!("数据源「{name}」的位置或字段已改变，请重新选择数据源");
                 if let Some(before) = pending_before {
                     self.restore_pivot_refresh_models(before);
@@ -1829,6 +1985,13 @@ impl SheetApp {
                 return false;
             }
             model_snap.spec.source = rect;
+        } else if model_snap.options.source_whole_columns {
+            let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
+            model_snap.spec.source = sheetcore::pivot_source::whole_column_source(
+                &self.wb.sheets[src_idx],
+                model_snap.spec.source,
+                &excluded,
+            );
         } else if model_snap.options.auto_expand_source {
             let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
             if let Some(expanded) = detect_expanded_source_excluding(
@@ -1839,14 +2002,26 @@ impl SheetApp {
                 model_snap.spec.source = expanded;
             }
         }
+        // Columns, date ranges and automatic groups follow the source before anything is computed.
+        let mut settled = self.wb.pivots[pidx].clone();
+        settled.spec.source = model_snap.spec.source;
+        if self.settle_pivot_source(src_idx, &mut settled) {
+            model_snap = settled.clone_for_compute();
+            settled.spec.source = self.wb.pivots[pidx].spec.source;
+            pending_before.get_or_insert_with(|| self.wb.pivots.clone());
+            self.wb.pivots[pidx] = settled;
+        } else {
+            self.wb.pivots[pidx].options.source_fields = settled.options.source_fields;
+        }
         let src_rev = self.wb.sheets[src_idx].cell_revision();
         let src_rect = model_snap.spec.source;
         let row_span = src_rect.2.saturating_sub(src_rect.0);
 
         if row_span > 8_000 {
-            let before = pending_before
+            let mut before = pending_before
                 .map(|models| PivotRefreshBefore::capture(models, &self.wb.pivots))
                 .unwrap_or_default();
+            before.captured = captured;
             let doc_uid = self.doc_uid;
             let coord_epoch = self.wb.coord_epoch();
             let source_id = self.wb.sheets[src_idx].identity;
@@ -1972,6 +2147,7 @@ impl SheetApp {
                 vec![self.wb.pivots[pidx].clone()]
             }
         });
+        self.pivot_ui.before_captured = captured;
         self.commit_computed_pivot(
             pivot_id,
             src_rev,
@@ -1993,9 +2169,7 @@ impl SheetApp {
         let src_si = self
             .source_sheet_index_of(&p)
             .unwrap_or_else(|| self.sheet_idx.min(self.wb.sheets.len().saturating_sub(1)));
-        let source_text = p.source_name.clone().unwrap_or_else(|| crate::range_label(
-            (p.spec.source.0, p.spec.source.1), (p.spec.source.2, p.spec.source.3),
-        ));
+        let source_text = pivot_model_source_text(&p);
         self.pivot_ui.options_pivot_id = None;
         self.pivot_ui.options_draft = None;
         self.pivot_ui.change_source = Some(PivotChangeSourceDialog {
@@ -2028,9 +2202,7 @@ impl SheetApp {
         let src_si = self
             .source_sheet_index_of(&p)
             .unwrap_or_else(|| self.sheet_idx.min(self.wb.sheets.len().saturating_sub(1)));
-        self.pivot_ui.source_range_edit = p.source_name.clone().unwrap_or_else(|| crate::range_label(
-            (p.spec.source.0, p.spec.source.1), (p.spec.source.2, p.spec.source.3),
-        ));
+        self.pivot_ui.source_range_edit = pivot_model_source_text(&p);
         self.pivot_ui.change_source = None;
         self.pivot_ui.options_pivot_id = Some(pid);
         self.pivot_ui.options_draft = Some(PivotOptionsDraft {
@@ -2069,6 +2241,7 @@ impl SheetApp {
             desired_auto_expand,
         )?;
         updated.source_name = pivot_source_name(source_text);
+        updated.options.source_whole_columns = is_whole_column_text(source_text);
         let pivot_name = updated.name.clone();
         let src_sheet_name = updated.source_sheet.clone();
         let src_label = format!(
@@ -2223,6 +2396,15 @@ impl SheetApp {
         }
     }
 
+    /// An edit whose report is still being computed is not in the history yet. Undo has to
+    /// see it there first, or it would take back an older step and the result would then be
+    /// written over the restored layout.
+    pub(crate) fn settle_pivot_refresh_before_undo(&mut self) {
+        if self.editing.is_none() {
+            self.finish_pivot_refreshes_before_park();
+        }
+    }
+
     // Replacing an entire document from a restore point still needs a barrier.
     // Ordinary switches and opens transfer the receiver without waiting.
     pub(crate) fn finish_pivot_refreshes_before_park(&mut self) {
@@ -2297,6 +2479,7 @@ impl SheetApp {
                     self.recompute_pivot_by_id(done.pivot_id, &done.label, record_undo);
                     return;
                 }
+                let captured = done.before.captured;
                 let pivots_before = if done.record_undo || self.net.is_some() || self.doc.collab.room_lost {
                     done.before.materialize(&self.wb.pivots)
                 } else {
@@ -2316,6 +2499,7 @@ impl SheetApp {
                 if let Some(prev) = std::mem::replace(&mut self.pivot_ui.ready_bg_writeback, prepared) {
                     crate::recalc_sched::dispose_large_value(prev);
                 }
+                self.pivot_ui.before_captured = captured;
                 self.commit_computed_pivot(
                     done.pivot_id,
                     done.source_rev,
@@ -2357,6 +2541,7 @@ impl SheetApp {
         pivots_before: Vec<PivotTableModel>,
     ) -> bool {
         let prepared = self.pivot_ui.ready_bg_writeback.take();
+        let before_captured = std::mem::take(&mut self.pivot_ui.before_captured);
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             if let Some(stale) = prepared {
                 crate::recalc_sched::dispose_large_value(stale);
@@ -2526,26 +2711,40 @@ impl SheetApp {
 
         let post_write_digests =
             self.capture_same_sheet_source_digests(target_sheet, rev_after_write);
+        // Choosing the option that is already active must not add an empty undo step. Without a
+        // copy made before the command, an edit could go unnoticed here.
+        let nothing_changed = record_undo
+            && before_captured
+            && linked_charts.is_empty()
+            && matches!(&prepared_diff, PreparedPivotDiff::Full { deltas, col_widths } if deltas.is_empty() && col_widths.is_empty())
+            && pivots_before.len() == self.wb.pivots.len()
+            && pivots_before.iter().zip(&self.wb.pivots).all(|(old, new)| same_pivot_settings(old, new));
         if record_undo {
             let PreparedPivotDiff::Full { deltas, col_widths } = prepared_diff else {
                 unreachable!("record_undo always builds full deltas")
             };
-            self.commit_pivot_tx(
-                label.to_string(),
-                (self.sheet_idx, self.sel.0, self.sel.1),
-                PivotUndoEdit {
-                    relocation: None,
-                    target_sheet,
-                    inserted_sheets: Vec::new(),
-                    linked_charts,
-                    deltas,
-                    col_widths,
-                    pivots_before,
-                    pivots_after: self.wb.pivots.clone(),
-                    removed_before,
-                    removed_after: self.wb.pivots_removed_parts.clone(),
-                },
-            );
+            if nothing_changed {
+                for (old, new) in pivots_before.iter().zip(&mut self.wb.pivots) {
+                    new.modified = old.modified;
+                }
+            } else {
+                self.commit_pivot_tx(
+                    label.to_string(),
+                    (self.sheet_idx, self.sel.0, self.sel.1),
+                    PivotUndoEdit {
+                        relocation: None,
+                        target_sheet,
+                        inserted_sheets: Vec::new(),
+                        linked_charts,
+                        deltas,
+                        col_widths,
+                        pivots_before,
+                        pivots_after: self.wb.pivots.clone(),
+                        removed_before,
+                        removed_after: self.wb.pivots_removed_parts.clone(),
+                    },
+                );
+            }
         } else {
             let was_shared_only = self.only_shared_cell_edits();
             let (mut changed, sync_payload) = match prepared_diff {
@@ -4403,16 +4602,7 @@ impl SheetApp {
                 field_idx: Some(field_idx),
                 ..
             } => Some((is_row, field_idx)),
-            _ => {
-                let m = &self.wb.pivots[pidx];
-                if !m.spec.rows.is_empty() {
-                    Some((true, 0))
-                } else if !m.spec.cols.is_empty() {
-                    Some((false, 0))
-                } else {
-                    None
-                }
-            }
+            _ => value_sort_target(&self.wb.pivots[pidx], rel_r, rel_c),
         };
         let Some((is_row, fi)) = target else {
             self.status = "当前透视表没有可排序的行或列字段".into();
@@ -4576,7 +4766,7 @@ impl SheetApp {
                         };
                         wiz.source_sheet_idx = picked_si;
                         wiz.source_sheet_name = sh.name.clone();
-                        wiz.source_text = pivot_source_label(sh, rect);
+                        wiz.source_text = picked_source_label(sh, sr, rect);
                         self.sync_pivot_wizard_source(&mut wiz, true);
                         if self.sheet_idx != wiz.dest_sheet_idx
                             && wiz.dest_sheet_idx < self.wb.sheets.len()
@@ -6344,7 +6534,7 @@ impl SheetApp {
                             });
                         }
                         if let Some(ci) = remove_cf {
-                            let (nm, _) = edit_model.options.calc_fields.remove(ci);
+                            let (nm, _) = edit_model.options.remove_calc_field(ci, edit_model.spec.values.len());
                             *changed_label = Some(format!("删除计算字段「{nm}」"));
                         }
                     });
@@ -8034,7 +8224,7 @@ impl SheetApp {
                     if !en {
                         return g.label();
                     }
-                    match g {
+                    match g.part() {
                         GroupBy::None => "Ungrouped".into(),
                         GroupBy::Year => "Years".into(),
                         GroupBy::Quarter => "Quarters".into(),
@@ -8052,6 +8242,7 @@ impl SheetApp {
                             format!("{start} to {end}, by {step}")
                         }
                         GroupBy::Manual(_) => "Manual Group".into(),
+                        GroupBy::DateBounds { .. } => "Dates".into(),
                     }
                 };
 
@@ -8845,7 +9036,7 @@ impl SheetApp {
                     normalize_source_rect(sh, sr)
                 };
                 dlg.source_sheet_idx = picked_si;
-                dlg.source_text = pivot_source_label(sh, rect);
+                dlg.source_text = picked_source_label(sh, sr, rect);
                 dlg.error_msg = None;
                 dlg.picking = false;
                 dlg.pick_saw_grid_press = false;
@@ -9680,7 +9871,8 @@ impl SheetApp {
                 let src_sh = &self.wb.sheets[src_idx];
                 let rev = src_sh.cell_revision();
                 let rev_changed = rev != model.last_source_rev;
-                let extra_rows = if model.options.auto_expand_source {
+                let whole_columns = model.options.source_whole_columns;
+                let extra_rows = if model.options.auto_expand_source || whole_columns {
                     let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
                     let mut excl_fp = 0xcbf29ce484222325u64 ^ (excluded.len() as u64);
                     for &(er1, ec1, er2, ec2) in &excluded {
@@ -9698,12 +9890,12 @@ impl SheetApp {
                     {
                         cached_extra
                     } else {
-                        let computed = detect_expanded_source_excluding(
-                            src_sh,
-                            model.spec.source,
-                            &excluded,
-                        )
-                        .map(|nr| nr.2.saturating_sub(model.spec.source.2))
+                        let expanded = if whole_columns {
+                            Some(sheetcore::pivot_source::whole_column_source(src_sh, model.spec.source, &excluded))
+                        } else {
+                            detect_expanded_source_excluding(src_sh, model.spec.source, &excluded)
+                        };
+                        let computed = expanded.map(|nr| nr.2.saturating_sub(model.spec.source.2))
                         .unwrap_or(0);
                         expand_cache_updates.push((
                             model.id,
@@ -10344,7 +10536,7 @@ fn pivot_output_rect(model: &PivotTableModel, computed: &ComputedPivot) -> Regio
 
 fn pivot_source_watch_rect(model: &PivotTableModel) -> Region {
     let (r1, c1, r2, c2) = model.spec.source;
-    if model.options.auto_expand_source {
+    if model.options.auto_expand_source || model.options.source_whole_columns {
         (
             r1,
             c1,
@@ -10485,6 +10677,36 @@ fn pivot_source_label(sheet: &Sheet, rect: Region) -> String {
     })
 }
 
+/// Label for a range the user dragged. Whole columns stay whole columns (`A:E`).
+fn picked_source_label(sheet: &Sheet, picked: Region, rect: Region) -> String {
+    if picked.0 == 0 && picked.2 >= sheetcore::sync::MAX_ROWS - 1 {
+        format!("{}:{}", sheetcore::model::col_label(rect.1), sheetcore::model::col_label(rect.3))
+    } else {
+        pivot_source_label(sheet, rect)
+    }
+}
+
+/// The source of an existing report as the dialogs show it.
+fn pivot_model_source_text(model: &PivotTableModel) -> String {
+    let (r1, c1, r2, c2) = model.spec.source;
+    match &model.source_name {
+        Some(name) => name.clone(),
+        None if model.options.source_whole_columns => {
+            format!("{}:{}", sheetcore::model::col_label(c1), sheetcore::model::col_label(c2))
+        }
+        None => crate::range_label((r1, c1), (r2, c2)),
+    }
+}
+
+fn is_whole_column_text(raw: &str) -> bool {
+    let (_, range) = split_sheet_ref(raw.trim());
+    match parse_a1_range(range) {
+        Some(rect) => rect.0 == 0 && rect.2 >= sheetcore::sync::MAX_ROWS - 1,
+        None => range.split_once(':')
+            .is_some_and(|(a, b)| parse_col_letters(a).is_some() && parse_col_letters(b).is_some()),
+    }
+}
+
 fn pivot_source_name(raw: &str) -> Option<String> {
     let (_, range) = split_sheet_ref(raw.trim());
     (!range.is_empty() && !range.contains(':') && parse_a1_range(range).is_none())
@@ -10540,6 +10762,11 @@ fn parse_pivot_source_text(
         return Ok((si, rect));
     } else {
         return Err("请输入有效的数据区域、表格名称或区域名称".into());
+    };
+    let rect = if is_whole_column_text(trimmed) {
+        sheetcore::pivot_source::whole_column_source(sh, rect, &existing_pivot_rects(wb, sheet_idx))
+    } else {
+        rect
     };
     if rect.2 <= rect.0 || rect.3 < rect.1 {
         return Err("数据源区域至少需要 2 行（1 行表头 + 1 行数据），例如 A1:D10".into());
@@ -10634,83 +10861,11 @@ fn prepare_pivot_source_change(
         }
     };
 
-    model.ensure_ext_synced();
-    let mut pruned = 0usize;
-
-    let mut new_rows = Vec::with_capacity(model.spec.rows.len());
-    let mut new_row_ext = Vec::with_capacity(model.options.row_ext.len());
-    for (i, mut f) in std::mem::take(&mut model.spec.rows).into_iter().enumerate() {
-        let ext = model.options.row_ext.get(i).cloned().unwrap_or_default();
-        if let Some(nc) = remap_col(f.col) {
-            f.col = nc;
-            new_rows.push(f);
-            new_row_ext.push(ext);
-        } else {
-            pruned += 1;
-        }
-    }
-    model.spec.rows = new_rows;
-    model.options.row_ext = new_row_ext;
-
-    let mut new_cols = Vec::with_capacity(model.spec.cols.len());
-    let mut new_col_ext = Vec::with_capacity(model.options.col_ext.len());
-    for (i, mut f) in std::mem::take(&mut model.spec.cols).into_iter().enumerate() {
-        let ext = model.options.col_ext.get(i).cloned().unwrap_or_default();
-        if let Some(nc) = remap_col(f.col) {
-            f.col = nc;
-            new_cols.push(f);
-            new_col_ext.push(ext);
-        } else {
-            pruned += 1;
-        }
-    }
-    model.spec.cols = new_cols;
-    model.options.col_ext = new_col_ext;
-
-    let mut new_vals = Vec::with_capacity(model.spec.values.len());
-    let mut value_indices = vec![None; model.spec.values.len()];
-    let mut new_val_ext = Vec::with_capacity(model.options.val_ext.len());
-    for (i, mut f) in std::mem::take(&mut model.spec.values).into_iter().enumerate() {
-        let ext = model.options.val_ext.get(i).cloned().unwrap_or_default();
-        if let Some(nc) = remap_col(f.col) {
-            f.col = nc;
-            if let Some((base_col, item)) = f.base.take()
-                && let Some(new_base) = remap_col(base_col)
-            {
-                f.base = Some((new_base, item));
-            }
-            value_indices[i] = Some(new_vals.len());
-            new_vals.push(f);
-            new_val_ext.push(ext);
-        } else {
-            pruned += 1;
-        }
-    }
-    model.spec.values = new_vals;
-    model.options.val_ext = new_val_ext;
-
-    fields::remap_value_indices(&mut model.options, |old| value_indices.get(old).copied().flatten());
-
-    model.options.page_multiple = model.options.page_multiple.iter().filter_map(|&col| remap_col(col)).collect();
-    let mut new_filters = Vec::with_capacity(model.spec.filters.len());
-    for mut f in std::mem::take(&mut model.spec.filters) {
-        if let Some(nc) = remap_col(f.col) {
-            f.col = nc;
-            new_filters.push(f);
-        } else {
-            pruned += 1;
-        }
-    }
-    model.spec.filters = new_filters;
-
-    let mut new_slicers = Vec::with_capacity(model.options.slicers.len());
-    for mut s in std::mem::take(&mut model.options.slicers) {
-        if let Some(nc) = remap_col(s.col) {
-            s.col = nc;
-            new_slicers.push(s);
-        }
-    }
-    model.options.slicers = new_slicers;
+    let field_count = |m: &PivotTableModel| m.spec.rows.len() + m.spec.cols.len() + m.spec.values.len() + m.spec.filters.len();
+    let before = field_count(model);
+    model.remap_source_columns(&remap_col);
+    model.options.source_fields.clear();
+    let pruned = before - field_count(model);
 
     if !same_header_context || pruned > 0 {
         model.options.collapsed_rows.clear();
@@ -12583,7 +12738,7 @@ mod tests {
         app.sel_end = app.sel;
         app.pivot_quick_sort(FieldSortMode::ValueDesc(0));
         assert_eq!(
-            app.wb.pivots[0].options.row_ext[0].sort,
+            app.wb.pivots[0].options.row_ext.last().unwrap().sort,
             FieldSortMode::ValueDesc(1),
             "在第 2 个值列上执行右键按值排序应绑定到 value_idx=1"
         );

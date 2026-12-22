@@ -43,14 +43,14 @@ fn pivot_design_refresh_move_delete_and_undo_keep_generated_merges_with_the_repo
     assert!(original.iter().all(|r| app.wb.sheet(1).merges.contains(r)));
 }
 
-fn number(value: f64) -> Cell {
+pub(super) fn number(value: f64) -> Cell {
     Cell {
         value: Value::Number(value),
         formula: None,
     }
 }
 
-fn text(value: &str) -> Cell {
+pub(super) fn text(value: &str) -> Cell {
     Cell {
         value: Value::Text(value.into()),
         formula: None,
@@ -64,7 +64,7 @@ fn formula(expression: &str) -> Cell {
     }
 }
 
-fn report_app(auto_refresh: bool) -> Box<SheetApp> {
+pub(super) fn report_app(auto_refresh: bool) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
