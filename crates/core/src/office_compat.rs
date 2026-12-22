@@ -1071,8 +1071,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         };
         if has_filepass {
             match crate::crypto::biff::decrypt_workbook_stream_if_default(&mut wb_stream) {
-                Ok(()) => uses_default_password = true,
-                Err(_) => is_password_encrypted = true,
+                Ok(true) => uses_default_password = true,
+                Ok(false) | Err(_) => is_password_encrypted = true,
             }
         }
 

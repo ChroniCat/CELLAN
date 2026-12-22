@@ -3757,20 +3757,29 @@ mod tests {
             ..Default::default()
         });
         wb.sheets[0].row_styles.set_range(0, 999_999, sid);
-        let t0 = std::time::Instant::now();
-        let err = write(&dir.path().join("oob_row_styles.xls"), &wb).unwrap_err();
+        // Judge the fastest of several attempts: a scan over a million rows is slow every time,
+        // while a busy machine only delays some of them.
+        let fastest = |name: &str, wb: &Workbook| {
+            (0..20)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let err = write(&dir.path().join(name), wb).unwrap_err();
+                    (start.elapsed(), err)
+                })
+                .min_by_key(|(elapsed, _)| *elapsed)
+                .unwrap()
+        };
+        let (elapsed, err) = fastest("oob_row_styles.xls", &wb);
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(100),
-            "OOB row_styles check must inspect last span in O(1), took {:?}",
-            t0.elapsed()
+            elapsed < std::time::Duration::from_millis(100),
+            "OOB row_styles check must inspect last span in O(1), took {elapsed:?}"
         );
         assert!(format!("{err:#}").contains("65536"), "{err:#}");
 
         let mut wb2 = Workbook::new_blank();
         wb2.sheets[0].rows.set(70_000, 24.0);
-        let t1 = std::time::Instant::now();
-        let err2 = write(&dir.path().join("oob_rows.xls"), &wb2).unwrap_err();
-        assert!(t1.elapsed() < std::time::Duration::from_millis(100));
+        let (elapsed2, err2) = fastest("oob_rows.xls", &wb2);
+        assert!(elapsed2 < std::time::Duration::from_millis(100), "took {elapsed2:?}");
         assert!(format!("{err2:#}").contains("65536"), "{err2:#}");
     }
 

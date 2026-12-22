@@ -3861,8 +3861,21 @@ struct Biff8BaselineEntry {
 const BIFF8_BASELINE_MAX_ENTRIES: usize = 4;
 const BIFF8_BASELINE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-static BIFF8_BASELINE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Biff8BaselineEntry>>> =
-    std::sync::OnceLock::new();
+#[cfg(not(test))]
+fn with_baseline_cache<R>(f: impl FnOnce(&mut Vec<Biff8BaselineEntry>) -> R) -> R {
+    static CACHE: std::sync::Mutex<Vec<Biff8BaselineEntry>> = std::sync::Mutex::new(Vec::new());
+    f(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Each test thread has its own cache: `.xls` tests running in parallel would otherwise evict
+/// the few entries which a cache test is about to look up.
+#[cfg(test)]
+fn with_baseline_cache<R>(f: impl FnOnce(&mut Vec<Biff8BaselineEntry>) -> R) -> R {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Biff8BaselineEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| f(&mut cache.borrow_mut()))
+}
 
 fn estimate_biff8_baseline_bytes(wb: &Workbook) -> usize {
     wb.sheets
@@ -3896,41 +3909,40 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     snap.links_removed = false;
     snap.names_dirty = false;
     snap.dirty = false;
-    let cache = BIFF8_BASELINE_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|e| e.digest != digest);
-    guard.push(Biff8BaselineEntry {
+    let entry = Biff8BaselineEntry {
         digest,
         wb: snap,
         diag: diag.clone(),
         complete,
         approx_bytes,
-    });
-    while guard.len() > BIFF8_BASELINE_MAX_ENTRIES
-        || guard.iter().map(|e| e.approx_bytes).sum::<usize>() > BIFF8_BASELINE_MAX_BYTES
-    {
-        if guard.len() <= 1 {
-            break;
+    };
+    with_baseline_cache(|entries| {
+        entries.retain(|e| e.digest != digest);
+        entries.push(entry);
+        while entries.len() > BIFF8_BASELINE_MAX_ENTRIES
+            || entries.iter().map(|e| e.approx_bytes).sum::<usize>() > BIFF8_BASELINE_MAX_BYTES
+        {
+            if entries.len() <= 1 {
+                break;
+            }
+            entries.remove(0);
         }
-        guard.remove(0);
-    }
+    });
 }
 
 fn lookup_baseline(digest: [u8; 32]) -> Option<(Workbook, LoadDiag, bool)> {
-    let cache = BIFF8_BASELINE_CACHE.get()?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = guard.iter().position(|e| e.digest == digest)?;
-    let entry = guard.remove(pos);
-    let out = (entry.wb.clone(), entry.diag.clone(), entry.complete);
-    guard.push(entry);
-    Some(out)
+    with_baseline_cache(|entries| {
+        let pos = entries.iter().position(|e| e.digest == digest)?;
+        let entry = entries.remove(pos);
+        let out = (entry.wb.clone(), entry.diag.clone(), entry.complete);
+        entries.push(entry);
+        Some(out)
+    })
 }
 
 #[cfg(test)]
 pub(crate) fn clear_baseline_cache_for_test() {
-    if let Some(cache) = BIFF8_BASELINE_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    with_baseline_cache(Vec::clear);
 }
 
 #[path = "biff8_native_meta.rs"]
@@ -4959,7 +4971,7 @@ mod structural_metadata_parity_tests {
         let src_digest = wb_warm.biff8_source.expect("biff8_source digest set on open");
         assert!(
             lookup_baseline(src_digest).is_some(),
-            "load_diag must populate BIFF8_BASELINE_CACHE"
+            "load_diag must populate the BIFF8 baseline cache"
         );
         let (edit_r, edit_c) = wb_warm.sheets[0]
             .iter()
@@ -4973,7 +4985,7 @@ mod structural_metadata_parity_tests {
         let new_digest = wb_warm.biff8_source.expect("updated biff8_source after save");
         assert!(
             lookup_baseline(new_digest).is_some(),
-            "biff8::stage must refresh BIFF8_BASELINE_CACHE for consecutive saves"
+            "biff8::stage must refresh the BIFF8 baseline cache for consecutive saves"
         );
         // Second consecutive edit & save hits the refreshed cache.
         wb_warm.sheets[0].set(edit_r, edit_c, crate::model::Cell { value: Value::Number(123.25), formula: None });

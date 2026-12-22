@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-biff8.txt (133 required regressions)
+# Domain data-integrity manifest: core-biff8.txt (135 required regressions)
 core-lib biff8_pivot::tests::empty_wizard_preserves_placeholder_and_cache_identity
 core-lib biff8_pivot::tests::large_axis_switches_index_width_and_fills_continue_records
 core-lib biff8_pivot::tests::grouped_dates_keep_source_indices_and_calendar_rules
@@ -132,3 +132,5 @@ core-lib xls_read::tests::biff8_supbook_xct_crn_populates_external_links_and_sur
 core-lib xls_hyperlink::tests::decodes_unicode_relative_file_moniker_with_c_anti_traversal
 core-lib xlsx::binary::format::tests::xlsb_decodes_sst_and_inline_rich_text_runs_with_custom_indexed_palette
 core-lib xlsx::tests::chart_layout_receipt_preserves_post_snapshot_placement_and_lock_aspect
+core-lib crypto::biff::tests::user_password_biff8_is_refused_before_its_ciphertext_is_parsed
+core-lib crypto::biff::tests::velvet_sweatshop_biff8_is_transparently_decrypted_while_user_passwords_stay_protected
