@@ -214,18 +214,27 @@ $bundled = @(Get-CellanBundledStableReferences (Join-Path $PSScriptRoot '..'))
 Assert-ReportTest ($bundled.Count -eq 2 -and $bundled[0].commit -ceq '0059d6773fe97fbc4a28563063ab2ccf96118b66') 'bundled default is the archived v2.11 scorecard'
 Assert-CellanReferenceCoverage $bundled[0]
 
-# Shared verification target resolution & cargo PATH helper checks
-$expectedVerifyTarget = [IO.Path]::GetFullPath((Join-Path $root '.worktrees\.release-cache\verify-target'))
-Assert-ReportTest ((Get-CellanSharedVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'shared verify target path'
+# Per-worktree verification target resolution & cargo PATH helper checks
+$expectedVerifyTarget = [IO.Path]::GetFullPath((Join-Path $root 'target'))
+Assert-ReportTest ((Get-CellanWorktreeTargetDir $root) -ceq $expectedVerifyTarget) 'verify target stays in the worktree'
+Assert-ReportTest ((Get-CellanWorktreeTargetDir "$root-b") -cne $expectedVerifyTarget) 'worktrees never share a verify target'
+$publishText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'publish.ps1'))
+Assert-ReportTest ($publishText -notmatch 'release-cache\\(verify|dist)-target') 'publish builds the package in its own worktree'
 $savedTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
 try {
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $null, 'Process')
-    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default shared verify target when unset'
+    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default worktree verify target when unset'
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', '   ', 'Process')
-    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default shared verify target when whitespace'
+    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default worktree verify target when whitespace'
     $customTarget = Join-Path $root 'custom-target'
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', ($customTarget -replace '\\', '/'), 'Process')
     Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq ([IO.Path]::GetFullPath($customTarget))) 'explicit CARGO_TARGET_DIR override'
+    foreach ($foreignTarget in "$root-b\target", (Join-Path $root '.worktrees\.release-cache\verify-target')) {
+        [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $foreignTarget, 'Process')
+        $foreignWarning = @()
+        $resolved = Resolve-CellanVerifyTargetDir $root -WarningVariable foreignWarning -WarningAction SilentlyContinue
+        Assert-ReportTest ($resolved -ceq [IO.Path]::GetFullPath($foreignTarget) -and $foreignWarning.Count -eq 1) "warn about $foreignTarget"
+    }
 } finally {
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $savedTargetDir, 'Process')
 }
