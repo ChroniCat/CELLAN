@@ -272,7 +272,11 @@ impl SheetApp {
                         Stroke::new(2.0_f32, wf),
                         egui::StrokeKind::Inside,
                     );
-                    let label = format!("{lname} 正在编辑");
+                    let label = if crate::i18n::is_en() {
+                        format!("{lname} is editing")
+                    } else {
+                        format!("{lname} 正在编辑")
+                    };
                     let (lock_bg, lock_fg, lock_border) = if shell_pal.theme == theme::AppTheme::HighContrast {
                         (shell_pal.warn_bg, shell_pal.warn_fg, Some(shell_pal.warn_fg))
                     } else {
@@ -560,7 +564,7 @@ impl SheetApp {
                         pp.text(
                             tag.center(),
                             Align2::CENTER_CENTER,
-                            "AI 预览",
+                            crate::i18n::pick("AI 预览", "AI Preview"),
                             FontId::proportional(11.0),
                             tag_fg,
                         );
@@ -582,13 +586,26 @@ impl SheetApp {
                             && let Some(cell_idx) = preview_index.find_cell_index(hr, hc)
                             && let Some((_, _, old_v, new_v)) = preview.cells.get(cell_idx)
                         {
-                            let old_txt = if old_v.is_empty() { "（空）" } else { old_v.as_str() };
-                            let tip_txt = format!(
-                                "AI 即将修改 {}：\n{}  →  {}",
-                                cell_name(hr, hc),
-                                old_txt,
-                                new_v
-                            );
+                            let old_txt = if old_v.is_empty() {
+                                crate::i18n::pick("（空）", "(empty)")
+                            } else {
+                                old_v.as_str()
+                            };
+                            let tip_txt = if crate::i18n::is_en() {
+                                format!(
+                                    "AI will update {}:\n{}  →  {}",
+                                    cell_name(hr, hc),
+                                    old_txt,
+                                    new_v
+                                )
+                            } else {
+                                format!(
+                                    "AI 即将修改 {}：\n{}  →  {}",
+                                    cell_name(hr, hc),
+                                    old_txt,
+                                    new_v
+                                )
+                            };
                             egui::Area::new(egui::Id::new("ai_preview_hover_tip"))
                                 .order(egui::Order::Tooltip)
                                 .fixed_pos(hp + Vec2::new(12.0, 16.0))
@@ -718,13 +735,15 @@ impl SheetApp {
                 tp.circle_filled(target_pt, 2.0, canvas_pal.info_fg);
                 // 迷你工作表图标
                 paint_cross_sheet_trace_icon(&tp, icon_rect, hover_t, canvas_pal);
-                if ir
-                    .on_hover_text(format!(
-                        "跨表关联 {} 处引用（点击查看并跳转）",
+                let cross_tip = if crate::i18n::is_en() {
+                    format!(
+                        "{} cross-sheet reference(s) (click to inspect)",
                         targets.len()
-                    ))
-                    .clicked()
-                {
+                    )
+                } else {
+                    format!("跨表关联 {} 处引用（点击查看并跳转）", targets.len())
+                };
+                if ir.on_hover_text(cross_tip).clicked() {
                     open_cross = Some((cell_rc, targets.clone()));
                 }
             }

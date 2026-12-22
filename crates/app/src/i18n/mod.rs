@@ -365,7 +365,56 @@ pub fn tr_status(raw: &str) -> String {
             return "Another window is starting the share session; joining shortly".to_string();
         }
         "已打开，已复用公式缓存" => return "Opened (reused formula cache)".to_string(),
+        "当前已是协作主持人，请直接按 Ctrl+S 保存" => {
+            return "You are the host — press Ctrl+S to save".to_string();
+        }
+        "所有已打开工作簿均已保存" => return "All open workbooks saved".to_string(),
+        "协作会话已关闭，已保留输入" => {
+            return "Collaboration session closed — local edits kept".to_string();
+        }
+        "工作表已受保护，该单元格已锁定，无法编辑" => {
+            return "Sheet is protected — cell is locked".to_string();
+        }
+        "当前单元格位于筛选隐藏行，无法编辑（筛选隐藏行已保留）" => {
+            return "Cannot edit a filtered hidden row".to_string();
+        }
+        "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）" => {
+            return "Cannot edit PivotTable cells directly — use the Field List".to_string();
+        }
+        "所选行或列中有其他人正在编辑，格式修改已撤回" => {
+            return "Peer is editing selected rows/columns — formatting reverted".to_string();
+        }
+        "排序区域有协作者正在编辑，本次排序已撤回" => {
+            return "Peer is editing the sort range — sort reverted".to_string();
+        }
         _ => {}
+    }
+    if let Some((holder, rest)) = raw.split_once(" 正在编辑 ") {
+        if let Some(cell) = rest.strip_suffix("，当前单元格已锁定禁用") {
+            return format!("{holder} is editing {cell} — cell locked");
+        }
+        if let Some(cell) = rest.strip_suffix("，请稍后") {
+            return format!("{holder} is editing {cell}, please wait");
+        }
+        if let Some(cell) = rest.strip_suffix("，同一格只能一个人改") {
+            return format!("{holder} is editing {cell} — one editor per cell");
+        }
+        if let Some(cell) = rest.strip_suffix("，不能设置格式") {
+            return format!("{holder} is editing {cell} — cannot format");
+        }
+        if let Some(cell) = rest.strip_suffix("，无法移动行或列") {
+            return format!("{holder} is editing {cell} — cannot move rows/columns");
+        }
+        if let Some((cell, _)) = rest.split_once("，请待其完成后再") {
+            return format!("{holder} is editing {cell} — wait until finished");
+        }
+        if let Some((cell, _)) = rest.split_once("，不能") {
+            return format!("{holder} is editing {cell} — cell locked");
+        }
+        return format!("{holder} is editing {rest}");
+    }
+    if let Some(n) = raw.strip_prefix("正在保存 ").and_then(|s| s.strip_suffix(" 个工作簿…")) {
+        return format!("Saving {n} workbooks…");
     }
     if let Some(n) = raw.strip_prefix("在线 ").and_then(|s| s.strip_suffix(" 人")) {
         return format!("{n} online");
@@ -599,6 +648,18 @@ mod tests {
         assert_eq!(tr_status("成员离开，当前在线 1 人"), "Peer left · 1 online");
         assert_eq!(tr_status("正在编辑 C7"), "Editing C7");
         assert_eq!(tr_status("Alice 开始编辑 C7"), "Alice is editing C7");
+        assert_eq!(
+            tr_status("Bob 正在编辑 C5，当前单元格已锁定禁用"),
+            "Bob is editing C5 — cell locked"
+        );
+        assert_eq!(
+            tr_status("Alice 正在编辑 C7，请稍后"),
+            "Alice is editing C7, please wait"
+        );
+        assert_eq!(
+            tr_status("Bob 正在编辑 C5，同一格只能一个人改"),
+            "Bob is editing C5 — one editor per cell"
+        );
         assert_eq!(tr_status("已保存"), "Saved");
         assert_eq!(tr_status("原文件已同步保存"), "Shared workbook saved");
         assert_eq!(tr_status("已打开（42 个非空单元格）"), "Opened (42 cells)");
