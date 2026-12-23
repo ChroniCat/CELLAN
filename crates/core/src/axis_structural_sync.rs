@@ -2277,21 +2277,11 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                     continue;
                 }
                 if ch == b'[' {
-                    let mut depth = 0usize;
-                    while i < len {
-                        match b[i] {
-                            b'[' => depth += 1,
-                            b']' => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    if depth != 0 {
+                    let (next, closed) = crate::refs::skip_bracket_group_checked(b, formula, i);
+                    if !closed {
                         return true;
                     }
+                    i = next;
                     continue;
                 }
                 if !saw_colon
@@ -2405,21 +2395,11 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                     continue;
                 }
                 if ch == b'[' {
-                    let mut depth = 0usize;
-                    while i < len {
-                        match b[i] {
-                            b'[' => depth += 1,
-                            b']' => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    if depth != 0 {
+                    let (next, closed) = crate::refs::skip_bracket_group_checked(b, formula, i);
+                    if !closed {
                         return true;
                     }
+                    i = next;
                     continue;
                 }
                 if !saw_colon

@@ -1926,6 +1926,11 @@ impl PivotSyncPatch {
         };
 
         // 2. Remove old label merges from pivots that are changing or being removed.
+        let old_pivots_for_recalc: Vec<PivotTableModel> = if !result.sheets_changed {
+            wb.pivots.clone()
+        } else {
+            Vec::new()
+        };
         let old_pivots_snapshot: Vec<(u64, usize, (u32, u32), Vec<MergeRect>)> = wb
             .pivots
             .iter()
@@ -2259,6 +2264,36 @@ impl PivotSyncPatch {
                     }
                 }
             }
+        }
+
+        if !result.sheets_changed {
+            // GETPIVOTDATA watches the pivot's previous output rect. Remote filter/refresh/move
+            // patches can add items exclusively outside that footprint or alter metadata without
+            // modifying cells inside the previously watched rect, so seed changed pivot anchors.
+            let mut push_anchor = |p: &PivotTableModel| {
+                if p.target_sheet < wb.sheets.len() {
+                    result
+                        .touched_cells
+                        .push((p.target_sheet, p.anchor.0, p.anchor.1));
+                    if (p.rect.0, p.rect.1) != p.anchor {
+                        result
+                            .touched_cells
+                            .push((p.target_sheet, p.rect.0, p.rect.1));
+                    }
+                }
+            };
+            for p in &old_pivots_for_recalc {
+                if !wb.pivots.iter().any(|q| q == p) {
+                    push_anchor(p);
+                }
+            }
+            for p in &wb.pivots {
+                if !old_pivots_for_recalc.iter().any(|q| q == p) {
+                    push_anchor(p);
+                }
+            }
+            result.touched_cells.sort_unstable();
+            result.touched_cells.dedup();
         }
 
         wb.dirty = true;
@@ -3323,6 +3358,257 @@ mod tests {
             "BoundedCountWriter must abort early instead of serializing entire payload: count={} vs exact={}",
             w_early.count,
             exact_len
+        );
+    }
+
+    #[test]
+    fn getpivotdata_refreshes_on_pivot_undo_remote_unhide_and_cross_sheet_move() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Dest"));
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("Region"), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("Sales"), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::text("North"), formula: None });
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets[0].set(2, 0, Cell { value: Value::text("South"), formula: None });
+        wb.sheets[0].set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+
+        let src_id = wb.sheets[0].identity;
+        let spec = PivotSpec2 {
+            source: (0, 0, 2, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: Some("Sales".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout {
+                grand_totals: false,
+                ..PivotLayout::default()
+            },
+        };
+        let mut model_both = PivotTableModel::new(
+            "PivotTable1".into(),
+            "Data".into(),
+            Some(src_id),
+            0,
+            (0, 4),
+            spec,
+        );
+        model_both.options.col_grand_totals = false;
+        model_both.options.row_grand_totals = false;
+        let computed_both = compute_table_with_styles(&wb.sheets[0], &wb.styles, &model_both);
+        let rect_both = write_table_styled(
+            &mut wb.sheets[0],
+            &mut wb.styles,
+            model_both.anchor,
+            &computed_both,
+            &model_both,
+        );
+        model_both.rect = rect_both;
+        model_both.last_meta = computed_both.meta;
+        model_both.last_meta.rect = rect_both;
+        model_both.last_meta.record_written_styles(&wb.sheets[0]);
+        model_both.last_source_rev = wb.sheets[0].cell_revision();
+        wb.pivots = vec![model_both.clone()];
+
+        // Formula watching the pivot at E1 for "South".
+        wb.sheets[0].set(
+            0,
+            7,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=GETPIVOTDATA("Sales",$E$1,"Region","South")"#.into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        let deps = crate::formula::deps::Deps::build(&wb);
+        assert_eq!(wb.sheets[0].value(0, 7), Value::Number(200.0));
+
+        // Hide "South" so pivot shrinks to Header + North only (rect rows 0..=1; row 2 is cleared).
+        let mut model_hidden = model_both.clone();
+        model_hidden.options.row_ext[0].hidden_items.push("South".into());
+        let computed_hidden = compute_table_with_styles(&wb.sheets[0], &wb.styles, &model_hidden);
+
+        let before_cells: Vec<((u32, u32), Cell, u16)> = (rect_both.0..=rect_both.2)
+            .flat_map(|r| (rect_both.1..=rect_both.3).map(move |c| (r, c)))
+            .map(|(r, c)| {
+                let cell = wb.sheets[0].get(r, c).map(|x| x.into_owned()).unwrap_or_default();
+                let sid = wb.sheets[0].style_of(r, c);
+                ((r, c), cell, sid)
+            })
+            .collect();
+
+        wb.sheets[0].clear_cells_rect(rect_both.0, rect_both.1, rect_both.2, rect_both.3);
+        wb.sheets[0].set_style_rect(rect_both.0, rect_both.1, rect_both.2, rect_both.3, 0);
+        let rect_hidden = write_table_styled(
+            &mut wb.sheets[0],
+            &mut wb.styles,
+            model_hidden.anchor,
+            &computed_hidden,
+            &model_hidden,
+        );
+        assert!(
+            rect_hidden.2 < rect_both.2,
+            "hiding South without grand totals must shrink pivot rect: {rect_hidden:?} vs {rect_both:?}"
+        );
+        model_hidden.rect = rect_hidden;
+        model_hidden.last_meta = computed_hidden.meta;
+        model_hidden.last_meta.rect = rect_hidden;
+        model_hidden.last_meta.record_written_styles(&wb.sheets[0]);
+        wb.pivots = vec![model_hidden.clone()];
+
+        // Record ONLY the cells that actually changed (exclusively outside `rect_hidden`!).
+        let mut hide_deltas = Vec::new();
+        for ((r, c), before, before_style) in before_cells {
+            let after = wb.sheets[0].get(r, c).map(|x| x.into_owned()).unwrap_or_default();
+            let after_style = wb.sheets[0].style_of(r, c);
+            if before != after || before_style != after_style {
+                hide_deltas.push(CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: c,
+                    before,
+                    after,
+                    before_style,
+                    after_style,
+                });
+            }
+        }
+        assert!(
+            hide_deltas.iter().all(|d| d.row > rect_hidden.2),
+            "only cells outside the shrunken pivot footprint should change: {hide_deltas:?}"
+        );
+
+        let mut hide_edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            linked_charts: Vec::new(),
+            deltas: hide_deltas,
+            col_widths: Vec::new(),
+            pivots_before: vec![model_both.clone()],
+            pivots_after: vec![model_hidden.clone()],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+
+        // Recalculate after hiding "South": GETPIVOTDATA -> #REF! and watches ONLY `rect_hidden`.
+        let hide_commit = crate::tx::TxCommit::from_pivot("隐藏 South", (0, 0, 4), hide_edit.clone());
+        let crate::tx::RecalcScope::Cells(hide_seeds) = hide_commit.effects.recalc else {
+            panic!("expected RecalcScope::Cells for pivot filter");
+        };
+        crate::formula::recalc_dirty(&mut wb, &deps, &hide_seeds);
+        assert_eq!(
+            wb.sheets[0].value(0, 7),
+            Value::Error(crate::formula::ErrKind::Ref),
+            "hiding South must turn GETPIVOTDATA into #REF!"
+        );
+
+        // Clone the hidden-state workbook + deps for the remote PivotSyncPatch unhide check.
+        let mut remote_wb = wb.clone();
+        let remote_deps = deps.fork_isolated();
+
+        // 1) Local Undo via `PivotUndoEdit::apply`: unhides South exclusively outside `rect_hidden`.
+        let applied_undo = hide_edit.apply(&mut wb, "撤销隐藏 South", (0, 0, 4), false);
+        assert!(
+            applied_undo.touched.contains(&(0, 0, 4)),
+            "PivotUndoEdit::apply must seed changed pivot anchor into touched"
+        );
+        crate::formula::recalc_dirty(&mut wb, &deps, &applied_undo.touched);
+        assert_eq!(
+            wb.sheets[0].value(0, 7),
+            Value::Number(200.0),
+            "GETPIVOTDATA must recover to 200 after local PivotUndoEdit Undo"
+        );
+
+        // Build remote unhide PivotSyncPatch from the inverse PivotUndoEdit on the unhidden `wb`.
+        let unhide_edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            linked_charts: Vec::new(),
+            deltas: hide_edit
+                .deltas
+                .iter()
+                .map(|d| CellDelta {
+                    dynamic: d.dynamic.map(|(a, b)| (b, a)),
+                    sheet: d.sheet,
+                    row: d.row,
+                    col: d.col,
+                    before: d.after.clone(),
+                    after: d.before.clone(),
+                    before_style: d.after_style,
+                    after_style: d.before_style,
+                })
+                .collect(),
+            col_widths: Vec::new(),
+            pivots_before: vec![model_hidden.clone()],
+            pivots_after: vec![model_both.clone()],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let remote_unhide_patch =
+            PivotSyncPatch::from_undo_edit("远端取消隐藏 South", &unhide_edit, &wb, true);
+
+        // 2) Remote unhide via `PivotSyncPatch::apply_to_workbook` + `recalc_dirty`.
+        let apply_res = remote_unhide_patch
+            .apply_to_workbook(&mut remote_wb)
+            .expect("apply remote unhide patch");
+        assert!(
+            apply_res.touched_cells.contains(&(0, 0, 4)),
+            "PivotSyncPatch::apply_to_workbook must seed changed pivot anchor into touched_cells"
+        );
+        crate::formula::recalc_dirty(&mut remote_wb, &remote_deps, &apply_res.touched_cells);
+        assert_eq!(
+            remote_wb.sheets[0].value(0, 7),
+            Value::Number(200.0),
+            "GETPIVOTDATA must recover to 200 after remote PivotSyncPatch unhide"
+        );
+
+        // 3) Local Redo via `PivotUndoEdit::apply`: hides South again -> #REF!.
+        let applied_redo = hide_edit.apply(&mut wb, "重做隐藏 South", (0, 0, 4), true);
+        assert!(applied_redo.touched.contains(&(0, 0, 4)));
+        crate::formula::recalc_dirty(&mut wb, &deps, &applied_redo.touched);
+        assert_eq!(
+            wb.sheets[0].value(0, 7),
+            Value::Error(crate::formula::ErrKind::Ref),
+            "GETPIVOTDATA must return to #REF! after Redo"
+        );
+
+        // 4) Cross-sheet move: `TxCommit::from_pivot` must seed anchors from BOTH old and new sheets.
+        let mut moved_model = model_both.clone();
+        moved_model.target_sheet = 1;
+        moved_model.anchor = (2, 1);
+        moved_model.rect = (2, 1, 4, 2);
+        let move_edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 1,
+            inserted_sheets: Vec::new(),
+            linked_charts: Vec::new(),
+            deltas: Vec::new(),
+            col_widths: Vec::new(),
+            pivots_before: vec![model_both],
+            pivots_after: vec![moved_model],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let move_commit = crate::tx::TxCommit::from_pivot("跨表移动透视表", (1, 2, 1), move_edit);
+        let crate::tx::RecalcScope::Cells(move_seeds) = move_commit.effects.recalc else {
+            panic!("expected RecalcScope::Cells for cross-sheet pivot move");
+        };
+        assert!(
+            move_seeds.contains(&(0, 0, 4)),
+            "cross-sheet move must seed old sheet pivot anchor (0, 0, 4): {move_seeds:?}"
+        );
+        assert!(
+            move_seeds.contains(&(1, 2, 1)),
+            "cross-sheet move must seed new sheet pivot anchor (1, 2, 1): {move_seeds:?}"
         );
     }
 }

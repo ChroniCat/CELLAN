@@ -5457,6 +5457,9 @@ fn write_band_rows_streaming(
     if plain_grid {
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((r1, 0, r2, u32::MAX)) {
+            if should_omit_spilled_cell(sheet, arrays, cm_index, key) {
+                continue;
+            }
             if open_row != Some(key.row) {
                 if open_row.is_some() {
                     buf.extend_from_slice(b"</");
@@ -5539,8 +5542,10 @@ fn write_band_rows_streaming(
                     .filter(|&&(k, _)| k.row == r)
                     .map_or(u32::MAX, |&(k, _)| k.col);
                 let col = c_col.min(s_col);
+                let key = CellRef::new(r, col);
                 let cell_opt = if c_col == col {
-                    Some(cell_it.next().unwrap().1)
+                    let v = cell_it.next().unwrap().1;
+                    (!should_omit_spilled_cell(sheet, arrays, cm_index, key)).then_some(v)
                 } else {
                     None
                 };
@@ -5551,7 +5556,6 @@ fn write_band_rows_streaming(
                 } else {
                     None
                 };
-                let key = CellRef::new(r, col);
                 let keep_raw_blank = cell_opt.is_none()
                     && explicit.is_some_and(|sid| {
                         orig_xf.is_some_and(|ctx| {
@@ -5945,6 +5949,7 @@ fn write_sheet(
                           explicit: Option<u16>,
                           override_xf: Option<u16>|
          -> Result<()> {
+            let cell = cell.filter(|_| !should_omit_spilled_cell(sheet, &arrays, Some(1), key));
             if let Some(cell) = cell {
                 let xf = match override_xf {
                     Some(xf) => Some(xf),
@@ -6013,6 +6018,9 @@ fn write_sheet(
             }
         } else if let Some(it) = &mut plain_iter {
             while let Some((key, cell, explicit)) = it.next_if(|(k, _, _)| k.row == r) {
+                if should_omit_spilled_cell(sheet, &arrays, Some(1), key) {
+                    continue;
+                }
                 write_value_buf(
                     &mut buf,
                     sheet,
@@ -6421,6 +6429,9 @@ pub(super) fn write_plain_new_sheet(
         buf.extend_from_slice(b"\"/><sheetData>");
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((top, 0, bottom, u32::MAX)) {
+            if should_omit_spilled_cell(sheet, &arrays, None, key) {
+                continue;
+            }
             if open_row != Some(key.row) {
                 if open_row.is_some() {
                     buf.extend_from_slice(b"</row>");
@@ -6471,6 +6482,45 @@ fn formula_ref_needs_dynamic_meta(fr: crate::store::FormulaRef<'_>) -> bool {
                 crate::formula_needs_dynamic_meta(fr.as_cow().as_ref())
             }
         }
+    }
+}
+
+/// True when `key` is a generated spilled tail covered by a live non-zero `spill_shapes`
+/// footprint or a legacy CSE `arrays` rectangle (i.e. NOT an orphan spilled cell).
+pub(super) fn is_spilled_covered(sheet: &Sheet, key: CellRef) -> bool {
+    sheet.spill_shapes.iter().any(|(&anchor, &(h, w))| {
+        h > 0
+            && w > 0
+            && key != anchor
+            && key.row >= anchor.row
+            && key.col >= anchor.col
+            && key.row <= anchor.row.saturating_add(h - 1)
+            && key.col <= anchor.col.saturating_add(w - 1)
+    }) || sheet.arrays.iter().any(|&(anchor, (r1, c1, r2, c2))| {
+        key != anchor
+            && key.row >= r1
+            && key.row <= r2
+            && key.col >= c1
+            && key.col <= c2
+    })
+}
+
+#[inline]
+fn should_omit_spilled_cell(
+    sheet: &Sheet,
+    arrays: &HashMap<CellRef, (u32, u32, u32, u32)>,
+    cm_index: Option<u32>,
+    key: CellRef,
+) -> bool {
+    if sheet.spilled.is_empty() || !sheet.spilled.contains(&key) {
+        return false;
+    }
+    if cm_index.is_none() {
+        !arrays.values().any(|&(r1, c1, r2, c2)| {
+            key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2
+        })
+    } else {
+        !is_spilled_covered(sheet, key)
     }
 }
 
@@ -7966,7 +8016,6 @@ fn write_rebuilt_sheet(
 
     let arrays = valid_arrays_map(sheet);
     let shared_plan = SharedFormulaPlan::build(sheet, &arrays);
-    let skip_spilled = cm_index.is_none() && !sheet.spilled.is_empty();
 
     const FLUSH_AT: usize = 128 * 1024;
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_AT + 16 * 1024);
@@ -8111,15 +8160,8 @@ fn write_rebuilt_sheet(
                 }
             };
 
+            let cell = cell.filter(|_| !should_omit_spilled_cell(sheet, &arrays, cm_index, key));
             if let Some(cell) = cell {
-                if skip_spilled
-                    && sheet.spilled.contains(&key)
-                    && !arrays.values().any(|&(r1, c1, r2, c2)| {
-                        key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2
-                    })
-                {
-                    continue;
-                }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
                 if let Some(sid) = explicit
                     && !base_canon_vec.is_empty()
@@ -8256,12 +8298,30 @@ pub(super) fn rebuild_from_base(
     }
 
     // Determine dynamic array metadata handling (check both standard xl/metadata.xml
-    // and relationship-resolved paths like xl/metadata1.xml).
-    let has_existing_meta = zip.index_for_name(super::dynamic::PART).is_some()
-        || wb_rels_orig.contains("relationships/sheetMetadata");
+    // and relationship-resolved paths like xl/metadata1.xml). When an existing metadata
+    // part carries only XLRICHVALUE (e.g. #CALC! / cell images) without XLDAPR, inject
+    // XLDAPR in-place instead of dropping dynamic metadata.
+    let existing_meta_part = super::dynamic::part_path_from_rels(&wb_rels_orig).or_else(|| {
+        (zip.index_for_name(super::dynamic::PART).is_some())
+            .then(|| super::dynamic::PART.to_owned())
+    });
     let any_rebuilt_dynamic = rebuild_ordered.iter().any(|(_, s)| has_dynamic(s));
-    let (cm_index, create_metadata) = if has_existing_meta {
-        (super::dynamic::editable(&mut zip), false)
+    let mut patched_meta_part: Option<(String, Vec<u8>)> = None;
+    let mut declare_existing_meta_rel = false;
+    let (cm_index, create_metadata) = if let Some(meta_part) = existing_meta_part {
+        if let Some(cm) = super::dynamic::editable(&mut zip) {
+            (Some(cm), false)
+        } else if any_rebuilt_dynamic
+            && let Ok(mut meta_xml) = super::read_zip_text(&mut zip, &meta_part)
+            && let Ok(cm) = super::dynamic::ensure_dynamic_metadata(&mut meta_xml)
+        {
+            declare_existing_meta_rel = meta_part == super::dynamic::PART
+                && !wb_rels_orig.contains("relationships/sheetMetadata");
+            patched_meta_part = Some((meta_part, meta_xml.into_bytes()));
+            (Some(cm), false)
+        } else {
+            (None, false)
+        }
     } else if any_rebuilt_dynamic {
         (Some(1), true)
     } else {
@@ -8280,6 +8340,9 @@ pub(super) fn rebuild_from_base(
     // Prepare optional calcChain invalidation + date1904 update on xl/workbook.xml.
     let mut extra_parts: HashMap<String, Vec<u8>> = HashMap::new();
     let mut deleted_parts: HashSet<String> = HashSet::new();
+    if let Some((part, bytes)) = patched_meta_part {
+        extra_parts.insert(part, bytes);
+    }
     if any_cell_or_struct_change
         && let Some((chain_parts, removed)) =
             super::delta::invalidate_chain(&mut zip, wb.calc_manual)?
@@ -8297,15 +8360,15 @@ pub(super) fn rebuild_from_base(
         extra_parts.insert("xl/workbook.xml".to_owned(), dated_wb_xml.into_bytes());
     }
 
-    if create_metadata || need_sst_decl {
+    if create_metadata || declare_existing_meta_rel || need_sst_decl {
         for meta_part in [super::dynamic::RELS, super::dynamic::TYPES] {
             if zip.index_for_name(meta_part).is_some() {
                 let mut xml = match extra_parts.remove(meta_part) {
                     Some(b) => String::from_utf8(b)?,
                     None => super::read_zip_text(&mut zip, meta_part)?,
                 };
-                if create_metadata {
-                    super::dynamic::declare(&mut xml, meta_part)?;
+                if create_metadata || declare_existing_meta_rel {
+                    let _ = super::dynamic::declare(&mut xml, meta_part);
                 }
                 if need_sst_decl {
                     declare_sst(&mut xml, meta_part)?;
@@ -10014,5 +10077,145 @@ mod tests {
         assert!(!out_str.contains("count=\"2004\""), "count attr must be stripped when appending");
         assert!(out_str.contains("<si><t>unrelated_1999</t></si>"));
         assert!(out_str.ends_with("<si><t>rich-only</t></si><si><t xml:space=\"preserve\"> brand-new </t></si></sst>"));
+    }
+
+    #[test]
+    fn h18_add_dynamic_array_to_xlrichvalue_only_workbook_small_and_large_sheets() {
+        for (tag, filler_rows, force_rebuild) in [
+            ("small_delta", 0u32, false),
+            ("small_rebuild", 0u32, true),
+            ("large_delta", 33_000u32, false),
+            ("large_rebuild", 33_000u32, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p1 = dir.path().join(format!("h18_{tag}_v1.xlsx"));
+            let p2 = dir.path().join(format!("h18_{tag}_v2.xlsx"));
+
+            // Step 1: Save a workbook with A1==LAMBDA(x,x) (#CALC!), producing XLRICHVALUE-only xl/metadata.xml.
+            let mut wb = Workbook::new_blank();
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=LAMBDA(x,x)".into()),
+                },
+            );
+            for r in 0..filler_rows {
+                wb.sheet_mut(0).set(
+                    r,
+                    3,
+                    Cell {
+                        value: Value::Number((r + 1) as f64),
+                        formula: None,
+                    },
+                );
+            }
+            crate::formula::recalc_all_force(&mut wb);
+            assert_eq!(
+                wb.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Calc)
+            );
+            crate::xlsx::save_atomic(&p1, &wb).unwrap();
+
+            let meta_v1 =
+                String::from_utf8(crate::xlsx::read_part(&p1, "xl/metadata.xml").unwrap()).unwrap();
+            assert!(meta_v1.contains("XLRICHVALUE"), "{tag}: v1 metadata must have XLRICHVALUE");
+            assert!(!meta_v1.contains("XLDAPR"), "{tag}: v1 metadata must not yet have XLDAPR");
+
+            // Step 2: Reload, add B1==SEQUENCE(3), recalc, and save.
+            let mut loaded = crate::xlsx::load(&p1).unwrap();
+            assert_eq!(
+                loaded.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Calc)
+            );
+            loaded.sheet_mut(0).set(
+                0,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(3)".into()),
+                },
+            );
+            if force_rebuild {
+                // Trigger rebuild_from_base path (e.g. a brand new cell style).
+                let sid = loaded.styles.intern(crate::style::CellStyle {
+                    bold: true,
+                    ..Default::default()
+                });
+                loaded.sheet_mut(0).set_style(0, 2, sid);
+            }
+            crate::formula::recalc_all_force(&mut loaded);
+            assert_eq!(loaded.sheet(0).value(0, 1), Value::Number(1.0));
+            assert_eq!(loaded.sheet(0).value(1, 1), Value::Number(2.0));
+            assert_eq!(loaded.sheet(0).value(2, 1), Value::Number(3.0));
+            crate::xlsx::save_atomic(&p2, &loaded).unwrap();
+
+            // Step 3: Verify xl/metadata.xml has BOTH XLRICHVALUE and XLDAPR.
+            let meta_v2 =
+                String::from_utf8(crate::xlsx::read_part(&p2, "xl/metadata.xml").unwrap()).unwrap();
+            assert!(
+                meta_v2.contains("XLRICHVALUE") && meta_v2.contains("XLDAPR"),
+                "{tag}: v2 metadata must contain both XLRICHVALUE and XLDAPR: {meta_v2}"
+            );
+
+            // Step 4: Reload + recalc -> B1:B3 must be [1, 2, 3] (NOT #SPILL!) and A1 stays #CALC!.
+            let mut reopened = crate::xlsx::load(&p2).unwrap();
+            crate::formula::recalc_all_force(&mut reopened);
+            assert_eq!(
+                reopened.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Calc),
+                "{tag}: A1 must stay #CALC!"
+            );
+            assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(1.0), "{tag}: B1");
+            assert_eq!(reopened.sheet(0).value(1, 1), Value::Number(2.0), "{tag}: B2");
+            assert_eq!(reopened.sheet(0).value(2, 1), Value::Number(3.0), "{tag}: B3");
+            assert_eq!(
+                reopened.sheet(0).spill_shapes.get(&CellRef::new(0, 1)),
+                Some(&(3, 1)),
+                "{tag}: B1 spill shape must survive round-trip"
+            );
+        }
+
+        // Direct guard check: write_band_rows_streaming with cm_index = None must omit spilled tails.
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(3)".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        let sheet = wb.sheet(0);
+        let arrays = valid_arrays_map(sheet);
+        let direct_xf = vec![Some(0u16)];
+        let fnames = crate::collect_formula_names(&wb);
+        let mut buf = Vec::new();
+        write_band_rows_streaming(
+            &mut buf,
+            None,
+            sheet,
+            &arrays,
+            None,
+            &direct_xf,
+            None,
+            &[],
+            &[],
+            0,
+            5,
+            None,
+            &fnames,
+            "",
+            None,
+        )
+        .unwrap();
+        let xml = String::from_utf8(buf).unwrap();
+        assert!(xml.contains("r=\"B1\""), "anchor B1 must be written: {xml}");
+        assert!(
+            !xml.contains("r=\"B2\"") && !xml.contains("r=\"B3\""),
+            "streaming writer with cm_index=None must omit dynamic spilled tails: {xml}"
+        );
     }
 }

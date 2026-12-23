@@ -4374,40 +4374,60 @@ pub(crate) fn move_selection_with_history(
         ctx.wb.apply_move_formula_rewrites(&ext_rewrites);
         let names_changed = refs.replay(ctx.wb, true);
         refs.install_cut_rich(ctx.wb, rich);
-        let mut invalidate_render = false;
+        let mut invalidate_render = refs.original_cf(ctx.wb.sheet(si).identity).is_some();
         if carry_dv || carry_cf {
+            let ext_move = movement.to_external_ref_change();
             {
                 let sh = ctx.wb.sheet_mut(si);
+                let own_name = sh.name.clone();
                 if carry_dv {
+                    if let Some(ref orig_dv) = before_dv {
+                        sh.dv = orig_dv.clone();
+                    }
                     clipboard::CopiedValidations::remove_from_source(
                         sh,
                         (r1, c1, r2, c2),
                         None,
                         None,
                     );
+                    sheetcore::undo::MoveReferences::rewrite_sheet_dv(sh, &ext_move);
                     moved_dv.paste_cut_plan(sh, &transfer_plan, |f| movement.moved_formula(f));
                 }
                 if carry_cf {
+                    if let Some(ref orig_cf) = before_cf {
+                        sh.cf = orig_cf.clone();
+                    }
                     clipboard::CopiedRules::remove_from_source(
                         sh,
                         (r1, c1, r2, c2),
                         None,
                         None,
                     );
-                    moved_cf.paste_plan(sh, &transfer_plan);
+                    let cleared = transfer_plan.target_rects();
+                    for rect in &cleared {
+                        clipboard::CopiedRules::remove_from_source(sh, *rect, None, None);
+                    }
+                    sheetcore::undo::MoveReferences::rewrite_sheet_cf(sh, &ext_move);
+                    if moved_cf.paste_cut_plan(
+                        &mut sh.cf,
+                        &own_name,
+                        &transfer_plan,
+                        |f| movement.moved_formula(f),
+                    ) {
+                        sh.cf_dirty = true;
+                        sh.bump_display_style_revision();
+                    }
                 }
             }
-            if let Some(old_dv) = before_dv
-                && old_dv != ctx.wb.sheet(si).dv
-            {
+            if let Some(old_dv) = before_dv {
+                let changed = old_dv != ctx.wb.sheet(si).dv;
                 refs.record_pasted_dv(ctx.wb.sheet(si), old_dv);
-                invalidate_render = true;
+                invalidate_render |= changed;
             }
-            if let Some(old_cf) = before_cf
-                && old_cf != ctx.wb.sheet(si).cf
-            {
+            if let Some(old_cf) = before_cf {
+                let changed = old_cf != ctx.wb.sheet(si).cf;
                 refs.record_pasted_cf(ctx.wb.sheet(si), old_cf);
-                invalidate_render = true;
+                invalidate_render |= changed;
             }
         }
         (

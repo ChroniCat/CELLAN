@@ -747,15 +747,24 @@ pub fn find_cycles(wb: &crate::model::Workbook, si: usize) -> Vec<(u32, u32)> {
 }
 
 /// Fast same-sheet reference extractor walking a template-cached compiled AST node.
-/// Returns `false` if the expression requires full `deps::refs_of` (defined names, dynamic ranges,
-/// 3D sheets, or table/indirect constructs).
-fn collect_same_sheet_ast_rects(
+/// Returns `false` if the expression requires full `deps::refs_of_at` (defined names, dynamic
+/// ranges, 3D sheets, or table/indirect constructs).
+fn collect_ast_rects(
     wb: &crate::Workbook,
     si: usize,
     node: &crate::formula::Node,
-    out: &mut Vec<(u32, u32, u32, u32)>,
+    out: &mut Vec<(usize, u32, u32, u32, u32)>,
 ) -> bool {
     use crate::formula::Node;
+    let resolve_sheet = |sh_opt: Option<&str>| -> Option<usize> {
+        match sh_opt {
+            None => Some(si),
+            Some(sh) => wb
+                .sheets
+                .iter()
+                .position(|s| crate::path_norm::eq_nfc_case_insensitive(&s.name, sh)),
+        }
+    };
     match node {
         Node::Number(_)
         | Node::Text(_)
@@ -764,56 +773,58 @@ fn collect_same_sheet_ast_rects(
         | Node::Empty
         | Node::Array(..) => true,
         Node::Ref(r) => {
-            if r.book.is_some() || r.sheet2.is_some() {
+            if r.book.is_some() {
                 return true;
             }
-            if let Some(sh) = r.sheet.as_deref() {
-                if !wb.sheets[si].name.eq_ignore_ascii_case(sh) {
-                    return true;
-                }
+            if r.sheet2.is_some() {
+                return false;
             }
+            let Some(target_si) = resolve_sheet(r.sheet.as_deref()) else {
+                return true;
+            };
             if r.row >= 0 && r.col >= 0 {
                 let (rr, cc) = (r.row as u32, r.col as u32);
-                out.push((rr, cc, rr, cc));
+                out.push((target_si, rr, cc, rr, cc));
             }
             true
         }
         Node::Spill(r) => {
-            if r.book.is_some() || r.sheet2.is_some() {
+            if r.book.is_some() {
                 return true;
             }
-            if let Some(sh) = r.sheet.as_deref() {
-                if !wb.sheets[si].name.eq_ignore_ascii_case(sh) {
-                    return true;
-                }
+            if r.sheet2.is_some() {
+                return false;
             }
+            let Some(target_si) = resolve_sheet(r.sheet.as_deref()) else {
+                return true;
+            };
             let rr = r.row.max(0) as u32;
             let cc = r.col.max(0) as u32;
-            out.push((rr, cc, rr, cc));
+            out.push((target_si, rr, cc, rr, cc));
             true
         }
         Node::Range(a, b) => {
-            if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
+            if a.book.is_some() || b.book.is_some() {
                 return true;
             }
-            if let Some(sh) = a.sheet.as_deref().or(b.sheet.as_deref()) {
-                if !wb.sheets[si].name.eq_ignore_ascii_case(sh) {
-                    return true;
-                }
+            if a.sheet2.is_some() || b.sheet2.is_some() {
+                return false;
             }
+            let Some(target_si) = resolve_sheet(a.sheet.as_deref().or(b.sheet.as_deref())) else {
+                return true;
+            };
             let r1 = a.row.min(b.row).max(0) as u32;
             let c1 = a.col.min(b.col).max(0) as u32;
             let r2 = a.row.max(b.row).max(0) as u32;
             let c2 = a.col.max(b.col).max(0) as u32;
-            out.push((r1, c1, r2, c2));
+            out.push((target_si, r1, c1, r2, c2));
             true
         }
         Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => {
-            collect_same_sheet_ast_rects(wb, si, x, out)
+            collect_ast_rects(wb, si, x, out)
         }
         Node::Binary(_, l, r) => {
-            collect_same_sheet_ast_rects(wb, si, l, out)
-                && collect_same_sheet_ast_rects(wb, si, r, out)
+            collect_ast_rects(wb, si, l, out) && collect_ast_rects(wb, si, r, out)
         }
         Node::Func(name, args) => {
             if name == "OFFSET"
@@ -826,7 +837,7 @@ fn collect_same_sheet_ast_rects(
                 return false;
             }
             for a in args {
-                if !collect_same_sheet_ast_rects(wb, si, a, out) {
+                if !collect_ast_rects(wb, si, a, out) {
                     return false;
                 }
             }
@@ -935,112 +946,147 @@ pub fn find_cycles_cancellable(
         return Vec::new();
     }
 
-    // Collect up to 20,001 formula coordinates + Arc<str> directly from Mixed slabs (no sheet.get).
-    let mut formulas: Vec<(u32, u32, std::sync::Arc<str>)> = Vec::new();
-    'collect: for (pi, page) in sheet.cells().iter_pages() {
-        if !page.may_have_formula {
-            continue;
-        }
-        if stop.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        let base_row = pi * PAGE_ROWS;
-        for (col, slab) in page.cols.iter_entries() {
-            let ColSlab::Mixed(cs) = slab.as_ref() else {
-                continue;
-            };
-            if !cs.has_formulas() {
+    const MAX_FORMULAS: usize = 20_000;
+    let collect_sheet_formulas = |f_si: usize,
+                                  sh: &Sheet,
+                                  out: &mut Vec<(usize, u32, u32, std::sync::Arc<str>)>|
+     -> Option<bool> {
+        for (pi, page) in sh.cells().iter_pages() {
+            if !page.may_have_formula {
                 continue;
             }
-            match &cs.repr {
-                MixedSlabRepr::Sparse(items) => {
-                    let mut idx = 0usize;
-                    for w in 0..4 {
-                        let mut bits = cs.present[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros();
-                            bits &= bits - 1;
-                            if let Some(f) = &items[idx].formula {
-                                formulas.push((base_row + (w as u32) * 64 + tz, col, f.clone()));
-                                if formulas.len() > 20_000 {
-                                    break 'collect;
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let base_row = pi * PAGE_ROWS;
+            for (col, slab) in page.cols.iter_entries() {
+                let ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if !cs.has_formulas() {
+                    continue;
+                }
+                match &cs.repr {
+                    MixedSlabRepr::Sparse(items) => {
+                        let mut idx = 0usize;
+                        for w in 0..4 {
+                            let mut bits = cs.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                if let Some(f) = &items[idx].formula {
+                                    out.push((f_si, base_row + (w as u32) * 64 + tz, col, f.clone()));
+                                    if out.len() > MAX_FORMULAS {
+                                        return Some(false);
+                                    }
+                                }
+                                idx += 1;
+                            }
+                        }
+                    }
+                    MixedSlabRepr::Dense(cells) => {
+                        for w in 0..4 {
+                            let mut bits = cs.formula_mask[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                if let Some(f) = &cells[ro as usize].formula {
+                                    out.push((f_si, base_row + ro, col, f.clone()));
+                                    if out.len() > MAX_FORMULAS {
+                                        return Some(false);
+                                    }
                                 }
                             }
-                            idx += 1;
                         }
                     }
-                }
-                MixedSlabRepr::Dense(cells) => {
-                    for w in 0..4 {
-                        let mut bits = cs.formula_mask[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros();
-                            bits &= bits - 1;
-                            let ro = (w as u32) * 64 + tz;
-                            if let Some(f) = &cells[ro as usize].formula {
-                                formulas.push((base_row + ro, col, f.clone()));
-                                if formulas.len() > 20_000 {
-                                    break 'collect;
+                    MixedSlabRepr::NumericWithExceptions(ex) => {
+                        for &(ro, ref cell) in &ex.exceptions {
+                            if let Some(f) = &cell.formula {
+                                out.push((f_si, base_row + u32::from(ro), col, f.clone()));
+                                if out.len() > MAX_FORMULAS {
+                                    return Some(false);
                                 }
                             }
                         }
                     }
-                }
-                MixedSlabRepr::NumericWithExceptions(ex) => {
-                    for &(ro, ref cell) in &ex.exceptions {
-                        if let Some(f) = &cell.formula {
-                            formulas.push((base_row + u32::from(ro), col, f.clone()));
-                            if formulas.len() > 20_000 {
-                                break 'collect;
+                    MixedSlabRepr::Shared(_) => {
+                        let mut hit_cap = false;
+                        let _ = cs.try_for_each_view_in(0, cs.len(), |ro, view| {
+                            if let Some(fr) = view.formula_ref() {
+                                out.push((f_si, base_row + ro as u32, col, fr.to_arc()));
+                                if out.len() > MAX_FORMULAS {
+                                    hit_cap = true;
+                                    return Err(());
+                                }
                             }
+                            Ok(())
+                        });
+                        if hit_cap {
+                            return Some(false);
                         }
-                    }
-                }
-                MixedSlabRepr::Shared(_) => {
-                    let mut hit_cap = false;
-                    let _ = cs.try_for_each_view_in(0, cs.len(), |ro, view| {
-                        if let Some(fr) = view.formula_ref() {
-                            formulas.push((base_row + ro as u32, col, fr.to_arc()));
-                            if formulas.len() > 20_000 {
-                                hit_cap = true;
-                                return Err(());
-                            }
-                        }
-                        Ok(())
-                    });
-                    if hit_cap {
-                        break 'collect;
                     }
                 }
             }
         }
+        Some(true)
+    };
+
+    // Collect up to 20,000 formula coordinates directly from Mixed slabs (no sheet.get).
+    // Start with the target sheet so huge unrelated sheets never disable same-sheet detection;
+    // then include other sheets when the combined workbook fits under the 20k budget so
+    // cross-sheet cycles are detected too.
+    let mut formulas: Vec<(usize, u32, u32, std::sync::Arc<str>)> = Vec::new();
+    match collect_sheet_formulas(si, sheet, &mut formulas) {
+        None | Some(false) => return Vec::new(),
+        Some(true) => {}
     }
-    if formulas.is_empty() || formulas.len() > 20_000 {
+    if formulas.is_empty() {
         return Vec::new();
     }
+    let target_sheet_len = formulas.len();
+    if wb.sheets.len() > 1 {
+        let mut cross_ok = true;
+        for (other_si, other_sh) in wb.sheets.iter().enumerate() {
+            if other_si == si || !other_sh.has_formulas() {
+                continue;
+            }
+            match collect_sheet_formulas(other_si, other_sh, &mut formulas) {
+                None => return Vec::new(),
+                Some(false) => {
+                    cross_ok = false;
+                    break;
+                }
+                Some(true) => {}
+            }
+        }
+        if !cross_ok {
+            formulas.truncate(target_sheet_len);
+        }
+    }
 
-    formulas.sort_unstable_by_key(|&(r, c, _)| (r, c));
+    formulas.sort_unstable_by_key(|&(f_si, r, c, _)| (f_si, r, c));
     let n = formulas.len();
-    let mut idx: HashMap<(u32, u32), usize> = HashMap::with_capacity(n);
-    let mut col_groups: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
-    for (i, &(r, c, _)) in formulas.iter().enumerate() {
-        idx.insert((r, c), i);
-        col_groups.entry(c).or_default().push((r, i));
+    let mut idx: HashMap<(usize, u32, u32), usize> = HashMap::with_capacity(n);
+    let mut col_groups: HashMap<(usize, u32), Vec<(u32, usize)>> = HashMap::new();
+    for (i, &(f_si, r, c, _)) in formulas.iter().enumerate() {
+        idx.insert((f_si, r, c), i);
+        col_groups.entry((f_si, c)).or_default().push((r, i));
     }
 
-    // Build per-column sorted segment trees for O(log M) large-range edge wiring.
+    // Build per-(sheet, column) sorted segment trees for O(log M) large-range edge wiring.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut col_trees: Vec<(u32, ColSegTree)> = Vec::with_capacity(col_groups.len());
-    for (c, mut rows) in col_groups {
+    let mut col_trees: Vec<((usize, u32), ColSegTree)> = Vec::with_capacity(col_groups.len());
+    for ((f_si, c), mut rows) in col_groups {
         rows.sort_unstable_by_key(|&(r, _)| r);
-        col_trees.push((c, ColSegTree::build(rows, &mut adj)));
+        col_trees.push(((f_si, c), ColSegTree::build(rows, &mut adj)));
     }
-    col_trees.sort_unstable_by_key(|&(c, _)| c);
+    col_trees.sort_unstable_by_key(|&(sc, _)| sc);
 
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
-    let mut rects_buf: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(8);
+    let mut rects_buf: Vec<(usize, u32, u32, u32, u32)> = Vec::with_capacity(8);
 
-    for (i, (r, c, f_arc)) in formulas.iter().enumerate() {
+    for (i, (f_si, r, c, f_arc)) in formulas.iter().enumerate() {
         if i % 64 == 0 && stop.load(Ordering::Relaxed) {
             return Vec::new();
         }
@@ -1049,7 +1095,7 @@ pub fn find_cycles_cancellable(
         let used_fast = if !has_tables || !f.as_bytes().contains(&b'[') {
             let raw = f.strip_prefix('=').unwrap_or(f);
             crate::formula::with_compiled_node(raw, *r, *c, |node| {
-                collect_same_sheet_ast_rects(wb, si, node, &mut rects_buf)
+                collect_ast_rects(wb, *f_si, node, &mut rects_buf)
             })
             .unwrap_or(false)
         } else {
@@ -1057,11 +1103,12 @@ pub fn find_cycles_cancellable(
         };
         if !used_fast {
             rects_buf.clear();
-            for rect in crate::formula::deps::refs_of(wb, si, f) {
-                if rect.sheet != si {
+            for rect in crate::formula::deps::refs_of_at(wb, *f_si, *r, *c, f) {
+                if rect.sheet >= wb.sheets.len() {
                     continue;
                 }
                 rects_buf.push((
+                    rect.sheet,
                     rect.r1.max(0) as u32,
                     rect.c1.max(0) as u32,
                     rect.r2.max(0) as u32,
@@ -1069,19 +1116,19 @@ pub fn find_cycles_cancellable(
                 ));
             }
         }
-        for &(r1, c1, r2, c2) in &rects_buf {
+        for &(target_si, r1, c1, r2, c2) in &rects_buf {
             let area = (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1);
             if area <= 64 {
                 for rr in r1..=r2 {
                     for cc in c1..=c2 {
-                        if let Some(&j) = idx.get(&(rr, cc)) {
+                        if let Some(&j) = idx.get(&(target_si, rr, cc)) {
                             adj[i].push(j);
                         }
                     }
                 }
             } else {
-                let lo_c = col_trees.partition_point(|&(col, _)| col < c1);
-                let hi_c = col_trees.partition_point(|&(col, _)| col <= c2);
+                let lo_c = col_trees.partition_point(|&(sc, _)| sc < (target_si, c1));
+                let hi_c = col_trees.partition_point(|&(sc, _)| sc <= (target_si, c2));
                 for &(_, ref tree) in &col_trees[lo_c..hi_c] {
                     tree.connect_range(i, r1, r2, &mut adj);
                 }
@@ -1161,8 +1208,8 @@ pub fn find_cycles_cancellable(
     let mut out: Vec<(u32, u32)> = formulas
         .iter()
         .enumerate()
-        .filter(|(i, _)| cyc[*i])
-        .map(|(_, &(r, c, _))| (r, c))
+        .filter(|&(i, &(f_si, _, _, _))| f_si == si && cyc[i])
+        .map(|(_, &(_, r, c, _))| (r, c))
         .collect();
     out.sort_unstable();
     out
@@ -1504,5 +1551,86 @@ mod tests {
         assert!(!issues.iter().any(|i| i.row == 1 && i.col == 0));
         assert_eq!(issues.iter().filter(|i| i.col == 1 && i.kind == IssueKind::Ref).count(), 32);
         assert!(issues.iter().any(|i| i.row == 1 && i.col == 2 && i.kind == IssueKind::InconsistentFormula));
+    }
+
+    #[test]
+    fn ocr_h17_find_cycles_detects_cross_sheet_and_row_relative_table_cycles() {
+        let mut wb = crate::Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        // 1. Cross-sheet cycle: Sheet1!A1 -> Sheet2!B2 -> Sheet1!A1
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet2!B2+1".into()),
+            },
+        );
+        wb.sheets[1].set(
+            1,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet1!A1+1".into()),
+            },
+        );
+        // Non-cyclic cross-sheet formula: Sheet1!C1 -> Sheet2!C1
+        wb.sheets[0].set(
+            0,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet2!C1+1".into()),
+            },
+        );
+        wb.sheets[1].set(
+            0,
+            2,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        assert_eq!(find_cycles(&wb, 0), vec![(0, 0)]);
+        assert_eq!(find_cycles(&wb, 1), vec![(1, 1)]);
+
+        // 2. Row-5 structured table self-cycle `=[@ColA]+1` (row index 4, not row 0!)
+        let mut wb2 = crate::Workbook::new_blank();
+        {
+            let sh = &mut wb2.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("ColA".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("ColB".into()), formula: None });
+            for r in 1..=5u32 {
+                sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(0.0), formula: None });
+            }
+            sh.tables.push(crate::table::Table {
+                name: "Tbl1".into(),
+                display: "Tbl1".into(),
+                range: (0, 0, 5, 1),
+                header_row: true,
+                totals_row: false,
+                columns: vec!["ColA".into(), "ColB".into()],
+                ..Default::default()
+            });
+            // Row 5 (0-based row 4): A5 self-cycles via `=[@ColA]+1`, B5 references A5 (no self-cycle)
+            sh.set(
+                4,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=[@ColA]+1".into()),
+                },
+            );
+            sh.set(
+                4,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=[@ColA]*2".into()),
+                },
+            );
+        }
+        assert_eq!(find_cycles(&wb2, 0), vec![(4, 0)]);
     }
 }

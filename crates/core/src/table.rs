@@ -819,7 +819,56 @@ fn escape_ident(s: &str) -> String {
     out
 }
 
-fn replace_col_token(text: &str, old: &str, new: &str) -> Option<String> {
+fn needs_structured_brackets(col: &str) -> bool {
+    col.is_empty()
+        || col.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ',' | ':'
+                        | '['
+                        | ']'
+                        | '\''
+                        | '#'
+                        | '@'
+                        | '+'
+                        | '-'
+                        | '*'
+                        | '/'
+                        | '^'
+                        | '&'
+                        | '='
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '!'
+                        | ';'
+                        | '"'
+                        | '\\'
+                        | '|'
+                        | '%'
+                        | '$'
+                        | '~'
+                        | '`'
+                        | '?'
+                )
+        })
+}
+
+fn needs_outer_column_brackets(col: &str) -> bool {
+    col.contains(',') || col.contains(':')
+}
+
+fn replace_col_token(
+    text: &str,
+    old: &str,
+    new: &str,
+    bracket_if_needed: bool,
+    outer_single: bool,
+) -> Option<String> {
     if text.trim().is_empty() {
         return None;
     }
@@ -830,17 +879,30 @@ fn replace_col_token(text: &str, old: &str, new: &str) -> Option<String> {
     if unescaped.is_empty() || !same_col_name(&unescaped, old) {
         return None;
     }
+    let escaped = escape_ident(new);
+    let wrap = bracket_if_needed
+        && if outer_single {
+            needs_outer_column_brackets(new)
+        } else {
+            needs_structured_brackets(new)
+        };
+    let formatted = if wrap {
+        format!("[{escaped}]")
+    } else {
+        escaped
+    };
     Some(format!(
         "{}{}{}",
         &text[..lead],
-        escape_ident(new),
+        formatted,
         &text[text.len() - trail..]
     ))
 }
 
 /// 改写一个方括号组内部的列名；只替换完整列名，不碰 #Data/#This Row。
-fn rename_specs(inner: &str, old: &str, new: &str) -> String {
-    if let Some(v) = replace_col_token(inner, old, new) {
+/// `already_bracketed` 为真时说明当前切片本身已被一层 `[...]` 包裹，无需再补外层方括号。
+fn rename_specs(inner: &str, old: &str, new: &str, already_bracketed: bool) -> String {
+    if let Some(v) = replace_col_token(inner, old, new, !already_bracketed, true) {
         return v;
     }
     let bytes = inner.as_bytes();
@@ -857,7 +919,7 @@ fn rename_specs(inner: &str, old: &str, new: &str) -> String {
                 }
             };
             out.push('[');
-            out.push_str(&rename_specs(&body, old, new));
+            out.push_str(&rename_specs(body, old, new, true));
             out.push(']');
             i += end;
         } else if bytes[i] == b'@' {
@@ -866,7 +928,7 @@ fn rename_specs(inner: &str, old: &str, new: &str) -> String {
                 if let Some((body, end)) = bracket_group(rest) {
                     out.push('@');
                     out.push('[');
-                    out.push_str(&rename_specs(&body, old, new));
+                    out.push_str(&rename_specs(body, old, new, true));
                     out.push(']');
                     i += 1 + end;
                     continue;
@@ -877,7 +939,7 @@ fn rename_specs(inner: &str, old: &str, new: &str) -> String {
                 .unwrap_or(rest.len());
             let token = &rest[..end];
             out.push('@');
-            match replace_col_token(token, old, new) {
+            match replace_col_token(token, old, new, true, false) {
                 Some(v) => out.push_str(&v),
                 None => out.push_str(token),
             }
@@ -928,7 +990,7 @@ fn rewrite_table_column_refs(
     table: &str,
     old: &str,
     new: &str,
-    bare_current_row: bool,
+    bare_inside: bool,
 ) -> String {
     let mut out = String::new();
     let mut i = 0usize;
@@ -951,6 +1013,28 @@ fn rewrite_table_column_refs(
             out.push_str(&text[start..i]);
             continue;
         }
+        if bytes[i] == b'\'' {
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    closed = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(after_q) = closed
+                && bytes.get(after_q) == Some(&b'!')
+            {
+                out.push_str(&text[i..after_q + 1]);
+                i = after_q + 1;
+                continue;
+            }
+        }
         if text.len() >= i + table.len()
             && text.is_char_boundary(i)
             && text.is_char_boundary(i + table.len())
@@ -966,19 +1050,34 @@ fn rewrite_table_column_refs(
             out.push_str(&text[i..i + table.len()]);
             if let Some((body, end)) = bracket_group(&text[i + table.len()..]) {
                 out.push('[');
-                out.push_str(&rename_specs(&body, old, new));
+                out.push_str(&rename_specs(body, old, new, false));
                 out.push(']');
                 i += table.len() + end;
                 continue;
             }
         }
         if bytes[i] == b'[' {
+            if let Some(after_ext) = crate::refs::consume_ext_qualifier(bytes, i) {
+                out.push_str(&text[i..after_ext]);
+                i = after_ext;
+                continue;
+            }
             if let Some((body, end)) = bracket_group(&text[i..]) {
-                let is_current = body.trim_start().starts_with('@')
-                    || body.to_ascii_lowercase().contains("#this row");
-                if bare_current_row && is_current {
+                let prev_ok = i == 0
+                    || !text[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ']'));
+                let after = text[i + end..].trim_start();
+                let looks_like_ext_book = after.starts_with('!')
+                    || after.starts_with('\'')
+                    || after
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                if bare_inside && prev_ok && !looks_like_ext_book {
                     out.push('[');
-                    out.push_str(&rename_specs(&body, old, new));
+                    out.push_str(&rename_specs(body, old, new, false));
                     out.push(']');
                 } else {
                     out.push_str(&text[i..i + end]);
@@ -1031,15 +1130,21 @@ pub fn rename_table_column(
         }
         (idx, t.name.clone())
     };
-    for sh in &mut wb.sheets {
+    for (_, _, refers_to) in &mut wb.names {
+        if refers_to.contains('[') {
+            let next = rewrite_table_column_refs(refers_to, &actual_name, old, new, false);
+            if *refers_to != next {
+                *refers_to = next;
+                wb.names_dirty = true;
+            }
+        }
+    }
+    for (sidx, sh) in wb.sheets.iter_mut().enumerate() {
         for t in &mut sh.tables {
             for definition in t.calculated_columns.values_mut() {
                 let renamed = rewrite_table_column_refs(definition, &actual_name, old, new, t.name.eq_ignore_ascii_case(&actual_name));
                 if *definition != renamed { *definition = renamed; sh.tables_dirty = true; }
             }
-        }
-        if sh.formula_cells().next().is_none() {
-            continue;
         }
         let table_ranges: Vec<(u32, u32, u32, u32)> = sh
             .tables
@@ -1047,6 +1152,61 @@ pub fn rename_table_column(
             .filter(|t| t.name.eq_ignore_ascii_case(&actual_name))
             .map(|t| t.range)
             .collect();
+        let in_table = |ranges: &[(u32, u32, u32, u32)]| -> bool {
+            sidx == si
+                && crate::transform::ranges_anchor(ranges).is_some_and(|(r, c)| {
+                    table_ranges
+                        .iter()
+                        .any(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+                })
+        };
+        for blk in &mut sh.cf.blocks {
+            let inside = in_table(&blk.ranges);
+            for rule in &mut blk.rules {
+                if rule.kind.rewrite_formulas(|f| {
+                    if f.contains('[') {
+                        rewrite_table_column_refs(f, &actual_name, old, new, inside)
+                    } else {
+                        f.to_string()
+                    }
+                }) {
+                    sh.cf_dirty = true;
+                }
+            }
+        }
+        for dv in &mut sh.dv {
+            let inside = in_table(&dv.ranges);
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
+            if !inline_list && dv.f1.contains('[') {
+                let next = rewrite_table_column_refs(&dv.f1, &actual_name, old, new, inside);
+                if dv.f1 != next {
+                    dv.f1 = next;
+                    sh.dv_dirty = true;
+                }
+            }
+            if dv.f2.contains('[') {
+                let next = rewrite_table_column_refs(&dv.f2, &actual_name, old, new, inside);
+                if dv.f2 != next {
+                    dv.f2 = next;
+                    sh.dv_dirty = true;
+                }
+            }
+        }
+        for ch in &mut sh.charts {
+            if ch.rewrite_refs_with(|f| {
+                if f.contains('[') {
+                    rewrite_table_column_refs(f, &actual_name, old, new, false)
+                } else {
+                    f.to_string()
+                }
+            }) {
+                sh.charts_dirty = true;
+            }
+        }
+        if sh.formula_cells().next().is_none() {
+            continue;
+        }
         let sheet_changed = if table_ranges.is_empty() {
             sh.cells_mut().rewrite_formulas_parallel(None, |f: &str| {
                 if !f.contains('[') {
@@ -1486,8 +1646,121 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
             }
         }
     }
+    let convert_expr = |sidx: usize, r: u32, c: u32, raw: &str, inside: bool| -> Option<String> {
+        if !raw.contains('[') {
+            return None;
+        }
+        let has_eq = raw.starts_with('=');
+        let body = raw.strip_prefix('=').unwrap_or(raw);
+        let expanded = convert_target_table_refs(wb, sidx, r, c, body, &table_name, inside)?;
+        let next = if has_eq { format!("={expanded}") } else { expanded };
+        (next != raw).then_some(next)
+    };
+    let mut name_edits: Vec<(usize, String)> = Vec::new();
+    for (ni, (_, _, refers_to)) in wb.names.iter().enumerate() {
+        if let Some(next) = convert_expr(usize::MAX, 0, 0, refers_to, false) {
+            name_edits.push((ni, next));
+        }
+    }
+    let mut calc_col_edits: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut cf_edits: Vec<(usize, usize, crate::cf::CfBlock)> = Vec::new();
+    let mut dv_edits: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut chart_edits: Vec<(usize, usize, crate::charts::Chart)> = Vec::new();
+    for (sidx, sh) in wb.sheets.iter().enumerate() {
+        let target_ranges: Vec<(u32, u32, u32, u32)> = if sidx == si {
+            sh.tables
+                .iter()
+                .filter(|t| t.name.eq_ignore_ascii_case(&table_name))
+                .map(|t| t.range)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (ti, t) in sh.tables.iter().enumerate() {
+            if sidx == si && t.name.eq_ignore_ascii_case(&table_name) {
+                continue;
+            }
+            let data_row = t.range.0 + u32::from(t.header_row);
+            for (offset, col_name) in t.columns.iter().enumerate() {
+                let Some(def) = t.calculated_columns.get(col_name) else {
+                    continue;
+                };
+                if let Some(next) =
+                    convert_expr(sidx, data_row, t.range.1 + offset as u32, def, false)
+                {
+                    calc_col_edits.push((sidx, ti, col_name.clone(), next));
+                }
+            }
+        }
+        for (bi, blk) in sh.cf.blocks.iter().enumerate() {
+            let (ar, ac) = crate::transform::ranges_anchor(&blk.ranges).unwrap_or((0, 0));
+            let inside = sidx == si
+                && target_ranges
+                    .iter()
+                    .any(|&(r1, c1, r2, c2)| ar >= r1 && ar <= r2 && ac >= c1 && ac <= c2);
+            let mut next_blk = blk.clone();
+            let mut changed = false;
+            for rule in &mut next_blk.rules {
+                changed |= rule.kind.rewrite_formulas(|f| {
+                    convert_expr(sidx, ar, ac, f, inside).unwrap_or_else(|| f.to_string())
+                });
+            }
+            if changed {
+                cf_edits.push((sidx, bi, next_blk));
+            }
+        }
+        for (di, dv) in sh.dv.iter().enumerate() {
+            let (ar, ac) = crate::transform::ranges_anchor(&dv.ranges).unwrap_or((0, 0));
+            let inside = sidx == si
+                && target_ranges
+                    .iter()
+                    .any(|&(r1, c1, r2, c2)| ar >= r1 && ar <= r2 && ac >= c1 && ac <= c2);
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
+            let f1 = if inline_list {
+                dv.f1.clone()
+            } else {
+                convert_expr(sidx, ar, ac, &dv.f1, inside).unwrap_or_else(|| dv.f1.clone())
+            };
+            let f2 = convert_expr(sidx, ar, ac, &dv.f2, inside).unwrap_or_else(|| dv.f2.clone());
+            if f1 != dv.f1 || f2 != dv.f2 {
+                dv_edits.push((sidx, di, f1, f2));
+            }
+        }
+        for (ci, ch) in sh.charts.iter().enumerate() {
+            let mut next_ch = ch.clone();
+            if next_ch.rewrite_refs_with(|f| {
+                convert_expr(usize::MAX, 0, 0, f, false).unwrap_or_else(|| f.to_string())
+            }) {
+                chart_edits.push((sidx, ci, next_ch));
+            }
+        }
+    }
     for (sidx, r, c, f) in edits {
         wb.sheets[sidx].set_formula_in_place(r, c, f);
+    }
+    for (ni, next) in name_edits {
+        wb.names[ni].2 = next;
+        wb.names_dirty = true;
+    }
+    for (sidx, ti, col_name, next) in calc_col_edits {
+        if let Some(slot) = wb.sheets[sidx].tables[ti].calculated_columns.get_mut(&col_name) {
+            *slot = next;
+            wb.sheets[sidx].tables_dirty = true;
+        }
+    }
+    for (sidx, bi, next_blk) in cf_edits {
+        wb.sheets[sidx].cf.blocks[bi] = next_blk;
+        wb.sheets[sidx].cf_dirty = true;
+    }
+    for (sidx, di, f1, f2) in dv_edits {
+        wb.sheets[sidx].dv[di].f1 = f1;
+        wb.sheets[sidx].dv[di].f2 = f2;
+        wb.sheets[sidx].dv_dirty = true;
+    }
+    for (sidx, ci, next_ch) in chart_edits {
+        wb.sheets[sidx].charts[ci] = next_ch;
+        wb.sheets[sidx].charts_dirty = true;
     }
     let sh = &mut wb.sheets[si];
     let before = sh.tables.len();
@@ -2794,4 +3067,126 @@ fn attach_tables_cjk_straddling_byte_2048_does_not_panic_and_checks_root_ns() {
         "missing root xmlns:r must emit xmlns:r on tablePart without panicking: {sheet_xml}"
     );
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ocr_h10_rename_and_convert_bare_refs_special_chars_and_all_metadata() {
+    use crate::cf::{CfBlock, CfKind, CfRule};
+    use crate::charts::{Chart, Series};
+    use crate::dv::{DataValidation, DvKind};
+    use crate::model::{Cell, Sheet, Value, Workbook};
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Sales".into();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::text("Item"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("Amount"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("Double"), formula: None });
+        sh.set(1, 0, Cell { value: Value::text("A"), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+        sh.set(1, 2, Cell { value: Value::Empty, formula: Some("=[@Amount]*2".into()) });
+        sh.set(2, 0, Cell { value: Value::text("B"), formula: None });
+        sh.set(2, 1, Cell { value: Value::Number(25.0), formula: None });
+        sh.set(2, 2, Cell { value: Value::Empty, formula: Some("=[@Amount]*2".into()) });
+        sh.set(3, 0, Cell { value: Value::text("Total"), formula: None });
+        sh.set(3, 1, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(109,[Amount])".into()) });
+        sh.set(3, 2, Cell { value: Value::Empty, formula: Some("=SUM([Amount])+SUM(Other[Amount])".into()) });
+        let mut calc_cols = std::collections::BTreeMap::new();
+        calc_cols.insert("Double".into(), "[@Amount]*2".into());
+        sh.tables.push(Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 3, 2),
+            columns: vec!["Item".into(), "Amount".into(), "Double".into()],
+            column_ids: vec![1, 2, 3],
+            header_row: true,
+            totals_row: true,
+            calculated_columns: calc_cols,
+            ..Default::default()
+        });
+        // Second table referencing Table1[Amount] in calculated_columns.
+        let mut other_calc = std::collections::BTreeMap::new();
+        other_calc.insert("Share".into(), "SUM(Table1[Amount])".into());
+        sh.tables.push(Table {
+            name: "Other".into(),
+            display: "Other".into(),
+            range: (0, 5, 2, 6),
+            columns: vec!["Amount".into(), "Share".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            calculated_columns: other_calc,
+            ..Default::default()
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(1, 1, 2, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=[@Amount]>15".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        sh.dv.push(DataValidation {
+            ranges: vec![(5, 0, 5, 0)],
+            kind: DvKind::Custom,
+            f1: "=SUM(Table1[Amount])>0".into(),
+            ..Default::default()
+        });
+        sh.dv.push(DataValidation {
+            ranges: vec![(6, 0, 6, 0)],
+            kind: DvKind::List,
+            f1: "\"Amount,Qty\"".into(),
+            ..Default::default()
+        });
+        sh.charts.push(Chart {
+            source_range: "Table1[Amount]".into(),
+            series: vec![Series {
+                val_ref: "Table1[Amount]".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    wb.names.push(("TotalAmt".into(), None, "=SUM(Table1[Amount])".into()));
+    let mut s2 = Sheet::new("Dash");
+    s2.set(0, 0, Cell { value: Value::Empty, formula: Some("=SUM(Table1[Amount])+[1]Sheet1!A1".into()) });
+    wb.sheets.push(s2);
+
+    // Rename "Amount" -> "Unit Price" (whitespace) -> then "A,B" (comma) -> then "Price [USD]" (brackets).
+    for (old, new, expected_row, expected_sub, expected_named) in [
+        ("Amount", "Unit Price", "=[@[Unit Price]]*2", "=SUBTOTAL(109,[Unit Price])", "=SUM(Table1[Unit Price])"),
+        ("Unit Price", "A,B", "=[@[A,B]]*2", "=SUBTOTAL(109,[[A,B]])", "=SUM(Table1[[A,B]])"),
+        ("A,B", "Price [USD]", "=[@[Price '[USD']]]*2", "=SUBTOTAL(109,[[Price '[USD']]])", "=SUM(Table1[[Price '[USD']]])"),
+    ] {
+        assert!(rename_table_column(&mut wb, "Table1", old, new), "rename {old} -> {new}");
+        assert_eq!(wb.sheets[0].formula_of(1, 2), Some(expected_row));
+        assert_eq!(wb.sheets[0].formula_of(3, 1), Some(expected_sub));
+        assert!(wb.sheets[0].formula_of(3, 2).unwrap().contains("Other[Amount]"), "must not rename Other[Amount]");
+        assert_eq!(wb.names[0].2, expected_named);
+        assert_eq!(wb.sheets[0].tables[1].calculated_columns["Share"], expected_named.trim_start_matches('='));
+        assert_eq!(wb.sheets[0].dv[0].f1, format!("{expected_named}>0"));
+        assert_eq!(wb.sheets[0].dv[1].f1, "\"Amount,Qty\"", "inline DV literal must stay untouched");
+        assert!(wb.sheets[1].formula_of(0, 0).unwrap().ends_with("+[1]Sheet1!A1"));
+
+        // Verify Calc evaluates renamed structured refs cleanly without #REF!.
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheets[0].value(1, 2), Value::Number(20.0));
+        assert_eq!(wb.sheets[0].value(3, 1), Value::Number(35.0));
+    }
+
+    // Convert Table1 to range: updates cells, names, CF, DV, charts, and Other's calculated_columns!
+    assert!(convert_table_to_range(&mut wb, "Table1"));
+    assert_eq!(wb.sheets[0].tables.len(), 1);
+    assert_eq!(wb.sheets[0].tables[0].name, "Other");
+    assert_eq!(wb.sheets[0].formula_of(1, 2), Some("=B2*2"));
+    assert_eq!(wb.sheets[0].formula_of(3, 1), Some("=SUBTOTAL(109,B2:B3)"));
+    assert_eq!(wb.names[0].2, "=SUM('Sales'!B2:B3)");
+    assert_eq!(wb.sheets[0].tables[0].calculated_columns["Share"], "SUM(B2:B3)");
+    assert_eq!(wb.sheets[0].cf.blocks[0].rules[0].kind, CfKind::Expr { formula: "=B2>15".into(), dxf: 0 });
+    assert_eq!(wb.sheets[0].dv[0].f1, "=SUM(B2:B3)>0");
+    assert_eq!(wb.sheets[0].dv[1].f1, "\"Amount,Qty\"");
+    assert_eq!(wb.sheets[0].charts[0].source_range, "'Sales'!B2:B3");
+    assert_eq!(wb.sheets[0].charts[0].series[0].val_ref, "'Sales'!B2:B3");
 }

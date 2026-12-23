@@ -1,0 +1,60 @@
+# OCR 35-defect remediation & cross-slice integration regression suite (C1-C8, H1-H20, M1-M7; 54 required regressions).
+# --- Formula core & calculation engine (C2-C4, H1-H2, H4-H6, H14, H16-H17, H19, M1, M6) ---
+core-lib formula::lookup_cache::tests::ocr_c2_literal_to_formula_transition_updates_has_formula_flag
+core-lib formula::calc_sheet_tests::ocr_c2_literal_to_formula_transition_sees_updated_cross_sheet_value
+core-lib formula::calc_sheet_tests::ocr_c3_shrinking_spill_does_not_commit_phantom_lookup_keys
+core-lib formula::calc_sheet_tests::ocr_c4_non_iterative_cycle_does_not_poison_range_lookup_or_shared_lookup
+core-lib formula::calc_sheet_tests::ocr_h1_dirty_and_interactive_match_full_on_row_major_spill_priority
+core-lib formula::calc_sheet_tests::ocr_h2_shrinking_spill_unblocks_blocked_anchor_in_dirty_and_interactive
+core-lib formula::calc_sheet_tests::ocr_h4_wildcard_lookup_deep_chain_does_not_cache_incomplete_miss
+core-lib formula::calc_sheet_tests::ocr_h5_put_cond_col_merges_has_numeric_text_for_shared_countifs
+core-lib formula::calc_sheet_tests::ocr_h6_sorted_nums_excludes_coerced_non_strict_text_and_bool
+core-lib formula::calc_sheet_tests::ocr_h14_qualify_ext_node_handles_union_intersect_and_dynrange
+core-lib formula::calc_sheet_tests::ocr_h16_oscillating_spill_cycle_breaks_in_bounded_passes
+core-lib formula::calc_sheet_tests::ocr_h16_stably_blocked_spill_converges_without_false_circular_error
+core-lib formula::calc_sheet_tests::ocr_h17_runtime_cycle_cells_cross_sheet_untaken_if_and_clearing
+core-lib errors::tests::ocr_h17_find_cycles_detects_cross_sheet_and_row_relative_table_cycles
+core-lib formula::calc_sheet_tests::ocr_h19_dynamic_array_blocked_by_legacy_cse_array
+core-lib formula::calc_sheet_tests::ocr_m1_manual_calc_pending_tracks_cross_sheet_spill_consumers
+core-lib formula::calc_sheet_tests::ocr_m6_external_3d_ref_unescapes_apostrophes_unicode_and_caps_size
+# --- Structural, reference rewriting, tables, cut/move, band delete (C5-C7, H7-H11, M4-M5) ---
+core-lib refs::cell_shift_tests::ocr_c5_3d_qualifiers_a1_sheet_names_and_colon_rhs_with_shared_template_parity
+core-lib refs::cell_shift_tests::ocr_c6_dynamic_array_spill_hash_dropped_on_ref_error_across_all_paths
+core-lib refs::cell_shift_tests::ocr_c7_sheet_rename_delete_colon_repeated_3d_guard_and_quoting
+core-lib band_delete::tests::ocr_h7_band_delete_shifts_cf_dv_ranges_and_rebases_formulas
+core-lib structural::wave5_structural_tests::ocr_h7_cell_shift_shifts_cf_dv_ranges_rebases_formulas_and_roundtrips_patch
+core-lib structural::wave5_structural_tests::ocr_h7_cf_dv_formula_rebasing_on_delete_permute_insert_and_intervals
+core-test:core_biff8 biff8_cf12_structural::ocr_h7_biff8_classic_cf_and_dv_anchor_rebasing_on_row_and_col_delete
+core-lib refs::cell_shift_tests::ocr_h8_reversed_ranges_and_permute_preserve_dollar_locks
+core-lib refs::cell_shift_tests::ocr_h9_escaped_apostrophe_brackets_across_all_scanners
+core-lib table::ocr_h10_rename_and_convert_bare_refs_special_chars_and_all_metadata
+core-lib table_sync::tests::ocr_h10_table_patch_captures_names_cf_dv_charts_and_undo_roundtrips
+core-lib cell_shift_patch::palette_perf_tests::ocr_h11_structural_undo_and_cell_shift_patch_track_foreign_table_calc_cols
+core-lib sheet_ops::tests::ocr_h11_sheet_rename_and_delete_update_table_calc_cols_and_internal_hyperlinks
+core-lib cell_shift_patch::conditional_paste::moved_refs::ocr_m4_paste_references_tracks_table_calc_cols_with_legacy_serde_compat
+core-lib undo::move_refs::tests::ocr_m4_move_references_rewrites_and_undoes_cf_dv_and_table_calc_cols
+core-lib band_delete::tests::ocr_m5_band_delete_chart_hidden_categories_respects_column_band
+# --- External links, OOXML/BIFF8 IO, spill undo (C8, H12-H15, H18, H20, M7) ---
+core-lib xlinks::tests::c8_break_link_detaches_spilled_tails_and_is_fully_reversible_via_undo_redo
+core-lib xlinks::tests::h13_missing_external_reference_preserves_slot_indices_across_load_eval_and_resave
+core-lib xlinks::tests::h14_book_filters_and_cache_preserve_union_intersect_and_dynrange_external_refs
+core-lib xlinks::tests::ocr_e2e_h14_external_defined_name_union_intersect_dynrange_filter_save_and_eval
+core-lib xls_write::tests::h15_xls_write_emits_xct_crn_and_externname_surviving_offline_reload_recalc
+core-lib xlsx::dynamic::tests::h18_ensure_dynamic_metadata_appends_xldapr_preserving_xlrichvalue
+core-lib xlsx::fresh::tests::h18_add_dynamic_array_to_xlrichvalue_only_workbook_small_and_large_sheets
+core-lib xls_write::tests::h20_blocked_dynamic_spill_does_not_freeze_to_1x1_array_on_xls_roundtrip
+core-lib undo::array_edit_tests::m7_redo_overwritten_volatile_spill_tail_and_manual_calc_orphan_spill_roundtrip
+# --- Core CF/pivot cache invalidation (H3, M2) ---
+core-lib pivot_sync::tests::getpivotdata_refreshes_on_pivot_undo_remote_unhide_and_cross_sheet_move
+core-lib cf::wave5_cf_incremental_tests::cfvo_formula_subtotal_aggregate_getpivotdata_are_not_block_cached_across_manual_row_hide
+# --- App scheduler, diagnostics, UI, clipboard, xlinks (C1, C8, H2, H12, H17, M3, M4) ---
+app-bin recalc_sched::tests::c1_inflight_incremental_worker_and_concurrent_background_full_never_downgrades_needs_full
+app-bin tx_exec::tests::c8_app_break_link_undo_redo_restores_links_spills_names_and_resets_xlink_tracking
+app-bin recalc_sched::tests::h2_app_fast_recalc_and_bg_incremental_refresh_spill_watches_after_evaluation
+app-bin recalc_sched::tests::ocr_e2e_h2_core_and_app_spill_unblock_small_and_large_workbooks
+app-bin open_formula_tests::h12_untrusted_unc_and_missing_local_xlinks_preserve_cached_values_on_open
+app-bin diagnostic_cache::tests::runtime_cycles_report_cross_sheet_avoid_untaken_if_false_positive_and_clear_on_break
+app-bin diagnostic_cache::tests::ocr_e2e_h17_workbook_runtime_cycles_drive_ui_indicator_and_bg_adoption
+app-bin grid::tests::cf_cell_only_dirty_updates_off_viewport_merged_anchor_overlay
+app-bin clipboard::rules::ocr_m4_tests::ocr_m4_cut_paste_and_drag_move_relocate_cf_formulas_and_update_external_refs
+app-bin clipboard::rules::ocr_m4_tests::ocr_m4_partial_cut_of_cf_block_rebases_surviving_tail_without_double_rewrite

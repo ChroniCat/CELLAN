@@ -15,11 +15,197 @@ pub(super) const RELS: &str = "xl/_rels/workbook.xml.rels";
 pub(super) const TYPES: &str = "[Content_Types].xml";
 pub(super) const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
 
+/// Resolve the package path of `xl/metadata.xml` (or custom target) from `workbook.xml.rels`.
+pub(super) fn part_path_from_rels(rels: &str) -> Option<String> {
+    let relationships = Document::parse(rels).ok()?;
+    relationships
+        .root_element()
+        .children()
+        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
+        .and_then(|r| r.attribute("Target"))
+        .map(|target| crate::fixups::resolve_target(RELS, target))
+}
+
 /// Reuse an existing cell metadata record only when it carries dynamic-array
 /// metadata alone. Formatting and unrelated future metadata may vary by producer.
 pub(super) fn editable<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Option<u32> {
     let rels = super::read_zip_text(zip,RELS).ok()?;
     read_indices(zip,rels.as_bytes(),true).ok()?.into_iter().min()
+}
+
+type Edit = (std::ops::Range<usize>, String);
+
+fn apply_edits(xml: &mut String, mut edits: Vec<Edit>) {
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    for (range, text) in edits {
+        xml.replace_range(range, &text);
+    }
+}
+
+fn insert_child(
+    xml: &str,
+    node: roxmltree::Node<'_, '_>,
+    before: Option<usize>,
+    fragment: String,
+    count: Option<usize>,
+) -> Vec<Edit> {
+    let range = node.range();
+    let raw = &xml[range.clone()];
+    let name = &raw[1..raw.find([' ', '\t', '\r', '\n', '/', '>']).unwrap()];
+    let mut edits = Vec::new();
+    if raw.ends_with("/>") {
+        edits.push((range.end - 2..range.end, format!(">{fragment}</{name}>")));
+    } else {
+        let at = before.unwrap_or_else(|| range.start + raw.rfind("</").unwrap());
+        edits.push((at..at, fragment));
+    }
+    if let Some(count) = count {
+        if let Some(a) = node.attribute_node("count") {
+            edits.push((a.range_value(), count.to_string()));
+        } else {
+            let at = range.start + 1 + name.len();
+            edits.push((at..at, format!(" count=\"{count}\"")));
+        }
+    }
+    edits
+}
+
+/// Append an entry to a counted `<metadata>` child container, creating the container
+/// in ECMA-376 CT_Metadata schema order when missing, without re-serializing siblings.
+fn append_metadata_record(
+    xml: &mut String,
+    container: &str,
+    group: Option<&str>,
+    entry: &str,
+    fragment: String,
+) -> Result<usize> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name((NS, "metadata")),
+        "无效的工作簿元数据根节点"
+    );
+    let matching: Vec<_> = root
+        .children()
+        .filter(|n| {
+            n.has_tag_name((NS, container)) && group.is_none_or(|g| n.attribute("name") == Some(g))
+        })
+        .collect();
+    let (index, edits) = if let Some(&node) = matching.last() {
+        let total_prior: usize = matching
+            .iter()
+            .map(|n| n.children().filter(|c| c.has_tag_name((NS, entry))).count())
+            .sum();
+        let last_len = node
+            .children()
+            .filter(|c| c.has_tag_name((NS, entry)))
+            .count();
+        let before = node
+            .children()
+            .find(|c| c.has_tag_name((NS, "extLst")))
+            .map(|c| c.range().start);
+        (
+            total_prior,
+            insert_child(xml, node, before, fragment, Some(last_len + 1)),
+        )
+    } else {
+        let order = [
+            "metadataTypes",
+            "metadataStrings",
+            "mdxMetadata",
+            "futureMetadata",
+            "cellMetadata",
+            "valueMetadata",
+            "extLst",
+        ];
+        let rank = |n: &str| order.iter().position(|&t| t == n).unwrap_or(order.len());
+        let before = root
+            .children()
+            .filter(|n| n.is_element())
+            .find(|n| rank(n.tag_name().name()) > rank(container))
+            .map(|n| n.range().start);
+        let name = group.map(|g| format!(" name=\"{g}\"")).unwrap_or_default();
+        let fragment =
+            format!("<{container} xmlns=\"{NS}\"{name} count=\"1\">{fragment}</{container}>");
+        (0, insert_child(xml, root, before, fragment, None))
+    };
+    apply_edits(xml, edits);
+    Ok(index)
+}
+
+/// Ensure an existing `xl/metadata.xml` contains a standalone `XLDAPR` `cellMetadata` record
+/// (preserving existing `XLRICHVALUE` / `valueMetadata` / `extLst` untouched) and return its
+/// 1-based `cm` index.
+pub(super) fn ensure_dynamic_metadata(meta_xml: &mut String) -> Result<u32> {
+    if let Some(cm) = read_indices_from_xml(meta_xml, true)?.into_iter().min() {
+        return Ok(cm);
+    }
+
+    let doc = Document::parse(meta_xml)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name((NS, "metadata")),
+        "无效的工作簿元数据根节点"
+    );
+    let existing_type = root
+        .children()
+        .find(|n| n.has_tag_name((NS, "metadataTypes")))
+        .and_then(|n| {
+            n.children()
+                .filter(|c| c.has_tag_name((NS, "metadataType")))
+                .position(|c| c.attribute("name") == Some("XLDAPR"))
+        });
+    let existing_future = root
+        .children()
+        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.attribute("name") == Some("XLDAPR"))
+        .flat_map(|n| n.children().filter(|c| c.has_tag_name((NS, "bk"))))
+        .enumerate()
+        .find(|(_, bk)| {
+            standalone_dynamic(*bk)
+                && bk.descendants().any(|p| {
+                    p.has_tag_name((XDA, "dynamicArrayProperties"))
+                        && matches!(p.attribute("fDynamic"), Some("1" | "true"))
+                })
+        })
+        .map(|(i, _)| i);
+    drop(doc);
+
+    let t = match existing_type {
+        Some(i) => i + 1,
+        None => {
+            append_metadata_record(
+                meta_xml,
+                "metadataTypes",
+                None,
+                "metadataType",
+                format!(
+                    r#"<metadataType xmlns="{NS}" name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/>"#
+                ),
+            )? + 1
+        }
+    };
+    let f = match existing_future {
+        Some(i) => i,
+        None => append_metadata_record(
+            meta_xml,
+            "futureMetadata",
+            Some("XLDAPR"),
+            "bk",
+            format!(
+                r#"<bk xmlns="{NS}"><extLst><ext uri="{{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}}"><xda:dynamicArrayProperties xmlns:xda="{XDA}" fDynamic="1" fCollapsed="0"/></ext></extLst></bk>"#
+            ),
+        )?,
+    };
+    let cm = u32::try_from(
+        append_metadata_record(
+            meta_xml,
+            "cellMetadata",
+            None,
+            "bk",
+            format!(r#"<bk xmlns="{NS}"><rc t="{t}" v="{f}"/></bk>"#),
+        )? + 1,
+    )?;
+    Ok(cm)
 }
 
 pub(super) fn area(key: crate::CellRef, (h, w): (u32, u32)) -> Option<(u32, u32, u32, u32)> {
@@ -97,19 +283,9 @@ fn standalone_dynamic(block: roxmltree::Node<'_, '_>) -> bool {
         matches!(node.attribute("fCollapsed"),None | Some("0" | "false"))
 }
 
-fn read_indices<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, rels: &[u8], standalone: bool) -> Result<HashSet<u32>> {
+fn read_indices_from_xml(body: &str, standalone: bool) -> Result<HashSet<u32>> {
     let mut result = HashSet::new();
-    let relationships = Document::parse(std::str::from_utf8(rels)?)?;
-    let Some(target) = relationships
-        .root_element()
-        .children()
-        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
-        .and_then(|r| r.attribute("Target"))
-    else {
-        return Ok(result);
-    };
-    let body = super::read_zip_text(zip, &crate::fixups::resolve_target(RELS, target))?;
-    let doc = Document::parse(&body)?;
+    let doc = Document::parse(body)?;
     let root = doc.root_element();
     let child = |n| root.children().find(|e| e.has_tag_name((NS, n)));
     let (Some(types), Some(cells)) = (child("metadataTypes"), child("cellMetadata")) else {
@@ -157,6 +333,20 @@ fn read_indices<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, 
     Ok(result)
 }
 
+fn read_indices<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, rels: &[u8], standalone: bool) -> Result<HashSet<u32>> {
+    let relationships = Document::parse(std::str::from_utf8(rels)?)?;
+    let Some(target) = relationships
+        .root_element()
+        .children()
+        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
+        .and_then(|r| r.attribute("Target"))
+    else {
+        return Ok(HashSet::new());
+    };
+    let body = super::read_zip_text(zip, &crate::fixups::resolve_target(RELS, target))?;
+    read_indices_from_xml(&body, standalone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +374,28 @@ mod tests {
             HashSet::from([2])
         );
         assert_eq!(read_indices(&mut zip,rels.as_bytes(),true).unwrap(),HashSet::from([2]));
+    }
+
+    #[test]
+    fn h18_ensure_dynamic_metadata_appends_xldapr_preserving_xlrichvalue() {
+        let mut meta = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><metadata xmlns="{NS}"><metadataTypes count="1"><metadataType name="XLRICHVALUE" minSupportedVersion="120000"/></metadataTypes><futureMetadata name="XLRICHVALUE" count="1"><bk><extLst><ext uri="{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}"><rvb xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" i="0"/></ext></extLst></bk></futureMetadata><valueMetadata count="1"><bk><rc t="1" v="0"/></bk></valueMetadata></metadata>"#
+        );
+        let cm = ensure_dynamic_metadata(&mut meta).expect("inject XLDAPR");
+        assert_eq!(cm, 1);
+        assert!(meta.contains("XLRICHVALUE"));
+        assert!(meta.contains("XLDAPR"));
+        // CT_Metadata schema order: cellMetadata MUST precede valueMetadata.
+        let cell_pos = meta.find("<cellMetadata").expect("cellMetadata present");
+        let val_pos = meta.find("<valueMetadata").expect("valueMetadata present");
+        assert!(cell_pos < val_pos, "cellMetadata must precede valueMetadata: {meta}");
+        assert_eq!(
+            read_indices_from_xml(&meta, true).unwrap(),
+            HashSet::from([1])
+        );
+        // Second call is idempotent and returns the same cm index.
+        let before = meta.clone();
+        assert_eq!(ensure_dynamic_metadata(&mut meta).unwrap(), 1);
+        assert_eq!(meta, before);
     }
 }

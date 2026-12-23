@@ -347,6 +347,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         pivots_removed_parts,
         calc_pending,
         calc_pending_sheets,
+        runtime_cycle_cells,
+        runtime_cycle_cells_valid,
         recalc_cell_revs,
         protection_dirty,
         active_sheet_dirty,
@@ -411,6 +413,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending_sheets, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(runtime_cycle_cells, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(runtime_cycle_cells_valid, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(recalc_cell_revs, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(protection_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(active_sheet_dirty, FieldCoordPolicy::DerivedOrDirty);
@@ -1141,19 +1145,107 @@ impl CoordTransform {
         }
         let own_name = sheet.name.clone();
         self.rewrite_calculated_columns(sheet, target_sheet, &own_name);
+        let on_target = own_name.eq_ignore_ascii_case(target_sheet);
+        let inverse = on_target.then(|| self.inverse()).flatten();
+        let inv_cell = |row: u32, col: u32| -> Option<(u32, u32)> {
+            if let Some(inv) = &inverse {
+                return inv.map_cell(row, col);
+            }
+            if let Some((lo, hi)) = self.band() {
+                let cross = match self.axis() {
+                    Axis::Row => col,
+                    Axis::Col => row,
+                };
+                if cross < lo || cross > hi {
+                    return Some((row, col));
+                }
+            }
+            let target = match self.axis() {
+                Axis::Row => row,
+                Axis::Col => col,
+            };
+            let (mut lo, mut hi) = (0u32, target);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mapped = match self.axis() {
+                    Axis::Row => self.map_cell(mid, col).map(|p| p.0),
+                    Axis::Col => self.map_cell(row, mid).map(|p| p.1),
+                };
+                if mapped.is_some_and(|v| v < target) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            match self.axis() {
+                Axis::Row => self.map_cell(lo, col).filter(|p| p.0 == row).map(|_| (lo, col)),
+                Axis::Col => self.map_cell(row, lo).filter(|p| p.1 == col).map(|_| (row, lo)),
+            }
+        };
+        let post_delta_for = |ranges: &[(u32, u32, u32, u32)]| -> (i64, i64) {
+            if !on_target {
+                return (0, 0);
+            }
+            let Some((ar, ac)) = ranges_anchor(ranges) else {
+                return (0, 0);
+            };
+            if inv_cell(ar, ac).is_some() {
+                return (0, 0);
+            }
+            let Some((mr, mc)) = self.map_cell(ar, ac) else {
+                return (0, 0);
+            };
+            (i64::from(ar) - i64::from(mr), i64::from(ac) - i64::from(mc))
+        };
         for blk in sheet.cf.blocks.iter_mut() {
+            let (pdr, pdc) = post_delta_for(&blk.ranges);
             for rule in blk.rules.iter_mut() {
-                if rule
-                    .kind
-                    .rewrite_formulas(|f| self.rewrite_formula(f, target_sheet, &own_name))
-                {
+                if rule.kind.rewrite_formulas(|f| {
+                    let mut next = self.rewrite_formula(f, target_sheet, &own_name);
+                    if pdr != 0 || pdc != 0 {
+                        next = crate::refs::translate_for_target_sheet(
+                            &next,
+                            pdr,
+                            pdc,
+                            target_sheet,
+                            &own_name,
+                        );
+                    }
+                    next
+                }) {
                     sheet.cf_dirty = true;
                 }
             }
         }
         for dv in sheet.dv.iter_mut() {
-            let f1 = self.rewrite_formula(&dv.f1, target_sheet, &own_name);
-            let f2 = self.rewrite_formula(&dv.f2, target_sheet, &own_name);
+            let (pdr, pdc) = post_delta_for(&dv.ranges);
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
+            let f1 = if inline_list {
+                dv.f1.clone()
+            } else {
+                let mut next = self.rewrite_formula(&dv.f1, target_sheet, &own_name);
+                if pdr != 0 || pdc != 0 {
+                    next = crate::refs::translate_for_target_sheet(
+                        &next,
+                        pdr,
+                        pdc,
+                        target_sheet,
+                        &own_name,
+                    );
+                }
+                next
+            };
+            let mut f2 = self.rewrite_formula(&dv.f2, target_sheet, &own_name);
+            if pdr != 0 || pdc != 0 {
+                f2 = crate::refs::translate_for_target_sheet(
+                    &f2,
+                    pdr,
+                    pdc,
+                    target_sheet,
+                    &own_name,
+                );
+            }
             if dv.f1 != f1 || dv.f2 != f2 {
                 dv.f1 = f1;
                 dv.f2 = f2;
@@ -1526,6 +1618,65 @@ pub(crate) fn permute_axis_range_split(
     merged
 }
 
+/// Top-left anchor cell `(row, col)` of the first range in a CF/DV rule list.
+#[inline]
+pub(crate) fn ranges_anchor(ranges: &[(u32, u32, u32, u32)]) -> Option<(u32, u32)> {
+    ranges
+        .first()
+        .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2)))
+}
+
+/// Translate relative references inside every formula-bearing rule of a CF block by `(dr, dc)`.
+pub(crate) fn translate_cf_block_rules(
+    block: &mut crate::cf::CfBlock,
+    dr: i64,
+    dc: i64,
+    own_name: &str,
+) -> bool {
+    if dr == 0 && dc == 0 {
+        return false;
+    }
+    let mut changed = false;
+    for rule in &mut block.rules {
+        changed |= rule
+            .kind
+            .rewrite_formulas(|f| crate::refs::translate(f, dr, dc, own_name));
+    }
+    changed
+}
+
+/// Translate relative references inside a DV rule's `f1`/`f2` by `(dr, dc)`,
+/// skipping inline literal lists (`"A,B"` / `A,B`).
+pub(crate) fn translate_dv_formulas(
+    dv: &mut crate::dv::DataValidation,
+    dr: i64,
+    dc: i64,
+    own_name: &str,
+) -> bool {
+    if dr == 0 && dc == 0 {
+        return false;
+    }
+    let inline_list =
+        dv.kind == crate::dv::DvKind::List && crate::dv::inline_list_literal(&dv.f1).is_some();
+    let f1 = if inline_list || dv.f1.is_empty() {
+        dv.f1.clone()
+    } else {
+        crate::refs::translate(&dv.f1, dr, dc, own_name)
+    };
+    let f2 = if dv.f2.is_empty() {
+        dv.f2.clone()
+    } else {
+        crate::refs::translate(&dv.f2, dr, dc, own_name)
+    };
+    if dv.f1 != f1 || dv.f2 != f2 {
+        dv.f1 = f1;
+        dv.f2 = f2;
+        true
+    } else {
+        false
+    }
+}
+
 #[inline]
 fn is_formula_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
@@ -1536,7 +1687,7 @@ fn is_formula_ident_byte(b: u8) -> bool {
 /// optional `!`), balanced bracketed segments (`[...]`), bare sheet qualifiers
 /// (`Sheet1!`), and (outside a range RHS) function calls (`sum(`).
 #[inline]
-fn skip_non_ref_span(b: &[u8], i: usize, saw_colon: bool) -> Option<usize> {
+fn skip_non_ref_span(b: &[u8], formula: &str, i: usize, saw_colon: bool) -> Option<usize> {
     let ch = b[i];
     if ch == b'"' {
         let mut j = i + 1;
@@ -1572,20 +1723,7 @@ fn skip_non_ref_span(b: &[u8], i: usize, saw_colon: bool) -> Option<usize> {
         return Some(j);
     }
     if ch == b'[' {
-        let mut j = i;
-        let mut depth = 0usize;
-        while j < b.len() {
-            match b[j] {
-                b'[' => depth += 1,
-                b']' => depth -= 1,
-                _ => {}
-            }
-            j += 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        return Some(j);
+        return Some(crate::refs::skip_bracket_group(b, formula, i));
     }
     if (ch.is_ascii_alphabetic() || ch >= 0x80)
         && (i == 0 || (b[i - 1] != b'$' && !is_formula_ident_byte(b[i - 1])))
@@ -1612,7 +1750,7 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
             let mut saw_colon = false;
             let mut prev_num: Option<u64> = None;
             while i < b.len() {
-                if let Some(next) = skip_non_ref_span(b, i, saw_colon) {
+                if let Some(next) = skip_non_ref_span(b, formula, i, saw_colon) {
                     saw_colon = false;
                     prev_num = None;
                     i = next;
@@ -1661,7 +1799,7 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
             let mut saw_colon = false;
             let mut prev_col: Option<u32> = None;
             while i < b.len() {
-                if let Some(next) = skip_non_ref_span(b, i, saw_colon) {
+                if let Some(next) = skip_non_ref_span(b, formula, i, saw_colon) {
                     saw_colon = false;
                     prev_col = None;
                     i = next;

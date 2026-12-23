@@ -26,9 +26,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_shift_patch::{
-    OverlayFilter, ShiftCell, ShiftStylePaletteBuilder, ShiftStylePaletteEntry, ShiftValue,
-    runs_match_value, valid_cell_with_palette, valid_excel_label, valid_point, valid_rect,
-    valid_style, valid_style_palette, valid_table,
+    ChartRefChange, ChartRefsSnapshot, NameChange, OverlayFilter, RuleChange, ShiftCell,
+    ShiftStylePaletteBuilder, ShiftStylePaletteEntry, ShiftValue, runs_match_value, shared_name,
+    valid_cell_with_palette, valid_defined_name, valid_excel_label, valid_name_formula,
+    valid_point, valid_rect, valid_style, valid_style_palette, valid_table,
 };
 use crate::model::{Cell, CellJournal, CellRef, Sheet, Value, Workbook, cell_name};
 use crate::protection::ProtOp;
@@ -458,6 +459,14 @@ pub struct TablePatch {
     pub cells: Vec<ShiftCell>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rich: Vec<TableRichDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<NameChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cf: Vec<RuleChange<crate::cf::CfBlock>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dv: Vec<RuleChange<crate::dv::DataValidation>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<ChartRefChange>,
     pub table_name: String,
     pub affected_range: (u32, u32, u32, u32),
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -482,6 +491,14 @@ struct TablePatchWire {
     cells: Vec<ShiftCell>,
     #[serde(default)]
     rich: Vec<TableRichDelta>,
+    #[serde(default)]
+    names: Vec<NameChange>,
+    #[serde(default)]
+    cf: Vec<RuleChange<crate::cf::CfBlock>>,
+    #[serde(default)]
+    dv: Vec<RuleChange<crate::dv::DataValidation>>,
+    #[serde(default)]
+    charts: Vec<ChartRefChange>,
     table_name: String,
     affected_range: (u32, u32, u32, u32),
     #[serde(default)]
@@ -503,6 +520,10 @@ impl From<TablePatchWire> for TablePatch {
             style_palette,
             cells: w.cells,
             rich: w.rich,
+            names: w.names,
+            cf: w.cf,
+            dv: w.dv,
+            charts: w.charts,
             table_name: w.table_name,
             affected_range: w.affected_range,
             label: w.label,
@@ -1124,6 +1145,34 @@ impl TablePatch {
         let mut style_palette = ShiftStylePaletteBuilder::new();
         let mut cells: Vec<ShiftCell> = Vec::new();
         let mut rich: Vec<TableRichDelta> = Vec::new();
+        let mut names: Vec<NameChange> = Vec::new();
+        let mut cf: Vec<RuleChange<crate::cf::CfBlock>> = Vec::new();
+        let mut dv: Vec<RuleChange<crate::dv::DataValidation>> = Vec::new();
+        let mut charts: Vec<ChartRefChange> = Vec::new();
+
+        {
+            let mut name_counts: std::collections::HashMap<(Option<usize>, &str), usize> =
+                std::collections::HashMap::with_capacity(before.names.len());
+            for (name, scope, _) in &before.names {
+                *name_counts.entry((*scope, name.as_str())).or_insert(0) += 1;
+            }
+            for ((name, scope, old), (_, _, new)) in before.names.iter().zip(&after.names) {
+                if shared_name(name) && old != new {
+                    if name_counts.get(&(*scope, name.as_str())).copied().unwrap_or(0) != 1 {
+                        return Err(TablePatchError::InvalidTable("重复定义名称无法安全协作重写"));
+                    }
+                    if let Some(si) = *scope {
+                        ref_sheets.insert(si);
+                    }
+                    names.push(NameChange {
+                        name: name.clone(),
+                        scope: *scope,
+                        before: old.clone(),
+                        after: new.clone(),
+                    });
+                }
+            }
+        }
 
         for (si, (a, b)) in before.sheets.iter().zip(&after.sheets).enumerate() {
             if a.tables != b.tables || si == table_sheet {
@@ -1133,6 +1182,41 @@ impl TablePatch {
                         sheet: si,
                         before_tables: a.tables.clone(),
                         after_tables: b.tables.clone(),
+                    });
+                }
+            }
+            for (index, (old, new)) in a.cf.blocks.iter().zip(&b.cf.blocks).enumerate() {
+                if old != new {
+                    ref_sheets.insert(si);
+                    cf.push(RuleChange {
+                        sheet: si,
+                        index,
+                        before: old.clone(),
+                        after: new.clone(),
+                    });
+                }
+            }
+            for (index, (old, new)) in a.dv.iter().zip(&b.dv).enumerate() {
+                if old != new {
+                    ref_sheets.insert(si);
+                    dv.push(RuleChange {
+                        sheet: si,
+                        index,
+                        before: old.clone(),
+                        after: new.clone(),
+                    });
+                }
+            }
+            for (index, (old, new)) in a.charts.iter().zip(b.charts.iter()).enumerate() {
+                let before_snap = ChartRefsSnapshot::read(old);
+                let after_snap = ChartRefsSnapshot::read(new);
+                if before_snap != after_snap {
+                    ref_sheets.insert(si);
+                    charts.push(ChartRefChange {
+                        sheet: si,
+                        index,
+                        before: before_snap,
+                        after: after_snap,
                     });
                 }
             }
@@ -1258,6 +1342,10 @@ impl TablePatch {
             style_palette: palette,
             cells,
             rich,
+            names,
+            cf,
+            dv,
+            charts,
             table_name,
             affected_range,
             label,
@@ -1322,6 +1410,10 @@ impl TablePatch {
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
             && self.rich.is_empty()
+            && self.names.is_empty()
+            && self.cf.is_empty()
+            && self.dv.is_empty()
+            && self.charts.is_empty()
             && !self.filter_changed
             && self
                 .sheet_tables
@@ -1434,6 +1526,68 @@ impl TablePatch {
                 return false;
             }
         }
+        if self.names.len() > 4_096
+            || self.cf.len() > 4_096
+            || self.dv.len() > 4_096
+            || self.charts.len() > 4_096
+        {
+            return false;
+        }
+        let mut seen_names = HashSet::with_capacity(self.names.len());
+        for n in &self.names {
+            if !valid_defined_name(&n.name, n.scope)
+                || n.scope.is_some_and(|si| !known_sheets.contains(&si))
+                || n.before == n.after
+                || !valid_name_formula(&n.before)
+                || !valid_name_formula(&n.after)
+                || !seen_names.insert((n.scope, n.name.to_lowercase()))
+            {
+                return false;
+            }
+        }
+        let mut seen_cf = HashSet::with_capacity(self.cf.len());
+        for c in &self.cf {
+            if !known_sheets.contains(&c.sheet)
+                || c.before == c.after
+                || !c
+                    .before
+                    .ranges
+                    .iter()
+                    .chain(&c.after.ranges)
+                    .all(valid_rect)
+                || !seen_cf.insert((c.sheet, c.index))
+            {
+                return false;
+            }
+        }
+        let mut seen_dv = HashSet::with_capacity(self.dv.len());
+        for d in &self.dv {
+            if !known_sheets.contains(&d.sheet)
+                || d.before == d.after
+                || !d
+                    .before
+                    .ranges
+                    .iter()
+                    .chain(&d.after.ranges)
+                    .all(valid_rect)
+                || !seen_dv.insert((d.sheet, d.index))
+            {
+                return false;
+            }
+        }
+        let mut seen_charts = HashSet::with_capacity(self.charts.len());
+        for c in &self.charts {
+            if !known_sheets.contains(&c.sheet)
+                || c.before == c.after
+                || c.before.part != c.after.part
+                || c.before.series.len() != c.after.series.len()
+                || !c.before.valid()
+                || !c.after.valid()
+                || !seen_charts.insert((c.sheet, c.index))
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -1443,6 +1597,26 @@ impl TablePatch {
                 .sheet_names
                 .iter()
                 .all(|(i, name)| wb.sheets.get(*i).is_some_and(|s| s.name == *name))
+            && self.cf.iter().all(|c| {
+                wb.sheets
+                    .get(c.sheet)
+                    .and_then(|s| s.cf.blocks.get(c.index))
+                    .is_some()
+            })
+            && self.dv.iter().all(|d| {
+                wb.sheets
+                    .get(d.sheet)
+                    .and_then(|s| s.dv.get(d.index))
+                    .is_some()
+            })
+            && self.charts.iter().all(|c| {
+                wb.sheets
+                    .get(c.sheet)
+                    .and_then(|s| s.charts.get(c.index))
+                    .is_some_and(|ch| {
+                        ch.part == c.before.part && ch.series.len() == c.before.series.len()
+                    })
+            })
     }
 
     /// Host/client lock conflict predicate covering both the affected table footprint
@@ -1658,6 +1832,41 @@ impl TablePatch {
                 return false;
             }
         }
+        for n in &self.names {
+            let expected = if forward { &n.before } else { &n.after };
+            let mut found = wb
+                .names
+                .iter()
+                .filter(|(name, scope, _)| *name == n.name && *scope == n.scope);
+            let Some((_, _, text)) = found.next() else {
+                return false;
+            };
+            if found.next().is_some() || text != expected {
+                return false;
+            }
+        }
+        for c in &self.cf {
+            let expected = if forward { &c.before } else { &c.after };
+            if wb.sheets[c.sheet].cf.blocks.get(c.index) != Some(expected) {
+                return false;
+            }
+        }
+        for d in &self.dv {
+            let expected = if forward { &d.before } else { &d.after };
+            if wb.sheets[d.sheet].dv.get(d.index) != Some(expected) {
+                return false;
+            }
+        }
+        for c in &self.charts {
+            let expected = if forward { &c.before } else { &c.after };
+            if !wb.sheets[c.sheet]
+                .charts
+                .get(c.index)
+                .is_some_and(|ch| expected.matches_chart(ch))
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -1739,6 +1948,10 @@ impl TablePatch {
             style_palette: self.style_palette.clone(),
             cells: self.cells.clone(),
             rich: self.rich.clone(),
+            names: self.names.clone(),
+            cf: self.cf.clone(),
+            dv: self.dv.clone(),
+            charts: self.charts.clone(),
             table_name: chosen_name,
             affected_range: self.affected_range,
             label: self.label.clone(),
@@ -1925,6 +2138,43 @@ impl TablePatch {
         for si in filter_sheets_to_refresh {
             if !adv_sheets.contains(&si) {
                 wb.refresh_table_filter_rows_unchecked(si);
+            }
+        }
+        if !self.names.is_empty() {
+            for n in &self.names {
+                let target = if forward { &n.after } else { &n.before };
+                if let Some((_, _, text)) = wb
+                    .names
+                    .iter_mut()
+                    .find(|(name, scope, _)| *name == n.name && *scope == n.scope)
+                {
+                    text.clone_from(target);
+                }
+            }
+            wb.names_dirty = true;
+        }
+        for c in &self.cf {
+            let sh = &mut wb.sheets[c.sheet];
+            if let Some(slot) = sh.cf.blocks.get_mut(c.index) {
+                slot.clone_from(if forward { &c.after } else { &c.before });
+                sh.cf_dirty = true;
+                sh.bump_display_style_revision();
+            }
+        }
+        for d in &self.dv {
+            let sh = &mut wb.sheets[d.sheet];
+            if let Some(slot) = sh.dv.get_mut(d.index) {
+                slot.clone_from(if forward { &d.after } else { &d.before });
+                sh.dv_dirty = true;
+            }
+        }
+        for c in &self.charts {
+            let sh = &mut wb.sheets[c.sheet];
+            if let Some(ch) = sh.charts.get_mut(c.index) {
+                let target = if forward { &c.after } else { &c.before };
+                if target.apply_to_chart(ch) {
+                    sh.charts_dirty = true;
+                }
             }
         }
         wb.dirty = true;
@@ -2361,5 +2611,98 @@ mod tests {
             assert_eq!(wb.sheets[0].filter_at(0, 0), Some(&newer));
             assert!(wb.sheets[0].hidden_rows.contains(&1) && !wb.sheets[0].hidden_rows.contains(&2));
         }
+    }
+
+    #[test]
+    fn ocr_h10_table_patch_captures_names_cf_dv_charts_and_undo_roundtrips() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::charts::{Chart, Series};
+        use crate::dv::{DataValidation, DvKind};
+
+        let mut wb = sample_wb();
+        let make = TablePatch::prepare(
+            &wb,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert!(make.apply(&mut wb, true));
+
+        wb.names.push(("PriceSum".into(), None, "=SUM(Table1[Price])".into()));
+        wb.sheets[0].cf.blocks.push(CfBlock {
+            ranges: vec![(1, 1, 2, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=[@Price]>15".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb.sheets[1].dv.push(DataValidation {
+            ranges: vec![(2, 0, 2, 0)],
+            kind: DvKind::Custom,
+            f1: "=SUM(Table1[Price])>0".into(),
+            ..Default::default()
+        });
+        wb.sheets[1].charts.push(Chart {
+            part: "xl/charts/chart1.xml".into(),
+            source_range: "Table1[Price]".into(),
+            series: vec![Series {
+                val_ref: "Table1[Price]".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let rename = TablePatch::prepare(
+            &wb,
+            &TableIntent::RenameColumn {
+                sheet: 0,
+                table_name: "Table1".into(),
+                col_index: 1,
+                new_name: "Unit Price".into(),
+                header_style: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rename.names.len(), 1);
+        assert_eq!(rename.cf.len(), 1);
+        assert_eq!(rename.dv.len(), 1);
+        assert_eq!(rename.charts.len(), 1);
+        let wire = serde_json::to_string(&rename).unwrap();
+        let decoded: TablePatch = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, rename);
+        assert!(decoded.apply(&mut wb, true));
+        assert_eq!(wb.names[0].2, "=SUM(Table1[Unit Price])");
+        assert_eq!(
+            wb.sheets[0].cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=[@[Unit Price]]>15".into(), dxf: 0 }
+        );
+        assert_eq!(wb.sheets[1].dv[0].f1, "=SUM(Table1[Unit Price])>0");
+        assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[Unit Price]");
+
+        // ConvertToRange also captures & roundtrips names, CF, DV, and charts!
+        let conv = TablePatch::prepare(
+            &wb,
+            &TableIntent::ConvertToRange {
+                sheet: 0,
+                table_name: "Table1".into(),
+            },
+        )
+        .unwrap();
+        assert!(conv.apply(&mut wb, true));
+        assert_eq!(wb.names[0].2, "=SUM('Sales'!B2:B3)");
+        assert_eq!(wb.sheets[1].dv[0].f1, "=SUM('Sales'!B2:B3)>0");
+        assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "'Sales'!B2:B3");
+        // Undo ConvertToRange then undo RenameColumn restores original state.
+        assert!(conv.apply(&mut wb, false));
+        assert_eq!(wb.names[0].2, "=SUM(Table1[Unit Price])");
+        assert!(decoded.apply(&mut wb, false));
+        assert_eq!(wb.names[0].2, "=SUM(Table1[Price])");
+        assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[Price]");
     }
 }

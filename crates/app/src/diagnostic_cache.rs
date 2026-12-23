@@ -3,13 +3,537 @@ use eframe::egui;
 use sheetcore::errors::ErrorCheckRules;
 use sheetcore::{Sheet, Workbook, store::CellVersion, table::Table};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
+    hash::{Hash, Hasher},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
+
+// ============================================================================
+// Runtime circular-reference registry (H17-app)
+//
+// Captures actual cycle cells reported by `sheetcore::formula::take_cycle_cells()`
+// on every synchronous and asynchronous recalculation completion, validated against
+// a lightweight `(coord_epoch, names_hash, tables_hash, Vec<(sheet.identity, CellVersion)>)`
+// fingerprint so uncalculated mutations and manual-calc pending states fall back cleanly
+// to static `find_cycles_cancellable`.
+//
+// H17 integration point for @verifier when merging `codex/ocr-formula-core`:
+// Once `Workbook` carries `runtime_cycle_cells` / `runtime_cycle_cells_valid` /
+// `runtime_cycles_on_sheet` / `adopt_runtime_cycles`, `query_runtime_cycles` below
+// can read `wb.runtime_cycle_cells` directly when `wb.runtime_cycle_cells_valid` is true
+// and `apply_recalculated_workbook` / `CalculatedSnapshot::apply*` can call
+// `wb.adopt_runtime_cycles(&calculated)`.
+// ============================================================================
+
+const RUNTIME_CYCLE_CAP: usize = 64;
+
+static RUNTIME_CYCLE_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_runtime_cycle_rev() -> u64 {
+    RUNTIME_CYCLE_REV.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RuntimeCycleFingerprint {
+    coord_epoch: u64,
+    names_hash: u64,
+    tables_hash: u64,
+    sheets: Vec<(u64, CellVersion)>,
+}
+
+impl RuntimeCycleFingerprint {
+    fn capture(wb: &Workbook) -> Self {
+        let mut nh = std::collections::hash_map::DefaultHasher::new();
+        wb.names.hash(&mut nh);
+        let mut th = std::collections::hash_map::DefaultHasher::new();
+        wb.sheets.len().hash(&mut th);
+        let mut sheets = Vec::with_capacity(wb.sheets.len());
+        for sh in &wb.sheets {
+            sh.name.hash(&mut th);
+            sh.tables.len().hash(&mut th);
+            for t in &sh.tables {
+                t.name.hash(&mut th);
+                t.range.hash(&mut th);
+                t.header_row.hash(&mut th);
+                t.totals_row.hash(&mut th);
+                t.columns.hash(&mut th);
+            }
+            sheets.push((sh.identity, sh.cell_version().clone()));
+        }
+        Self {
+            coord_epoch: wb.coord_epoch(),
+            names_hash: nh.finish(),
+            tables_hash: th.finish(),
+            sheets,
+        }
+    }
+
+    fn matches(&self, wb: &Workbook) -> bool {
+        if self.coord_epoch != wb.coord_epoch() || self.sheets.len() != wb.sheets.len() {
+            return false;
+        }
+        for ((sid, ver), sh) in self.sheets.iter().zip(&wb.sheets) {
+            if *sid != sh.identity || ver != sh.cell_version() {
+                return false;
+            }
+        }
+        let mut nh = std::collections::hash_map::DefaultHasher::new();
+        wb.names.hash(&mut nh);
+        if self.names_hash != nh.finish() {
+            return false;
+        }
+        let mut th = std::collections::hash_map::DefaultHasher::new();
+        wb.sheets.len().hash(&mut th);
+        for sh in &wb.sheets {
+            sh.name.hash(&mut th);
+            sh.tables.len().hash(&mut th);
+            for t in &sh.tables {
+                t.name.hash(&mut th);
+                t.range.hash(&mut th);
+                t.header_row.hash(&mut th);
+                t.totals_row.hash(&mut th);
+                t.columns.hash(&mut th);
+            }
+        }
+        self.tables_hash == th.finish()
+    }
+}
+
+struct RuntimeCycleEntry {
+    doc_uid: Option<u64>,
+    primary_sheet_id: u64,
+    fingerprint: RuntimeCycleFingerprint,
+    cycles: HashSet<(usize, u32, u32)>,
+    valid: bool,
+    rev: u64,
+}
+
+struct StagedBgCycles {
+    uid: u64,
+    epoch: u64,
+    doc_gen: u64,
+    is_full: bool,
+    seeds: Vec<(usize, u32, u32)>,
+    cycles: HashSet<(usize, u32, u32)>,
+}
+
+struct StagedWorkbookCycles {
+    key: Vec<(u64, CellVersion)>,
+    is_full: bool,
+    single_sheet: Option<usize>,
+    dirty_seeds: Vec<(usize, u32, u32)>,
+    cycles: HashSet<(usize, u32, u32)>,
+}
+
+#[derive(Default)]
+struct RuntimeCycleStore {
+    entries: Vec<RuntimeCycleEntry>,
+    bg_staged: VecDeque<StagedBgCycles>,
+    wb_staged: VecDeque<StagedWorkbookCycles>,
+}
+
+fn runtime_cycle_store() -> &'static Mutex<RuntimeCycleStore> {
+    static STORE: OnceLock<Mutex<RuntimeCycleStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(RuntimeCycleStore::default()))
+}
+
+#[inline]
+fn wb_primary_sheet_id(wb: &Workbook) -> u64 {
+    wb.sheets.first().map_or(0, |s| s.identity)
+}
+
+fn wb_calc_key(wb: &Workbook) -> Vec<(u64, CellVersion)> {
+    wb.sheets
+        .iter()
+        .map(|s| (s.identity, s.cell_version().clone()))
+        .collect()
+}
+
+fn upsert_runtime_entry(store: &mut RuntimeCycleStore, entry: RuntimeCycleEntry) {
+    if let Some(pos) = store.entries.iter().position(|e| {
+        (entry.doc_uid.is_some() && e.doc_uid == entry.doc_uid)
+            || (e.primary_sheet_id != 0
+                && e.primary_sheet_id == entry.primary_sheet_id
+                && (entry.doc_uid.is_none() || e.doc_uid.is_none()))
+    }) {
+        store.entries.remove(pos);
+    }
+    store.entries.push(entry);
+    while store.entries.len() > RUNTIME_CYCLE_CAP {
+        store.entries.remove(0);
+    }
+}
+
+pub(crate) fn record_runtime_cycles_full(
+    doc_uid: Option<u64>,
+    wb: &Workbook,
+    mut cycles: HashSet<(usize, u32, u32)>,
+) {
+    cycles.retain(|&(si, _, _)| si < wb.sheets.len());
+    let entry = RuntimeCycleEntry {
+        doc_uid,
+        primary_sheet_id: wb_primary_sheet_id(wb),
+        fingerprint: RuntimeCycleFingerprint::capture(wb),
+        cycles,
+        valid: !wb.calc_pending,
+        rev: next_runtime_cycle_rev(),
+    };
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    upsert_runtime_entry(&mut store, entry);
+}
+
+pub(crate) fn record_runtime_cycles_sheet(
+    doc_uid: Option<u64>,
+    wb: &Workbook,
+    sheet_idx: usize,
+    cycles: HashSet<(usize, u32, u32)>,
+) {
+    let primary_sheet_id = wb_primary_sheet_id(wb);
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = store
+        .entries
+        .iter()
+        .rev()
+        .find(|e| {
+            (doc_uid.is_some() && e.doc_uid == doc_uid)
+                || (primary_sheet_id != 0 && e.primary_sheet_id == primary_sheet_id)
+        })
+        .filter(|e| e.fingerprint.coord_epoch == wb.coord_epoch());
+    let mut merged = prev.map(|e| e.cycles.clone()).unwrap_or_default();
+    let was_valid = prev.is_some_and(|e| e.valid);
+    merged.retain(|&(si, _, _)| si < wb.sheets.len() && si != sheet_idx);
+    for key in cycles {
+        if key.0 < wb.sheets.len() {
+            merged.insert(key);
+        }
+    }
+    let only_this_sheet_has_formulas = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .all(|(i, s)| i == sheet_idx || !s.has_formulas());
+    let valid = !wb.calc_pending && (was_valid || only_this_sheet_has_formulas);
+    let entry = RuntimeCycleEntry {
+        doc_uid,
+        primary_sheet_id,
+        fingerprint: RuntimeCycleFingerprint::capture(wb),
+        cycles: merged,
+        valid,
+        rev: next_runtime_cycle_rev(),
+    };
+    upsert_runtime_entry(&mut store, entry);
+}
+
+pub(crate) fn record_runtime_cycles_incremental(
+    doc_uid: Option<u64>,
+    wb: &Workbook,
+    deps: Option<&sheetcore::formula::deps::Deps>,
+    seeds: &[(usize, u32, u32)],
+    completed: bool,
+    new_cycles: HashSet<(usize, u32, u32)>,
+) {
+    let primary_sheet_id = wb_primary_sheet_id(wb);
+    let (mut merged, was_valid) = {
+        let store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = store
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                (doc_uid.is_some() && e.doc_uid == doc_uid)
+                    || (primary_sheet_id != 0 && e.primary_sheet_id == primary_sheet_id)
+            })
+            .filter(|e| e.fingerprint.coord_epoch == wb.coord_epoch());
+        match prev {
+            Some(e) => (e.cycles.clone(), e.valid),
+            None => (HashSet::new(), false),
+        }
+    };
+
+    let need_closure = (!merged.is_empty() || (!was_valid && completed)) && !seeds.is_empty();
+    let closure = if need_closure {
+        deps.and_then(|d| d.edit_closure_limited(seeds, 16_384))
+    } else {
+        None
+    };
+
+    if !merged.is_empty() {
+        for &seed in seeds {
+            merged.remove(&seed);
+        }
+        if let Some(ref c) = closure {
+            for k in c {
+                merged.remove(k);
+            }
+        }
+        merged.retain(|&(si, r, c)| {
+            wb.sheets
+                .get(si)
+                .and_then(|s| s.get_view(r, c))
+                .is_some_and(|v| v.formula().is_some())
+        });
+    }
+
+    for key in new_cycles {
+        if key.0 < wb.sheets.len() {
+            merged.insert(key);
+        }
+    }
+
+    let valid = if wb.calc_pending {
+        false
+    } else if was_valid {
+        true
+    } else if completed {
+        let total_formulas: usize = wb.sheets.iter().map(|s| s.formula_count()).sum();
+        if total_formulas == 0 {
+            true
+        } else if total_formulas <= 1_024 {
+            let mut covered: HashSet<(usize, u32, u32)> = seeds.iter().copied().collect();
+            if let Some(c) = closure {
+                covered.extend(c);
+            }
+            wb.sheets.iter().enumerate().all(|(si, sh)| {
+                sh.formula_cells()
+                    .all(|(pos, _)| covered.contains(&(si, pos.row, pos.col)))
+            })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let entry = RuntimeCycleEntry {
+        doc_uid,
+        primary_sheet_id,
+        fingerprint: RuntimeCycleFingerprint::capture(wb),
+        cycles: merged,
+        valid,
+        rev: next_runtime_cycle_rev(),
+    };
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    upsert_runtime_entry(&mut store, entry);
+}
+
+pub(crate) fn stage_bg_worker_cycles(
+    uid: u64,
+    epoch: u64,
+    doc_gen: u64,
+    is_full: bool,
+    seeds: Vec<(usize, u32, u32)>,
+    cycles: HashSet<(usize, u32, u32)>,
+) {
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .bg_staged
+        .retain(|s| !(s.uid == uid && s.epoch == epoch && s.doc_gen == doc_gen));
+    store.bg_staged.push_back(StagedBgCycles {
+        uid,
+        epoch,
+        doc_gen,
+        is_full,
+        seeds,
+        cycles,
+    });
+    while store.bg_staged.len() > RUNTIME_CYCLE_CAP {
+        store.bg_staged.pop_front();
+    }
+}
+
+pub(crate) fn take_staged_bg_worker_cycles(
+    uid: u64,
+    epoch: u64,
+    doc_gen: u64,
+) -> Option<(bool, Vec<(usize, u32, u32)>, HashSet<(usize, u32, u32)>)> {
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = store
+        .bg_staged
+        .iter()
+        .rposition(|s| s.uid == uid && s.epoch == epoch && s.doc_gen == doc_gen)?;
+    let item = store.bg_staged.remove(pos)?;
+    Some((item.is_full, item.seeds, item.cycles))
+}
+
+pub(crate) fn stage_workbook_calc_cycles(
+    wb: &Workbook,
+    is_full: bool,
+    single_sheet: Option<usize>,
+    dirty_seeds: Vec<(usize, u32, u32)>,
+    cycles: HashSet<(usize, u32, u32)>,
+) {
+    let key = wb_calc_key(wb);
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.wb_staged.retain(|s| s.key != key);
+    store.wb_staged.push_back(StagedWorkbookCycles {
+        key,
+        is_full,
+        single_sheet,
+        dirty_seeds,
+        cycles,
+    });
+    while store.wb_staged.len() > RUNTIME_CYCLE_CAP {
+        store.wb_staged.pop_front();
+    }
+}
+
+pub(crate) fn take_staged_workbook_calc_cycles(
+    wb: &Workbook,
+) -> Option<(bool, Option<usize>, Vec<(usize, u32, u32)>, HashSet<(usize, u32, u32)>)> {
+    let key = wb_calc_key(wb);
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = store.wb_staged.iter().rposition(|s| s.key == key)?;
+    let item = store.wb_staged.remove(pos)?;
+    Some((item.is_full, item.single_sheet, item.dirty_seeds, item.cycles))
+}
+
+pub(crate) fn adopt_workbook_calc_cycles(
+    live_wb: &Workbook,
+    staged: (bool, Option<usize>, Vec<(usize, u32, u32)>, HashSet<(usize, u32, u32)>),
+) {
+    let (is_full, single_sheet, dirty_seeds, cycles) = staged;
+    if is_full {
+        record_runtime_cycles_full(None, live_wb, cycles);
+    } else if let Some(si) = single_sheet {
+        record_runtime_cycles_sheet(None, live_wb, si, cycles);
+    } else {
+        record_runtime_cycles_incremental(None, live_wb, None, &dirty_seeds, !live_wb.calc_pending, cycles);
+    }
+}
+
+pub(crate) fn forget_runtime_cycles_for_doc(doc_uid: u64) {
+    let mut store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.entries.retain(|e| e.doc_uid != Some(doc_uid));
+    store.bg_staged.retain(|s| s.uid != doc_uid);
+}
+
+#[inline]
+fn wb_recalc_revs_match(wb: &Workbook) -> bool {
+    wb.recalc_cell_revs.len() == wb.sheets.len()
+        && wb
+            .sheets
+            .iter()
+            .zip(&wb.recalc_cell_revs)
+            .all(|(s, &(cells, _))| s.cell_revision() == cells)
+}
+
+/// Look up the authoritative runtime cycle snapshot for `(doc_uid, wb)` when valid and fresh.
+/// Prefers `Workbook::runtime_cycle_cells` directly whenever `wb.runtime_cycle_cells_valid`
+/// and sheet revisions match the last recalculation; falls back to the app runtime-cycle store
+/// (e.g. for literal-only edits or 0-formula workbooks) and returns `None` on uncalculated edits
+/// so callers fall back to static `find_cycles_cancellable`.
+fn query_runtime_cycles(doc_uid: u64, wb: &Workbook) -> Option<(u64, Vec<(usize, u32, u32)>)> {
+    if wb.runtime_cycle_cells_valid && !wb.calc_pending && wb_recalc_revs_match(wb) {
+        let primary_sheet_id = wb_primary_sheet_id(wb);
+        let stale_meta = {
+            let store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .entries
+                .iter()
+                .rev()
+                .find(|e| {
+                    (doc_uid != 0 && e.doc_uid == Some(doc_uid))
+                        || (e.doc_uid.is_none()
+                            && primary_sheet_id != 0
+                            && e.primary_sheet_id == primary_sheet_id)
+                })
+                .is_some_and(|e| {
+                    e.fingerprint.coord_epoch == wb.coord_epoch()
+                        && e.fingerprint.sheets.len() == wb.sheets.len()
+                        && e.fingerprint
+                            .sheets
+                            .iter()
+                            .zip(&wb.sheets)
+                            .all(|((sid, ver), sh)| *sid == sh.identity && ver == sh.cell_version())
+                        && !e.fingerprint.matches(wb)
+                })
+        };
+        if !stale_meta {
+            let mut all: Vec<(usize, u32, u32)> = wb
+                .runtime_cycle_cells
+                .iter()
+                .copied()
+                .filter(|&(si, _, _)| si < wb.sheets.len())
+                .collect();
+            all.sort_unstable();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            wb.coord_epoch().hash(&mut h);
+            all.hash(&mut h);
+            // Tag high bit so core-backed revision hashes never collide with monotonic store revs.
+            let rev = h.finish() | (1u64 << 63);
+            return Some((rev, all));
+        }
+    }
+    let store = runtime_cycle_store().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = store.entries.iter().rev().find(|e| {
+        e.valid
+            && (e.doc_uid.is_none() || e.doc_uid == Some(doc_uid))
+            && e.fingerprint.matches(wb)
+    })?;
+    let mut all: Vec<(usize, u32, u32)> = entry
+        .cycles
+        .iter()
+        .copied()
+        .filter(|&(si, _, _)| si < wb.sheets.len())
+        .collect();
+    all.sort_unstable();
+    Some((entry.rev, all))
+}
+
+fn query_runtime_cycles_for_sheet(
+    doc_uid: u64,
+    wb: &Workbook,
+    sheet_idx: usize,
+) -> Option<(u64, Vec<(u32, u32)>)> {
+    let (rev, all) = query_runtime_cycles(doc_uid, wb)?;
+    let sheet_cells: Vec<(u32, u32)> = all
+        .into_iter()
+        .filter_map(|(si, r, c)| (si == sheet_idx).then_some((r, c)))
+        .collect();
+    Some((rev, sheet_cells))
+}
+
+/// Resolve the circular-reference target for the status bar:
+/// `(target_sheet_idx, (row, col), total_cycle_count)`.
+///
+/// Prefers authoritative runtime cycle cells whenever the workbook has been calculated and
+/// manual calculation is not pending; falls back to `cached_sheet_cycles` (from static
+/// `find_cycles_cancellable`) only when manual-calc is pending or the workbook is uncalculated.
+pub(crate) fn status_bar_cycle_target(
+    doc_uid: u64,
+    wb: &Workbook,
+    active_sheet_idx: usize,
+    cached_sheet_cycles: &[(u32, u32)],
+    manual_calc: bool,
+    recalc_pending: bool,
+) -> Option<(usize, (u32, u32), usize)> {
+    let runtime_active = !(manual_calc && wb.calc_pending) && !wb.calc_pending && !recalc_pending;
+    if runtime_active && let Some((_, all)) = query_runtime_cycles(doc_uid, wb) {
+        if all.is_empty() {
+            return None;
+        }
+        let total = all.len();
+        if let Some(&(_, r, c)) = all.iter().find(|&&(si, _, _)| si == active_sheet_idx) {
+            return Some((active_sheet_idx, (r, c), total));
+        }
+        // Prefer a visible sheet when jumping from another tab, otherwise fall back to the first cell.
+        let target = all
+            .iter()
+            .copied()
+            .find(|&(si, _, _)| wb.sheets.get(si).is_some_and(|s| !s.hidden))
+            .unwrap_or(all[0]);
+        return Some((target.0, (target.1, target.2), total));
+    }
+    cached_sheet_cycles
+        .first()
+        .copied()
+        .map(|c0| (active_sheet_idx, c0, cached_sheet_cycles.len()))
+}
 
 #[derive(Clone, PartialEq)]
 struct SheetCells {
@@ -537,6 +1061,277 @@ mod tests {
             "fresh scan after structural row insert must track shifted mark position (3, 0)"
         );
     }
+
+    #[test]
+    fn runtime_cycles_report_cross_sheet_avoid_untaken_if_false_positive_and_clear_on_break() {
+        let _env = crate::test_env::TestEnv::new("runtime-cycles-h17");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "Sheet1".into();
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.app.ec.background = false;
+
+        // 1) Untaken branch `=IF(FALSE, A1, 1)` authored and recalculated via `fast_recalc_cells`:
+        //    static `find_cycles` would false-positive, but runtime cycles must report NO cycle!
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=IF(FALSE, A1, 1)".into()),
+            },
+        );
+        app.fast_recalc_cells(&[(0, 0, 0)]);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(1.0));
+        settle(&mut app, &ctx);
+        assert!(
+            app.caches.cycles.is_empty(),
+            "=IF(FALSE, A1, 1) must NOT falsely report a circular reference"
+        );
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_none(),
+            "status bar must NOT show circular reference for untaken =IF(FALSE, A1, 1)"
+        );
+
+        // 2) Cross-sheet cycle: Sheet1!A1 = =Sheet2!A1, Sheet2!A1 = =Sheet1!A1.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet2!A1".into()),
+            },
+        );
+        app.wb.sheets[1].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet1!A1".into()),
+            },
+        );
+        app.recalc_all_and_deps_adaptive();
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_some(),
+            "cross-sheet cycle must appear in status bar while viewing Sheet1"
+        );
+        // Switching to Sheet2 must ALSO show the cross-sheet cycle in status bar!
+        app.sheet_idx = 1;
+        app.refresh_diagnostics(&ctx);
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                1,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_some(),
+            "cross-sheet cycle must appear in status bar while viewing Sheet2"
+        );
+        // At least one of the two sheets must have the runtime cycle cell in `caches.cycles`.
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        let sheet0_cycles = app.caches.cycles.clone();
+        app.sheet_idx = 1;
+        app.refresh_diagnostics(&ctx);
+        let sheet1_cycles = app.caches.cycles.clone();
+        assert!(
+            sheet0_cycles.contains(&(0, 0)) || sheet1_cycles.contains(&(0, 0)),
+            "cross-sheet cycle must populate diagnostic cycle list: s0={sheet0_cycles:?} s1={sheet1_cycles:?}"
+        );
+
+        // 3) Unrelated edit must NOT prematurely erase the active cycle.
+        app.wb.sheets[0].set(
+            5,
+            0,
+            Cell {
+                value: Value::Number(123.0),
+                formula: None,
+            },
+        );
+        app.fast_recalc_cells(&[(0, 5, 0)]);
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_some(),
+            "unrelated literal edit must preserve active cross-sheet cycle indicator"
+        );
+
+        // 4) Break the cycle (`Sheet2!A1 = 42` via `fast_recalc_cells`) -> indicator clears immediately!
+        app.wb.sheets[1].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        app.fast_recalc_cells(&[(1, 0, 0)]);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        assert!(
+            app.caches.cycles.is_empty(),
+            "breaking cross-sheet cycle must clear caches.cycles"
+        );
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_none(),
+            "breaking cross-sheet cycle must clear status bar indicator"
+        );
+
+        // 5) Manual calc pending falls back to static `find_cycles_cancellable`.
+        app.doc.calc.manual_calc = true;
+        app.wb.calc_manual = true;
+        app.wb.sheets[0].set(
+            2,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A3".into()),
+            },
+        );
+        app.fast_recalc_cells(&[(0, 2, 0)]);
+        assert!(app.wb.calc_pending, "manual edit must mark calc_pending");
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.caches.cycles,
+            vec![(2, 0)],
+            "manual-calc pending must fall back to static cycle detection"
+        );
+    }
+
+    #[test]
+    fn ocr_e2e_h17_workbook_runtime_cycles_drive_ui_indicator_and_bg_adoption() {
+        let _env = crate::test_env::TestEnv::new("ocr-e2e-h17-wb-runtime-cycles");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "Sheet1".into();
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.app.ec.background = false;
+
+        // 1. Direct `sheetcore::formula::recalc_all_force` (without recalc_sched staging) populates
+        //    `wb.runtime_cycle_cells` with BOTH cross-sheet cycle members -> UI reads it directly!
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=Sheet2!B2+1".into()) });
+        app.wb.sheets[1].set(1, 1, Cell { value: Value::Empty, formula: Some("=Sheet1!A1+1".into()) });
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert!(app.wb.runtime_cycle_cells_valid);
+        assert!(app.wb.runtime_cycle_cells.contains(&(0, 0, 0)));
+        assert!(app.wb.runtime_cycle_cells.contains(&(1, 1, 1)));
+
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        assert_eq!(app.caches.cycles, vec![(0, 0)]);
+        assert_eq!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            ),
+            Some((0, (0, 0), 2)),
+            "status bar on Sheet1 must show A1 and total count 2 across sheets"
+        );
+        app.sheet_idx = 1;
+        app.refresh_diagnostics(&ctx);
+        assert_eq!(app.caches.cycles, vec![(1, 1)]);
+        assert_eq!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                1,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            ),
+            Some((1, (1, 1), 2)),
+            "status bar on Sheet2 must show B2 and total count 2 across sheets"
+        );
+
+        // 2. Background `CalculatedSnapshot` adoption (`apply_with_deps_and_edits`) adopts
+        //    `wb.runtime_cycle_cells` cleanly when a cycle is broken in the background worker!
+        app.wb.sheets[1].set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+        let revs: Vec<u64> = app.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut bg_wb = app.wb.clone_for_bg_recalc();
+        sheetcore::formula::recalc_all_force(&mut bg_wb);
+        assert!(bg_wb.runtime_cycle_cells.is_empty());
+        let snap = crate::document_tasks::CalculatedSnapshot {
+            revisions: revs,
+            workbook: Box::new(bg_wb),
+        };
+        let outcome = snap.apply_with_deps_and_edits(&mut app.wb, None, &[]);
+        assert_eq!(outcome, crate::document_tasks::ApplyOutcome::FullySynced);
+        assert!(app.wb.runtime_cycle_cells.is_empty());
+        assert!(app.wb.runtime_cycle_cells_valid);
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        assert!(app.caches.cycles.is_empty());
+        assert!(
+            status_bar_cycle_target(
+                app.doc_uid,
+                &app.wb,
+                0,
+                &app.caches.cycles,
+                app.doc.calc.manual_calc,
+                app.tasks.recalc_pending(),
+            )
+            .is_none()
+        );
+
+        // 3. Stably blocked `#SPILL!` (H16 fixed-point) must NOT trigger a circular-ref alert,
+        //    whereas an oscillating spill cycle (`A1==SEQUENCE(B1), B1==IF(A2>0,1,3)`) MUST!
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(3)".into()) });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(99.0), formula: None });
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1".into()) });
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.refresh_diagnostics(&ctx);
+        assert!(app.caches.cycles.is_empty(), "stably blocked #SPILL! must not report cycle");
+
+        app.wb.sheets[0].set(1, 0, Cell::default());
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(B1)".into()) });
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=IF(A2>0,1,3)".into()) });
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.refresh_diagnostics(&ctx);
+        assert!(
+            !app.caches.cycles.is_empty(),
+            "oscillating spill cycle must appear in runtime UI diagnostic cycles"
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -564,6 +1359,7 @@ struct Observed {
     styles: u64,
     mark_options: Option<ErrorCheckRules>,
     exclusions: MarkExclusions,
+    runtime_cycles_rev: Option<u64>,
 }
 
 struct Marks {
@@ -766,6 +1562,7 @@ impl Diagnostics {
     }
 
     pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        forget_runtime_cycles_for_doc(doc_uid);
         let retired = self.lru.extract_if(.., |(_, result)| result.belongs_to(doc_uid));
         for (_, result) in retired {
             Self::dispose_large_results(self.worker.as_ref(), result);
@@ -856,12 +1653,19 @@ impl SheetApp {
         };
         let styles = sheet.display_style_revision();
         let options = self.app.ec.rules();
+        let runtime_cycles_active = !(self.doc.calc.manual_calc && self.wb.calc_pending)
+            && !self.wb.calc_pending
+            && !self.tasks.has_pending_calculation(false);
+        let runtime_sheet_cycles = runtime_cycles_active
+            .then(|| query_runtime_cycles_for_sheet(self.doc_uid, &self.wb, self.sheet_idx))
+            .flatten();
         let observed = Observed {
             source: source.clone(),
             document_generation: (self.doc_gen, self.workspace.wb_epoch),
             styles,
             mark_options: self.app.ec.background.then_some(options),
             exclusions: MarkExclusions::capture(sheet),
+            runtime_cycles_rev: runtime_sheet_cycles.as_ref().map(|(rev, _)| *rev),
         };
         self.poll_diagnostic_worker(&observed);
         if self.caches.diagnostics.seen.as_ref() == Some(&observed) {
@@ -922,11 +1726,21 @@ impl SheetApp {
                 .marks
                 .as_ref()
                 .is_none_or(|m| !m.matches(&observed));
-        let mut need_cycles = self
-            .caches.diagnostics
-            .cycles
-            .as_ref()
-            .is_none_or(|c| !c.matches(&source, &self.wb, self.sheet_idx));
+        let mut need_cycles = if let Some((_, rt_cycles)) = runtime_sheet_cycles {
+            if self.caches.cycles != rt_cycles || self.caches.diagnostics.cycles.is_some() {
+                let mut old = Results::default();
+                old.cycles = std::mem::replace(&mut self.caches.cycles, rt_cycles);
+                old.cycle_key = self.caches.diagnostics.cycles.take();
+                self.dispose_large_diagnostics(old);
+            }
+            false
+        } else {
+            self.caches
+                .diagnostics
+                .cycles
+                .as_ref()
+                .is_none_or(|c| !c.matches(&source, &self.wb, self.sheet_idx))
+        };
         if need_cycles && !sheet.has_formulas() {
             let mut old = Results::default();
             old.cycles = std::mem::take(&mut self.caches.cycles);
@@ -1095,10 +1909,12 @@ impl SheetApp {
                 self.caches.error_marks_rev = next_rev;
                 std::mem::swap(&mut out.mark_key, &mut self.caches.diagnostics.marks);
             }
-            if out.cycle_key.as_ref().is_some_and(|c| {
-                !c.source.gate.is_stale(self.doc_uid, &self.wb)
-                    && c.matches(&observed.source, &self.wb, self.sheet_idx)
-            }) {
+            if observed.runtime_cycles_rev.is_none()
+                && out.cycle_key.as_ref().is_some_and(|c| {
+                    !c.source.gate.is_stale(self.doc_uid, &self.wb)
+                        && c.matches(&observed.source, &self.wb, self.sheet_idx)
+                })
+            {
                 std::mem::swap(&mut out.cycles, &mut self.caches.cycles);
                 std::mem::swap(&mut out.cycle_key, &mut self.caches.diagnostics.cycles);
             }
@@ -1194,10 +2010,11 @@ impl SheetApp {
                 }
                 self.caches.diagnostics.marks = cached.mark_key.take();
             }
-            if cached
-                .cycle_key
-                .as_ref()
-                .is_some_and(|c| c.matches(source, &self.wb, self.sheet_idx))
+            if observed.runtime_cycles_rev.is_none()
+                && cached
+                    .cycle_key
+                    .as_ref()
+                    .is_some_and(|c| c.matches(source, &self.wb, self.sheet_idx))
             {
                 std::mem::swap(&mut cached.cycles, &mut self.caches.cycles);
                 self.caches.diagnostics.cycles = cached.cycle_key.take();

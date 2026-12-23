@@ -454,6 +454,7 @@ impl SourceCells {
             && self.arrays.as_ref() == &sheet.arrays
             && self.spill_shapes == sheet.saved_spill_shapes()
             && self.spilled == sheet.spilled
+            && !sheet.spilled.iter().any(|&k| !super::fresh::is_spilled_covered(sheet, k))
             && signature(zip, part) == Some(self.signature)
             && signature(zip, "xl/styles.xml") == self.style_part
             && signature(zip, "xl/sharedStrings.xml") == self.strings
@@ -1316,6 +1317,14 @@ fn coordinates(
     dynamic_index: Option<u32>,
     mut derive_xf: impl FnMut(u16, u16, u16) -> Option<u16>,
 ) -> Option<Changes> {
+    if !sheet.spilled.is_empty()
+        && sheet
+            .spilled
+            .iter()
+            .any(|&k| !super::fresh::is_spilled_covered(sheet, k))
+    {
+        return None;
+    }
     let editable_dynamic = dynamic_index.is_some();
     let base = &source.store;
     let axis_styles_direct_for_bulk = (sheet.row_styles.is_empty() && sheet.col_styles.is_empty())
@@ -4005,6 +4014,8 @@ where
     let mut fallback_note_sheets: Vec<(&Sheet, String)> = Vec::new();
     let mut formula_changed = false;
     let mut need_new_metadata = false;
+    let mut patched_metadata: Option<(String, u32, String, bool)> = None;
+    let mut need_patched_metadata = false;
     let mut any_layout = false;
     let mut any_freeze = false;
     let mut any_filter = false;
@@ -4086,17 +4097,40 @@ where
         }
         let has_live_dynamic = super::fresh::has_dynamic(sheet);
         let mut sheet_wants_new_meta = false;
+        let mut sheet_wants_patched_meta = false;
         let edit_dynamic = if source.spill_shapes.is_empty() && !has_live_dynamic {
             None
         } else {
             match *dynamic.get_or_init(|| super::dynamic::editable(&mut zip)) {
                 Some(cm) => Some(cm),
-                None if source.spill_shapes.is_empty()
-                    && has_live_dynamic
-                    && zip.index_for_name(super::dynamic::PART).is_none() =>
-                {
-                    sheet_wants_new_meta = true;
-                    Some(1)
+                None if source.spill_shapes.is_empty() && has_live_dynamic => {
+                    let rels_xml = super::read_zip_text(&mut zip, super::dynamic::RELS).ok();
+                    let rel_meta_part = rels_xml
+                        .as_deref()
+                        .and_then(super::dynamic::part_path_from_rels);
+                    let existing_meta_part = rel_meta_part.clone().or_else(|| {
+                        (zip.index_for_name(super::dynamic::PART).is_some())
+                            .then(|| super::dynamic::PART.to_owned())
+                    });
+                    if let Some(meta_part) = existing_meta_part {
+                        if patched_metadata.is_none()
+                            && let Ok(mut meta_xml) = super::read_zip_text(&mut zip, &meta_part)
+                            && let Ok(cm) = super::dynamic::ensure_dynamic_metadata(&mut meta_xml)
+                        {
+                            let declare_rel = meta_part == super::dynamic::PART
+                                && rel_meta_part.is_none();
+                            patched_metadata = Some((meta_part, cm, meta_xml, declare_rel));
+                        }
+                        if let Some((_, cm, _, _)) = patched_metadata.as_ref() {
+                            sheet_wants_patched_meta = true;
+                            Some(*cm)
+                        } else {
+                            None
+                        }
+                    } else {
+                        sheet_wants_new_meta = true;
+                        Some(1)
+                    }
                 }
                 None => None,
             }
@@ -4115,6 +4149,11 @@ where
             && changes.styles.dynamic.values().any(|(_, after)| after.is_some())
         {
             need_new_metadata = true;
+        }
+        if sheet_wants_patched_meta
+            && changes.styles.dynamic.values().any(|(_, after)| after.is_some())
+        {
+            need_patched_metadata = true;
         }
         if sheet.layout_dirty || sheet.filter_dirty {
             let diff = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &source.layout);
@@ -4689,6 +4728,24 @@ where
             }
             handled_workbook_calc_props = true;
         }
+    }
+    if need_patched_metadata
+        && let Some((meta_part, _, meta_xml, declare_rel)) = patched_metadata.take()
+    {
+        if declare_rel {
+            for rel_or_ct in [super::dynamic::RELS, super::dynamic::TYPES] {
+                if zip.index_for_name(rel_or_ct).is_none() {
+                    return Ok(DeltaSummary::default());
+                }
+                let mut xml = match parts.remove(rel_or_ct) {
+                    Some(bytes) => String::from_utf8(bytes)?,
+                    None => super::read_zip_text(&mut zip, rel_or_ct)?,
+                };
+                let _ = super::dynamic::declare(&mut xml, rel_or_ct);
+                parts.insert(rel_or_ct.to_owned(), xml.into_bytes());
+            }
+        }
+        parts.insert(meta_part, meta_xml.into_bytes());
     }
     if need_new_metadata {
         for meta_part in [super::dynamic::RELS, super::dynamic::TYPES] {

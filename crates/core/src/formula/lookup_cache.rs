@@ -2511,7 +2511,8 @@ impl Keys {
                     }
                     let page_idx = first_page + idx as u32;
                     let rebuilt = build_page_key_record(page_idx, *cr1, *cr2, now_slab.as_ref());
-                    if (rebuilt.has_formula && !allow_formulas)
+                    if rebuilt.has_formula != old.has_formula
+                        || (rebuilt.has_formula && !allow_formulas)
                         || rebuilt.has_invalid_formula_cache
                         || !page_keys_equal(page_idx, *cr1, old, &rebuilt)
                     {
@@ -7100,5 +7101,53 @@ mod tests {
             .unwrap();
         assert_eq!(areads2, 0);
         assert!(Arc::ptr_eq(&ac1, &ac2));
+    }
+
+    #[test]
+    fn ocr_c2_literal_to_formula_transition_updates_has_formula_flag() {
+        let mut sheet = Sheet::new("Sheet1");
+        sheet.set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        for r in 1..300u32 {
+            sheet.set(r, 0, Cell { value: Value::Number(1000.0 + r as f64), formula: None });
+        }
+        let range = (0, 0, 0, 299, 0);
+        // 1. Build pure-literal vertical lookup index (`has_formula == false`).
+        let (ix1, reads1) = sheet
+            .shared_lookup
+            .get_or_build_vertical(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(reads1, 300);
+        assert_eq!(ix1.get_first_fvalue(&FValue::Number(100.0)), Some(0));
+
+        // 2. Replace A1 with a formula `=Sheet2!Z1` holding the SAME cached value 100.
+        sheet.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(100.0),
+                formula: Some("=Sheet2!Z1".into()),
+            },
+        );
+        // 3. A scoped lookup (`allow_formulas == true`, scope does not contain A1) must NOT
+        //    keep `entry.has_formula == false` while stamping the new `CellVersion`.
+        let scope = std::collections::HashSet::from([(0usize, 0u32, 5u32)]);
+        let scoped = LookupEvalScope {
+            scope: Some(&scope),
+            ..LookupEvalScope::UNSCOPED
+        };
+        let (ix2, _) = sheet
+            .shared_lookup
+            .get_or_build_vertical(&sheet, range, &scoped)
+            .unwrap();
+        assert_eq!(ix2.get_first_fvalue(&FValue::Number(100.0)), Some(0));
+
+        // 4. Subsequent unscoped lookup (`allow_formulas == false`, as in `recalc_all_force`)
+        //    MUST NOT hit the cached entry via the fast `CellVersion` path!
+        assert!(matches!(
+            sheet
+                .shared_lookup
+                .get_or_build_vertical_status(&sheet, range, &LookupEvalScope::UNSCOPED),
+            VerticalBuildResult::Ineligible
+        ));
     }
 }

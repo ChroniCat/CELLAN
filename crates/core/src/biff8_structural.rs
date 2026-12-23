@@ -4599,7 +4599,6 @@ fn transform_target_non_cell_items(
                     let nid = flags >> 1;
                     let cref = usize::from(u16le(&body, 12)?);
                     ensure!(cref >= 1 && body.len() == 14 + cref * 8, "CONDFMT sqref 长度无效");
-                    let orig_anchor_r = u16le(&body, 14)?;
                     let mut kept: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(cref);
                     let mut first_kept_old_r: Option<u16> = None;
                     for k in 0..cref {
@@ -4610,7 +4609,7 @@ fn transform_target_non_cell_items(
                         let c2 = u16le(&body, at + 6)?;
                         if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
                             if first_kept_old_r.is_none() {
-                                first_kept_old_r = Some(first_surviving_old_row(r1, shift));
+                                first_kept_old_r = Some(first_surviving_old_row(r1.min(r2), shift));
                             }
                             kept.push((nr1, nr2, c1, c2));
                         }
@@ -4619,7 +4618,7 @@ fn transform_target_non_cell_items(
                         condfmt_info_by_nid.insert(nid, None);
                         active_cf = Some(ActiveCf::Drop { remaining: ccf });
                     } else {
-                        let cf12_old_anchor_r = first_kept_old_r.unwrap();
+                        let old_anchor_r = first_kept_old_r.unwrap();
                         let new_anchor_r = kept[0].0;
                         let mut br1 = u16::MAX;
                         let mut br2 = 0u16;
@@ -4651,13 +4650,13 @@ fn transform_target_non_cell_items(
                                 br2,
                                 bc1,
                                 bc2,
-                                old_anchor_r: cf12_old_anchor_r,
+                                old_anchor_r,
                                 new_anchor_r,
                             }),
                         );
                         active_cf = Some(ActiveCf::Keep {
                             remaining: ccf,
-                            old_anchor_r: orig_anchor_r,
+                            old_anchor_r,
                             new_anchor_r,
                         });
                         out.push(TopItem::Record { id, body: nb });
@@ -4956,8 +4955,8 @@ fn transform_target_non_cell_items(
                     let (f1_r, f2_r, sqref_off) = dv_section_offsets(&body)?;
                     let cref = usize::from(u16le(&body, sqref_off)?);
                     ensure!(cref >= 1, "DV sqref 为空");
-                    let old_anchor_r = u16le(&body, sqref_off + 2)?;
                     let mut kept: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(cref);
+                    let mut first_kept_old_r: Option<u16> = None;
                     for k in 0..cref {
                         let at = sqref_off + 2 + k * 8;
                         let r1 = u16le(&body, at)?;
@@ -4966,11 +4965,14 @@ fn transform_target_non_cell_items(
                         let c2 = u16le(&body, at + 6)?;
                         let (nc1, nc2) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
                         if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
+                            if first_kept_old_r.is_none() {
+                                first_kept_old_r = Some(first_surviving_old_row(r1.min(r2), shift));
+                            }
                             kept.push((u32::from(nr1), u32::from(nc1), u32::from(nr2), u32::from(nc2)));
                         }
                     }
                     if !kept.is_empty() {
-                        let rel = Some((old_anchor_r, kept[0].0 as u16));
+                        let rel = Some((first_kept_old_r.unwrap(), kept[0].0 as u16));
                         if !f1_r.is_empty() {
                             let _ = shift_rgce_in_place(
                                 &mut body[f1_r],

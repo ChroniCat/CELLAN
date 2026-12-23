@@ -33,14 +33,28 @@ pub(super) fn spawn_calculation(
 }
 
 /// Resolve link policy on the private loading snapshot, never on a displayed document.
-fn prepare_open_links(mut snapshot: Workbook, offline_binary: bool) -> (Workbook, bool, bool) {
-    let (current, untrusted) = if snapshot.links.is_empty() || offline_binary {
-        (true, false)
-    } else {
-        let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut snapshot);
-        (report.failed.is_empty() && changed.is_empty() && skipped == 0, skipped > 0)
-    };
-    (snapshot, current, untrusted)
+/// Returns `(snapshot, changed_link_indices, has_untrusted_xlinks)`.
+/// Only links whose cached values actually changed invalidate Excel's cached formula values;
+/// untrusted or missing links keep their cached values untouched instead of forcing a full recalc.
+fn prepare_open_links(mut snapshot: Workbook, offline_binary: bool) -> (Workbook, Vec<usize>, bool) {
+    if snapshot.links.is_empty() || offline_binary {
+        return (snapshot, Vec::new(), false);
+    }
+    let was_refreshed: Vec<bool> = snapshot.links.iter().map(|l| l.refreshed).collect();
+    let (_report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut snapshot);
+    let mut changed_indices: Vec<usize> = snapshot
+        .links
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let prev = was_refreshed.get(i).copied().unwrap_or(false);
+            (l.refreshed && !prev).then_some(i)
+        })
+        .collect();
+    if changed_indices.is_empty() && !changed.is_empty() {
+        changed_indices = (0..snapshot.links.len()).collect();
+    }
+    (snapshot, changed_indices, skipped > 0)
 }
 
 /// The file hash runs alongside parsing. Once ready, reuse that same thread
@@ -517,7 +531,7 @@ pub(super) fn finish_open_with_aux_xlinks(
     // `SUPBOOK`/`XCT`/`CRN` external-link caches on in-place save; keep their links offline.
     let offline_binary = preserved_references
         || crate::doc_io::xlinks::is_offline_binary_xlinks(&wb);
-    let (wb, links_current, has_untrusted_xlinks) = prepare_open_links(wb, offline_binary);
+    let (wb, changed_links, has_untrusted_xlinks) = prepare_open_links(wb, offline_binary);
     if let Some(flag) = untrusted_xlinks.as_ref() {
         flag.store(
             if has_untrusted_xlinks { 2 } else { 1 },
@@ -534,7 +548,17 @@ pub(super) fn finish_open_with_aux_xlinks(
         return;
     }
 
-    if can_check_cache && links_current {
+    let mut dirty = dirty;
+    let mut links_force_full = false;
+    if !changed_links.is_empty() {
+        if let Some(link_cells) = sheetcore::xlinks::formula_cells_for_links(&wb, &changed_links) {
+            dirty.extend(link_cells);
+        } else {
+            links_force_full = true;
+        }
+    }
+
+    if can_check_cache && !links_force_full {
         let (mut deps, plan) = Deps::plan_loaded_formula_cache(&wb, dirty);
         if cancelled() { return; }
         match plan {

@@ -976,6 +976,7 @@ impl CalculatedSnapshot {
             }
             live.calc_pending = calc.calc_pending;
             live.calc_pending_sheets = std::mem::take(&mut calc.calc_pending_sheets);
+            live.adopt_runtime_cycles(calc);
             live.mark_recalc_synced();
             return ApplyOutcome::FullySynced;
         }
@@ -1111,6 +1112,7 @@ impl CalculatedSnapshot {
             if !total_reseeds.is_empty() {
                 PARTIAL_SPILL_RESEEDS.with(|slot| *slot.borrow_mut() = total_reseeds);
             }
+            live.adopt_runtime_cycles(calc);
             return ApplyOutcome::PartialUntaintedAdopted;
         }
         ApplyOutcome::NeedsFullRecalc

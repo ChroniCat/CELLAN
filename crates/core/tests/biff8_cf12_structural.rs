@@ -1661,3 +1661,102 @@ fn real_huogui_workbook_stream_cf12_relocation_probe() {
     }
     assert_eq!(sh5_wps_checked, 866);
 }
+
+#[test]
+fn ocr_h7_biff8_classic_cf_and_dv_anchor_rebasing_on_row_and_col_delete() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    use sheetcore::dv::{DataValidation, DvKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let temp_xls = dir.path().join("ocr_h7_classic_cf_dv_rebase.xls");
+
+    let mut wb_seed = make_two_sheet_workbook();
+    let sh = &mut wb_seed.sheets[0];
+    sh.cf.dxfs.push(Dxf {
+        bold: true,
+        ..Default::default()
+    });
+    // Row-anchor rule on B1:B10 referencing relative B1 and absolute $B$2:$B$10.
+    sh.cf.blocks.push(CfBlock {
+        ranges: vec![(0, 1, 9, 1)],
+        rules: vec![CfRule {
+            kind: CfKind::Expr {
+                formula: "AND(COUNTIF($B$2:$B$10,B1)>1,NOT(ISBLANK(B1)))".into(),
+                dxf: 0,
+            },
+            stop: false,
+            priority: 1,
+        }],
+        pivot: false,
+    });
+    // Col-anchor rule on D4:G4 referencing relative D4 and absolute $A$2.
+    sh.cf.blocks.push(CfBlock {
+        ranges: vec![(3, 3, 3, 6)],
+        rules: vec![CfRule {
+            kind: CfKind::Expr {
+                formula: "D4>$A$2".into(),
+                dxf: 0,
+            },
+            stop: false,
+            priority: 2,
+        }],
+        pivot: false,
+    });
+    // Row-anchor DV on C1:C10 referencing relative C1 and absolute $B$2.
+    sh.dv.push(DataValidation {
+        ranges: vec![(0, 2, 9, 2)],
+        kind: DvKind::Custom,
+        f1: "=C1>$B$2".into(),
+        ..Default::default()
+    });
+    // Col-anchor DV on D5:G5 referencing relative D5 and absolute $A$2.
+    sh.dv.push(DataValidation {
+        ranges: vec![(4, 3, 4, 6)],
+        kind: DvKind::Custom,
+        f1: "=D5>$A$2".into(),
+        ..Default::default()
+    });
+
+    write_native_biff8_fixture(&temp_xls, &wb_seed);
+
+    let (mut wb, _diag) = xlsx::load_diag(&temp_xls).expect("load BIFF8 classic CF/DV fixture");
+    assert!(wb.biff8_source.is_some());
+
+    // 1. Delete row 1 (index 0): anchor row of B1:B10 CF and C1:C10 DV is deleted.
+    apply_structural_wb(&mut wb, 0, &Structural::DeleteRows { at: 0, n: 1 });
+    let r1 = xlsx::save_atomic_with_receipt(&temp_xls, &wb)
+        .expect("BIFF8 in-place DeleteRows must keep classic CF/DV anchor rebasing in parity");
+    r1.apply_to(&mut wb);
+
+    let reopened1 = xlsx::load(&temp_xls).expect("reload after DeleteRows");
+    let sh1 = &reopened1.sheets[0];
+    assert_eq!(sh1.cf.blocks[0].ranges, vec![(0, 1, 8, 1)]);
+    assert_eq!(
+        sh1.cf.blocks[0].rules[0].kind,
+        CfKind::Expr {
+            formula: "AND(COUNTIF($B$1:$B$9,B1)>1,NOT(ISBLANK(B1)))".into(),
+            dxf: 0,
+        }
+    );
+    assert_eq!(sh1.dv[0].ranges, vec![(0, 2, 8, 2)]);
+    assert_eq!(sh1.dv[0].f1.trim_start_matches('='), "C1>$B$1");
+
+    // 2. Delete col D (index 3): anchor col of D3:G3 CF and D4:G4 DV is deleted.
+    apply_structural_wb(&mut wb, 0, &Structural::DeleteCols { at: 3, n: 1 });
+    let r2 = xlsx::save_atomic_with_receipt(&temp_xls, &wb)
+        .expect("BIFF8 in-place DeleteCols must keep classic CF/DV anchor rebasing in parity");
+    r2.apply_to(&mut wb);
+
+    let reopened2 = xlsx::load(&temp_xls).expect("reload after DeleteCols");
+    let sh2 = &reopened2.sheets[0];
+    assert_eq!(sh2.cf.blocks[1].ranges, vec![(2, 3, 2, 5)]);
+    assert_eq!(
+        sh2.cf.blocks[1].rules[0].kind,
+        CfKind::Expr {
+            formula: "D3>$A$1".into(),
+            dxf: 1,
+        }
+    );
+    assert_eq!(sh2.dv[1].ranges, vec![(3, 3, 3, 5)]);
+    assert_eq!(sh2.dv[1].f1.trim_start_matches('='), "D4>$A$1");
+}

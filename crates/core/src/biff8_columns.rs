@@ -684,7 +684,7 @@ impl Target<'_> {
         let mut anchor = None;
         for r in list.chunks_exact(8) {
             let mut r = r.to_vec();
-            let old = u16le(&r, 4)?;
+            let old = u16le(&r, 4)?.min(u16le(&r, 6)?);
             if self.range(&mut r, 4)? {
                 anchor.get_or_insert((self.shift.first_surviving(old), u16le(&r, 4)?));
                 body.extend_from_slice(&r);
@@ -894,7 +894,6 @@ impl Target<'_> {
                     ensure!(body.len() >= lead + 22, "条件格式记录截断");
                     let rules = usize::from(u16le(&body, lead)?);
                     let key = u16le(&body, lead + 2)? >> 1;
-                    let original = u16le(&body, lead + 18)?;
                     let anchor = self.ref_list(&mut body, lead + 12)?;
                     let state = if let Some((first, new)) = anchor {
                         let bounds = Self::bounds(&body, lead + 14)?;
@@ -903,8 +902,7 @@ impl Target<'_> {
                             body[4..12].copy_from_slice(&bounds);
                         }
                         formats.insert(key, Some((bounds, (first, new))));
-                        // The formulas of classic rules count from the original first range.
-                        Some((if id == CONDFMT { original } else { first }, new))
+                        Some((first, new))
                     } else {
                         formats.insert(key, None);
                         None
@@ -994,11 +992,10 @@ impl Target<'_> {
                 }
                 DV => {
                     let (a, b, list) = dv_section_offsets(&body)?;
-                    let old = u16le(&body, list + 6)?;
                     let anchor = self.ref_list(&mut body, list)?;
-                    if let Some((_, new)) = anchor {
+                    if let Some((first, new)) = anchor {
                         for r in [a, b] {
-                            self.rgce(&mut body[r], None, true, Anchor::RefN(old, new))?;
+                            self.rgce(&mut body[r], None, true, Anchor::RefN(first, new))?;
                         }
                         if let Some(d) = &mut dval {
                             d.1 += 1;

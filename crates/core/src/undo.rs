@@ -33,6 +33,33 @@ pub struct CellDelta {
     pub after_style: u16,
 }
 
+/// True when `(row, col)` lies inside an active non-zero dynamic spill footprint
+/// (excluding its anchor) or a legacy CSE array rect (excluding its anchor).
+fn sheet_has_live_spill_cover(sheet: &Sheet, row: u32, col: u32) -> bool {
+    sheet.spill_shapes.iter().any(|(&anchor, &(h, w))| {
+        h > 0
+            && w > 0
+            && (anchor.row != row || anchor.col != col)
+            && row >= anchor.row
+            && col >= anchor.col
+            && row <= anchor.row.saturating_add(h - 1)
+            && col <= anchor.col.saturating_add(w - 1)
+    }) || sheet.arrays.iter().any(|&(anchor, (r1, c1, r2, c2))| {
+        (anchor.row != row || anchor.col != col)
+            && row >= r1
+            && row <= r2
+            && col >= c1
+            && col <= c2
+    })
+}
+
+/// True when `sheet` tracks dynamic `spill_shapes` and `(row, col)` is NOT covered by any
+/// active non-zero spill footprint or legacy CSE array (e.g. its anchor became `(0, 0)` `#SPILL!`
+/// in manual calculation mode).
+fn sheet_spill_tail_is_orphaned(sheet: &Sheet, row: u32, col: u32) -> bool {
+    !sheet.spill_shapes.is_empty() && !sheet_has_live_spill_cover(sheet, row, col)
+}
+
 impl CellDelta {
     fn can_replay(&self, sheet: &Sheet, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
         self.can_replay_with_spill(sheet, redo, false, guard)
@@ -51,12 +78,28 @@ impl CellDelta {
         let (input_matches, guard_cell) = if state.is_spill_tail() {
             // Only a recorded Tx spill overwrite stores a cache in `before`.
             // A prior literal matching a newly generated value is a conflict.
+            // On Redo of an overwritten spill tail, volatile anchors (e.g. RANDARRAY)
+            // or intervening recalcs can produce a different spilled value; matching
+            // spill-tail state (no formula, no rich text, matching style) suffices.
             let matches = !sheet.rich.contains_key(&(self.row, self.col))
                 && sheet.style_of(self.row, self.col) == style
                 && (expected.is_blank()
-                    || (redo && overwrote_spill
-                        && sheet.get(self.row, self.col).as_deref().is_some_and(|c| c.same_input(expected))));
+                    || (redo
+                        && overwrote_spill
+                        && expected.formula.is_none()
+                        && sheet.formula_of(self.row, self.col).is_none()));
             (matches, &blank)
+        } else if redo
+            && overwrote_spill
+            && expected.formula.is_none()
+            && !sheet.rich.contains_key(&(self.row, self.col))
+            && sheet.style_of(self.row, self.col) == style
+            && state.input.as_deref().is_none_or(Cell::is_blank)
+            && sheet_spill_tail_is_orphaned(sheet, self.row, self.col)
+        {
+            // Manual-calc Undo of a spill overwrite after `#SPILL!` leaves the cell blank
+            // instead of resurrecting an orphan spilled value; allow Redo back to `after`.
+            (true, &blank)
         } else {
             let current = state.input.as_deref().unwrap_or(&blank);
             (current.same_input(expected), current)
@@ -441,6 +484,8 @@ pub struct UndoStack {
     last_meta_sync: Vec<(usize, crate::sync::SheetMetaKind)>,
     /// 最近一次撤销/重做涉及定义名称等需触发重算的簿级变更
     last_needs_recalc: bool,
+    /// 最近一次撤销/重做变更了 `wb.links`（如撤销/重做断开外部链接），宿主须重置链接跟踪状态
+    last_external_links_changed: bool,
 }
 
 /// 撤销/重做实际改了哪些格子
@@ -2362,6 +2407,37 @@ impl PivotUndoEdit {
         };
         let stripped = replay_removed_parts(&mut wb.pivots_removed_parts, expected, target);
         mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
+        if self.inserted_sheets.is_empty() {
+            // GETPIVOTDATA watches the pivot's previous output rect. Undo/Redo of a filter,
+            // refresh, or cross-sheet move may change items or footprint without modifying any
+            // cell inside the previously watched rect, so seed anchors of all changed pivots.
+            let mut push_anchor = |p: &crate::pivot_engine::PivotTableModel| {
+                if p.target_sheet < wb.sheets.len() {
+                    touched.push((p.target_sheet, p.anchor.0, p.anchor.1));
+                    if (p.rect.0, p.rect.1) != p.anchor {
+                        touched.push((p.target_sheet, p.rect.0, p.rect.1));
+                    }
+                }
+            };
+            for (old_rec, old_live) in recorded.iter().zip(old_reports.iter()) {
+                if !new_reports.iter().any(|q| q == old_rec) {
+                    push_anchor(old_rec);
+                    if old_live.target_sheet != old_rec.target_sheet
+                        || old_live.anchor != old_rec.anchor
+                        || old_live.rect != old_rec.rect
+                    {
+                        push_anchor(old_live);
+                    }
+                }
+            }
+            for new_p in new_reports {
+                if !recorded.iter().any(|old| old == new_p) {
+                    push_anchor(new_p);
+                }
+            }
+            touched.sort_unstable();
+            touched.dedup();
+        }
         wb.dirty = true;
         let total_touched = touched.len();
         let focus = if redo {
@@ -4252,8 +4328,12 @@ impl TxAction {
                 };
                 let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                let manual_blank_spill_redo = was_spill
+                    && !live_spill
+                    && sheet.get(d.row, d.col).is_none_or(|c| c.is_blank())
+                    && sheet_spill_tail_is_orphaned(sheet, d.row, d.col);
                 if !id_matches(d.sheet, sheet)
-                    || (was_spill && !live_spill)
+                    || (was_spill && !live_spill && !manual_blank_spill_redo)
                     // An intervening explicit pin can have the same ID as the inherited style.
                     || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_some())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
@@ -4300,7 +4380,24 @@ impl TxAction {
                 if crate::tx::delta_changes_input(d, was_spill) {
                     any_input_changed = true;
                 }
-                d.replay_with_spill(sheet, false, was_spill.then_some(true), was_inherited(d), &mut style_changes);
+                if was_spill && sheet_spill_tail_is_orphaned(sheet, d.row, d.col) {
+                    // Anchor is blocked (`#SPILL!` / `(0,0)`) or shrunk (e.g. manual calc):
+                    // restore blank rather than resurrecting an orphan spilled value.
+                    sheet.restore_cell_from_history(d.row, d.col, Some(Cell::default()), Some(false));
+                    if d.before_style != d.after_style {
+                        if was_inherited(d) {
+                            sheet.set_explicit_style(d.row, d.col, None);
+                        } else {
+                            sheet.set_style(d.row, d.col, d.before_style);
+                        }
+                        style_changes.push((d.sheet, d.row, d.col));
+                    }
+                    if let Some((before_dyn, _)) = d.dynamic {
+                        sheet.set_dynamic_formula_declaration(d.row, d.col, before_dyn);
+                    }
+                } else {
+                    d.replay_with_spill(sheet, false, was_spill.then_some(true), was_inherited(d), &mut style_changes);
+                }
                 if track_applied {
                     applied_coords.insert((d.sheet, d.row, d.col));
                 }
@@ -4987,7 +5084,8 @@ impl TxAction {
             | TxDelta::Meta(_)
             | TxDelta::CellBatch { .. }
             | TxDelta::CowBatch(_)
-            | TxDelta::DataTable { .. } => None,
+            | TxDelta::DataTable { .. }
+            | TxDelta::BreakLink(_) => None,
         }
     }
 
@@ -7813,11 +7911,21 @@ impl CowBatchAction {
                                 col,
                             )
                         };
-                        live_is_spill
+                        let overwrote_spill_redo = redo && !tgt_is_spill;
+                        let spill_val_ok = if overwrote_spill_redo {
+                            (live_is_spill
+                                || (raw_cur_view.is_none_or(|v| v.is_blank())
+                                    && sheet_spill_tail_is_orphaned(sheet, row, col)))
+                                && raw_cur_view.is_none_or(|v| !v.has_formula())
+                                && exp_view.is_none_or(|v| !v.has_formula())
+                        } else {
+                            live_is_spill
+                                && ((!self.from_snapshots && exp_view.is_none_or(|v| v.is_blank()))
+                                    || same_input_views(raw_cur_view, exp_view))
+                        };
+                        spill_val_ok
                             && !sheet.rich.contains_key(&(row, col))
                             && (has_style || sheet.style_of(row, col) == exp_style)
-                            && ((!self.from_snapshots && exp_view.is_none_or(|v| v.is_blank()))
-                                || same_input_views(raw_cur_view, exp_view))
                             && (!track_any_dynamic
                                 || !tracks_declaration(&k)
                                 || sheet.is_declared_dynamic_formula(row, col)
@@ -8018,7 +8126,11 @@ impl CowBatchAction {
             && self.excluded.is_empty()
             && applied.skipped == 0
             && sheet.cells().version == exp_cells.version
-            && sheet.spilled == *expected_spilled;
+            && sheet.spilled == *expected_spilled
+            && (redo
+                || target_spilled
+                    .iter()
+                    .all(|k| !sheet_spill_tail_is_orphaned(sheet, k.row, k.col)));
         let can_fast_styles = !self.style_mask.is_empty()
             && self.from_snapshots
             && self.excluded.is_empty()
@@ -8286,23 +8398,35 @@ impl CowBatchAction {
                     } else {
                         None
                     };
-                    let cell = if !self.from_snapshots
+                    if !redo
                         && restore_spilled == Some(true)
-                        && same_input_views(
-                            exp_cells.get_view(k.row, k.col),
-                            tgt_cells.get_view(k.row, k.col),
-                        )
+                        && sheet_spill_tail_is_orphaned(sheet, k.row, k.col)
                     {
-                        None
+                        sheet.restore_cell_from_history(
+                            k.row,
+                            k.col,
+                            Some(Cell::default()),
+                            Some(false),
+                        );
                     } else {
-                        Some(
-                            tgt_cells
-                                .get(k.row, k.col)
-                                .map(|c| c.into_owned())
-                                .unwrap_or_default(),
-                        )
-                    };
-                    sheet.restore_cell_from_history(k.row, k.col, cell, restore_spilled);
+                        let cell = if !self.from_snapshots
+                            && restore_spilled == Some(true)
+                            && same_input_views(
+                                exp_cells.get_view(k.row, k.col),
+                                tgt_cells.get_view(k.row, k.col),
+                            )
+                        {
+                            None
+                        } else {
+                            Some(
+                                tgt_cells
+                                    .get(k.row, k.col)
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        sheet.restore_cell_from_history(k.row, k.col, cell, restore_spilled);
+                    }
                 }
                 if has_cell && track_any_dynamic && tracks_declaration(&k) {
                     sheet.set_dynamic_formula_declaration(k.row, k.col, target_dynamic.contains(&k));
@@ -8560,7 +8684,14 @@ impl CowBatchAction {
                         let spill = !batch.from_snapshots
                             && batch.before_spilled.contains(&k)
                             && !batch.after_spilled.contains(&k);
-                        if spill && sh.spilled.contains(&k) != redo {
+                        let manual_blank_spill_redo = redo
+                            && spill
+                            && !sh.spilled.contains(&k)
+                            && sheet_slab
+                                .and_then(|s| s.get_view(ro))
+                                .is_none_or(|v| v.is_blank())
+                            && sheet_spill_tail_is_orphaned(sh, row, col);
+                        if spill && sh.spilled.contains(&k) != redo && !manual_blank_spill_redo {
                             return false;
                         }
                         if has_style
@@ -8581,11 +8712,21 @@ impl CowBatchAction {
                             let exp_style = batch.spill_styles.get(&k).copied().unwrap_or_else(|| {
                                 effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, row, col)
                             });
-                            live_is_spill
+                            let overwrote_spill_redo = redo && !tgt_is_spill;
+                            let spill_val_ok = if overwrote_spill_redo {
+                                (live_is_spill
+                                    || (raw_cur_view.is_none_or(|v| v.is_blank())
+                                        && sheet_spill_tail_is_orphaned(sh, row, col)))
+                                    && raw_cur_view.is_none_or(|v| !v.has_formula())
+                                    && exp_view.is_none_or(|v| !v.has_formula())
+                            } else {
+                                live_is_spill
+                                    && (exp_view.is_none_or(|v| v.is_blank())
+                                        || same_input_views(raw_cur_view, exp_view))
+                            };
+                            spill_val_ok
                                 && !sh.rich.contains_key(&(row, col))
                                 && (has_style || sh.style_of(row, col) == exp_style)
-                                && (exp_view.is_none_or(|v| v.is_blank())
-                                    || same_input_views(raw_cur_view, exp_view))
                         } else if live_is_spill {
                             !( !batch.from_snapshots && tgt_is_spill )
                                 && exp_view.is_none_or(|v| v.is_blank())
@@ -9369,6 +9510,7 @@ struct ForeignReferences {
     cells: Vec<(CellRef, Cell, bool)>,
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
+    tables: Option<Vec<crate::table::Table>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
     hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
@@ -9498,16 +9640,18 @@ impl StructureSnapshot {
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
             let hyperlinks_changed = old.hyperlinks != new.hyperlinks;
-            if cells.is_empty() && !charts_changed && !hyperlinks_changed { continue; }
+            let tables_changed = old.tables != new.tables;
+            if cells.is_empty() && !charts_changed && !hyperlinks_changed && !tables_changed { continue; }
             let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
                 &mut self.foreign[i]
             } else {
                 self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None, hyperlinks: None });
+                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, sparklines: None, hyperlinks: None });
                 self.foreign.last_mut().unwrap()
             };
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
+            if tables_changed { scope.tables = Some(old.tables.clone()); }
             if charts_changed { scope.charts = Some(old.charts.clone()); }
             if hyperlinks_changed { scope.hyperlinks = Some(old.hyperlinks.clone()); }
         }
@@ -9541,12 +9685,14 @@ impl StructureSnapshot {
     pub fn cell_shift_changed_metadata(&self, wb: &Workbook) -> bool {
         let mut foreign_cf_changed = false;
         let mut foreign_dv_changed = false;
+        let mut foreign_tables_changed = false;
         let mut foreign_charts_changed = false;
         let mut foreign_sparklines_changed = false;
         for scope in &self.foreign {
             let sheet = &wb.sheets[scope.sheet];
             foreign_cf_changed |= scope.cf.as_ref().is_some_and(|cf| *cf != sheet.cf);
             foreign_dv_changed |= scope.dv.as_ref().is_some_and(|dv| *dv != sheet.dv);
+            foreign_tables_changed |= scope.tables.as_ref().is_some_and(|tb| *tb != sheet.tables);
             foreign_charts_changed |= scope
                 .charts
                 .as_ref()
@@ -9564,6 +9710,7 @@ impl StructureSnapshot {
             wb_after: wb,
             foreign_cf_changed,
             foreign_dv_changed,
+            foreign_tables_changed,
             foreign_charts_changed,
             foreign_sparklines_changed,
         };
@@ -9619,6 +9766,7 @@ impl StructureSnapshot {
                     .collect(),
                 cf: scope.cf.as_ref().map(|_| sheet.cf.clone()),
                 dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
+                tables: scope.tables.as_ref().map(|_| sheet.tables.clone()),
                 charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
                 sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
                 hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
@@ -9790,6 +9938,7 @@ impl StructureSnapshot {
                     })
                     && expected.cf.as_ref().is_none_or(|cf| &sheet.cf == cf)
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
+                    && expected.tables.as_ref().is_none_or(|tb| &sheet.tables == tb)
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
                     && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
@@ -10262,6 +10411,7 @@ fn restore_structure(
         }
         if let Some(cf) = &foreign.cf { sheet.cf = cf.clone(); sheet.cf_dirty = true; }
         if let Some(dv) = &foreign.dv { sheet.dv = dv.clone(); sheet.dv_dirty = true; }
+        if let Some(tables) = &foreign.tables { sheet.tables = tables.clone(); sheet.tables_dirty = true; }
         if let Some(charts) = &foreign.charts {
             sheet.charts = restored_charts(&sheet.charts, charts, false);
             sheet.charts_dirty = true;
@@ -10334,6 +10484,7 @@ impl Default for UndoStack {
             site: 0,
             last_meta_sync: Vec::new(),
             last_needs_recalc: false,
+            last_external_links_changed: false,
         }
     }
 }
@@ -10349,6 +10500,20 @@ impl UndoStack {
 
     pub fn take_needs_recalc(&mut self) -> bool {
         std::mem::take(&mut self.last_needs_recalc)
+    }
+
+    pub fn take_external_links_changed(&mut self) -> bool {
+        std::mem::take(&mut self.last_external_links_changed)
+    }
+
+    pub fn last_break_link_converted(&self) -> Option<usize> {
+        match self.done.last()? {
+            Entry::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::BreakLink(edit) => Some(edit.converted),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// 记一步。相同格子在一步里只记第一次（后写的 after 覆盖）
@@ -10757,6 +10922,7 @@ impl UndoStack {
             TxDelta::WorkbookSlim(edit) => crate::workbook_slim::slim_undo_payload_bytes(edit),
             TxDelta::CascadeValidation(edit) => edit.payload_bytes(),
             TxDelta::DiagonalHeader(edit) => edit.payload_bytes(),
+            TxDelta::BreakLink(edit) => edit.payload_bytes(),
         }
     }
 
@@ -12269,19 +12435,20 @@ impl UndoStack {
 
     pub fn next_changes_peer_eq_meta(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
-        matches!(
-            next,
-            Some(Entry::Tx(_, tx))
-                if matches!(
-                    &tx.delta,
-                    crate::tx::TxDelta::Meta(edit)
-                        if !edit.kinds.is_empty()
-                            || edit.page_breaks.is_some()
-                            || !edit.ignored_errors.is_empty()
-                            || edit.outline.is_some()
-                            || edit.sparklines.is_some()
-                )
-        )
+        match next {
+            Some(Entry::Tx(_, tx)) => match &tx.delta {
+                crate::tx::TxDelta::BreakLink(_) => true,
+                crate::tx::TxDelta::Meta(edit) => {
+                    !edit.kinds.is_empty()
+                        || edit.page_breaks.is_some()
+                        || !edit.ignored_errors.is_empty()
+                        || edit.outline.is_some()
+                        || edit.sparklines.is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub fn next_changes_gen6_meta(&self, redo: bool) -> bool {
@@ -12367,16 +12534,60 @@ impl UndoStack {
         self.settle_before_replay(BudgetAnchor::DoneTop);
         self.last_meta_sync.clear();
         self.last_needs_recalc = false;
+        self.last_external_links_changed = false;
         if matches!(
             self.done.last(),
             Some(Entry::Tx(_, tx))
                 if matches!(
                     tx.delta,
-                    crate::tx::TxDelta::DefinedNames { .. } | crate::tx::TxDelta::Table { .. }
+                    crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. }
+                        | crate::tx::TxDelta::BreakLink(_)
                 )
         ) {
             if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, tx)) = self.done.last()
+                && let crate::tx::TxDelta::BreakLink(edit) = &tx.delta
+            {
+                if !edit.matches_and_guards(wb, false, &mut guard) {
+                    return None;
+                }
+                let prev_links = wb.links.clone();
+                let prev_removed = wb.links_removed;
+                let touched = edit.apply(wb, false);
+                let total_touched = touched.len();
+                let label = tx.label.clone();
+                let focus = tx.focus;
+                self.last_needs_recalc = true;
+                self.last_external_links_changed = true;
+                self.last_meta_sync.push((
+                    0,
+                    crate::sync::SheetMetaKind::ExternalLinks {
+                        before: prev_links,
+                        after: wb.links.clone(),
+                        removed_before: prev_removed,
+                        removed_after: wb.links_removed,
+                    },
+                ));
+                let popped = self.pop_done()?;
+                self.commit_undo_entry(Some(popped));
+                return Some(Applied {
+                    touched,
+                    style_changes: Vec::new(),
+                    label,
+                    focus,
+                    skipped: 0,
+                    structural: false,
+                    coord_changed: false,
+                    refresh_sizes: None,
+                    merge_changes: Vec::new(),
+                    merge_conflict: false,
+                    total_touched,
+                    recalc_journal: None,
+                    style_only: false,
+                });
             }
             if let Some(Entry::Tx(_, tx)) = self.done.last()
                 && let crate::tx::TxDelta::Table { patch, .. } = &tx.delta
@@ -12485,16 +12696,60 @@ impl UndoStack {
         self.settle_before_replay(BudgetAnchor::UndoneTop);
         self.last_meta_sync.clear();
         self.last_needs_recalc = false;
+        self.last_external_links_changed = false;
         if matches!(
             self.undone.last(),
             Some(Entry::Tx(_, tx))
                 if matches!(
                     tx.delta,
-                    crate::tx::TxDelta::DefinedNames { .. } | crate::tx::TxDelta::Table { .. }
+                    crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. }
+                        | crate::tx::TxDelta::BreakLink(_)
                 )
         ) {
             if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, tx)) = self.undone.last()
+                && let crate::tx::TxDelta::BreakLink(edit) = &tx.delta
+            {
+                if !edit.matches_and_guards(wb, true, &mut guard) {
+                    return None;
+                }
+                let prev_links = wb.links.clone();
+                let prev_removed = wb.links_removed;
+                let touched = edit.apply(wb, true);
+                let total_touched = touched.len();
+                let label = tx.label.clone();
+                let focus = tx.focus;
+                self.last_needs_recalc = true;
+                self.last_external_links_changed = true;
+                self.last_meta_sync.push((
+                    0,
+                    crate::sync::SheetMetaKind::ExternalLinks {
+                        before: prev_links,
+                        after: wb.links.clone(),
+                        removed_before: prev_removed,
+                        removed_after: wb.links_removed,
+                    },
+                ));
+                let popped = self.pop_undone()?;
+                self.commit_redo_entry(Some(popped));
+                return Some(Applied {
+                    touched,
+                    style_changes: Vec::new(),
+                    label,
+                    focus,
+                    skipped: 0,
+                    structural: false,
+                    coord_changed: false,
+                    refresh_sizes: None,
+                    merge_changes: Vec::new(),
+                    merge_conflict: false,
+                    total_touched,
+                    recalc_journal: None,
+                    style_only: false,
+                });
             }
             if let Some(Entry::Tx(_, tx)) = self.undone.last()
                 && let crate::tx::TxDelta::Table { patch, .. } = &tx.delta
@@ -12615,6 +12870,7 @@ impl UndoStack {
                         crate::tx::TxDelta::RoomPatch { .. }
                             | crate::tx::TxDelta::DefinedNames { .. }
                             | crate::tx::TxDelta::Table { .. }
+                            | crate::tx::TxDelta::BreakLink(_)
                     )
             )
         {
@@ -12922,6 +13178,7 @@ impl UndoStack {
                         crate::tx::TxDelta::RoomPatch { .. }
                             | crate::tx::TxDelta::DefinedNames { .. }
                             | crate::tx::TxDelta::Table { .. }
+                            | crate::tx::TxDelta::BreakLink(_)
                     )
             )
         {
@@ -17847,5 +18104,210 @@ mod array_edit_tests {
             }),
             "mixed MetaEdit redo must emit union RowHeightsAuto for both rows, got {syncs:?}"
         );
+    }
+
+    #[test]
+    fn m7_redo_overwritten_volatile_spill_tail_and_manual_calc_orphan_spill_roundtrip() {
+        // (a) Redo of overwriting a spilled tail of a volatile anchor (=RANDARRAY(3)) must succeed.
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=RANDARRAY(3)".into()),
+                },
+            );
+            crate::formula::recalc_all_force(&mut wb);
+            assert!(wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+            let original_a2 = wb.sheet(0).value(1, 0);
+
+            let mut undo = UndoStack::new();
+            let batch = crate::tx::CellBatchIntent::new(
+                0,
+                vec![crate::tx::CellWrite {
+                    row: 1,
+                    col: 0,
+                    cell: Some(Cell {
+                        value: Value::Number(99.0),
+                        formula: None,
+                    }),
+                    style: None,
+                }],
+            );
+            let commit =
+                crate::tx::WorkbookTx::execute(&mut wb, crate::tx::TxIntent::CellBatch(batch), (0, 1, 0))
+                    .unwrap();
+            undo.push_tx(commit);
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(99.0));
+            assert!(!wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+            // Undo restores spill tail; recalculating RANDARRAY produces a different volatile value in A2.
+            let u = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo A2=99");
+            assert_eq!(u.skipped, 0);
+            for _ in 0..8 {
+                crate::formula::recalc_all_force(&mut wb);
+                if wb.sheet(0).value(1, 0) != original_a2 {
+                    break;
+                }
+            }
+            assert!(wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+            assert_ne!(wb.sheet(0).value(1, 0), original_a2);
+
+            // Redo MUST succeed despite A2 holding a new volatile spilled value!
+            let r = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo A2=99");
+            assert_eq!(r.skipped, 0, "volatile spill-tail overwrite Redo must not skip");
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(99.0));
+            assert!(!wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        }
+
+        // (a2) Same volatile spill-tail Redo via CowBatch (e.g. paste over spilled tail).
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=RANDARRAY(3)".into()),
+                },
+            );
+            crate::formula::recalc_all_force(&mut wb);
+            let original_a2 = wb.sheet(0).value(1, 0);
+            let before_sheet = wb.sheet(0).clone();
+            wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(77.0),
+                    formula: None,
+                },
+            );
+            let mut undo = UndoStack::new();
+            undo.push_cow_batch("粘贴", 0, &before_sheet, wb.sheet(0), (0, 1, 0));
+
+            let u = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("cow undo");
+            assert_eq!(u.skipped, 0);
+            for _ in 0..8 {
+                crate::formula::recalc_all_force(&mut wb);
+                if wb.sheet(0).value(1, 0) != original_a2 {
+                    break;
+                }
+            }
+            assert!(wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+            assert_ne!(wb.sheet(0).value(1, 0), original_a2);
+            let r = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("cow redo");
+            assert_eq!(r.skipped, 0, "CowBatch volatile spill-tail overwrite Redo must succeed");
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(77.0));
+            assert!(!wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        }
+
+        // (b) Manual calc: A1==SEQUENCE(3) -> F9 -> A2=99 -> F9 (#SPILL!) -> Undo -> save .xlsx -> reload -> F9.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m7_manual_undo_spill.xlsx");
+
+            let mut wb = Workbook::new_blank();
+            wb.calc_manual = true;
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(3)".into()),
+                },
+            );
+            crate::formula::recalc_all_force(&mut wb); // F9
+            assert_eq!(wb.sheet(0).value(0, 0), Value::Number(1.0));
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(2.0));
+            assert_eq!(wb.sheet(0).value(2, 0), Value::Number(3.0));
+
+            let mut undo = UndoStack::new();
+            let batch = crate::tx::CellBatchIntent::new(
+                0,
+                vec![crate::tx::CellWrite {
+                    row: 1,
+                    col: 0,
+                    cell: Some(Cell {
+                        value: Value::Number(99.0),
+                        formula: None,
+                    }),
+                    style: None,
+                }],
+            );
+            let commit =
+                crate::tx::WorkbookTx::execute(&mut wb, crate::tx::TxIntent::CellBatch(batch), (0, 1, 0))
+                    .unwrap();
+            undo.push_tx(commit);
+
+            crate::formula::recalc_all_force(&mut wb); // F9 -> A1 becomes #SPILL! (0,0)
+            assert_eq!(
+                wb.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Spill)
+            );
+            assert_eq!(wb.sheet(0).spill_shapes.get(&CellRef::new(0, 0)), Some(&(0, 0)));
+
+            // Undo A2=99 in manual calc: must restore blank, NOT an orphan spilled A2=2!
+            let u = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("manual undo");
+            assert_eq!(u.skipped, 0);
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Empty);
+            assert!(!wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+            // Redo & Undo again before F9 must also work cleanly!
+            let r = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("manual redo");
+            assert_eq!(r.skipped, 0);
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(99.0));
+            let u2 = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("manual undo 2");
+            assert_eq!(u2.skipped, 0);
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Empty);
+
+            // Save .xlsx -> reload -> F9 -> A1:A3 must spill [1, 2, 3]!
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            let mut reopened = crate::xlsx::load(&path).unwrap();
+            crate::formula::recalc_all_force(&mut reopened);
+            assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(1.0));
+            assert_eq!(reopened.sheet(0).value(1, 0), Value::Number(2.0));
+            assert_eq!(reopened.sheet(0).value(2, 0), Value::Number(3.0));
+            assert_eq!(reopened.sheet(0).spill_shapes.get(&CellRef::new(0, 0)), Some(&(3, 1)));
+        }
+
+        // (c) Defense-in-depth: even if an orphan `sheet.spilled` cell exists on save, XLSX save omits it.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m7_orphan_spilled_save.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.calc_manual = true;
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Error(crate::formula::ErrKind::Spill),
+                    formula: Some("=SEQUENCE(3)".into()),
+                },
+            );
+            wb.sheet_mut(0).spill_shapes.insert(CellRef::new(0, 0), (0, 0));
+            wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(2.0),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(0).spilled.insert(CellRef::new(1, 0));
+
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            let mut reopened = crate::xlsx::load(&path).unwrap();
+            assert_eq!(
+                reopened.sheet(0).value(1, 0),
+                Value::Empty,
+                "orphan spilled cell must not be written as a real user cell in .xlsx"
+            );
+            crate::formula::recalc_all_force(&mut reopened);
+            assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(1.0));
+            assert_eq!(reopened.sheet(0).value(1, 0), Value::Number(2.0));
+            assert_eq!(reopened.sheet(0).value(2, 0), Value::Number(3.0));
+        }
     }
 }
