@@ -6645,6 +6645,20 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
     Ok(())
 }
 
+/// 把刚读入的模板文件变成全新工作簿：没有路径、不带修改记录，相对外部链接改为绝对地址。
+/// 原文件只读取，不会被之后的保存写到。
+pub fn detach_as_new_document(mut wb: Workbook, source_path: &Path, title: &str) -> Result<Workbook> {
+    crate::xlinks::detach_links_from_path(&mut wb.links, source_path);
+    detach_as_base_package(&mut wb, source_path)?;
+    let audit = &mut wb.audit;
+    if audit.log.take().is_some() | audit.stripped_marker.take().is_some() | audit.parse_error.take().is_some() {
+        // 基准包里还留着记录，首次保存时一并清除。
+        audit.strip_on_save = true;
+    }
+    wb.draft_title = Some(title.to_owned());
+    Ok(wb)
+}
+
 /// Pure in-memory encrypted delta fast path: when an encrypted workbook's cached plaintext ZIP
 /// is already in RAM and only cell/style edits occurred (no structural/VBA/pivot/audit/post-delta
 /// patches), apply the delta directly in memory, verify in memory, build the receipt in memory,

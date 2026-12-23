@@ -1,0 +1,556 @@
+//! 「我的模板」的真实路径：存、加、用、改名、删除，以及各处入口。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use eframe::egui::{self, accesskit::Role};
+use sheetcore::model::{Cell, Value, Workbook};
+use sheetcore::xlinks::ExternalBook;
+
+use super::store;
+use crate::SheetApp;
+use crate::test_env::TestEnv;
+
+const SCREEN: egui::Vec2 = egui::vec2(1360.0, 820.0);
+
+fn book(amount: f64) -> Workbook {
+    let mut wb = Workbook::new_blank();
+    let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+    let sh = &mut wb.sheets[0];
+    for (c, title) in ["部门", "金额", "税额"].into_iter().enumerate() {
+        sh.set(0, c as u32, text(title));
+    }
+    sh.set(1, 0, text("市场"));
+    sh.set(1, 1, Cell { value: Value::Number(amount), formula: None });
+    sh.set(1, 2, Cell { value: Value::Number(amount * 0.06), formula: Some("=B2*0.06".into()) });
+    wb
+}
+
+fn save(path: &Path, wb: &Workbook) -> Vec<u8> {
+    sheetcore::xlsx::save_atomic(path, wb).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// 把 xlsx 改成模板格式。应用自己只读不写这种格式。
+fn as_xltx(source: &Path, target: &Path) {
+    std::fs::copy(source, target).unwrap();
+    sheetcore::patch::rewrite_zip(target, |name, body| {
+        if name == "[Content_Types].xml" {
+            String::from_utf8(body).unwrap().replace("sheet.main+xml", "template.main+xml").into_bytes()
+        } else {
+            body
+        }
+    })
+    .unwrap();
+}
+
+fn dir(env: &TestEnv) -> PathBuf {
+    let dir = store::dir().unwrap();
+    assert!(dir.starts_with(env.profile()), "测试不能碰真实模板目录：{}", dir.display());
+    dir
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = store::list(dir).into_iter().map(|i| i.name).collect();
+    names.sort();
+    names
+}
+
+fn amount(wb: &Workbook) -> Value {
+    wb.sheets[0].value(1, 1)
+}
+
+/// 完整跑应用的一帧，所有点击都用真实指针事件。
+struct Probe {
+    app: Box<SheetApp>,
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    time: f64,
+}
+
+impl Probe {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 1.0 }
+    }
+
+    fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        self.ctx.run(input, |ctx| eframe::App::update(&mut **app, ctx, frame))
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&SheetApp) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done(&self.app) {
+            assert!(std::time::Instant::now() < deadline, "等待超时：{what}，状态：{}", self.app.status);
+            let _ = self.step(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+
+    fn nodes(&mut self, role: Role) -> Vec<(String, egui::Pos2)> {
+        let _ = self.step(vec![]);
+        let tree = self.step(vec![]).platform_output.accesskit_update.unwrap();
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == role)
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let center = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+                Some((n.label()?.to_owned(), center))
+            })
+            .collect()
+    }
+
+    fn has(&mut self, label: &str) -> bool {
+        self.nodes(Role::Button).iter().any(|(l, _)| l == label)
+    }
+
+    fn click(&mut self, label: &str) {
+        let nodes = self.nodes(Role::Button);
+        let hits: Vec<_> = nodes.iter().filter(|(l, _)| l == label).collect();
+        let [(_, pos)] = hits[..] else {
+            panic!("「{label}」应恰好一个，实际 {}：{:?}", hits.len(), nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+        };
+        let pos = *pos;
+        assert!(pos.x > 0.0 && pos.x < SCREEN.x && pos.y > 0.0 && pos.y < SCREEN.y, "「{label}」在屏幕外：{pos:?}");
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = self.step(vec![egui::Event::PointerMoved(pos)]);
+        let _ = self.step(vec![press(true)]);
+        let _ = self.step(vec![press(false)]);
+    }
+
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            let _ = self.step(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+        }
+    }
+
+    /// 在弹窗的名称框里全选后输入。
+    fn type_name(&mut self, name: &str) {
+        let fields = self.nodes(Role::TextInput);
+        let (_, pos) = fields.iter().find(|(l, _)| l == "模板名称").expect("弹窗应有名称框").clone();
+        self.click_at(pos);
+        self.key(egui::Key::A, egui::Modifiers::COMMAND);
+        let _ = self.step(vec![egui::Event::Text(name.into())]);
+    }
+
+    fn go_home(&mut self) {
+        self.app.workspace.show_start = true;
+        self.until("读取模板列表", |app| app.app.my_templates.listed && !app.app.my_templates.busy());
+        let _ = self.step(vec![]);
+    }
+
+    fn open_page(&mut self, page: u8) {
+        self.app.app.backstage = true;
+        self.app.app.backstage_page = page;
+        let _ = self.step(vec![]);
+    }
+
+    fn settle(&mut self) {
+        self.until("后台任务结束", |app| {
+            let t = &app.app.my_templates;
+            !t.busy() && t.opening.is_none() && t.ready.is_none()
+        });
+    }
+}
+
+#[test]
+fn save_as_template_then_use_never_changes_source_or_template() {
+    let env = TestEnv::new("my-templates-round-trip");
+    let dir = dir(&env);
+    let source = env.path("七月报销.xlsx");
+    let original = save(&source, &book(100.0));
+
+    let mut p = Probe::new();
+    p.app.wb = sheetcore::xlsx::load(&source).unwrap();
+    // 未保存的改动也要进模板，但原文件和修改标记不动。
+    p.app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(250.0), formula: None });
+    p.app.wb.dirty = true;
+    let uid = p.app.doc_uid;
+    p.open_page(0);
+    p.click("存为模板…");
+    assert!(!p.app.app.backstage, "弹窗应显示在表格上方");
+    p.type_name("报销单");
+    p.click("存为模板");
+    p.settle();
+    assert_eq!(names(&dir), ["报销单"], "{}", p.app.status);
+    assert!(p.app.wb.dirty && p.app.doc_uid == uid);
+    assert_eq!(p.app.wb.path.as_deref(), Some(source.as_path()));
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+
+    let template = dir.join("报销单.xlsx");
+    let stored = std::fs::read(&template).unwrap();
+    p.open_page(1);
+    p.click("报销单");
+    p.settle();
+    assert_ne!(p.app.doc_uid, uid, "应在新标签打开");
+    assert_eq!(p.app.workspace.tabs.len(), 2);
+    assert_eq!((p.app.wb.path.as_ref(), p.app.wb.save_file_stem()), (None, "报销单"));
+    assert_eq!(amount(&p.app.wb), Value::Number(250.0));
+
+    // 改动并保存副本：写到新位置，模板逐字节不变。
+    p.app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(7.0), formula: None });
+    p.app.wb.dirty = true;
+    let copy = env.path("八月报销.xlsx");
+    env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+    p.app.save(false);
+    p.until("保存副本", |app| !app.has_pending_save() && app.wb.path.is_some());
+    assert_eq!(p.app.wb.path.as_ref(), Some(&copy));
+    let saved = sheetcore::xlsx::load(&copy).unwrap();
+    assert_eq!(amount(&saved), Value::Number(7.0));
+    assert_eq!(saved.sheets[0].get(1, 2).unwrap().formula.as_deref(), Some("=B2*0.06"));
+    assert_eq!(std::fs::read(&template).unwrap(), stored);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn same_name_asks_to_replace_and_cancel_keeps_the_old_template() {
+    let env = TestEnv::new("my-templates-replace");
+    let dir = dir(&env);
+    store::save_workbook(&dir, &book(1.0), "月报", false).unwrap();
+    let old = std::fs::read(dir.join("月报.xlsx")).unwrap();
+    assert!(store::save_workbook(&dir, &book(2.0), "月报", false).is_err(), "未确认时不能覆盖");
+    assert_eq!(std::fs::read(dir.join("月报.xlsx")).unwrap(), old);
+
+    let mut p = Probe::new();
+    p.app.wb = book(2.0);
+    p.app.wb.draft_title = Some("月报".into());
+    p.open_page(0);
+    p.click("存为模板…");
+    p.until("读取模板列表", |app| !app.app.my_templates.items().is_empty());
+    assert!(p.has("替换"));
+    p.click("取消");
+    assert_eq!(std::fs::read(dir.join("月报.xlsx")).unwrap(), old);
+
+    p.open_page(0);
+    p.click("存为模板…");
+    p.click("替换");
+    p.settle();
+    assert_eq!(names(&dir), ["月报"]);
+    assert_eq!(amount(&store::load(&dir, "月报.xlsx").unwrap()), Value::Number(2.0));
+}
+
+#[test]
+fn switching_workbook_cancels_a_pending_save_dialog() {
+    let env = TestEnv::new("my-templates-switched");
+    let mut p = Probe::new();
+    p.app.wb = book(1.0);
+    p.open_page(0);
+    p.click("存为模板…");
+    assert!(p.app.app.my_templates.dialog_open());
+    p.app.doc_uid += 1000;
+    let _ = p.step(vec![]);
+    assert!(!p.app.app.my_templates.dialog_open());
+    assert!(names(&dir(&env)).is_empty());
+}
+
+#[test]
+fn add_files_reports_rejected_ones_and_keeps_the_rest() {
+    let env = TestEnv::new("my-templates-add");
+    let dir = dir(&env);
+    let plain = env.path("预算.xlsx");
+    let bytes = save(&plain, &book(3.0));
+    let locked = env.path("工资.xlsx");
+    let mut secret = book(4.0);
+    secret.encryption =
+        Some(sheetcore::crypto::EncryptionSettings { password: "x1".into(), spin: 1000 });
+    save(&locked, &secret);
+    let broken = env.path("损坏.xlsx");
+    std::fs::write(&broken, b"not a workbook").unwrap();
+    let csv = env.path("流水.csv");
+    std::fs::write(&csv, b"a,b").unwrap();
+
+    let mut p = Probe::new();
+    p.go_home();
+    let ctx = p.ctx.clone();
+    p.app.app.my_templates.add_files(&ctx, vec![plain.clone(), locked.clone(), broken, csv]);
+    p.settle();
+    assert_eq!(names(&dir), ["预算"]);
+    assert_eq!(std::fs::read(dir.join("预算.xlsx")).unwrap(), bytes, "普通文件逐字节保存");
+    assert_eq!(std::fs::read(&plain).unwrap(), bytes);
+    assert!(store::add_file(&dir, &locked).unwrap_err().contains("密码"));
+    assert_eq!(store::add_file(&dir, &plain).unwrap(), "预算 (2)", "重名自动编号，不覆盖");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(!left.iter().any(|n| n.to_string_lossy().starts_with(".staging")), "{left:?}");
+    let preview = store::list(&dir).into_iter().find(|i| i.name == "预算").unwrap().preview.unwrap();
+    assert_eq!(preview.cells[0].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["部门", "金额", "税额"]);
+}
+
+#[test]
+fn signed_or_encrypted_workbooks_are_refused_with_a_reason() {
+    let env = TestEnv::new("my-templates-refuse");
+    let dir = dir(&env);
+    let mut signed = book(1.0);
+    signed.document_signature_source = Some([7; 32]);
+    assert!(store::save_workbook(&dir, &signed, "签名", false).unwrap_err().contains("签名"));
+    let mut locked = book(1.0);
+    locked.encryption = Some(sheetcore::crypto::EncryptionSettings { password: "x1".into(), spin: 1000 });
+    assert!(store::save_workbook(&dir, &locked, "密码", false).unwrap_err().contains("密码"));
+    assert!(store::save_workbook(&dir, &book(1.0), "a/b", false).is_err());
+    assert!(names(&dir).is_empty());
+}
+
+#[test]
+fn edit_history_stays_out_of_templates_and_new_copies() {
+    let env = TestEnv::new("my-templates-history");
+    let dir = dir(&env);
+    let keys = sheetcore::audit::generate_keypair().unwrap();
+    let author = sheetcore::audit::AuditAuthor { display_name: "测试".into(), pubkey_hex: keys.pubkey_hex.clone(), ..Default::default() };
+    let mut wb = book(5.0);
+    let log = sheetcore::audit::AuditLog::enable(&wb, author, &keys, 1_700_000_000_000).unwrap();
+    wb.audit.log = Some(Arc::new(log));
+    let source = env.path("台账.xlsx");
+    let original = save(&source, &wb);
+    assert!(sheetcore::xlsx::load(&source).unwrap().audit.is_enabled(), "样本应带修改记录");
+
+    store::add_file(&dir, &source).unwrap();
+    store::save_workbook(&dir, &wb, "另存", false).unwrap();
+    // 用户直接拷进文件夹的文件没有经过清理，使用时也不能带出记录。
+    std::fs::copy(&source, dir.join("手动.xlsx")).unwrap();
+    for file in ["台账.xlsx", "另存.xlsx"] {
+        let stored = sheetcore::xlsx::load(&dir.join(file)).unwrap();
+        assert!(!stored.audit.is_enabled() && stored.audit.stripped_marker.is_none(), "{file}");
+    }
+    for file in ["台账.xlsx", "另存.xlsx", "手动.xlsx"] {
+        let copy = store::load(&dir, file).unwrap();
+        assert!(!copy.audit.is_enabled(), "{file}");
+        assert_eq!(amount(&copy), Value::Number(5.0));
+        let out = env.path(&format!("新-{file}"));
+        save(&out, &copy);
+        let out = sheetcore::xlsx::load(&out).unwrap();
+        assert!(!out.audit.is_enabled() && out.audit.stripped_marker.is_none(), "{file}");
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn relative_external_links_still_reach_the_original_workbook() {
+    let env = TestEnv::new("my-templates-links");
+    let dir = dir(&env);
+    let folder = env.path("账套");
+    std::fs::create_dir_all(&folder).unwrap();
+    let linked = folder.join("汇率.xlsx");
+    save(&linked, &book(6.0));
+    let mut wb = book(5.0);
+    wb.links.push(ExternalBook {
+        index: 1,
+        part: "xl/externalLinks/externalLink1.xml".into(),
+        target: "汇率.xlsx".into(),
+        sheets: vec!["Sheet1".into()],
+        ..Default::default()
+    });
+    wb.sheets[0].set(2, 1, Cell { value: Value::Number(6.0), formula: Some("=[1]Sheet1!B2".into()) });
+    let source = folder.join("报表.xlsx");
+    save(&source, &wb);
+    let reopened = sheetcore::xlsx::load(&source).unwrap();
+    assert_eq!(reopened.links.len(), 1, "样本应带外部链接");
+
+    store::add_file(&dir, &source).unwrap();
+    store::save_workbook(&dir, &reopened, "另存", false).unwrap();
+    let template = folder.join("版式.xltx");
+    as_xltx(&source, &template);
+    store::add_file(&dir, &template).unwrap();
+    let elsewhere = env.path("别处");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for file in ["报表.xlsx", "另存.xlsx", "版式.xlsx"] {
+        let copy = store::load(&dir, file).unwrap();
+        let out = elsewhere.join(file);
+        save(&out, &copy);
+        let out_wb = sheetcore::xlsx::load(&out).unwrap();
+        let found = sheetcore::xlinks::resolve_link_target_lexical(&out_wb.links[0], Some(&out)).unwrap();
+        assert!(crate::recent::same(&found, &linked), "{file} 指向了 {}", found.display());
+        assert_eq!(out_wb.sheets[0].get(2, 1).unwrap().formula, reopened.sheets[0].get(2, 1).unwrap().formula);
+    }
+}
+
+#[test]
+fn macros_and_template_formats_survive_a_new_copy() {
+    let env = TestEnv::new("my-templates-formats");
+    let dir = dir(&env);
+    let part = |path: &Path, name: &str| sheetcore::pic::read_part(path, name);
+    let content_types = |path: &Path| String::from_utf8(part(path, "[Content_Types].xml").unwrap()).unwrap();
+
+    let macros = env.path("宏.xlsm");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/real_macro.xlsm"), &macros).unwrap();
+    let project = part(&macros, "xl/vbaProject.bin").unwrap();
+    assert!(sheetcore::xlsx::load(&macros).unwrap().has_vba, "样本应带宏");
+    store::add_file(&dir, &macros).unwrap();
+    let opened = sheetcore::xlsx::load(&macros).unwrap();
+    store::save_workbook(&dir, &opened, "宏另存", false).unwrap();
+    for file in ["宏.xlsm", "宏另存.xlsm"] {
+        let copy = store::load(&dir, file).unwrap();
+        assert!(copy.has_vba, "{file}");
+        let out = env.path(&format!("新-{file}"));
+        save(&out, &copy);
+        assert_eq!(part(&out, "xl/vbaProject.bin").as_ref(), Some(&project), "{file}");
+    }
+
+    let plain = env.path("普通.xlsx");
+    save(&plain, &book(9.0));
+    let template = env.path("公司版式.xltx");
+    as_xltx(&plain, &template);
+    assert!(content_types(&template).contains("template.main+xml"), "样本应是 xltx");
+    store::add_file(&dir, &template).unwrap();
+    let mut copy = store::load(&dir, "公司版式.xltx").unwrap();
+    copy.sheets[0].set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+    let out = env.path("新表.xlsx");
+    save(&out, &copy);
+    assert!(content_types(&out).contains("sheet.main+xml") && !content_types(&out).contains("template.main+xml"));
+    assert_eq!(amount(&sheetcore::xlsx::load(&out).unwrap()), Value::Number(10.0));
+}
+
+#[test]
+fn legacy_xls_keeps_its_format() {
+    let env = TestEnv::new("my-templates-xls");
+    let dir = dir(&env);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/real_excel.xls");
+    let original = std::fs::read(&source).unwrap();
+    let name = store::add_file(&dir, &source).unwrap();
+    let file = format!("{name}.xls");
+    assert_eq!(std::fs::read(dir.join(&file)).unwrap(), original);
+    let expected = sheetcore::xlsx::load(&source).unwrap();
+    let copy = store::load(&dir, &file).unwrap();
+    assert!(copy.path.is_none());
+    let out = env.path("新表.xls");
+    save(&out, &copy);
+    let out = sheetcore::xlsx::load(&out).unwrap();
+    assert_eq!(out.sheets.len(), expected.sheets.len());
+    assert_eq!(out.sheets[0].used_bounds(), expected.sheets[0].used_bounds());
+    assert_eq!(std::fs::read(dir.join(&file)).unwrap(), original);
+}
+
+#[test]
+fn gallery_menu_renames_and_deletes_only_the_chosen_template() {
+    let env = TestEnv::new("my-templates-manage");
+    let dir = dir(&env);
+    store::save_workbook(&dir, &book(1.0), "甲", false).unwrap();
+    store::save_workbook(&dir, &book(2.0), "乙", false).unwrap();
+    let kept = std::fs::read(dir.join("乙.xlsx")).unwrap();
+    let mut p = Probe::new();
+    p.go_home();
+    p.click("模板库");
+
+    p.click("更多操作：甲");
+    p.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(p.has("更多操作：甲"), "Esc 只关菜单，不离开模板库");
+    p.click("更多操作：甲");
+    p.click("重命名…");
+    p.type_name("乙");
+    p.click("重命名");
+    assert!(p.app.app.my_templates.dialog_open(), "重名时不能确认");
+    p.type_name("丙");
+    p.click("重命名");
+    p.settle();
+    assert_eq!(names(&dir), ["丙", "乙"]);
+    assert_eq!(amount(&store::load(&dir, "丙.xlsx").unwrap()), Value::Number(1.0));
+    assert!(store::list(&dir).iter().all(|i| i.preview.is_some()), "改名后缩略图仍在");
+
+    p.click("更多操作：丙");
+    p.click("删除…");
+    p.click("取消");
+    assert_eq!(names(&dir), ["丙", "乙"]);
+    p.click("更多操作：丙");
+    p.click("删除…");
+    p.click("删除");
+    p.settle();
+    assert_eq!(names(&dir), ["乙"]);
+    assert_eq!(std::fs::read(dir.join("乙.xlsx")).unwrap(), kept);
+}
+
+#[test]
+fn home_shows_recent_templates_only_when_some_exist() {
+    let env = TestEnv::new("my-templates-home");
+    let dir = dir(&env);
+    let mut p = Probe::new();
+    p.go_home();
+    assert!(!p.has("全部模板"), "没有自己的模板时首页保持原样");
+    p.click("模板库");
+    assert!(p.has("添加文件…"));
+
+    for (n, name) in ["一", "二", "三", "四"].into_iter().enumerate() {
+        store::save_workbook(&dir, &book(n as f64), name, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    let mut p = Probe::new();
+    p.go_home();
+    for name in ["四", "三", "二"] {
+        assert!(p.has(name), "首页应有「{name}」");
+    }
+    assert!(!p.has("一"), "首页最多三个");
+    p.click("二");
+    p.settle();
+    assert!(!p.app.workspace.show_start);
+    assert_eq!(p.app.wb.save_file_stem(), "二");
+    assert_eq!(store::list(&dir)[0].name, "二", "刚用过的排最前");
+    p.go_home();
+    p.click("全部模板");
+    assert!(p.has("更多操作：一"));
+}
+
+#[test]
+fn finished_copy_waits_for_the_cell_being_edited() {
+    let env = TestEnv::new("my-templates-late");
+    let dir = dir(&env);
+    store::save_workbook(&dir, &book(1.0), "周报", false).unwrap();
+    let mut p = Probe::new();
+    p.app.wb = book(42.0);
+    p.open_page(1);
+    p.until("读取模板列表", |app| !app.app.my_templates.items().is_empty());
+    let uid = p.app.doc_uid;
+    p.click("周报");
+    p.app.begin_edit(Some("输入中".into()));
+    p.until("副本读好", |app| app.app.my_templates.opening.is_none());
+    let _ = p.step(vec![]);
+    assert!(p.app.doc_uid == uid && p.app.editing.is_some(), "不能打断正在输入的单元格");
+    assert!(p.app.app.my_templates.ready.is_some());
+    assert!(p.app.finish_pending_edit());
+    p.settle();
+    assert_ne!(p.app.doc_uid, uid);
+    assert_eq!(p.app.wb.save_file_stem(), "周报");
+}
+
+#[test]
+fn damaged_index_and_missing_file_do_not_block_templates() {
+    let env = TestEnv::new("my-templates-damaged");
+    let dir = dir(&env);
+    store::save_workbook(&dir, &book(1.0), "甲", false).unwrap();
+    store::save_workbook(&dir, &book(2.0), "乙", false).unwrap();
+    std::fs::write(dir.join("index.json"), b"{broken").unwrap();
+    assert_eq!(names(&dir), ["乙", "甲"]);
+    let mut p = Probe::new();
+    p.go_home();
+    p.click("模板库");
+    std::fs::remove_file(dir.join("甲.xlsx")).unwrap();
+    let uid = p.app.doc_uid;
+    p.click("甲");
+    p.settle();
+    assert_eq!(p.app.doc_uid, uid);
+    assert!(!p.app.app.my_templates.items().iter().any(|i| i.name == "甲"), "列表应随之更新");
+    p.click("模板库");
+    p.click("乙");
+    p.settle();
+    assert_eq!(amount(&p.app.wb), Value::Number(2.0));
+    assert!(store::list(&dir)[0].preview.is_some(), "使用后补上缩略图");
+}
