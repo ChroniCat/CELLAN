@@ -352,7 +352,7 @@ fn load_xlsx_cells(
 /// Office 加密文件是 CFB 容器，里面有一个叫 EncryptedPackage 的流。
 /// 直接通过 CFB 扇区目录表跳转定位（~1.5KB），避免打开大型 `.xls` 时全盘逐块扫描。
 fn is_password_encrypted(path: &Path) -> bool {
-    crate::crypto::needs_password(path)
+    crate::crypto::is_encrypted(path)
 }
 
 pub fn load(path: &Path) -> Result<Workbook> {
@@ -563,6 +563,9 @@ pub fn load_diag_with_control(
 ) -> Result<(Workbook, LoadDiag)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    if let Some(password) = crate::crypto::default_password_for(path)? {
+        return load_with_password_diag_with_control(path, password, ctrl);
     }
     // Single-open OOXML fast path: open + mmap `path` once, inspect ZIP signatures using the
     // same in-memory `ZipArchive`, and pass it straight into `load_rust_inner` with zero
@@ -838,9 +841,7 @@ fn load_document_contents(
         }
         if let Some(mut pf) = crate::office_compat::preflight_biff(path)? {
             if pf.is_password_encrypted {
-                anyhow::bail!(
-                    "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-                );
+                return Err(crate::crypto::OpenDenied::PasswordRequired.into());
             }
             let mut office_attempted = false;
             let mut office_error: Option<anyhow::Error> = None;
@@ -1164,9 +1165,7 @@ fn load_rust_inner_opts<'a>(
         package_stamp = s;
     } else {
         if is_password_encrypted(path) {
-            anyhow::bail!(
-                "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-            );
+            return Err(crate::crypto::OpenDenied::PasswordRequired.into());
         }
         // .xls：先让 calamine 读（它对真实 Excel 文件最稳），读不了再走内置 BIFF 读取器
         //（我们自己写出的容器就属于后一种）。
@@ -1423,6 +1422,7 @@ fn load_rust_inner_opts<'a>(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,
@@ -6947,7 +6947,7 @@ fn write_ooxml_with_cache(
                 wb.office_source.is_none()
                     && !wb.load_incomplete
                     && src.is_file()
-                    && crate::crypto::needs_password(src)
+                    && crate::crypto::is_encrypted(src)
             });
         if let Some(src) = encrypted_source {
             let credentials = wb
@@ -7239,6 +7239,7 @@ fn try_load_ooxml_from_memory(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,

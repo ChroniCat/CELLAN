@@ -4145,7 +4145,7 @@ impl SheetApp {
                 FileMenuAction::ExportCleanCopy => self.export_clean_copy_dialog(),
                 FileMenuAction::AuditLog => self.open_audit_panel(),
                 FileMenuAction::Encrypt => {
-                    self.dialogs.security.enc_dlg = Some((String::new(), String::new(), String::new()));
+                    self.dialogs.security.enc_dlg = Some(crate::doc_io::dialogs::EncryptDialog::set(self.doc_uid));
                 }
                 FileMenuAction::Protect => {
                     self.open_protect_sheet_dialog();
@@ -5808,7 +5808,7 @@ impl SheetApp {
                     && self.activate_tab_for_menu(uid)
                 {
                     self.dialogs.security.enc_dlg =
-                        Some((String::new(), String::new(), String::new()));
+                        Some(crate::doc_io::dialogs::EncryptDialog::set(self.doc_uid));
                 }
             }
             A::ProtectSheet => {

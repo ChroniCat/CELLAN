@@ -135,7 +135,7 @@ fn verified_key(info: &[u8], pw: &str) -> Result<Key> {
         let (key, verifier, mask) = xor::derive(pw)?;
         ensure!(
             word(info, 2)? == key && word(info, 4)? == verifier,
-            "打开密码不正确"
+            super::OpenDenied::WrongPassword
         );
         return Ok(Key::Xor(mask));
     }
@@ -195,7 +195,7 @@ fn verified_key(info: &[u8], pw: &str) -> Result<Key> {
     } else {
         HashAlg::Sha1.hash_slices(&[verifier])
     };
-    ensure!(check[16..] == hash, "打开密码不正确");
+    ensure!(check[16..] == hash, super::OpenDenied::WrongPassword);
     Ok(key)
 }
 

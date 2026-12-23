@@ -77,7 +77,8 @@ fn pair(app: &mut SheetApp) -> &mut pair::SheetPair {
 /// 系统的选择框关掉之后，与真实操作走同一条路。
 fn choose(app: &mut SheetApp, ctx: &egui::Context, path: &Path) {
     let source = app.other_file(FileRequest::Reload(path.to_owned())).unwrap();
-    pair(app).load(source);
+    let asker = app.data_tool_asker();
+    pair(app).load(source, asker);
     frames_until(app, ctx, |a| {
         let d = dialog(a);
         let busy = |p: &pair::SheetPair| p.loading();
@@ -219,7 +220,8 @@ fn another_file_reload_keeps_choices_and_failures_change_nothing() {
     assert!(!draw(&mut app, &ctx).iter().any(|t| t == "没有读取这个文件"));
     // 读取途中关掉弹窗，不留下任何改动。
     let source = app.other_file(FileRequest::Reload(path)).unwrap();
-    pair(&mut app).load(source);
+    let asker = app.data_tool_asker();
+    pair(&mut app).load(source, asker);
     app.dialogs.data.wps_data_dialog = None;
     assert_eq!(state(&app), before);
 }
@@ -329,7 +331,8 @@ fn perf_another_file_large() {
         };
         app.ribbon_action("ReconcileTables", &ctx);
         let source = app.other_file(FileRequest::Reload(path)).unwrap();
-        pair(&mut app).load(source);
+        let asker = app.data_tool_asker();
+        pair(&mut app).load(source, asker);
         let wait = |app: &mut SheetApp, done: &dyn Fn(&SheetApp) -> bool| {
             let (start, mut worst) = (Instant::now(), 0f64);
             while !done(app) {
@@ -357,4 +360,48 @@ fn perf_another_file_large() {
             ms(t)
         );
     }
+}
+
+#[test]
+fn protected_other_files_ask_in_place_for_reconcile_and_merge() {
+    let env = TestEnv::new("other-file-password");
+    let mut protected = statement();
+    protected.encryption =
+        Some(sheetcore::crypto::EncryptionSettings { password: "正确".into(), spin: 1000 });
+    let path = save(&env, "加密对账单.xlsx", &protected);
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let uid = app.doc_uid;
+
+    // 两表核对：取消就不读，说明原因；再选一次，答对后照常可用。
+    app.ribbon_action("ReconcileTables", &ctx);
+    for password in [None, Some("正确")] {
+        let source = app.other_file(FileRequest::Reload(path.clone())).unwrap();
+        let asker = app.data_tool_asker();
+        pair(&mut app).load(source, asker);
+        assert_eq!(app.dialogs.security.file_passwords.reply(uid, password), (path.clone(), false));
+        frames_until(&mut app, &ctx, |a| !dialog(a).reconcile.as_ref().unwrap().pair.loading());
+        let seen = draw(&mut app, &ctx);
+        let refused = seen.iter().any(|t| t.contains("没有输入打开密码"));
+        assert_eq!(refused, password.is_none(), "{seen:?}");
+    }
+    frames_until(&mut app, &ctx, ready);
+    assert_eq!(app.wb.sheets.len(), 1, "那个文件的表不能带进来");
+    app.dialogs.data.wps_data_dialog = None;
+
+    // 合并多表：同一个标签里答过的不再问，另一个文件单独问。
+    let mut second = Workbook::new_blank();
+    fill(&mut second.sheets[0], 0, &[&["单号", "客户"], &["9", "壬"]]);
+    second.encryption =
+        Some(sheetcore::crypto::EncryptionSettings { password: "另一个".into(), spin: 1000 });
+    let other = save(&env, "加密分表.xlsx", &second);
+    app.ribbon_action("MergeTables", &ctx);
+    app.dialogs.data.wps_data_dialog.as_mut().unwrap().files = vec![path, other.clone()];
+    click(&mut app, &ctx, "执行");
+    assert_eq!(app.dialogs.security.file_passwords.reply(uid, Some("另一个")), (other, false));
+    frames_until(&mut app, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
+    let merged = app.wb.sheets.last().unwrap();
+    let has = |text: &str| merged.iter().any(|(_, c)| c.value.display() == text);
+    assert!(has("戊") && has("壬"), "两个加密文件的数据都要在");
+    assert!(app.wb.encryption.is_none());
 }

@@ -1442,14 +1442,16 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) a11y_list: Vec<sheetcore::a11y::Issue>,
 }
 
-/// 8i. 保护、加密口令与数字签名对话框状态（6 字段）。
+/// 8i. 保护、加密口令与数字签名对话框状态（7 字段）。
 pub(crate) struct SecurityDialogsState {
     pub(crate) protect_dlg: Option<ProtectDlg>,
     pub(crate) pw_prompt: Option<(PathBuf, String, String)>,
     pub(crate) modify_password_prompt: Option<(u64, String, bool)>,
     pub(crate) resign_dialog: Option<document_sign_ui::ResignDialog>,
     pub(crate) native_edit_dialog: Option<native_edit_ui::PrivatePartEdit>,
-    pub(crate) enc_dlg: Option<(String, String, String)>,
+    pub(crate) enc_dlg: Option<crate::doc_io::dialogs::EncryptDialog>,
+    /// 后台读取别的文件时要打开密码
+    pub(crate) file_passwords: crate::file_password::FilePasswords,
 }
 
 /// 8j. 协作面板、图表/对象、宏与应用关于/账户/选项弹窗状态（18 字段）。

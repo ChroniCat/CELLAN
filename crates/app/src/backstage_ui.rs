@@ -449,7 +449,10 @@ pub(crate) fn show_backstage(
                                             close = true;
                                         }
                                         if bs.has_encryption {
-                                            if ui_kit::secondary_button(ui, pick("取消打开密码", "Remove Password")).clicked() {
+                                            if ui_kit::secondary_button(ui, pick("修改密码…", "Change Password…")).clicked() {
+                                                actions.push(BackstageAction::OpenEncryptDialog);
+                                            }
+                                            if ui_kit::secondary_button(ui, pick("取消打开密码…", "Remove Password…")).clicked() {
                                                 actions.push(BackstageAction::ClearOpenPassword);
                                             }
                                             ui.label(

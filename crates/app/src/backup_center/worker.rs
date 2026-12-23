@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use sheetcore::Workbook;
 use sheetcore::backup::timeline;
+use sheetcore::crypto::OpenDenied;
 use sheetcore::backup::vault::{
     BackupTrigger, CaptureFileRequest, CaptureOutcome, CaptureWorkbookRequest, DocCatalogEntry,
     DocKey, LocalPackageSource, RetentionPolicy, RetentionReport, SnapshotMeta, SnapshotPreview,
@@ -1234,7 +1235,7 @@ fn load_doc_snaps_with_legacy(
     (items, legacy_out)
 }
 
-fn load_verified_detached(
+pub(crate) fn load_verified_detached(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Box<Workbook>, LoadSnapError> {
@@ -1243,7 +1244,12 @@ fn load_verified_detached(
             return Err(LoadSnapError::NeedsPassword);
         };
         sheetcore::xlsx::load_with_password_diag(path, pw)
-            .map_err(|e| LoadSnapError::WrongPassword(format!("打开密码不正确：{e:#}")))?
+            .map_err(|e| match OpenDenied::of(&e) {
+                Some(OpenDenied::WrongPassword) => {
+                    LoadSnapError::WrongPassword("打开密码不正确，请重新输入".into())
+                }
+                _ => LoadSnapError::Other(format!("读取快照失败：{e:#}")),
+            })?
     } else {
         sheetcore::xlsx::load_diag(path)
             .map_err(|e| LoadSnapError::Other(format!("读取快照失败：{e:#}")))?
@@ -1348,6 +1354,7 @@ fn preview_legacy_version(
             };
             match sheetcore::xlsx::load_with_password(path, pw) {
                 Ok(b) => b,
+                Err(e) if OpenDenied::of(&e) != Some(OpenDenied::WrongPassword) => return Err(e),
                 Err(_) => {
                     return Ok(PreviewGridData {
                         doc_id: doc_id.to_owned(),

@@ -6,6 +6,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod files;
+mod file_password;
 mod csv_import;
 mod bg_gate;
 mod sheet_edit_target;
@@ -196,6 +197,8 @@ mod audit_fix_tests;
 mod audit_history_tests;
 #[cfg(test)]
 mod hang_guard_tests;
+#[cfg(test)]
+mod password_files_tests;
 #[cfg(test)]
 mod arch_guard_tests;
 #[cfg(test)]
@@ -3194,6 +3197,7 @@ impl SheetApp {
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,
+                    file_passwords: Default::default(),
                 },
                 collab_chart_app: CollabChartAppDialogsState {
                     members_open: false,
@@ -5253,7 +5257,7 @@ impl SheetApp {
 
 
     fn protected_workbook(&self) -> bool {
-        self.wb.encryption.is_some() || self.wb.source_encryption.is_some()
+        self.wb.password_protected()
     }
 
     fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook) {
@@ -5272,6 +5276,16 @@ impl SheetApp {
         } else {
             "已设置打开密码，保存后生效"
         }.into();
+    }
+
+    fn clear_workbook_open_password(&mut self) {
+        let password =
+            self.wb.encryption.as_ref().map(|e| e.password.clone()).unwrap_or_default();
+        let was_guest = self.is_collab_guest();
+        let kind = sheetcore::sync::SheetMetaKind::ClearOpenPassword { password };
+        if self.commit_peer_eq_meta(0, "取消打开密码", kind).unwrap_or(false) && !was_guest {
+            self.status = "已取消打开密码，保存后生效".into();
+        }
     }
 
     fn reload_revisions(&mut self) {
@@ -12819,6 +12833,14 @@ impl SheetApp {
             return Err("至少填一行引用位置，例如 一月!A1:B10".into());
         }
 
+        // 没有界面时问不了密码，带密码的文件直接报错。
+        let asker = ctx.map(|ctx| {
+            self.dialogs.security.file_passwords.asker(
+                self.doc_uid,
+                file_password::Reader::Consolidate,
+                Some(ctx.clone()),
+            )
+        });
         let execute_targets = move |targets: &[ConsTarget],
                                local_sheets: &std::collections::HashMap<String, sheetcore::Sheet>,
                                base_dir: Option<&std::path::Path>,
@@ -12846,9 +12868,11 @@ impl SheetApp {
                             raw_file.clone()
                         };
                         if !ext_books.contains_key(&resolved) {
-                            let loaded = sheetcore::xlsx::load(&resolved).map_err(|e| {
-                                format!("无法读取外部工作簿「{}」：{e}", resolved.display())
-                            })?;
+                            let ask = |path: &std::path::Path, wrong| asker.as_ref()?.ask(path, wrong);
+                            let (loaded, _) = sheetcore::other_book::load_workbook(&resolved, &ask)
+                                .map_err(|e| {
+                                    format!("无法读取外部工作簿「{}」：{e}", resolved.display())
+                                })?;
                             ext_books.insert(resolved.clone(), loaded);
                         }
                         resolved_paths.push(Some(resolved));
@@ -13072,7 +13096,7 @@ impl SheetApp {
             cell_count: self.wb.sheet(self.sheet_idx).len(),
             link_count: self.wb.links.len(),
             file_size_txt,
-            has_encryption: self.wb.encryption.is_some(),
+            has_encryption: self.wb.has_open_password(),
             recent_entries,
             share,
             my_templates,
@@ -13121,28 +13145,12 @@ impl SheetApp {
                     self.register_file_association(true);
                 }
                 backstage_ui::BackstageAction::ClearOpenPassword => {
-                    let password = self
-                        .wb
-                        .encryption
-                        .as_ref()
-                        .map(|e| e.password.clone())
-                        .unwrap_or_default();
-                    let was_guest = self.is_collab_guest();
-                    if self
-                        .commit_peer_eq_meta(
-                            0,
-                            "取消打开密码",
-                            sheetcore::sync::SheetMetaKind::ClearOpenPassword { password },
-                        )
-                        .unwrap_or(false)
-                        && !was_guest
-                    {
-                        self.status = "已取消打开密码，保存后生效".into();
-                    }
+                    self.dialogs.security.enc_dlg =
+                        Some(doc_io::dialogs::EncryptDialog::remove(self.doc_uid));
                 }
                 backstage_ui::BackstageAction::OpenEncryptDialog => {
                     self.dialogs.security.enc_dlg =
-                        Some((String::new(), String::new(), String::new()));
+                        Some(doc_io::dialogs::EncryptDialog::set(self.doc_uid));
                 }
                 backstage_ui::BackstageAction::CreateFromTemplate(ti) => {
                     self.create_from_template(ti);
@@ -14417,6 +14425,26 @@ impl SheetApp {
         small_dialogs::workspace_info::draw_compare_pane(self, ui, ctx);
     }
 
+    /// 导入、合并、对比时读到带密码的文件，问用户要密码。
+    fn file_password_ui(&mut self, ctx: &egui::Context) {
+        use file_password::Reader;
+        let passwords = &self.dialogs.security.file_passwords;
+        passwords.prune(
+            self.doc_uid,
+            |reader| match reader {
+                Reader::Import => self.tasks.import_wb_rx.is_some(),
+                Reader::Compare => self.doc.compare.loading.is_some(),
+                Reader::Consolidate => {
+                    self.doc.calc.bg_consolidate_rx.is_some()
+                        || self.dialogs.data.cs_dlg.as_ref().is_some_and(|d| d.ext_load.is_some())
+                }
+                Reader::DataTool => self.dialogs.data.wps_data_dialog.is_some(),
+            },
+            |uid| doc_io::tabs::find_tab_by_uid(self, uid).is_some(),
+        );
+        passwords.show(ctx, self.doc_uid);
+    }
+
     /// 独立窗口里的比较视图
     fn show_compare_window(&mut self, ctx: &egui::Context) {
         small_dialogs::workspace_info::show_compare_window(self, ctx);
@@ -14427,6 +14455,11 @@ impl SheetApp {
         small_dialogs::workspace_info::open_compare(
             &mut self.doc.compare,
             &mut self.status,
+            self.dialogs.security.file_passwords.asker(
+                self.doc_uid,
+                file_password::Reader::Compare,
+                self.caches.ui_ctx.clone(),
+            ),
             self.caches.ui_ctx.clone(),
         );
     }
@@ -16490,6 +16523,7 @@ impl SheetApp {
             || self.dialogs.security.pw_prompt.is_some()
             || self.dialogs.security.modify_password_prompt.is_some()
             || self.dialogs.security.enc_dlg.is_some()
+            || self.dialogs.security.file_passwords.asking(self.doc_uid)
             || self.dialogs.cell_sheet.rich_dlg.is_some()
             || self.dialogs.security.resign_dialog.is_some()
             || self.dialogs.security.native_edit_dialog.is_some()
@@ -16618,7 +16652,8 @@ impl SheetApp {
             | ((self.dialogs.data.ff_dlg.is_some() as u64) << 33)
             | ((self.dialogs.data.cs_dlg.is_some() as u64) << 34)
             | ((self.dialogs.security.protect_dlg.is_some() as u64) << 35)
-            | ((self.dialogs.security.pw_prompt.is_some() as u64) << 36)
+            | (((self.dialogs.security.pw_prompt.is_some()
+                || self.dialogs.security.file_passwords.asking(self.doc_uid)) as u64) << 36)
             | ((self.dialogs.security.modify_password_prompt.is_some() as u64) << 37)
             | ((self.dialogs.security.enc_dlg.is_some() as u64) << 38)
             | ((self.dialogs.cell_sheet.rich_dlg.is_some() as u64) << 39)
@@ -16883,6 +16918,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
             || self.dialogs.security.pw_prompt.is_some()
         {
             self.password_prompt_ui(ctx);
+        } else if self.dialogs.security.file_passwords.asking(self.doc_uid) {
+            self.file_password_ui(ctx);
         } else if self.dialogs.security.resign_dialog.is_some() {
             self.draw_resign_dialog(ctx);
         } else if self.workspace.tab_close_confirm.is_some() {
@@ -17067,6 +17104,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.csv_job_ui(ctx);
         self.password_prompt_ui(ctx);
         self.encrypt_dialog_ui(ctx);
+        self.file_password_ui(ctx);
         self.size_dialog(ctx);
         self.options_dialog(ctx);
         self.shift_cells_dialog(ctx);
@@ -19615,13 +19653,16 @@ impl doc_io::DocIoHost for SheetApp {
     ) -> (
         &mut Option<(u64, String, bool)>,
         &mut Option<(PathBuf, String, String)>,
-        &mut Option<(String, String, String)>,
+        &mut Option<doc_io::dialogs::EncryptDialog>,
     ) {
         (
             &mut self.dialogs.security.modify_password_prompt,
             &mut self.dialogs.security.pw_prompt,
             &mut self.dialogs.security.enc_dlg,
         )
+    }
+    fn file_password_asker(&self, reader: file_password::Reader) -> file_password::Asker {
+        self.dialogs.security.file_passwords.asker(self.doc_uid, reader, self.caches.ui_ctx.clone())
     }
     fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg> { self.dialogs.data.csv_export_dlg.take() }
     fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg) { self.dialogs.data.csv_export_dlg = Some(dlg); }
@@ -19786,6 +19827,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }
+    fn clear_workbook_open_password(&mut self) { SheetApp::clear_workbook_open_password(self); }
 
     fn finish_pending_edit(&mut self) -> bool { SheetApp::finish_pending_edit(self) }
     fn cancel_edit(&mut self) { SheetApp::cancel_edit(self); }

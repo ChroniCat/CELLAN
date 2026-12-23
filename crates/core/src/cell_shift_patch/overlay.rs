@@ -2859,7 +2859,7 @@ impl CellShiftOverlay {
                 .as_ref()
                 .filter(|f| f.is_valid())
                 .cloned(),
-            has_open_password: Some(wb.encryption.is_some()),
+            has_open_password: Some(wb.has_open_password() || wb.host_has_open_password),
             has_document_signature: Some(wb.document_signature_source.is_some()),
             external_links,
             external_links_omitted,
@@ -3771,9 +3771,12 @@ impl CellShiftOverlay {
                 changed = true;
             }
         }
-        if self.has_open_password == Some(false) && wb.encryption.is_some() {
+        if self.has_open_password == Some(false) && wb.has_open_password() {
             wb.encryption = None;
             changed = true;
+        }
+        if let Some(protected) = self.has_open_password {
+            wb.host_has_open_password = protected && !wb.has_open_password();
         }
         if self.has_gen6_metadata {
             if !self.external_links_omitted {

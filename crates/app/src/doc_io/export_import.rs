@@ -174,6 +174,12 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
     else {
         return;
     };
+    start_import_workbook(host, path);
+}
+
+/// 在后台读取选好的文件。有打开密码时当场问用户。
+pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::PathBuf) {
+    let asker = host.file_password_asker(crate::file_password::Reader::Import);
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let (c, _) = host.io_mut();
@@ -182,12 +188,9 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
     }
     crate::bg_gate::spawn_named("cellan-doc-io-export-import", move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            if sheetcore::crypto::needs_password(&path) {
-                return Err(
-                    "导入失败：源文件已加密，请先单独打开并解除打开密码后再导入".to_string(),
-                );
-            }
-            sheetcore::xlsx::load(&path).map_err(|e| format!("打开失败：{e:#}"))
+            sheetcore::other_book::load_workbook(&path, &|path, wrong| asker.ask(path, wrong))
+                .map(|(book, _)| book)
+                .map_err(|e| format!("导入失败：{e:#}"))
         }))
         .unwrap_or_else(|_| Err("导入工作簿时后台解析线程异常退出".to_string()));
         let _ = tx.send(res);

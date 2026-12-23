@@ -1082,7 +1082,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     )?;
     // WPS keeps the native workbook's open password on this verification copy
     // even when SaveAs explicitly requests an empty password.
-    if crate::crypto::needs_password(&echo) {
+    if crate::crypto::is_encrypted(&echo) {
         let plain = crate::crypto::decrypt(&echo, password).context("解密原生复开验证副本失败")?;
         std::fs::write(&echo, plain)?;
     }
