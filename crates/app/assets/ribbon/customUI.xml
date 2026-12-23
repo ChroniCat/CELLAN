@@ -23,11 +23,22 @@
           <button id="OpenBackupCenter" label="备份中心" size="large" imageMso="Revision" screentip="打开本地备份中心：查看历史快照、异常恢复与备份策略" onAction="OpenBackupCenter"/>
           <button id="BackupNow" label="立即备份" size="large" imageMso="Save" screentip="立即为当前工作簿创建一条本地增量快照" onAction="BackupNow"/>
         </group>
+        <group id="GroupOptimize" label="优化">
+          <button id="WorkbookSlimmer" label="工作簿瘦身" size="large" imageMso="ClearFmt" screentip="检测并清理幽灵空行残留样式、冗余定义名称与样式，批量压缩工作簿图片体积" onAction="WorkbookSlimmer"/>
+        </group>
         <group id="GroupPrint" label="打印">
           <button id="FilePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
+          <button id="FileBatchConvert" label="批量格式转换" size="large" imageMso="FolderPlus" screentip="批量将多个 .xls/.xlsb/.csv/.xlsx 文件或整文件夹转换为 .xlsx / .pdf / .csv" onAction="BatchConvert"/>
           <box boxStyle="vertical">
             <button id="ExportPdf" label="导出 PDF" imageMso="PdfExport" screentip="把当前表导出成 PDF" onAction="ExportPdf" sizeString="90"/>
             <button id="ExportCsv" label="导出 CSV" imageMso="ImportCsv" screentip="导出当前表为 CSV/TSV（支持 UTF-8 BOM / GB18030 / 自定义分隔符）" onAction="ExportCsv" sizeString="90"/>
+            <menu id="ExportImageMenu" label="导出图片" imageMso="PastePic" screentip="导出整表/选区高清长图或按打印分页批量导出 PNG/JPG" sizeString="90">
+              <button id="FileExportSheetLongImage" label="导出整表高清长图…" imageMso="PastePic" screentip="将当前工作表使用区域无缝导出为高清长图 PNG/JPG" onAction="ExportSheetLongImage"/>
+              <button id="FileExportSelectionImage" label="导出选区高清图…" imageMso="PastePic" screentip="将当前所选区域导出为高清图片 PNG/JPG" onAction="ExportSelectionImage"/>
+              <button id="FileCopySelectionAsImage" label="复制选区高清图" imageMso="Copy" screentip="将当前选区高清渲染并直接复制到系统剪贴板" onAction="CopySelectionAsImage"/>
+              <menuSeparator id="FileExportImgSep1"/>
+              <button id="FileExportAllPagesImages" label="全部页批量导出 PNG/JPG…" imageMso="FolderPlus" screentip="按打印分页将当前表或整本工作簿批量导出为 PNG/JPG 图片" onAction="ExportAllPagesImages"/>
+            </menu>
           </box>
         </group>
         <group id="GroupUndo" label="编辑">
@@ -145,6 +156,7 @@
                   <menu id="BorderColorMenu" label="线条颜色" imageMso="FontColor"/>
                   <menu id="BorderLineMenu" label="线型" imageMso="Borders"/>
                   <menuSeparator id="BordersSep4"/>
+                  <button id="DiagonalHeader" label="斜线表头…" imageMso="Borders" screentip="向导式创建单斜线（两项）或双斜线（三项）表头，实时预览并原生保存" onAction="DiagonalHeader"/>
                   <button id="MoreBorders" label="其他边框…" imageMso="FormatCells" onAction="MoreBorders"/>
                 </menu>
               </splitButton>
@@ -550,8 +562,25 @@
 
       <!-- ======================================================== 插入 -->
       <tab id="TabInsert" label="插入" keytip="N">
-        <group id="GroupHeaderFooter" label="文本">
-          <button id="InsertTextBox" label="文本框" size="large" imageMso="TextBox" screentip="在工作表中插入文本框" onAction="InsertTextBox" keytip="X"/>
+        <group id="GroupTables" label="表格与透视">
+          <button id="InsertTable" label="表格" size="large" imageMso="Table" screentip="把选区转成表格对象" onAction="InsertTable" keytip="T"/>
+          <button id="InsertPivotTable" label="数据透视表" size="large" imageMso="Pivot" screentip="在当前工作表创建数据透视表（无需先框选，自动识别数据区域）" onAction="InsertPivot" keytip="V"/>
+          <box boxStyle="vertical">
+            <button id="RefreshPivot" label="刷新透视表" imageMso="PivotRefresh" screentip="用当前数据重算" onAction="RefreshPivot" sizeString="110"/>
+            <button id="PivotOptions" label="透视表选项" imageMso="PivotOptions" screentip="分组 / 排除值" onAction="PivotOptions" sizeString="110"/>
+          </box>
+          <button id="InsertSlicer" label="切片器" size="large" imageMso="Filter" screentip="插入切片器以筛选数据透视表" onAction="InsertSlicer"/>
+        </group>
+        <group id="GroupIllustrations" label="插图">
+          <button id="InsertPicture" label="图片" size="large" imageMso="Image" onAction="InsertPicture" keytip="P"/>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <button id="InsertPictureInCell" label="嵌入单元格" imageMso="Image" screentip="把本地图片嵌入当前单元格内部" onAction="InsertCellImage" sizeString="96"/>
+            <menu id="CellImageBatchMenu" label="图片批处理" imageMso="Image" screentip="按列匹配批量插图、浮动与嵌入图片互转、按列命名批量导出表内图片" sizeString="96">
+              <button id="BatchInsertCellImages" label="按列批量匹配插图…" imageMso="Image" screentip="根据指定列的文件名或编号，从本地文件夹自动匹配并批量插入单元格图片" onAction="BatchInsertCellImages"/>
+              <button id="ConvertSheetImages" label="浮动/嵌入图片互转…" imageMso="PastePic" screentip="一键将工作表中的浮动图片与单元格内嵌图片相互转换" onAction="ConvertSheetImages"/>
+              <button id="ExportSheetImages" label="批量导出表内图片…" imageMso="FolderPlus" screentip="一键导出单元格内嵌或浮动图片，并按指定列内容自动命名" onAction="ExportSheetImages"/>
+            </menu>
+          </box>
           <menu id="InsertShapesMenu" label="形状" size="large" imageMso="TextBox" screentip="插入线条、矩形、箭头、流程图与标注等形状" keytip="SH">
             <button id="ShapeRect" label="矩形" onAction="InsertShape:Rect"/>
             <button id="ShapeRoundRect" label="圆角矩形" onAction="InsertShape:RoundedRect"/>
@@ -561,15 +590,6 @@
             <button id="ShapeDiamond" label="菱形" onAction="InsertShape:Diamond"/>
             <button id="ShapeCallout" label="标注框" onAction="InsertShape:Callout"/>
           </menu>
-          <box boxStyle="vertical">
-            <button id="DrawTextBox" label="绘制横排文本框" imageMso="TextBoxDraw" screentip="在工作表上绘制横排文本框" onAction="DrawTextBox" sizeString="124"/>
-            <button id="EditTextBox" label="编辑文本框" imageMso="FontColor" screentip="设置所选对象的文字与填充样式" onAction="EditTextBox" sizeString="124"/>
-            <button id="DeleteTextBox" label="删除文本框" imageMso="Close" onAction="DeleteTextBox" sizeString="124"/>
-          </box>
-          <button id="HeaderFooter" label="页眉和页脚" size="large" imageMso="HeaderFooter" onAction="HeaderFooter"/>
-        </group>
-        <group id="GroupHyperlink" label="链接">
-          <button id="Hyperlink" label="超链接" size="large" imageMso="Link" onAction="Hyperlink"/>
         </group>
         <group id="GroupCharts" label="图表">
           <splitButton id="ChartSplit" size="large" sizeString="48" imageMso="Chart" label="图表">
@@ -608,20 +628,24 @@
             <button id="ChartManagerBtn" label="图表管理" imageMso="ChartList" onAction="ChartManager" sizeString="92"/>
           </box>
         </group>
-        <group id="GroupIllustrations" label="插图">
-          <button id="InsertPicture" label="图片" size="large" imageMso="Image" onAction="InsertPicture" keytip="P"/>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="InsertPictureInCell" label="嵌入单元格" imageMso="Image" screentip="把本地图片嵌入当前单元格内部" onAction="InsertCellImage" sizeString="96"/>
-          </box>
+        <group id="GroupSparklines" label="迷你图">
+          <button id="SparkLine" label="折线" size="large" imageMso="SparkLine" screentip="在单元格内插入折线迷你图" onAction="SparkLine" keytip="SL"/>
+          <button id="SparkColumn" label="柱形" size="large" imageMso="SparkColumn" screentip="在单元格内插入柱形迷你图" onAction="SparkColumn" keytip="SO"/>
+          <button id="SparkWinLoss" label="盈亏" size="large" imageMso="SparkLoss" screentip="在单元格内插入盈亏迷你图" onAction="SparkWinLoss" keytip="SW"/>
         </group>
-        <group id="GroupTables" label="表格">
-          <button id="InsertTable" label="表格" size="large" imageMso="Table" screentip="把选区转成表格对象" onAction="InsertTable" keytip="T"/>
-          <button id="InsertPivotTable" label="数据透视表" size="large" imageMso="Pivot" screentip="在当前工作表创建数据透视表（无需先框选，自动识别数据区域）" onAction="InsertPivot" keytip="V"/>
-        </group>
-        <group id="GroupInsertComment" label="批注">
+        <group id="GroupHyperlink" label="链接与批注">
+          <button id="Hyperlink" label="超链接" size="large" imageMso="Link" onAction="Hyperlink"/>
+          <button id="InsertWorkbookLinks" label="外部链接" size="large" imageMso="WorkbookLinks" screentip="跨工作簿引用：查看、更新缓存" onAction="WorkbookLinks" keytip="ZL"/>
           <button id="InsertComment" label="批注" size="large" imageMso="Comment" onAction="InsertComment" keytip="Z1"/>
         </group>
-        <group id="GroupSymbols" label="符号">
+        <group id="GroupHeaderFooter" label="文本与符号">
+          <button id="InsertTextBox" label="文本框" size="large" imageMso="TextBox" screentip="在工作表中插入文本框" onAction="InsertTextBox" keytip="X"/>
+          <box boxStyle="vertical">
+            <button id="DrawTextBox" label="绘制横排文本框" imageMso="TextBoxDraw" screentip="在工作表上绘制横排文本框" onAction="DrawTextBox" sizeString="124"/>
+            <button id="EditTextBox" label="编辑文本框" imageMso="FontColor" screentip="设置所选对象的文字与填充样式" onAction="EditTextBox" sizeString="124"/>
+            <button id="DeleteTextBox" label="删除文本框" imageMso="Close" onAction="DeleteTextBox" sizeString="124"/>
+          </box>
+          <button id="HeaderFooter" label="页眉和页脚" size="large" imageMso="HeaderFooter" onAction="HeaderFooter"/>
           <splitButton id="SymbolSplit" size="large" sizeString="46" imageMso="Symbol" label="符号" keytip="ZS">
             <button id="InsertSymbol" label="符号" imageMso="Symbol" screentip="插入特殊符号（点箭头可快速插入常用符号）" onAction="InsertSymbol" keytip="ZS"/>
             <menu id="SymbolMenu">
@@ -644,23 +668,6 @@
               <button id="SymMoreItem" label="更多符号…" imageMso="Symbol" onAction="InsertSymbol"/>
             </menu>
           </splitButton>
-        </group>
-        <group id="GroupPivot" label="透视表">
-          <box boxStyle="vertical">
-            <button id="RefreshPivot" label="刷新透视表" imageMso="PivotRefresh" screentip="用当前数据重算" onAction="RefreshPivot" sizeString="110"/>
-            <button id="PivotOptions" label="透视表选项" imageMso="PivotOptions" screentip="分组 / 排除值" onAction="PivotOptions" sizeString="110"/>
-          </box>
-        </group>
-        <group id="GroupLinks" label="外部链接">
-          <button id="InsertWorkbookLinks" label="外部链接" size="large" imageMso="WorkbookLinks" screentip="跨工作簿引用：查看、更新缓存" onAction="WorkbookLinks" keytip="ZL"/>
-        </group>
-        <group id="GroupFilters" label="筛选器">
-          <button id="InsertSlicer" label="切片器" size="large" imageMso="Filter" screentip="插入切片器以筛选数据透视表" onAction="InsertSlicer"/>
-        </group>
-        <group id="GroupSparklines" label="迷你图">
-          <button id="SparkLine" label="折线" size="large" imageMso="SparkLine" screentip="在单元格内插入折线迷你图" onAction="SparkLine" keytip="SL"/>
-          <button id="SparkColumn" label="柱形" size="large" imageMso="SparkColumn" screentip="在单元格内插入柱形迷你图" onAction="SparkColumn" keytip="SO"/>
-          <button id="SparkWinLoss" label="盈亏" size="large" imageMso="SparkLoss" screentip="在单元格内插入盈亏迷你图" onAction="SparkWinLoss" keytip="SW"/>
         </group>
       </tab>
 
@@ -736,6 +743,13 @@
         <group id="GroupPrintPage" label="打印">
           <button id="PagePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <button id="PageExportWorkbookPdf" label="整簿 PDF" size="large" imageMso="PdfExport" screentip="导出整本工作簿（含各表侧边栏书签目录）为 PDF" onAction="ExportWorkbookPdf"/>
+          <menu id="PageExportImageMenu" label="导出图片" size="large" imageMso="PastePic" screentip="导出整表/选区高清长图或按打印分页批量导出 PNG/JPG">
+            <button id="PageExportSheetLongImage" label="导出整表高清长图…" imageMso="PastePic" screentip="将当前工作表使用区域无缝导出为高清长图 PNG/JPG" onAction="ExportSheetLongImage"/>
+            <button id="PageExportSelectionImage" label="导出选区高清图…" imageMso="PastePic" screentip="将当前所选区域导出为高清图片 PNG/JPG" onAction="ExportSelectionImage"/>
+            <button id="PageCopySelectionAsImage" label="复制选区高清图" imageMso="Copy" screentip="将当前选区高清渲染并直接复制到系统剪贴板" onAction="CopySelectionAsImage"/>
+            <menuSeparator id="PageExportImgSep1"/>
+            <button id="PageExportAllPagesImages" label="全部页批量导出 PNG/JPG…" imageMso="FolderPlus" screentip="按打印分页将当前表或整本工作簿批量导出为 PNG/JPG 图片" onAction="ExportAllPagesImages"/>
+          </menu>
         </group>
       </tab>
 
@@ -866,7 +880,15 @@
         <group id="GroupGetData" label="获取数据">
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <button id="ImportCsv" label="导入 CSV/TSV" imageMso="ImportCsv" onAction="ImportCsv" sizeString="108"/>
-            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="从其他工作簿导入工作表" onAction="ImportWorkbook" sizeString="108"/>
+            <splitButton id="ImportWorkbookSplit" sizeString="108" arrowWidth="16">
+              <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="从其他工作簿导入工作表；点击箭头可导入 PDF 表格或 AI 图片转表格" onAction="ImportWorkbook" sizeString="92"/>
+              <menu id="ImportExternalMenu">
+                <button id="ImportWorkbookMenuItem" label="导入工作簿…" imageMso="ImportBook" screentip="从其他工作簿导入工作表" onAction="ImportWorkbook"/>
+                <menuSeparator id="ImportExtSep1"/>
+                <button id="PdfImport" label="导入 PDF 表格…" imageMso="PdfExport" screentip="纯本地解析 PDF 矢量表格（含框线与无线财务表），扫描页可一键转交多模态 AI 识别" onAction="PdfImport"/>
+                <button id="ImageToTable" label="图片转表格 (AI)…" imageMso="Image" screentip="粘贴截图或选择图片，调用多模态 AI 识别为可编辑电子表格" onAction="ImageToTable"/>
+              </menu>
+            </splitButton>
             <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
@@ -901,6 +923,7 @@
               <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="94"/>
               <menu id="DataValidationMenu">
                 <button id="DvMenuOpen" label="数据验证…" imageMso="Validation" onAction="DataValidation"/>
+                <button id="DvMenuCascadeWizard" label="多级联动下拉向导…" imageMso="Validation" screentip="可视化配置二级/三级联动下拉列表，自动生成数据源、定义名称与 INDIRECT 规则" onAction="CascadeDropdownWizard"/>
                 <button id="DvMenuCircle" label="圈释无效数据" imageMso="ValidationCircleInvalid" onAction="DvCircleInvalid"/>
                 <button id="DvMenuClearCircle" label="清除无效数据圈释" onAction="DvClearCircles"/>
                 <menuSeparator id="DvMenuSep1"/>
@@ -916,45 +939,56 @@
           </box>
         </group>
         <group id="GroupWpsData" label="批处理工具">
-          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、核对、工作表批量管理、文本与数值批处理及单元格图片">
-            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
-            <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
-            <button id="LookupFill" label="查找录入…" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
-            <button id="ReconcileTables" label="两表核对…" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
-            <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
-            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
-            <menuSeparator id="WpsDataSepTrim"/>
-            <button id="TextBatch" label="批量处理文本…" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
-            <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
-            <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
-            <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
-            <menuSeparator id="WpsDataSepSelectionNumbers"/>
-            <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
-            <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
-            <button id="SelectionNumberFormat" label="设置小数位和千分位…" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
-            <menuSeparator id="WpsDataSepImage"/>
-            <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
-            <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
+          <menu id="WpsDataMenu" label="多表与重组" imageMso="Table" size="large" screentip="合并多表、按列拆分、查找录入、两表核对、二维/一维表互转与生成工资条">
+            <button id="MergeTables" label="合并多表…" imageMso="Consolidate" screentip="按表头名称、列位置、分类汇总或合并为多工作表，支持本簿、多文件与整文件夹合并" onAction="MergeTables"/>
+            <button id="SplitTable" label="按列拆分…" imageMso="SplitColumns" onAction="SplitTable"/>
+            <button id="LookupFill" label="查找录入…" imageMso="SheetRef" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
+            <button id="ReconcileTables" label="两表核对…" imageMso="Compare" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
+            <menuSeparator id="WpsDataSepRestructure"/>
+            <button id="TableReshape" label="二维/一维表互转…" imageMso="Table" screentip="将交叉矩阵二维表逆透视为明细一维表，或将一维流水表按行列聚合展开为二维交叉表" onAction="TableReshape"/>
+            <button id="Payslip" label="生成工资条…" imageMso="PrintArea" screentip="为每条记录重复表头、添加分隔行/裁剪线与分页符，支持生成新表或按人拆分导出独立文件" onAction="Payslip"/>
+            <button id="BatchConvert" label="批量格式转换…" imageMso="FolderPlus" screentip="批量将多个 .xls/.xlsb/.csv/.xlsx 文件或整文件夹转换为 .xlsx / .pdf / .csv" onAction="BatchConvert"/>
           </menu>
-          <menu id="WpsFinanceMenu" label="转换与脱敏" imageMso="Currency" size="large" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
-            <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
-            <menuSeparator id="WpsFinanceSepId"/>
-            <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
-            <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
-            <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
-            <menuSeparator id="WpsFinanceSepMask"/>
-            <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
-            <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
-          </menu>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <menu id="WpsSheetMenu" label="工作表管理" imageMso="Sheet" sizeString="96" screentip="批量管理工作表、生成超链接目录及嵌入/加载单元格图片">
+              <button id="ManageWorksheets" label="批量管理工作表…" imageMso="Sheet" screentip="批量重命名、复制、删除、隐藏/取消隐藏、设标签颜色、排序、按表拆分文件及生成目录" onAction="ManageWorksheets"/>
+              <button id="SheetDirectory" label="生成超链接目录" imageMso="Link" onAction="SheetDirectory"/>
+              <menuSeparator id="WpsSheetSepImage"/>
+              <button id="InsertCellImage" label="嵌入本地图片到单元格…" imageMso="Image" onAction="InsertCellImage"/>
+              <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" imageMso="Refresh" onAction="LoadImageLinks"/>
+            </menu>
+            <menu id="WpsCleanMenu" label="清洗与整理" imageMso="Eraser" sizeString="96" screentip="行列与空值处理、批量文本与空格整理、数值乘除及小数位格式">
+              <button id="RowColClean" label="行列与空值处理…" imageMso="Grid" screentip="批量向下/向上/左右/固定值填充空白格、按间隔或分组批量插空行、按条件或筛选隐藏批量删行" onAction="RowColClean"/>
+              <button id="DataTranslateCells" label="AI 翻译…" imageMso="Compare" screentip="批量翻译选区或工作表文本（自动跳过公式/数值/编号，支持原地替换、右侧对照列或译文新表）" onAction="TranslateCells"/>
+              <button id="TextBatch" label="批量处理文本…" imageMso="RichText" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
+              <button id="TrimSpaces" label="去除首尾空格" imageMso="Eraser" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
+              <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
+              <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
+              <menuSeparator id="WpsCleanSepNumbers"/>
+              <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
+              <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
+              <button id="SelectionNumberFormat" label="设置小数位和千分位…" imageMso="Comma" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
+            </menu>
+            <menu id="WpsFinanceMenu" label="转换与脱敏" imageMso="Currency" sizeString="96" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
+              <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
+              <menuSeparator id="WpsFinanceSepId"/>
+              <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
+              <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
+              <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
+              <menuSeparator id="WpsFinanceSepMask"/>
+              <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
+              <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
+            </menu>
+          </box>
         </group>
         <group id="GroupWhatIf" label="模拟分析">
           <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="98"/>
-            <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="98"/>
+            <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="90"/>
+            <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="90"/>
           </box>
           <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="98"/>
-            <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="98"/>
+            <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="90"/>
+            <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="90"/>
           </box>
         </group>
         <group id="GroupForecast" label="预测">
@@ -982,11 +1016,9 @@
 
       <!-- ======================================================== 审阅 -->
       <tab id="TabReview" label="审阅" keytip="R">
-        <group id="GroupProofing" label="校对">
+        <group id="GroupProofing" label="校对与文本">
           <button id="Spelling" label="排版校对" size="large" imageMso="Spelling" screentip="查重复空格、全角字母数字、重复标点等排版问题（F7）" onAction="Spelling"/>
-        </group>
-        <group id="GroupZh" label="中文简繁转换">
-          <box boxStyle="vertical">
+          <box boxStyle="vertical" paddingTop="0" gap="2">
             <splitButton id="ConvertTraditionalSplit">
               <button id="ConvertTraditional" label="简转繁" imageMso="ZhS" screentip="通用繁体；右侧箭头选地区" onAction="ConvertTraditional" sizeString="74" keytip="Y2"/>
               <menu id="ConvertTraditionalMenu">
@@ -998,7 +1030,10 @@
               </menu>
             </splitButton>
             <button id="ConvertSimplified" label="繁转简" imageMso="ZhT" screentip="把选区里的繁体转成简体" onAction="ConvertSimplified" sizeString="92" keytip="Y1"/>
+            <button id="ReviewTranslateCells" label="AI 翻译…" imageMso="Compare" screentip="批量翻译选区或工作表文本（自动跳过公式/数值/编号，支持原地替换、右侧对照列或译文新表）" onAction="TranslateCells" sizeString="92"/>
           </box>
+          <button id="A11yChecker" label="检查辅助功能" size="large" imageMso="A11y" screentip="合并单元格/空表头/缺替代文字等" onAction="A11yChecker" keytip="A"/>
+          <button id="RichText" label="富文本" size="large" imageMso="RichText" onAction="RichText"/>
         </group>
         <group id="GroupComments" label="批注">
           <button id="NewComment" label="新建批注" size="large" imageMso="Comment" onAction="NewComment" keytip="C"/>
@@ -1011,16 +1046,9 @@
           <toggleButton id="CommentsPanel" label="批注面板" size="large" imageMso="Comment" screentip="打开右侧批注管理侧边栏：搜索、筛选、快速回复、批量处理与导出汇总表" onAction="CommentsPanel" keytip="P"/>
           <button id="ExportCommentsSheet" label="导出汇总表" size="large" imageMso="Table" screentip="一键生成包含全部批注与线程会话的「批注汇总」工作表（带超链接回跳）" onAction="ExportCommentsSheet" keytip="E"/>
         </group>
-        <group id="GroupA11y" label="辅助功能">
-          <button id="A11yChecker" label="检查辅助功能" size="large" imageMso="A11y" screentip="合并单元格/空表头/缺替代文字等" onAction="A11yChecker" keytip="A"/>
-        </group>
-        <group id="GroupInsertText" label="文本">
-          <button id="RichText" label="富文本" size="large" imageMso="RichText" onAction="RichText"/>
-        </group>
-        <group id="GroupProtect" label="保护">
+        <group id="GroupProtect" label="保护与审计">
           <button id="ProtectSheet" label="保护工作表" size="large" imageMso="Lock" onAction="ProtectSheet"/>
-        </group>
-        <group id="GroupChanges" label="编辑审计">
+          <button id="FileSharing" label="修改密码" size="large" imageMso="DocLink" screentip="设置或清除工作簿修改密码与打开时建议只读" onAction="FileSharing"/>
           <button id="ReviewTrackChanges" label="编辑审计" size="large" imageMso="Revision" screentip="查看单元格编辑审计记录、防篡改校验与撤回变更" onAction="TrackChanges" keytip="G"/>
         </group>
         <group id="GroupReviewShare" label="共享">
@@ -1046,9 +1074,10 @@
             <toggleButton id="ShowGridlines" label="网格线" imageMso="Grid" screentip="显示单元格之间的浅灰网格线" onAction="ShowGridlines" sizeString="84" keytip="VG"/>
             <toggleButton id="ShowHeadings" label="标题" imageMso="ShowHeadings" screentip="显示列标和行号" onAction="ShowHeadings" sizeString="84" keytip="VH"/>
           </box>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <toggleButton id="ShowFormulaBar" label="编辑栏" imageMso="FormulaBar" screentip="显示名称框和 fx 输入行" onAction="ShowFormulaBar" sizeString="84" keytip="VF"/>
-            <toggleButton id="TextSpill" label="文字溢出" imageMso="TextSpill" screentip="长文本允许越过右边界（Excel 默认）；关闭则裁剪在格子里" onAction="TextSpill" sizeString="84"/>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <toggleButton id="ShowFormulaBar" label="编辑栏" imageMso="FormulaBar" screentip="显示名称框和 fx 输入行" onAction="ShowFormulaBar" sizeString="94" keytip="VF"/>
+            <toggleButton id="TextSpill" label="文字溢出" imageMso="TextSpill" screentip="长文本允许越过右边界（Excel 默认）；关闭则裁剪在格子里" onAction="TextSpill" sizeString="94"/>
+            <toggleButton id="ToggleGridWatermark" label="编辑区水印" imageMso="PageLayout" screentip="在表格编辑区叠加可视防泄密水印（与打印水印共享配置，零遮挡点击）" onAction="ToggleGridWatermark" sizeString="94"/>
           </box>
           <button id="ViewPrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <button id="ToggleFileTree" label="文件列表" size="large" imageMso="ViewPane" screentip="打开或隐藏左侧文件树" onAction="ToggleFileTree"/>
@@ -1106,9 +1135,6 @@
             <toggleButton id="PageLayoutView" label="页面布局" imageMso="PageLayout" screentip="按打印页显示，含页边距和页眉页脚" onAction="PageLayoutView" sizeString="96" keytip="P"/>
             <toggleButton id="PageBreakPreview" label="分页预览" imageMso="PageBreak" screentip="显示分页符和页码" onAction="PageBreakPreview" sizeString="96" keytip="I"/>
           </box>
-        </group>
-        <group id="GroupViewChanges" label="编辑审计">
-          <button id="ViewTrackChanges" label="编辑审计" size="large" imageMso="Revision" onAction="TrackChanges"/>
         </group>
       </tab>
 
@@ -1200,27 +1226,80 @@
       </tabSet>
       <tabSet idMso="TabSetChartTools" label="图表工具">
         <tab id="TabChartTools" label="图表工具">
-          <group id="GroupChartStudio" label="设计器">
-            <toggleButton id="ChartStudioToggle" label="设计器面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧图表格式面板" onAction="ChartStudioToggle"/>
+          <group id="GroupChartType" label="类型与数据">
+            <menu id="ChartTypeMenu" label="更改图表类型" size="large" sizeString="78" imageMso="Chart" screentip="把当前图表换成其他类型，数据与标题保持不变">
+              <menu id="ChartTypeMenu1" label="柱形/条形" imageMso="Chart">
+                <button id="ChartKind:column" label="柱状图" onAction="ChartKind:column"/>
+                <button id="ChartKind:columnStacked" label="堆积柱状图" onAction="ChartKind:columnStacked"/>
+                <button id="ChartKind:columnStacked100" label="百分比堆积柱图" onAction="ChartKind:columnStacked100"/>
+                <button id="ChartKind:bar" label="条形图" onAction="ChartKind:bar"/>
+                <button id="ChartKind:barStacked" label="堆积条形图" onAction="ChartKind:barStacked"/>
+                <button id="ChartKind:barStacked100" label="百分比堆积条图" onAction="ChartKind:barStacked100"/>
+              </menu>
+              <menu id="ChartTypeMenu2" label="折线/面积" imageMso="SparkLine">
+                <button id="ChartKind:line" label="折线图" onAction="ChartKind:line"/>
+                <button id="ChartKind:lineStacked" label="堆积折线图" onAction="ChartKind:lineStacked"/>
+                <button id="ChartKind:area" label="面积图" onAction="ChartKind:area"/>
+                <button id="ChartKind:areaStacked" label="堆积面积图" onAction="ChartKind:areaStacked"/>
+                <button id="ChartKind:areaStacked100" label="百分比堆积面积" onAction="ChartKind:areaStacked100"/>
+              </menu>
+              <menu id="ChartTypeMenu3" label="组合/瀑布" imageMso="SparkColumn">
+                <button id="ChartKind:combo" label="组合图" onAction="ChartKind:combo"/>
+                <button id="ChartKind:waterfall" label="瀑布图" onAction="ChartKind:waterfall"/>
+                <button id="ChartKind:funnel" label="转化漏斗图" onAction="ChartKind:funnel"/>
+              </menu>
+              <menu id="ChartTypeMenu4" label="占比/层级" imageMso="Chart">
+                <button id="ChartKind:pie" label="饼图" onAction="ChartKind:pie"/>
+                <button id="ChartKind:doughnut" label="圆环图" onAction="ChartKind:doughnut"/>
+                <button id="ChartKind:treemap" label="矩形树图" onAction="ChartKind:treemap"/>
+              </menu>
+              <menu id="ChartTypeMenu5" label="统计/相关" imageMso="Chart">
+                <button id="ChartKind:scatter" label="散点图" onAction="ChartKind:scatter"/>
+                <button id="ChartKind:bubble" label="气泡图" onAction="ChartKind:bubble"/>
+                <button id="ChartKind:histogram" label="直方图" onAction="ChartKind:histogram"/>
+                <button id="ChartKind:boxWhisker" label="箱线图" onAction="ChartKind:boxWhisker"/>
+                <button id="ChartKind:radar" label="雷达图" onAction="ChartKind:radar"/>
+              </menu>
+            </menu>
             <box boxStyle="vertical">
-              <button id="ChartCycleTheme" label="切换配色主题" imageMso="Chart" screentip="切换图表配色主题" onAction="ChartCycleTheme" sizeString="108"/>
-              <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="108"/>
-              <toggleButton id="ChartToggleFitToCells" label="贴合单元格" imageMso="PrintGrid" screentip="切换图表为贴合单元格网格线或自由固定长宽" onAction="ChartToggleFitToCells" sizeString="108"/>
+              <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="96"/>
+              <toggleButton id="ChartFilter" label="图表筛选" imageMso="Filter" screentip="按系列或类别筛选当前图表数据" onAction="ChartFilter" sizeString="96"/>
             </box>
           </group>
-          <group id="GroupChartAnalytics" label="元素与分析">
+          <group id="GroupChartStyle" label="样式">
+            <menu id="ChartThemeMenu" label="配色主题" size="large" sizeString="65" imageMso="Fill" screentip="选择图表配色主题">
+              <button id="ChartTheme:cellanModern" label="现代商务" onAction="ChartTheme:cellanModern"/>
+              <button id="ChartTheme:financial" label="金融研报" onAction="ChartTheme:financial"/>
+              <button id="ChartTheme:executive" label="深蓝高管" onAction="ChartTheme:executive"/>
+              <button id="ChartTheme:morandi" label="莫兰迪雅灰" onAction="ChartTheme:morandi"/>
+              <button id="ChartTheme:colorblindSafe" label="色盲友好" onAction="ChartTheme:colorblindSafe"/>
+              <button id="ChartTheme:darkBi" label="暗夜大屏" onAction="ChartTheme:darkBi"/>
+              <button id="ChartTheme:monochrome" label="极简灰度" onAction="ChartTheme:monochrome"/>
+              <button id="ChartTheme:officeClassic" label="经典 Office" onAction="ChartTheme:officeClassic"/>
+            </menu>
+            <toggleButton id="ChartStudioToggle" label="设计面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧面板，细调坐标轴、系列、字号等全部选项" onAction="ChartStudioToggle"/>
+          </group>
+          <group id="GroupChartElements" label="图表元素">
             <box boxStyle="vertical">
-              <toggleButton id="ChartFilter" label="图表筛选" imageMso="Filter" screentip="按系列或类别筛选当前图表数据" onAction="ChartFilter" sizeString="96"/>
+              <toggleButton id="ChartToggleTitle" label="图表标题" imageMso="ShowHeadings" screentip="显示或隐藏图表标题" onAction="ChartToggleTitle" sizeString="96"/>
+              <toggleButton id="ChartToggleLegend" label="图例" imageMso="ChartList" screentip="显示或隐藏图例" onAction="ChartToggleLegend" sizeString="96"/>
               <toggleButton id="ChartToggleLabels" label="数据标签" imageMso="ShowComment" screentip="显示或隐藏数值数据标签" onAction="ChartToggleLabels" sizeString="96"/>
+            </box>
+            <box boxStyle="vertical">
+              <toggleButton id="ChartToggleGridlines" label="主要网格线" imageMso="Grid" screentip="显示或隐藏数值轴的主要网格线" onAction="ChartToggleGridlines" sizeString="96"/>
               <toggleButton id="ChartToggleTrendline" label="回归趋势线" imageMso="SparkLine" screentip="快速添加/移除线性回归趋势线（显示公式与 R²）" onAction="ChartToggleTrendline" sizeString="96"/>
             </box>
           </group>
-          <group id="GroupChartTools" label="导出与管理">
-            <button id="ChartExportSvg" label="导出 SVG" size="large" imageMso="Image" screentip="将当前图表导出为 SVG 矢量图" onAction="ChartExportSvg"/>
+          <group id="GroupChartTools" label="排列与导出">
             <box boxStyle="vertical">
-              <button id="ChartDuplicate" label="复制图表" imageMso="Chart" screentip="克隆当前图表及全部样式分析配置" onAction="ChartDuplicate" sizeString="92"/>
-              <button id="ChartToolsManager" label="图表管理" imageMso="ChartList" screentip="管理本表所有图表" onAction="ChartManager" sizeString="92"/>
-              <button id="ChartDelete" label="删除图表" imageMso="Close" screentip="删除当前选中图表（Ctrl+Z 可恢复）" onAction="ChartDelete" sizeString="92"/>
+              <toggleButton id="ChartToggleFitToCells" label="贴合单元格" imageMso="PrintGrid" screentip="切换图表为贴合单元格网格线或自由固定长宽" onAction="ChartToggleFitToCells" sizeString="96"/>
+              <button id="ChartDuplicate" label="复制图表" imageMso="Copy" screentip="克隆当前图表及全部样式分析配置" onAction="ChartDuplicate" sizeString="96"/>
+              <button id="ChartDelete" label="删除图表" imageMso="Close" screentip="删除当前选中图表（Ctrl+Z 可恢复）" onAction="ChartDelete" sizeString="96"/>
+            </box>
+            <box boxStyle="vertical">
+              <button id="ChartCopyPicture" label="复制为图片" imageMso="Image" screentip="把当前图表复制成图片，可粘贴到其他软件" onAction="ChartCopyPicture" sizeString="96"/>
+              <button id="ChartExportSvg" label="导出 SVG" imageMso="Image" screentip="将当前图表导出为 SVG 矢量图" onAction="ChartExportSvg" sizeString="96"/>
+              <button id="ChartToolsManager" label="图表管理" imageMso="ChartList" screentip="管理本表所有图表" onAction="ChartManager" sizeString="96"/>
             </box>
           </group>
           <group id="GroupCurrentChart" label="当前图表">

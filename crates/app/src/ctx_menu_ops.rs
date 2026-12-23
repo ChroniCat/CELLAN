@@ -66,6 +66,12 @@ pub(crate) enum CtxAct {
     SortDesc,
     SortCustom,
     FormatCells,
+    DiagonalHeader,
+    AiQuickExplain,
+    AiQuickClean,
+    AiQuickSummarize,
+    AiQuickAsk,
+    AiTranslateCells,
     OpenHyperlink,
     Hyperlink,
     CellAuditBlame,
@@ -612,7 +618,46 @@ pub(crate) fn ctx_menu_rows(has_filter: bool, audit_active: bool) -> Vec<CtxRow>
         CtxRow::item(p("删除批注", "Delete Comment"), None, "", CtxAct::DeleteComment),
         CtxRow::sep(),
         CtxRow::item(p("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+        CtxRow::item(p("斜线表头…", "Diagonal Header…"), Some(Icon::Border), "", CtxAct::DiagonalHeader),
         CtxRow::item(p("超链接…", "Link…"), Some(Icon::Link), "Ctrl+K", CtxAct::Hyperlink),
+        CtxRow::sep(),
+        CtxRow::parent(
+            p("AI 助手", "AI Assistant"),
+            Some(Icon::Fx),
+            vec![
+                CtxRow::item(
+                    p("解释/诊断当前公式", "Explain / Diagnose Formula"),
+                    Some(Icon::Fx),
+                    "",
+                    CtxAct::AiQuickExplain,
+                ),
+                CtxRow::item(
+                    p("AI 清洗所选数据", "AI Clean Selection"),
+                    Some(Icon::Eraser),
+                    "",
+                    CtxAct::AiQuickClean,
+                ),
+                CtxRow::item(
+                    p("AI 洞察与摘要", "AI Summarize Selection"),
+                    Some(Icon::Chart),
+                    "",
+                    CtxAct::AiQuickSummarize,
+                ),
+                CtxRow::item(
+                    p("问 AI 关于所选区域…", "Ask AI About Selection…"),
+                    Some(Icon::Comment),
+                    "",
+                    CtxAct::AiQuickAsk,
+                ),
+                CtxRow::sep(),
+                CtxRow::item(
+                    p("AI 翻译所选区域…", "AI Translate Selection…"),
+                    Some(Icon::Compare),
+                    "",
+                    CtxAct::AiTranslateCells,
+                ),
+            ],
+        ),
     ];
     if audit_active {
         rows.push(CtxRow::sep());
@@ -709,6 +754,8 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) is_ext_pivot: bool,
     pub(crate) pivot_sidebar_open: bool,
     pub(crate) audit_active: bool,
+    pub(crate) has_formula: bool,
+    pub(crate) formula_is_error: bool,
 }
 
 /// 动态计算单元格右键菜单各行灰态（保留 Excel 365 固定顺序与高度，不可用项置灰禁用而非隐藏）
@@ -765,7 +812,11 @@ pub(crate) fn build_cell_ctx_menu_rows(
             return false;
         }
         match act {
-            CtxAct::Copy => true,
+            CtxAct::Copy
+            | CtxAct::AiQuickExplain
+            | CtxAct::AiQuickClean
+            | CtxAct::AiQuickSummarize
+            | CtxAct::AiQuickAsk => true,
             CtxAct::Paste
             | CtxAct::PasteValues
             | CtxAct::PasteValuesVisible
@@ -791,6 +842,20 @@ pub(crate) fn build_cell_ctx_menu_rows(
     } else {
         ctx_menu_rows(input.has_filter, input.audit_active)
     };
+    for r in &mut rows {
+        for ch in &mut r.children {
+            if ch.act == Some(CtxAct::AiQuickExplain) {
+                let lbl = if input.formula_is_error {
+                    crate::i18n::pick("诊断并修复公式错误", "Diagnose & Fix Formula Error")
+                } else if input.has_formula {
+                    crate::i18n::pick("解释当前公式", "Explain This Formula")
+                } else {
+                    crate::i18n::pick("解释当前单元格", "Explain This Cell")
+                };
+                ch.label = Cow::Borrowed(lbl);
+            }
+        }
+    }
     if !input.is_native_pivot && input.is_ext_pivot {
         let p = crate::i18n::pick;
         let mut pivot_rows = vec![
@@ -1699,6 +1764,8 @@ pub(crate) enum CtxHostOp {
     RequestSort { col: u32, asc: bool },
     RequestMultiSort,
     OpenFormatDialog,
+    OpenDataTool(&'static str),
+    InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind),
     OpenHyperlinkAtSel,
     OpenHyperlinkDialog,
     ToggleMerge(bool),
@@ -2106,6 +2173,24 @@ pub(crate) fn run_ctx_menu_action(
         }
         CtxAct::SortCustom => host.exec_op(CtxHostOp::RequestMultiSort, ctx),
         CtxAct::FormatCells => host.exec_op(CtxHostOp::OpenFormatDialog, ctx),
+        CtxAct::DiagonalHeader => host.exec_op(CtxHostOp::OpenDataTool("DiagonalHeader"), ctx),
+        CtxAct::AiTranslateCells => host.exec_op(CtxHostOp::OpenDataTool("TranslateCells"), ctx),
+        CtxAct::AiQuickExplain => host.exec_op(
+            CtxHostOp::InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind::ExplainOrFixFormula),
+            ctx,
+        ),
+        CtxAct::AiQuickClean => host.exec_op(
+            CtxHostOp::InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind::CleanSelection),
+            ctx,
+        ),
+        CtxAct::AiQuickSummarize => host.exec_op(
+            CtxHostOp::InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind::SummarizeSelection),
+            ctx,
+        ),
+        CtxAct::AiQuickAsk => host.exec_op(
+            CtxHostOp::InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind::AskWithSelection),
+            ctx,
+        ),
         CtxAct::OpenHyperlink => host.exec_op(CtxHostOp::OpenHyperlinkAtSel, ctx),
         CtxAct::Hyperlink => host.exec_op(CtxHostOp::OpenHyperlinkDialog, ctx),
         CtxAct::CellAuditBlame => {
@@ -2612,6 +2697,8 @@ mod tests {
             is_ext_pivot: false,
             pivot_sidebar_open: false,
             audit_active: false,
+            has_formula: false,
+            formula_is_error: false,
         }
     }
 

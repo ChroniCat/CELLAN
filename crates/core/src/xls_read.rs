@@ -59,6 +59,8 @@ const COLINFO: u16 = 0x007D;
 const ROW_REC: u16 = 0x0208;
 const MERGEDCELLS: u16 = 0x00E5;
 const PANE: u16 = 0x0041;
+const WINDOW1: u16 = 0x003D;
+const SELECTION: u16 = 0x001D;
 const HLINK: u16 = 0x01B8;
 /// 工作表/工作簿保护：PROTECT(0x0012) + PASSWORD(0x0013) + WINDOWPROTECT(0x0019) + OBJPROTECT(0x0063) + SCENPROTECT(0x00DD)
 const PROTECT: u16 = 0x0012;
@@ -1357,6 +1359,7 @@ struct SlotPassResult {
     calc_manual: Option<bool>,
     uses_external_operand: bool,
     uses_addin_operand: bool,
+    is_active_sheet: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1395,6 +1398,9 @@ fn parse_biff_worksheet_slot(
     let mut note_state = crate::notes::XlsSheetNoteState::default();
 
     let mut frozen = false;
+    let mut is_active_sheet = false;
+    let mut active_pane: Option<u8> = None;
+    let mut matched_sel = false;
     let mut windows_seen = 0;
     let mut stream_depth = 0u32;
     let mut saw_worksheet_eof = false;
@@ -2034,6 +2040,14 @@ fn parse_biff_worksheet_slot(
                 if windows_seen == 1 {
                     sh.show_gridlines = (flags & 0x0002) != 0;
                     sh.show_headings = (flags & 0x0004) != 0;
+                    is_active_sheet = (flags & 0x0400) != 0;
+                    if body.len() >= 6 {
+                        let rw_top = u32::from(u16le(body, 2).unwrap());
+                        let col_left = u32::from(u16le(body, 4).unwrap());
+                        if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                            sh.open_top_left = Some((rw_top, col_left));
+                        }
+                    }
                 }
             }
             SCL if windows_seen == 1 => {
@@ -2045,13 +2059,35 @@ fn parse_biff_worksheet_slot(
                 sh.tab_color =
                     crate::xls_layout::decode_sheetext_tab_color(body, palette, theme_palette);
             }
-            PANE if frozen && body.len() >= 10 => {
-                let pos = (
-                    u32::from(u16le(body, 2).unwrap()),
-                    u32::from(u16le(body, 0).unwrap()),
-                );
-                if pos != (0, 0) {
-                    sh.freeze = Some(pos);
+            PANE if windows_seen == 1 && body.len() >= 10 => {
+                let pnn = u16le(body, 8).unwrap_or(3) as u8;
+                active_pane = Some(pnn);
+                if frozen {
+                    let pos = (
+                        u32::from(u16le(body, 2).unwrap()),
+                        u32::from(u16le(body, 0).unwrap()),
+                    );
+                    if pos != (0, 0) {
+                        sh.freeze = Some(pos);
+                    }
+                    let rw_top = u32::from(u16le(body, 4).unwrap());
+                    let col_left = u32::from(u16le(body, 6).unwrap());
+                    if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                        sh.open_top_left = Some((rw_top, col_left));
+                    }
+                }
+            }
+            SELECTION if windows_seen == 1 && body.len() >= 6 => {
+                let pnn = body[0];
+                let rw_act = u32::from(u16le(body, 1).unwrap());
+                let col_act = u32::from(u16le(body, 3).unwrap());
+                if rw_act < crate::sync::MAX_ROWS && col_act < crate::sync::MAX_COLS {
+                    if active_pane == Some(pnn) {
+                        sh.open_active_cell = Some((rw_act, col_act));
+                        matched_sel = true;
+                    } else if !matched_sel && sh.open_active_cell.is_none() {
+                        sh.open_active_cell = Some((rw_act, col_act));
+                    }
                 }
             }
             HLINK => {
@@ -2331,6 +2367,7 @@ fn parse_biff_worksheet_slot(
         calc_manual,
         uses_external_operand: formula_scratch.uses_external_operand,
         uses_addin_operand: formula_scratch.uses_addin_operand,
+        is_active_sheet,
     })
 }
 
@@ -2571,6 +2608,7 @@ fn read_biff8_masked(
         ..Default::default()
     };
     let mut file_sharing: Option<crate::file_sharing::FileSharing> = None;
+    let mut window1_itab_cur: Option<usize> = None;
     let mut recalc_id_count = 0usize;
     let mut recalc_id_nonzero = false;
 
@@ -2625,6 +2663,9 @@ fn read_biff8_masked(
             }
             WINDOWPROTECT if body.len() >= 2 => {
                 wb_protection.lock_windows = u16le(body, 0).unwrap_or(0) != 0;
+            }
+            WINDOW1 if body.len() >= 12 && window1_itab_cur.is_none() => {
+                window1_itab_cur = u16le(body, 10).map(usize::from);
             }
             PASSWORD if body.len() >= 2 => {
                 let first = u16le(body, 0).unwrap_or(0);
@@ -3135,8 +3176,10 @@ fn read_biff8_masked(
     let mut values_complete = true;
     let mut uses_external_operand = false;
     let mut uses_addin_operand = false;
+    let mut fallback_active_ws: Option<usize> = None;
 
-    for pass_res in slot_results.into_iter().flatten() {
+    for (slot_idx, pass_res) in slot_results.into_iter().enumerate() {
+        let Some(pass_res) = pass_res else { continue };
         missing.extend(pass_res.missing);
         text_issues.extend(pass_res.text_issues);
         formulas_complete &= pass_res.formulas_complete;
@@ -3147,12 +3190,23 @@ fn read_biff8_masked(
         values_complete &= pass_res.values_complete;
         uses_external_operand |= pass_res.uses_external_operand;
         uses_addin_operand |= pass_res.uses_addin_operand;
+        if pass_res.is_active_sheet
+            && fallback_active_ws.is_none()
+            && let Some(wi) = slot_bounds.get(slot_idx).and_then(|s| s.2)
+            && wb.sheets.get(wi).is_some_and(|s| !s.hidden)
+        {
+            fallback_active_ws = Some(wi);
+        }
         if !saw_calcmode && let Some(cm) = pass_res.calc_manual {
             calc_manual = cm;
             saw_calcmode = true;
         }
     }
 
+    wb.active_sheet = window1_itab_cur
+        .and_then(|bi| bof_order_ws_idx.get(bi).copied().flatten())
+        .filter(|&wi| wb.sheets.get(wi).is_some_and(|s| !s.hidden))
+        .or(fallback_active_ws);
     wb.calc_manual = calc_manual;
     // Separate filter-hidden rows from user-hidden rows while strictly preserving the on-disk
     // BIFF8 ROW.fDyZero union (`hidden_rows ∪ hidden_rows_user == disk_hidden`).

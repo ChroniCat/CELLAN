@@ -1662,6 +1662,7 @@ fn run_local_llm_compaction(
             id: 1,
             text: user_prompt,
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         }].into(),
         tools: Arc::default(),
@@ -2051,6 +2052,7 @@ mod tests {
             id,
             text: "请核对客户应收台账并导出差异清单".to_owned(),
             attachments: vec!["/mnt/ledger.xlsx".to_owned()],
+            images: Vec::new(),
             steered: false,
         });
         for round in 1..=6_u64 {
@@ -2215,7 +2217,7 @@ mod tests {
         for (t, text) in [(&mut tr, "first"), (&mut fork, "other")] {
             let id = t.allocate_item_id();
             t.append(AgentItem::UserMessage {
-                id, text: text.to_owned(), attachments: Vec::new(), steered: false,
+                id, text: text.to_owned(), attachments: Vec::new(), images: Vec::new(), steered: false,
             });
         }
         assert_eq!(old.len(), 128);
@@ -2339,6 +2341,7 @@ mod tests {
             id: id1,
             text: "查看表一".to_owned(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         });
 

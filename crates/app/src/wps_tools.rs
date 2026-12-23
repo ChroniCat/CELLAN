@@ -1030,6 +1030,9 @@ impl SheetApp {
             error_msg: "当前区域已启用「拒绝录入重复项」，该值已存在。".into(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         };
         if self.replace_validation_rule_labeled((r1, c1, r2, c2), Some(rule), "拒绝录入重复项") {
             self.status = format!("已设置 {range_label} 拒绝录入重复值");
@@ -2813,6 +2816,7 @@ impl SheetApp {
         if !lp.is_current(self) || lp.cells.is_empty() {
             return;
         }
+        lp.popup_open = false;
         let si = lp.target.sheet;
         if mode == 9 && !lp.can_paste_validation_only(self.wb.sheet(si)) {
             self.status = "所选来源和目标均不包含数据验证".into();
@@ -3011,19 +3015,21 @@ impl SheetApp {
             self.sel = (r0, c0);
             self.sel_end = (new_rect.2, new_rect.3);
         }
-        self.editor.last_paste = Some(LastPasteState {
+        self.install_last_paste(Some(LastPasteState {
             before_runs, declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,
             dv: lp.dv,
             target: lp.target,
+            generation: self.doc_gen,
+            selection: self.paste_selection_stamp(),
             rect: new_rect,
             original_rows: lp.original_rows,
             cells: lp.cells,
             mode,
             before: new_before,
             popup_open: false,
-        });
+        }));
     }
 }
 

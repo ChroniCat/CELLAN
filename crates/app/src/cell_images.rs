@@ -1,3 +1,8 @@
+pub(crate) mod batch_ui;
+pub(crate) mod worker;
+#[cfg(test)]
+mod batch_tests;
+
 use crate::{ImgCache, ImgTexState, SheetApp};
 use anyhow::{Result, ensure};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -482,6 +487,333 @@ impl SheetApp {
                 Color32::WHITE,
             );
         }
+    }
+
+    /// Open (or switch tab inside) the unified Batch Cell Image Companion Tools dialog.
+    pub(crate) fn open_batch_image_tools(&mut self, tab: batch_ui::BatchImageTab) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let sel_rects = self.sel_rects();
+        let selected_pics = self.selected_floating_picture_indices();
+        let view = batch_ui::BatchImageView {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            book: &self.wb,
+            sheet: self.sheet_idx,
+            active: self.sel,
+            sel_rects: &sel_rects,
+            selected_pics: &selected_pics,
+            finish_pending_calc: self.wb.calc_pending && !self.wb.calc_manual,
+            in_collab: self.net.is_some(),
+            room_lost: self.doc.collab.room_lost,
+        };
+        if let Some(dlg) = self.dialogs.data.batch_image_tools.as_mut()
+            && dlg.doc_uid == self.doc_uid
+        {
+            dlg.switch_tab(tab, &view);
+            return;
+        }
+        self.dialogs.data.batch_image_tools =
+            Some(Box::new(batch_ui::BatchImageToolsDialog::new(tab, &view)));
+    }
+
+    fn selected_floating_picture_indices(&self) -> Vec<usize> {
+        match self.interaction.canvas_focus() {
+            crate::app_state::CanvasFocus::Picture(pi) => vec![*pi],
+            crate::app_state::CanvasFocus::Objects { pictures, .. } => pictures.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Render and drive the Batch Cell Image Companion Tools dialog each frame.
+    pub(crate) fn draw_batch_image_tools_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.data.batch_image_tools.take() else {
+            return;
+        };
+        if dlg.doc_uid != self.doc_uid {
+            return;
+        }
+        let sel_rects = self.sel_rects();
+        let selected_pics = self.selected_floating_picture_indices();
+        let event = {
+            let view = batch_ui::BatchImageView {
+                doc_uid: self.doc_uid,
+                wb_epoch: self.workspace.wb_epoch,
+                book: &self.wb,
+                sheet: self.sheet_idx,
+                active: self.sel,
+                sel_rects: &sel_rects,
+                selected_pics: &selected_pics,
+                finish_pending_calc: self.wb.calc_pending && !self.wb.calc_manual,
+                in_collab: self.net.is_some(),
+                room_lost: self.doc.collab.room_lost,
+            };
+            dlg.show(ctx, &view)
+        };
+        match event {
+            batch_ui::BatchImageEvent::None => {
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+            batch_ui::BatchImageEvent::Close => {}
+            batch_ui::BatchImageEvent::PickMatchFolder => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    dlg.set_match_folder(dir);
+                }
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+            batch_ui::BatchImageEvent::PickExportFolder => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    dlg.set_export_folder(dir);
+                }
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+            batch_ui::BatchImageEvent::OpenFolder(dir) => {
+                #[cfg(all(windows, not(test)))]
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+                #[cfg(not(all(windows, not(test))))]
+                {
+                    let _ = &dir;
+                }
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+            batch_ui::BatchImageEvent::CommitMatch(prepared) => {
+                match self.commit_prepared_match_images(prepared) {
+                    Ok(msg) => dlg.set_commit_success(msg),
+                    Err(err) => dlg.set_commit_error(err),
+                }
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+            batch_ui::BatchImageEvent::CommitConvert(prepared) => {
+                match self.commit_prepared_convert_images(prepared) {
+                    Ok(msg) => dlg.set_commit_success(msg),
+                    Err(err) => dlg.set_commit_error(err),
+                }
+                self.dialogs.data.batch_image_tools = Some(dlg);
+            }
+        }
+    }
+
+    /// Pre-verified commit entry for Tool 1 (Batch Match & Insert).
+    pub(crate) fn commit_prepared_match_images(
+        &mut self,
+        prepared: worker::PreparedMatchCommit,
+    ) -> std::result::Result<String, String> {
+        if !prepared
+            .stamp
+            .matches(self.doc_uid, self.workspace.wb_epoch, &self.wb)
+        {
+            return Err("工作表在图片解码期间已发生变更，请重新预览后再提交".into());
+        }
+        if self.doc.collab.room_lost {
+            return Err("协作连接已断开，请重连后再执行批量插图".into());
+        }
+        let sheet = prepared.intent.sheet;
+        let coords: Vec<(u32, u32)> = prepared
+            .intent
+            .cell_writes
+            .iter()
+            .map(|w| (w.row, w.col))
+            .collect();
+        if !self.write_preflight_on_op(
+            sheet,
+            &coords,
+            "批量匹配插图",
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) {
+            return Err(self.status.clone());
+        }
+        if !prepared.intent.row_heights.is_empty()
+            && !self.write_preflight_on_op(
+                sheet,
+                &[],
+                "批量插图调整行高",
+                Some(sheetcore::protection::ProtOp::FormatRows),
+            )
+        {
+            return Err(self.status.clone());
+        }
+
+        let failed_tail = if prepared.failed_items.is_empty() {
+            String::new()
+        } else {
+            format!("（{} 张解码失败已跳过）", prepared.failed_items.len())
+        };
+
+        if self.net.is_some() {
+            match prepared.mode {
+                sheetcore::image_batch::BatchInsertMode::Embedded => {
+                    if !prepared.intent.row_heights.is_empty() {
+                        return Err(
+                            "协作模式下插图暂不支持同时自动调整行高，请取消勾选后重试".into(),
+                        );
+                    }
+                    self.submit_cell_image_batch_in_room(
+                        sheet,
+                        prepared.intent.cell_writes,
+                        prepared.intent.added_cell_images,
+                    )?;
+                    let msg = format!(
+                        "已提交协作批量插入 {} 张单元格图片，等待主持人确认…{failed_tail}",
+                        prepared.inserted_count
+                    );
+                    self.status = msg.clone();
+                    return Ok(msg);
+                }
+                sheetcore::image_batch::BatchInsertMode::Floating => {
+                    let Some((after_pics, _)) = prepared.intent.pictures_after else {
+                        return Err("没有可插入的浮动图片".into());
+                    };
+                    let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+                        &self.wb,
+                        sheet,
+                        &after_pics,
+                        Vec::new(),
+                        &prepared.intent.label,
+                    )
+                    .map_err(|e| e.message())?;
+                    self.submit_canvas_objects_in_room(patch)?;
+                    let msg = format!(
+                        "已提交协作批量插入 {} 张浮动图片，等待主持人确认…{failed_tail}",
+                        prepared.inserted_count
+                    );
+                    self.status = msg.clone();
+                    return Ok(msg);
+                }
+            }
+        }
+
+        let focus = coords
+            .first()
+            .map_or((sheet, self.sel.0, self.sel.1), |&(r, c)| (sheet, r, c));
+        let inserted = prepared.inserted_count;
+        let is_floating = prepared.mode == sheetcore::image_batch::BatchInsertMode::Floating;
+        let outcome = self
+            .execute_image_batch_tx(prepared.intent, focus)
+            .map_err(|e| e.message().to_owned())?;
+        if outcome.entry_id == 0 {
+            return Err("操作未产生任何变更".into());
+        }
+        self.clear_canvas_focus();
+        let msg = if is_floating {
+            format!("已批量插入 {inserted} 张浮动图片（单步可撤销）{failed_tail}")
+        } else {
+            format!("已批量插入 {inserted} 张单元格图片（单步可撤销）{failed_tail}")
+        };
+        self.status = msg.clone();
+        Ok(msg)
+    }
+
+    /// Pre-verified commit entry for Tool 2 (Floating <-> Embedded Atomic Conversion).
+    pub(crate) fn commit_prepared_convert_images(
+        &mut self,
+        prepared: worker::PreparedConvertCommit,
+    ) -> std::result::Result<String, String> {
+        if !prepared
+            .stamp
+            .matches(self.doc_uid, self.workspace.wb_epoch, &self.wb)
+        {
+            return Err("工作表在图片转换准备期间已发生变更，请重新检查后再提交".into());
+        }
+        if self.doc.collab.room_lost {
+            return Err("协作连接已断开，请重连后再执行图片互转".into());
+        }
+        let sheet = prepared.intent.sheet;
+        let coords: Vec<(u32, u32)> = prepared
+            .intent
+            .cell_writes
+            .iter()
+            .map(|w| (w.row, w.col))
+            .collect();
+        if !self.write_preflight_on_op(
+            sheet,
+            &coords,
+            "图片互转",
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) {
+            return Err(self.status.clone());
+        }
+
+        if self.net.is_some() {
+            match prepared.direction {
+                sheetcore::image_batch::ConvertDirection::FloatingToEmbedded => {
+                    if prepared.converted_count == 1
+                        && let Some(single) = prepared.single_collab_embed
+                    {
+                        let patch =
+                            sheetcore::canvas_sync::CanvasObjectsPatch::prepare_embed_picture_to_cell(
+                                &self.wb,
+                                sheet,
+                                single.pic_index,
+                                single.anchor,
+                                single.image_id,
+                                single.image_asset,
+                                &prepared.intent.label,
+                            )
+                            .map_err(|e| e.message())?;
+                        self.submit_canvas_objects_in_room(patch)?;
+                        let msg = "已提交协作浮图转嵌图，等待主持人确认…".to_owned();
+                        self.status = msg.clone();
+                        return Ok(msg);
+                    }
+                    return Err(
+                        "协作模式下暂不支持单次批量转换多张浮动图片，请先退出协作或逐张嵌入".into(),
+                    );
+                }
+                sheetcore::image_batch::ConvertDirection::EmbeddedToFloating => {
+                    if prepared.clear_source_cell {
+                        return Err(
+                            "协作模式下清除原单元格的嵌图转浮图请先退出协作，或改选「保留原格内嵌图」"
+                                .into(),
+                        );
+                    }
+                    let Some((after_pics, _)) = prepared.intent.pictures_after else {
+                        return Err("没有可转换的图片".into());
+                    };
+                    let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+                        &self.wb,
+                        sheet,
+                        &after_pics,
+                        Vec::new(),
+                        &prepared.intent.label,
+                    )
+                    .map_err(|e| e.message())?;
+                    self.submit_canvas_objects_in_room(patch)?;
+                    let msg = format!(
+                        "已提交协作生成 {} 张浮动图片，等待主持人确认…",
+                        prepared.converted_count
+                    );
+                    self.status = msg.clone();
+                    return Ok(msg);
+                }
+            }
+        }
+
+        let focus = coords
+            .first()
+            .map_or((sheet, self.sel.0, self.sel.1), |&(r, c)| (sheet, r, c));
+        let count = prepared.converted_count;
+        let dir = prepared.direction;
+        let outcome = self
+            .execute_image_batch_tx(prepared.intent, focus)
+            .map_err(|e| e.message().to_owned())?;
+        if outcome.entry_id == 0 {
+            return Err("操作未产生任何变更".into());
+        }
+        self.clear_canvas_focus();
+        self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        let msg = match dir {
+            sheetcore::image_batch::ConvertDirection::FloatingToEmbedded => {
+                format!("已将 {count} 张浮动图片转为单元格内嵌图片（单步可撤销）")
+            }
+            sheetcore::image_batch::ConvertDirection::EmbeddedToFloating => {
+                format!("已将 {count} 张单元格内嵌图片转为浮动图片（单步可撤销）")
+            }
+        };
+        self.status = msg.clone();
+        Ok(msg)
     }
 }
 

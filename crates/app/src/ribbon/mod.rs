@@ -49,6 +49,8 @@ pub struct Group {
     pub launcher: Option<Ctl>,
     pub compact_w: f32,
     pub compact_needs_text: bool,
+    /// 小图标网格里统一不画文字（以图标为主、只夹杂个别文字按钮的组）
+    pub compact_icons_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -385,7 +387,7 @@ fn mid_short_label(raw: &str) -> Option<&'static str> {
         "刷新全部透视表" => "刷新透视表",
         "拒绝录入重复项" => "拒绝重复",
         "合并相同单元格" => "合并相同",
-        "多表与批处理" => "表与批处理",
+        "多表与重组" => "多表重组",
         _ => return None,
     })
 }
@@ -451,7 +453,11 @@ fn precompute_mid_nodes(nodes: &mut [Node]) {
             }
             Node::Split { ctl, .. } => {
                 let is_sum = ctl.id == "AutoSum";
-                let fw = (ctl.id == "DataValidationBtn").then_some(82.0);
+                let fw = match ctl.id.as_str() {
+                    "DataValidationBtn" => Some(82.0),
+                    "ImportWorkbook" => Some(90.0),
+                    _ => None,
+                };
                 ctl.mid = build_mid_ctl(ctl, is_sum, fw, is_sum.then_some(15.0));
             }
             Node::Menu(m) => {
@@ -489,34 +495,41 @@ fn compute_compact_leaf_count(list: &[Node]) -> usize {
         .sum()
 }
 
-fn compute_compact_needs_text(list: &[Node]) -> bool {
-    use std::collections::HashSet;
-    fn inspect<'a>(c: &'a Ctl, seen_icons: &mut HashSet<&'a str>) -> bool {
-        let len = c.label.as_deref().map(|s| s.chars().count()).unwrap_or(0);
-        if len <= 2 {
-            return false;
-        }
-        match c.image.as_deref() {
-            None => true,
-            // 同组内若有两个长标签按钮共用同一图标，压缩成纯图标会彼此不可区分
-            Some(img) => !seen_icons.insert(img),
+/// 小图标网格能否代替整组：返回（必须保留文字而不能压成图标，压缩后统一不画文字）。
+///
+/// 两字标签在网格里放得下，照常显示。含长标签的组只有在图标按钮本来就占多数时
+/// （如对齐方式）才压成图标，否则宁可收成「组名 ▾」，点开后仍是完整名称。
+fn compact_text_policy(list: &[Node]) -> (bool, bool) {
+    fn count(list: &[Node], plain: &mut usize, labelled: &mut usize, long: &mut usize) {
+        for n in list {
+            let c = match n {
+                Node::Button(c) | Node::Toggle(c) => c,
+                Node::Split { ctl, .. }
+                | Node::DropDown { ctl, .. }
+                | Node::Gallery { ctl, .. }
+                | Node::ComboBox { ctl, .. }
+                | Node::EditBox { ctl, .. }
+                | Node::Slider { ctl, .. } => ctl,
+                Node::Menu(m) => &m.ctl,
+                Node::Box { children, .. } => {
+                    count(children, plain, labelled, long);
+                    continue;
+                }
+                Node::Label(_) | Node::Spacer(_) | Node::Separator => continue,
+            };
+            match c.label.as_deref().map_or(0, |l| l.chars().count()) {
+                0 => *plain += 1,
+                n => {
+                    *labelled += 1;
+                    *long += (n > 2) as usize;
+                }
+            }
         }
     }
-    fn check<'a>(list: &'a [Node], seen_icons: &mut HashSet<&'a str>) -> bool {
-        list.iter().any(|n| match n {
-            Node::Button(c) | Node::Toggle(c) => inspect(c, seen_icons),
-            Node::Split { ctl, .. } => inspect(ctl, seen_icons),
-            Node::Menu(m) => inspect(&m.ctl, seen_icons),
-            Node::DropDown { ctl, .. }
-            | Node::Gallery { ctl, .. }
-            | Node::ComboBox { ctl, .. }
-            | Node::EditBox { ctl, .. }
-            | Node::Slider { ctl, .. } => inspect(ctl, seen_icons),
-            Node::Box { children, .. } => check(children, seen_icons),
-            Node::Label(_) | Node::Spacer(_) | Node::Separator => false,
-        })
-    }
-    check(list, &mut HashSet::new())
+    let (mut plain, mut labelled, mut long) = (0, 0, 0);
+    count(list, &mut plain, &mut labelled, &mut long);
+    let icons_only = long > 0 && plain > labelled;
+    (long > 0 && !icons_only, icons_only)
 }
 
 /// UI-23.1：XML 里未写 keytip 的控件补一个页签内唯一的序列。
@@ -625,6 +638,7 @@ fn read_group(e: &El) -> Result<Group, String> {
         launcher: None,
         compact_w: 0.0,
         compact_needs_text: false,
+        compact_icons_only: false,
     };
     if group.id.is_empty() {
         return Err(format!("group「{}」缺 id", group.label));
@@ -646,7 +660,7 @@ fn read_group(e: &El) -> Result<Group, String> {
     let n = compute_compact_leaf_count(&group.children);
     let cols: f32 = if n >= 6 { 4.0 } else { 3.0 };
     group.compact_w = (cols * 52.0 + 10.0).min(210.0);
-    group.compact_needs_text = compute_compact_needs_text(&group.children);
+    (group.compact_needs_text, group.compact_icons_only) = compact_text_policy(&group.children);
     Ok(group)
 }
 
@@ -1114,6 +1128,9 @@ pub(crate) mod tests {
                 || a.starts_with("DrawShape:")
                 || a.starts_with("ChangeShape:")
                 || a.starts_with("ShapePreset:")
+                || a.strip_prefix("ChartKind:")
+                    .is_some_and(|c| sheetcore::charts::ChartKind::from_ext_code(c).is_some())
+                || super::actions::ribbon_chart_theme(&a).is_some()
                 || a.starts_with("ShapeFill:")
                 || a.starts_with("ShapeOutline:")
                 || a.starts_with("ShapeLineWidth:")
@@ -1256,23 +1273,38 @@ pub(crate) mod tests {
             .find(|g| g.id == "GroupDataTools")
             .expect("GroupDataTools");
         assert!(
-            !tools_grp.compact_needs_text,
-            "数据工具所有按钮均有独立图标，窄屏时应支持二级图标压缩而非直接退化成单折叠箭头"
+            tools_grp.compact_needs_text && !tools_grp.compact_icons_only,
+            "数据工具靠文字辨认：窄屏先用短标签，再放不下就整组收起，不能压成纯图标"
         );
         let wps_grp = data
             .groups
             .iter()
             .find(|g| g.id == "GroupWpsData")
             .expect("GroupWpsData");
-        let wps_menu_labels: Vec<&str> = wps_grp
-            .children
-            .iter()
-            .filter_map(|n| match n {
-                Node::Menu(m) => m.ctl.label.as_deref(),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(wps_menu_labels, ["多表与批处理", "转换与脱敏"]);
+        fn collect_menu_ids<'a>(nodes: &'a [Node], out: &mut Vec<(&'a str, &'a str)>) {
+            for n in nodes {
+                match n {
+                    Node::Menu(m) => out.push((m.ctl.id.as_str(), m.ctl.label.as_deref().unwrap_or(""))),
+                    Node::Box { children, .. } => collect_menu_ids(children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut wps_menus = Vec::new();
+        collect_menu_ids(&wps_grp.children, &mut wps_menus);
+        assert_eq!(
+            wps_menus,
+            [
+                ("WpsDataMenu", "多表与重组"),
+                ("WpsSheetMenu", "工作表管理"),
+                ("WpsCleanMenu", "清洗与整理"),
+                ("WpsFinanceMenu", "转换与脱敏"),
+            ]
+        );
+        assert!(
+            wps_grp.compact_needs_text,
+            "批处理工具靠文字辨认：窄屏先用短标签，再放不下就整组收起，不能压成纯图标"
+        );
 
         // 中档屏宽下「条件格式」保持完整 4 字，不截断为「条件」
         assert_eq!(mid_short_label("条件格式"), Some("条件格式"));
@@ -1288,8 +1320,59 @@ pub(crate) mod tests {
         assert!(!xml.contains("财务与脱敏"));
         assert!(!xml.contains("财务瀑布图"));
         let review = r.tabs.iter().find(|t| t.id == "TabReview").expect("TabReview");
-        assert!(review.groups.iter().any(|g| g.id == "GroupChanges" && g.label == "编辑审计"));
+        let groups: Vec<_> = review.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(groups, ["校对与文本", "批注", "保护与审计", "共享", "宏"], "审阅页不再一键一组");
+        let insert = r.tabs.iter().find(|t| t.id == "TabInsert").expect("TabInsert");
+        let groups: Vec<_> = insert.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(groups, ["表格与透视", "插图", "图表", "迷你图", "链接与批注", "文本与符号"], "插入页不再一键一组");
+        assert!(insert.groups.iter().all(|g| compute_compact_leaf_count(&g.children) >= 2));
+        let align = r.tabs[1].groups.iter().find(|g| g.id == "GroupAlign").expect("GroupAlign");
+        assert!(align.compact_icons_only && !align.compact_needs_text, "对齐方式以图标为主，可收成图标网格");
+        let has = |tab: &Tab| {
+            tab.groups.iter().flat_map(|g| &g.children).any(
+                |n| matches!(n, Node::Button(c) if c.action() == "TrackChanges" && c.label.as_deref() == Some("编辑审计")),
+            )
+        };
+        assert!(has(review));
         let view = r.tabs.iter().find(|t| t.id == "TabView").expect("TabView");
-        assert!(view.groups.iter().any(|g| g.id == "GroupViewChanges" && g.label == "编辑审计"));
+        assert!(!has(view), "编辑审计只在审阅页提供，避免两处重复入口");
+    }
+
+    /// 更改类型、配色主题菜单须与设计面板同源：不多、不少、名称一致。
+    #[test]
+    fn chart_type_and_theme_menus_match_the_design_pane() {
+        fn collect(m: &Menu, out: &mut Vec<(String, String)>) {
+            for i in &m.items {
+                match i {
+                    MenuNode::Button(c) => {
+                        out.push((c.action().into(), c.label.clone().unwrap_or_default()));
+                    }
+                    MenuNode::Menu(sub) => collect(sub, out),
+                    _ => {}
+                }
+            }
+        }
+        let r = load();
+        let tab = &r.context.iter().find(|c| c.tab.id == "TabChartTools").unwrap().tab;
+        let menu = |id: &str| {
+            let mut out = Vec::new();
+            for n in tab.groups.iter().flat_map(|g| &g.children) {
+                if let Node::Menu(m) = n && m.ctl.id == id {
+                    collect(m, &mut out);
+                }
+            }
+            out
+        };
+        let kinds: Vec<_> = crate::chart_ui::CHART_CATEGORIES
+            .iter()
+            .flat_map(|(_, kinds)| kinds.iter())
+            .map(|k| (format!("ChartKind:{}", k.ext_code()), k.label().to_string()))
+            .collect();
+        assert_eq!(menu("ChartTypeMenu"), kinds);
+        let themes: Vec<_> = sheetcore::charts::ChartThemeId::all()
+            .iter()
+            .map(|t| (format!("ChartTheme:{}", t.code()), t.label().to_string()))
+            .collect();
+        assert_eq!(menu("ChartThemeMenu"), themes);
     }
 }

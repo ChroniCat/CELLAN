@@ -21277,6 +21277,15 @@ impl<'a> Calc<'a> {
                         Err(ErrKind::Ref)
                     }
                 }
+                FuncId::IfError if fargs.len() == 2 => match self.resolve_node_rect(&fargs[0], si) {
+                    Ok(rect) => Ok(rect),
+                    Err(_) => self.resolve_node_rect(&fargs[1], si),
+                },
+                FuncId::IfNa if fargs.len() == 2 => match self.resolve_node_rect(&fargs[0], si) {
+                    Ok(rect) => Ok(rect),
+                    Err(ErrKind::Na) => self.resolve_node_rect(&fargs[1], si),
+                    Err(e) => Err(e),
+                },
                 FuncId::Ifs if fargs.len() >= 2 && fargs.len().is_multiple_of(2) => {
                     let mut i = 0;
                     while i + 1 < fargs.len() {

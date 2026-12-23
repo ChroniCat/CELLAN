@@ -781,6 +781,31 @@ impl StyleTable {
         Self::lookup_by_hash(&self.0, ek, style, theme, pattern, quote)
     }
 
+    /// 计算样式条目的完整 4 维等价哈希（含 `CellStyle`、主题色、图案填充、前导撇号），供工作簿瘦身去重。
+    pub fn equivalence_hash(&self, id: u16) -> u64 {
+        let i = id as usize;
+        let style = self.get(id);
+        let theme = self.0.themes.get(i).copied().unwrap_or_default();
+        let pattern = self.0.patterns.get(i).and_then(|p| p.as_ref());
+        let quote = self.0.quotes.get(i).copied().unwrap_or(false);
+        ext_hash_of(style, theme, pattern, quote)
+    }
+
+    /// 判断两个样式 ID 在全部 4 维属性（`CellStyle`、`XfTheme`、`FillPattern`、`quotePrefix`）上是否严格等价。
+    pub fn strictly_equivalent(&self, a: u16, b: u16) -> bool {
+        if a == b {
+            return true;
+        }
+        let (ia, ib) = (a as usize, b as usize);
+        self.0.styles.get(ia) == self.0.styles.get(ib)
+            && self.0.themes.get(ia).copied().unwrap_or_default()
+                == self.0.themes.get(ib).copied().unwrap_or_default()
+            && self.0.patterns.get(ia).and_then(|p| p.as_ref())
+                == self.0.patterns.get(ib).and_then(|p| p.as_ref())
+            && self.0.quotes.get(ia).copied().unwrap_or(false)
+                == self.0.quotes.get(ib).copied().unwrap_or(false)
+    }
+
     pub fn intern(&mut self, s: CellStyle) -> u16 {
         self.intern_with_ext(s, crate::style_theme::XfTheme::default(), None, false)
     }

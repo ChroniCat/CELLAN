@@ -1373,6 +1373,9 @@ pub struct CellShiftOverlay {
     /// 同一记录中的整列增删，附其在完整记录里的位置。单独成字段，只认识整行操作的旧版会忽略它。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     biff8_col_ops: Vec<(u32, crate::model::BiffRowOp)>,
+    /// 宿主当前绑定的 OOXML（`.xlsx`/`.xlsm`）原文件 SHA-256 摘要（非 OOXML、未命名、已签名或旧版宿主省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ooxml_source: Option<[u8; 32]>,
     /// 捕获快照时宿主工作簿是否处于干净状态（`!wb.dirty`）：
     /// `Some(true)` 表示宿主相对磁盘文件无任何未保存改动；`Some(false)` 表示宿主有未保存改动；`None` 为旧版宿主。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2064,6 +2067,10 @@ impl CellShiftOverlay {
         crate::model::join_axis_ops(&self.biff8_row_ops, &self.biff8_col_ops)
     }
 
+    pub fn ooxml_source(&self) -> Option<[u8; 32]> {
+        self.ooxml_source
+    }
+
     pub fn host_clean(&self) -> Option<bool> {
         self.host_clean
     }
@@ -2352,6 +2359,7 @@ impl CellShiftOverlay {
             })
             && (self.biff8_source.is_some()
                 || (self.biff8_row_ops.is_empty() && self.biff8_col_ops.is_empty()))
+            && !(self.biff8_source.is_some() && self.ooxml_source.is_some())
             && self
                 .biff8_row_ops
                 .iter()
@@ -2856,6 +2864,17 @@ impl CellShiftOverlay {
             biff8_source: wb.biff8_source,
             biff8_row_ops,
             biff8_col_ops,
+            ooxml_source: if wb.biff8_source.is_none()
+                && wb.xlsb_source.is_none()
+                && wb.office_source.is_none()
+                && wb.document_signature_source.is_none()
+                && wb.decrypted.is_none()
+                && !wb.load_incomplete
+            {
+                wb.package_digest_for_current_path()
+            } else {
+                None
+            },
             host_clean: Some(!wb.dirty),
             has_canvas_objects: true,
             has_gen6_metadata: true,
@@ -2869,7 +2888,7 @@ impl CellShiftOverlay {
                 .as_ref()
                 .filter(|f| f.is_valid())
                 .cloned(),
-            has_open_password: Some(wb.encryption.is_some()),
+            has_open_password: Some(wb.has_open_password() || wb.host_has_open_password),
             has_document_signature: Some(wb.document_signature_source.is_some()),
             external_links,
             external_links_omitted,
@@ -3782,9 +3801,12 @@ impl CellShiftOverlay {
                 changed = true;
             }
         }
-        if self.has_open_password == Some(false) && wb.encryption.is_some() {
+        if self.has_open_password == Some(false) && wb.has_open_password() {
             wb.encryption = None;
             changed = true;
+        }
+        if let Some(protected) = self.has_open_password {
+            wb.host_has_open_password = protected && !wb.has_open_password();
         }
         if self.has_gen6_metadata {
             if !self.external_links_omitted {
@@ -3826,41 +3848,8 @@ impl CellShiftOverlay {
         }
         wb.bump_coord_epoch();
         if is_clean_biff8_match {
-            wb.dirty = false;
-            wb.names_dirty = false;
-            wb.protection_dirty = false;
-            for dst in &mut wb.sheets {
-                dst.edited = false;
-                dst.styles_dirty = false;
-                dst.row_styles_dirty = false;
-                dst.col_styles_dirty = false;
-                dst.merges_dirty = false;
-                dst.cf_dirty = false;
-                dst.dv_dirty = false;
-                dst.notes_dirty = false;
-                dst.threads_dirty = false;
-                dst.freeze_dirty = false;
-                dst.layout_dirty = false;
-                dst.scenarios_dirty = false;
-                dst.ignored_errors_dirty = false;
-                dst.outline_pr_dirty = false;
-                dst.filter_dirty = false;
-                dst.page_dirty = false;
-                dst.charts_dirty = false;
-                dst.tab_color_dirty = false;
-                dst.tables_dirty = false;
-                dst.protect_dirty = false;
-                dst.protected_ranges_dirty = false;
-                dst.rich_dirty = false;
-                dst.hyperlinks_dirty = false;
-                dst.sparklines_dirty = false;
-                dst.textboxes_dirty = false;
-                dst.foreign_anchors_dirty = false;
-                dst.pictures_dirty = false;
-                dst.hidden_dirty = false;
-                dst.view_dirty = false;
-            }
-        } else if changed {
+            wb.clear_clean_snapshot_dirty_flags();
+        } else if changed || (!adopt_sheets && self.host_clean == Some(false)) {
             wb.dirty = true;
         }
         true
@@ -5171,5 +5160,73 @@ mod pivot_overlay_tests {
             "stale disk digest must never resurrect an oversized in-memory picture"
         );
         assert_eq!(deferred_huge.skipped_pictures(), 1);
+    }
+
+    #[test]
+    fn overlay_propagates_ooxml_source_only_for_eligible_workbooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_path = dir.path().join("plain.xlsx");
+        let enc_path = dir.path().join("enc.xlsx");
+
+        let mut base = Workbook::new_blank();
+        base.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        crate::xlsx::save_atomic(&plain_path, &base).unwrap();
+        let mut plain_wb = crate::xlsx::load(&plain_path).unwrap();
+        let plain_digest = plain_wb.package_digest_for_current_path().unwrap();
+
+        let plain_ov = CellShiftOverlay::capture(&plain_wb);
+        assert!(plain_ov.wire_valid());
+        assert_eq!(plain_ov.ooxml_source(), Some(plain_digest));
+        let json = serde_json::to_string(&plain_ov).unwrap();
+        let decoded: CellShiftOverlay = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.ooxml_source(), Some(plain_digest));
+
+        // Encrypted OOXML workbook also advertises its on-disk digest.
+        let mut enc_init = base.clone();
+        enc_init.encryption = Some(crate::crypto::EncryptionSettings::new("pw-overlay"));
+        crate::xlsx::save_atomic(&enc_path, &enc_init).unwrap();
+        let enc_wb = crate::xlsx::load_with_password(&enc_path, "pw-overlay").unwrap();
+        let enc_digest = enc_wb.package_digest_for_current_path().unwrap();
+        let enc_ov = CellShiftOverlay::capture(&enc_wb);
+        assert!(enc_ov.wire_valid());
+        assert_eq!(enc_ov.ooxml_source(), Some(enc_digest));
+
+        // Blank, BIFF8, signed, and load_incomplete workbooks omit ooxml_source.
+        let blank_ov = CellShiftOverlay::capture(&Workbook::new_blank());
+        assert!(blank_ov.ooxml_source().is_none());
+        assert!(!serde_json::to_string(&blank_ov).unwrap().contains("ooxml_source"));
+
+        let mut signed_wb = plain_wb.clone();
+        signed_wb.document_signature_source = Some([0x11; 32]);
+        assert!(CellShiftOverlay::capture(&signed_wb).ooxml_source().is_none());
+
+        let mut incomplete_wb = plain_wb.clone();
+        incomplete_wb.load_incomplete = true;
+        assert!(CellShiftOverlay::capture(&incomplete_wb).ooxml_source().is_none());
+
+        // Malformed overlay claiming both BIFF8 and OOXML sources fails wire validation.
+        let mut conflicting = plain_ov.clone();
+        conflicting.biff8_source = Some([0x22; 32]);
+        assert!(!conflicting.wire_valid());
+
+        // Dirty host (`host_clean == Some(false)`) marks a clean `!adopt_sheets` shared peer dirty
+        // even when overlay metadata has zero differences (cell-only edits on host).
+        plain_wb.dirty = true;
+        let dirty_ov = CellShiftOverlay::capture(&plain_wb);
+        assert_eq!(dirty_ov.host_clean(), Some(false));
+        let mut clean_peer = crate::xlsx::load(&plain_path).unwrap();
+        assert!(!clean_peer.dirty);
+        assert!(dirty_ov.apply_to(&mut clean_peer));
+        assert!(
+            clean_peer.dirty,
+            "clean shared peer joining dirty host must become dirty for failover"
+        );
     }
 }

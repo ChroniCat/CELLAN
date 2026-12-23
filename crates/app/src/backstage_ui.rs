@@ -35,8 +35,12 @@ pub(crate) struct BackstageCtx {
     pub(crate) link_count: usize,
     pub(crate) file_size_txt: Option<String>,
     pub(crate) has_encryption: bool,
+    pub(crate) has_file_sharing_password: bool,
+    pub(crate) read_only_recommended: bool,
     pub(crate) recent_entries: Vec<HomeRecentEntry>,
     pub(crate) share: Option<BackstageShareInfo>,
+    /// 仅「新建」页需要。
+    pub(crate) my_templates: Vec<crate::my_templates::Item>,
 }
 
 pub(crate) enum BackstageAction {
@@ -50,7 +54,9 @@ pub(crate) enum BackstageAction {
     OpenRecovery,
     SaveAs,
     ExportPdf,
+    ExportImage,
     ExportCleanCopy,
+    WorkbookSlimmer,
     ProtectSheet,
     #[allow(dead_code)]
     CheckUpdate,
@@ -58,7 +64,12 @@ pub(crate) enum BackstageAction {
     RegisterFileAssoc,
     ClearOpenPassword,
     OpenEncryptDialog,
+    OpenFileSharingDialog,
+    OpenBatchConvert,
     CreateFromTemplate(usize),
+    UseMyTemplate(String),
+    ManageTemplates,
+    SaveAsTemplate,
     BrowseOpen,
     OpenRecent(PathBuf),
     PrintPreview,
@@ -384,6 +395,16 @@ pub(crate) fn show_backstage(
                                             actions.push(BackstageAction::SaveAs);
                                             close = true;
                                         }
+                                        if ui_kit::secondary_button(ui, pick("存为模板…", "Save as Template…"))
+                                            .on_hover_text(pick(
+                                                "存进模板库，以后从首页或「新建」直接套用",
+                                                "Reuse it later from Home or New",
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(BackstageAction::SaveAsTemplate);
+                                            close = true;
+                                        }
                                         if ui_kit::secondary_button(ui, pick("导出 PDF…", "Export PDF…")).clicked() {
                                             actions.push(BackstageAction::ExportPdf);
                                             close = true;
@@ -434,7 +455,10 @@ pub(crate) fn show_backstage(
                                             close = true;
                                         }
                                         if bs.has_encryption {
-                                            if ui_kit::secondary_button(ui, pick("取消打开密码", "Remove Password")).clicked() {
+                                            if ui_kit::secondary_button(ui, pick("修改密码…", "Change Password…")).clicked() {
+                                                actions.push(BackstageAction::OpenEncryptDialog);
+                                            }
+                                            if ui_kit::secondary_button(ui, pick("取消打开密码…", "Remove Password…")).clicked() {
                                                 actions.push(BackstageAction::ClearOpenPassword);
                                             }
                                             ui.label(
@@ -447,6 +471,15 @@ pub(crate) fn show_backstage(
                                             );
                                         } else if ui_kit::secondary_button(ui, pick("用密码加密…", "Encrypt with Password…")).clicked() {
                                             actions.push(BackstageAction::OpenEncryptDialog);
+                                        }
+                                        let sharing_btn = if bs.has_file_sharing_password || bs.read_only_recommended {
+                                            pick("修改密码与只读建议（已启用）…", "Modify Password & Read-Only (Active)…")
+                                        } else {
+                                            pick("修改密码与只读建议…", "Modify Password & Read-Only…")
+                                        };
+                                        if ui_kit::secondary_button(ui, sharing_btn).clicked() {
+                                            actions.push(BackstageAction::OpenFileSharingDialog);
+                                            close = true;
                                         }
                                     });
                                     if let Some(cb) = render_audit.take() {
@@ -464,6 +497,33 @@ pub(crate) fn show_backstage(
                                     .color(bs_pal.text),
                             );
                             ui.add_space(12.0);
+                            if !bs.my_templates.is_empty() {
+                                let heading = |text: &str| {
+                                    egui::RichText::new(text.to_owned())
+                                        .font(ui_kit::medium_in(ctx, 13.0))
+                                        .color(bs_pal.text)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(heading(pick("我的模板", "My Templates")));
+                                    ui.add_space(8.0);
+                                    if ui_kit::link_button(ui, pick("管理模板", "Manage")).clicked() {
+                                        actions.push(BackstageAction::ManageTemplates);
+                                        close = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                let card = Vec2::new(224.0, 132.0);
+                                let cols = ((ui.available_width() + 14.0) / (card.x + 14.0)) as usize;
+                                if let Some(crate::my_templates::Event::Use(file)) =
+                                    crate::my_templates::cards(ui, &bs.my_templates, cols, card, 14.0, false)
+                                {
+                                    actions.push(BackstageAction::UseMyTemplate(file));
+                                    close = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(heading(pick("内置模板", "Built-in Templates")));
+                                ui.add_space(8.0);
+                            }
                             let previews = templates::previews();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
@@ -566,6 +626,28 @@ pub(crate) fn show_backstage(
                             ui.horizontal_wrapped(|ui| {
                                 if ui_kit::primary_button(ui, pick("创建 PDF", "Create PDF")).clicked() {
                                     actions.push(BackstageAction::ExportPdf);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(ui, pick("导出高清图片…", "Export HD Image…")).clicked() {
+                                    actions.push(BackstageAction::ExportImage);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    pick("批量格式转换…", "Batch Convert Files…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(BackstageAction::OpenBatchConvert);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    pick("工作簿瘦身…", "Workbook Slimmer…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(BackstageAction::WorkbookSlimmer);
                                     close = true;
                                 }
                                 if ui_kit::secondary_button(
@@ -800,10 +882,11 @@ pub(crate) fn show_options_dialog(
     let mut do_open_history = false;
     let mut do_open_profile = false;
 
-    ui_kit::window(ctx, pick("CELLAN 选项", "CELLAN Options"), 560.0)
+    ui_kit::window(ctx, pick("CELLAN 选项", "CELLAN Options"), 700.0)
         .id_salt("cellan_options_dialog")
         .open(&mut open)
         .resizable(false)
+        .scrollable(false)
         .show(ctx, |ui| {
             let pal = theme::palette();
             let tab_labels = [
@@ -813,14 +896,15 @@ pub(crate) fn show_options_dialog(
                 pick("更新与协作", "Updates & Collab"),
                 pick("错误检查", "Error Checking"),
             ];
-            ui_kit::dialog_tabs(ui, opts.tab, &tab_labels);
-            ui.add_space(6.0);
-            let max_body_h = (ctx.screen_rect().height() - 136.0).max(240.0);
+            let body_h = (ctx.screen_rect().height() - 164.0).clamp(240.0, 640.0);
+            let mut body = ui_kit::dialog_side_tabs(ui, opts.tab, &tab_labels, body_h);
             egui::ScrollArea::vertical()
                 .id_salt(("options_tab_body", *opts.tab))
-                .auto_shrink([false, true])
-                .max_height(max_body_h)
-                .show(ui, |ui| match *opts.tab {
+                .auto_shrink([false, false])
+                .show(&mut body, |ui| {
+                // 给滚动条让位，右侧控件不贴边。
+                ui.set_max_width(ui.available_width() - 10.0);
+                match *opts.tab {
                 0 => {
                     let cur_accent = theme::AppAccent::from_u8(opts.prefs.accent);
                     dlg_section(ui, pick("界面主题", "Theme"));
@@ -1657,8 +1741,9 @@ pub(crate) fn show_options_dialog(
                         .color(pal.text_weak),
                     );
                 }
+                }
+                ui_kit::scroll_to_focused_control(ui);
             });
-            ui.add_space(8.0);
             ui_kit::footer(ui, |ui| {
                 if ui_kit::primary_button(ui, pick("完成", "Done")).clicked() {
                     open = false;
@@ -1725,8 +1810,11 @@ mod tests {
             link_count: 0,
             file_size_txt: None,
             has_encryption: false,
+            has_file_sharing_password: false,
+            read_only_recommended: false,
             recent_entries: Vec::new(),
             share: None,
+            my_templates: Vec::new(),
         };
         let mut audit_rendered = false;
         let mut actions = Vec::new();
@@ -1896,8 +1984,11 @@ mod tests {
             link_count: 0,
             file_size_txt: None,
             has_encryption: false,
+            has_file_sharing_password: false,
+            read_only_recommended: false,
             recent_entries: Vec::new(),
             share: None,
+            my_templates: Vec::new(),
         };
         let mut info_out = egui::FullOutput::default();
         for _ in 0..2 {

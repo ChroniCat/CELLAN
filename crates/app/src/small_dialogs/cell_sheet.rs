@@ -17,7 +17,7 @@ use crate::doc_session::{DocAnalysisState, DocCollabState, DocViewState, TabSlot
 use crate::small_dialogs::what_if_formula::parse_rect;
 use crate::small_dialogs::{dv_choice, dv_text};
 use crate::{
-    bold_font, cell_family, excel_multiselect_addin, net, parse_a1_ref, rich_edit, theme, tokens,
+    bold_font, cell_family, data_dialogs_ui, excel_multiselect_addin, net, parse_a1_ref, rich_edit, theme, tokens,
     ui_kit, ui_prefs, validation, DvEditMeta,
 };
 use eframe::egui::{self, Color32, FontId, Key, Stroke};
@@ -117,6 +117,7 @@ pub(crate) trait CellSheetHost {
         sheetcore::tx::RecalcScope::None
     }
     fn sync_wrap_rows_for_cols(&mut self, _cols: &[u32], _attach_to_undo: Option<u64>) {}
+    fn open_cascade_dv_wizard(&mut self) {}
 }
 
 // ============================================================================
@@ -138,6 +139,8 @@ pub(crate) fn cf_quick_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
     )
     .open(&mut open)
     .default_width(if en { 440.0_f32 } else { 420.0_f32 })
+    .id_salt("cf_quick_rules")
+    .beside_grid()
     .show(egui_ctx, |ui| {
         let pal = theme::palette();
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -164,6 +167,8 @@ pub(crate) fn dv_quick_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
     ui_kit::window(egui_ctx, tr("数据验证", "Data Validation"), 400.0)
         .open(&mut open)
         .default_width(360.0)
+        .id_salt("dv_quick_actions")
+        .beside_grid()
         .show(egui_ctx, |ui| {
             let pal = theme::palette();
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -806,6 +811,7 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
         .cloned();
     let mut meta = DvEditMeta {
         rects: rects.clone(),
+        target: Some((sh.identity, sh.coordinate_revision())),
         ..Default::default()
     };
     let mut draft = if let Some(orig) = found {
@@ -840,6 +846,105 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
     draft.ranges = rects;
     ctx.data_dlg.dv_edit_meta = meta;
     ctx.data_dlg.dv_edit = Some(draft);
+}
+
+/// 数据验证窗口记录的应用区域此刻是否仍然有效。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DvTarget {
+    /// 未记录来源表，沿用当前表。
+    Unpinned,
+    /// 区域仍有效，附所在工作表下标。
+    Sheet(usize),
+    /// 工作表已删除，或增删、移动过行列，原坐标可能指向别的数据。
+    Stale,
+}
+
+fn dv_dialog_target(wb: &Workbook, meta: &DvEditMeta) -> DvTarget {
+    let Some((identity, revision)) = meta.target else {
+        return DvTarget::Unpinned;
+    };
+    wb.sheets
+        .iter()
+        .position(|s| s.identity == identity && s.coordinate_revision() == revision)
+        .map_or(DvTarget::Stale, DvTarget::Sheet)
+}
+
+/// 把窗口的应用区域改为当前选区，保留用户已填写的规则内容。
+fn retarget_dv_dialog(
+    wb: &Workbook,
+    sheet_idx: usize,
+    sel_rects: &[(u32, u32, u32, u32)],
+    meta: &mut DvEditMeta,
+    draft: &mut sheetcore::dv::DataValidation,
+) {
+    let sh = wb.sheet(sheet_idx);
+    if meta.target.map(|(identity, _)| identity) != Some(sh.identity) {
+        meta.source_rule = None;
+    }
+    let same_ranges: Vec<_> = meta
+        .source_rule
+        .iter()
+        .flat_map(|orig| sh.dv.iter().filter(|r| r.same_rule(orig)))
+        .flat_map(|r| r.ranges.iter().copied())
+        .collect();
+    meta.has_other_same =
+        !same_ranges.is_empty() && !validation::ranges_cover_rects(sel_rects, &same_ranges);
+    meta.apply_to_same &= meta.has_other_same;
+    meta.extend_notice = false;
+    meta.rects = sel_rects.to_vec();
+    meta.target = Some((sh.identity, sh.coordinate_revision()));
+    draft.ranges = sel_rects.to_vec();
+}
+
+/// 窗口顶部的「应用于」一行。窗口不锁表格，用户会点选别处查看数据，因此必须写明规则落在哪里。
+fn dv_target_row(
+    ui: &mut egui::Ui,
+    wb: &Workbook,
+    sheet_idx: usize,
+    target: DvTarget,
+    rects: &[(u32, u32, u32, u32)],
+    sel_rects: &[(u32, u32, u32, u32)],
+) -> bool {
+    let tr = crate::i18n::pick;
+    let pal = theme::palette();
+    if target == DvTarget::Stale {
+        ui_kit::state_banner(
+            ui,
+            ui_kit::StateKind::Warn,
+            tr("原应用区域已失效", "The original range is no longer valid"),
+            tr(
+                "窗口打开后工作表的行列有变动。请选中要设置的单元格，再点「改用当前选区」。",
+                "Rows or columns changed while this window was open. Select the cells, then click Use Selection.",
+            ),
+        );
+    }
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        if let DvTarget::Sheet(si) = target {
+            let range = data_dialogs_ui::format_cf_union_ranges(rects);
+            let text = if si == sheet_idx {
+                range
+            } else {
+                format!("{}!{range}", wb.sheet(si).name)
+            };
+            ui.label(
+                egui::RichText::new(tr("应用于", "Applies to"))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&text).font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&text);
+        }
+        if target != DvTarget::Sheet(sheet_idx) || rects != sel_rects {
+            clicked = ui_kit::compact_button(ui, tr("改用当前选区", "Use Selection")).clicked();
+        }
+    });
+    clicked
 }
 
 fn dv_kind_label(k: &sheetcore::dv::DvKind) -> &'static str {
@@ -893,25 +998,53 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let tab_id = egui::Id::new("data_validation_tab");
-    let (mut draft, open, mut apply, cancel, export_copy, reset_all) = {
+    let sel_rects = host.sel_rects();
+    let pill_add_id = egui::Id::new("data_validation_pill_add_buf");
+    let (mut draft, open, mut apply, cancel, export_copy, reset_all, target, open_cascade_wizard) = {
         let ctx = host.ctx_mut();
         let Some(mut draft) = ctx.data_dlg.dv_edit.take() else {
             return;
         };
         let mut export_copy = false;
+        let mut open_cascade_wizard = false;
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
         let mut reset_all = false;
+        let mut target = dv_dialog_target(ctx.wb, &ctx.data_dlg.dv_edit_meta);
+        let mut pill_add_buf = egui_ctx
+            .data(|d| d.get_temp::<String>(pill_add_id))
+            .unwrap_or_default();
         ui_kit::window(
             egui_ctx,
             tr("数据验证", "Data Validation"),
-            if en { 460.0_f32 } else { 420.0_f32 },
+            if en { 460.0_f32 } else { 440.0_f32 },
         )
+        .id_salt("data_validation_editor")
+        .beside_grid()
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .show(egui_ctx, |ui| {
+            if target != DvTarget::Unpinned
+                && dv_target_row(
+                    ui,
+                    ctx.wb,
+                    *ctx.sheet_idx,
+                    target,
+                    &ctx.data_dlg.dv_edit_meta.rects,
+                    &sel_rects,
+                )
+            {
+                retarget_dv_dialog(
+                    ctx.wb,
+                    *ctx.sheet_idx,
+                    &sel_rects,
+                    &mut ctx.data_dlg.dv_edit_meta,
+                    &mut draft,
+                );
+                target = dv_dialog_target(ctx.wb, &ctx.data_dlg.dv_edit_meta);
+            }
             let mut tab = egui_ctx
                 .data(|d| d.get_temp::<u8>(tab_id))
                 .unwrap_or_default();
@@ -1052,7 +1185,56 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                                                 &mut draft.multi_select,
                                                 tr("允许多选", "Allow multiple selections"),
                                             );
+                                            ui.add_space(8.0);
+                                            ui.checkbox(
+                                                &mut draft.pill_style,
+                                                tr("选项彩色标签", "Colored option pills"),
+                                            );
                                         });
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui_kit::compact_button(
+                                                ui,
+                                                tr("多级联动向导…", "Cascading Wizard..."),
+                                            )
+                                            .on_hover_text(tr(
+                                                "可视化配置二级或三级联动下拉列表",
+                                                "Configure 2-level or 3-level cascading dropdown lists",
+                                            ))
+                                            .clicked()
+                                            {
+                                                open_cascade_wizard = true;
+                                            }
+                                            let f1_upper = draft.f1.to_ascii_uppercase();
+                                            if draft.cascade_clear
+                                                || f1_upper.contains("INDIRECT(")
+                                            {
+                                                ui.checkbox(
+                                                    &mut draft.cascade_clear,
+                                                    tr(
+                                                        "上级变更时自动清空失效值",
+                                                        "Auto-clear stale value on parent change",
+                                                    ),
+                                                );
+                                            }
+                                        });
+                                        if draft.pill_style {
+                                            let mut probe = draft.clone();
+                                            probe.f1 = normalize_dv_list_source(ctx.wb, &probe.f1);
+                                            let preview_opts = sheetcore::dv::list_items_wb(
+                                                ctx.wb,
+                                                *ctx.sheet_idx,
+                                                &probe,
+                                                ctx.sel.0,
+                                                ctx.sel.1,
+                                            )
+                                            .unwrap_or_default();
+                                            crate::option_pills::show_dv_pill_color_editor(
+                                                ui,
+                                                &mut draft,
+                                                &preview_opts,
+                                                &mut pill_add_buf,
+                                            );
+                                        }
                                         if draft.multi_select {
                                             ui.horizontal_wrapped(|ui| {
                                                 export_copy = ui_kit::compact_button(
@@ -1184,12 +1366,26 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                 |ui| {
                     // right_to_left: 先放「取消」（最右），再放「确定」（位于其左侧）=> [确定] [取消]
                     cancel = ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked();
-                    apply = ui_kit::primary_button(ui, tr("确定", "OK")).clicked();
+                    ui.add_enabled_ui(target != DvTarget::Stale, |ui| {
+                        apply = ui_kit::primary_button(ui, tr("确定", "OK")).clicked();
+                    });
                 },
             );
         });
-        (draft, open, apply, cancel, export_copy, reset_all)
+        // 「导出副本」同样会先提交规则，区域失效时一并拦下。
+        export_copy &= target != DvTarget::Stale;
+        egui_ctx.data_mut(|d| d.insert_temp(pill_add_id, pill_add_buf));
+        (draft, open, apply, cancel, export_copy, reset_all, target, open_cascade_wizard)
     };
+    if open_cascade_wizard {
+        egui_ctx.data_mut(|d| {
+            d.remove::<u8>(tab_id);
+            d.remove::<String>(pill_add_id);
+        });
+        host.ctx_mut().data_dlg.dv_edit_meta = DvEditMeta::default();
+        host.open_cascade_dv_wizard();
+        return;
+    }
     if reset_all {
         let ranges = std::mem::take(&mut draft.ranges);
         draft = sheetcore::dv::DataValidation {
@@ -1204,11 +1400,22 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
         None
     };
     apply |= export_path.is_some();
+    // 用户可能已切到别的表查看数据；规则要写回打开窗口时的那张表。
+    if apply
+        && let DvTarget::Sheet(si) = target
+        && si != *host.ctx_mut().sheet_idx
+        && !host.switch_sheet_view(si)
+    {
+        host.ctx_mut().data_dlg.dv_edit = Some(draft);
+        return;
+    }
     if apply || cancel || !open {
-        egui_ctx.data_mut(|d| d.remove::<u8>(tab_id));
+        egui_ctx.data_mut(|d| {
+            d.remove::<u8>(tab_id);
+            d.remove::<String>(pill_add_id);
+        });
     }
     if apply {
-        let sel_rects = host.sel_rects();
         let (target_rects, clearing, rule) = {
             let ctx = host.ctx_mut();
             let meta = std::mem::take(&mut ctx.data_dlg.dv_edit_meta);

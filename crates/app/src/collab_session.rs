@@ -183,12 +183,15 @@ pub(crate) fn parked_tab_has_pending_outbox(doc: &DocSession) -> bool {
     has_drainable_pending_outbox(doc.core.net.as_ref(), &doc.state.collab)
 }
 
-/// 后台挂起标签页是否需要由 `SessionMonitor` 持续跟踪无感故障转移。
+/// 后台挂起标签页是否需要由 `SessionMonitor` 持续跟踪无感故障转移或首次共享盘发现。
 pub(crate) fn parked_tab_needs_failover_monitor(doc: &DocSession) -> bool {
     doc.core.wb.path.is_some()
         && doc.state.collab.auto_share
         && ((doc.state.collab.room_lost && doc.core.net.is_some())
-            || parked_tab_awaits_rejoin(doc))
+            || parked_tab_awaits_rejoin(doc)
+            || (doc.core.net.is_none()
+                && !doc.core.wb.dirty
+                && doc.state.collab.awaiting_initial_discovery))
 }
 
 /// 后台标签的接管连接失败后没有网络对象，但仍须继续寻找接任的主持人。

@@ -226,6 +226,10 @@ impl AiConfig {
         !self.api_key.trim().is_empty()
     }
 
+    pub(crate) fn validate_endpoint(&self) -> Result<(), String> {
+        self.endpoint().map(|_| ())
+    }
+
     pub fn to_provider_config(&self) -> ModelProviderConfig {
         ModelProviderConfig {
             provider_id: self.provider_id.clone(),

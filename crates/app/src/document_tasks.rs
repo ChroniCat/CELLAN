@@ -186,6 +186,11 @@ pub(crate) struct AuditSaveContext {
     pub merge_attributions: std::collections::HashMap<(u64, (u32, u32, u32, u32)), sheetcore::audit::AuditAuthor>,
     pub bulk_ops: Vec<(String, sheetcore::audit::AuditAuthor, String, String)>,
     pub structural_ops: Vec<(String, sheetcore::audit::AuditAuthor, sheetcore::structural::Structural)>,
+    /// 本轮每步操作，随提交一并签入
+    pub steps: Vec<sheetcore::audit_ops::OpStep>,
+    /// 有未被撤销的操作：即使净内容没变（如改完又手动改回）也要留下记录
+    pub force_steps: bool,
+    pub committed_step_seq: u64,
     pub co_signers: Vec<sheetcore::audit::PeerAttestationInput>,
     pub external_gap_hash: Option<String>,
     /// 本次保存快照捕获的事件游标，供保存完成回执精准消费而不清除飞行期间并发新增的事件
@@ -194,13 +199,15 @@ pub(crate) struct AuditSaveContext {
     pub committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
     pub committed_attest_seqs: std::collections::HashMap<u32, u64>,
     pub had_external_gap: bool,
-    /// 本次保存启动时的 `rev.len()` 游标，用于在统一面板中精准区分“已签名落盘”与“飞行期间新增待保存”
+    /// 本次保存启动时的编辑记录绝对序号（含已从内存裁掉的旧记录），用于在统一面板中精准区分“已签名落盘”与“飞行期间新增待保存”
     pub committed_rev_len: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct AuditSaveReceipt {
     pub baseline: std::sync::Arc<Workbook>,
+    /// 已随提交签入的操作步骤游标；本次没有产生提交时为 0，步骤留待下次
+    pub committed_step_seq: u64,
     pub committed_bulk_seq: u64,
     pub committed_structural_seq: u64,
     pub committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
@@ -598,6 +605,8 @@ pub(crate) struct DocumentTasks {
     pub multiselect_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 下一次保存时自动附加防篡改审计提交所需的基线与署名上下文（由 `start_save_checked` 消费）
     pub next_audit_ctx: Option<AuditSaveContext>,
+    /// 最近一次发起保存时的本机编辑记录绝对序号（无审计链时也据此区分已保存与待保存）
+    pub audit_rev_mark: usize,
     /// 后台保存线程回传的新审计基线与消费游标通道（不改动 `PendingSave` 签名，兼容既有单测）
     audit_baseline_rx: Option<Receiver<AuditSaveReceipt>>,
     /// 最近一次审计保存完成后的回执快照（供 `main.rs` 精准推进基线、清理已提交事件并广播 `AuditSync`）
@@ -2352,6 +2361,7 @@ impl DocumentTasks {
                 .extension()
                 .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"));
             struct AuditSavePendingMeta {
+                committed_step_seq: u64,
                 committed_bulk_seq: u64,
                 committed_structural_seq: u64,
                 committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
@@ -2367,6 +2377,7 @@ impl DocumentTasks {
             if is_xls {
                 if let Some(ctx) = audit_ctx {
                     audit_saved_meta = Some(AuditSavePendingMeta {
+                        committed_step_seq: 0,
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
@@ -2471,6 +2482,7 @@ impl DocumentTasks {
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
                     let rollups_before = existing_log.rollups.len();
+                    let head_seq_before = existing_log.head_seq();
                     let existing_head_hash = existing_log.head_state_hash().map(str::to_string);
                     let existing_is_v1 = existing_head_hash
                         .as_deref()
@@ -2506,6 +2518,7 @@ impl DocumentTasks {
                     let had_gap_before = ctx.had_external_gap || effective_gap.is_some();
                     if let Some(base) = ctx.baseline.as_deref() {
                         let mut next_log = (**existing_log).clone();
+                        next_log.staged_steps = ctx.steps;
                         if upgrade_strict {
                             next_log.set_strict_tamper_alert();
                         }
@@ -2527,10 +2540,11 @@ impl DocumentTasks {
                             &ctx.co_signers,
                             effective_gap.clone(),
                             commit_ts,
-                            state_changed || upgrade_strict,
+                            state_changed || upgrade_strict || ctx.force_steps,
                         ) {
                             Ok(Some(_)) => {
                                 next_log.bind_workbook_sheets(&mut snapshot);
+                                crate::audit_store::archive_folded(&mut next_log);
                                 snapshot.audit.log = Some(next_log.into_shared());
                                 snapshot.audit.stripped_marker = None;
                                 snapshot.audit.parse_error = None;
@@ -2574,8 +2588,14 @@ impl DocumentTasks {
                                 String::new(),
                             ));
                         }
-                        if !delta.is_empty() || state_changed || effective_gap.is_some() || upgrade_strict {
+                        if !delta.is_empty()
+                            || state_changed
+                            || effective_gap.is_some()
+                            || upgrade_strict
+                            || ctx.force_steps
+                        {
                             let mut next_log = (**existing_log).clone();
+                            next_log.staged_steps = ctx.steps;
                             if upgrade_strict {
                                 next_log.set_strict_tamper_alert();
                             }
@@ -2593,6 +2613,7 @@ impl DocumentTasks {
                             ) {
                                 Ok(_) => {
                                     next_log.bind_workbook_sheets(&mut snapshot);
+                                    crate::audit_store::archive_folded(&mut next_log);
                                     snapshot.audit.log = Some(next_log.into_shared());
                                     snapshot.audit.stripped_marker = None;
                                     snapshot.audit.parse_error = None;
@@ -2633,7 +2654,13 @@ impl DocumentTasks {
                                 final_head_hash.unwrap_or(cur_state_hash.as_str()).to_string()
                             }
                         });
+                    let steps_signed = snapshot
+                        .audit
+                        .log
+                        .as_ref()
+                        .is_some_and(|l| l.head_seq() > head_seq_before);
                     audit_saved_meta = Some(AuditSavePendingMeta {
+                        committed_step_seq: if steps_signed { ctx.committed_step_seq } else { 0 },
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
@@ -2868,6 +2895,7 @@ impl DocumentTasks {
                     {
                         let _ = atx.send(AuditSaveReceipt {
                             baseline,
+                            committed_step_seq: meta.committed_step_seq,
                             committed_bulk_seq: meta.committed_bulk_seq,
                             committed_structural_seq: meta.committed_structural_seq,
                             committed_merge_seqs: meta.committed_merge_seqs,

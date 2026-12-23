@@ -8,7 +8,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::canvas_objects;
 use crate::debug_flags;
-use crate::doc_session::{TabSlot, default_auto_share, opening_zoom};
+use crate::doc_session::{TabSlot, default_auto_share};
 use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks};
 use crate::open_formulas;
 use crate::recent;
@@ -439,6 +439,22 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
 }
 
 fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
+    {
+        let (c, _) = host.io_mut();
+        if c.workspace.has_open_workbook {
+            let loading = c.tasks.open_rx.is_some() || c.tasks.open_path.is_some();
+            if let Some(pos) = crate::open_positions::capture_from_doc(
+                c.wb,
+                *c.sheet_idx,
+                *c.sel,
+                c.doc.view.scroll,
+                &c.doc.view.sheet_views,
+                loading,
+            ) {
+                crate::open_positions::save_position(pos);
+            }
+        }
+    }
     host.detach_session_for_navigation();
     {
         let (c, a) = host.io_mut();
@@ -594,8 +610,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                                     worker: None,
                                     path: wb_path,
                                     my_pubkey: cached_pubkey.clone(),
-                                    protected: wb.encryption.is_some()
-                                        || wb.source_encryption.is_some(),
+                                    protected: wb.password_protected(),
                                     views_key,
                                     legacy_rev: false,
                                 }
@@ -650,7 +665,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                             worker: aux_worker,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -755,7 +770,7 @@ pub(crate) fn open_path_with_password_inner(
                             worker: None,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -771,7 +786,10 @@ pub(crate) fn open_path_with_password_inner(
                     );
                 }
                 Err(e) => {
-                    if reprompt_on_err {
+                    // 只有密码不对才值得再输一次。文件损坏、受权限保护时照实说明。
+                    let wrong = sheetcore::crypto::OpenDenied::of(&e)
+                        == Some(sheetcore::crypto::OpenDenied::WrongPassword);
+                    if reprompt_on_err && wrong {
                         let _ = tx.send(OpenMsg::PasswordFailed(path, format!("{e:#}")));
                     } else {
                         let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -1010,7 +1028,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 }
                 // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
                 let (new_uid, reveal_probe, wb_path, aux_pending) = {
-                    let (c, _) = host.io_mut();
+                    let (c, a) = host.io_mut();
                     c.tasks.busy = false;
                     c.tasks.open_label = None;
                     c.tasks.clear_open_ctrl();
@@ -1031,7 +1049,6 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.tasks.open_tracked_revs = c.tasks.open_recalc_revs.clone();
                     c.tasks.open_baseline_fp =
                         Some(document_tasks::OpenBaselineFingerprint::capture(c.wb));
-                    c.doc.view.sheet_views.clear();
                     c.doc.calc.manual_calc = c.wb.calc_manual;
                     // A save or an AI read must treat first-paint caches as pending until
                     // the open worker certifies them or publishes its calculation.
@@ -1052,18 +1069,29 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.doc.calc.pending_dep_updates.clear();
                     c.doc.calc.open_edited_keys.clear();
                     c.doc.calc.open_edited_keys_overflow = false;
-                    *c.sheet_idx = c.wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
-                    c.doc.view.zoom = opening_zoom(c.wb.sheet(*c.sheet_idx).zoom_scale);
+                    let local_pos = c.wb.path.as_deref().and_then(crate::open_positions::lookup);
+                    let resolved = crate::open_positions::resolve_open_view(
+                        c.wb,
+                        a.prefs.grid_density,
+                        local_pos.as_ref(),
+                    );
+                    *c.sheet_idx = resolved.sheet_idx;
+                    c.doc.view.sheet_views = resolved.sheet_views;
+                    c.doc.view.zoom = resolved.zoom;
+                    c.doc.view.show_gridlines = resolved.show_gridlines;
+                    c.doc.view.show_headings = resolved.show_headings;
                     // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
                     let reveal_probe = if std::env::var("SC_SEL").is_err()
                         && std::env::var("SC_SEL_STEP").is_err()
                     {
-                        *c.sel = (0, 0);
-                        None
+                        *c.sel = resolved.sel;
+                        *c.sel_end = resolved.sel;
+                        c.doc.view.scroll = resolved.scroll;
+                        Some(resolved.reveal_sel)
                     } else {
+                        c.doc.view.scroll = Vec2::ZERO;
                         Some(std::env::var("SC_SCROLL_Y").is_err())
                     };
-                    c.doc.view.scroll = Vec2::ZERO;
                     *c.doc_gen = 0;
                     c.doc.audit.rev.clear();
                     c.doc.analysis.views.clear();
@@ -1177,8 +1205,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     let (c, _) = host.io_mut();
                     if c.tasks.pending_host {
                         c.tasks.pending_host = false;
+                        c.doc.collab.awaiting_initial_discovery = false;
                         0u8
                     } else if let Some(addr) = c.tasks.pending_join.take() {
+                        c.doc.collab.awaiting_initial_discovery = false;
                         drop(c);
                         host.set_join_addr(addr);
                         1u8
@@ -1190,8 +1220,14 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     {
                         // UNC 网络共享路径推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
                         c.doc.collab.auto_tick = None;
+                        c.doc.collab.awaiting_initial_discovery =
+                            c.net.is_none() && c.doc.collab.auto_share && !c.wb.dirty;
                         2u8
                     } else {
+                        c.doc.collab.awaiting_initial_discovery = c.wb.path.is_some()
+                            && c.net.is_none()
+                            && c.doc.collab.auto_share
+                            && !c.wb.dirty;
                         3u8
                     }
                 };
@@ -1585,7 +1621,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 let rebuild_deps = {
                     let (c, _) = host.io_mut();
                     c.doc.calc.deps_pending = false;
-                    *c.status = format!("密码验证失败：{err}");
+                    *c.status = err.clone();
                     wait_for_open_password(c.tasks, &path, err);
                     if !c.doc.calc.deps_built {
                         c.doc.calc.deps_built = true;
@@ -1683,11 +1719,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     ) {
                         audit_banner = Some(b);
                     }
-                    c.doc.audit.audit_state.rev_count_at_last_save = if c.wb.audit.log.is_some() {
-                        c.doc.audit.rev.len().saturating_sub(live_new_len)
-                    } else {
-                        0
-                    };
+                    c.doc.audit.audit_state.rev_count_at_last_save =
+                        c.doc.audit.rev.len().saturating_sub(live_new_len);
                     let _ = aux.device_pubkey;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1771,6 +1804,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     };
     let mut recent_updates: Vec<Vec<PathBuf>> = Vec::new();
     let mut duplicates = Vec::new();
+    let mut parked_auto_join: Vec<u64> = Vec::new();
     {
         let (c, a) = host.io_mut();
         for tab in &mut c.workspace.tabs {
@@ -1826,15 +1860,25 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
-                        doc.core.sheet_idx = doc
+                        let local_pos = doc
                             .core
                             .wb
-                            .sheets
-                            .iter()
-                            .position(|s| !s.hidden)
-                            .unwrap_or(0);
-                        doc.state.view.zoom =
-                            opening_zoom(doc.core.wb.sheet(doc.core.sheet_idx).zoom_scale);
+                            .path
+                            .as_deref()
+                            .and_then(crate::open_positions::lookup);
+                        let resolved = crate::open_positions::resolve_open_view(
+                            &doc.core.wb,
+                            a.prefs.grid_density,
+                            local_pos.as_ref(),
+                        );
+                        doc.core.sheet_idx = resolved.sheet_idx;
+                        doc.core.sel = resolved.sel;
+                        doc.core.sel_end = resolved.sel;
+                        doc.state.view.scroll = resolved.scroll;
+                        doc.state.view.zoom = resolved.zoom;
+                        doc.state.view.show_gridlines = resolved.show_gridlines;
+                        doc.state.view.show_headings = resolved.show_headings;
+                        doc.state.view.sheet_views = resolved.sheet_views;
                         doc.state.calc.deps_built = false;
                         doc.core.tasks.checking_open_formulas = checking_formulas;
                         doc.core.tasks.refresh_pivots_on_open = doc
@@ -1896,11 +1940,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             }
                             doc.state.audit.audit_state = audit_st;
                             doc.state.audit.audit_state.rev_count_at_last_save =
-                                if doc.core.wb.audit.log.is_some() {
-                                    doc.state.audit.rev.len()
-                                } else {
-                                    0
-                                };
+                                doc.state.audit.rev.len();
                             if let Some(b) = audit_banner {
                                 doc.state.load.notice = Some(b);
                             }
@@ -1931,6 +1971,18 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             build_load_incomplete_notice(&doc.core.wb, d, doc.core.doc_uid)
                         }) {
                             doc.state.load.notice = Some(banner);
+                        }
+                        if doc.core.wb.path.is_some()
+                            && doc.core.net.is_none()
+                            && doc.state.collab.auto_share
+                            && !doc.core.wb.dirty
+                            && !doc.core.tasks.pending_host
+                            && doc.core.tasks.pending_join.is_none()
+                        {
+                            doc.state.collab.awaiting_initial_discovery = true;
+                            parked_auto_join.push(doc.core.doc_uid);
+                        } else {
+                            doc.state.collab.awaiting_initial_discovery = false;
                         }
                     }
                     OpenMsg::DepsReady(deps, links) => {
@@ -1985,11 +2037,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                                 );
                                 doc.state.audit.audit_state = audit_st;
                                 doc.state.audit.audit_state.rev_count_at_last_save =
-                                    if doc.core.wb.audit.log.is_some() {
-                                        doc.state.audit.rev.len()
-                                    } else {
-                                        0
-                                    };
+                                    doc.state.audit.rev.len();
                                 if let Some(b) = audit_banner {
                                     doc.state.load.notice = Some(b);
                                 }
@@ -2110,11 +2158,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             )
                         };
                         doc.state.audit.audit_state.rev_count_at_last_save =
-                            if doc.core.wb.audit.log.is_some() {
-                                doc.state.audit.rev.len().saturating_sub(live_new_len)
-                            } else {
-                                0
-                            };
+                            doc.state.audit.rev.len().saturating_sub(live_new_len);
                         if let Some(b) = banner {
                             doc.state.load.notice = Some(b);
                         }
@@ -2157,6 +2201,9 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     }
     for uid in duplicates {
         finish_duplicate_open(host, uid);
+    }
+    for uid in parked_auto_join {
+        host.try_auto_join_parked(uid);
     }
     for paths in recent_updates {
         host.tree_set_recent(paths);

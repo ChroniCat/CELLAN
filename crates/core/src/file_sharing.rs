@@ -25,6 +25,32 @@ impl FileSharing {
         }
     }
 
+    pub fn with_sha512_password(
+        read_only_recommended: bool,
+        user_name: String,
+        password: &str,
+    ) -> Self {
+        let verifier = WorkbookProtection::new_with_password(password, false, false);
+        Self {
+            read_only_recommended,
+            user_name,
+            verifier,
+            authorized: true,
+        }
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.verifier.has_password()
+    }
+
+    pub fn verify_password(&self, password: &str) -> bool {
+        self.verifier.verify(password)
+    }
+
+    pub fn is_authorized(&self) -> bool {
+        !self.verifier.has_password() || self.authorized
+    }
+
     pub fn requires_password(&self) -> bool {
         self.verifier.has_password() && !self.authorized
     }
@@ -35,6 +61,19 @@ impl FileSharing {
         }
         self.authorized = true;
         true
+    }
+
+    pub fn set_password(&mut self, password: &str) {
+        self.verifier = WorkbookProtection::new_with_password(password, false, false);
+        self.authorized = true;
+    }
+
+    pub fn clear_password(&mut self) {
+        self.verifier = WorkbookProtection {
+            lock_structure: false,
+            ..Default::default()
+        };
+        self.authorized = true;
     }
 
     /// Compare only the persistent OOXML policy fields (ignoring local per-session `authorized`).

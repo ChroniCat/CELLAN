@@ -1426,6 +1426,9 @@ fn build_common_financial_workbook() -> Workbook {
                 error_title: "金额越界".into(),
                 error_msg: "超出单笔限额".into(),
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             },
             DataValidation {
                 ranges: vec![(8, 2, 8, 3)],
@@ -1443,6 +1446,9 @@ fn build_common_financial_workbook() -> Workbook {
                 error_title: "提醒".into(),
                 error_msg: "非预设状态".into(),
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             },
             DataValidation {
                 ranges: vec![(9, 2, 9, 2)],
@@ -1460,6 +1466,9 @@ fn build_common_financial_workbook() -> Workbook {
                 error_title: "部门".into(),
                 error_msg: "请选择有效部门".into(),
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             },
             DataValidation {
                 ranges: vec![(4, 2, 4, 2)],
@@ -1477,6 +1486,9 @@ fn build_common_financial_workbook() -> Workbook {
                 error_title: "整数".into(),
                 error_msg: "须为整数".into(),
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             },
         ];
         sh.dv_dirty = true;

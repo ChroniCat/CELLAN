@@ -156,6 +156,79 @@ pub enum DvVerdict {
     InformThenAccept,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Encode per-option custom RGB overrides (`option_colors`) into a compact, XML-attribute-safe
+/// percent-escaped `label=RRGGBB,...` string (lossless for arbitrary UTF-8 including `,`, `=`, `%`).
+pub fn encode_option_colors_attr(colors: &[(String, [u8; 3])]) -> String {
+    let mut out = String::new();
+    for (i, (label, rgb)) in colors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        for ch in label.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                '=' => out.push_str("%3D"),
+                ',' => out.push_str("%2C"),
+                '\n' => out.push_str("%0A"),
+                '\r' => out.push_str("%0D"),
+                '\t' => out.push_str("%09"),
+                _ => out.push(ch),
+            }
+        }
+        out.push_str(&format!("={:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+    }
+    out
+}
+
+/// Decode `cln:optionColors` attribute emitted by [`encode_option_colors_attr`].
+pub fn decode_option_colors_attr(raw: &str) -> Vec<(String, [u8; 3])> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let Some((k_enc, hex)) = entry.rsplit_once('=') else {
+            continue;
+        };
+        let hex = hex.trim();
+        if hex.len() != 6 {
+            continue;
+        }
+        let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) else {
+            continue;
+        };
+        let mut label = String::with_capacity(k_enc.len());
+        let bytes = k_enc.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(code) = u8::from_str_radix(&k_enc[i + 1..i + 3], 16)
+                && code < 0x80
+            {
+                label.push(code as char);
+                i += 3;
+                continue;
+            }
+            let ch = k_enc[i..].chars().next().unwrap();
+            label.push(ch);
+            i += ch.len_utf8();
+        }
+        if !label.is_empty() && !out.iter().any(|(k, _)| k == &label) {
+            out.push((label, [r, g, b]));
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DataValidation {
     pub ranges: Vec<(u32, u32, u32, u32)>,
@@ -168,6 +241,15 @@ pub struct DataValidation {
     pub show_dropdown: bool,
     #[serde(default)]
     pub multi_select: bool,
+    /// 启用选项彩色胶囊标签样式（下拉项与单元格展示均生效，不影响单元格底层真实值）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pill_style: bool,
+    /// 单项自定义胶囊配色 `(选项文本, [R, G, B])`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_colors: Vec<(String, [u8; 3])>,
+    /// 多级联动下级规则标记：上游父格变更导致当前值失效时自动清空
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cascade_clear: bool,
     pub error_style: DvStyle,
     /// showErrorMessage；关掉时 Excel 不拦输入
     pub show_error: bool,
@@ -233,6 +315,9 @@ impl DataValidation {
             allow_blank,
             show_dropdown,
             multi_select,
+            pill_style,
+            option_colors,
+            cascade_clear,
             error_style,
             show_error,
             show_prompt,
@@ -247,6 +332,9 @@ impl DataValidation {
             && *f2 == other.f2
             && *allow_blank == other.allow_blank
             && *multi_select == other.multi_select
+            && *pill_style == other.pill_style
+            && *option_colors == other.option_colors
+            && *cascade_clear == other.cascade_clear
             && *show_dropdown == other.show_dropdown
             && *error_style == other.error_style
             && *show_error == other.show_error
@@ -314,6 +402,9 @@ impl Default for DataValidation {
             allow_blank: true,
             show_dropdown: true,
             multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
             error_style: DvStyle::Stop,
             show_error: true,
             show_prompt: true,
@@ -985,11 +1076,25 @@ enum ListSrc<'a> {
     NotRef,
 }
 
+fn is_dynamic_ref_formula(expr: &str) -> bool {
+    func_args(expr, "INDIRECT").is_some()
+        || func_args(expr, "IF").is_some()
+        || func_args(expr, "IFERROR").is_some()
+        || func_args(expr, "IFNA").is_some()
+        || func_args(expr, "IFS").is_some()
+        || func_args(expr, "SWITCH").is_some()
+        || func_args(expr, "CHOOSE").is_some()
+        || func_args(expr, "INDEX").is_some()
+        || func_args(expr, "LET").is_some()
+        || func_args(expr, "XLOOKUP").is_some()
+}
+
 fn list_reference<'a>(wb: &'a crate::Workbook, si: usize, text: &str, at: (u32, u32)) -> ListSrc<'a> {
-    if func_args(text, "INDIRECT").is_some() {
+    if is_dynamic_ref_formula(text) {
         return match crate::formula::validation_reference(wb, si, at, text) {
             Some(rect) => ListSrc::Reference(
-                wb.sheet(rect.sheet), (rect.r1 as u32, rect.c1 as u32, rect.r2 as u32, rect.c2 as u32),
+                wb.sheet(rect.sheet),
+                (rect.r1 as u32, rect.c1 as u32, rect.r2 as u32, rect.c2 as u32),
             ),
             None => ListSrc::Invalid,
         };
@@ -1492,7 +1597,8 @@ impl<'a> ListMembership<'a> {
         let allow_unquoted = !dv.f1.trim().starts_with('=');
         let expr = list_expression(wb, si, dv);
         let uses_indirect = inline_literal.is_none()
-            && expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"));
+            && (expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"))
+                || is_dynamic_ref_formula(expr));
         let shift_invariant = portable_original.is_none()
             && (inline_literal.is_some()
                 || (!uses_indirect && crate::cf::shift_formula(expr, 1, 1) == expr));
@@ -2091,8 +2197,16 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         "type" => dv.kind = DvKind::from_xml(&v),
                         "operator" => dv.op = DvOp::from_xml(&v),
                         "allowBlank" => dv.allow_blank = v == "1" || v == "true",
-                        _ if a.key.local_name().as_ref() == "multiSelect" && matches!(r.resolver().resolve_attribute(a.key).0,
-                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => dv.multi_select = v == "1" || v == "true",
+                        _ if matches!(r.resolver().resolve_attribute(a.key).0,
+                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => {
+                            match a.key.local_name().as_ref() {
+                                "multiSelect" => dv.multi_select = v == "1" || v == "true",
+                                "pillStyle" => dv.pill_style = v == "1" || v == "true",
+                                "optionColors" => dv.option_colors = decode_option_colors_attr(&v),
+                                "cascadeClear" => dv.cascade_clear = v == "1" || v == "true",
+                                _ => {}
+                            }
+                        }
                         "showDropDown" => show_dropdown_attr = Some(v == "1" || v == "true"),
                         "showErrorMessage" => dv.show_error = v == "1" || v == "true",
                         "showInputMessage" => dv.show_prompt = v == "1" || v == "true",
@@ -2124,8 +2238,16 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         "type" => dv.kind = DvKind::from_xml(&v),
                         "operator" => dv.op = DvOp::from_xml(&v),
                         "allowBlank" => dv.allow_blank = v == "1" || v == "true",
-                        _ if a.key.local_name().as_ref() == "multiSelect" && matches!(r.resolver().resolve_attribute(a.key).0,
-                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => dv.multi_select = v == "1" || v == "true",
+                        _ if matches!(r.resolver().resolve_attribute(a.key).0,
+                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => {
+                            match a.key.local_name().as_ref() {
+                                "multiSelect" => dv.multi_select = v == "1" || v == "true",
+                                "pillStyle" => dv.pill_style = v == "1" || v == "true",
+                                "optionColors" => dv.option_colors = decode_option_colors_attr(&v),
+                                "cascadeClear" => dv.cascade_clear = v == "1" || v == "true",
+                                _ => {}
+                            }
+                        }
                         "showDropDown" => show_dropdown_attr = Some(v == "1" || v == "true"),
                         "showErrorMessage" => dv.show_error = v == "1" || v == "true",
                         "showInputMessage" => dv.show_prompt = v == "1" || v == "true",
@@ -2828,5 +2950,65 @@ mod wave5_dv_cache_tests {
             }
         }
         assert!(checked_slabs >= 2, "must cover at least 2 shared formula pages");
+    }
+
+    #[test]
+    fn if_iferror_indirect_wrapper_and_cellan_pill_cascade_attrs_roundtrip() {
+        use crate::model::{Cell, Sheet, Value, Workbook};
+        let mut wb = Workbook::new_blank();
+        let mut helper = Sheet::new("联动数据");
+        helper.set(0, 0, Cell { value: Value::Text("杭州".into()), formula: None });
+        helper.set(1, 0, Cell { value: Value::Text("宁波".into()), formula: None });
+        helper.set(0, 1, Cell { value: Value::Text("默认项".into()), formula: None });
+        wb.sheets.push(helper);
+        wb.names.push(("_LD1_2_浙江".into(), None, "'联动数据'!$A$1:$A$2".into()));
+        wb.names.push(("_LD1_FALLBACK".into(), None, "'联动数据'!$B$1:$B$1".into()));
+
+        // IFERROR(INDIRECT(...), fallback) when A2 is empty -> falls back cleanly; when A2="浙江" -> resolves!
+        let dv_iferr = DataValidation {
+            ranges: vec![(1, 1, 5, 1)],
+            kind: DvKind::List,
+            f1: "=IFERROR(INDIRECT(\"_LD1_2_\"&A2),_LD1_FALLBACK)".into(),
+            pill_style: true,
+            option_colors: vec![
+                ("杭州".into(), [59, 130, 246]),
+                ("A=B,50%".into(), [16, 185, 129]),
+            ],
+            cascade_clear: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            list_items_wb(&wb, 0, &dv_iferr, 1, 1).as_deref(),
+            Some(&["默认项".to_string()][..])
+        );
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("浙江".into()), formula: None });
+        assert_eq!(
+            list_items_wb(&wb, 0, &dv_iferr, 1, 1).as_deref(),
+            Some(&["杭州".to_string(), "宁波".to_string()][..])
+        );
+
+        // IF(A2="","",INDIRECT(...)) resolves when A2 populated!
+        let dv_if = DataValidation {
+            ranges: vec![(1, 1, 5, 1)],
+            kind: DvKind::List,
+            f1: "=IF(A2=\"\",\"\",INDIRECT(\"_LD1_2_\"&A2))".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_items_wb(&wb, 0, &dv_if, 1, 1).as_deref(),
+            Some(&["杭州".to_string(), "宁波".to_string()][..])
+        );
+
+        // XML serialization & parsing roundtrip of cln:pillStyle / cln:optionColors / cln:cascadeClear
+        let xml = crate::patch::dv_xml(&[dv_iferr.clone()]);
+        assert!(xml.contains(r#"mc:Ignorable="cln""#));
+        assert!(xml.contains(r#"cln:pillStyle="1""#));
+        assert!(xml.contains(r#"cln:cascadeClear="1""#));
+        assert!(xml.contains(r#"cln:optionColors="#));
+        let parsed = parse_validations(&xml);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].pill_style);
+        assert!(parsed[0].cascade_clear);
+        assert_eq!(parsed[0].option_colors, dv_iferr.option_colors);
     }
 }

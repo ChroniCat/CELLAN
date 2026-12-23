@@ -1052,6 +1052,21 @@ impl CellJournal {
         (bits[off / 64] & (1u64 << (off % 64))) != 0
     }
 
+    /// 覆盖全部标记的最小矩形，开销与页数成正比，不逐格展开。
+    pub(crate) fn bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        let pages = self.pages.iter().filter_map(|(&(p, col), bits)| {
+            let lo = (0..4).find(|&w| bits[w] != 0)?;
+            let hi = (0..4).rev().find(|&w| bits[w] != 0)?;
+            let base = p * crate::store::PAGE_ROWS;
+            let first = base + lo as u32 * 64 + bits[lo].trailing_zeros();
+            let last = base + hi as u32 * 64 + 63 - bits[hi].leading_zeros();
+            Some((first, col, last, col))
+        });
+        pages
+            .chain(self.rects.iter().copied())
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+    }
+
     pub fn insert(&mut self, key: CellRef) -> bool {
         if self.contains(&key) {
             return false;
@@ -1858,6 +1873,10 @@ pub struct Sheet {
     pub show_headings: bool,
     /// 视图设置（缩放/网格线/标题）被改过
     pub view_dirty: bool,
+    /// 文件记录的初始活动单元格 `(row, col)`（0-based，来自 `<selection activeCell="..."/>` / BIFF8 `SELECTION` / BIFF12 `BrtSel`）。
+    pub open_active_cell: Option<(u32, u32)>,
+    /// 文件记录的初始左上角可见滚动位置 `(row, col)`（0-based，来自 `<sheetView topLeftCell="..."/>` / `<pane topLeftCell="..."/>` / BIFF8 `WINDOW2`/`PANE` / BIFF12 `BrtWsView`/`BrtPane`）。
+    pub open_top_left: Option<(u32, u32)>,
 }
 
 /// 工作表可见性状态（对齐 OOXML `<sheet state="..."/>`）
@@ -2053,6 +2072,8 @@ impl Sheet {
             show_gridlines: true,
             show_headings: true,
             view_dirty: false,
+            open_active_cell: None,
+            open_top_left: None,
         }
     }
 
@@ -5512,6 +5533,12 @@ pub(crate) struct DelegatedPackage {
     pub digest: [u8; 32],
     pub sheets: std::collections::HashMap<u64, (String, crate::store::CellVersion)>,
     pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    /// True when the expected disk digest advanced without an exact covering cell/sheet
+    /// receipt for the live workbook (for example, late-join snapshot `ooxml_source` or
+    /// failover promotion carrying un-covered `pending_ooxml`). The next save verifies
+    /// `digest` on disk, preserves unmodeled OOXML parts from `digest`, and rewrites all
+    /// live sheets/metadata so no newer edits can ever be skipped.
+    pub full_rewrite: bool,
 }
 
 fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -5951,6 +5978,10 @@ pub struct Workbook {
     pub cell_image_catalog: std::collections::BTreeSet<String>,
     /// Remove these undone local insertions when saving over a previously saved package.
     pub retired_cell_images: std::collections::BTreeSet<String>,
+    /// Force rebuilding `xl/cellimages.xml` + `.rels` on save (e.g. after Workbook Slimmer compresses/dedups cell images).
+    pub cell_images_dirty: bool,
+    /// Reversible save-time `.xlsx` compaction flags set by Workbook Slimmer and cleared when save receipt applies.
+    pub save_compaction: crate::workbook_slim::SaveCompactionFlags,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -6014,6 +6045,9 @@ pub struct Workbook {
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
+    /// 受邀加入的共享工作簿，主持人那份设了打开密码。密码不随协作发送，
+    /// 本机另存前据此提醒用户给副本设密码。
+    pub host_has_open_password: bool,
     pub(crate) package_revision: PackageRevision,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
@@ -6043,6 +6077,12 @@ pub struct Workbook {
     pub chart_edits: Vec<String>,
     /// 内嵌防篡改审计日志状态（`Arc` 克隆零开销）
     pub audit: crate::audit::WorkbookAudit,
+    /// 工作簿打开时的默认活动工作表索引（0-based，来自 OOXML `workbookView/@activeTab`、
+    /// BIFF8 `WINDOW1.itabCur` 或 BIFF12 `BrtBookView.iTabCur`）。
+    pub active_sheet: Option<usize>,
+    /// 活动工作表相对原文件已变更，下次保存 OOXML 时同步写回 `workbookView/@activeTab` 与 `tabSelected`。
+    /// 该标记本身不触发未保存提示（`dirty`）。
+    pub active_sheet_dirty: bool,
     /// Monotonic workbook coordinate/sheet-layout epoch incremented whenever any
     /// coordinate transform, sheet-tab change, patch/overlay install, or
     /// coordinate-changing undo/redo executes.
@@ -6050,6 +6090,35 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    /// 用户设了打开密码。Office 默认密码不算，那种文件谁都能直接打开。
+    pub fn has_open_password(&self) -> bool {
+        self.encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
+    /// 内容受打开密码保护：已经设了密码，或磁盘上的原文件还带着密码。
+    pub fn password_protected(&self) -> bool {
+        self.has_open_password() || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
+    /// 返回有效的打开活动工作表索引：优先 `active_sheet`（需未越界且可见），否则首张可见表，兜底 `0`。
+    pub fn effective_active_sheet(&self) -> usize {
+        if let Some(idx) = self.active_sheet
+            && self.sheets.get(idx).is_some_and(|s| !s.hidden)
+        {
+            return idx;
+        }
+        self.sheets.iter().position(|s| !s.hidden).unwrap_or(0)
+    }
+
+    /// 保存前同步活动工作表索引（仅当目标表可见且与当前活动表不同时标记 `active_sheet_dirty`）。
+    pub fn sync_active_sheet_for_save(&mut self, sheet_idx: usize) {
+        if self.sheets.get(sheet_idx).is_some_and(|s| !s.hidden)
+            && self.effective_active_sheet() != sheet_idx
+        {
+            self.active_sheet = Some(sheet_idx);
+            self.active_sheet_dirty = true;
+        }
+    }
     /// Only after a shared save acknowledgement covers this exact workbook.
     /// A digest alone does not confirm the current tab order.
     pub fn confirm_biff8_saved_tabs(&mut self, digest: [u8; 32]) {
@@ -6114,6 +6183,20 @@ impl Workbook {
         }
     }
 
+    /// Non-blocking expected digest for the current path (safe on the UI thread).
+    pub fn try_package_digest_for_current_path(&self) -> Option<[u8; 32]> {
+        let source = self.package_revision.snapshot(None)?;
+        if self.path.as_ref() == Some(&source.path) {
+            source
+                .delegated
+                .as_ref()
+                .map(|d| d.digest)
+                .or_else(|| source.try_digest())
+        } else {
+            None
+        }
+    }
+
     /// Called only for a fully acknowledged save of the same shared original.
     /// The writer will verify and retain the new bytes before using this base.
     pub fn accept_shared_ooxml_revision(&mut self, revision: crate::sync::OoxmlSaveRevision) -> bool {
@@ -6122,7 +6205,7 @@ impl Workbook {
         if self.path.as_ref() != Some(&source.path)
             || !source.ooxml_template
             || self.document_signature_source.is_some()
-            || self.decrypted.is_some() || self.encryption.is_some() || self.office_source.is_some()
+            || self.decrypted.is_some() || self.office_source.is_some()
             || self.load_incomplete || source.expected_digest() != Some(revision.previous)
         {
             return false;
@@ -6135,8 +6218,96 @@ impl Workbook {
                 (s.identity, (s.name.clone(), s.cell_version().clone()))
             }).collect(),
             pivot_shifts: self.pivot_shifts.clone(),
+            full_rewrite: false,
         }));
         true
+    }
+
+    /// Rebase a shared-file OOXML workbook's expected disk digest when the room's
+    /// authoritative on-disk version advanced beyond the bytes originally loaded
+    /// (for example, a late-joining guest receiving `CellShiftOverlay::ooxml_source`,
+    /// or a guest promoting to host while holding a contiguous `pending_ooxml`).
+    ///
+    /// - When `expected_previous` is `Some(prev)`, requires the current expected
+    ///   digest to match `prev` (rejecting non-contiguous/stale chains).
+    /// - Returns `false` if `digest` already equals the current expected digest or
+    ///   if the workbook is not a complete, unsigned OOXML package on `self.path`.
+    /// - Sets `full_rewrite = true` so the next in-place save verifies `digest`
+    ///   against disk, preserves unmodeled OOXML parts from `digest`, and rewrites
+    ///   every live sheet/metadata without dropping concurrent edits.
+    pub fn rebase_shared_ooxml_disk_base(
+        &mut self,
+        digest: [u8; 32],
+        expected_previous: Option<[u8; 32]>,
+    ) -> bool {
+        let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = guard.as_mut() else { return false };
+        if self.path.as_ref() != Some(&source.path)
+            || !source.ooxml_template
+            || self.document_signature_source.is_some()
+            || self.decrypted.is_some()
+            || self.office_source.is_some()
+            || self.load_incomplete
+        {
+            return false;
+        }
+        let current = source.expected_digest();
+        if current == Some(digest) {
+            return false;
+        }
+        if let Some(prev) = expected_previous
+            && current != Some(prev)
+        {
+            return false;
+        }
+        source.delegated = Some(std::sync::Arc::new(DelegatedPackage {
+            digest,
+            sheets: std::collections::HashMap::new(),
+            pivot_shifts: Vec::new(),
+            full_rewrite: true,
+        }));
+        true
+    }
+
+    /// Clear workbook and per-sheet dirty flags after installing a clean host snapshot
+    /// whose on-disk digest matches `self`'s bound package revision.
+    pub fn clear_clean_snapshot_dirty_flags(&mut self) {
+        self.dirty = false;
+        self.names_dirty = false;
+        self.protection_dirty = false;
+        self.active_sheet_dirty = false;
+        self.cell_images_dirty = false;
+        for dst in &mut self.sheets {
+            dst.edited = false;
+            dst.styles_dirty = false;
+            dst.row_styles_dirty = false;
+            dst.col_styles_dirty = false;
+            dst.merges_dirty = false;
+            dst.cf_dirty = false;
+            dst.dv_dirty = false;
+            dst.notes_dirty = false;
+            dst.threads_dirty = false;
+            dst.freeze_dirty = false;
+            dst.layout_dirty = false;
+            dst.scenarios_dirty = false;
+            dst.ignored_errors_dirty = false;
+            dst.outline_pr_dirty = false;
+            dst.filter_dirty = false;
+            dst.page_dirty = false;
+            dst.charts_dirty = false;
+            dst.tab_color_dirty = false;
+            dst.tables_dirty = false;
+            dst.protect_dirty = false;
+            dst.protected_ranges_dirty = false;
+            dst.rich_dirty = false;
+            dst.hyperlinks_dirty = false;
+            dst.sparklines_dirty = false;
+            dst.textboxes_dirty = false;
+            dst.foreign_anchors_dirty = false;
+            dst.pictures_dirty = false;
+            dst.hidden_dirty = false;
+            dst.view_dirty = false;
+        }
     }
 
     pub fn new_blank() -> Self {
@@ -6144,6 +6315,8 @@ impl Workbook {
             cell_images: Default::default(),
             cell_image_catalog: Default::default(),
             retired_cell_images: Default::default(),
+            cell_images_dirty: false,
+            save_compaction: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
@@ -6166,6 +6339,7 @@ impl Workbook {
             decrypted: None,
             encryption: None,
             source_encryption: None,
+            host_has_open_password: false,
             xlsb_source: None,
             xlsb_baseline: None,
             package_revision: Default::default(),
@@ -6191,6 +6365,8 @@ impl Workbook {
             dirty: false,
             chart_edits: Vec::new(),
             audit: crate::audit::WorkbookAudit::default(),
+            active_sheet: None,
+            active_sheet_dirty: false,
             coord_epoch: 0,
             styles: crate::style::StyleTable::new(),
         }
@@ -9196,6 +9372,9 @@ mod store_edit_perf_regression_tests {
                 allow_blank: true,
                 show_dropdown: true,
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
                 error_style: crate::dv::DvStyle::Stop,
                 show_error: true,
                 show_prompt: false,

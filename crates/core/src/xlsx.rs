@@ -68,6 +68,12 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         if let Some(h) = sz.show_headings {
             sheet.show_headings = h;
         }
+        if sz.open_active_cell.is_some() {
+            sheet.open_active_cell = sz.open_active_cell;
+        }
+        if sz.open_top_left.is_some() {
+            sheet.open_top_left = sz.open_top_left;
+        }
         if sz.tab_color.is_some() {
             sheet.tab_color = sz.tab_color;
         }
@@ -79,6 +85,14 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         }
         sheet.hidden = sz.visibility != crate::model::SheetVisibility::Visible;
         sheet.very_hidden = sz.visibility == crate::model::SheetVisibility::VeryHidden;
+    }
+    if let Some(active_name) = sizes.active_sheet_name.as_deref()
+        && let Some(idx) = wb
+            .sheets
+            .iter()
+            .position(|s| s.name == active_name && !s.hidden)
+    {
+        wb.active_sheet = Some(idx);
     }
     crate::xls_style::apply_stream_to_workbook(stream, wb);
 }
@@ -352,7 +366,7 @@ fn load_xlsx_cells(
 /// Office 加密文件是 CFB 容器，里面有一个叫 EncryptedPackage 的流。
 /// 直接通过 CFB 扇区目录表跳转定位（~1.5KB），避免打开大型 `.xls` 时全盘逐块扫描。
 fn is_password_encrypted(path: &Path) -> bool {
-    crate::crypto::needs_password(path)
+    crate::crypto::is_encrypted(path)
 }
 
 pub fn load(path: &Path) -> Result<Workbook> {
@@ -419,6 +433,8 @@ pub const LOAD_STAGE_READING: u8 = 1;
 pub const LOAD_STAGE_OFFICE_CONVERT: u8 = 2;
 pub const LOAD_STAGE_PARSING: u8 = 3;
 pub const LOAD_STAGE_VERIFYING: u8 = 4;
+/// 工作表字节已读完，正在合并样式、对象并交给界面。此后没有可量化的进度。
+pub const LOAD_STAGE_FINISHING: u8 = 5;
 
 /// 异步打开工作簿时的字节级进度、阶段提示与取消控制柄。
 #[derive(Debug, Default)]
@@ -447,7 +463,16 @@ impl LoadControl {
     }
 
     pub fn stage(&self) -> u8 {
-        self.stage.load(std::sync::atomic::Ordering::Relaxed)
+        let stage = self.stage.load(std::sync::atomic::Ordering::Relaxed);
+        if matches!(stage, LOAD_STAGE_NONE | LOAD_STAGE_PARSING) && self.bytes_finished() {
+            return LOAD_STAGE_FINISHING;
+        }
+        stage
+    }
+
+    fn bytes_finished(&self) -> bool {
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        total > 0 && self.done.load(std::sync::atomic::Ordering::Relaxed) >= total
     }
 
     pub fn stage_label(&self) -> Option<&'static str> {
@@ -456,13 +481,15 @@ impl LoadControl {
             LOAD_STAGE_OFFICE_CONVERT => Some("正在调用本机 Office 转换原生格式"),
             LOAD_STAGE_PARSING => Some("正在解析工作表数据"),
             LOAD_STAGE_VERIFYING => Some("正在核验工作簿完整性"),
+            LOAD_STAGE_FINISHING => Some("正在准备显示"),
             _ => None,
         }
     }
 
+    /// 工作表字节的读取比例。读完后返回 `None`：后续步骤无法量化，不能让界面停在 100%。
     pub fn progress(&self) -> Option<f32> {
         let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
-        if total == 0 {
+        if total == 0 || self.bytes_finished() || self.stage() == LOAD_STAGE_FINISHING {
             return None;
         }
         let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
@@ -563,6 +590,9 @@ pub fn load_diag_with_control(
 ) -> Result<(Workbook, LoadDiag)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    if let Some(password) = crate::crypto::default_password_for(path)? {
+        return load_with_password_diag_with_control(path, password, ctrl);
     }
     // Single-open OOXML fast path: open + mmap `path` once, inspect ZIP signatures using the
     // same in-memory `ZipArchive`, and pass it straight into `load_rust_inner` with zero
@@ -838,9 +868,7 @@ fn load_document_contents(
         }
         if let Some(mut pf) = crate::office_compat::preflight_biff(path)? {
             if pf.is_password_encrypted {
-                anyhow::bail!(
-                    "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-                );
+                return Err(crate::crypto::OpenDenied::PasswordRequired.into());
             }
             let mut office_attempted = false;
             let mut office_error: Option<anyhow::Error> = None;
@@ -1166,9 +1194,7 @@ fn load_rust_inner_opts<'a>(
         package_stamp = s;
     } else {
         if is_password_encrypted(path) {
-            anyhow::bail!(
-                "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-            );
+            return Err(crate::crypto::OpenDenied::PasswordRequired.into());
         }
         // .xls：先让 calamine 读（它对真实 Excel 文件最稳），读不了再走内置 BIFF 读取器
         //（我们自己写出的容器就属于后一种）。
@@ -1380,6 +1406,8 @@ fn load_rust_inner_opts<'a>(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -1425,6 +1453,7 @@ fn load_rust_inner_opts<'a>(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,
@@ -1441,6 +1470,8 @@ fn load_rust_inner_opts<'a>(
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
         audit: crate::audit::WorkbookAudit::default(),
+        active_sheet: None,
+        active_sheet_dirty: false,
         coord_epoch: 0,
     };
 
@@ -1561,6 +1592,7 @@ fn load_rust_inner_opts<'a>(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
     let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
     // The fallback reader does not expose per-formula calculation flags.
@@ -1635,6 +1667,9 @@ fn load_rust_inner_opts<'a>(
                     zip_has_drawing || zip_has_sheet_rels,
                     ctrl.as_deref(),
                 );
+                if let Some(c) = ctrl.as_deref() {
+                    c.set_stage(LOAD_STAGE_FINISHING);
+                }
                 let (styles_back, ids_back, canon_back) = style_lookup.into_inner();
                 wb.styles = styles_back;
                 style_ids = ids_back;
@@ -1932,6 +1967,12 @@ fn load_rust_inner_opts<'a>(
                 if let Some(h) = lay.show_headings {
                     sheet.show_headings = h;
                 }
+                if lay.active_cell.is_some() {
+                    sheet.open_active_cell = lay.active_cell;
+                }
+                if lay.top_left_cell.is_some() {
+                    sheet.open_top_left = lay.top_left_cell;
+                }
                 sheet.cf.blocks = lay.cf.clone();
                 sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
@@ -2055,6 +2096,18 @@ fn load_rust_inner_opts<'a>(
                 }
             }
         }
+        wb.active_sheet = workbook_active_tab
+            .filter(|&idx| wb.sheets.get(idx).is_some_and(|s| !s.hidden))
+            .or_else(|| {
+                if workbook_active_tab.is_none() {
+                    wb.sheets.iter().enumerate().find_map(|(idx, s)| {
+                        (!s.hidden && layouts.get(&s.name).is_some_and(|l| l.tab_selected))
+                            .then_some(idx)
+                    })
+                } else {
+                    None
+                }
+            });
         // 图表与透视表/嵌入图片/审计均只读工作簿与内存 mmap ZIP，并发重叠以缩短打开延迟
         let (charts_res, defs, zip_extras) = std::thread::scope(|s| {
             let charts_handle = may_have_charts.then(|| {
@@ -2705,6 +2758,7 @@ pub struct SaveReceipt {
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
     ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
+    ooxml_committed_active_sheet: Option<Option<usize>>,
     ooxml_committed_pivots: Vec<SavedPivot>,
     ooxml_committed_removed_pivots: Vec<String>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
@@ -2729,6 +2783,8 @@ pub struct SaveReceipt {
     pub committed_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
     /// 本次落盘的目标格式不支持或主动剥离了审计日志（如另存为旧版 `.xls`），回写时须清空内存审计态
     pub cleared_audit: bool,
+    ooxml_committed_compaction: crate::workbook_slim::SaveCompactionFlags,
+    ooxml_committed_cell_images_dirty: bool,
 }
 
 #[derive(Debug)]
@@ -3276,6 +3332,20 @@ impl SaveReceipt {
         if any_charts_still_dirty || any_pivots_still_dirty {
             wb.dirty = true;
         }
+        if self.biff8_source.is_none() && self.xlsb_source.is_none() && !self.sheets.is_empty() {
+            if self.ooxml_committed_compaction.styles {
+                wb.save_compaction.styles = false;
+            }
+            if self.ooxml_committed_compaction.media {
+                wb.save_compaction.media = false;
+            }
+            if self.ooxml_committed_compaction.sheets {
+                wb.save_compaction.sheets = false;
+            }
+            if self.ooxml_committed_cell_images_dirty {
+                wb.cell_images_dirty = false;
+            }
+        }
         (package_template, package_current, displaced_xlsb_baseline)
     }
 
@@ -3396,6 +3466,13 @@ impl SaveReceipt {
             {
                 wb.protection_dirty = false;
             }
+            if let Some(saved_active) = self.ooxml_committed_active_sheet
+                && wb.active_sheet == saved_active
+            {
+                wb.active_sheet_dirty = false;
+            }
+        } else {
+            wb.active_sheet_dirty = false;
         }
         let style_check = self.ooxml_committed_style_table.as_ref().map(|saved_table| {
             let prefix = saved_table.unchanged_prefix_len(&wb.styles);
@@ -3938,6 +4015,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
         ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
+        ooxml_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         ooxml_committed_pivots: write.committed_pivots,
         ooxml_committed_removed_pivots: write.committed_removed_pivots,
         source_encryption: wb.encryption.clone(),
@@ -3956,6 +4034,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
+        ooxml_committed_compaction: wb.save_compaction,
+        ooxml_committed_cell_images_dirty: wb.cell_images_dirty,
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
             let charts = sheet.charts.iter().enumerate().map(|(i, chart)| {
                 let created = write.created_charts.get(&(sheet.identity, i)).map(|(part, drawing)| (chart.clone(), part.clone(), drawing.clone()));
@@ -5337,32 +5417,101 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     let verified = retained?;
     anyhow::ensure!(verified.wait_digest() == Some(base.digest),
         "原文件已被其他进程修改或移走，请重新打开或另存副本");
-    let retained = verified.preserved.ready_path().context("无法读取已保存的原件")?;
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(retained)?)?;
-    let book = read_zip_text(&mut zip, "xl/workbook.xml")?;
-    let rels = read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?;
+    let retained_path = verified.preserved.ready_path().context("无法读取已保存的原件")?;
+    let (book, rels) = if crate::crypto::is_encrypted(&retained_path) {
+        let credentials = wb
+            .source_encryption
+            .as_ref()
+            .or(wb.encryption.as_ref())
+            .context("缺少共享加密原件的打开密码，请重新打开原件")?;
+        if let Some(cached) = decrypted_cache_get_by_digest(base.digest, &credentials.password) {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(cached.as_slice()))?;
+            (
+                read_zip_text(&mut zip, "xl/workbook.xml")?,
+                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+            )
+        } else if std::fs::metadata(&retained_path)
+            .ok()
+            .is_some_and(|m| m.len() > DECRYPTED_CACHE_MAX_BYTES as u64)
+        {
+            let scratch = private_workbook_dir()?;
+            let plain_path = scratch.path().join("shared-base.xlsx");
+            crate::crypto::decrypt_to_file_cached(
+                &retained_path,
+                &plain_path,
+                &credentials.password,
+                Some(wb.crypto_keys()),
+            )
+            .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&plain_path)?)?;
+            (
+                read_zip_text(&mut zip, "xl/workbook.xml")?,
+                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+            )
+        } else {
+            let bytes = crate::crypto::decrypt_cached(
+                &retained_path,
+                &credentials.password,
+                Some(wb.crypto_keys()),
+            )
+            .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
+            let (book, rels) = {
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
+                (
+                    read_zip_text(&mut zip, "xl/workbook.xml")?,
+                    read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+                )
+            };
+            decrypted_cache_put_with_meta(
+                &retained_path,
+                &credentials.password,
+                bytes,
+                None,
+                Some(base.digest),
+            );
+            (book, rels)
+        }
+    } else {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&retained_path)?)?;
+        (
+            read_zip_text(&mut zip, "xl/workbook.xml")?,
+            read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+        )
+    };
     let targets = crate::patch::sheet_targets_xml(Some(&book), Some(&rels));
-    anyhow::ensure!(targets.len() == base.sheets.len()
-        && base.sheets.values().all(|(name, _)| targets.contains_key(name)),
-        "无法核对协作保存时的工作表，请重新打开原件");
     let snapshot = wb.to_mut();
-    for sheet in &mut snapshot.sheets {
-        if let Some((name, version)) = base.sheets.get(&sheet.identity) {
-            sheet.source_part = Some(targets[name].clone());
-            sheet.saved_cells = Some(version.clone());
-            // Cached worksheet XML and style indices refer to the old package.
-            sheet.source_cells = None;
-        } else if sheet.source_part.is_some() {
-            // Undo can restore a sheet deleted before this receipt. Its old
-            // part may now belong to another sheet. Preserve its live identity.
-            sheet.source_part = None;
+    if base.full_rewrite {
+        snapshot.names_dirty = true;
+        snapshot.protection_dirty = true;
+        for sheet in &mut snapshot.sheets {
+            sheet.source_part = targets.get(&sheet.name).cloned();
             sheet.source_needs_dom_repair = false;
             sheet.saved_cells = None;
             sheet.source_cells = None;
             rewrite_shared_sheet(sheet);
         }
+    } else {
+        anyhow::ensure!(targets.len() == base.sheets.len()
+            && base.sheets.values().all(|(name, _)| targets.contains_key(name)),
+            "无法核对协作保存时的工作表，请重新打开原件");
+        for sheet in &mut snapshot.sheets {
+            if let Some((name, version)) = base.sheets.get(&sheet.identity) {
+                sheet.source_part = Some(targets[name].clone());
+                sheet.saved_cells = Some(version.clone());
+                // Cached worksheet XML and style indices refer to the old package.
+                sheet.source_cells = None;
+            } else if sheet.source_part.is_some() {
+                // Undo can restore a sheet deleted before this receipt. Its old
+                // part may now belong to another sheet. Preserve its live identity.
+                sheet.source_part = None;
+                sheet.source_needs_dom_repair = false;
+                sheet.saved_cells = None;
+                sheet.source_cells = None;
+                rewrite_shared_sheet(sheet);
+            }
+        }
+        crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
     }
-    crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
     snapshot.package_revision.set(Some(verified));
     Ok(())
 }
@@ -6204,11 +6353,54 @@ fn save_atomic_model_inner(
             Ok(receipt)
         }
         Err(e) => {
-            if dir.join(format!("~${name}")).exists() {
+            // Only attribute a replacement failure to Excel/WPS occupancy when the OS
+            // actually reports a sharing/lock violation (or a PermissionDenied/os error 5
+            // confirmed by a write-excluding open probe). Never attach WPS occupancy text
+            // to SHA-256 digest mismatch (`AlreadyExists`) merely because an orphaned `~$`
+            // lock file remains in the shared folder.
+            let is_sharing_err = matches!(e.raw_os_error(), Some(32 | 33));
+            let confirmed_lock = if is_sharing_err {
+                true
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(5)
+            {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let _paused = crate::write_guard::pause(path);
+                    matches!(
+                        std::fs::File::options()
+                            .read(true)
+                            .write(true)
+                            .share_mode(1)
+                            .open(path)
+                            .err()
+                            .and_then(|err| err.raw_os_error()),
+                        Some(32 | 33)
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            } else {
+                false
+            };
+            if confirmed_lock {
                 occupied_by_app = true;
             }
+            let office_lock = occupied_by_app
+                .then(|| crate::write_guard::office_owner(path))
+                .flatten();
             let detail = if occupied_by_app {
-                format!("{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存")
+                match office_lock.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(owner) => format!(
+                        "{e}；检测到该文件正被其他程序（如 Excel / WPS，占用者：{owner}）打开占用，请先关闭后再保存"
+                    ),
+                    None => format!(
+                        "{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存"
+                    ),
+                }
             } else {
                 e.to_string()
             };
@@ -6651,6 +6843,20 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
     Ok(())
 }
 
+/// 把刚读入的模板文件变成全新工作簿：没有路径、不带修改记录，相对外部链接改为绝对地址。
+/// 原文件只读取，不会被之后的保存写到。
+pub fn detach_as_new_document(mut wb: Workbook, source_path: &Path, title: &str) -> Result<Workbook> {
+    crate::xlinks::detach_links_from_path(&mut wb.links, source_path);
+    detach_as_base_package(&mut wb, source_path)?;
+    let audit = &mut wb.audit;
+    if audit.log.take().is_some() | audit.stripped_marker.take().is_some() | audit.parse_error.take().is_some() {
+        // 基准包里还留着记录，首次保存时一并清除。
+        audit.strip_on_save = true;
+    }
+    wb.draft_title = Some(title.to_owned());
+    Ok(wb)
+}
+
 /// Pure in-memory encrypted delta fast path: when an encrypted workbook's cached plaintext ZIP
 /// is already in RAM and only cell/style edits occurred (no structural/VBA/pivot/audit/post-delta
 /// patches), apply the delta directly in memory, verify in memory, build the receipt in memory,
@@ -6681,11 +6887,14 @@ fn try_save_encrypted_delta_in_memory(
         || !wb.pivot_shifts.is_empty()
         || wb.names_dirty
         || wb.protection_dirty
+        || wb.active_sheet_dirty
         || wb.audit.log.is_some()
         || wb.audit.strip_on_save
         || wb.audit.has_anomaly()
         || !wb.cell_images.is_empty()
         || !wb.retired_cell_images.is_empty()
+        || wb.cell_images_dirty
+        || !wb.save_compaction.is_empty()
         || wb.precision_as_displayed
         || rich_errors::workbook_has_modern_errors(wb)
     {
@@ -6715,7 +6924,9 @@ fn try_save_encrypted_delta_in_memory(
                 && !s.very_hidden
                 && !s.cf_dirty
                 && !s.dv_dirty
-                && s.dv.iter().all(|v| !v.multi_select)
+                && s.dv.iter().all(|v| {
+                    !v.multi_select && !v.pill_style && v.option_colors.is_empty() && !v.cascade_clear
+                })
                 && !s.charts_dirty
                 && s.deleted_charts.is_empty()
                 && s.charts.iter().all(|c| {
@@ -6939,7 +7150,7 @@ fn write_ooxml_with_cache(
                 wb.office_source.is_none()
                     && !wb.load_incomplete
                     && src.is_file()
-                    && crate::crypto::needs_password(src)
+                    && crate::crypto::is_encrypted(src)
             });
         if let Some(src) = encrypted_source {
             let credentials = wb
@@ -7195,6 +7406,8 @@ fn try_load_ooxml_from_memory(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -7231,6 +7444,7 @@ fn try_load_ooxml_from_memory(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,
@@ -7247,6 +7461,8 @@ fn try_load_ooxml_from_memory(
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
         audit: crate::audit::WorkbookAudit::default(),
+        active_sheet: None,
+        active_sheet_dirty: false,
         coord_epoch: 0,
     };
 
@@ -7260,6 +7476,7 @@ fn try_load_ooxml_from_memory(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
     let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
     diag.open_formula_cache.declared_current = declaration == CacheDeclaration::Current;
@@ -7282,6 +7499,9 @@ fn try_load_ooxml_from_memory(
         zip_has_drawing || zip_has_sheet_rels,
         ctrl,
     );
+    if let Some(c) = ctrl {
+        c.set_stage(LOAD_STAGE_FINISHING);
+    }
     let (styles_back, mut style_ids, canonical_style_xfs) = style_lookup.into_inner();
     wb.styles = styles_back;
     let loaded = match loaded_res {
@@ -7439,6 +7659,12 @@ fn try_load_ooxml_from_memory(
                 if let Some(h) = lay.show_headings {
                     sheet.show_headings = h;
                 }
+                if lay.active_cell.is_some() {
+                    sheet.open_active_cell = lay.active_cell;
+                }
+                if lay.top_left_cell.is_some() {
+                    sheet.open_top_left = lay.top_left_cell;
+                }
                 sheet.cf.blocks = lay.cf.clone();
                 sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
@@ -7500,6 +7726,18 @@ fn try_load_ooxml_from_memory(
             }
         }
     }
+    wb.active_sheet = workbook_active_tab
+        .filter(|&idx| wb.sheets.get(idx).is_some_and(|s| !s.hidden))
+        .or_else(|| {
+            if workbook_active_tab.is_none() {
+                wb.sheets.iter().enumerate().find_map(|(idx, s)| {
+                    (!s.hidden && layouts.get(&s.name).is_some_and(|l| l.tab_selected))
+                        .then_some(idx)
+                })
+            } else {
+                None
+            }
+        });
     if zip_has_charts || zip_has_drawing {
         let chart_theme = crate::style_theme::ThemeBook {
             palette: header.parsed_styles.theme_palette.clone(),
@@ -8491,10 +8729,17 @@ fn save_plain_at(
     if fresh_base && fresh::can_write_direct(wb, wants_macro) {
         let mut fresh_res = fresh::write_direct(path, wb)?;
         crate::excel_multiselect::sync(path, wb)?;
-        if !wb.cell_images.is_empty() || !wb.retired_cell_images.is_empty() {
+        if !wb.cell_images.is_empty()
+            || !wb.retired_cell_images.is_empty()
+            || wb.cell_images_dirty
+            || wb.save_compaction.media
+        {
             let mut empty_shells = std::collections::HashMap::new();
             crate::patch::begin_stage_for(path);
             crate::cell_images::write_workbook(path, wb)?;
+            if wb.save_compaction.media {
+                let _ = crate::fixups::prune_orphan_media_staged(path)?;
+            }
             commit_stage_fast(
                 path,
                 None,
@@ -8548,7 +8793,9 @@ fn save_plain_at(
             || s.rich_dirty
             || !s.style_edits.is_empty()
     };
-    let reusable_package = !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok;
+    let force_rebuild_compaction = !wb.save_compaction.is_empty() || wb.cell_images_dirty;
+    let reusable_package =
+        !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok && !force_rebuild_compaction;
 
     let t_write = std::time::Instant::now();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -8631,6 +8878,8 @@ fn save_plain_at(
         && wb.external_pivots.is_empty()
         && wb.pivot_shifts.is_empty()
         && !wb.names_dirty
+        && wb.save_compaction.is_empty()
+        && !wb.cell_images_dirty
         && !any_chart_edits
         && !wb.links_removed
         && wb.links.is_empty()
@@ -8649,7 +8898,9 @@ fn save_plain_at(
                 || s.notes_dirty
                 || s.threads_dirty
                 || s.tables_dirty
-                || s.dv.iter().any(|v| v.multi_select)
+                || s.dv.iter().any(|v| {
+                    v.multi_select || v.pill_style || !v.option_colors.is_empty() || v.cascade_clear
+                })
         });
     let mut trusted_parts = if patched {
         delta_summary.trusted_parts
@@ -9182,6 +9433,7 @@ fn save_plain_at(
 
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
+    must_save!("active-tab", crate::patch::apply_workbook_active_tab(path, wb));
     if wb.protection_dirty || (fresh_base && wb.protection.is_some()) {
         let mut wb_prot_tmp;
         let wb_ref = if wb.protection_dirty {
@@ -9319,6 +9571,12 @@ fn save_plain_at(
     }
     // 单元格图片（DISPIMG）并入同一 Stage 3 暂存窗口，避免在收尾落盘后再多写一整遍 350+ MiB ZIP。
     crate::cell_images::write_workbook(path, wb)?;
+    if wb.save_compaction.media {
+        must_save!(
+            "prune-orphan-media",
+            crate::fixups::prune_orphan_media_staged(path)
+        );
+    }
     let stage3_has_pending = !crate::patch::staged_names_at(path).is_empty()
         || !crate::patch::staged_deleted_at(path).is_empty();
     let skip_noop_final_ct = can_bypass
@@ -15516,6 +15774,86 @@ mod tests {
         assert!(!xls_wb.sheets[0].pictures_dirty);
         assert!(!xls_wb.sheets[0].textboxes_dirty);
         assert!(!xls_wb.sheets[0].rich_dirty);
+    }
+
+    #[test]
+    fn xlsx_open_position_and_active_sheet_roundtrip_and_zero_touch_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.xlsx");
+
+        // 1) Fresh save with active_sheet = Some(1) writes activeTab="1" and tabSelected="1" on sheet 2 only.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "2025年".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("旧年".into()), formula: None });
+        wb.sheets.push(Sheet::new("2026年"));
+        wb.sheets[1].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets[2].set(0, 0, Cell { value: Value::Text("汇总".into()), formula: None });
+        wb.active_sheet = Some(1);
+        save_atomic(&path, &wb).unwrap();
+
+        let wb_xml_1 = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap();
+        assert_eq!(crate::patch::workbook_active_tab_xml(&wb_xml_1), Some(1));
+        let sh1_xml_1 = String::from_utf8(read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let sh2_xml_1 = String::from_utf8(read_part(&path, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        assert!(!sh1_xml_1.contains("tabSelected=\"1\""), "sheet1 must not keep tabSelected");
+        assert!(sh2_xml_1.contains("tabSelected=\"1\""), "sheet2 must have tabSelected=1");
+
+        let mut loaded = load(&path).unwrap();
+        assert_eq!(loaded.active_sheet, Some(1));
+        assert_eq!(loaded.effective_active_sheet(), 1);
+        assert!(!loaded.active_sheet_dirty);
+
+        // 2) Pure value edit with active_sheet_dirty = false MUST NOT touch xl/workbook.xml.
+        let orig_wb_xml_bytes = read_part(&path, "xl/workbook.xml").unwrap();
+        loaded.sheets[1].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        loaded.dirty = true;
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &path, true);
+        let after_val_wb_xml_bytes = read_part(&path, "xl/workbook.xml").unwrap();
+        assert_eq!(
+            orig_wb_xml_bytes, after_val_wb_xml_bytes,
+            "pure value save without active_sheet_dirty must leave xl/workbook.xml byte-identical"
+        );
+
+        // 3) Switching active_sheet + active_sheet_dirty = true patches activeTab and flips tabSelected.
+        loaded.active_sheet = Some(2);
+        loaded.active_sheet_dirty = true;
+        loaded.sheets[2].set(1, 0, Cell { value: Value::Number(300.0), formula: None });
+        loaded.dirty = true;
+        let receipt2 = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt2.adopt_document(&mut loaded, &path, true);
+        assert!(!loaded.active_sheet_dirty, "adopt_document must clear active_sheet_dirty");
+
+        let wb_xml_2 = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap();
+        assert_eq!(crate::patch::workbook_active_tab_xml(&wb_xml_2), Some(2));
+        let sh2_xml_2 = String::from_utf8(read_part(&path, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        let sh3_xml_2 = String::from_utf8(read_part(&path, "xl/worksheets/sheet3.xml").unwrap()).unwrap();
+        assert!(!sh2_xml_2.contains("tabSelected=\"1\""), "old active sheet must clear tabSelected");
+        assert!(sh3_xml_2.contains("tabSelected=\"1\""), "new active sheet must gain tabSelected");
+
+        // 4) Inject Excel-style frozen pane topLeftCell & activeCell into sheet3.xml and verify load.
+        let patched_sh3 = sh3_xml_2.replace(
+            "<sheetView workbookViewId=\"0\" tabSelected=\"1\"/>",
+            "<sheetView workbookViewId=\"0\" tabSelected=\"1\" topLeftCell=\"A1\">\
+             <pane ySplit=\"2\" topLeftCell=\"A50\" activePane=\"bottomLeft\" state=\"frozen\"/>\
+             <selection pane=\"topLeft\" activeCell=\"A1\" sqref=\"A1\"/>\
+             <selection pane=\"bottomLeft\" activeCell=\"C55\" sqref=\"C55\"/>\
+             </sheetView>",
+        );
+        assert_ne!(patched_sh3, sh3_xml_2, "expected sheetView tag in fresh sheet3.xml");
+        crate::patch::append_entry(&path, "xl/worksheets/sheet3.xml", patched_sh3.as_bytes()).unwrap();
+
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.active_sheet, Some(2));
+        assert_eq!(reopened.sheets[2].freeze, Some((2, 0)));
+        assert_eq!(reopened.sheets[2].open_top_left, Some((49, 0)));
+        assert_eq!(reopened.sheets[2].open_active_cell, Some((54, 2)));
+
+        // 5) Hidden active_sheet falls back to first visible sheet.
+        let mut hidden_check = reopened;
+        hidden_check.sheets[2].hidden = true;
+        assert_eq!(hidden_check.effective_active_sheet(), 0);
     }
 }
 

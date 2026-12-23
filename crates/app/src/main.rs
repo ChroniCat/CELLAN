@@ -6,6 +6,8 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod files;
+mod file_password;
+mod file_sharing_ui;
 mod csv_import;
 mod bg_gate;
 mod sheet_edit_target;
@@ -15,6 +17,7 @@ mod collab_media;
 mod collab_outbox;
 mod collab_session;
 mod doc_session;
+mod action_feedback;
 mod app_state;
 use app_state::{
     AppRuntimeState, AppWorkspaceState, CellSheetDialogsState, ChromeState, ClipboardState,
@@ -25,6 +28,7 @@ use app_state::{
 };
 use doc_session::{DocSession, DocState, TabSlot};
 mod open_formulas;
+mod open_positions;
 mod column_clip;
 mod clipboard;
 mod rich_edit;
@@ -112,6 +116,7 @@ mod flash_ghost;
 use flash_fill::FlashFillSession;
 pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
+pub(crate) mod ai_quick_actions;
 mod ai_runtime;
 mod ai_sandbox;
 mod comments_panel;
@@ -137,6 +142,7 @@ mod wps_chrome;
 mod wps_dialogs;
 mod format_borders;
 mod wps_tools;
+mod my_templates;
 mod wps_data_tools;
 mod cell_images;
 mod excel_multiselect_addin;
@@ -152,8 +158,13 @@ mod page_setup;
 mod workbook_views;
 mod layout_drag;
 mod print_studio;
+mod image_export;
+mod wb_slimmer;
+mod option_pills;
+mod cascade_dv_ui;
 mod audit_store;
 mod audit_ui;
+mod audit_view;
 mod home_page;
 mod backstage_ui;
 mod headless_probes;
@@ -185,13 +196,19 @@ mod edit_regression_tests;
 #[cfg(test)]
 mod edit_filter_regression_tests;
 #[cfg(test)]
+mod companion_window_tests;
+#[cfg(test)]
 mod wps_regression_tests;
 #[cfg(test)]
 mod flash_result_tests;
 #[cfg(test)]
 mod audit_fix_tests;
 #[cfg(test)]
+mod audit_history_tests;
+#[cfg(test)]
 mod hang_guard_tests;
+#[cfg(test)]
+mod password_files_tests;
 #[cfg(test)]
 mod arch_guard_tests;
 #[cfg(test)]
@@ -206,6 +223,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod perf_stateful_workflow_tests;
 #[cfg(test)] mod perf_vlookup_e2e_tests;
 #[cfg(test)] mod ux_grid_regression_tests;
+#[cfg(test)] mod cascade_dv_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -2246,6 +2264,8 @@ impl fill_ops::FillOpHost for SheetApp {
 #[derive(Default)]
 pub(crate) struct DvEditMeta {
     rects: Vec<(u32, u32, u32, u32)>,
+    /// `rects` 所属工作表的身份与坐标版本。窗口不锁表格，打开期间可能切表或增删行列。
+    target: Option<(u64, u64)>,
     source_rule: Option<sheetcore::dv::DataValidation>,
     has_other_same: bool,
     apply_to_same: bool,
@@ -2462,7 +2482,14 @@ enum OpenMsg {
 }
 
 fn open_load_stage_label(ctrl: &sheetcore::xlsx::LoadControl) -> Option<&'static str> {
-    ctrl.stage_label()
+    let zh = ctrl.stage_label()?;
+    Some(crate::i18n::pick(zh, match ctrl.stage() {
+        sheetcore::xlsx::LOAD_STAGE_READING => "Reading workbook structure",
+        sheetcore::xlsx::LOAD_STAGE_OFFICE_CONVERT => "Converting with local Office",
+        sheetcore::xlsx::LOAD_STAGE_PARSING => "Parsing worksheet data",
+        sheetcore::xlsx::LOAD_STAGE_VERIFYING => "Verifying workbook integrity",
+        _ => "Preparing to display",
+    }))
 }
 
 fn open_display_name(label: &str) -> String {
@@ -2486,9 +2513,12 @@ fn format_open_overlay<'a>(
     prog: Option<f32>,
     secs: f32,
 ) -> (&'a str, String) {
-    let title = stage.unwrap_or("正在打开");
+    let en = crate::i18n::is_en();
+    let title = stage.unwrap_or(crate::i18n::pick("正在打开", "Opening"));
     let short_name = open_display_name(label);
     let detail = match prog {
+        Some(p) if en => format!("{short_name} ({:.0}%, {secs:.1}s elapsed)", p * 100.0),
+        None if en => format!("{short_name} ({secs:.1}s elapsed)"),
         Some(p) => format!("{short_name}（{:.0}%，已等待 {secs:.1}s）", p * 100.0),
         None => format!("{short_name}（已等待 {secs:.1}s）"),
     };
@@ -2718,6 +2748,7 @@ impl SheetApp {
                 last_saved_win_geom: None,
                 win_geom_dirty_at: None,
                 status_at: 0.0,
+                feedback: Default::default(),
                 status_seen: String::new(),
                 status_level: app_state::StatusLevel::Info,
                 status_explicit_text: None,
@@ -2762,6 +2793,7 @@ impl SheetApp {
                 recovery_open: None,
                 version_history: Default::default(),
                 backup_center: Default::default(),
+                my_templates: Default::default(),
                 xlink_last_check: None,
                 xlink_stamps: std::collections::HashMap::new(),
                 xlink_resolved: std::collections::HashMap::new(),
@@ -2904,7 +2936,6 @@ impl SheetApp {
                 ribbon_sub: None,
                 ribbon_collapsed: debug_flags::is_set("SC_RIB_COLLAPSE"),
                 ribbon_group_w: std::collections::HashMap::new(),
-                ribbon_compact: false,
                 keytips: debug_flags::is_set("SC_KEYTIPS"),
                 keytip_tab: None,
                 keytip_prefix: String::new(),
@@ -3090,6 +3121,9 @@ impl SheetApp {
                     cs_dlg: None,
                     fc_dlg: None,
                     wps_data_dialog: None,
+                    batch_image_tools: None,
+                    wb_slimmer_dlg: None,
+                    cascade_dv_wizard: None,
                     csv_dlg: None,
                     csv_export_dlg: None,
                     dv_edit: None,
@@ -3167,6 +3201,7 @@ impl SheetApp {
                     rev_msg: String::new(),
                     rev_filter_who: String::new(),
                     rev_filter_kw: String::new(),
+                    rev_filter: Default::default(),
                     audit_blame_popup: None,
                     audit_archive_msg: None,
                     zh_preview_dlg: false,
@@ -3188,6 +3223,8 @@ impl SheetApp {
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,
+                    file_sharing_dlg: None,
+                    file_passwords: Default::default(),
                 },
                 collab_chart_app: CollabChartAppDialogsState {
                     members_open: false,
@@ -3522,9 +3559,15 @@ impl SheetApp {
     fn receive_host_save(&mut self, clock: u64) { doc_io::save::receive_host_save(self, clock); }
     fn receive_host_save_with_watermark(&mut self, clock: u64, watermark_seq: Option<u64>) { doc_io::save::receive_host_save_with_watermark(self, clock, watermark_seq); }
     fn format_save_error_detail(wb: &Workbook, error: String) -> String { doc_io::save::format_save_error_detail(wb, error) }
-    fn save(&mut self, force_dialog: bool) { doc_io::save::save(self, force_dialog); }
+    fn save(&mut self, force_dialog: bool) {
+        self.dismiss_last_paste();
+        doc_io::save::save(self, force_dialog);
+    }
     pub(crate) fn request_host_save(&mut self) -> bool { doc_io::save::request_host_save(self) }
-    fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) { doc_io::save::save_with_certificate(self, force_dialog, certificate); }
+    fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) {
+        self.dismiss_last_paste();
+        doc_io::save::save_with_certificate(self, force_dialog, certificate);
+    }
     fn save_host(&self) -> Option<(String, u64, Option<(u64, usize)>)> { doc_io::save::save_host(self) }
     fn check_save_host(path: &std::path::Path, my_session: Option<&str>) -> Option<String> { doc_io::save::check_save_host(path, my_session) }
     fn other_document_paths(&self, owner: usize) -> Vec<PathBuf> { doc_io::save::other_document_paths(self, owner) }
@@ -5241,7 +5284,7 @@ impl SheetApp {
 
 
     fn protected_workbook(&self) -> bool {
-        self.wb.encryption.is_some() || self.wb.source_encryption.is_some()
+        self.wb.password_protected()
     }
 
     fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook) {
@@ -5262,9 +5305,100 @@ impl SheetApp {
         }.into();
     }
 
+    fn clear_workbook_open_password(&mut self) {
+        let password =
+            self.wb.encryption.as_ref().map(|e| e.password.clone()).unwrap_or_default();
+        let was_guest = self.is_collab_guest();
+        let kind = sheetcore::sync::SheetMetaKind::ClearOpenPassword { password };
+        if self.commit_peer_eq_meta(0, "取消打开密码", kind).unwrap_or(false) && !was_guest {
+            self.status = "已取消打开密码，保存后生效".into();
+        }
+    }
+
+    pub(crate) fn open_file_sharing_dialog(&mut self) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        if self.net.is_some() || self.doc.collab.room_lost {
+            self.status = crate::i18n::pick(
+                "协同编辑期间暂不支持修改「修改密码与只读建议」，请先退出协作后再操作",
+                "Modify password & read-only recommendation cannot be changed during collaboration",
+            )
+            .into();
+            return;
+        }
+        let user_name = load_display_name_from(&self.app.prefs.user_name);
+        self.dialogs.security.file_sharing_dlg = Some(Box::new(
+            file_sharing_ui::FileSharingDialog::new(
+                self.doc_uid,
+                self.wb.file_sharing.as_ref(),
+                &user_name,
+            ),
+        ));
+    }
+
+    pub(crate) fn toggle_grid_watermark(&mut self) {
+        let next = !self.app.prefs.grid_watermark;
+        self.app.prefs.grid_watermark = next;
+        self.app.prefs.save();
+        let mut seeded = false;
+        let si = self.sheet_idx;
+        if next && !self.wb.sheet(si).page.watermark.is_active() {
+            let before = self.wb.sheet(si).page.clone();
+            let mut after = before.clone();
+            let user_name = load_display_name_from(&self.app.prefs.user_name);
+            if crate::grid::watermark_overlay::default_grid_watermark_if_empty(
+                &mut after.watermark,
+                &user_name,
+            ) {
+                seeded = matches!(
+                    self.commit_peer_eq_meta(
+                        si,
+                        "启用编辑区水印",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    ),
+                    Ok(true)
+                );
+            }
+        }
+        self.status = crate::grid::watermark_overlay::grid_watermark_status_hint(
+            next,
+            seeded,
+            &self.wb.sheet(self.sheet_idx).page.watermark,
+        );
+    }
+
+    fn draw_file_sharing_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.security.file_sharing_dlg.take() else {
+            return;
+        };
+        match dlg.show(ctx) {
+            file_sharing_ui::FileSharingEvent::None => {
+                self.dialogs.security.file_sharing_dlg = Some(dlg);
+            }
+            file_sharing_ui::FileSharingEvent::Close => {}
+            file_sharing_ui::FileSharingEvent::Apply {
+                doc_uid,
+                sharing,
+                status_message,
+            } => {
+                if doc_uid == self.doc_uid {
+                    self.apply_workbook_file_sharing(sharing, status_message);
+                }
+            }
+        }
+    }
+
     fn reload_revisions(&mut self) {
         self.app.revision_writer.flush();
+        let state = &self.doc.audit.audit_state;
+        let pending = self.doc.audit.rev.len().saturating_sub(state.rev_count_at_last_save);
         self.read_revision_log();
+        self.doc.audit.audit_state.rev_count_at_last_save =
+            self.doc.audit.rev.len().saturating_sub(pending);
     }
 
     fn read_revision_log(&mut self) {
@@ -5291,6 +5425,7 @@ impl SheetApp {
         if self.doc.audit.rev.len() > 500 {
             let overflow = self.doc.audit.rev.len() - 500;
             self.doc.audit.rev.drain(0..overflow);
+            self.doc.audit.audit_state.note_rev_dropped(overflow);
         }
     }
 
@@ -5309,6 +5444,7 @@ impl SheetApp {
         befores: Vec<Option<sheetcore::model::Cell>>,
     ) {
         self.audit_note_remote_ops(ops);
+        self.audit_note_remote_steps(ops, &befores);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5378,6 +5514,7 @@ impl SheetApp {
         if site == 0 {
             return;
         }
+        self.audit_note_remote_step(site, label, sheet_idx, &note);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5397,6 +5534,7 @@ impl SheetApp {
     }
 
     fn record_revision_sample(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta], total: usize) {
+        self.audit_sync_undo_steps();
         self.audit_note_local_deltas(label, deltas);
         let Some(path) = self.wb.path.clone() else {
             return; // 没保存过的新文件还不知道日志放哪
@@ -5434,6 +5572,8 @@ impl SheetApp {
             e.note = format!("共 {total} 格，只记前 {} 格", sheetcore::revision::MAX_CELLS);
         }
         self.add_revision(&path, e);
+        let top = self.undo.top_undo_id();
+        self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len());
     }
 
     fn ensure_deps_ready_or_bg(&mut self) {
@@ -5695,7 +5835,10 @@ impl SheetApp {
         if query.is_empty() {
             self.caches.dv_filtered = None;
         } else if !self.caches.dv_filtered.as_ref().is_some_and(|(old, _)| old == query) {
-            self.caches.dv_filtered = Some((query.to_owned(), dv_matching_indices(&self.caches.dv_cache, query)));
+            self.caches.dv_filtered = Some((
+                query.to_owned(),
+                crate::validation::dv_fuzzy_matching_indices(&self.caches.dv_cache, query),
+            ));
         }
     }
 
@@ -5767,7 +5910,10 @@ impl SheetApp {
         }
         self.refresh_dv_source(r, c);
         if self.caches.dv_cache.is_empty() {
-            self.status = "当前单元格没有可用的序列来源".into();
+            self.status = self
+                .dv_open_blank_parent_hint(r, c)
+                .unwrap_or("当前单元格没有可用的序列来源")
+                .into();
             return;
         }
         let cur = self.wb.sheet(self.sheet_idx).value(r, c).display();
@@ -5813,6 +5959,35 @@ impl SheetApp {
             value,
             formula: None,
         };
+        if !sheetcore::cascade_dv::find_stale_cascade_children(
+            &self.wb,
+            self.sheet_idx,
+            &[(dr, dc, cell.value.clone())],
+        )
+        .is_empty()
+        {
+            return match self.commit_single_cell_with_cascade_clear(
+                dr,
+                dc,
+                cell,
+                style_update.map(|(sid, _)| sid),
+                "选择验证下拉值",
+            ) {
+                Ok((cleared, skipped)) => {
+                    self.status = if skipped > 0 {
+                        format!(
+                            "已选择 {v}，已自动清空 {cleared} 个失效下级（另有 {skipped} 个下级受保护或被他人锁定未清空）"
+                        )
+                    } else if cleared > 0 {
+                        format!("已选择 {v}，已自动清空 {cleared} 个失效下级")
+                    } else {
+                        format!("已选择 {v}")
+                    };
+                    true
+                }
+                Err(()) => false,
+            };
+        }
         let key = (self.sheet_idx, dr, dc);
         let delegated_eligible = self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
@@ -6735,6 +6910,7 @@ impl SheetApp {
         let actions = data_dialogs_ui::show_cf_manager(
             ctx,
             &mut data_dialogs_ui::CfManagerCtx {
+                rule_dlg_open: self.dialogs.cell_sheet.cf_rule_dlg.is_some(),
                 open: &mut self.dialogs.cell_sheet.cf_mgr,
                 doc_uid,
                 wb_epoch,
@@ -7297,13 +7473,22 @@ impl SheetApp {
 
     fn do_undo(&mut self, redo: bool) {
         self.settle_pivot_refresh_before_undo();
+        let before = self.undo.depth();
+        let touches_media = self.undo.next_touches_media(redo);
         structural_ops::do_undo(self, redo);
+        if touches_media && self.undo.depth() != before {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
     }
 
     /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
     fn apply_undo_steps(&mut self, redo: bool, count: usize) -> usize {
         self.settle_pivot_refresh_before_undo();
-        structural_ops::apply_undo_steps(self, redo, count)
+        let applied = structural_ops::apply_undo_steps(self, redo, count);
+        if applied > 0 {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
+        applied
     }
 
     /// True when the complete entry was applied without a conflict.
@@ -8679,6 +8864,31 @@ impl SheetApp {
         self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
+        // 粘贴选项下拉菜单展开时，首次按 Esc 仅收起菜单，不误清剪贴板蚂蚁线。
+        if !dispatch_ctx.editing
+            && !dispatch_ctx.dialog_modal
+            && !dispatch_ctx.ctx_menu_open
+            && !dispatch_ctx.palette_open
+            && !dispatch_ctx.filter_popup_open
+            && !dispatch_ctx.pivot_grid_filter_open
+            && !self.chrome.file_menu_open
+            && !dispatch_ctx.has_active_drag
+            && snap.key_pressed(Key::Escape)
+            && self
+                .editor
+                .last_paste
+                .as_ref()
+                .is_some_and(|lp| lp.popup_open && lp.is_current(self))
+        {
+            self.sync_alt_chord_on_bypass(&snap);
+            if let Some(lp) = self.editor.last_paste.as_mut() {
+                lp.popup_open = false;
+            }
+            ui_kit::clear_popup_dismiss_pass(ctx, egui::Id::new("wps_paste_badge_pop").with("pass"));
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            return;
+        }
+
         // 阶段 0：模态门禁前的全局高频键与焦点协调
         let pre = key_dispatch::classify_pre_modal(&dispatch_ctx, &snap);
         if pre.toggle_ribbon_collapsed {
@@ -8816,6 +9026,7 @@ impl SheetApp {
                 self.sync_alt_chord_on_bypass(&snap);
                 let had_clip = self.clipboard.clip.is_some();
                 let had_extra = !self.doc.view.extra_sel.is_empty();
+                self.dismiss_last_paste();
                 if had_clip {
                     self.clear_internal_clip();
                     self.clipboard.clip_copied_at = None;
@@ -8983,7 +9194,10 @@ impl SheetApp {
             let count = self.dv_item_count();
             if self.caches.dv_cache.is_empty() {
                 self.interaction.dv_open = None;
-            } else {
+            } else if !ui_kit::text_edit_ime_busy(ctx, grid::dv_search_id())
+                && !ui_kit::ime_event_in_frame(ctx)
+                && !ui_kit::text_edit_context_menu_open(ctx, grid::dv_search_id())
+            {
                 match key_dispatch::classify_dv_dropdown_key(&snap, count) {
                     DvKeyIntent::Close => {
                         self.sync_alt_chord_on_bypass(&snap);
@@ -9305,6 +9519,16 @@ impl SheetApp {
             }
             if self.interaction.canvas_focus().objects().is_some() {
                 self.clear_canvas_focus();
+                return;
+            }
+            if self.editor.last_paste.is_some()
+                && !self.chrome.palette_open
+                && !self.chrome.file_menu_open
+                && self.dialogs.data.filter_popup.is_none()
+                && self.pivot_ui.grid_filter.is_none()
+            {
+                self.dismiss_last_paste();
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                 return;
             }
         }
@@ -10116,6 +10340,34 @@ impl SheetApp {
     /// 只清内容，保留格式/批注（Excel「清除内容」）
     fn clear_values(&mut self) {
         let before_id = self.undo.top_undo_id();
+        let rects = self.sel_rects();
+        let total_cells: u64 = rects
+            .iter()
+            .map(|&(r1, c1, r2, c2)| {
+                (u64::from(r2.saturating_sub(r1)) + 1)
+                    .saturating_mul(u64::from(c2.saturating_sub(c1)) + 1)
+            })
+            .sum();
+        if total_cells > 0 && total_cells <= 256 {
+            let mut coords = Vec::with_capacity(total_cells as usize);
+            let sh = self.wb.sheet(self.sheet_idx);
+            for &(r1, c1, r2, c2) in &rects {
+                for r in r1..=r2 {
+                    if sh.hidden_rows.contains(&r) {
+                        continue;
+                    }
+                    for c in c1..=c2 {
+                        coords.push((r, c));
+                    }
+                }
+            }
+            coords.sort_unstable();
+            coords.dedup();
+            if !coords.is_empty() && self.clear_cells_with_cascade_clear(&coords) {
+                self.after_clear_wrap_shrink(before_id);
+                return;
+            }
+        }
         fill_ops::clear_values(self);
         self.after_clear_wrap_shrink(before_id);
     }
@@ -12761,6 +13013,14 @@ impl SheetApp {
             return Err("至少填一行引用位置，例如 一月!A1:B10".into());
         }
 
+        // 没有界面时问不了密码，带密码的文件直接报错。
+        let asker = ctx.map(|ctx| {
+            self.dialogs.security.file_passwords.asker(
+                self.doc_uid,
+                file_password::Reader::Consolidate,
+                Some(ctx.clone()),
+            )
+        });
         let execute_targets = move |targets: &[ConsTarget],
                                local_sheets: &std::collections::HashMap<String, sheetcore::Sheet>,
                                base_dir: Option<&std::path::Path>,
@@ -12788,9 +13048,11 @@ impl SheetApp {
                             raw_file.clone()
                         };
                         if !ext_books.contains_key(&resolved) {
-                            let loaded = sheetcore::xlsx::load(&resolved).map_err(|e| {
-                                format!("无法读取外部工作簿「{}」：{e}", resolved.display())
-                            })?;
+                            let ask = |path: &std::path::Path, wrong| asker.as_ref()?.ask(path, wrong);
+                            let (loaded, _) = sheetcore::other_book::load_workbook(&resolved, &ask)
+                                .map_err(|e| {
+                                    format!("无法读取外部工作簿「{}」：{e}", resolved.display())
+                                })?;
                             ext_books.insert(resolved.clone(), loaded);
                         }
                         resolved_paths.push(Some(resolved));
@@ -13000,6 +13262,12 @@ impl SheetApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|_| self.wb.title());
+        let my_templates = if page == 1 {
+            self.app.my_templates.ensure_listed(ctx);
+            self.app.my_templates.items().to_vec()
+        } else {
+            Vec::new()
+        };
         let bs = backstage_ui::BackstageCtx {
             page,
             wb_path,
@@ -13008,9 +13276,12 @@ impl SheetApp {
             cell_count: self.wb.sheet(self.sheet_idx).len(),
             link_count: self.wb.links.len(),
             file_size_txt,
-            has_encryption: self.wb.encryption.is_some(),
+            has_encryption: self.wb.has_open_password(),
+            has_file_sharing_password: self.wb.file_sharing.as_ref().is_some_and(|f| f.has_password()),
+            read_only_recommended: self.wb.file_sharing.as_ref().is_some_and(|f| f.read_only_recommended),
             recent_entries,
             share,
+            my_templates,
         };
         let actions = backstage_ui::show_backstage(ctx, &bs, |ui, close| {
             self.draw_backstage_audit_section(ui, close);
@@ -13049,6 +13320,14 @@ impl SheetApp {
                 }
                 backstage_ui::BackstageAction::SaveAs => self.save(true),
                 backstage_ui::BackstageAction::ExportPdf => self.export_pdf_dialog(),
+                backstage_ui::BackstageAction::ExportImage => {
+                    self.open_image_export_dialog(None);
+                    close = true;
+                }
+                backstage_ui::BackstageAction::WorkbookSlimmer => {
+                    self.open_wb_slimmer_dialog();
+                    close = true;
+                }
                 backstage_ui::BackstageAction::ExportCleanCopy => self.export_clean_copy_dialog(),
                 backstage_ui::BackstageAction::ProtectSheet => self.open_protect_sheet_dialog(),
                 backstage_ui::BackstageAction::CheckUpdate => self.check_update(),
@@ -13056,31 +13335,38 @@ impl SheetApp {
                     self.register_file_association(true);
                 }
                 backstage_ui::BackstageAction::ClearOpenPassword => {
-                    let password = self
-                        .wb
-                        .encryption
-                        .as_ref()
-                        .map(|e| e.password.clone())
-                        .unwrap_or_default();
-                    let was_guest = self.is_collab_guest();
-                    if self
-                        .commit_peer_eq_meta(
-                            0,
-                            "取消打开密码",
-                            sheetcore::sync::SheetMetaKind::ClearOpenPassword { password },
-                        )
-                        .unwrap_or(false)
-                        && !was_guest
-                    {
-                        self.status = "已取消打开密码，保存后生效".into();
-                    }
+                    self.dialogs.security.enc_dlg =
+                        Some(doc_io::dialogs::EncryptDialog::remove(self.doc_uid));
                 }
                 backstage_ui::BackstageAction::OpenEncryptDialog => {
                     self.dialogs.security.enc_dlg =
-                        Some((String::new(), String::new(), String::new()));
+                        Some(doc_io::dialogs::EncryptDialog::set(self.doc_uid));
+                }
+                backstage_ui::BackstageAction::OpenFileSharingDialog => {
+                    self.open_file_sharing_dialog();
+                }
+                backstage_ui::BackstageAction::OpenBatchConvert => {
+                    self.open_data_tool("BatchConvert");
                 }
                 backstage_ui::BackstageAction::CreateFromTemplate(ti) => {
                     self.create_from_template(ti);
+                }
+                backstage_ui::BackstageAction::UseMyTemplate(file) => {
+                    self.app.my_templates.create(ctx, &file);
+                }
+                backstage_ui::BackstageAction::ManageTemplates => {
+                    if self.finish_pending_edit() {
+                        home_page::show_templates(ctx);
+                        self.workspace.show_start = true;
+                    }
+                }
+                backstage_ui::BackstageAction::SaveAsTemplate => {
+                    if self.tasks.awaiting_open_workbook() {
+                        self.set_status_warn(i18n::pick("文件还在打开，请稍后再存为模板", "The file is still opening. Try again shortly"));
+                    } else {
+                        let name = self.wb.save_file_stem().to_owned();
+                        self.app.my_templates.ask_save(ctx, self.doc_uid, &name);
+                    }
                 }
                 backstage_ui::BackstageAction::BrowseOpen => self.open(),
                 backstage_ui::BackstageAction::OpenRecent(path) => self.open_any(path),
@@ -13115,6 +13401,133 @@ impl SheetApp {
         if close {
             self.app.backstage = false;
             self.chrome.ribbon_tab = 1;
+        }
+    }
+
+    pub(crate) fn open_wb_slimmer_dialog(&mut self) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        self.dialogs.data.wb_slimmer_dlg = Some(Box::new(
+            wb_slimmer::WbSlimmerDialog::new_pending_scan(self.doc_uid, self.workspace.wb_epoch),
+        ));
+    }
+
+    fn draw_wb_slimmer_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.data.wb_slimmer_dlg.take() else {
+            return;
+        };
+        if dlg.doc_uid != self.doc_uid {
+            self.app.backup_center.clear_pre_slim_backup(dlg.doc_uid);
+            return;
+        }
+        if dlg.is_backing_up() {
+            if let Some(outcome) = self
+                .app
+                .backup_center
+                .take_pre_slim_backup_outcome(self.doc_uid)
+            {
+                let snap = outcome.is_ok().then(|| self.wb.clone());
+                dlg.on_pre_slim_backup_outcome(
+                    outcome,
+                    self.doc_uid,
+                    self.workspace.wb_epoch,
+                    snap,
+                    ctx,
+                );
+            } else {
+                ctx.request_repaint_after(wb_slimmer::POLL_INTERVAL);
+            }
+        }
+        let view = wb_slimmer::WbSlimmerView {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            coord_epoch: self.wb.coord_epoch(),
+            title: self.tab_title(self.workspace.active_tab),
+            is_collab: self.net.is_some() || self.doc.collab.room_lost,
+            load_incomplete: self.wb.load_incomplete,
+        };
+        let events = dlg.poll_and_draw(ctx, &view);
+        let mut keep_open = true;
+        for ev in events {
+            match ev {
+                wb_slimmer::WbSlimmerEvent::StartScan => {
+                    let snap = self.wb.clone();
+                    dlg.begin_scan(self.doc_uid, self.workspace.wb_epoch, snap, ctx);
+                }
+                wb_slimmer::WbSlimmerEvent::StartApply { analysis, opts } => {
+                    let snap = self.wb.clone();
+                    dlg.begin_apply(
+                        self.doc_uid,
+                        self.workspace.wb_epoch,
+                        snap,
+                        *analysis,
+                        opts,
+                        None,
+                        ctx,
+                    );
+                }
+                wb_slimmer::WbSlimmerEvent::RequestPreSlimBackup => {
+                    let title = self.tab_title(self.workspace.active_tab);
+                    let _ = self.app.backup_center.trigger_pre_slim_backup(
+                        Some(ctx),
+                        self.doc_uid,
+                        title,
+                        &self.wb,
+                        &self.app.prefs,
+                    );
+                    ctx.request_repaint_after(wb_slimmer::POLL_INTERVAL);
+                }
+                wb_slimmer::WbSlimmerEvent::CancelPreSlimBackup => {
+                    self.app.backup_center.clear_pre_slim_backup(self.doc_uid);
+                }
+                wb_slimmer::WbSlimmerEvent::CommitSlim {
+                    intent,
+                    expected_doc_uid,
+                    expected_wb_epoch,
+                    before_bytes_ref,
+                    before_is_exact_disk,
+                    images_skipped_not_smaller,
+                    backup_receipt,
+                } => match self.execute_workbook_slim_tx(
+                    *intent,
+                    expected_doc_uid,
+                    expected_wb_epoch,
+                ) {
+                    Ok(summary) => {
+                        if summary.is_noop() {
+                            self.status = "未发现需要清理的冗余内容".into();
+                        } else {
+                            self.status =
+                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）".into();
+                        }
+                        dlg.on_commit_succeeded(wb_slimmer::SlimCompletionReport {
+                            summary,
+                            before_bytes_ref,
+                            before_is_exact_disk,
+                            images_skipped_not_smaller,
+                            backup_receipt,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.message().to_owned();
+                        self.status = msg.clone();
+                        dlg.on_commit_failed(msg);
+                    }
+                },
+                wb_slimmer::WbSlimmerEvent::OpenBackupCenter => {
+                    self.open_backup_center(Some(
+                        backup_center::types::BackupCenterTab::CurrentDoc,
+                    ));
+                }
+                wb_slimmer::WbSlimmerEvent::Close => {
+                    self.app.backup_center.clear_pre_slim_backup(self.doc_uid);
+                    keep_open = false;
+                }
+            }
+        }
+        if keep_open {
+            self.dialogs.data.wb_slimmer_dlg = Some(dlg);
         }
     }
 
@@ -13452,6 +13865,7 @@ impl SheetApp {
         self.clear_flash_ghost();
         self.editor.flash_pending = None;
         self.editor.flash_job = None;
+        self.dismiss_last_paste();
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         self.chart_studio.inline_title_modal = None;
@@ -14334,6 +14748,26 @@ impl SheetApp {
         small_dialogs::workspace_info::draw_compare_pane(self, ui, ctx);
     }
 
+    /// 导入、合并、对比时读到带密码的文件，问用户要密码。
+    fn file_password_ui(&mut self, ctx: &egui::Context) {
+        use file_password::Reader;
+        let passwords = &self.dialogs.security.file_passwords;
+        passwords.prune(
+            self.doc_uid,
+            |reader| match reader {
+                Reader::Import => self.tasks.import_wb_rx.is_some(),
+                Reader::Compare => self.doc.compare.loading.is_some(),
+                Reader::Consolidate => {
+                    self.doc.calc.bg_consolidate_rx.is_some()
+                        || self.dialogs.data.cs_dlg.as_ref().is_some_and(|d| d.ext_load.is_some())
+                }
+                Reader::DataTool => self.dialogs.data.wps_data_dialog.is_some(),
+            },
+            |uid| doc_io::tabs::find_tab_by_uid(self, uid).is_some(),
+        );
+        passwords.show(ctx, self.doc_uid);
+    }
+
     /// 独立窗口里的比较视图
     fn show_compare_window(&mut self, ctx: &egui::Context) {
         small_dialogs::workspace_info::show_compare_window(self, ctx);
@@ -14344,6 +14778,11 @@ impl SheetApp {
         small_dialogs::workspace_info::open_compare(
             &mut self.doc.compare,
             &mut self.status,
+            self.dialogs.security.file_passwords.asker(
+                self.doc_uid,
+                file_password::Reader::Compare,
+                self.caches.ui_ctx.clone(),
+            ),
             self.caches.ui_ctx.clone(),
         );
     }
@@ -14766,6 +15205,8 @@ impl SheetApp {
             is_ext_pivot: !is_native_pivot && self.external_pivot_at(self.sel).is_some(),
             pivot_sidebar_open: self.is_external_pivot_sidebar_open(),
             audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
+            has_formula: crate::ai_quick_actions::can_explain_formula(&self.wb, self.sheet_idx, self.sel),
+            formula_is_error: crate::ai_quick_actions::active_cell_is_formula_error(&self.wb, self.sheet_idx, self.sel),
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
@@ -14878,6 +15319,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         use i18n::pick;
         use ui_kit::ToastLevel;
         let renaming = recent_rename::is_open(ui.ctx());
+        self.app.my_templates.ensure_listed(ui.ctx());
         let _ = self.ensure_recent_cache();
         let actions = {
             // 与标题栏共用协作判定。未连接的共享盘文件没有会话，不能只凭路径推断。
@@ -14917,6 +15359,8 @@ fn elide(s: &str, max_chars: usize) -> String {
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
                 thumb_worker: self.app.recent_metadata.thumbnail_worker_mut(),
+                my_templates: self.app.my_templates.items(),
+                templates_busy: self.app.my_templates.busy(),
             };
             home_page::show_home_page(ui, &mut hctx)
         };
@@ -15027,10 +15471,42 @@ fn elide(s: &str, max_chars: usize) -> String {
                 home_page::HomePageAction::CreateFromTemplate(k) => {
                     self.create_from_template(k);
                 }
+                home_page::HomePageAction::MyTemplate(event) => match event {
+                    my_templates::Event::Use(file) => self.app.my_templates.create(ctx, &file),
+                    my_templates::Event::Rename(file) => self.app.my_templates.ask_rename(&file),
+                    my_templates::Event::Delete(file) => self.app.my_templates.ask_delete(&file),
+                },
+                home_page::HomePageAction::AddTemplateFiles => {
+                    let picked = rfd::FileDialog::new()
+                        .add_filter(pick("Excel 或 WPS 表格", "Excel or WPS workbooks"), my_templates::store::EXTENSIONS)
+                        .pick_files();
+                    self.app.my_templates.add_files(ctx, picked.unwrap_or_default());
+                }
                 home_page::HomePageAction::OpenDialog => {
                     self.open_dialog();
                 }
             }
+        }
+    }
+
+    /// 「我的模板」的弹窗与后台结果。新建的副本等当前编辑和弹窗结束后再打开。
+    fn show_my_templates(&mut self, ctx: &egui::Context) {
+        if let Some(request) = self.app.my_templates.show_dialog(ctx, self.doc_uid)
+            && self.finish_pending_edit()
+        {
+            let book = self.wb.clone();
+            self.app.my_templates.save(ctx, book, request);
+        }
+        let can_open = !doc_io::DocIoHost::is_modal_blocking_open(self)
+            && !self.app.my_templates.dialog_open()
+            && (self.editing.is_none() || self.workspace.show_start);
+        if let Some(opened) = self.app.my_templates.poll(ctx, can_open) {
+            let status = if i18n::is_en() {
+                format!("Created from template \"{}\"", opened.name)
+            } else {
+                format!("已从模板「{}」新建", opened.name)
+            };
+            doc_io::tabs::open_detached_workbook_in_new_tab(self, *opened.book, status, None);
         }
     }
 
@@ -15391,6 +15867,8 @@ pub(crate) struct HostHeartbeatStatus {
     pub(crate) fw_blocked_update: Option<Option<String>>,
     /// WPS/Excel 正在编辑原文件时为 `Some(Some(占用者))`，恢复占用后为 `Some(None)`；无变化为 `None`。
     pub(crate) office_editor_update: Option<Option<String>>,
+    /// 共享盘 `.lock` 状态卡持续写入失败时为 `Some(Some(错误))`，恢复成功后为 `Some(None)`；无变化为 `None`。
+    pub(crate) lock_publish_error_update: Option<Option<String>>,
 }
 
 struct HostHeartbeatShared {
@@ -15401,6 +15879,7 @@ struct HostHeartbeatShared {
     conflict_winner: Option<session_lock::LockInfo>,
     fw_blocked_update: Option<Option<String>>,
     office_editor_update: Option<Option<String>>,
+    lock_publish_error_update: Option<Option<String>>,
 }
 
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
@@ -15506,6 +15985,7 @@ impl HostHeartbeat {
                 conflict_winner: None,
                 fw_blocked_update: None,
                 office_editor_update: None,
+                lock_publish_error_update: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -15528,6 +16008,9 @@ impl HostHeartbeat {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
+            let mut first_publish_err: Option<std::time::Instant> = None;
+            let mut reported_publish_err: Option<String> = None;
+            let mut retry_soon = false;
             // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
             // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
             let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
@@ -15541,8 +16024,13 @@ impl HostHeartbeat {
                         .as_ref()
                         .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire));
                     if !do_beat_now && !g.stopped && !dead_net && !g.wake_now {
+                        let wait = if retry_soon {
+                            std::time::Duration::from_millis(500).min(interval)
+                        } else {
+                            interval
+                        };
                         let (g2, _) = cvar
-                            .wait_timeout(g, interval)
+                            .wait_timeout(g, wait)
                             .unwrap_or_else(|e| e.into_inner());
                         g = g2;
                     }
@@ -15621,7 +16109,7 @@ impl HostHeartbeat {
                 let ips = session_lock::local_lan_ips();
                 let addr = format!("{}:{port}", ips[0]);
                 let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                let _ = session_lock::publish_session_card(
+                let publish_res = session_lock::publish_session_card(
                     &worker_path,
                     &addr,
                     &hosts,
@@ -15636,6 +16124,28 @@ impl HostHeartbeat {
                     },
                     &mut probe_cache,
                 );
+                let mut publish_err_update: Option<Option<String>> = None;
+                match publish_res {
+                    Ok(()) => {
+                        first_publish_err = None;
+                        retry_soon = false;
+                        if reported_publish_err.take().is_some() {
+                            publish_err_update = Some(None);
+                        }
+                    }
+                    Err(err) => {
+                        retry_soon = true;
+                        let since = *first_publish_err.get_or_insert_with(std::time::Instant::now);
+                        let threshold = (interval * 3).min(std::time::Duration::from_secs(12));
+                        if since.elapsed() >= threshold {
+                            let msg = err.to_string();
+                            if reported_publish_err.as_deref() != Some(msg.as_str()) {
+                                reported_publish_err = Some(msg.clone());
+                                publish_err_update = Some(Some(msg));
+                            }
+                        }
+                    }
+                }
                 session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);
@@ -15651,7 +16161,7 @@ impl HostHeartbeat {
                 report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
                 worker_beats.fetch_add(1, std::sync::atomic::Ordering::Release);
 
-                // 3) 轮询防火墙受阻提示 `.fw`
+                // 3) 轮询防火墙受阻提示 `.fw` 与状态卡发布告警
                 let blocked = session_lock::read_join_blocked_hint(&worker_path);
                 let wake = {
                     let (lock, _) = &*worker_shared;
@@ -15663,9 +16173,17 @@ impl HostHeartbeat {
                     {
                         return;
                     }
+                    let mut changed = false;
                     if blocked != last_blocked {
                         last_blocked = blocked.clone();
                         g.fw_blocked_update = Some(blocked);
+                        changed = true;
+                    }
+                    if let Some(upd) = publish_err_update {
+                        g.lock_publish_error_update = Some(upd);
+                        changed = true;
+                    }
+                    if changed {
                         g.wake_ctx.clone()
                     } else {
                         None
@@ -15722,6 +16240,7 @@ impl HostHeartbeat {
             conflict_winner: g.conflict_winner.take(),
             fw_blocked_update: g.fw_blocked_update.take(),
             office_editor_update: g.office_editor_update.take(),
+            lock_publish_error_update: g.lock_publish_error_update.take(),
         }
     }
 
@@ -15813,6 +16332,7 @@ enum SessionMonitorEvent {
     JoinDiscovered(session_lock::LockInfo),
     ProbeFailed { disp: String },
     AutoHost { prev_expired: Option<String> },
+    InitialDiscoveryDone,
 }
 
 fn evaluate_failover_probe(
@@ -15903,7 +16423,11 @@ impl SessionMonitor {
                 } else {
                     None
                 };
-                let any_parked = parked.iter().any(|p| p.path.is_some() && p.room_lost && p.connected);
+                let any_parked = parked.iter().any(|p| {
+                    p.path.is_some()
+                        && ((p.room_lost && p.connected)
+                            || (!p.connected && !p.hosting && p.auto_share))
+                });
                 let mut any_fast_retry = false;
 
                 if active_path.is_some() || any_parked {
@@ -16069,14 +16593,19 @@ impl SessionMonitor {
                         last_editor = None;
                     }
 
-                    // 后台挂起标签页的无感顺延监控（宿主退出或崩溃后后台访客自动接任或转连新宿主）
+                    // 后台挂起标签页的无感顺延监控与首次共享盘发现（宿主退出或崩溃后后台访客自动接任/转连，以及后台加载完成后的共享盘自动发现）
                     let mut send_broken = false;
                     for p_cfg in &parked {
                         let Some(ref path) = p_cfg.path else {
                             continue;
                         };
-                        if !p_cfg.auto_share || p_cfg.hosting || !p_cfg.room_lost || !p_cfg.connected
-                        {
+                        let is_failover = p_cfg.auto_share
+                            && !p_cfg.hosting
+                            && p_cfg.room_lost
+                            && p_cfg.connected;
+                        let is_initial_discover =
+                            p_cfg.auto_share && !p_cfg.hosting && !p_cfg.connected;
+                        if !is_failover && !is_initial_discover {
                             continue;
                         }
                         let (last_auto_check, fast_retry) =
@@ -16097,8 +16626,51 @@ impl SessionMonitor {
                         let can_auto = p_cfg.auto_share
                             && (p_cfg.auto_share_forced || session_lock::is_network_path(path));
                         let mut probe_cache = session_lock::ProbeCache::new();
-                        let (ev_opt, next_fast_retry) =
-                            evaluate_failover_probe(path, p_cfg, can_auto, &mut probe_cache);
+                        let (ev_opt, next_fast_retry) = if is_failover {
+                            evaluate_failover_probe(path, p_cfg, can_auto, &mut probe_cache)
+                        } else {
+                            let info = session_lock::read_for_coordination(path, &mut probe_cache);
+                            let foreign_info = info.as_ref().filter(|i| {
+                                !session_lock::is_owned_by_session(i, p_cfg.my_session.as_deref())
+                            });
+                            if let Some(i) = foreign_info {
+                                match probe_cache.probe_host_for_file(path, i) {
+                                    session_lock::HostLiveness::Reachable => {
+                                        (Some(SessionMonitorEvent::JoinDiscovered(i.clone())), false)
+                                    }
+                                    session_lock::HostLiveness::UnreachableButFresh => {
+                                        let spec = i.join_spec();
+                                        let disp =
+                                            spec.split(',').next().unwrap_or(&spec).to_string();
+                                        session_lock::write_join_blocked_hint(path, &p_cfg.my_name);
+                                        (Some(SessionMonitorEvent::ProbeFailed { disp }), false)
+                                    }
+                                    session_lock::HostLiveness::Dead => {
+                                        if can_auto {
+                                            (
+                                                Some(SessionMonitorEvent::AutoHost {
+                                                    prev_expired: None,
+                                                }),
+                                                false,
+                                            )
+                                        } else {
+                                            (Some(SessionMonitorEvent::InitialDiscoveryDone), false)
+                                        }
+                                    }
+                                }
+                            } else if can_auto {
+                                if session_lock::has_fresh_election(path) {
+                                    (None, true)
+                                } else {
+                                    (
+                                        Some(SessionMonitorEvent::AutoHost { prev_expired: None }),
+                                        false,
+                                    )
+                                }
+                            } else {
+                                (Some(SessionMonitorEvent::InitialDiscoveryDone), false)
+                            }
+                        };
                         if let Some(ev) = ev_opt {
                             if evt_tx.send((p_cfg.clone(), ev)).is_err() {
                                 send_broken = true;
@@ -16175,6 +16747,16 @@ fn local_ip_hint() -> String {
 
 impl Drop for SheetApp {
     fn drop(&mut self) {
+        open_positions::save_workspace_tabs(
+            self.workspace.has_open_workbook,
+            &self.workspace.tabs,
+            &self.wb,
+            self.sheet_idx,
+            self.sel,
+            self.doc.view.scroll,
+            &self.doc.view.sheet_views,
+            self.tasks.open_rx.is_some() || self.tasks.open_path.is_some(),
+        );
         if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }
@@ -16302,6 +16884,7 @@ impl SheetApp {
             || self.chart_studio.wizard.is_some()
             || self.chart_studio.active_popover.is_some()
             || self.chart_studio.template_save_modal.is_some()
+            || self.app.my_templates.dialog_open()
             || self.interaction.chart_ctx_menu.is_some()
             || self.dialogs.collab_chart_app.chart_edit.is_some()
             || self.dialogs.collab_chart_app.chart_mgr
@@ -16371,10 +16954,16 @@ impl SheetApp {
             || self.dialogs.security.pw_prompt.is_some()
             || self.dialogs.security.modify_password_prompt.is_some()
             || self.dialogs.security.enc_dlg.is_some()
+            || self.dialogs.security.file_sharing_dlg.is_some()
+            || self.dialogs.security.file_passwords.asking(self.doc_uid)
             || self.dialogs.cell_sheet.rich_dlg.is_some()
             || self.dialogs.security.resign_dialog.is_some()
             || self.dialogs.security.native_edit_dialog.is_some()
             || self.dialogs.data.wps_data_dialog.is_some()
+            || self.dialogs.data.batch_image_tools.is_some()
+            || self.dialogs.data.wb_slimmer_dlg.is_some()
+            || self.dialogs.data.cascade_dv_wizard.is_some()
+            || self.print_studio.has_open_image_export_dialog()
             || self.dialogs.data.csv_dlg.is_some()
             || self.dialogs.data.csv_export_dlg.is_some()
             || self.dialogs.collab_chart_app.pic_crop_dlg.is_some()
@@ -16499,9 +17088,11 @@ impl SheetApp {
             | ((self.dialogs.data.ff_dlg.is_some() as u64) << 33)
             | ((self.dialogs.data.cs_dlg.is_some() as u64) << 34)
             | ((self.dialogs.security.protect_dlg.is_some() as u64) << 35)
-            | ((self.dialogs.security.pw_prompt.is_some() as u64) << 36)
+            | (((self.dialogs.security.pw_prompt.is_some()
+                || self.dialogs.security.file_passwords.asking(self.doc_uid)) as u64) << 36)
             | ((self.dialogs.security.modify_password_prompt.is_some() as u64) << 37)
-            | ((self.dialogs.security.enc_dlg.is_some() as u64) << 38)
+            | (((self.dialogs.security.enc_dlg.is_some()
+                || self.dialogs.security.file_sharing_dlg.is_some()) as u64) << 38)
             | ((self.dialogs.cell_sheet.rich_dlg.is_some() as u64) << 39)
             | ((self.dialogs.security.resign_dialog.is_some() as u64) << 40)
             | ((self.dialogs.security.native_edit_dialog.is_some() as u64) << 41)
@@ -16528,6 +17119,11 @@ impl SheetApp {
             | ((self.workspace.doc_tab_menu.is_some() as u64) << 62)
             | ((self.chart_studio.template_save_modal.is_some() as u64) << 63);
         mix(bits2);
+        let bits3: u64 = (self.print_studio.has_open_image_export_dialog() as u64)
+            | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
+            | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
+            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3);
+        mix(bits3);
         mix(self
             .app
             .non_ai_sidebar()
@@ -16764,6 +17360,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
             || self.dialogs.security.pw_prompt.is_some()
         {
             self.password_prompt_ui(ctx);
+        } else if self.dialogs.security.file_passwords.asking(self.doc_uid) {
+            self.file_password_ui(ctx);
         } else if self.dialogs.security.resign_dialog.is_some() {
             self.draw_resign_dialog(ctx);
         } else if self.workspace.tab_close_confirm.is_some() {
@@ -16831,10 +17429,12 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn run_phase2_chart_and_find_scan(&mut self, ctx: &egui::Context) {
         self.chart_dialog(ctx);
         self.show_wps_data_tools(ctx);
+        self.draw_file_sharing_dialog(ctx);
         self.draw_modern_chart_manager(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
         self.draw_chart_template_save_modal(ctx);
+        self.show_my_templates(ctx);
         self.draw_chart_popover(ctx);
         small_dialogs::workspace_info::poll_compare_load(
             &mut self.doc.compare,
@@ -16857,6 +17457,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.cf_manager(ctx);
         self.cf_quick_window(ctx);
         self.dv_quick_window(ctx);
+        self.draw_batch_image_tools_dialog(ctx);
+        self.draw_wb_slimmer_dialog(ctx);
+        self.draw_cascade_dv_wizard(ctx);
     }
     fn run_phase2_post_preview_dialogs_and_pivot_polls(&mut self, ctx: &egui::Context) {
         self.print_preview_window(ctx);
@@ -16947,6 +17550,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.csv_job_ui(ctx);
         self.password_prompt_ui(ctx);
         self.encrypt_dialog_ui(ctx);
+        self.file_password_ui(ctx);
         self.size_dialog(ctx);
         self.options_dialog(ctx);
         self.shift_cells_dialog(ctx);
@@ -17716,6 +18320,9 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     }
     fn clear_dv_in_sel(&mut self) {
         SheetApp::clear_dv_in_sel(self);
+    }
+    fn open_cascade_dv_wizard(&mut self) {
+        SheetApp::open_cascade_dv_wizard(self);
     }
     fn replace_validation_rules(
         &mut self,
@@ -19495,13 +20102,16 @@ impl doc_io::DocIoHost for SheetApp {
     ) -> (
         &mut Option<(u64, String, bool)>,
         &mut Option<(PathBuf, String, String)>,
-        &mut Option<(String, String, String)>,
+        &mut Option<doc_io::dialogs::EncryptDialog>,
     ) {
         (
             &mut self.dialogs.security.modify_password_prompt,
             &mut self.dialogs.security.pw_prompt,
             &mut self.dialogs.security.enc_dlg,
         )
+    }
+    fn file_password_asker(&self, reader: file_password::Reader) -> file_password::Asker {
+        self.dialogs.security.file_passwords.asker(self.doc_uid, reader, self.caches.ui_ctx.clone())
     }
     fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg> { self.dialogs.data.csv_export_dlg.take() }
     fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg) { self.dialogs.data.csv_export_dlg = Some(dlg); }
@@ -19582,6 +20192,24 @@ impl doc_io::DocIoHost for SheetApp {
     fn start_host(&mut self) { SheetApp::start_host(self); }
     fn join_shared_in_place(&mut self) { SheetApp::join_shared_in_place(self); }
     fn try_auto_join(&mut self) { SheetApp::try_auto_join(self); }
+    fn try_auto_join_parked(&mut self, doc_uid: u64) {
+        if let Some(idx) = self.find_tab_by_uid(doc_uid)
+            && idx != self.workspace.active_tab
+        {
+            let _ = self.with_parked_doc_shielded(idx, |app| {
+                if app
+                    .wb
+                    .path
+                    .as_deref()
+                    .is_some_and(session_lock::is_unc_path)
+                {
+                    app.doc.collab.auto_tick = None;
+                } else {
+                    app.try_auto_join();
+                }
+            });
+        }
+    }
     fn start_filter(&mut self) { SheetApp::start_filter(self); }
 
     fn set_deps(&mut self, deps: std::sync::Arc<sheetcore::formula::deps::Deps>) { SheetApp::set_deps(self, deps); }
@@ -19596,6 +20224,15 @@ impl doc_io::DocIoHost for SheetApp {
     fn is_delegated_collab_client(&self) -> bool { SheetApp::is_delegated_collab_client(self) }
     fn host_receipt_covers_workbook(&self) -> bool { SheetApp::host_receipt_covers_workbook(self) }
     fn drain_collab_outbox_all(&mut self) { let _ = SheetApp::drain_collab_outbox_all(self); }
+    fn poll_pending_host_writes(&mut self) {
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.hosting && n.has_pending_host_writes())
+        {
+            self.poll_net();
+        }
+    }
     fn shared_source_requires_host(&self) -> bool { SheetApp::shared_source_requires_host(self) }
     fn guest_send_audit_attest_before_save(&mut self) { SheetApp::guest_send_audit_attest_before_save(self); }
     fn leave_session_at(&mut self, source: Option<&std::path::Path>) { SheetApp::leave_session_at(self, source); }
@@ -19666,6 +20303,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }
+    fn clear_workbook_open_password(&mut self) { SheetApp::clear_workbook_open_password(self); }
 
     fn finish_pending_edit(&mut self) -> bool { SheetApp::finish_pending_edit(self) }
     fn cancel_edit(&mut self) { SheetApp::cancel_edit(self); }
@@ -20451,6 +21089,8 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::RequestSort { col, asc } => self.request_sort(col, asc),
             Op::RequestMultiSort => { self.request_multi_sort(); }
             Op::OpenFormatDialog => self.open_format_dialog(),
+            Op::OpenDataTool(action) => self.open_data_tool(action),
+            Op::InvokeAiQuickAction(kind) => self.invoke_ai_quick_action(kind),
             Op::OpenHyperlinkAtSel => self.open_hyperlink_at_sel(),
             Op::OpenHyperlinkDialog => { self.open_hyperlink_dialog(); }
             Op::ToggleMerge(m) => self.toggle_merge(m),

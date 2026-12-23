@@ -5863,20 +5863,13 @@ pub struct ChartSideControlsState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ChartQuickAction {
-    CycleTheme,
-    SwitchRowCol,
     ToggleLabels,
-    ToggleTrendline,
     OpenStudio,
     OpenElements,
     OpenStyles,
     OpenFilter,
     ToggleStudio,
-    ExportSvg,
     CopyPicture,
-    Rotate,
-    BringToFront,
-    SendToBack,
     Duplicate,
     Delete,
 }
@@ -6070,7 +6063,8 @@ pub fn paint_chart_interactive_overlay_for_surface_with_controls(
     result
 }
 
-/// 选中态悬浮快捷操作条：置于图表顶部外沿（不遮挡标题与柱顶），顶部不足时自动翻至底部外沿，
+/// 选中态悬浮快捷操作条，只放最常用的几项；其余操作在「图表工具」页与右键菜单。
+/// 置于图表顶部外沿（不遮挡标题与柱顶），顶部不足时自动翻至底部外沿，
 /// 使用独立中间层 `Area` 确保图表外沿按钮可稳定悬停与点击且不穿透底层单元格。
 fn paint_chart_quick_bar(
     painter: &egui::Painter,
@@ -6081,23 +6075,13 @@ fn paint_chart_quick_bar(
 ) -> (bool, Option<ChartQuickAction>) {
     let tr = crate::i18n::pick;
     let pills_editable: &[(&str, ChartQuickAction)] = &[
-        (tr("行列", "Switch"), ChartQuickAction::SwitchRowCol),
         (tr("标签", "Labels"), ChartQuickAction::ToggleLabels),
-        (tr("趋势", "Trend"), ChartQuickAction::ToggleTrendline),
-        (tr("图片", "Copy PNG"), ChartQuickAction::CopyPicture),
-        (tr("旋转", "Rotate"), ChartQuickAction::Rotate),
-        (tr("置顶", "Front"), ChartQuickAction::BringToFront),
-        (tr("置底", "Back"), ChartQuickAction::SendToBack),
-        ("SVG", ChartQuickAction::ExportSvg),
+        (tr("复制为图片", "Copy Picture"), ChartQuickAction::CopyPicture),
         (tr("复制", "Duplicate"), ChartQuickAction::Duplicate),
         (tr("删除", "Delete"), ChartQuickAction::Delete),
     ];
     let pills_chartex: &[(&str, ChartQuickAction)] = &[
-        (tr("图片", "Copy PNG"), ChartQuickAction::CopyPicture),
-        (tr("旋转", "Rotate"), ChartQuickAction::Rotate),
-        (tr("置顶", "Front"), ChartQuickAction::BringToFront),
-        (tr("置底", "Back"), ChartQuickAction::SendToBack),
-        ("SVG", ChartQuickAction::ExportSvg),
+        (tr("复制为图片", "Copy Picture"), ChartQuickAction::CopyPicture),
         (tr("复制", "Duplicate"), ChartQuickAction::Duplicate),
         (tr("删除", "Delete"), ChartQuickAction::Delete),
     ];
@@ -6175,6 +6159,8 @@ fn paint_chart_quick_bar(
     egui::Area::new(egui::Id::new(("chart_quick_bar", chart.uid.raw())))
         .order(egui::Order::Middle)
         .fixed_pos(bar_pos)
+        // 不给尺寸时，首帧会按默认的大块区域占位，挡住图表边缘的拖动手柄
+        .default_size(Vec2::new(bar_width, bar_h))
         .interactable(true)
         .show(painter.ctx(), |ui| {
             let (bar_r, bg_resp) =
@@ -6197,13 +6183,11 @@ fn paint_chart_quick_bar(
                 egui::StrokeKind::Inside,
             );
             let labels_active = chart_has_visible_data_labels(chart);
-            let trend_active = chart.series.iter().any(|s| !s.trendlines.is_empty());
             for (&(lbl, act), (off, width)) in pills.iter().zip(positions) {
                 let r = Rect::from_min_size(bar_r.min + off, Vec2::new(width, pill_h));
                 let resp = ui.interact(r, ui.id().with(("pill", act as usize)), Sense::click());
                 let hov = resp.hovered() || pointer_pos.is_some_and(|pt| r.contains(pt));
-                let active = (act == ChartQuickAction::ToggleLabels && labels_active)
-                    || (act == ChartQuickAction::ToggleTrendline && trend_active);
+                let active = act == ChartQuickAction::ToggleLabels && labels_active;
                 let is_del = act == ChartQuickAction::Delete;
                 let (bg, fg, border_opt) = if hov {
                     if is_del {
@@ -6437,6 +6421,7 @@ fn paint_chart_side_buttons(
     egui::Area::new(egui::Id::new(("chart_side_buttons", chart.uid.raw())))
         .order(egui::Order::Foreground)
         .fixed_pos(strip_pos)
+        .default_size(strip_rect.size())
         .interactable(true)
         .show(painter.ctx(), |ui| {
             let (area_r, bg_resp) =

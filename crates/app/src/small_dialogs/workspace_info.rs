@@ -1665,6 +1665,7 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
 pub(crate) fn open_compare(
     compare: &mut DocCompareState,
     status: &mut String,
+    asker: crate::file_password::Asker,
     wake: Option<egui::Context>,
 ) {
     let tr = crate::i18n::pick;
@@ -1676,7 +1677,7 @@ pub(crate) fn open_compare(
         ))
         .pick_file();
     if let Some(path) = picked {
-        start_compare_load(compare, status, path, wake);
+        start_compare_load(compare, status, path, asker, wake);
     }
 }
 
@@ -1685,13 +1686,15 @@ pub(crate) fn start_compare_load(
     compare: &mut DocCompareState,
     status: &mut String,
     path: std::path::PathBuf,
+    asker: crate::file_password::Asker,
     wake: Option<egui::Context>,
 ) {
     let (tx, result) = std::sync::mpsc::channel();
     let source = path.clone();
     crate::bg_gate::spawn_named("cellan-compare-load", move || {
-        let loaded = sheetcore::xlsx::load(&source)
-            .map(Box::new)
+        let ask = |path: &std::path::Path, wrong| asker.ask(path, wrong);
+        let loaded = sheetcore::other_book::load_workbook(&source, &ask)
+            .map(|(book, _)| Box::new(book))
             .map_err(|e| e.to_string());
         let _ = tx.send(loaded);
         if let Some(ctx) = wake {

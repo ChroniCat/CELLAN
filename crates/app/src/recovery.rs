@@ -8,6 +8,7 @@ use sheetcore::backup::recovery_wal::{
 };
 mod panel;
 pub(crate) use panel::PendingRestore;
+use sheetcore::crypto::OpenDenied;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -328,14 +329,18 @@ pub(crate) fn load_recovery_workbook(
     password: Option<&str>,
 ) -> anyhow::Result<LoadRecoveryOutcome> {
     let path = entry.snapshot_path();
-    let encrypted = sheetcore::crypto::needs_password(&path);
-    let (loaded, diag) = if encrypted {
+    // 加密草稿没有增量日志。用默认密码加密的不用问密码，但同样是密文。
+    let encrypted = sheetcore::crypto::is_encrypted(&path);
+    let (loaded, diag) = if sheetcore::crypto::needs_password(&path) {
         let Some(pw) = password.filter(|p| !p.is_empty()) else {
             return Ok(LoadRecoveryOutcome::Password(String::new()));
         };
         match sheetcore::xlsx::load_with_password_diag(&path, pw) {
             Ok(pair) => pair,
-            Err(e) => return Ok(LoadRecoveryOutcome::Password(format!("解密失败：{e:#}"))),
+            Err(e) if OpenDenied::of(&e) == Some(OpenDenied::WrongPassword) => {
+                return Ok(LoadRecoveryOutcome::Password(format!("{e:#}")));
+            }
+            Err(e) => return Err(e),
         }
     } else {
         sheetcore::xlsx::load_diag(&path)?
@@ -368,7 +373,7 @@ pub(crate) fn export_crash_draft_if_wal(
     dest: &Path,
 ) -> Result<bool, String> {
     let wal_path = source_snapshot.with_extension("wal");
-    if !wal_path.is_file() || sheetcore::crypto::needs_password(source_snapshot) {
+    if !wal_path.is_file() || sheetcore::crypto::is_encrypted(source_snapshot) {
         return Ok(false);
     }
     let meta_path = source_snapshot.with_extension("meta");

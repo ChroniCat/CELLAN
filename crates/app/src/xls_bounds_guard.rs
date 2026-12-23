@@ -551,8 +551,11 @@ pub(crate) fn biff8_unsupported_structural_reason(
             SheetTabIntent::Append { .. }
             | SheetTabIntent::AppendMany { .. }
             | SheetTabIntent::Insert { .. }
+            | SheetTabIntent::Replace { .. }
             | SheetTabIntent::Duplicate { .. }
+            | SheetTabIntent::DuplicateMany { .. }
             | SheetTabIntent::Delete { .. }
+            | SheetTabIntent::DeleteMany { .. }
             | SheetTabIntent::Move { .. }
             | SheetTabIntent::Rename { .. } => Some("含宏工作簿的工作表目录修改"),
             SheetTabIntent::Visibility { .. } | SheetTabIntent::ApplyRoomPatch { .. } => None,

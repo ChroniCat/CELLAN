@@ -195,6 +195,16 @@ fn loading_overlay_formats_basename_and_stage_cleanly() {
     assert_eq!(t2, "正在调用本机 Office 转换原生格式");
     assert_eq!(d2, "财务报表.xls（45%，已等待 4.1s）");
 
+    // 真实 .xlsx 读完后不再报 100%，改报阶段
+    let env = TestEnv::new("open-finishing-stage");
+    let path = env.path("stage.xlsx");
+    sheetcore::xlsx::save(&path, &Workbook::new_blank()).unwrap();
+    let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
+    sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl.clone())).unwrap();
+    assert!(ctrl.total.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let (t, d) = format_open_overlay("stage.xlsx", crate::open_load_stage_label(&ctrl), ctrl.progress(), 3.0);
+    assert_eq!((t, d.as_str()), ("正在准备显示", "stage.xlsx（已等待 3.0s）"));
+
     let long = format!(r"C:\dir\{}.xls", "很长的文件名".repeat(10));
     let (_, d3) = format_open_overlay(&long, None, None, 0.5);
     assert!(d3.contains('…'), "overlong filename should truncate cleanly: {d3}");
@@ -2155,6 +2165,9 @@ fn xls_vba_crash_recovery_wal_and_unmodeled_save_as_notice_roundtrip() {
         error_msg: String::new(),
         prompt_title: String::new(),
         prompt_msg: String::new(),
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     });
     wb_vba.sheets[0].dv_dirty = true;
     wb_vba.sheets[0].set(
@@ -2643,6 +2656,8 @@ fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_gua
     open_path_until_ready(&mut app_guard, xls_path.clone());
     assert!(app_guard.wb.biff8_source.is_some());
     assert!(app_guard.wb.has_vba);
+    // real_excel.xls records WINDOW1.itabCur = 1 ("第二"); switch explicitly to sheet 0 for this test.
+    assert!(crate::structural_ops::switch_sheet_view(&mut *app_guard, 0));
     app_guard.wb.load_incomplete = true;
     assert!(
         doc_io::xls_bounds_guard::enforces_xls_grid_bounds(&app_guard.wb),
@@ -2699,6 +2714,7 @@ fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_gua
     open_path_until_ready(&mut app, xls_path.clone());
     assert!(app.wb.biff8_source.is_some());
     assert!(app.wb.has_vba);
+    assert!(crate::structural_ops::switch_sheet_view(&mut *app, 0));
 
     for (r, (dept, label)) in [
         ("Dept", "Link"),

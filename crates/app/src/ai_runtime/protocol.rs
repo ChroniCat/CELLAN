@@ -273,6 +273,34 @@ pub struct ApprovalRequest {
     pub captured_revision: Option<WorkbookRevision>,
 }
 
+/// Maximum base64 payload bytes accepted per multimodal image attachment (~10 MiB decoded).
+pub const MAX_IMAGE_ATTACHMENT_BASE64_BYTES: usize = 14 * 1024 * 1024;
+/// Maximum number of multimodal image attachments allowed in a single user message.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
+
+/// Multimodal image attachment carried on a user turn or single-shot data-tool request.
+///
+/// Serialized to `image_url` (`data:<mime_type>;base64,<base64_data>`) on
+/// [`WireApi::ChatCompletions`] and `input_image` on [`WireApi::Responses`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub base64_data: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl ImageAttachment {
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!(
+            "data:{};base64,{}",
+            self.mime_type.trim(),
+            self.base64_data.trim()
+        )
+    }
+}
+
 /// User-authorized local file or folder attachment mounted read-only into sandbox tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRef {
@@ -290,6 +318,9 @@ pub struct UserInput {
     pub wire_text: String,
     /// Read-only mounted files or directories authorized for this turn.
     pub attachments: Vec<AttachmentRef>,
+    /// Optional multimodal images attached to this user turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     /// Optional create-only `/output` directory authorized for disk exports.
     pub output_dir: Option<PathBuf>,
     /// Optional active sheet name captured at submission time.
@@ -478,6 +509,8 @@ pub enum AgentItem {
         attachments: Vec<String>,
         #[serde(default)]
         steered: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     /// Dynamic workbook/mount/runtime context appended as a trailing turn item.
     /// Never mutates the static system prompt prefix, preserving KV prompt caching.

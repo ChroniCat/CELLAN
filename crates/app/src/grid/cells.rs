@@ -103,6 +103,7 @@ impl SheetApp {
         let pivot_vis = pivot_model.and_then(|p| p.render_cell_style(r, c));
         let mut effective_bg: Option<Color32> = None;
         let mut pivot_bg_adapted = false;
+        let mut cell_bg_adapted = false;
         // 选中不再用整格浅蓝填充（会和真实底色混淆），改成外描边，见选区绘制
         if let Some(tf) = table_fill {
             painter.rect_filled(rect, 0.0, tf);
@@ -139,10 +140,18 @@ impl SheetApp {
                 let (c_mapped, adapted) =
                     super::retained::theme_pivot_fill(pm, r, c, fill, false, pal);
                 pivot_bg_adapted = adapted;
-                c_mapped
+                adapted.then_some(c_mapped)
             } else {
-                Color32::from_rgb(fill[0], fill[1], fill[2])
+                None
             };
+            let col = col.unwrap_or_else(|| {
+                if non_solid_pat.is_some() {
+                    return Color32::from_rgb(fill[0], fill[1], fill[2]);
+                }
+                let (muted, adapted) = super::retained::theme_cell_fill(fill, pal);
+                cell_bg_adapted = adapted;
+                muted
+            });
             painter.rect_filled(rect, 0.0, col);
             effective_bg = Some(col);
             if dumping {
@@ -159,6 +168,7 @@ impl SheetApp {
         if let Some(ov) = ov {
             if let Some(f) = ov.fill {
                 let col = Color32::from_rgb(f[0], f[1], f[2]);
+                cell_bg_adapted = false;
                 painter.rect_filled(rect, 0.0, col);
                 effective_bg = Some(col);
                 if dumping {
@@ -304,6 +314,9 @@ impl SheetApp {
                         pal.default_cell_text
                     };
                 }
+                if cell_bg_adapted && let Some(bg) = effective_bg {
+                    color = super::retained::lift_text_on_dark(color, bg);
+                }
                 if st.underline && st.accounting_underline {
                     for line in accounting_underlines(rect, st.double_underline, color) {
                         painter.add(line);
@@ -389,8 +402,44 @@ impl SheetApp {
                     .sheet(self.sheet_idx)
                     .rich
                     .get(&(r, c));
-                // 竖排/旋转走普通文本路径；单行与自动换行/Alt+Enter 多行富文本统一按 LayoutJob 逐段排版。
-                if let Some(runs) = rich_runs.filter(|_| !st.vertical_text && st.rotation == 0 && !showing_formula) {
+                let pill_dv = if !showing_formula
+                    && !st.vertical_text
+                    && st.rotation == 0
+                    && rich_runs.is_none()
+                    && !sh.dv.is_empty()
+                {
+                    self.dv_find_cached(sh, r, c)
+                        .filter(|d| d.kind == sheetcore::dv::DvKind::List && d.pill_style)
+                } else {
+                    None
+                };
+                if let Some(dv) = pill_dv {
+                    let pills = crate::option_pills::layout_cell_pills(
+                        painter,
+                        dv,
+                        &txt,
+                        rect.width(),
+                        rect.height(),
+                        insets.left() + indent_px,
+                        right_pad,
+                        fs,
+                        st.halign,
+                        st.valign,
+                        st.wrap,
+                        pal,
+                    );
+                    if !pills.is_empty() {
+                        if dumping {
+                            dump.push(format!("pills ({},{}) count={}", r, c, pills.len()));
+                        }
+                        crate::option_pills::paint_prepared_pills(
+                            painter,
+                            rect.min,
+                            text_cell_rect.intersect(painter.clip_rect()),
+                            &pills,
+                        );
+                    }
+                } else if let Some(runs) = rich_runs.filter(|_| !st.vertical_text && st.rotation == 0 && !showing_formula) {
                     let max_w = (rect.width() - insets.horizontal()).max(8.0);
                     let job_halign = match align {
                         Align2::CENTER_CENTER => egui::Align::Center,
@@ -437,14 +486,18 @@ impl SheetApp {
                         let rc_col = run
                             .color
                             .map(|c| {
-                                super::retained::resolve_cell_text_color(
+                                let col = super::retained::resolve_cell_text_color(
                                     c,
                                     false,
                                     c != [0, 0, 0],
                                     false,
                                     effective_bg,
                                     pal,
-                                )
+                                );
+                                match effective_bg {
+                                    Some(bg) if cell_bg_adapted => super::retained::lift_text_on_dark(col, bg),
+                                    _ => col,
+                                }
                             })
                             .unwrap_or(color);
                         job.append(

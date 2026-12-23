@@ -139,12 +139,12 @@ pub fn export(wb: &Workbook, target: &Path) -> Result<usize> {
         .or_else(|| wb.base_package.as_ref().map(|base| &base.path));
     if let Some(source) = base {
         ensure!(source.is_file(), "原工作簿的保存基准已不存在，无法核验副本");
-        let packaged = crypto::has_magic(source, b"PK") || crypto::needs_password(source);
+        let packaged = crypto::has_magic(source, b"PK") || crypto::is_encrypted(source);
         if packaged {
             // Check and serialize precisely the same bytes even if another
             // process replaces the user's source while the export runs.
             let snapshot = scratch.path().join(format!("source.{ext}"));
-            if crypto::needs_password(source) {
+            if crypto::is_encrypted(source) {
                 let key = wb
                     .source_encryption
                     .as_ref()

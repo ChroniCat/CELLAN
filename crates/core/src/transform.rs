@@ -63,6 +63,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         zoom_scale,
         show_gridlines,
         show_headings,
+        open_active_cell,
+        open_top_left,
         in_place_advanced_filter,
 
         // ---- DerivedOrDirty: caches, revisions, dirty flags & save journals ----
@@ -169,6 +171,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(show_gridlines, FieldCoordPolicy::CoordFree);
     assert_field_policy(show_headings, FieldCoordPolicy::CoordFree);
     assert_field_policy(in_place_advanced_filter, FieldCoordPolicy::CoordFree);
+    assert_field_policy(open_active_cell, FieldCoordPolicy::CoordFree);
+    assert_field_policy(open_top_left, FieldCoordPolicy::CoordFree);
 
     // DerivedOrDirty
     assert_field_policy(shared_lookup, FieldCoordPolicy::DerivedOrDirty);
@@ -320,6 +324,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         calc_max_change,
         encryption,
         source_encryption,
+        host_has_open_password,
         package_revision,
         xlsb_source,
         xlsb_baseline,
@@ -331,16 +336,20 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         file_sharing,
         protection,
         audit,
+        active_sheet,
 
         // ---- DerivedOrDirty: dirty flags, recalc state & save journals ----
         biff8_row_ops,
         names_dirty,
+        cell_images_dirty,
+        save_compaction,
         links_removed,
         pivots_removed_parts,
         calc_pending,
         calc_pending_sheets,
         recalc_cell_revs,
         protection_dirty,
+        active_sheet_dirty,
         dirty,
         chart_edits,
         coord_epoch,
@@ -379,6 +388,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(calc_max_change, FieldCoordPolicy::CoordFree);
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
+    assert_field_policy(host_has_open_password, FieldCoordPolicy::CoordFree);
     assert_field_policy(package_revision, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_baseline, FieldCoordPolicy::CoordFree);
@@ -390,16 +400,20 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(file_sharing, FieldCoordPolicy::CoordFree);
     assert_field_policy(protection, FieldCoordPolicy::CoordFree);
     assert_field_policy(audit, FieldCoordPolicy::CoordFree);
+    assert_field_policy(active_sheet, FieldCoordPolicy::CoordFree);
 
     // DerivedOrDirty
     assert_field_policy(biff8_row_ops, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(names_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(cell_images_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(save_compaction, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(links_removed, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending_sheets, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(recalc_cell_revs, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(protection_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(active_sheet_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(chart_edits, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(coord_epoch, FieldCoordPolicy::DerivedOrDirty);

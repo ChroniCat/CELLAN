@@ -276,8 +276,13 @@ pub(crate) fn undo_image_additions(book: &mut Workbook, introduced: impl Iterato
 /// Save the workbook's gallery, including assets added through the core API
 /// before a formula selects them. Undo transfers private bytes to the receipt.
 pub(crate) fn write_workbook(path: &Path, book: &Workbook) -> Result<()> {
-    if book.cell_images.is_empty() && book.retired_cell_images.is_empty() {
+    if book.cell_images.is_empty() && book.retired_cell_images.is_empty() && !book.cell_images_dirty {
         return Ok(());
+    }
+    if book.cell_images_dirty {
+        let mut assets = book.cell_images.clone();
+        assets.retain(|id, _| !book.retired_cell_images.contains(id));
+        return rebuild_gallery(path, &assets);
     }
     if book.retired_cell_images.is_empty() {
         return write(path, &book.cell_images);
@@ -443,6 +448,169 @@ fn prune_retired(
         ],
     )?;
     crate::patch::remove_entries(path, &media.into_iter().collect::<Vec<_>>())
+}
+
+/// Rebuild `xl/cellimages.xml` and `xl/_rels/cellimages.xml.rels` cleanly from the active
+/// gallery (used when existing cell images were compressed, deduplicated, or orphaned assets
+/// were removed). Identical SHA-256 blobs share a single `xl/media/cellan_<sha256>.<ext>` part.
+fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let started_local_stage = !crate::patch::stage_active_for(path);
+    struct LocalStageGuard(bool);
+    impl Drop for LocalStageGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::patch::clear_stage();
+            }
+        }
+    }
+    if started_local_stage {
+        crate::patch::begin_stage_for(path);
+    }
+    let mut guard = LocalStageGuard(started_local_stage);
+
+    if assets.is_empty() {
+        // 移除空的 cellimages.xml 与其 rels 及 workbook.xml.rels 中的关系，避免残留空壳部件
+        if let Some(wb_rels) = read_part_xml(path, None, "xl/_rels/workbook.xml.rels")? {
+            if let Ok(doc) = roxmltree::Document::parse(&wb_rels) {
+                let mut drop_ranges = Vec::new();
+                for n in doc
+                    .descendants()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+                {
+                    if n.attribute("Target")
+                        .is_some_and(|t| t.ends_with("cellimages.xml"))
+                    {
+                        drop_ranges.push(n.range());
+                    }
+                }
+                if !drop_ranges.is_empty() {
+                    let cleaned = without_nodes(&wb_rels, drop_ranges);
+                    crate::patch::append_entry(
+                        path,
+                        "xl/_rels/workbook.xml.rels",
+                        cleaned.as_bytes(),
+                    )?;
+                }
+            }
+        }
+        crate::patch::remove_entries(path, &[PART.to_owned(), RELS.to_owned()])?;
+        if started_local_stage {
+            crate::patch::commit_stage(path)?;
+            guard.0 = false;
+        }
+        return Ok(());
+    }
+
+    let mut pictures = format!(r#"<etc:cellImages xmlns:etc="{WPS}"></etc:cellImages>"#);
+    let mut rels =
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#
+            .to_owned();
+    let mut types = read_part_xml(path, None, "[Content_Types].xml")?.context("缺少内容类型")?;
+    let mut wb_rels =
+        read_part_xml(path, None, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
+    let mut entries = Vec::new();
+    let mut media_names: HashSet<String> = crate::patch::stage_entries(path).into_iter().collect();
+    // 同一 SHA-256 媒体在 cellimages.xml.rels 中共享同一个 rId 与同一个 xl/media/ 部件
+    let mut media_to_rid: HashMap<String, String> = HashMap::new();
+    let mut number = 1usize;
+    let mut drawing_id = 0u32;
+
+    for (id, img) in assets {
+        let ext = img.ext.to_ascii_lowercase();
+        ensure!(
+            ext.bytes().all(|b| b.is_ascii_alphanumeric()) && !ext.is_empty(),
+            "无效图片扩展名"
+        );
+        let hash = Sha256::digest(img.data.as_slice())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let media = format!("media/cellan_{hash}.{ext}");
+        let media_part = format!("xl/{media}");
+        if media_names.insert(media_part.clone()) {
+            entries.push((media_part, img.data.as_ref().clone()));
+        }
+        let rid = if let Some(existing_rid) = media_to_rid.get(&media) {
+            existing_rid.clone()
+        } else {
+            let next = format!("rIdCellan{number}");
+            number += 1;
+            append_xml(
+                &mut rels,
+                &format!(r#"<Relationship Id="{next}" Type="{OFFICE_REL}/image" Target="{media}"/>"#),
+            )?;
+            media_to_rid.insert(media.clone(), next.clone());
+            next
+        };
+        let (id_esc, alt_esc) = (
+            crate::model::xml_escape(id),
+            crate::model::xml_escape(&img.alt),
+        );
+        drawing_id = drawing_id.checked_add(1).context("图片标识已用尽")?;
+        let (cx, cy) = (u64::from(img.width) * 9525, u64::from(img.height) * 9525);
+        append_xml(
+            &mut pictures,
+            &format!(
+                r#"<etc:cellImage xmlns:etc="{WPS}" xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{OFFICE_REL}"><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{drawing_id}" name="{id_esc}" descr="{alt_esc}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic></etc:cellImage>"#
+            ),
+        )?;
+        if !roxmltree::Document::parse(&types)?.descendants().any(|n| {
+            n.attribute("Extension")
+                .is_some_and(|v| v.eq_ignore_ascii_case(&ext))
+        }) {
+            let mime = match ext.as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "png" => "image/png",
+                "gif" => "image/gif",
+                "bmp" => "image/bmp",
+                "webp" => "image/webp",
+                "ico" => "image/x-icon",
+                "tif" | "tiff" => "image/tiff",
+                _ => "application/octet-stream",
+            };
+            append_xml(
+                &mut types,
+                &format!(r#"<Default Extension="{ext}" ContentType="{mime}"/>"#),
+            )?;
+        }
+    }
+    if !types.contains("/xl/cellimages.xml") {
+        append_xml(
+            &mut types,
+            r#"<Override PartName="/xl/cellimages.xml" ContentType="application/vnd.wps-officedocument.cellimage+xml"/>"#,
+        )?;
+    }
+    if !roxmltree::Document::parse(&wb_rels)?
+        .descendants()
+        .any(|n| {
+            n.attribute("Target")
+                .is_some_and(|t| t.ends_with("cellimages.xml"))
+        })
+    {
+        let mut n = 1;
+        while wb_rels.contains(&format!("rIdCellAssets{n}")) {
+            n += 1;
+        }
+        append_xml(
+            &mut wb_rels,
+            &format!(
+                r#"<Relationship Id="rIdCellAssets{n}" Type="http://www.wps.cn/officeDocument/2020/cellImage" Target="cellimages.xml"/>"#
+            ),
+        )?;
+    }
+    entries.extend([
+        (PART.into(), pictures.into_bytes()),
+        (RELS.into(), rels.into_bytes()),
+        ("[Content_Types].xml".into(), types.into_bytes()),
+        ("xl/_rels/workbook.xml.rels".into(), wb_rels.into_bytes()),
+    ]);
+    crate::patch::append_entries(path, &entries)?;
+    if started_local_stage {
+        crate::patch::commit_stage(path)?;
+        guard.0 = false;
+    }
+    Ok(())
 }
 
 fn write(path: &Path, assets: &Assets) -> Result<()> {

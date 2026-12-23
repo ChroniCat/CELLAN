@@ -378,7 +378,7 @@ fn bar_like_kind(kind: ChartKind) -> bool {
     )
 }
 
-fn cartesian_kind(kind: ChartKind) -> bool {
+pub(crate) fn cartesian_kind(kind: ChartKind) -> bool {
     !matches!(
         kind,
         ChartKind::Pie
@@ -390,7 +390,7 @@ fn cartesian_kind(kind: ChartKind) -> bool {
     )
 }
 
-fn trendline_capable_kind(kind: ChartKind) -> bool {
+pub(crate) fn trendline_capable_kind(kind: ChartKind) -> bool {
     matches!(
         kind,
         ChartKind::Column

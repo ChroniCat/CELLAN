@@ -46,6 +46,8 @@ mod gap10_objects_io_commands;
 mod load_diag;
 #[path = "page_setup.rs"]
 mod page_setup;
+#[path = "password_files.rs"]
+mod password_files;
 #[path = "pdf_export.rs"]
 mod pdf_export;
 #[path = "perf_03_fixes_regression.rs"]

@@ -22,6 +22,9 @@ pub struct SheetSizes {
     pub zoom_scale: Option<u16>,
     pub show_gridlines: Option<bool>,
     pub show_headings: Option<bool>,
+    pub open_active_cell: Option<(u32, u32)>,
+    pub open_top_left: Option<(u32, u32)>,
+    pub is_active_sheet: bool,
     pub tab_color: Option<[u8; 3]>,
     pub page: crate::page::PageSetup,
     pub links:Vec<((u32,u32),crate::hyperlinks::Hyperlink)>,
@@ -39,10 +42,14 @@ pub struct SheetSizes {
 pub struct XlsSizes {
     /// 按表顺序；没有尺寸信息的表是空结构
     pub sheets: Vec<SheetSizes>,
+    /// `WINDOW1.itabCur`（或兜底 `WINDOW2` 激活标记）对应的活动工作表名
+    pub active_sheet_name: Option<String>,
 }
 
 const BOF: u16 = 0x0809;
 const BOUNDSHEET: u16 = 0x0085;
+const WINDOW1: u16 = 0x003D;
+const SELECTION: u16 = 0x001D;
 const PALETTE: u16 = 0x0092;
 const COLINFO: u16 = 0x007D;
 const ROW: u16 = 0x0208;
@@ -780,8 +787,10 @@ pub(crate) fn sheetext_has_tab_color(body: &[u8]) -> bool {
 
 /// 解析 `Workbook` 流。公开出来是为了能用内存里的字节做测试。
 pub fn parse(stream: &[u8]) -> XlsSizes {
-    // 第一遍：只在 Globals 区段读 BOUNDSHEET / PALETTE / THEME
+    // 第一遍：只在 Globals 区段读 BOUNDSHEET / WINDOW1 / PALETTE / THEME
     let mut bounds = Vec::new();
+    let mut bof_names: Vec<Option<String>> = Vec::new();
+    let mut window1_itab_cur: Option<usize> = None;
     let mut palette = crate::xls_style::DEFAULT_PALETTE;
     let mut theme_palette: Vec<[u8; 3]> = crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
     let mut min_bound = usize::MAX;
@@ -796,7 +805,9 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         }
         let body_end = (i + 4 + len).min(stream.len());
         let body = &stream[i + 4..body_end];
-        if typ == PALETTE && body.len() >= 2 {
+        if typ == WINDOW1 && body.len() >= 12 && window1_itab_cur.is_none() {
+            window1_itab_cur = u16le(body, 10).map(usize::from);
+        } else if typ == PALETTE && body.len() >= 2 {
             let ccv = u16le(body, 0).unwrap_or(0) as usize;
             for k in 0..ccv {
                 let off = 2 + k * 4;
@@ -830,6 +841,8 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                 2 => crate::model::SheetVisibility::VeryHidden,
                 _ => crate::model::SheetVisibility::Visible,
             };
+            let is_ws = body[5] == 0;
+            bof_names.push(is_ws.then(|| name.clone()));
             bounds.push((pos, name, visibility));
         }
         let next = (i + 4 + len).min(stream.len());
@@ -846,6 +859,8 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
             visibility: *visibility,
             ..Default::default()
         }).collect(),
+        active_sheet_name: window1_itab_cur
+            .and_then(|idx| bof_names.get(idx).and_then(|n| n.clone())),
     };
     if bounds.is_empty() {
         return out;
@@ -854,6 +869,8 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
     // 第二遍：按当前所在表分配 COLINFO / ROW（直接从首个工作表偏移开始，忽略嵌套图表子流）
     let mut cur: Option<usize> = None;
     let mut frozen = false;
+    let mut active_pane: Option<u8> = None;
+    let mut matched_sel = false;
     let mut windows_seen = 0;
     let mut stream_depth = 0u32;
     let mut next_bound = 0usize;
@@ -862,6 +879,8 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
             cur = Some(next_bound);
             frozen = false;
+            active_pane = None;
+            matched_sel = false;
             windows_seen = 0;
             stream_depth = 0;
             next_bound += 1;
@@ -912,6 +931,14 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     if windows_seen == 1 {
                         out.sheets[si].show_gridlines = Some((flags & 0x0002) != 0);
                         out.sheets[si].show_headings = Some((flags & 0x0004) != 0);
+                        out.sheets[si].is_active_sheet = (flags & 0x0400) != 0;
+                        if body.len() >= 6 {
+                            let rw_top = u32::from(u16le(body, 2).unwrap());
+                            let col_left = u32::from(u16le(body, 4).unwrap());
+                            if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                                out.sheets[si].open_top_left = Some((rw_top, col_left));
+                            }
+                        }
                     }
                 }
                 SCL if windows_seen == 1 => out.sheets[si].zoom_scale = scl_percent(body),
@@ -919,9 +946,33 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     out.sheets[si].tab_color =
                         decode_sheetext_tab_color(body, &palette, &theme_palette);
                 }
-                0x0041 if frozen && body.len()>=10 => {
-                    let pos=(u32::from(u16le(body,2).unwrap()),u32::from(u16le(body,0).unwrap()));
-                    if pos!=(0,0){out.sheets[si].freeze=Some(pos);}
+                0x0041 if windows_seen == 1 && body.len() >= 10 => {
+                    let pnn = u16le(body, 8).unwrap_or(3) as u8;
+                    active_pane = Some(pnn);
+                    if frozen {
+                        let pos = (u32::from(u16le(body, 2).unwrap()), u32::from(u16le(body, 0).unwrap()));
+                        if pos != (0, 0) {
+                            out.sheets[si].freeze = Some(pos);
+                        }
+                        let rw_top = u32::from(u16le(body, 4).unwrap());
+                        let col_left = u32::from(u16le(body, 6).unwrap());
+                        if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                            out.sheets[si].open_top_left = Some((rw_top, col_left));
+                        }
+                    }
+                }
+                SELECTION if windows_seen == 1 && body.len() >= 6 => {
+                    let pnn = body[0];
+                    let rw_act = u32::from(u16le(body, 1).unwrap());
+                    let col_act = u32::from(u16le(body, 3).unwrap());
+                    if rw_act < crate::sync::MAX_ROWS && col_act < crate::sync::MAX_COLS {
+                        if active_pane == Some(pnn) {
+                            out.sheets[si].open_active_cell = Some((rw_act, col_act));
+                            matched_sel = true;
+                        } else if !matched_sel && out.sheets[si].open_active_cell.is_none() {
+                            out.sheets[si].open_active_cell = Some((rw_act, col_act));
+                        }
+                    }
                 }
                 0x01b8 => {
                     if let Some(link)=crate::xls_hyperlink::decode(body){out.sheets[si].links.push(link);}
@@ -979,6 +1030,13 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
             break;
         }
         i = next;
+    }
+    if out.active_sheet_name.is_none() {
+        out.active_sheet_name = out
+            .sheets
+            .iter()
+            .find(|s| s.is_active_sheet && s.visibility == crate::model::SheetVisibility::Visible)
+            .map(|s| s.name.clone());
     }
     out
 }
@@ -1333,5 +1391,91 @@ mod tests {
         assert!(!sh.auto_row_heights.contains(&0));
         assert!(!sh.auto_row_heights.contains(&3));
         assert!(sh.hidden_rows_user.contains(&4));
+    }
+
+    #[test]
+    fn biff8_window1_window2_pane_and_selection_extract_open_position() {
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        let mut globals = Vec::new();
+        globals.extend(rec(BOF, &bof_g));
+        // WINDOW1 (0x003D): itabCur at bytes 10..12 = 1 ("2026年")
+        let mut w1 = [0u8; 18];
+        w1[10..12].copy_from_slice(&1u16.to_le_bytes());
+        globals.extend(rec(WINDOW1, &w1));
+        let bs0_patch = globals.len() + 4;
+        globals.extend(boundsheet(0, "Y2025"));
+        let bs1_patch = globals.len() + 4;
+        globals.extend(boundsheet(0, "Y2026"));
+        globals.extend(rec(0x000A, &[]));
+
+        let mut stream = globals;
+        // Sheet 0 ("2025年")
+        let off0 = stream.len() as u32;
+        stream[bs0_patch..bs0_patch + 4].copy_from_slice(&off0.to_le_bytes());
+        stream.extend(rec(BOF, &bof_s));
+        let mut w2_0 = [0u8; 18];
+        w2_0[0..2].copy_from_slice(&0x00B6u16.to_le_bytes()); // normal visible, not active
+        w2_0[2..4].copy_from_slice(&5u16.to_le_bytes()); // rwTop = 5
+        w2_0[4..6].copy_from_slice(&1u16.to_le_bytes()); // colLeft = 1
+        stream.extend(rec(WINDOW2, &w2_0));
+        stream.extend(rec(0x000A, &[]));
+
+        // Sheet 1 ("2026年"): frozen (2 rows, 1 col) + PANE unfrozen scroll (49, 2) + SELECTION active pane 0 at (54, 3)
+        let off1 = stream.len() as u32;
+        stream[bs1_patch..bs1_patch + 4].copy_from_slice(&off1.to_le_bytes());
+        stream.extend(rec(BOF, &bof_s));
+        let mut w2_1 = [0u8; 18];
+        w2_1[0..2].copy_from_slice(&(0x00B6u16 | 0x0008 | 0x0400 | 0x0200).to_le_bytes()); // frozen + active
+        stream.extend(rec(WINDOW2, &w2_1));
+        let mut pane = [0u8; 10];
+        pane[0..2].copy_from_slice(&1u16.to_le_bytes()); // xSplit = 1 col
+        pane[2..4].copy_from_slice(&2u16.to_le_bytes()); // ySplit = 2 rows
+        pane[4..6].copy_from_slice(&49u16.to_le_bytes()); // rwTop = 49
+        pane[6..8].copy_from_slice(&2u16.to_le_bytes()); // colLeft = 2
+        pane[8..10].copy_from_slice(&0u16.to_le_bytes()); // pnnAct = 0 (bottom-right)
+        stream.extend(rec(0x0041, &pane));
+        let mut sel_tl = [0u8; 15];
+        sel_tl[0] = 3; // top-left pane
+        stream.extend(rec(SELECTION, &sel_tl));
+        let mut sel_br = [0u8; 15];
+        sel_br[0] = 0; // bottom-right active pane
+        sel_br[1..3].copy_from_slice(&54u16.to_le_bytes());
+        sel_br[3..5].copy_from_slice(&3u16.to_le_bytes());
+        stream.extend(rec(SELECTION, &sel_br));
+        stream.extend(rec(0x000A, &[]));
+
+        let parsed = parse(&stream);
+        assert_eq!(parsed.active_sheet_name.as_deref(), Some("Y2026"));
+        assert_eq!(parsed.sheets[0].open_top_left, Some((5, 1)));
+        assert_eq!(parsed.sheets[1].freeze, Some((2, 1)));
+        assert_eq!(parsed.sheets[1].open_top_left, Some((49, 2)));
+        assert_eq!(parsed.sheets[1].open_active_cell, Some((54, 3)));
+
+        let loaded = crate::xls_read::try_load_biff8(Path::new("ledger.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        assert_eq!(loaded.workbook.active_sheet, Some(1));
+        assert_eq!(loaded.workbook.sheets[0].open_top_left, Some((5, 1)));
+        assert_eq!(loaded.workbook.sheets[1].open_top_left, Some((49, 2)));
+        assert_eq!(loaded.workbook.sheets[1].open_active_cell, Some((54, 3)));
+
+        // Roundtrip fresh .xls write preserves Workbook::active_sheet via WINDOW1.itabCur.
+        let dir = tempfile::tempdir().unwrap();
+        let xls_path = dir.path().join("roundtrip_active.xls");
+        let mut wb = crate::Workbook::new_blank();
+        wb.sheets[0].name = "2025年".into();
+        wb.sheets.push(crate::Sheet::new("2026年"));
+        wb.sheets[1].set(0, 0, crate::Cell { value: crate::Value::Number(7.0), formula: None });
+        wb.active_sheet = Some(1);
+        crate::xls_write::write_atomic_payload(&xls_path, &wb).unwrap();
+        let reopened = crate::xlsx::load(&xls_path).unwrap();
+        assert_eq!(reopened.active_sheet, Some(1));
+        assert_eq!(reopened.effective_active_sheet(), 1);
     }
 }

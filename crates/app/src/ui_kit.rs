@@ -19,6 +19,8 @@ pub(crate) use slider::{slider_edit_finished, vector_zoom_slider, VectorSlider};
 mod checkmark;
 pub(crate) use checkmark::{checkbox, checkbox_enabled, paint_tristate_check};
 mod actions;
+mod list_table;
+pub(crate) use list_table::*;
 pub(crate) use actions::*;
 pub(crate) mod workspace_panels;
 
@@ -4313,10 +4315,12 @@ pub fn loading_overlay_cancellable(
         (false, false) => 116.0,
     };
     let card = egui::Rect::from_center_size(body.center(), Vec2::new(card_w, card_h));
-    // 直接绘入高优先级 Tooltip 层，确保首帧即刻可见不闪空；随后由同层透明 Area 承接遮罩拦截与取消按钮
+    // 直接绘入高优先级 Tooltip 层，确保首帧即刻可见不闪空。必须与下面承接遮罩拦截和取消按钮的
+    // Area 用同一个图层：另开图层会排到 Area 之后绘制，把取消按钮盖住。
+    let layer = egui::Id::new("loading_overlay_block");
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("loading_overlay"),
+        layer,
     ));
     p.rect_filled(body, 0.0, pal.dialog_scrim);
     let card_shape = egui::Frame::NONE
@@ -4381,7 +4385,7 @@ pub fn loading_overlay_cancellable(
         let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * pct, bar.height()));
         p.rect_filled(fill, 2.5, pal.accent);
     }
-    let _ = egui::Area::new(egui::Id::new("loading_overlay_block"))
+    let _ = egui::Area::new(layer)
         .order(egui::Order::Tooltip)
         .fixed_pos(body.min)
         .default_size(body.size())
@@ -4396,9 +4400,9 @@ pub fn loading_overlay_cancellable(
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(btn_row)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
                 );
-                child.horizontal_centered(|ui| {
+                child.vertical_centered(|ui| {
                     if secondary_button(ui, crate::i18n::pick("取消 (Esc)", "Cancel (Esc)"))
                         .clicked()
                     {
@@ -4929,7 +4933,31 @@ pub fn reset_dialog_blocking(ctx: &egui::Context) {
         d.remove::<(u64, egui::Id, egui::LayerId)>(dialog_blocking_pass_mark());
         d.remove_temp::<Vec<egui::Rect>>(floating_rects_mark());
         d.remove_temp::<bool>(side_panel_mark());
+        d.remove_temp::<bool>(companion_keyboard_mark());
     });
+}
+
+fn companion_keyboard_mark() -> egui::Id {
+    egui::Id::new("ui_kit_companion_keyboard")
+}
+
+/// 本帧是否有「伴随窗口」（`Dlg::beside_grid`）处于激活状态。此时表格仍可滚动和点选，
+/// 但按键归窗口所有；点回表格后窗口失活，按键随即交还表格。
+pub fn companion_owns_keyboard(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(companion_keyboard_mark()).unwrap_or(false))
+}
+
+/// 伴随窗口当前是否激活。刚打开的窗口视为激活；窗口自管快捷键的调用方须先问这里，
+/// 否则用户点回表格后按 Delete、方向键仍会改到窗口里的内容。
+pub fn companion_active(ctx: &egui::Context, salt: impl std::hash::Hash) -> bool {
+    let id = egui::Id::new(("dlgwin_id", salt));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        let continuing = d
+            .get_temp::<u64>(id.with("shown"))
+            .is_some_and(|last| pass.saturating_sub(last) <= 1);
+        !continuing || d.get_temp::<bool>(id.with("active")).unwrap_or(true)
+    })
 }
 
 pub fn is_dialog_blocking(ctx: &egui::Context) -> bool {
@@ -4956,6 +4984,10 @@ pub fn pointer_over_floating_window(ctx: &egui::Context, pos: egui::Pos2) -> boo
     ctx.data(|d| {
         d.get_temp::<Vec<egui::Rect>>(floating_rects_mark())
             .is_some_and(|rects| rects.iter().any(|r| r.contains(pos)))
+            // 带按钮的通知在帧末绘制，这里读到的是上一帧的位置。
+            || d.get_temp::<Option<Rect>>(egui::Id::new(TOAST_ACTION_RECT))
+                .flatten()
+                .is_some_and(|r| r.contains(pos))
     })
 }
 
@@ -4977,7 +5009,22 @@ pub struct Dlg {
     scrollable: bool,
     /// 插入函数向导「拾取」期间要临时放行背景点击，否则模态层会把拖选吃掉
     block_background: bool,
+    /// 不锁表格、靠边打开，并按最后一次点击位置决定键盘归属，见 `beside_grid`。
+    companion: bool,
     dismissible: bool,
+}
+
+/// 伴随窗口首次打开时距屏幕顶部与右侧的留白。
+const COMPANION_TOP: f32 = 188.0;
+const COMPANION_RIGHT: f32 = 28.0;
+
+/// 靠右停放、让开功能区与编辑栏的窗口左上角位置。
+pub(crate) fn beside_grid_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
+    let screen = ctx.screen_rect();
+    egui::pos2(
+        screen.right() - dialog_width(width, screen) - COMPANION_RIGHT,
+        screen.top() + COMPANION_TOP,
+    )
 }
 
 /// UI-13.3：窗口宽度不超过可用屏幕（左右各留 8px），避免小窗口下对话框被裁掉。
@@ -5018,6 +5065,7 @@ pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg
         fade_in: true,
         scrollable: true,
         block_background: true,
+        companion: false,
         dismissible: true,
     }
 }
@@ -5095,6 +5143,13 @@ impl Dlg {
         self.block_background = v;
         self
     }
+    /// 需要对照数据使用的窗口：默认停在右上方，不压暗也不锁住表格，用户可以边看边滚动、点选。
+    /// 点哪边，按键就归哪边；窗口激活时 Esc / Enter 的行为与模态对话框一致。
+    pub fn beside_grid(mut self) -> Self {
+        self.block_background = false;
+        self.companion = true;
+        self
+    }
     pub fn frame(self, _f: egui::Frame) -> Self {
         self
     }
@@ -5127,6 +5182,29 @@ impl Dlg {
                 d.insert_temp(id.with("focus_before"), before);
             });
         }
+        let companion_active = self.companion && {
+            let area_layer = egui::LayerId::new(egui::Order::Foreground, id.with("area"));
+            let mut active = opening
+                || ctx.data(|d| d.get_temp::<bool>(id.with("active")).unwrap_or(true));
+            if !opening
+                && ctx.input(|i| i.pointer.any_pressed())
+                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+            {
+                // 窗口自己的下拉列表会伸出窗口外，点它仍算在窗口内操作。
+                let hit = ctx.layer_id_at(pos);
+                active = hit == Some(area_layer)
+                    || (active
+                        && ctx.memory(|m| m.any_popup_open())
+                        && hit.is_some_and(|l| l.order > egui::Order::Middle));
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp(id.with("active"), active);
+                if active {
+                    d.insert_temp(companion_keyboard_mark(), true);
+                }
+            });
+            active
+        };
         // UI-24.2：对话框在可访问树里要有 Dialog 角色和标题
         let title = self.title.clone();
         let _ = ctx.accesskit_node_builder(id.with("a11y"), |node| {
@@ -5166,6 +5244,11 @@ impl Dlg {
                     || if self.height > 0.0 { self.height + 80.0 } else { 420.0 },
                     |r| r.height(),
                 ).min(screen.height() - 8.0);
+                if self.companion && self.anchor.is_none() {
+                    // 让开功能区与编辑栏，靠右停放，左侧数据保持可见；矮屏则上移以免底部按钮出界。
+                    let dock = beside_grid_pos(ctx, self.width);
+                    return egui::pos2(dock.x, dock.y.min(screen.bottom() - est_h - 8.0));
+                }
                 let p = a.align_size_within_rect(
                     egui::vec2(dialog_width(self.width, screen), est_h),
                     screen,
@@ -5343,7 +5426,8 @@ impl Dlg {
                         }
                         let body = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(dialog::INSET, 16));
                         let _modal_guard = ModalDlgGuard(
-                            CURRENT_DLG_MODAL.with(|c| c.replace(self.block_background)),
+                            CURRENT_DLG_MODAL
+                                .with(|c| c.replace(self.block_background || companion_active)),
                         );
                         let inner = body
                             .show(ui, |ui| {
@@ -5426,7 +5510,7 @@ impl Dlg {
                     && !any_popup_open
                     && above_modal
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    && (self.block_background || focus_in_self);
+                    && (self.block_background || companion_active || focus_in_self);
                 let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
                 let closing = closed || caller_closed || esc_close;
                 if self.block_background {
@@ -5907,6 +5991,93 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
         ui.ctx().request_repaint();
     }
     ui.add_space(4.0);
+}
+
+/// 左侧分类、右侧内容的设置类对话框骨架：绘制分类列并返回右侧内容区的 `Ui`，高度固定，
+/// 切换分类时窗口不跳动。可用宽度不足时退回顶部页签。右侧滚动由调用方用一个 `ScrollArea` 管理，
+/// 外层 `Dlg` 须设 `.scrollable(false)`，避免两条滚动条并排。
+pub fn dialog_side_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str], height: f32) -> egui::Ui {
+    const NAV_W: f32 = 132.0;
+    const ROW_H: f32 = 32.0;
+    const GAP: f32 = 14.0;
+    if ui.available_width() < 560.0 {
+        let top = ui.cursor().top();
+        dialog_tabs(ui, sel, tabs);
+        let left = (height - (ui.cursor().top() - top)).max(120.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), left), Sense::hover());
+        return ui.new_child(egui::UiBuilder::new().id_salt("dialog_side_body").max_rect(rect));
+    }
+    let pal = crate::theme::palette();
+    let nav_id = ui.id().with("dialog_side_nav");
+    // 与页签条一致：整列只占一个 Tab 焦点，上下键切换分类。
+    if ui.memory(|m| m.has_focus(nav_id)) && !tabs.is_empty() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                nav_id,
+                egui::EventFilter { vertical_arrows: true, ..Default::default() },
+            );
+        });
+        let n = tabs.len();
+        let idx = usize::from(*sel).min(n - 1);
+        *sel = ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                (idx + n - 1) % n
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                (idx + 1) % n
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                0
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                n - 1
+            } else {
+                idx
+            }
+        }) as u8;
+    }
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let mut clicked = None;
+    for (i, label) in tabs.iter().enumerate() {
+        let on = usize::from(*sel) == i;
+        let row = Rect::from_min_size(
+            rect.min + Vec2::new(0.0, i as f32 * (ROW_H + 2.0)),
+            Vec2::new(NAV_W, ROW_H),
+        );
+        let resp = if on {
+            ui.interact(row, nav_id, Sense::click())
+        } else {
+            ui.interact(row, nav_id.with(i), Sense::click() - Sense::focusable_noninteractive())
+        };
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        paint_dialog_row_bg(ui, row, &resp, on, pal);
+        let font = if on { medium_in(ui.ctx(), T_BODY) } else { FontId::proportional(T_BODY) };
+        let ink = if on && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+        ui.painter().with_clip_rect(row.shrink2(Vec2::new(2.0, 0.0))).text(
+            egui::pos2(row.left() + 13.0, row.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            ink,
+        );
+        tab_focus_ring(ui, &resp, row, 5.0, on);
+        a11y_role(&resp, label, egui::accesskit::Role::Tab, Some(on));
+        if resp.clicked() {
+            clicked = Some(i as u8);
+        }
+    }
+    if let Some(i) = clicked {
+        *sel = i;
+        ui.memory_mut(|m| m.request_focus(nav_id));
+        ui.ctx().request_repaint();
+    }
+    ui.painter().vline(
+        rect.left() + NAV_W + GAP * 0.5,
+        rect.y_range(),
+        Stroke::new(1.0_f32, pal.card_border),
+    );
+    let body = Rect::from_min_max(rect.min + Vec2::new(NAV_W + GAP, 0.0), rect.max);
+    ui.new_child(egui::UiBuilder::new().id_salt("dialog_side_body").max_rect(body))
 }
 
 /// 统一对话框分组卡片容器（Fluent 柔和次表面 + 1px 边框 + 6px 圆角）。
@@ -6812,6 +6983,7 @@ fn feedback_icon(
 /// 悬浮胶囊通知组件：语义边框 + 弥散阴影 + cubic-out 淡入/上滑与退场动画（高对比度与 `SC_SHOT` 下零动画瞬达）。
 ///
 /// 返回 `true` 表示当前仍处于可见期；超过 `duration` 或消息为空时返回 `false` 供调用方清理状态。
+#[allow(dead_code)]
 pub fn draw_floating_toast(
     ctx: &egui::Context,
     id: egui::Id,
@@ -6820,9 +6992,26 @@ pub fn draw_floating_toast(
     elapsed: f32,
     duration: f32,
 ) -> bool {
+    draw_floating_toast_with_action(ctx, id, message, level, elapsed, duration, None).0
+}
+
+const TOAST_ACTION_RECT: &str = "ui_kit_toast_action_rect";
+
+/// 带可选操作按钮的悬浮通知，返回（是否仍可见，按钮是否被点击）。长文案最多折三行。
+pub(crate) fn draw_floating_toast_with_action(
+    ctx: &egui::Context,
+    id: egui::Id,
+    message: &str,
+    level: ToastLevel,
+    elapsed: f32,
+    duration: f32,
+    action: Option<&str>,
+) -> (bool, bool) {
+    let hit_id = egui::Id::new(TOAST_ACTION_RECT);
+    ctx.data_mut(|d| d.insert_temp::<Option<Rect>>(hit_id, None));
     let msg = message.trim();
     if msg.is_empty() || !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0 || elapsed < 0.0 || elapsed >= duration {
-        return false;
+        return (false, false);
     }
     let pal = crate::theme::palette();
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
@@ -6880,18 +7069,32 @@ pub fn draw_floating_toast(
     let icon_gap = 7.0_f32;
     let pad_l = 12.0_f32;
     let pad_r = 14.0_f32;
-    let max_text_w = (max_pill_w - pad_l - icon_w - icon_gap - pad_r).max(60.0);
+    let action_w = action.map_or(0.0, |label| {
+        painter
+            .layout_no_wrap(label.to_owned(), medium_in(ctx, T_BODY), text_col)
+            .size()
+            .x
+            + 24.0
+    });
+    let action_space = if action.is_some() { action_w + 10.0 } else { 0.0 };
+    let max_text_w = (max_pill_w - pad_l - icon_w - icon_gap - pad_r - action_space).max(60.0);
 
     let mut job = egui::text::LayoutJob::simple_singleline(
         msg.to_owned(),
         medium_in(ctx, T_BODY),
         text_col,
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 3,
+        break_anywhere: false,
+        ..Default::default()
+    };
     let galley = painter.layout_job(job);
 
-    let pill_w = (pad_l + icon_w + icon_gap + galley.size().x + pad_r).clamp(112.0, max_pill_w);
-    let pill_h = (galley.size().y + 14.0).max(32.0);
+    let pill_w = (pad_l + icon_w + icon_gap + galley.size().x + pad_r + action_space)
+        .clamp(112.0, max_pill_w);
+    let pill_h = (galley.size().y + 14.0).max(if action.is_some() { 38.0 } else { 32.0 });
     let corner_r = (pill_h * 0.5).min(crate::tokens::surface::TOAST_R as f32);
     let base_bottom = (screen.bottom() - 62.0).max(screen.top() + pill_h + 8.0);
     let cx = screen.center().x;
@@ -6928,7 +7131,26 @@ pub fn draw_floating_toast(
         )
         .min;
     painter.galley(text_pos, galley, text_col);
-    true
+    let clicked = action.is_some_and(|label| {
+        let button = Rect::from_center_size(
+            egui::pos2(rect.right() - 10.0 - action_w * 0.5, rect.center().y),
+            Vec2::new(action_w, 26.0),
+        );
+        // 与通知底板同属一个图层，按钮画在底板之上。
+        egui::Area::new(id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(button.min)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
+                compact_button_sized(ui, label, button.size()).clicked()
+            })
+            .inner
+    });
+    if action.is_some() {
+        ctx.data_mut(|d| d.insert_temp(hit_id, Some(rect)));
+    }
+    (true, clicked)
 }
 
 thread_local! {

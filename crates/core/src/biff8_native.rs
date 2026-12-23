@@ -896,6 +896,9 @@ fn same_biff8_dv(a: &[crate::dv::DataValidation], b: &[crate::dv::DataValidation
             && da.allow_blank == db.allow_blank
             && da.show_dropdown == db.show_dropdown
             && da.multi_select == db.multi_select
+            && da.pill_style == db.pill_style
+            && da.option_colors == db.option_colors
+            && da.cascade_clear == db.cascade_clear
             && da.error_style == db.error_style
             && da.show_error == db.show_error
             && da.show_prompt == db.show_prompt

@@ -151,6 +151,14 @@ fn load_control_stage_labels_and_precancel_work_for_biff() {
     ctrl.set_stage(xlsx::LOAD_STAGE_VERIFYING);
     assert_eq!(ctrl.stage_label(), Some("正在核验工作簿完整性"));
 
+    // 读字节时给百分比；读完改报阶段，不停在 100%
+    let bytes = Arc::new(xlsx::LoadControl::new());
+    bytes.total.store(200, std::sync::atomic::Ordering::Relaxed);
+    bytes.done.store(50, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((bytes.progress(), bytes.stage_label()), (Some(0.25), None));
+    bytes.done.store(200, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((bytes.progress(), bytes.stage_label()), (None, Some("正在准备显示")));
+
     ctrl.cancel();
     let err = xlsx::load_diag_with_control(&fixture("metadata.xls"), Some(ctrl)).unwrap_err();
     assert!(xlsx::is_load_cancelled_err(&err), "expected cancel error: {err:#}");

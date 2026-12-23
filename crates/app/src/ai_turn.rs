@@ -2707,6 +2707,7 @@ impl SheetApp {
             display_text: display_prompt.clone(),
             wire_text: wire_prompt.clone(),
             attachments: self.current_attachment_refs(),
+            images: std::mem::take(&mut self.ai.pending_images),
             output_dir: self.effective_ai_output_dir().map(|(d, _)| d),
             active_sheet: Some(active_sheet_name),
             selection_a1: Some(selection_a1),
@@ -3040,6 +3041,7 @@ impl SheetApp {
                     text,
                     attachments,
                     steered,
+                    ..
                 } => {
                     if *steered {
                         let last = ensure_assistant_with_compactions(

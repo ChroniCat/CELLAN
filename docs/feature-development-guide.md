@@ -17,6 +17,7 @@
 | 结构变更 | [structural_ops](../crates/app/src/structural_ops.rs) 和 CoordTransform | 保留坐标映射、待发队列顺序及协作冲突处理。多段单元格删除后上移用 [TxIntent::from_delete_band_row_intervals](../crates/core/src/band_delete.rs) 一次提交，不循环执行单次位移。协作房间走 [DeleteBandRowsPatch](../crates/core/src/band_delete_sync.rs) 房间事务（协议第 10 代，`PROTOCOL_GEN_BAND_DELETE`），单个矩形碰到透视表数据源或筛选区时同样改走该补丁；宿主按自己的工作簿复核被删内容摘要、编辑锁和保护后整笔确认，成员重放同一操作。房间内有第 9 代客户端时整笔拒绝并提示升级；房间用过后旧客户端不能加入。撤销载荷超过 20 万格时仍可删除，但协作期间不可撤销 |
 | 几张表一起改内容或样式 | `prepare_sheet_batches` → `commit_sheet_batches`，范例为[两表核对](../crates/app/src/wps_data_tools/reconcile.rs) | 每张表一个 `CellBatchIntent`，不能重复。先对所有表做完保护和协作锁检查，任何一张不通过就不写。整批只占一个撤销步骤。不支持富文本和列宽 |
 | 一次新增多张工作表 | `SheetTabIntent::AppendMany` → execute_local_tx，范例为[拆分工作表](../crates/app/src/wps_data_tools/split.rs) | 在工作线程生成好整批 `Sheet`，提交前用 `settle_sheets` 按最新状态换算样式并避开同名表。整批只占一个撤销步骤。协作房间自动转为一笔事务，单次上限 256 张表、20 万单元格，超出时在发送前说明 |
+| 批量管理工作表结构与标签色 | `SheetTabIntent::{DeleteMany, DuplicateMany, Replace}` / `SheetTabPatch::prepare_ops` → `execute_local_tx`；多表标签色走 `commit_batch_tab_colors`，范例为[批量管理工作表](../crates/app/src/wps_data_tools/manage.rs) | 批量删除/隐藏前必须保证至少保留一张可见工作表；离线全部单步撤销重做，协作房间按原子 `SheetTabPatch` 或 Gen-6 `TabColor` 同步，且受工作簿结构保护统一约束 |
 
 显示可读取计算结果。复制输入、生成历史和发送编辑应使用 `authored_input` 或 `input_state`。通过公共执行层处理保护、租约、历史、版本、重算及协作。业务代码不取得 `&mut Workbook`、`&mut Sheet`、`&mut UndoStack` 或 `&mut Net`。如果新功能需要额外能力，先为公共层设计一项有明确写入范围和回放语义的能力。
 
@@ -24,7 +25,7 @@
 
 1. 在 [selection_edit.rs](../crates/app/src/selection_edit.rs) 定义命令、标签和参数。大写命令只需要将 `str::to_uppercase` 传给 `host.transform_plain_text`。新增类似命令时无需复制遍历、锁检查和提交逻辑。
 2. [tx_exec.rs](../crates/app/src/tx_exec.rs) 是宿主适配器。它稀疏扫描已存储单元格，按坐标去重，跳过自动筛选隐藏行，包含手动隐藏行。内容变换只改直接输入的常量。格式变换可改数值公式与数值溢出结果的显示，保留实际输入。多选区作为一次操作提交。
-3. 在 [功能区资源](../crates/app/assets/ribbon/customUI.xml) 和 [动作分发](../crates/app/src/ribbon/actions.rs) 注册同一个命令名。需要参数时，参考[参数窗口](../crates/app/src/app_dialogs/data.rs)捕获工作表和选区，确认时重新校验。取消、切表、插行或目标失效不能写入旧坐标。
+3. 在 [功能区资源](../crates/app/assets/ribbon/customUI.xml) 和 [动作分发](../crates/app/src/ribbon/actions.rs) 注册同一个命令名。需要参数时，参考[参数窗口](../crates/app/src/app_dialogs/data.rs)捕获工作表和选区，确认时重新校验。取消、切表、插行或目标失效不能写入旧坐标。新增带文字的小按钮时，同时看窄窗效果：最短标签登记在 [`narrow_label`](../crates/app/src/ribbon/ui.rs)，放不下的组整组收起，不能只剩图标（`narrow_ribbon_keeps_text_on_every_visible_labelled_button`）。
 4. 在 [行为契约](../crates/app/src/edit_contract_tests.rs) 的 `CASES` 登记真实调用、输入、预期值和目标格式。预期值独立给出。至少加入一条从功能区触发的测试，并为新类型补充特殊边界。把必跑测试逐项登记到[数据完整性脚本](../scripts/test-data-integrity.ps1)，名称缺失或只匹配到零项都应失败。
 
 ## 产品验收
@@ -36,11 +37,17 @@
 | 文本转为大写或小写 | 普通文本按 Unicode 转换。保留富文本、源字符数据、公式和数值。字符扩展超过 32,767 个 UTF-16 码元时整批拒绝 |
 | 选中数值乘以或除以 | 只处理数值常量。日期和百分比也是数值，按底层数值换算。除零、非有限参数或结果溢出时不提交任何格 |
 | 设置小数位和千分位 | 支持 0 到 15 位小数和可选千分位。设置普通数字显示格式会替换原日期、百分比等数字格式，原值和其他样式保持不变 |
-| 按列拆分（数据 → 多表与批处理） | 前几行为空、有大标题或多级表头时，列名仍取真正的表头。可手动改表头行。预览组数与实际输出一致，取消勾选的组不输出。末尾的合计行和下方的落款默认带进每份，合计公式按删行规则收缩到本组，手填的合计数改为本组求和，算不出本组值的格子留空。源表不变。本工作簿结果一次撤销全部移除。导出时不覆盖已有文件夹，停止后不留半成品 |
-| 查找录入（数据 → 多表与批处理） | 按最多三列关键字从另一张表取数，写入的是结果，不是公式。文本型与数值型编号互认，`001` 不等于 1，16 位以上的数值不和文本比。同一关键字查到多条不同记录时默认不填。默认只填空白格，选择覆盖时公式仍保留。末尾合计、落款和筛选隐藏行不参与。目标没有数字格式时带上来源的，新增列同时带上表头和列宽。预览格数与实际写入一致，预览后数据有变化则不写入。整次录入一次撤销。经 `execute_sheet_paste_edit` 提交，实现见[查找录入](../crates/app/src/wps_data_tools/lookup.rs) |
-| 批量处理文本（数据 → 多表与批处理） | 给选区里的文字加头加尾、按位置截取或删除、按字符类型筛、清理换行和空格，先预览再写入。只处理直接输入的普通文本。公式、日期、部分文字带单独格式的格子和筛选隐藏行不动，并列出各有多少格。数值默认不处理，勾选后按显示的样子处理，结果是文本，显示不全的长数字仍跳过。`001` 处理后仍是文本。数字中间的小数点和最前面的负号跟着数字走。结果为空时清空内容、保留样式，任一格超过 32,767 个 UTF-16 码元时整批拒绝。预览后选项、选区或数据有变化则不写入。整批一次撤销，没有变化时不产生历史。规则在 [text_batch](../crates/core/src/text_batch.rs)，经 `execute_cell_batch_edit` 提交 |
-| 两表核对（数据 → 多表与批处理） | 按最多三列关键字把两张表逐行配对，匹配规则与查找录入相同。列出内容不同、只在一张表里、匹配列重复和匹配列为空的记录，重复的不参与比较，也不影响其余记录。数值相差不超过允许误差算一致，日期必须相同，错误值一律列出。写成文本的金额按数值比，`001` 不转换。末尾合计和落款不参与，筛选隐藏的行照常核对。可以生成结果表、在两张原表上标色，或两样都要。标色只改底色，两张表合为一步撤销，结果表是另一步。再次核对时清掉不再适用的旧标色，用户自己的底色不动。预览后数据有变化则不写入。标色经 `prepare_sheet_batches` 和 `commit_sheet_batches` 提交，先确认两张表都能改再动手。房间里先发标色、再加结果表，因为等主持人核对加表期间有新编辑会作废。右表可以来自另一个文件，见下一行。实现见[两表核对](../crates/app/src/wps_data_tools/reconcile.rs) |
-| 从另一个文件取数（查找录入的数据源、两表核对的右表） | 支持 xlsx、xlsm、xls、xlsb、csv、tsv，后台读取，不把那个文件的工作表带进当前工作簿，也不改动那个文件。没算完的公式先算好，两边日期起点不同时按同一天换算，文本文件里有 `001` 这类编号的列整列按文本读。已经在别的标签里打开时用打开着的内容，没保存的改动也算。有打开密码的文件要先打开。用的是读取时的内容，点“重新读取”取最新，并保留选好的表和列。两表核对只给当前工作簿的左表标色。读取失败时原来的选择不变。规则在 [other_book](../crates/core/src/other_book.rs)，选文件在 [pair](../crates/app/src/wps_data_tools/pair.rs) |
+| 按列拆分（数据 → 多表与重组） | 前几行为空、有大标题或多级表头时，列名仍取真正的表头。可手动改表头行。预览组数与实际输出一致，取消勾选的组不输出。末尾的合计行和下方的落款默认带进每份，合计公式按删行规则收缩到本组，手填的合计数改为本组求和，算不出本组值的格子留空。源表不变。本工作簿结果一次撤销全部移除。导出时不覆盖已有文件夹，停止后不留半成品 |
+| 查找录入（数据 → 多表与重组） | 按最多三列关键字从另一张表取数，写入的是结果，不是公式。文本型与数值型编号互认，`001` 不等于 1，16 位以上的数值不和文本比。同一关键字查到多条不同记录时默认不填。默认只填空白格，选择覆盖时公式仍保留。末尾合计、落款和筛选隐藏行不参与。目标没有数字格式时带上来源的，新增列同时带上表头和列宽。预览格数与实际写入一致，预览后数据有变化则不写入。整次录入一次撤销。经 `execute_sheet_paste_edit` 提交，实现见[查找录入](../crates/app/src/wps_data_tools/lookup.rs) |
+| 批量处理文本（数据 → 清洗与整理） | 给选区里的文字加头加尾、按位置截取或删除、按字符类型筛、清理换行和空格，先预览再写入。只处理直接输入的普通文本。公式、日期、部分文字带单独格式的格子和筛选隐藏行不动，并列出各有多少格。数值默认不处理，勾选后按显示的样子处理，结果是文本，显示不全的长数字仍跳过。`001` 处理后仍是文本。数字中间的小数点和最前面的负号跟着数字走。结果为空时清空内容、保留样式，任一格超过 32,767 个 UTF-16 码元时整批拒绝。预览后选项、选区或数据有变化则不写入。整批一次撤销，没有变化时不产生历史。规则在 [text_batch](../crates/core/src/text_batch.rs)，经 `execute_cell_batch_edit` 提交 |
+| 两表核对（数据 → 多表与重组） | 按最多三列关键字把两张表逐行配对，匹配规则与查找录入相同。列出内容不同、只在一张表里、匹配列重复和匹配列为空的记录，重复的不参与比较，也不影响其余记录。数值相差不超过允许误差算一致，日期必须相同，错误值一律列出。写成文本的金额按数值比，`001` 不转换。末尾合计和落款不参与，筛选隐藏的行照常核对。可以生成结果表、在两张原表上标色，或两样都要。标色只改底色，两张表合为一步撤销，结果表是另一步。再次核对时清掉不再适用的旧标色，用户自己的底色不动。预览后数据有变化则不写入。标色经 `prepare_sheet_batches` 和 `commit_sheet_batches` 提交，先确认两张表都能改再动手。房间里先发标色、再加结果表，因为等主持人核对加表期间有新编辑会作废。右表可以来自另一个文件，见下一行。实现见[两表核对](../crates/app/src/wps_data_tools/reconcile.rs) |
+| 从另一个文件取数（查找录入的数据源、两表核对的右表） | 支持 xlsx、xlsm、xls、xlsb、csv、tsv，后台读取，不把那个文件的工作表带进当前工作簿，也不改动那个文件。没算完的公式先算好，两边日期起点不同时按同一天换算，文本文件里有 `001` 这类编号的列整列按文本读。已经在别的标签里打开时用打开着的内容，没保存的改动也算。有打开密码的文件会先问密码，输错可以重输，取消就不读。同一个标签里问过的密码会记住，关闭标签后忘掉。用的是读取时的内容，点“重新读取”取最新，并保留选好的表和列。两表核对只给当前工作簿的左表标色。读取失败时原来的选择不变。规则在 [other_book](../crates/core/src/other_book.rs)，选文件在 [pair](../crates/app/src/wps_data_tools/pair.rs) |
+| 打开密码 | 设置、修改和取消都在“文件 → 信息”，取消前要确认，保存后生效。Office 的默认密码 `VelvetSweatshop` 等于没设，打开时不问，也不让用户拿来设。读取别的加密文件一律经 `sheetcore::other_book::load_workbook` 和 [file_password](../crates/app/src/file_password.rs) 询问，不另写密码框。打不开的原因用 `OpenDenied` 区分，不比对提示文字：只有 `WrongPassword` 才重新要密码，文件损坏和受权限管理的文件直接说明。主持人的原文件有密码时，受邀者另存前要先选加密或不加密。密码本身不发给对方 |
+| 合并多表（数据 → 多表与重组） | 支持四种模式：按表头名称纵向合并、按列位置纵向合并、按表头合并并分类汇总（求和/计数/平均/最大/最小，文本与数值编号按查找录入规则互认并保留前导零）、多工作簿合为多工作表。来源覆盖当前工作簿、多文件（xlsx/xlsm/xls/xlsb/csv/tsv，复用已开标签未保存快照）及整文件夹扫描（上限 500 文件，自动跳过 `~$` 与 `.~CELLAN` 临时文件并报告损坏文件告警）。支持多行大标题自动识别与手动表头行、跳过合计/小计与隐藏行、可选来源列与行去重、1900/1904 日期换算、样式与单元格图片保留。后台预览与执行均可取消，落回本簿经 `SheetTabIntent::AppendMany` 单步撤销，或输出至新工作簿。规则在 [merge_tables](../crates/core/src/merge_tables.rs)，界面见 [merge](../crates/app/src/wps_data_tools/merge.rs) |
+| 批量管理工作表（数据 → 工作表管理） | 统一列出可见、隐藏与深度隐藏工作表并提供搜索和快捷勾选。支持五大模式：批量重命名（前缀/后缀/编号/查找替换/按单元格显示文本命名并自动清洗非法字符与 31 字截断）、批量结构与状态（复制/删除/隐藏/取消隐藏/标签颜色，严格确保至少保留一张可见工作表）、工作表排序（中文拼音升降序、按标签颜色分组、反转顺序）、按工作表拆分导出独立 `.xlsx` 文件（后台进度与停止取消、跨表公式自动定格为值或整表转数值快照、不覆盖已有目录且取消不留半成品）、生成或原地更新超链接目录。工作簿结构保护时整批零副作用拒绝，离线全部单步撤销，协作房间原子同步。规则在 [sheet_manage](../crates/core/src/sheet_manage.rs)，界面见 [manage](../crates/app/src/wps_data_tools/manage.rs) |
+| 生成工资条（数据 → 多表与重组） | 自动识别单行及 1–3 行多级合并表头、大标题横幅与底部合计/落款行，支持手动调整表头起止行、列隐私筛选、每条记录上方重复完整表头（含合并与样式）、0–5 行分隔空行与虚线裁剪线、每 N 条自动插入横向分页符并继承页面设置，以及纯数值快照或同行公式相对平移。支持输出至本工作簿新表（单步撤销且协作安全）、新工作簿，或按姓名/工号列拆分为每人独立 `.xlsx` 文件（后台可取消、不覆盖已有文件）。超 1,048,576 行上限时提前报错。规则在 [payslip](../crates/core/src/payslip.rs)，界面见 [payslip](../crates/app/src/wps_data_tools/payslip.rs) |
+| 行列与空值处理（数据 → 清洗与整理） | 三模式后台预览工具：批量填充空单元格（向下/向上/向右/向左取邻近非空值或固定值，自动裁剪整列选区、跳过筛选隐藏行/合并从属格/数组溢出尾格与已有公式、可选同步数字格式，经 `execute_cell_batch_edit`/`execute_sheet_paste_edit` 单步撤销）；高级批量插行（按每 N 行或列值变化分组插 M 行，离线经 `TxIntent::from_multi_insert_with_inserted_borders` 单步撤销并拒绝切裂纵向合并或越界，协作多点安全拒绝）；按条件批量删行（整行空/指定列空/文本匹配/为 0/错误值/筛选隐藏行及反向删除，合并区间后经 `execute_delete_row_intervals` 离线与协作统一单步提交）。预览后数据、选区或保护状态变更则不写入。规则在 [row_col_clean](../crates/core/src/row_col_clean.rs)，界面见 [clean](../crates/app/src/wps_data_tools/clean.rs) |
+| 二维/一维表互转（数据 → 多表与重组） | 支持双向重构并后台预览：二维转一维（逆透视）自动推荐标识列并排除末尾合计列，支持自定义属性/数值列名、跳过空白/0/合计/隐藏行、保留日期与数字格式及单元格图片，超 1,048,576 行时提前拒绝；一维转二维（交叉表展开）支持 1–3 列行标签、1 列列标题（出现顺序或自然排序）及 8 种聚合（求和/计数/非空计数/平均/最大/最小/去重文本拼接/取首条）、空值填 0、自动生成 `=SUM(...)` 行列合计并拦截 >2,000 列爆炸。支持输出至本工作簿新表（`AppendMany` 单步撤销、协作安全）或新工作簿。规则在 [table_reshape](../crates/core/src/table_reshape.rs)，界面见 [reshape](../crates/app/src/wps_data_tools/reshape.rs) |
 
 验收成功路径时比较编辑前、编辑后、撤销、重做、保存重开和真实 TCP 对端。拒绝与无变化路径应保留重做分支，不新增历史、不改工作簿、不推进版本或协作时钟。分别验证锁定、允许格式、协作租约、数组/透视表和多选重叠。涉及分块或算法切换时覆盖阈值前一项、阈值本身和后一项。
 
@@ -197,6 +204,15 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 默认使用 Release 构建和三轮全量业务样本。快速验证时两边同时传 `-DebugBuild` 和同一 `-Repeat`。`-Development` 仅用于诊断未提交的改动，不能作为正式对比基线。验收核对实际运行版本、能力增减、必跑用例及四类保存重开结果。能力丢失、基线不完整、正确率下降或必要用例缺失都会失败。耗时中位数增加超过 10% 或任一内存峰值增加超过 15% 时默认告警，传入 `-FailOnRegression` 后按失败处理。两类内存峰值的口径不同，不应相加。业务基准不包含模型、预检进程或界面等待，模型轮次和预检流程另有端到端用例。
 
+## 我的模板
+
+用户模板是 `%LOCALAPPDATA%\CELLAN\templates` 里的普通表格文件，`index.json` 只缓存使用时间和缩略图。代码在 `my_templates/`：`store.rs` 负责磁盘读写并只在后台线程调用，`view.rs` 供首页、模板库和「文件 → 新建」共用。
+
+- 从模板新建走 `sheetcore::xlsx::detach_as_new_document`，得到没有路径的副本。任何入口都不能直接打开模板文件。
+- 存入时去掉修改记录，保留现有数据和宏，相对外部链接按新位置换算。新建时链接改为绝对路径。
+- 带打开密码、整簿签名或读取不完整的文件不收，提示里要写明原因。
+- 写入先落到同目录的 `.staging-*` 文件再改名。同名不覆盖，用户确认替换时除外。
+
 ## 小组件复用
 
 添加控件前先查 [ui_kit.rs](../crates/app/src/ui_kit.rs) 和 [公共组件目录](../crates/app/src/ui_kit)，再查同类页面的调用。页面提供值、文案、权限和响应动作。外观、命中区、焦点、键盘与辅助功能由组件维护。缺少的尺寸或语义样式在原组件中扩展，并补一条实际交互回归。
@@ -207,6 +223,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | 紧凑操作、选项、链接 | `compact_button`、`compact_primary_button`、`compact_toggle_button`、`small_action`、`action_chip`、`dialog_chip`、`selectable_item`、`link_button` | 用 `ui.add_enabled_ui` 表达禁用。关闭和清空按钮复用 `close_icon_button`，翻页使用 `nav_button`，状态标签使用 `StatusBadge`。 |
 | 输入、搜索、口令 | `text_input`、`password_input`、`singleline_edit_with_id`、`multiline_edit_with_id`、`EditField` | 定制尺寸或富文本仍走同一编辑器。保持焦点 ID 稳定。用 `text_edit_enter_submitted` 确认，查找方向用 `search_enter_backwards`。输入法或剪贴菜单占用键盘时，外层不能误提交或关闭。 |
 | 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
+| 对话框多列列表 | `list_table`、`list_above`、`list_table_height` | 表头固定，表头与各行共用列宽，只绘制可见行。外层窗口设 `.scrollable(false)`，列表下方的表单和按钮放进 `list_above`。 |
 | 步进、滑杆、进度 | `spin`、`VectorSlider`、`slider_edit_finished`、`progress_bar` | 缩放比例使用 `vector_zoom_slider`。需要确认的弹窗跨帧保存草稿，确认后才走既有提交入口。 |
 | 标签和侧栏 | `dialog_tabs`、`side_panel_card(...).with_header()`、`side_panel_header`、`side_panel_body` | 复用页签、外框、留白与裁剪。专有画布和图标可以定制绘制，沿用已有调色板与交互。 |
 
@@ -230,6 +247,17 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 - 透视图测试先选另一张报表，再通过 `ribbon_action` 调用实际命令。检查绑定报表和旁观报表两边的状态。筛选先在草稿里验证，拒绝时模型与历史不变。移动可见项后清除筛选，检查隐藏成员的位置。
 - 固定焦点的多行框使用 `ui_kit::multiline_edit_with_id`。用多帧 `RawInput` 打开菜单后检查 Enter、Tab、Esc、IME 上屏和关闭后的正常提交。状态栏分别测统计图标与右键「就绪」，覆盖关闭全部统计后换选区的情况。
 - [回归矩阵第 6–12 项](ACCEPTANCE_CHECKLIST.md#三复合交互场景回归矩阵)的用例逐名登记到 `scripts/test-data-integrity.ps1`。每个测试都用独立的 `TestEnv`，无需连接真实 AI 服务。
+
+## Tier 3 WPS 数据与多模态 AI 工具
+
+- **PDF 表格导入（`PdfImport`）**：入口在「数据 → 导入工作簿下拉 → 导入 PDF 表格…」。纯 Rust 解析原生 PDF 文本与框线/三线表（支持多页合并去重表头或分表、加密 PDF 口令提示、扫描件识别）。识别到纯图片扫描页时支持一键转交「图片转表格（AI 视觉）」弹窗；写入当前工作簿走 `commit_settled_tool_sheets`（`SheetTabIntent::AppendMany`，单步撤销与协作），写入新建工作簿走独立未保存标签页。
+- **图片转表格与多模态 AI 侧栏（`ImageToTable` + `ai_runtime`）**：入口在「数据 → 导入工作簿下拉 → 图片转表格…」，AI 侧栏 `+` 菜单支持粘贴截图或附加图片作为多模态上下文。纯视觉模型调用共用 `ai_runtime::provider::complete_single_turn`（兼容 OpenAI Chat Completions 与 Responses API），不引入本地 OCR 引擎；识别结果可在线编辑预览并分别写入活动单元格（`execute_sheet_paste_edit`）、当前簿新表或新建工作簿。
+- **单元格 AI 翻译与右键 AI 快捷操作（`TranslateCells` + `ai_quick_actions`）**：入口在「审阅 → 校对 → AI 翻译…」、「数据 → 清洗与整理 → AI 翻译…」及单元格右键「AI 助手」子菜单（解释公式/诊断错误、清洗建议、总结数据、基于选区提问、AI 翻译选中区域）。翻译自动跳过公式/数值/日期/错误/隐藏行/编码类单元格，按去重分批并发调用并在落盘前通过 `SheetTranslateStamp` 校验防陈旧覆盖；支持原地替换、右侧新建译文列（带列宽与样式）和新建双语对照表三种原子撤销落盘模式。
+- **批量格式转换（`BatchConvert`）**：入口在「数据 → 多表与重组 → 批量格式转换…」、「文件 → 打印 → 批量格式转换」及 Backstage「导出 → 批量格式转换…」。支持 `.xlsx`/`.xlsm`/`.xls`/`.csv`/`.tsv` 互转与批量导出 PDF（复用 `print_studio::build_pdf_font_pack()` 多字体回退链与书签目录），后台线程可随时取消且零残留半成品；默认自动重命名或跳过防覆盖，并可将转换汇总单步写入报告表。
+- **斜线表头、编辑区水印与修改密码（`DiagonalHeader` / `ToggleGridWatermark` / `FileSharing`）**：
+  - 斜线表头入口在「开始 → 边框下拉 → 斜线表头…」与单元格右键菜单；支持单斜线（原生 `diagonal_down` 边框）与双斜线（合并单元格与锚定矢量线，通过 `TxIntent::DiagonalHeader` 单步撤销/重做与 `.xlsx` 往返）。
+  - 编辑区水印入口在「视图 → 显示 → 编辑区水印」，复用 `PageSetup::watermark`，仅在网格正文区低不透明度绘制且零交互拦截，深浅主题自动校正对比度，首次启用空白水印时自动预置默认防泄密文案。
+  - 修改密码与只读建议入口在「审阅 → 保护 → 修改密码」与 Backstage「权限与加密」，统一读写 OOXML `<fileSharing>`（SHA-512 口令哈希与 `patch.rs::set_file_sharing` 增量保真保存）。
 
 ## 各阶段怎么验证
 

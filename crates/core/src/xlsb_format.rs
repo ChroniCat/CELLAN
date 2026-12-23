@@ -225,6 +225,7 @@ pub(super) struct XlsbSheetMeta {
 
 pub(super) struct XlsbBookMeta {
     pub sheets: Vec<XlsbSheetMeta>,
+    pub active_sheet: Option<usize>,
     pub style_part: Option<String>,
     pub sst_part: Option<String>,
     pub theme_part: Option<String>,
@@ -676,7 +677,48 @@ pub(super) fn load_sheet_from_stream(
     let mut default_row_twips = 300u16; // OOXML/XLSB standard 15pt default
     let mut default_row_px: Option<f32> = None;
     let mut auto_row_heights = Vec::new();
+    let mut ws_views_seen = 0usize;
+    let mut active_pane: Option<u32> = None;
+    let mut matched_sel = false;
     records(data, |id, b| match id {
+        0x0089 if b.len() >= 14 => {
+            // BrtBeginWsView2: flags(2), xlView(4), rwTop(4), colLeft(4), ...
+            ws_views_seen += 1;
+            if ws_views_seen == 1 {
+                let rw_top = dword(b, 6);
+                let col_left = dword(b, 10);
+                if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                    sh.open_top_left = Some((rw_top, col_left));
+                }
+            }
+        }
+        0x0097 if ws_views_seen == 1 && b.len() >= 29 => {
+            // BrtPane: xSplit(8), ySplit(8), rwTop(4), colLeft(4), pnnActive(4), flags(1)
+            let pnn = dword(b, 24);
+            active_pane = Some(pnn);
+            let frozen = (b[28] & 1) != 0;
+            if frozen {
+                let rw_top = dword(b, 16);
+                let col_left = dword(b, 20);
+                if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
+                    sh.open_top_left = Some((rw_top, col_left));
+                }
+            }
+        }
+        0x0098 if ws_views_seen == 1 && b.len() >= 12 => {
+            // BrtSel: pnn(4), rwAct(4), colAct(4), ...
+            let pnn = dword(b, 0);
+            let rw_act = dword(b, 4);
+            let col_act = dword(b, 8);
+            if rw_act < crate::sync::MAX_ROWS && col_act < crate::sync::MAX_COLS {
+                if active_pane == Some(pnn) {
+                    sh.open_active_cell = Some((rw_act, col_act));
+                    matched_sel = true;
+                } else if !matched_sel && sh.open_active_cell.is_none() {
+                    sh.open_active_cell = Some((rw_act, col_act));
+                }
+            }
+        }
         0x0093 if b.len() >= 11 => {
             // BrtWsProp: 3 bytes flags followed by 8-byte BrtColor (`brtcolorTab`).
             sh.tab_color = color(&b[3..11], palette, &styles.indexed_palette);
@@ -866,6 +908,8 @@ fn parse_book_records<R: BufRead>(
     theme_part: Option<String>,
 ) -> Result<XlsbBookMeta> {
     let mut sheets = Vec::new();
+    let mut bundle_to_sheet: Vec<Option<usize>> = Vec::new();
+    let mut active_bundle_idx: Option<usize> = None;
     let mut is_1904 = false;
     let mut precision_as_displayed = false;
     let mut compatibility_version = 1;
@@ -873,30 +917,41 @@ fn parse_book_records<R: BufRead>(
         if id == 0x0099 && !b.is_empty() {
             // BrtWbProp.f1904 is bit 0 of the first byte.
             is_1904 = (b[0] & 1) != 0;
+        } else if id == 0x009e && b.len() >= 28 && active_bundle_idx.is_none() {
+            // BrtBookView: xWn(4), yWn(4), dxWn(4), dyWn(4), iTabRatio(4), itabFirst(4), itabCur(4)
+            active_bundle_idx = usize::try_from(dword(b, 24)).ok();
         } else if id == 5135 && b.len() >= 12 {
             // BrtWorkbookCompatibilityVersion contains FRTHeader, dwWarnBelowVersion, dwSetVersion.
             compatibility_version = dword(b, 8);
         } else if id == 0x9d && b.len() >= 26 {
             // BrtCalcProp.fFullPrec is bit 3 of the flags word after cConcurrentCalc.
             precision_as_displayed = word(b, 24) & 0x0008 == 0;
-        } else if id == 0x9c
-            && b.len() >= 12
-            && dword(b, 8) != 0xFFFF_FFFF
-            && let Some((rid, at)) = wide(b, 8)
-            && let Some((name, _)) = wide(b, at)
-            && let Some(part) = targets.get(&rid)
-        {
-            let state = dword(b, 0);
-            sheets.push(XlsbSheetMeta {
-                name,
-                part: part.clone(),
-                hidden: state != 0,
-                very_hidden: state == 2,
-            });
+        } else if id == 0x9c && b.len() >= 12 {
+            if dword(b, 8) != 0xFFFF_FFFF
+                && let Some((rid, at)) = wide(b, 8)
+                && let Some((name, _)) = wide(b, at)
+                && let Some(part) = targets.get(&rid)
+            {
+                let state = dword(b, 0);
+                let ws_idx = sheets.len();
+                sheets.push(XlsbSheetMeta {
+                    name,
+                    part: part.clone(),
+                    hidden: state != 0,
+                    very_hidden: state == 2,
+                });
+                bundle_to_sheet.push(Some(ws_idx));
+            } else {
+                bundle_to_sheet.push(None);
+            }
         }
     })?;
+    let active_sheet = active_bundle_idx
+        .and_then(|bi| bundle_to_sheet.get(bi).copied().flatten())
+        .filter(|&si| sheets.get(si).is_some_and(|s| !s.hidden));
     Ok(XlsbBookMeta {
         sheets,
+        active_sheet,
         style_part,
         sst_part,
         theme_part,
@@ -1530,5 +1585,101 @@ mod tests {
         assert_eq!(rsh.rich.get(&(200, 0)).unwrap()[1].color, Some(custom_idx10));
         assert_eq!(rsh.rich.get(&(200, 1)).map(|v| v.len()), Some(3));
         assert_eq!(rsh.rich.get(&(200, 1)).unwrap()[2].text, "斜体");
+    }
+
+    #[test]
+    fn xlsb_book_view_ws_view2_pane_and_sel_extract_open_position() {
+        fn push_biff12_rec(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+            if id < 0x80 {
+                out.push(id as u8);
+            } else {
+                out.push(((id & 0x7f) as u8) | 0x80);
+                out.push(((id >> 7) & 0x7f) as u8);
+            }
+            let mut rem = body.len() as u32;
+            loop {
+                let mut byte = (rem & 0x7f) as u8;
+                rem >>= 7;
+                if rem != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if rem == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+        }
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("open_pos.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        // Check how many sheets exist in real.xlsb and pick the last sheet as active tab.
+        let (orig_wb, _) = super::super::load_xlsb(&path, false, None).unwrap();
+        let target_idx = orig_wb.sheets.len().saturating_sub(1);
+        let target_part = format!("xl/worksheets/sheet{}.bin", target_idx + 1);
+
+        // Patch xl/workbook.bin BrtBookView (0x009E) -> itabCur = target_idx.
+        let base_wb = crate::fixups::read_part_file(&path, "xl/workbook.bin").unwrap();
+        let mut wb_rebuilt = Vec::with_capacity(base_wb.len() + 64);
+        let mut patched_bv = false;
+        super::records(std::io::Cursor::new(&base_wb), |id, b| {
+            if id == 0x009e && b.len() >= 28 && !patched_bv {
+                let mut bv = b.to_vec();
+                bv[24..28].copy_from_slice(&(target_idx as u32).to_le_bytes());
+                push_biff12_rec(&mut wb_rebuilt, id, &bv);
+                patched_bv = true;
+                return;
+            }
+            push_biff12_rec(&mut wb_rebuilt, id, b);
+        })
+        .unwrap();
+        assert!(patched_bv, "expected BrtBookView in real.xlsb");
+        crate::patch::append_entry(&path, "xl/workbook.bin", &wb_rebuilt).unwrap();
+
+        // Patch target sheet's BrtBeginWsView2 (0x0089), inject frozen BrtPane (0x0097) + BrtSel (0x0098).
+        let base_sh = crate::fixups::read_part_file(&path, &target_part).unwrap();
+        let mut sh_rebuilt = Vec::with_capacity(base_sh.len() + 128);
+        let mut injected_view = false;
+        super::records(std::io::Cursor::new(&base_sh), |id, b| {
+            if id == 0x0089 && b.len() >= 14 && !injected_view {
+                let mut v2 = b.to_vec();
+                v2[6..10].copy_from_slice(&0u32.to_le_bytes()); // rwTop = 0
+                v2[10..14].copy_from_slice(&0u32.to_le_bytes()); // colLeft = 0
+                push_biff12_rec(&mut sh_rebuilt, id, &v2);
+                // BrtPane: xSplit(8)=1.0, ySplit(8)=2.0, rwTop(4)=49, colLeft(4)=2, pnnActive(4)=0, flags(1)=1 (frozen)
+                let mut pane = vec![0u8; 29];
+                pane[0..8].copy_from_slice(&1.0f64.to_le_bytes());
+                pane[8..16].copy_from_slice(&2.0f64.to_le_bytes());
+                pane[16..20].copy_from_slice(&49u32.to_le_bytes());
+                pane[20..24].copy_from_slice(&2u32.to_le_bytes());
+                pane[24..28].copy_from_slice(&0u32.to_le_bytes());
+                pane[28] = 1;
+                push_biff12_rec(&mut sh_rebuilt, 0x0097, &pane);
+                // BrtSel: pnn(4)=0, rwAct(4)=54, colAct(4)=3
+                let mut sel = vec![0u8; 16];
+                sel[0..4].copy_from_slice(&0u32.to_le_bytes());
+                sel[4..8].copy_from_slice(&54u32.to_le_bytes());
+                sel[8..12].copy_from_slice(&3u32.to_le_bytes());
+                push_biff12_rec(&mut sh_rebuilt, 0x0098, &sel);
+                injected_view = true;
+                return;
+            }
+            if id == 0x0097 || id == 0x0098 {
+                return;
+            }
+            push_biff12_rec(&mut sh_rebuilt, id, b);
+        })
+        .unwrap();
+        assert!(injected_view, "expected BrtBeginWsView2 in {target_part}");
+        crate::patch::append_entry(&path, &target_part, &sh_rebuilt).unwrap();
+
+        let (reopened, _) = super::super::load_xlsb(&path, false, None).unwrap();
+        assert_eq!(reopened.active_sheet, Some(target_idx));
+        assert_eq!(reopened.sheets[target_idx].open_top_left, Some((49, 2)));
+        assert_eq!(reopened.sheets[target_idx].open_active_cell, Some((54, 3)));
     }
 }

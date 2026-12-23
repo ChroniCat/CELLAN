@@ -1605,6 +1605,18 @@ impl CompactSort {
         }
     }
 
+    pub(crate) fn region(&self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Numeric(n) => (
+                n.first_row,
+                n.first_col,
+                n.first_row + n.order.len() as u32 - 1,
+                n.first_col + n.width as u32 - 1,
+            ),
+            Self::Mixed { region, .. } => *region,
+        }
+    }
+
     pub(crate) fn sheet(&self) -> usize {
         match self { Self::Numeric(n) => n.sheet, Self::Mixed { index,.. } => *index }
     }

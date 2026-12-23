@@ -15,12 +15,14 @@ pub(crate) use headers::{OutlineMetrics, cached_axis_visible_count, format_name_
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
 pub(crate) mod scroll_bounds;
+pub(crate) mod watermark_overlay;
 use headers::GridLines;
 mod gestures;
 mod cells;
 mod accessibility;
 mod comments;
 mod editor;
+pub(crate) use editor::dv_search_id;
 mod overlays;
 mod canvas;
 use geometry::{hit_ref_quad_border, GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
@@ -3363,7 +3365,15 @@ impl SheetApp {
             }
         }
         // 浮动「自动填充选项 ▾」与「粘贴选项 ▾」即时切换器
-        if !readonly && self.editing.is_none() {
+        let mut paste_badge_rects: [Option<Rect>; 2] = [None, None];
+        if self.editor.last_paste.as_ref().is_some_and(|x| !x.is_current(self)) {
+            self.dismiss_last_paste();
+        }
+        let chrome_blocks_badges = self.chrome.dialog_modal
+            || self.chrome.file_menu_open
+            || self.chrome.palette_open
+            || self.interaction.ctx_menu.is_some();
+        if !readonly && self.editing.is_none() && !chrome_blocks_badges {
             if let Some(fr) = self.editor.last_fill.as_ref().filter(|x| x.sheet_idx == self.sheet_idx).map(|x| x.fill_rect) {
                 let anchor = egui::pos2(view.x.position(fr.3 + 1), view.y.position(fr.2 + 1));
                 self.draw_fill_options_badge(ctx, anchor);
@@ -3373,8 +3383,19 @@ impl SheetApp {
                 self.draw_flash_result(ctx, anchor);
             }
             if let Some(pr) = self.editor.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
-                let anchor = egui::pos2(view.x.position(pr.3 + 1), view.y.position(pr.2 + 1));
-                self.draw_paste_options_badge(ctx, anchor);
+                let pasted_screen_rect = Rect::from_min_max(
+                    egui::pos2(view.x.position(pr.1), view.y.position(pr.0)),
+                    egui::pos2(view.x.end_position(pr.3), view.y.end_position(pr.2)),
+                );
+                if pasted_screen_rect.intersects(grid_content_rect) {
+                    let anchor = egui::pos2(view.x.end_position(pr.3), view.y.end_position(pr.2));
+                    paste_badge_rects = self.draw_paste_options_badge(ctx, anchor, grid_content_rect);
+                } else if let Some(lp) = self.editor.last_paste.as_mut()
+                    && lp.popup_open
+                {
+                    lp.popup_open = false;
+                    ui_kit::clear_popup_dismiss_pass(ctx, egui::Id::new("wps_paste_badge_pop").with("pass"));
+                }
             }
             if self.app.ec.background && self.caches.error_marks.contains(&self.sel) {
                 let anchor = egui::pos2(view.x.position(self.sel.1), view.y.position(self.sel.0));
@@ -3382,6 +3403,11 @@ impl SheetApp {
             } else {
                 self.chrome.error_badge_open = false;
             }
+        } else if let Some(lp) = self.editor.last_paste.as_mut()
+            && lp.popup_open
+        {
+            lp.popup_open = false;
+            ui_kit::clear_popup_dismiss_pass(ctx, egui::Id::new("wps_paste_badge_pop").with("pass"));
         }
 
         self.draw_collaborators(ui, &surface);
@@ -3868,7 +3894,7 @@ impl SheetApp {
             &filter_headers,
         ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
-            secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
+            secondary_in_head, (&base_cols, &base_rows), &hidden_gaps, paste_badge_rects) { return; }
         let format_painter_was_active = self.clipboard.format_painter.is_some();
         self.handle_cell_pointer(
             ui,
@@ -3883,6 +3909,7 @@ impl SheetApp {
             (er1, ec1, er2, ec2),
             fill_handle_clicked_pos,
             &filter_headers,
+            paste_badge_rects,
         );
 
         self.draw_validation_list(
@@ -4042,6 +4069,16 @@ impl SheetApp {
                     }
                 }
             }
+        }
+
+        if self.app.prefs.grid_watermark {
+            watermark_overlay::paint_grid_watermark(
+                &painter,
+                grid_content_rect,
+                &self.wb.sheet(self.sheet_idx).page.watermark,
+                grid_pal.is_dark_canvas(),
+                self.doc.view.zoom,
+            );
         }
 
         self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);
@@ -4553,6 +4590,9 @@ mod tests {
             error_msg: "请输入 1 到 100 的整数".into(),
             prompt_title: "输入提示".into(),
             prompt_msg: "仅允许 1-100".into(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         });
         app.sel = (0, 0);
         app.sel_end = (0, 0);

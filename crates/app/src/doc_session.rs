@@ -645,6 +645,8 @@ pub(crate) struct DocCollabState {
     pub(crate) lock_beat: Option<Instant>,
     /// 已经为哪个文件尝试过自动发现（避免反复重连）
     pub(crate) auto_join_tried: Option<PathBuf>,
+    /// 打开共享文件后正在等待首次自动发现/加入结果（用于推迟 `refresh_pivots_on_open` 避免入房前私自弄脏工作簿，以及驱动后台打开标签完成首次共享探测）
+    pub(crate) awaiting_initial_discovery: bool,
     /// 占用卡上写着的编辑者（没连上时显示在标题栏）
     pub(crate) remote_editor: Option<String>,
     /// 房间断了（可以接任宿主）
@@ -790,6 +792,7 @@ impl DocCollabState {
             lock_first_at: None,
             lock_beat: None,
             auto_join_tried: None,
+            awaiting_initial_discovery: false,
             remote_editor: None,
             room_lost: false,
             joined_doc: false,

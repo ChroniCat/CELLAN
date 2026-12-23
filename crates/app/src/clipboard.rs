@@ -213,6 +213,13 @@ impl PasteDeclarations {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PasteSelectionStamp {
+    pub(crate) sel: (u32, u32),
+    pub(crate) sel_end: (u32, u32),
+    pub(crate) selection_key: crate::selection_index::SelectionIndexKey,
+}
+
 #[derive(Clone)]
 pub(crate) struct LastPasteState {
     pub(crate) before_runs: PasteRunHistory,
@@ -220,6 +227,8 @@ pub(crate) struct LastPasteState {
     pub(crate) before_declarations: sheetcore::model::CellSet<sheetcore::model::CellRef>,
     pub(crate) original_rows: PasteRows,
     pub(crate) target: crate::sheet_edit_target::SheetEditTarget,
+    pub(crate) generation: u64,
+    pub(crate) selection: PasteSelectionStamp,
     pub(crate) rect: (u32, u32, u32, u32),
     pub(crate) cells: Vec<Vec<(sheetcore::model::Cell, u16)>>,
     pub(crate) mode: u8,
@@ -231,7 +240,11 @@ pub(crate) struct LastPasteState {
 
 impl LastPasteState {
     pub(crate) fn is_current(&self, app: &SheetApp) -> bool {
-        self.target.sheet == app.sheet_idx && self.target.valid(app)
+        self.target.sheet == app.sheet_idx
+            && self.target.valid(app)
+            && self.generation == app.doc_gen
+            && self.selection == app.paste_selection_stamp()
+            && app.interaction.canvas_focus().is_grid()
     }
 
     pub(crate) fn can_paste_validation_only(&self, sh: &sheetcore::Sheet) -> bool {
@@ -533,7 +546,52 @@ impl SheetApp {
         })
     }
 
+    pub(crate) fn paste_selection_stamp(&self) -> PasteSelectionStamp {
+        let sh = self.wb.sheet(self.sheet_idx);
+        PasteSelectionStamp {
+            sel: self.sel,
+            sel_end: self.sel_end,
+            selection_key: crate::selection_index::SelectionIndexKey::compute(
+                sh.identity,
+                sh.merges_revision(),
+                self.sel_rect(),
+                self.doc.view.extra_sel_rev,
+                &self.doc.view.extra_sel,
+            ),
+        }
+    }
+
+    pub(crate) fn dismiss_last_paste(&mut self) {
+        self.editor.last_paste = None;
+    }
+
+    pub(crate) fn install_last_paste(&mut self, badge: Option<LastPasteState>) {
+        self.editor.last_paste = badge.map(|mut lp| {
+            lp.generation = self.doc_gen;
+            lp.selection = self.paste_selection_stamp();
+            self.editor.last_fill = None;
+            lp
+        });
+    }
+
+    pub(crate) fn install_queued_last_paste(&mut self, badge: Option<LastPasteState>) {
+        self.editor.last_paste = badge.and_then(|mut lp| {
+            if lp.target.sheet != self.sheet_idx
+                || !lp.target.valid(self)
+                || lp.selection != self.paste_selection_stamp()
+                || self.editing.is_some()
+                || !self.interaction.canvas_focus().is_grid()
+            {
+                return None;
+            }
+            lp.generation = self.doc_gen;
+            self.editor.last_fill = None;
+            Some(lp)
+        });
+    }
+
     pub(super) fn retire_previous_clipboard(&mut self) {
+        self.dismiss_last_paste();
         if let Some(owner) = self.clipboard.clipboard_owner.take() {
             owner.after_replacement();
         }
@@ -805,6 +863,7 @@ impl SheetApp {
     }
 
     pub(super) fn clear_internal_clip(&mut self) {
+        self.dismiss_last_paste();
         self.clipboard.clip_generation=self.clipboard.clip_generation.wrapping_add(1);
         self.clipboard.clip = None;
         self.clipboard.clip_outline = Default::default();

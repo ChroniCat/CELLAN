@@ -375,3 +375,170 @@ fn native_xls_keeps_its_opened_generation_across_repeated_saves() {
     assert_eq!(local.sheets[0].value(0, 0), Value::Number(11.0));
     assert_eq!(local.sheets[0].value(0, 1), Value::Empty);
 }
+
+#[test]
+fn stale_office_lock_file_does_not_misreport_digest_conflict_as_app_occupancy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bank_ledger.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, number(10.0));
+    xlsx::save_atomic(&path, &wb).unwrap();
+
+    let mut writer = xlsx::load(&path).unwrap();
+    let mut stale = xlsx::load(&path).unwrap();
+
+    // Plant an orphaned Office/WPS `~$` lock file with NO live handle holding `path`.
+    let orphan_lock = dir.path().join("~$bank_ledger.xlsx");
+    std::fs::write(&orphan_lock, b"\x04User").unwrap();
+
+    // Another writer legitimately advances the file on disk (D0 -> D1).
+    writer.sheets[0].set(0, 0, number(20.0));
+    let receipt = xlsx::save_atomic_with_receipt(&path, &writer).unwrap();
+    receipt.adopt_document(&mut writer, &path, true);
+
+    // Stale client tries to save against D1: MUST report digest modification, and MUST NOT
+    // falsely blame Excel/WPS occupancy merely because the orphaned `~$` file exists.
+    stale.sheets[0].set(0, 1, number(99.0));
+    let conflict_err = xlsx::save_atomic(&path, &stale).unwrap_err().to_string();
+    assert!(conflict_err.contains("其他进程"), "expected digest conflict, got: {conflict_err}");
+    assert!(
+        !conflict_err.contains("Excel / WPS") && !conflict_err.contains("打开占用"),
+        "orphaned ~$ file must never misreport digest mismatch as Excel/WPS occupancy: {conflict_err}"
+    );
+
+    // Conversely, when a real process holds an active write-excluding handle on `path`
+    // (as Excel/WPS does on Windows), saving MUST report Excel/WPS occupancy!
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _office_handle = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .share_mode(1) // FILE_SHARE_READ (excludes competing writes/renames)
+            .open(&path)
+            .unwrap();
+        writer.sheets[0].set(0, 2, number(30.0));
+        let lock_err = xlsx::save_atomic(&path, &writer).unwrap_err().to_string();
+        assert!(
+            lock_err.contains("Excel / WPS") && lock_err.contains("打开占用"),
+            "active sharing violation must report Excel/WPS occupancy: {lock_err}"
+        );
+    }
+}
+
+#[test]
+fn rebase_shared_ooxml_disk_base_full_rewrite_preserves_newer_edits_and_rejects_external_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rebase_shared.xlsx");
+    let mut initial = Workbook::new_blank();
+    initial.sheets[0].set(0, 0, number(1.0));
+    initial.sheets[0].freeze = Some((1, 0));
+    xlsx::save_atomic(&path, &initial).unwrap();
+
+    let mut host = xlsx::load(&path).unwrap();
+    let mut guest = xlsx::load(&path).unwrap();
+    let d0 = guest.package_digest_for_current_path().unwrap();
+
+    // Host advances D0 -> D1.
+    host.sheets[0].set(0, 0, number(17.0));
+    let receipt = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    receipt.adopt_document(&mut host, &path, true);
+    let d1 = host.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    // Guest has both A1=17 AND a newer un-covered edit B1=23 plus an extra sheet.
+    guest.sheets[0].set(0, 0, number(17.0));
+    guest.sheets[0].set(0, 1, number(23.0));
+    let mut extra = Sheet::new("Extra");
+    extra.set(0, 0, number(500.0));
+    guest.sheets.push(extra);
+
+    // Wrong expected_previous must be rejected.
+    assert!(!guest.rebase_shared_ooxml_disk_base(d1, Some([0xFF; 32])));
+    // Contiguous expected_previous D0 -> D1 succeeds; repeating D1 is a no-op returning false.
+    assert!(guest.rebase_shared_ooxml_disk_base(d1, Some(d0)));
+    assert!(!guest.rebase_shared_ooxml_disk_base(d1, Some(d1)));
+    assert_eq!(guest.package_digest_for_current_path(), Some(d1));
+
+    // In-place save D1 -> D2 verifies disk == D1 and writes all live sheets/cells cleanly.
+    let receipt2 = xlsx::save_atomic_with_receipt(&path, &guest).unwrap();
+    receipt2.adopt_document(&mut guest, &path, true);
+    let d2 = guest.package_digest_for_current_path().unwrap();
+    assert_ne!(d1, d2);
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheets.len(), 2);
+    assert_eq!(reopened.sheets[0].freeze, Some((1, 0)));
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(17.0));
+    assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(23.0));
+    assert_eq!(reopened.sheets[1].name, "Extra");
+    assert_eq!(reopened.sheets[1].value(0, 0), Value::Number(500.0));
+
+    // External modification after D2 must still be rejected without overwriting external bytes.
+    let mut external = xlsx::load(&path).unwrap();
+    external.sheets[0].set(2, 0, number(999.0));
+    xlsx::save_atomic(&path, &external).unwrap();
+    let ext_bytes = std::fs::read(&path).unwrap();
+    guest.sheets[0].set(0, 2, number(44.0));
+    let err = xlsx::save_atomic_with_receipt(&path, &guest).unwrap_err();
+    assert!(err.to_string().contains("其他进程"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
+}
+
+#[test]
+fn encrypted_xlsx_shared_revision_accept_and_rebase_roundtrip_and_reject_external() {
+    use sheetcore::sync::OoxmlSaveRevision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encrypted_shared.xlsx");
+    let pw = "secret-open-pw";
+    let mut initial = Workbook::new_blank();
+    initial.sheets[0].set(0, 0, number(10.0));
+    initial.encryption = Some(sheetcore::crypto::EncryptionSettings::new(pw));
+    xlsx::save_atomic(&path, &initial).unwrap();
+
+    let mut host = xlsx::load_with_password(&path, pw).unwrap();
+    let mut guest = xlsx::load_with_password(&path, pw).unwrap();
+    let d0 = guest.package_digest_for_current_path().unwrap();
+
+    // 1) Host saves encrypted D0 -> D1; guest accepts shared OOXML revision cleanly.
+    host.sheets[0].set(0, 0, number(100.0));
+    guest.sheets[0].set(0, 0, number(100.0));
+    let r1 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r1.adopt_document(&mut host, &path, true);
+    let d1 = host.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+    assert!(guest.accept_shared_ooxml_revision(OoxmlSaveRevision { previous: d0, saved: d1 }));
+    assert_eq!(guest.package_digest_for_current_path(), Some(d1));
+
+    // Guest edits B1=200 and saves encrypted D1 -> D2.
+    guest.sheets[0].set(0, 1, number(200.0));
+    let r2 = xlsx::save_atomic_with_receipt(&path, &guest).unwrap();
+    r2.adopt_document(&mut guest, &path, true);
+    let d2 = guest.package_digest_for_current_path().unwrap();
+    assert_ne!(d1, d2);
+    let reopened = xlsx::load_with_password(&path, pw).unwrap();
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(100.0));
+    assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(200.0));
+
+    // 2) Host rebases D1 -> D2 via full_rewrite and saves D2 -> D3.
+    host.sheets[0].set(0, 1, number(200.0));
+    host.sheets[0].set(0, 2, number(300.0));
+    assert!(host.rebase_shared_ooxml_disk_base(d2, Some(d1)));
+    let r3 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r3.adopt_document(&mut host, &path, true);
+    let d3 = host.package_digest_for_current_path().unwrap();
+    assert_ne!(d2, d3);
+    let reopened2 = xlsx::load_with_password(&path, pw).unwrap();
+    assert_eq!(reopened2.sheets[0].value(0, 2), Value::Number(300.0));
+
+    // 3) External overwrite is still rejected on encrypted delegated base.
+    let mut external = xlsx::load_with_password(&path, pw).unwrap();
+    external.sheets[0].set(1, 0, number(777.0));
+    xlsx::save_atomic(&path, &external).unwrap();
+    let ext_bytes = std::fs::read(&path).unwrap();
+    assert!(guest.rebase_shared_ooxml_disk_base(d3, Some(d2)));
+    guest.sheets[0].set(1, 1, number(888.0));
+    let err = xlsx::save_atomic_with_receipt(&path, &guest).unwrap_err();
+    assert!(err.to_string().contains("其他进程"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
+}

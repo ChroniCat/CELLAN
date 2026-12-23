@@ -3137,12 +3137,26 @@ impl CompiledShiftFormula {
         let mut lit_start = 0usize;
         let mut i = 0usize;
         let mut in_str = false;
+        let mut in_single_quote = false;
         let mut bracket_depth = 0usize;
 
         while i < bytes.len() {
             let b = bytes[i];
-            if b == b'"' {
+            if !in_single_quote && b == b'"' {
                 in_str = !in_str;
+                i += 1;
+                continue;
+            }
+            if !in_str && b == b'\'' {
+                if in_single_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = !in_single_quote;
+                i += 1;
+                continue;
+            }
+            if in_single_quote {
                 i += 1;
                 continue;
             }
@@ -3156,7 +3170,10 @@ impl CompiledShiftFormula {
                 i += 1;
                 continue;
             }
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] >= 0x80);
             if !in_str && bracket_depth == 0 && (b == b'$' || b.is_ascii_digit()) && prev_ok {
                 let mut j = i;
                 let a_abs = bytes[j] == b'$';
@@ -3179,7 +3196,8 @@ impl CompiledShiftFormula {
                         || !(bytes[j].is_ascii_alphanumeric()
                             || bytes[j] == b'_'
                             || bytes[j] == b'('
-                            || bytes[j] == b'$');
+                            || bytes[j] == b'$'
+                            || bytes[j] >= 0x80);
                     if j > b0
                         && end_ok
                         && let (Some(r1), Some(r2)) =
@@ -3228,7 +3246,10 @@ impl CompiledShiftFormula {
                 }
                 let has_row = j > row_start;
                 let next_ok = j >= bytes.len()
-                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'(');
+                    || !(bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'('
+                        || bytes[j] >= 0x80);
                 if has_col && has_row && next_ok && col > 0 && col <= 16_384 {
                     if lit_start < i {
                         tokens.push(ShiftToken::Literal(lit_start..i));
@@ -5031,5 +5052,21 @@ mod wave5_cf_incremental_tests {
         let idx = RuleIndex::new(&sh.cf);
         let ov = idx.row(&sh.cf, 4).overlay_at_with_eval(&st, &sh, 0, |_, _, _| panic!("must hit refreshed formula_cfvos cache"));
         assert!((ov.bar.unwrap().0 - 0.25).abs() < 1e-5, "50 / 200 = 0.25");
+    }
+
+    #[test]
+    fn shift_formula_preserves_utf8_identifiers_and_quoted_sheet_names() {
+        assert_eq!(
+            shift_formula("INDIRECT(\"_LD1_2_\"&A2)", 3, 0),
+            "INDIRECT(\"_LD1_2_\"&A5)"
+        );
+        assert_eq!(
+            shift_formula("北京A1+A1区+B2", 2, 1),
+            "北京A1+A1区+C4"
+        );
+        assert_eq!(
+            shift_formula("'联动表A1'!$B$2+A2", 4, 0),
+            "'联动表A1'!$B$2+A6"
+        );
     }
 }

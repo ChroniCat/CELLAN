@@ -2370,6 +2370,20 @@ pub(crate) fn a11y_scan<H: ReviewSecurityHost>(host: &mut H) {
     };
 }
 
+fn a11y_stamp_id() -> egui::Id {
+    egui::Id::new("a11y_window_structure_stamp")
+}
+
+/// 工作表次序与行列结构的摘要，只在结构变动时改变，编辑单元格内容不影响。
+fn a11y_structure_stamp(wb: &Workbook) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for sh in &wb.sheets {
+        (sh.identity, sh.coordinate_revision()).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
@@ -2382,18 +2396,29 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
             return;
         }
         let list = &ctx.review.a11y_list;
-        ui_kit::window(
-            egui_ctx,
-            tr("辅助功能检查器", "Accessibility Checker"),
-            if en { 640.0_f32 } else { 560.0_f32 },
-        )
+        // 窗口不锁表格，结果列出后工作表可能增删行列；记住列出时的结构，变动后提醒重新检查。
+        let stamp = (list.as_ptr() as usize, list.len(), a11y_structure_stamp(ctx.wb));
+        let seen = egui_ctx.data(|d| d.get_temp::<(usize, usize, u64)>(a11y_stamp_id()));
+        let stale = match seen {
+            Some((ptr, len, structure)) if (ptr, len) == (stamp.0, stamp.1) => structure != stamp.2,
+            _ => {
+                egui_ctx.data_mut(|d| d.insert_temp(a11y_stamp_id(), stamp));
+                false
+            }
+        };
+        let width = if en { 660.0_f32 } else { 600.0_f32 };
+        ui_kit::window(egui_ctx, tr("辅助功能检查器", "Accessibility Checker"), width)
+        .id_salt("a11y_checker")
+        .beside_grid()
         .open(&mut open)
         .resizable(true)
-        .default_size(if en { [640.0_f32, 400.0_f32] } else { [560.0_f32, 380.0_f32] })
+        .min_width(460.0)
+        .default_size([width, 400.0])
+        .scrollable(false)
         .show(egui_ctx, |ui| {
             let n = list.len();
             let a11y_pal = theme::palette();
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             let (text, color) = if n == 0 {
                 (
                     tr(
@@ -2402,6 +2427,15 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                     )
                     .to_string(),
                     a11y_pal.accent,
+                )
+            } else if stale {
+                (
+                    tr(
+                        "工作表的行列有变动，下列位置可能不准，请重新检查",
+                        "Rows, columns or sheets changed. Recheck to update the locations",
+                    )
+                    .to_string(),
+                    a11y_pal.warn_fg,
                 )
             } else {
                 (
@@ -2423,91 +2457,44 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                             .color(color),
                     );
                 });
-            let list_max_h = (ui.available_height() - 62.0).max(160.0);
-            let base_widgets = ui.visuals().widgets.clone();
-            ui_kit::dialog_list_frame(a11y_pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui_kit::style_list_scrollbar(ui);
-                let avail_w = ui.available_width();
-                let col_sheet_w = (avail_w * 0.16).clamp(64.0, 110.0);
-                let col_cell_w = 56.0_f32;
-                let col_issue_w = (avail_w * 0.36).clamp(130.0, 260.0);
-                let col_adv_w = (avail_w - col_sheet_w - col_cell_w - col_issue_w - 40.0).max(120.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let hdr = |ui: &mut egui::Ui, w: f32, label: &str| {
-                        ui.add_sized(
-                            [w, 18.0],
-                            egui::Label::new(
-                                egui::RichText::new(label)
-                                    .font(ui_kit::medium_in(egui_ctx, 11.0))
-                                    .color(a11y_pal.text_weak),
-                            )
-                            .truncate(),
-                        );
-                    };
-                    hdr(ui, col_sheet_w, tr("工作表", "Sheet"));
-                    hdr(ui, col_cell_w, tr("位置", "Cell"));
-                    hdr(ui, col_issue_w, tr("问题", "Issue"));
-                    hdr(ui, col_adv_w, tr("建议", "Recommendation"));
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("a11y_list_scroll")
-                    .max_height(list_max_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 22.0, n, |ui, row_range| {
-                        ui.visuals_mut().widgets = base_widgets.clone();
-                        for idx in row_range {
-                            let it = &list[idx];
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.add_sized(
-                                    [col_sheet_w, 20.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(&it.sheet_name).size(11.0),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(col_cell_w, 20.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| match it.at {
-                                        Some((r, c)) => {
-                                            if ui.link(cell_name(r, c)).clicked() {
-                                                jump = Some((it.sheet, (r, c)));
-                                            }
-                                        }
-                                        None => {
-                                            ui.label("—");
-                                        }
-                                    },
-                                );
-                                let issue_txt = if en {
-                                    format!("{}: {}", a11y_kind_label(it.kind), a11y_issue_detail_en(it))
-                                } else {
-                                    format!("{}：{}", it.kind.label(), it.detail)
-                                };
-                                ui.add_sized(
-                                    [col_issue_w, 20.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(issue_txt).size(11.0),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add_sized(
-                                    [col_adv_w, 20.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(a11y_kind_advice(it.kind))
-                                            .size(11.0)
-                                            .color(a11y_pal.text_weak),
-                                    )
-                                    .truncate(),
-                                );
-                            });
+            ui.add_space(8.0);
+            let draw_list = |ui: &mut egui::Ui, list_h: f32| {
+                let cols = [
+                    ui_kit::ListCol::Fixed(tr("工作表", "Sheet"), 92.0),
+                    ui_kit::ListCol::Fixed(tr("位置", "Cell"), 52.0),
+                    ui_kit::ListCol::Flex(tr("问题", "Issue"), 1.2),
+                    ui_kit::ListCol::Flex(tr("建议", "Recommendation"), 1.0),
+                ];
+                ui_kit::list_table(ui, "a11y_rows", &cols, n, 24.0, list_h, |ui, row, col| {
+                    let it = &list[row];
+                    let (text, color) = match col {
+                        0 => (it.sheet_name.clone(), a11y_pal.text),
+                        1 => {
+                            match it.at {
+                                Some((r, c)) => {
+                                    if ui_kit::list_link(ui, cell_name(r, c)).clicked() {
+                                        jump = Some((row, (r, c)));
+                                    }
+                                }
+                                None => {
+                                    ui.label("—");
+                                }
+                            }
+                            return;
                         }
-                    });
-            });
+                        2 if en => (
+                            format!("{}: {}", a11y_kind_label(it.kind), a11y_issue_detail_en(it)),
+                            a11y_pal.text,
+                        ),
+                        2 => (format!("{}：{}", it.kind.label(), it.detail), a11y_pal.text),
+                        _ => (a11y_kind_advice(it.kind).to_string(), a11y_pal.text_weak),
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate(),
+                    );
+                });
+            };
+            ui_kit::list_above(ui, "a11y_window", 96.0, draw_list, |ui| {
             ui_kit::footer_split(
                 ui,
                 |ui| {
@@ -2521,15 +2508,35 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                     }
                 },
             );
+            });
         });
+    }
+    if rescan || !open {
+        egui_ctx.data_mut(|d| d.remove_temp::<(usize, usize, u64)>(a11y_stamp_id()));
     }
     if rescan {
         a11y_scan(host);
+        return;
     }
-    if let Some((si, (r, c))) = jump {
+    if let Some((row, (r, c))) = jump {
         let (target, cur_sheet) = {
             let ctx = host.ctx_mut();
-            (si.min(ctx.wb.sheets.len() - 1), *ctx.sheet_idx)
+            let it = &ctx.review.a11y_list[row];
+            // 工作表可能已移动或删除，以表名为准，不跳到别的表。
+            let same = |i: &usize| ctx.wb.sheets.get(*i).is_some_and(|s| s.name == it.sheet_name);
+            let found = Some(it.sheet)
+                .filter(same)
+                .or_else(|| ctx.wb.sheets.iter().position(|s| s.name == it.sheet_name));
+            let Some(target) = found else {
+                *ctx.status = tr(
+                    "该工作表已不存在，请重新检查",
+                    "That sheet no longer exists. Recheck to update the list",
+                )
+                .into();
+                ctx.review.a11y_open = open;
+                return;
+            };
+            (target, *ctx.sheet_idx)
         };
         if target != cur_sheet && !host.switch_sheet_view(target) {
             host.ctx_mut().review.a11y_open = open;
@@ -2759,6 +2766,7 @@ mod tests {
                     rev_msg: String::new(),
                     rev_filter_who: String::new(),
                     rev_filter_kw: String::new(),
+                    rev_filter: Default::default(),
                     audit_blame_popup: None,
                     audit_archive_msg: None,
                     zh_preview_dlg: false,
@@ -2795,9 +2803,11 @@ mod tests {
                     protect_dlg: None,
                     pw_prompt: None,
                     modify_password_prompt: None,
+                    file_sharing_dlg: None,
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,
+                    file_passwords: Default::default(),
                 },
                 ec: ErrorCheckOptions::default(),
                 prefs: ui_prefs::UiPrefs::default(),

@@ -390,6 +390,14 @@ fn open_capture_source(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, len))
 }
 
+/// 只有密码确实不对才让用户重输，其余失败照原样说明。
+fn open_error(e: &anyhow::Error) -> VaultError {
+    match crate::crypto::OpenDenied::of(e) {
+        Some(crate::crypto::OpenDenied::WrongPassword) => VaultError::WrongPassword,
+        _ => VaultError::Other(format!("{e:#}")),
+    }
+}
+
 #[derive(Debug)]
 pub enum VaultError {
     KeyUnreadable(String),
@@ -3502,13 +3510,7 @@ impl Vault {
             };
             match crate::xlsx::load_with_password(path, pw) {
                 Ok(wb) => wb,
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if msg.contains("打开密码不正确") || msg.contains("密码不正确") {
-                        return Err(VaultError::WrongPassword);
-                    }
-                    return Err(VaultError::Other(msg));
-                }
+                Err(e) => return Err(open_error(&e)),
             }
         } else {
             crate::xlsx::load(path)?
@@ -4423,13 +4425,7 @@ pub fn preview_ooxml_file(
         };
         let plain = match crate::crypto::decrypt(path, pw) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("打开密码不正确") || msg.contains("密码不正确") {
-                    return Err(VaultError::WrongPassword);
-                }
-                return Err(VaultError::Other(msg));
-            }
+            Err(e) => return Err(open_error(&e)),
         };
         if !plain.starts_with(b"PK") {
             return Ok(None);

@@ -1,0 +1,229 @@
+use super::*;
+use crate::{SheetApp, i18n, test_env::TestEnv, theme};
+use eframe::egui::{self, Pos2, Rect, Vec2};
+
+#[test]
+fn refused_actions_are_never_classified_as_plain_info() {
+    for text in [
+        "请先选中一个数据透视表",
+        "剪贴板是空的",
+        "工作表受保护：选中区域含锁定单元格，只能在未锁定区域编辑",
+        "工作表保护未允许设置所选行或列的格式",
+        "粘贴内容过大（单次最多支持 50 万个单元格）",
+        "选区内没有可见单元格（筛选隐藏行已保留）",
+        "目标条件格式已更改，请重新粘贴",
+        "协作主持人版本较旧，请升级后重试",
+        "正在后台构建公式依赖索引，请稍后再试",
+        "正在编辑单元格，已取消后台粘贴",
+        "拒绝：删除行",
+        "至少保留一张工作表",
+        "区域太小，无法筛选",
+        "工作表已受保护，该单元格已锁定，无法编辑",
+        "李四 正在编辑 C5，请稍后",
+        "先把光标放在表格里",
+    ] {
+        assert_eq!(classify(text), StatusLevel::Warn, "{text}");
+    }
+}
+
+#[test]
+fn successes_mentioning_errors_are_not_red() {
+    for text in [
+        "已清除 3 个错误值单元格",
+        "已重置本表忽略的错误",
+        "已隐藏「导入失败清单」；视图 → 取消隐藏 可以恢复",
+        "已设置 A1:A9 拒绝录入重复值",
+        "已取消保存",
+        "已删除 2 个空列（协作期间不支持结构撤销）",
+        "正在等待宿主确认插删操作",
+        "格式刷（连续）：点选或拖选目标区域，Esc 结束",
+        "重算结果已过期（期间有单元格值编辑），已丢弃",
+        "文档已切换，格式刷已取消",
+        "正在后台导出 SVG，请稍候…",
+        "在线 3 人",
+    ] {
+        assert_eq!(classify(text), StatusLevel::Info, "{text}");
+    }
+    assert_eq!(classify("导出失败：磁盘已满"), StatusLevel::Error);
+    assert_eq!(classify("无法读取原图片数据"), StatusLevel::Error);
+}
+
+struct Harness {
+    ctx: egui::Context,
+    app: Box<SheetApp>,
+    frame: eframe::Frame,
+}
+
+impl Harness {
+    fn new() -> Self {
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        theme::set_current_theme(theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        Self { ctx, app, frame: eframe::Frame::_new_kittest() }
+    }
+
+    fn run(&mut self, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        let Self { ctx, app, frame } = self;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app.as_mut(), ctx, frame),
+        )
+    }
+
+    /// 只看表格上方的弹出提示，不算状态栏里的同一条文字。
+    fn toast(out: &egui::FullOutput) -> Option<(String, Pos2)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|s| visit(&s.shape, &mut texts));
+        texts.into_iter().find(|(t, p)| t.contains("请先选中") && p.y < 725.0)
+    }
+}
+
+fn key_press() -> Vec<egui::Event> {
+    vec![egui::Event::Key {
+        key: egui::Key::F24,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]
+}
+
+#[test]
+fn refused_command_shows_toast_every_time_and_background_message_does_not() {
+    let _env = TestEnv::new("action-feedback-toast");
+    let mut h = Harness::new();
+    let _ = h.run(1.0, vec![]);
+
+    // 没有用户操作时，后台消息只进状态栏。
+    h.app.status = "请先选中一个数据透视表".into();
+    assert!(Harness::toast(&h.run(2.0, vec![])).is_none());
+    h.app.status = "就绪".into();
+    let _ = h.run(3.0, vec![]);
+
+    let ctx = h.ctx.clone();
+    let _ = h.run(10.0, key_press());
+    h.app.ribbon_action("RefreshPivot", &ctx);
+    assert_eq!(h.app.status, "请先选中一个数据透视表");
+    let _ = h.run(10.1, vec![]);
+    assert!(Harness::toast(&h.run(10.6, vec![])).is_some(), "没有执行的命令要在表格上方说明原因");
+    assert!(Harness::toast(&h.run(20.0, vec![])).is_none(), "提示到时自动消失");
+
+    // 同样的操作再来一次，文字没变也要重新提示。
+    let _ = h.run(30.0, key_press());
+    h.app.ribbon_action("RefreshPivot", &ctx);
+    let _ = h.run(30.1, vec![]);
+    assert!(Harness::toast(&h.run(30.6, vec![])).is_some(), "重复触发也要有反应");
+}
+
+/// 快捷键处理完会从事件列表移除，帧末仍要认得出这是用户操作。
+#[test]
+fn refused_shortcut_shows_toast_even_though_its_key_was_consumed() {
+    let _env = TestEnv::new("action-feedback-shortcut");
+    let mut h = Harness::new();
+    let si = h.app.sheet_idx;
+    h.app.wb.sheets[si].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(1.0), formula: None });
+    h.app.wb.sheets[si].protection = Some(Default::default());
+    for i in 0..4 {
+        let _ = h.run(1.0 + f64::from(i) * 0.1, vec![]);
+    }
+    let mut delete = key_press();
+    if let egui::Event::Key { key, .. } = &mut delete[0] {
+        *key = egui::Key::Delete;
+    }
+    let _ = h.run(20.0, delete);
+    assert!(h.app.status.contains("受保护"), "{}", h.app.status);
+    let _ = h.run(20.1, vec![]);
+    let out = h.run(20.6, vec![]);
+    let shown = out.shapes.iter().any(|s| {
+        matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "撤销保护…")
+    });
+    assert!(shown, "按 Delete 被拒绝时要弹出提示和下一步按钮");
+}
+
+#[test]
+fn next_step_only_offered_when_it_can_help() {
+    let mut sheet = sheetcore::Sheet::new("Sheet1");
+    let protected = "工作表受保护，无法更改数据验证";
+    assert_eq!(next_step(protected, &sheet), None);
+    sheet.protection = Some(Default::default());
+    assert_eq!(next_step(protected, &sheet), Some(UNPROTECT));
+    assert_eq!(next_step("工作簿结构受保护，无法新建工作表", &sheet), None);
+    let filtered = "目标区域包含筛选隐藏行，请先取消筛选后再执行分列";
+    assert_eq!(next_step(filtered, &sheet), None);
+    sheet.hidden_rows.insert(4);
+    assert_eq!(next_step(filtered, &sheet), Some(CLEAR_FILTER));
+}
+
+#[test]
+fn toast_next_step_button_opens_the_existing_command_without_touching_the_grid() {
+    let _env = TestEnv::new("action-feedback-next-step");
+    let mut h = Harness::new();
+    let _ = h.run(1.0, vec![]);
+    let si = h.app.sheet_idx;
+    h.app.wb.sheets[si].protection = Some(Default::default());
+    let sel = h.app.sel;
+    let _ = h.run(2.0, key_press());
+    h.app.status = "工作表受保护，无法更改数据验证".into();
+    let _ = h.run(2.1, vec![]);
+    let out = h.run(2.6, vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "撤销保护…" => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .last()
+        .expect("受保护提示要带下一步按钮");
+    let _ = h.run(2.7, vec![egui::Event::PointerMoved(pos)]);
+    for (time, pressed) in [(2.8, true), (2.9, false)] {
+        let _ = h.run(time, vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    assert_eq!(h.app.sel, sel, "点按钮不能改动背后的选区");
+    assert!(
+        h.app.dialogs.security.protect_dlg.as_ref().is_some_and(|d| d.unprotect),
+        "应打开撤销保护窗口"
+    );
+}
+
+#[test]
+fn refused_messages_are_english_in_english_ui() {
+    let _env = TestEnv::new("action-feedback-en");
+    i18n::set_current_lang(i18n::AppLang::EnUs);
+    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    for text in [
+        "请先选中一个数据透视表",
+        "剪贴板是空的",
+        "工作表「销售」受保护：目标区域含锁定单元格，不能清除内容",
+        "工作表已受保护，不允许插入行",
+        "工作簿结构受保护，无法新建工作表",
+        "选区内没有可见单元格（筛选隐藏行已保留）",
+        "已打开并自动同步外部链接：a.xlsx（共 12 个非空单元格）",
+        "已打开并重算完成（12 个非空单元格）",
+    ] {
+        assert!(!has_cjk(&i18n::tr_status(text)), "{text}");
+    }
+    i18n::set_current_lang(i18n::AppLang::ZhCn);
+}

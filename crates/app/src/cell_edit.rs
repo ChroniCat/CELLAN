@@ -139,6 +139,7 @@ impl SheetApp {
             return;
         }
         self.clear_formula_pick_state();
+        self.dismiss_last_paste();
         self.editor.edit_doc_uid = Some(self.doc_uid);
         self.editor.edit_sheet = Some(self.sheet_idx);
         self.editor.edit_sel = Some((r, c));
@@ -924,6 +925,60 @@ impl SheetApp {
                             before_cell: sheet.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
                             after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs,
                         });
+                    }
+                }
+            }
+            // Multi-level cascade parent-change hook (M6 atomic single-step batch via tx_exec):
+            // evaluate formula preview cleanly so typing e.g. `="北京市"` never falsely wipes valid
+            // children while genuinely stale downstream `cascade_clear` cells auto-clear in 1 step.
+            if !is_cse
+                && extra_sheets.is_empty()
+                && growth.is_none()
+                && !rich_edit
+                && !has_ext_formula
+                && let Some(probe_val) = sheetcore::cascade_dv::preview_cell_value_for_cascade(
+                    &self.wb,
+                    self.sheet_idx,
+                    r,
+                    c,
+                    &cell,
+                )
+                && !sheetcore::cascade_dv::find_stale_cascade_children(
+                    &self.wb,
+                    self.sheet_idx,
+                    &[(r, c, probe_val)],
+                )
+                .is_empty()
+            {
+                let style_id = style_update.as_ref().map(|(sid, _)| *sid);
+                match self.commit_single_cell_with_cascade_clear(
+                    r,
+                    c,
+                    cell,
+                    style_id,
+                    "编辑单元格",
+                ) {
+                    Ok((cleared, skipped_locked)) => {
+                        if skipped_locked > 0 {
+                            self.status = format!(
+                                "已更新上级（自动清空 {cleared} 个失效下级，另有 {skipped_locked} 个下级受保护或被他人锁定未清空）"
+                            );
+                        } else if cleared > 0 {
+                            self.status = format!("已更新上级并自动清空 {cleared} 个失效下级");
+                        }
+                        self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+                        self.tasks.last_edit = Some(std::time::Instant::now());
+                        self.editor.edit_picked_books.clear();
+                        self.release_lock();
+                        if let Some((dr, dc)) = advance {
+                            self.advance_active(dr, dc);
+                        }
+                        return true;
+                    }
+                    Err(()) => {
+                        self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
+                        return false;
                     }
                 }
             }
@@ -2660,6 +2715,9 @@ mod ctrl_enter_tests {
                 allow_blank: true,
                 show_dropdown: true,
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
                 error_style: DvStyle::Stop,
                 show_error: true,
                 error_title: String::new(),
@@ -2678,6 +2736,9 @@ mod ctrl_enter_tests {
                 allow_blank: true,
                 show_dropdown: false,
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
                 error_style: DvStyle::Stop,
                 show_error: true,
                 error_title: String::new(),

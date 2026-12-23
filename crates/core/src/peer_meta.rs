@@ -1069,6 +1069,9 @@ impl Workbook {
                 })
             }
             SheetMetaKind::ClearOpenPassword { .. } => {
+                if sheet == 0 {
+                    self.host_has_open_password = false;
+                }
                 if sheet != 0 || self.encryption.is_none() {
                     return None;
                 }
@@ -1363,6 +1366,9 @@ impl Workbook {
                 (true, false)
             }
             SheetMetaKind::ClearOpenPassword { .. } => {
+                if sheet == 0 {
+                    self.host_has_open_password = false;
+                }
                 if sheet != 0 || self.encryption.is_none() {
                     return (false, false);
                 }
@@ -2210,6 +2216,9 @@ mod tests {
         assert_eq!(guest.protection, host.protection);
         assert!(guest.file_sharing.as_ref().is_some_and(|f| f.same_policy(&fs)));
         assert!(guest.encryption.is_none());
+        assert!(guest.host_has_open_password, "受邀者要知道原文件有密码");
+        // 受邀者接手主持后，后来加入的人同样要知道。
+        assert_eq!(CellShiftOverlay::capture(&guest).has_open_password(), Some(true));
         assert!(guest.document_signature_source.is_none());
 
         // Clean disk-backed guest joining identical host stays 100% clean (zero spurious dirty).
@@ -2219,6 +2228,7 @@ mod tests {
         disk_guest.sheets[0].outline_pr_dirty = false;
         disk_guest.sheets[0].protected_ranges_dirty = false;
         assert!(decoded.apply_to(&mut disk_guest));
+        assert!(!disk_guest.host_has_open_password, "自己有密码的不用再提醒");
         assert!(!disk_guest.dirty);
         assert!(!disk_guest.protection_dirty);
         assert!(!disk_guest.sheets[0].outline_pr_dirty);
@@ -2232,6 +2242,7 @@ mod tests {
         let cleared_overlay = CellShiftOverlay::capture(&host);
         assert!(cleared_overlay.apply_to(&mut disk_guest));
         assert!(disk_guest.encryption.is_none());
+        assert!(cleared_overlay.apply_to(&mut guest) && !guest.host_has_open_password);
         assert!(disk_guest.protection.is_none());
         assert!(disk_guest.sheets[0].outline_summary_below);
         assert!(disk_guest.sheets[0].outline_pr_dirty);

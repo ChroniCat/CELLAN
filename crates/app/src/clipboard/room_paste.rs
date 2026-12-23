@@ -122,7 +122,7 @@ impl SheetApp {
         };
         if p.is_empty() {
             if !rich_edit {
-                self.editor.last_paste = badge;
+                self.install_last_paste(badge);
             }
             return true;
         }
@@ -303,13 +303,13 @@ impl SheetApp {
                 && !pending.preserve_clipboard && !p.rich_edit && p.reorder_rect().is_none()
                 && phase == CellShiftPhase::Forward
             {
-                self.editor.last_paste = pending.badge;
                 if p.cut
                     && pending.doc == self.doc_uid
                     && pending.clipboard_generation == self.clipboard.clip_generation
                 {
                     self.clear_internal_clip();
                 }
+                self.install_queued_last_paste(pending.badge);
             }
         }
     }

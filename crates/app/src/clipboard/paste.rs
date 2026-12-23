@@ -1677,6 +1677,8 @@ impl SheetApp {
                 cf: last_rules,
                 dv: last_dv,
                 target: crate::sheet_edit_target::SheetEditTarget::current(self, (r,c)),
+                generation: self.doc_gen,
+                selection: self.paste_selection_stamp(),
                 rect: (dst_rows.as_ref().map_or(r, |v| v[0]), c, target_last_row, c + w - 1),
                 cells: rows,
                 mode: if values_only { 1 } else { 0 },
@@ -1808,7 +1810,7 @@ impl SheetApp {
                 self.sync_rect_for_wrap((r, c, r2, c2), committed);
             }
         }
-        self.editor.last_paste = badge;
+        self.install_last_paste(badge);
         self.status = format!("已粘贴 {h} 行 × {w} 列");
     }
 

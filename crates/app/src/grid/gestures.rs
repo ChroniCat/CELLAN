@@ -727,6 +727,7 @@ impl SheetApp {
         grid_input_enabled: bool, header_ref_done: bool, secondary_in_head: bool,
         axes: (&std::sync::Arc<sheetcore::layout::Axis>, &std::sync::Arc<sheetcore::layout::Axis>),
         hidden_gaps: &headers::HiddenHeaderGaps,
+        paste_badge_rects: [Option<Rect>; 2],
     ) -> bool {
         let view = surface.view;
         let resp = surface.response;
@@ -1180,7 +1181,10 @@ impl SheetApp {
 
         // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加/反选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
         if grid_input_enabled && (resp.clicked() || resp.double_clicked()) && !header_ref_done && !editing_formula {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp
+                .interact_pointer_pos()
+                .filter(|p| !paste_badge_rects.iter().flatten().any(|r| r.contains(*p)))
+            {
                 let (ctrl, shift) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
                 if view.in_select_all_corner(pos) {
                     if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
@@ -1188,6 +1192,7 @@ impl SheetApp {
                     } else {
                         if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                             self.release_grid_widget_focus(ctx);
+                            self.dismiss_last_paste();
                         }
                         self.doc.view.extra_sel.clear();
                         self.doc.view.bump_extra_sel_rev();
@@ -1240,6 +1245,7 @@ impl SheetApp {
                             if self.select_axis_header(c, true, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
+                                    self.dismiss_last_paste();
                                 }
                                 if !header_painter_applied
                                     && !was_deselect
@@ -1290,6 +1296,7 @@ impl SheetApp {
                             if self.select_axis_header(r, false, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
+                                    self.dismiss_last_paste();
                                 }
                                 if !header_painter_applied
                                     && !was_deselect
@@ -1370,6 +1377,7 @@ impl SheetApp {
         hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
         fill_handle_clicked_pos: Option<egui::Pos2>,
         filter_headers: &FilterHeaders,
+        paste_badge_rects: [Option<Rect>; 2],
     ) {
         let painter = surface.painter;
         let view = surface.view;
@@ -1410,6 +1418,7 @@ impl SheetApp {
                 if let Some(p) = press_pos {
                     let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                        || paste_badge_rects.iter().flatten().any(|r| r.contains(p))
                         || ui_kit::pointer_over_floating_window(ctx, p)
                         || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         || self
@@ -1573,6 +1582,7 @@ impl SheetApp {
                         // 避免轻微手抖未触发 `clicked()` 或同帧侧栏槽位竞争导致透视表侧边栏不弹出。
                         if self.editor.wiz_pick.is_none() {
                             self.clear_canvas_focus();
+                            self.dismiss_last_paste();
                         }
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
@@ -1767,6 +1777,8 @@ impl SheetApp {
         };
         if grid_input_enabled
             && cell_click_pos.is_some()
+            && !cell_click_pos
+                .is_some_and(|p| paste_badge_rects.iter().flatten().any(|r| r.contains(p)))
             && !chart_hit
             && !pic_hit
             && !tb_hit
@@ -1888,6 +1900,9 @@ impl SheetApp {
                     } else if was_press_none
                         && !self.interaction.drag_cancelled_until_release
                     {
+                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                            self.dismiss_last_paste();
+                        }
                         // 单帧合成点击测试、边框/填充柄未拖动点按、或提交非公式编辑后的首次落点：
                         // 按下帧未执行选区变更时，在松开点击这里走同一套多选/反选与超链接逻辑。
                         if resp.clicked() && !shift && self.editor.wiz_pick.is_none() {

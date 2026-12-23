@@ -181,6 +181,7 @@ mod win_gdi {
     pub const DEFAULT_CHARSET: u32 = 1;
     pub const OUT_TT_PRECIS: u32 = 4;
     pub const CLIP_DEFAULT_PRECIS: u32 = 0;
+    pub const ANTIALIASED_QUALITY: u32 = 4;
     pub const CLEARTYPE_QUALITY: u32 = 5;
     pub const DEFAULT_PITCH: u32 = 0;
     pub const FF_SWISS: u32 = 2 << 4;
@@ -411,14 +412,19 @@ mod win_gdi {
     }
 
     #[inline]
-    pub fn blend_over_white(rgb: [u8; 3], alpha: f32) -> [u8; 3] {
+    pub fn blend_over_bg(rgb: [u8; 3], alpha: f32, bg: [u8; 3]) -> [u8; 3] {
         let a = alpha.clamp(0.0, 1.0);
         let inv = 1.0 - a;
         [
-            (rgb[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
-            (rgb[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
-            (rgb[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+            (rgb[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8,
+            (rgb[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8,
+            (rgb[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8,
         ]
+    }
+
+    #[inline]
+    pub fn blend_over_white(rgb: [u8; 3], alpha: f32) -> [u8; 3] {
+        blend_over_bg(rgb, alpha, [255, 255, 255])
     }
 
     pub fn mode_header(bytes: &[u8]) -> Result<DevModeW> {
@@ -577,7 +583,7 @@ mod win_gdi {
         }
     }
 
-    /// 核心统一矢量 GDI 渲染器：同时服务于物理打印机 DC 与 300 DPI 离屏 DIBSection PNG 导出
+    /// 核心统一矢量 GDI 渲染器：同时服务于物理打印机 DC 与离屏 DIBSection 高清 PNG/JPEG 导出
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn render_out_to_hdc(
         hdc: HDC,
@@ -591,10 +597,56 @@ mod win_gdi {
         fill_white_bg: bool,
         monochrome: bool,
     ) {
+        unsafe {
+            render_out_to_hdc_ex(
+                hdc,
+                pw_pt,
+                ph_pt,
+                dpi_x,
+                dpi_y,
+                off_x,
+                off_y,
+                out,
+                fill_white_bg.then_some([255, 255, 255]),
+                None,
+                CLEARTYPE_QUALITY,
+                monochrome,
+                true,
+                false,
+            );
+        }
+    }
+
+    /// 扩展矢量 GDI 渲染器：支持分带 Y 裁剪、自定义背景色（用于透明 PNG 双底色 alpha 恢复）、
+    /// 字体抗锯齿模式切换，以及独立水印层渲染。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_out_to_hdc_ex(
+        hdc: HDC,
+        pw_pt: f32,
+        ph_pt: f32,
+        dpi_x: f32,
+        dpi_y: f32,
+        off_x: i32,
+        off_y: i32,
+        out: &Out,
+        bg_fill: Option<[u8; 3]>,
+        band_h_px: Option<i32>,
+        font_quality: u32,
+        monochrome: bool,
+        draw_watermarks: bool,
+        only_watermarks: bool,
+    ) {
         let sx = dpi_x / 72.0;
         let sy = dpi_y / 72.0;
         let to_x = |x_pt: f32| -> i32 { (x_pt * sx).round() as i32 - off_x };
         let to_y = |y_pt: f32| -> i32 { ((ph_pt - y_pt) * sy).round() as i32 - off_y };
+        let band_visible = |y_top: i32, y_bot: i32, margin: i32| -> bool {
+            match band_h_px {
+                Some(bh) => y_bot >= -margin && y_top <= bh + margin,
+                None => true,
+            }
+        };
+        let bg_rgb = bg_fill.unwrap_or([255, 255, 255]);
         // Some drivers return COLOR from DocumentProperties even when monochrome
         // is requested. Keep text/lines vector and convert only their colours.
         let device_rgb = |rgb: [u8; 3]| -> [u8; 3] {
@@ -605,94 +657,88 @@ mod win_gdi {
         let colorref = |rgb| self::colorref(device_rgb(rgb));
 
         unsafe {
-            if fill_white_bg {
-                let bg = CreateSolidBrush(colorref([255, 255, 255]));
+            if let Some(bg_col) = bg_fill {
+                let bg = CreateSolidBrush(self::colorref(bg_col));
                 let r = RectI {
                     left: 0,
                     top: 0,
                     right: (pw_pt * sx).round() as i32,
-                    bottom: (ph_pt * sy).round() as i32,
+                    bottom: band_h_px.unwrap_or_else(|| (ph_pt * sy).round() as i32),
                 };
                 FillRect(hdc, &r, bg);
                 DeleteObject(bg);
             }
             SetBkMode(hdc, TRANSPARENT);
+            let face_w = to_wide("Microsoft YaHei UI");
 
-            // 1. 实心矩形（单元格背景、图表面板、条形/柱形、表头底色）
-            for &(x, y, w, h, rgb) in &out.rects {
-                let r = RectI {
-                    left: to_x(x),
-                    top: to_y(y + h),
-                    right: to_x(x + w),
-                    bottom: to_y(y),
-                };
-                if r.right > r.left && r.bottom > r.top {
-                    let br = CreateSolidBrush(colorref(rgb));
-                    FillRect(hdc, &r, br);
-                    DeleteObject(br);
-                }
-            }
-
-            // 2. 半透明矩形（数据条/面积叠加：与纸白预混合，兼容所有 PostScript/PCL 硬件打印机）
-            for &(x, y, w, h, rgb, alpha) in &out.alpha_rects {
-                let r = RectI {
-                    left: to_x(x),
-                    top: to_y(y + h),
-                    right: to_x(x + w),
-                    bottom: to_y(y),
-                };
-                if r.right > r.left && r.bottom > r.top {
-                    let br = CreateSolidBrush(colorref(blend_over_white(rgb, alpha)));
-                    FillRect(hdc, &r, br);
-                    DeleteObject(br);
-                }
-            }
-
-            // 3. 填充多边形（饼图扇区、雷达面积、条件格式矢量图标、批注角标）
-            let null_pen = GetStockObject(NULL_PEN);
-            for (pts, rgb) in &out.polys {
-                if pts.len() < 3 {
-                    continue;
-                }
-                let gpts: Vec<PointI> = pts
-                    .iter()
-                    .map(|&(px, py)| PointI {
-                        x: to_x(px),
-                        y: to_y(py),
-                    })
-                    .collect();
-                let br = CreateSolidBrush(colorref(*rgb));
-                let old_br = SelectObject(hdc, br);
-                let old_pen = SelectObject(hdc, null_pen);
-                Polygon(hdc, gpts.as_ptr(), gpts.len() as i32);
-                SelectObject(hdc, old_pen);
-                SelectObject(hdc, old_br);
-                DeleteObject(br);
-            }
-
-            // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
-            SetStretchBltMode(hdc, HALFTONE);
-            for (idx, (x, y, w, h, _name, bytes, _ext)) in out.images.iter().enumerate() {
-                let (crop, rot_deg) = out
-                    .image_transforms
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(([0.0; 4], 0.0));
-                if let Ok(mut img) = image::load_from_memory(bytes) {
-                    if crop.iter().any(|&v| v > 1e-4) {
-                        let (ow, oh) = (img.width(), img.height());
-                        if ow > 0 && oh > 0 {
-                            let u0 = crop[0].clamp(0.0, 0.9);
-                            let v0 = crop[1].clamp(0.0, 0.9);
-                            let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
-                            let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
-                            let x0 = ((u0 * ow as f32).round() as u32).min(ow.saturating_sub(1));
-                            let x1 = ((u1 * ow as f32).round() as u32).clamp(x0 + 1, ow);
-                            let y0 = ((v0 * oh as f32).round() as u32).min(oh.saturating_sub(1));
-                            let y1 = ((v1 * oh as f32).round() as u32).clamp(y0 + 1, oh);
-                            img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
-                        }
+            if !only_watermarks {
+                // 1. 实心矩形（单元格背景、图表面板、条形/柱形、表头底色）
+                for &(x, y, w, h, rgb) in &out.rects {
+                    let r = RectI {
+                        left: to_x(x),
+                        top: to_y(y + h),
+                        right: to_x(x + w),
+                        bottom: to_y(y),
+                    };
+                    if r.right > r.left && r.bottom > r.top && band_visible(r.top, r.bottom, 2) {
+                        let br = CreateSolidBrush(colorref(rgb));
+                        FillRect(hdc, &r, br);
+                        DeleteObject(br);
                     }
+                }
+
+                // 2. 半透明矩形（数据条/面积叠加：与当前通道底色预混合）
+                for &(x, y, w, h, rgb, alpha) in &out.alpha_rects {
+                    let r = RectI {
+                        left: to_x(x),
+                        top: to_y(y + h),
+                        right: to_x(x + w),
+                        bottom: to_y(y),
+                    };
+                    if r.right > r.left && r.bottom > r.top && band_visible(r.top, r.bottom, 2) {
+                        let br = CreateSolidBrush(colorref(blend_over_bg(rgb, alpha, bg_rgb)));
+                        FillRect(hdc, &r, br);
+                        DeleteObject(br);
+                    }
+                }
+
+                // 3. 填充多边形（饼图扇区、雷达面积、条件格式矢量图标、批注角标）
+                let null_pen = GetStockObject(NULL_PEN);
+                for (pts, rgb) in &out.polys {
+                    if pts.len() < 3 {
+                        continue;
+                    }
+                    let mut min_y = i32::MAX;
+                    let mut max_y = i32::MIN;
+                    let gpts: Vec<PointI> = pts
+                        .iter()
+                        .map(|&(px, py)| {
+                            let gy = to_y(py);
+                            min_y = min_y.min(gy);
+                            max_y = max_y.max(gy);
+                            PointI { x: to_x(px), y: gy }
+                        })
+                        .collect();
+                    if !band_visible(min_y, max_y, 4) {
+                        continue;
+                    }
+                    let br = CreateSolidBrush(colorref(*rgb));
+                    let old_br = SelectObject(hdc, br);
+                    let old_pen = SelectObject(hdc, null_pen);
+                    Polygon(hdc, gpts.as_ptr(), gpts.len() as i32);
+                    SelectObject(hdc, old_pen);
+                    SelectObject(hdc, old_br);
+                    DeleteObject(br);
+                }
+
+                // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
+                SetStretchBltMode(hdc, HALFTONE);
+                for (idx, (x, y, w, h, _name, bytes, _ext)) in out.images.iter().enumerate() {
+                    let (crop, rot_deg) = out
+                        .image_transforms
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(([0.0; 4], 0.0));
                     let rot = rot_deg.rem_euclid(360.0);
                     let mut rot_quarter = ((rot / 90.0).round() as i32).rem_euclid(4);
                     let near_ortho = (rot - (rot_quarter as f32 * 90.0)).abs() <= 0.5
@@ -700,45 +746,6 @@ mod win_gdi {
                     if (360.0 - rot).abs() <= 0.5 {
                         rot_quarter = 0;
                     }
-                    if near_ortho {
-                        img = match rot_quarter {
-                            1 => img.rotate90(),
-                            2 => img.rotate180(),
-                            3 => img.rotate270(),
-                            _ => img,
-                        };
-                    }
-                    let rgba = img.to_rgba8();
-                    let (iw, ih) = rgba.dimensions();
-                    if iw == 0 || ih == 0 {
-                        continue;
-                    }
-                    let mut bgra = Vec::with_capacity((iw * ih * 4) as usize);
-                    for p in rgba.pixels() {
-                        let a = p[3] as f32 / 255.0;
-                        let inv = 1.0 - a;
-                        let r = (p[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-                        let g = (p[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-                        let b = (p[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-                        let [r, g, b] = device_rgb([r, g, b]);
-                        bgra.extend_from_slice(&[b, g, r, 255]);
-                    }
-                    let bmi = BitmapInfo {
-                        bmi_header: BitmapInfoHeader {
-                            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                            bi_width: iw as i32,
-                            bi_height: -(ih as i32), // top-down DIB
-                            bi_planes: 1,
-                            bi_bit_count: 32,
-                            bi_compression: BI_RGB,
-                            bi_size_image: 0,
-                            bi_x_pels_per_meter: 0,
-                            bi_y_pels_per_meter: 0,
-                            bi_clr_used: 0,
-                            bi_clr_important: 0,
-                        },
-                        bmi_colors: [0],
-                    };
                     let (rx, ry, rw, rh) = if near_ortho && (rot_quarter == 1 || rot_quarter == 3) {
                         let cx = *x + *w * 0.5;
                         let cy = *y + *h * 0.5;
@@ -750,119 +757,202 @@ mod win_gdi {
                     let dy = to_y(ry + rh);
                     let dw = (to_x(rx + rw) - dx).max(1);
                     let dh = (to_y(ry) - dy).max(1);
-                    StretchDIBits(
-                        hdc,
-                        dx,
-                        dy,
-                        dw,
-                        dh,
+                    if !band_visible(dy, dy + dh, 4) {
+                        continue;
+                    }
+                    if let Ok(mut img) = image::load_from_memory(bytes) {
+                        if crop.iter().any(|&v| v > 1e-4) {
+                            let (ow, oh) = (img.width(), img.height());
+                            if ow > 0 && oh > 0 {
+                                let u0 = crop[0].clamp(0.0, 0.9);
+                                let v0 = crop[1].clamp(0.0, 0.9);
+                                let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
+                                let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
+                                let x0 = ((u0 * ow as f32).round() as u32).min(ow.saturating_sub(1));
+                                let x1 = ((u1 * ow as f32).round() as u32).clamp(x0 + 1, ow);
+                                let y0 = ((v0 * oh as f32).round() as u32).min(oh.saturating_sub(1));
+                                let y1 = ((v1 * oh as f32).round() as u32).clamp(y0 + 1, oh);
+                                img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+                            }
+                        }
+                        if near_ortho {
+                            img = match rot_quarter {
+                                1 => img.rotate90(),
+                                2 => img.rotate180(),
+                                3 => img.rotate270(),
+                                _ => img,
+                            };
+                        }
+                        let rgba = img.to_rgba8();
+                        let (iw, ih) = rgba.dimensions();
+                        if iw == 0 || ih == 0 {
+                            continue;
+                        }
+                        let mut bgra = Vec::with_capacity((iw * ih * 4) as usize);
+                        for p in rgba.pixels() {
+                            let a = p[3] as f32 / 255.0;
+                            let [r, g, b] = device_rgb(blend_over_bg([p[0], p[1], p[2]], a, bg_rgb));
+                            bgra.extend_from_slice(&[b, g, r, 255]);
+                        }
+                        let bmi = BitmapInfo {
+                            bmi_header: BitmapInfoHeader {
+                                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                                bi_width: iw as i32,
+                                bi_height: -(ih as i32), // top-down DIB
+                                bi_planes: 1,
+                                bi_bit_count: 32,
+                                bi_compression: BI_RGB,
+                                bi_size_image: 0,
+                                bi_x_pels_per_meter: 0,
+                                bi_y_pels_per_meter: 0,
+                                bi_clr_used: 0,
+                                bi_clr_important: 0,
+                            },
+                            bmi_colors: [0],
+                        };
+                        StretchDIBits(
+                            hdc,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            0,
+                            0,
+                            iw as i32,
+                            ih as i32,
+                            bgra.as_ptr() as *const c_void,
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+
+                // 5. 实线（网格线、实线边框、双线边框、图表坐标轴、删除线/下划线）
+                for &(x1, y1, x2, y2, lw, rgb) in &out.lines {
+                    let gy1 = to_y(y1);
+                    let gy2 = to_y(y2);
+                    let pad = (lw * sy).ceil() as i32 + 4;
+                    if !band_visible(gy1.min(gy2), gy1.max(gy2), pad) {
+                        continue;
+                    }
+                    let pen = make_pen((lw * sx).round() as i32, device_rgb(rgb), &[], sx);
+                    let old = SelectObject(hdc, pen);
+                    MoveToEx(hdc, to_x(x1), gy1, null_mut());
+                    LineTo(hdc, to_x(x2), gy2);
+                    SelectObject(hdc, old);
+                    DeleteObject(pen);
+                }
+
+                // 6. 虚线 / 点线 / 点划线边框与参考线
+                for sl in &out.styled_lines {
+                    let gy1 = to_y(sl.y1);
+                    let gy2 = to_y(sl.y2);
+                    let pad = (sl.width * sy).ceil() as i32 + 4;
+                    if !band_visible(gy1.min(gy2), gy1.max(gy2), pad) {
+                        continue;
+                    }
+                    let pen = make_pen((sl.width * sx).round() as i32, device_rgb(sl.color), &sl.dash, sx);
+                    let old = SelectObject(hdc, pen);
+                    MoveToEx(hdc, to_x(sl.x1), gy1, null_mut());
+                    LineTo(hdc, to_x(sl.x2), gy2);
+                    SelectObject(hdc, old);
+                    DeleteObject(pen);
+                }
+
+                // 7. 描边折线（折线图、散点连线、迷你图趋势线）
+                for sp in &out.stroke_polys {
+                    if sp.pts.len() < 2 {
+                        continue;
+                    }
+                    let mut min_y = i32::MAX;
+                    let mut max_y = i32::MIN;
+                    let gpts: Vec<PointI> = sp
+                        .pts
+                        .iter()
+                        .map(|&(px, py)| {
+                            let gy = to_y(py);
+                            min_y = min_y.min(gy);
+                            max_y = max_y.max(gy);
+                            PointI { x: to_x(px), y: gy }
+                        })
+                        .collect();
+                    let pad = (sp.width * sy).ceil() as i32 + 4;
+                    if !band_visible(min_y, max_y, pad) {
+                        continue;
+                    }
+                    let pen = make_pen((sp.width * sx).round() as i32, device_rgb(sp.color), &sp.dash, sx);
+                    let old = SelectObject(hdc, pen);
+                    Polyline(hdc, gpts.as_ptr(), gpts.len() as i32);
+                    SelectObject(hdc, old);
+                    DeleteObject(pen);
+                }
+
+                // 8. 硬件矢量文字（含精准裁剪、旋转角度、粗体/斜体/单双下划线/删除线）
+                SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
+                for t in &out.texts {
+                    if t.text.is_empty() {
+                        continue;
+                    }
+                    let gy = to_y(t.baseline);
+                    let approx_h = ((t.size * sy).ceil() as i32).max(16);
+                    if let Some([_, cy, _, ch]) = t.clip {
+                        let ctop = to_y(cy + ch);
+                        let cbot = to_y(cy);
+                        if !band_visible(ctop, cbot, 4) {
+                            continue;
+                        }
+                    } else if t.rotation.abs() <= 0.5 && !band_visible(gy - approx_h * 2, gy + approx_h, 8) {
+                        continue;
+                    }
+                    let saved = if t.clip.is_some() { SaveDC(hdc) } else { 0 };
+                    if let Some([cx, cy, cw, ch]) = t.clip {
+                        IntersectClipRect(hdc, to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy));
+                    }
+                    let h_px = -((t.size * sy).round() as i32).max(1);
+                    let esc = (t.rotation * 10.0).round() as i32;
+                    let font = CreateFontW(
+                        h_px,
+                        0,
+                        esc,
+                        esc,
+                        if t.bold { FW_BOLD } else { FW_NORMAL },
+                        u32::from(t.italic),
+                        // Underline, double underline, and strikethrough are already emitted as clipped
+                        // vector primitives in `out.lines` by `sheetcore::print::emit_text_with_decorations`.
                         0,
                         0,
-                        iw as i32,
-                        ih as i32,
-                        bgra.as_ptr() as *const c_void,
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
+                        DEFAULT_CHARSET,
+                        OUT_TT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        font_quality,
+                        DEFAULT_PITCH | FF_SWISS,
+                        face_w.as_ptr(),
                     );
-                }
-            }
-
-            // 5. 实线（网格线、实线边框、双线边框、图表坐标轴、删除线/下划线）
-            for &(x1, y1, x2, y2, lw, rgb) in &out.lines {
-                let pen = make_pen((lw * sx).round() as i32, device_rgb(rgb), &[], sx);
-                let old = SelectObject(hdc, pen);
-                MoveToEx(hdc, to_x(x1), to_y(y1), null_mut());
-                LineTo(hdc, to_x(x2), to_y(y2));
-                SelectObject(hdc, old);
-                DeleteObject(pen);
-            }
-
-            // 6. 虚线 / 点线 / 点划线边框与参考线
-            for sl in &out.styled_lines {
-                let pen = make_pen((sl.width * sx).round() as i32, device_rgb(sl.color), &sl.dash, sx);
-                let old = SelectObject(hdc, pen);
-                MoveToEx(hdc, to_x(sl.x1), to_y(sl.y1), null_mut());
-                LineTo(hdc, to_x(sl.x2), to_y(sl.y2));
-                SelectObject(hdc, old);
-                DeleteObject(pen);
-            }
-
-            // 7. 描边折线（折线图、散点连线、迷你图趋势线）
-            for sp in &out.stroke_polys {
-                if sp.pts.len() < 2 {
-                    continue;
-                }
-                let gpts: Vec<PointI> = sp
-                    .pts
-                    .iter()
-                    .map(|&(px, py)| PointI {
-                        x: to_x(px),
-                        y: to_y(py),
-                    })
-                    .collect();
-                let pen = make_pen((sp.width * sx).round() as i32, device_rgb(sp.color), &sp.dash, sx);
-                let old = SelectObject(hdc, pen);
-                Polyline(hdc, gpts.as_ptr(), gpts.len() as i32);
-                SelectObject(hdc, old);
-                DeleteObject(pen);
-            }
-
-            // 8. 硬件矢量文字（含精准裁剪、旋转角度、粗体/斜体/单双下划线/删除线）
-            let face_w = to_wide("Microsoft YaHei UI");
-            SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
-            for t in &out.texts {
-                if t.text.is_empty() {
-                    continue;
-                }
-                let saved = if t.clip.is_some() { SaveDC(hdc) } else { 0 };
-                if let Some([cx, cy, cw, ch]) = t.clip {
-                    IntersectClipRect(hdc, to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy));
-                }
-                let h_px = -((t.size * sy).round() as i32).max(1);
-                let esc = (t.rotation * 10.0).round() as i32;
-                let font = CreateFontW(
-                    h_px,
-                    0,
-                    esc,
-                    esc,
-                    if t.bold { FW_BOLD } else { FW_NORMAL },
-                    u32::from(t.italic),
-                    // Underline, double underline, and strikethrough are already emitted as clipped
-                    // vector primitives in `out.lines` by `sheetcore::print::emit_text_with_decorations`.
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_TT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH | FF_SWISS,
-                    face_w.as_ptr(),
-                );
-                let old_font = SelectObject(hdc, font);
-                SetTextColor(hdc, colorref(t.color));
-                let wide: Vec<u16> = t.text.encode_utf16().collect();
-                let gx = to_x(t.x);
-                let gy = to_y(t.baseline);
-                ExtTextOutW(
-                    hdc,
-                    gx,
-                    gy,
-                    0,
-                    null(),
-                    wide.as_ptr(),
-                    wide.len() as u32,
-                    null(),
-                );
-                SelectObject(hdc, old_font);
-                DeleteObject(font);
-                if saved > 0 {
-                    RestoreDC(hdc, saved);
+                    let old_font = SelectObject(hdc, font);
+                    SetTextColor(hdc, colorref(t.color));
+                    let wide: Vec<u16> = t.text.encode_utf16().collect();
+                    let gx = to_x(t.x);
+                    ExtTextOutW(
+                        hdc,
+                        gx,
+                        gy,
+                        0,
+                        null(),
+                        wide.as_ptr(),
+                        wide.len() as u32,
+                        null(),
+                    );
+                    SelectObject(hdc, old_font);
+                    DeleteObject(font);
+                    if saved > 0 {
+                        RestoreDC(hdc, saved);
+                    }
                 }
             }
 
             // 9. 原生矢量水印（`emit_watermarks` 已把 `(wm.x, wm.y)` 换算为旋转后左基线原点，用 TA_LEFT 对齐 PDF）
-            if !out.watermarks.is_empty() {
+            if (draw_watermarks || only_watermarks) && !out.watermarks.is_empty() {
                 SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
                 for wm in &out.watermarks {
                     let h_px = -((wm.size * sy).round() as i32).max(2);
@@ -879,12 +969,12 @@ mod win_gdi {
                         DEFAULT_CHARSET,
                         OUT_TT_PRECIS,
                         CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
+                        font_quality,
                         DEFAULT_PITCH | FF_SWISS,
                         face_w.as_ptr(),
                     );
                     let old_font = SelectObject(hdc, font);
-                    SetTextColor(hdc, colorref(blend_over_white(wm.color, wm.opacity)));
+                    SetTextColor(hdc, colorref(blend_over_bg(wm.color, wm.opacity, bg_rgb)));
                     let wide: Vec<u16> = wm.text.encode_utf16().collect();
                     ExtTextOutW(
                         hdc,
@@ -1159,14 +1249,101 @@ where
     }
 }
 
-/// 将单页矢量显示列表 `Out` 光栅化为指定 DPI（如 150 / 300 DPI）的高清 PNG 字节流
-pub fn render_out_to_png_bytes(width_pt: f32, height_pt: f32, dpi: u32, out: &Out) -> Result<Vec<u8>> {
-    let dpi = dpi.clamp(72, 600) as f32;
-    let px_w = ((width_pt * dpi / 72.0).round() as u32).clamp(16, 12_000);
-    let px_h = ((height_pt * dpi / 72.0).round() as u32).clamp(16, 12_000);
+/// 离屏分带光栅化单带高度（像素）：避免超长表格在 Windows GDI 分配超大单块 HBITMAP。
+pub const RASTER_BAND_HEIGHT_PX: u32 = 2048;
 
-    #[cfg(windows)]
-    let rgb_buf: Vec<u8> = {
+/// 光栅化中途被取消时的哨兵错误标识。
+pub const RASTER_CANCELLED_ERR: &str = "__CELLAN_IMG_EXPORT_CANCELLED__";
+
+/// 离屏光栅化输出格式
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterFormat {
+    Png { transparent_bg: bool },
+    Jpeg { quality: u8 },
+}
+
+/// 离屏光栅化参数
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RasterOptions {
+    pub dpi: f32,
+    pub format: RasterFormat,
+    pub monochrome: bool,
+}
+
+/// 计算指定 pt 尺寸与 DPI 对应的最终像素尺寸 `(width_px, height_px)`。
+pub fn raster_pixel_dims(width_pt: f32, height_pt: f32, dpi: f32) -> (u32, u32) {
+    let dpi = dpi.clamp(12.0, 600.0);
+    let px_w = ((f64::from(width_pt.max(1.0)) * f64::from(dpi) / 72.0).round() as u64)
+        .clamp(16, u64::from(u32::MAX)) as u32;
+    let px_h = ((f64::from(height_pt.max(1.0)) * f64::from(dpi) / 72.0).round() as u64)
+        .clamp(16, u64::from(u32::MAX)) as u32;
+    (px_w, px_h)
+}
+
+#[cfg(windows)]
+fn recover_dual_bg_rgba(b_px: &[u8], w_px: &[u8]) -> [u8; 4] {
+    let rb = b_px[2] as i32;
+    let gb = b_px[1] as i32;
+    let bb = b_px[0] as i32;
+    let rw = w_px[2] as i32;
+    let gw = w_px[1] as i32;
+    let bw = w_px[0] as i32;
+    let dr = (rw - rb).clamp(0, 255);
+    let dg = (gw - gb).clamp(0, 255);
+    let db = (bw - bb).clamp(0, 255);
+    let inv_a = (dr + dg + db + 1) / 3;
+    let alpha = (255 - inv_a).clamp(0, 255) as u32;
+    if alpha == 0 {
+        [0, 0, 0, 0]
+    } else if alpha >= 255 {
+        [rb as u8, gb as u8, bb as u8, 255]
+    } else {
+        let half = alpha / 2;
+        let r = ((rb as u32 * 255 + half) / alpha).min(255) as u8;
+        let g = ((gb as u32 * 255 + half) / alpha).min(255) as u8;
+        let b = ((bb as u32 * 255 + half) / alpha).min(255) as u8;
+        [r, g, b, alpha as u8]
+    }
+}
+
+#[cfg(windows)]
+fn src_over_rgba(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 || dst[3] == 0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let da = dst[3] as u32;
+    let inv_sa = 255 - sa;
+    let out_a = sa * 255 + da * inv_sa;
+    let out_a_u8 = ((out_a + 127) / 255).min(255) as u8;
+    if out_a == 0 {
+        dst.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    for ch in 0..3 {
+        let num = src[ch] as u32 * sa * 255 + dst[ch] as u32 * da * inv_sa;
+        dst[ch] = ((num + out_a / 2) / out_a).min(255) as u8;
+    }
+    dst[3] = out_a_u8;
+}
+
+#[cfg(windows)]
+struct DibBand {
+    hdc: win_gdi::HDC,
+    hbmp: win_gdi::HBITMAP,
+    old: win_gdi::HGDIOBJ,
+    bits: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(windows)]
+impl DibBand {
+    fn new(width: u32, height: u32) -> Result<Self> {
         use std::ffi::c_void;
         use std::ptr::null_mut;
         use win_gdi::*;
@@ -1179,8 +1356,8 @@ pub fn render_out_to_png_bytes(width_pt: f32, height_pt: f32, dpi: u32, out: &Ou
             let bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: px_w as i32,
-                    bi_height: -(px_h as i32), // top-down
+                    bi_width: width as i32,
+                    bi_height: -(height as i32), // top-down
                     bi_planes: 1,
                     bi_bit_count: 32,
                     bi_compression: BI_RGB,
@@ -1196,45 +1373,330 @@ pub fn render_out_to_png_bytes(width_pt: f32, height_pt: f32, dpi: u32, out: &Ou
             let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if hbmp.is_null() || bits.is_null() {
                 DeleteDC(hdc);
-                anyhow::bail!("无法分配离屏 DIB 位图（{px_w}×{px_h}）");
+                anyhow::bail!("无法分配离屏 DIB 位图（{width}×{height}）");
             }
             let old = SelectObject(hdc, hbmp);
-            render_out_to_hdc(hdc, width_pt, height_pt, dpi, dpi, 0, 0, out, true, false);
-            GdiFlush();
-
-            let total_px = (px_w as usize) * (px_h as usize);
-            let src = std::slice::from_raw_parts(bits as *const u8, total_px * 4);
-            let mut rgb = Vec::with_capacity(total_px * 3);
-            for chunk in src.chunks_exact(4) {
-                rgb.push(chunk[2]); // R
-                rgb.push(chunk[1]); // G
-                rgb.push(chunk[0]); // B
-            }
-
-            SelectObject(hdc, old);
-            DeleteObject(hbmp);
-            DeleteDC(hdc);
-            rgb
+            Ok(Self {
+                hdc,
+                hbmp,
+                old,
+                bits,
+                width,
+                height,
+            })
         }
-    };
+    }
+
+    #[inline]
+    fn bytes(&self, rows: u32) -> &[u8] {
+        let len = (self.width as usize)
+            .saturating_mul(rows.min(self.height) as usize)
+            .saturating_mul(4);
+        unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DibBand {
+    fn drop(&mut self) {
+        unsafe {
+            win_gdi::SelectObject(self.hdc, self.old);
+            win_gdi::DeleteObject(self.hbmp);
+            win_gdi::DeleteDC(self.hdc);
+        }
+    }
+}
+
+/// 分带光栅化为原始像素缓冲（`transparent_bg` 为 `true` 输出 RGBA8，否则输出 RGB8 或按 `want_rgba` 补齐 alpha=255）。
+#[allow(clippy::too_many_arguments)]
+fn rasterize_out_banded_raw(
+    width_pt: f32,
+    height_pt: f32,
+    dpi: f32,
+    transparent_bg: bool,
+    want_rgba: bool,
+    monochrome: bool,
+    out: &Out,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_band: impl FnMut(usize, usize),
+) -> Result<(u32, u32, Vec<u8>)> {
+    use std::sync::atomic::Ordering;
+
+    let dpi = dpi.clamp(12.0, 600.0);
+    let (px_w, px_h) = raster_pixel_dims(width_pt, height_pt, dpi);
+    let bpp: usize = if transparent_bg || want_rgba { 4 } else { 3 };
+    let total_bytes = (px_w as usize)
+        .checked_mul(px_h as usize)
+        .and_then(|n| n.checked_mul(bpp))
+        .context("目标图像像素缓冲溢出")?;
+
+    let band_max_h = px_h.min(RASTER_BAND_HEIGHT_PX).max(1);
+    let total_bands = (px_h as usize).div_ceil(band_max_h as usize).max(1);
+
+    #[cfg(windows)]
+    {
+        let mut out_buf = Vec::new();
+        out_buf
+            .try_reserve_exact(total_bytes)
+            .with_context(|| format!("图像缓冲内存分配失败（{px_w}×{px_h}）"))?;
+
+        let white_band = DibBand::new(px_w, band_max_h)?;
+        let black_band = if transparent_bg {
+            Some(DibBand::new(px_w, band_max_h)?)
+        } else {
+            None
+        };
+
+        for band_idx in 0..total_bands {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                anyhow::bail!(RASTER_CANCELLED_ERR);
+            }
+            let y0 = (band_idx as u32) * band_max_h;
+            let cur_h = (px_h - y0).min(band_max_h);
+            let cur_h_i32 = cur_h as i32;
+            let off_y = y0 as i32;
+
+            if transparent_bg {
+                let black = black_band.as_ref().expect("black band allocated");
+                unsafe {
+                    win_gdi::render_out_to_hdc_ex(
+                        black.hdc,
+                        width_pt,
+                        height_pt,
+                        dpi,
+                        dpi,
+                        0,
+                        off_y,
+                        out,
+                        Some([0, 0, 0]),
+                        Some(cur_h_i32),
+                        win_gdi::ANTIALIASED_QUALITY,
+                        monochrome,
+                        false,
+                        false,
+                    );
+                    win_gdi::render_out_to_hdc_ex(
+                        white_band.hdc,
+                        width_pt,
+                        height_pt,
+                        dpi,
+                        dpi,
+                        0,
+                        off_y,
+                        out,
+                        Some([255, 255, 255]),
+                        Some(cur_h_i32),
+                        win_gdi::ANTIALIASED_QUALITY,
+                        monochrome,
+                        false,
+                        false,
+                    );
+                    win_gdi::GdiFlush();
+                }
+
+                let band_start = out_buf.len();
+                for (b_px, w_px) in black
+                    .bytes(cur_h)
+                    .chunks_exact(4)
+                    .zip(white_band.bytes(cur_h).chunks_exact(4))
+                {
+                    out_buf.extend_from_slice(&recover_dual_bg_rgba(b_px, w_px));
+                }
+
+                // 透明背景叠加水印时走独立双底色通道 + Porter-Duff SRC_OVER 合成，
+                // 既保留空白区真实半透明水印，又避免覆盖不透明填充单元格产生白晕。
+                if !out.watermarks.is_empty() {
+                    unsafe {
+                        win_gdi::render_out_to_hdc_ex(
+                            black.hdc,
+                            width_pt,
+                            height_pt,
+                            dpi,
+                            dpi,
+                            0,
+                            off_y,
+                            out,
+                            Some([0, 0, 0]),
+                            Some(cur_h_i32),
+                            win_gdi::ANTIALIASED_QUALITY,
+                            monochrome,
+                            true,
+                            true,
+                        );
+                        win_gdi::render_out_to_hdc_ex(
+                            white_band.hdc,
+                            width_pt,
+                            height_pt,
+                            dpi,
+                            dpi,
+                            0,
+                            off_y,
+                            out,
+                            Some([255, 255, 255]),
+                            Some(cur_h_i32),
+                            win_gdi::ANTIALIASED_QUALITY,
+                            monochrome,
+                            true,
+                            true,
+                        );
+                        win_gdi::GdiFlush();
+                    }
+                    let dst_slice = &mut out_buf[band_start..];
+                    for ((dst, b_px), w_px) in dst_slice
+                        .chunks_exact_mut(4)
+                        .zip(black.bytes(cur_h).chunks_exact(4))
+                        .zip(white_band.bytes(cur_h).chunks_exact(4))
+                    {
+                        let wm_px = recover_dual_bg_rgba(b_px, w_px);
+                        src_over_rgba(dst, wm_px);
+                    }
+                }
+            } else {
+                unsafe {
+                    win_gdi::render_out_to_hdc_ex(
+                        white_band.hdc,
+                        width_pt,
+                        height_pt,
+                        dpi,
+                        dpi,
+                        0,
+                        off_y,
+                        out,
+                        Some([255, 255, 255]),
+                        Some(cur_h_i32),
+                        win_gdi::CLEARTYPE_QUALITY,
+                        monochrome,
+                        true,
+                        false,
+                    );
+                    win_gdi::GdiFlush();
+                }
+                if want_rgba {
+                    for chunk in white_band.bytes(cur_h).chunks_exact(4) {
+                        out_buf.extend_from_slice(&[chunk[2], chunk[1], chunk[0], 255]);
+                    }
+                } else {
+                    for chunk in white_band.bytes(cur_h).chunks_exact(4) {
+                        out_buf.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+                    }
+                }
+            }
+            on_band(band_idx + 1, total_bands);
+        }
+        Ok((px_w, px_h, out_buf))
+    }
 
     #[cfg(not(windows))]
-    let rgb_buf: Vec<u8> = {
-        let _ = out;
-        vec![255u8; (px_w as usize) * (px_h as usize) * 3]
-    };
+    {
+        let _ = (out, monochrome);
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!(RASTER_CANCELLED_ERR);
+        }
+        let fill = if transparent_bg { 0u8 } else { 255u8 };
+        let out_buf = vec![fill; total_bytes];
+        on_band(total_bands, total_bands);
+        Ok((px_w, px_h, out_buf))
+    }
+}
 
-    let mut png_bytes = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-    image::ImageEncoder::write_image(
-        encoder,
-        &rgb_buf,
-        px_w,
-        px_h,
-        image::ExtendedColorType::Rgb8,
+/// 分带光栅化为 RGBA8 像素缓冲（供剪贴板复制高清选区图使用）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_out_to_rgba_banded(
+    width_pt: f32,
+    height_pt: f32,
+    dpi: f32,
+    transparent_bg: bool,
+    monochrome: bool,
+    out: &Out,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_band: impl FnMut(usize, usize),
+) -> Result<(u32, u32, Vec<u8>)> {
+    rasterize_out_banded_raw(
+        width_pt,
+        height_pt,
+        dpi,
+        transparent_bg,
+        true,
+        monochrome,
+        out,
+        cancel,
+        on_band,
     )
-    .context("编码 PNG 失败")?;
-    Ok(png_bytes)
+}
+
+/// 分带光栅化并编码为 PNG（支持透明/白底）或 JPEG（白底可调质量）字节流。
+pub fn render_out_to_image_bytes_banded(
+    width_pt: f32,
+    height_pt: f32,
+    opts: RasterOptions,
+    out: &Out,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_band: impl FnMut(usize, usize),
+) -> Result<(u32, u32, Vec<u8>)> {
+    use std::sync::atomic::Ordering;
+
+    let transparent_bg = matches!(opts.format, RasterFormat::Png { transparent_bg: true });
+    let (px_w, px_h, raw) = rasterize_out_banded_raw(
+        width_pt,
+        height_pt,
+        opts.dpi,
+        transparent_bg,
+        false,
+        opts.monochrome,
+        out,
+        cancel,
+        on_band,
+    )?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!(RASTER_CANCELLED_ERR);
+    }
+
+    let mut encoded = Vec::new();
+    match opts.format {
+        RasterFormat::Png { transparent_bg } => {
+            let encoder = image::codecs::png::PngEncoder::new(&mut encoded);
+            let color = if transparent_bg {
+                image::ExtendedColorType::Rgba8
+            } else {
+                image::ExtendedColorType::Rgb8
+            };
+            image::ImageEncoder::write_image(encoder, &raw, px_w, px_h, color)
+                .context("编码 PNG 失败")?;
+        }
+        RasterFormat::Jpeg { quality } => {
+            let encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality.clamp(50, 100));
+            image::ImageEncoder::write_image(
+                encoder,
+                &raw,
+                px_w,
+                px_h,
+                image::ExtendedColorType::Rgb8,
+            )
+            .context("编码 JPEG 失败")?;
+        }
+    }
+    Ok((px_w, px_h, encoded))
+}
+
+/// 将单页矢量显示列表 `Out` 光栅化为指定 DPI（如 150 / 300 DPI）的高清 PNG 字节流
+pub fn render_out_to_png_bytes(width_pt: f32, height_pt: f32, dpi: u32, out: &Out) -> Result<Vec<u8>> {
+    let dpi = dpi.clamp(72, 600) as f32;
+    let (_, _, bytes) = render_out_to_image_bytes_banded(
+        width_pt,
+        height_pt,
+        RasterOptions {
+            dpi,
+            format: RasterFormat::Png {
+                transparent_bg: false,
+            },
+            monochrome: false,
+        },
+        out,
+        None,
+        |_, _| {},
+    )?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

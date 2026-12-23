@@ -711,11 +711,17 @@ fn build_fresh_package_xmls(
     } else {
         String::new()
     };
+    let active_tab = wb.effective_active_sheet();
+    let active_tab_attr = if active_tab > 0 {
+        format!(" activeTab=\"{active_tab}\"")
+    } else {
+        String::new()
+    };
     let mut wb_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
 {sharing_xml}<workbookPr{date_attr}/>{wb_prot_xml}\
-<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"24000\" windowHeight=\"12000\"/></bookViews>\
+<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"24000\" windowHeight=\"12000\"{active_tab_attr}/></bookViews>\
 <sheets>"
     );
     let any_visible_sheet = wb.sheets.iter().any(|s| !s.is_hidden());
@@ -936,10 +942,11 @@ pub(super) fn write_fresh_skeleton(path: &Path, wb: &Workbook) -> Result<()> {
     out.write_all(wb_rels.as_bytes())?;
     out.start_file(STYLES_PART, opts)?;
     out.write_all(minimal_styles_xml().as_bytes())?;
+    let active_tab = wb.effective_active_sheet();
     for (idx, sheet) in sheets.iter().enumerate() {
         let part = format!("xl/worksheets/sheet{}.xml", idx + 1);
         out.start_file(part, opts)?;
-        out.write_all(minimal_sheet_shell_xml(sheet, idx == 0).as_bytes())?;
+        out.write_all(minimal_sheet_shell_xml(sheet, idx == active_tab).as_bytes())?;
     }
     out.finish()?.flush()?;
     Ok(())
@@ -3332,21 +3339,21 @@ impl<'a> FreshSst<'a> {
     }
 }
 
-fn extract_dxfs_slice(xml: &str) -> Option<&str> {
+fn extract_top_level_style_section<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut depth = 0usize;
-    let mut dxfs_start = None;
+    let mut sec_start = None;
     loop {
         let start = reader.buffer_position() as usize;
         match reader.read_event().ok()? {
             quick_xml::events::Event::Start(e) => {
-                if depth == 1 && e.local_name().as_ref() == "dxfs" {
-                    dxfs_start = Some(start);
+                if depth == 1 && e.local_name().as_ref() == tag_name {
+                    sec_start = Some(start);
                 }
                 depth += 1;
             }
             quick_xml::events::Event::Empty(e) => {
-                if depth == 1 && e.local_name().as_ref() == "dxfs" {
+                if depth == 1 && e.local_name().as_ref() == tag_name {
                     let end = reader.buffer_position() as usize;
                     return Some(&xml[start..end]);
                 }
@@ -3354,10 +3361,10 @@ fn extract_dxfs_slice(xml: &str) -> Option<&str> {
             quick_xml::events::Event::End(_) => {
                 depth = depth.checked_sub(1)?;
                 if depth == 1
-                    && let Some(ds) = dxfs_start.take()
+                    && let Some(ss) = sec_start.take()
                 {
                     let end = reader.buffer_position() as usize;
-                    return Some(&xml[ds..end]);
+                    return Some(&xml[ss..end]);
                 }
             }
             quick_xml::events::Event::Eof => break,
@@ -3365,6 +3372,10 @@ fn extract_dxfs_slice(xml: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn extract_dxfs_slice(xml: &str) -> Option<&str> {
+    extract_top_level_style_section(xml, "dxfs")
 }
 
 fn push_color_tag(
@@ -3761,6 +3772,18 @@ impl FreshStyles {
             .as_deref()
             .and_then(extract_dxfs_slice)
             .unwrap_or("<dxfs count=\"0\"/>");
+        let table_styles_xml = existing_styles
+            .as_deref()
+            .and_then(|s| extract_top_level_style_section(s, "tableStyles"))
+            .unwrap_or("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/>");
+        let colors_xml = existing_styles
+            .as_deref()
+            .and_then(|s| extract_top_level_style_section(s, "colors"))
+            .unwrap_or("");
+        let ext_lst_xml = existing_styles
+            .as_deref()
+            .and_then(|s| extract_top_level_style_section(s, "extLst"))
+            .unwrap_or("");
 
         let active_count = used.iter().filter(|&&u| u).count();
         let mut num_fmts_xml = String::new();
@@ -3887,7 +3910,10 @@ impl FreshStyles {
         xml.push_str("</cellXfs>");
         xml.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
         xml.push_str(dxfs_xml);
-        xml.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>");
+        xml.push_str(table_styles_xml);
+        xml.push_str(colors_xml);
+        xml.push_str(ext_lst_xml);
+        xml.push_str("</styleSheet>");
 
         let bytes = xml.into_bytes();
         let mut crc = flate2::Crc::new();
@@ -6508,9 +6534,10 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     // while multiple smaller sheets run in parallel across sheets!
     let formula_names = crate::collect_formula_names(wb);
     let formula_names_ref = &formula_names;
+    let active_tab = wb.effective_active_sheet();
     let mut shells: Vec<String> = Vec::with_capacity(ordered_sheets.len());
     for (idx, &(_, sheet)) in ordered_sheets.iter().enumerate() {
-        shells.push(direct_sheet_shell_xml(sheet, idx == 0, formula_names_ref)?);
+        shells.push(direct_sheet_shell_xml(sheet, idx == active_tab, formula_names_ref)?);
     }
 
     let mut parallel_precomp: HashMap<String, PrecompressedEntry> = HashMap::new();
@@ -7769,13 +7796,19 @@ fn write_rebuilt_sheet(
     formula_names: &crate::FormulaNames,
     precomputed_cf_xml: Option<&str>,
     base_style_map: Option<&super::delta::StyleMap>,
+    base_style_sig: Option<(u32, u64)>,
+    compacted_sid_to_xf: Option<&[Option<u16>]>,
     style_state: &std::sync::Mutex<(Option<StyleAppender>, Option<String>)>,
 ) -> Result<RebuiltSheetMeta> {
+    let compacting_styles = compacted_sid_to_xf.is_some();
     let src = sheet
         .source_cells
         .as_ref()
         .filter(|_| sheet.source_part.as_deref() == Some(part));
-    let need_cell_xf = src.is_some_and(|s| {
+    let style_src = src.filter(|s| {
+        !compacting_styles && base_style_map.is_some() && s.style_part_sig() == base_style_sig
+    });
+    let need_cell_xf = style_src.is_some_and(|s| {
         (!sheet.styles.is_empty()
             || sheet.styles_dirty
             || !sheet.style_edits.is_empty()
@@ -7787,7 +7820,10 @@ fn write_rebuilt_sheet(
     let is_new_sheet = sheet.source_part.is_none();
 
     let mut resolve_new_xf = |sid: u16| -> Result<u16> {
-        if let Some(xf) = src.and_then(|s| s.existing_xf(sid, &wb.styles)) {
+        if let Some(table) = compacted_sid_to_xf {
+            return Ok(table.get(usize::from(sid)).copied().flatten().unwrap_or(0));
+        }
+        if let Some(xf) = style_src.and_then(|s| s.existing_xf(sid, &wb.styles)) {
             return Ok(xf);
         }
         let mut guard = style_state.lock().unwrap();
@@ -7820,7 +7856,9 @@ fn write_rebuilt_sheet(
     let orig_col_xf = collect_orig_col_xfs(&header, &scanned.root_qname, &sheet.col_styles);
     let mut col_xf_map: HashMap<u32, u16> = HashMap::with_capacity(sheet.col_styles.len());
     let mut col_updates: BTreeMap<u32, Option<u16>> = BTreeMap::new();
-    let update_cols = sheet.col_styles_dirty || (is_new_sheet && !sheet.col_styles.is_empty());
+    let update_cols = sheet.col_styles_dirty
+        || (is_new_sheet && !sheet.col_styles.is_empty())
+        || (style_src.is_none() && (!sheet.col_styles.is_empty() || !orig_col_xf.is_empty()));
     if update_cols && let Some(s) = src {
         for &c in s.col_styles.keys() {
             if !sheet.col_styles.contains_key(&c) {
@@ -7829,10 +7867,10 @@ fn write_rebuilt_sheet(
         }
     }
     for (&c, &sid) in &sheet.col_styles {
-        let unchanged = !sheet.col_styles_dirty
-            || src.is_some_and(|s| {
-                s.col_styles.get(&c) == Some(&sid) && s.style_unchanged(sid, &wb.styles)
-            });
+        let unchanged = style_src.is_some_and(|s| {
+            !sheet.col_styles_dirty
+                || (s.col_styles.get(&c) == Some(&sid) && s.style_unchanged(sid, &wb.styles))
+        });
         let xf = if unchanged && let Some(&raw) = orig_col_xf.get(&c) {
             raw
         } else {
@@ -7914,10 +7952,10 @@ fn write_rebuilt_sheet(
     // Resolve row_styles XFs up front.
     let mut row_xf_map: BTreeMap<u32, u16> = BTreeMap::new();
     for (&r, &sid) in &sheet.row_styles {
-        let unchanged = !sheet.row_styles_dirty
-            || src.is_some_and(|s| {
-                s.row_styles.get(&r) == Some(&sid) && s.style_unchanged(sid, &wb.styles)
-            });
+        let unchanged = style_src.is_some_and(|s| {
+            !sheet.row_styles_dirty
+                || (s.row_styles.get(&r) == Some(&sid) && s.style_unchanged(sid, &wb.styles))
+        });
         let xf = if unchanged && let Some(&raw) = scanned.orig_row_xf.get(&r) {
             raw
         } else {
@@ -7971,7 +8009,7 @@ fn write_rebuilt_sheet(
         // Determine row opening tag (preserving original ht/hidden/outline/vendor attrs).
         let mut open_tag = if let Some(tag) = orig_tag {
             if let Some(xf) = row_xf {
-                if scanned.orig_row_xf.get(&r) == Some(&xf) && !sheet.row_styles_dirty {
+                if !compacting_styles && scanned.orig_row_xf.get(&r) == Some(&xf) && !sheet.row_styles_dirty {
                     Some(tag)
                 } else {
                     Some(crate::patch::layout_xml::styled_row(&tag, Some(xf))?)
@@ -7983,6 +8021,8 @@ fn write_rebuilt_sheet(
                 } else {
                     None
                 }
+            } else if wb.save_compaction.sheets && !has_cells && !row_tag_has_non_r_attrs(&tag) {
+                None
             } else {
                 Some(tag)
             }
@@ -8047,7 +8087,7 @@ fn write_rebuilt_sheet(
              -> Result<Option<u16>> {
                 if let Some(sid) = explicit {
                     let unchanged = !sheet.style_edits.contains(&key)
-                        && src.is_some_and(|s| {
+                        && style_src.is_some_and(|s| {
                             s.base_styles().get(&key).copied() == Some(sid)
                                 && s.style_unchanged(sid, &wb.styles)
                         });
@@ -8097,7 +8137,7 @@ fn write_rebuilt_sheet(
             } else if let Some(sid) = explicit {
                 let keep_raw_blank = !sheet.style_edits.contains(&key)
                     && scanned.orig_cell_xf.get(&key).is_some_and(|&x| x != 0)
-                    && src.is_some_and(|s| {
+                    && style_src.is_some_and(|s| {
                         s.base_styles().get(&key).copied() == Some(sid)
                             && s.style_unchanged(sid, &wb.styles)
                     });
@@ -8169,8 +8209,11 @@ pub(super) fn rebuild_from_base(
         Rebuild,
     }
 
+    let compact_styles = wb.save_compaction.styles;
+    let compact_sheets = wb.save_compaction.sheets;
     let mut buckets: HashMap<String, SheetBucket> = HashMap::with_capacity(wb.sheets.len());
     let mut rebuild_ordered: Vec<(String, &Sheet)> = Vec::new();
+    let mut all_ordered: Vec<(String, &Sheet)> = Vec::with_capacity(wb.sheets.len());
     let mut any_cell_or_struct_change = wb.names_dirty;
 
     for sheet in &wb.sheets {
@@ -8178,11 +8221,14 @@ pub(super) fn rebuild_from_base(
             .get(&sheet.name)
             .with_context(|| format!("基准包缺少工作表部件: {}", sheet.name))?
             .clone();
+        all_ordered.push((part.clone(), sheet));
         if sheet.source_part.is_none() || sheet.cell_data_needs_save() {
             any_cell_or_struct_change = true;
         }
         let same_part = sheet.source_part.as_deref() == Some(part.as_str());
-        let grid_style_meta_clean = !sheet.styles_dirty
+        let grid_style_meta_clean = !compact_styles
+            && !(compact_sheets && sheet.layout_dirty)
+            && !sheet.styles_dirty
             && !sheet.row_styles_dirty
             && !sheet.col_styles_dirty
             && sheet.style_edits.is_empty()
@@ -8279,20 +8325,33 @@ pub(super) fn rebuild_from_base(
     )?;
 
     // Lazily read xl/styles.xml only if a rebuilt sheet needs to intern a new style.
+    // When `save_compaction.styles` is active, build a freshly compacted `xl/styles.xml`
+    // covering ONLY live used styles across all sheets (preserving dxfs/tableStyles/colors/extLst).
+    let compacted_fresh_styles: Option<FreshStyles> = if compact_styles {
+        let all_refs: Vec<(&str, &Sheet)> =
+            all_ordered.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        Some(FreshStyles::build(Some(&mut zip), wb, &all_refs)?)
+    } else {
+        None
+    };
     let styles_existed = zip.index_for_name(STYLES_PART).is_some();
     let base_style_sig = zip
         .index_for_name(STYLES_PART)
         .and_then(|i| zip.by_index_raw(i).ok())
         .map(|raw| (raw.crc32(), raw.size()));
-    let base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = base_style_sig.and_then(|sig| {
-        wb.sheets.iter().find_map(|s| {
-            let sc = s.source_cells.as_ref()?;
-            (sc.style_part_sig() == Some(sig))
-                .then(|| sc.style_map_arc())
-                .flatten()
+    let base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = if compact_styles {
+        None
+    } else {
+        base_style_sig.and_then(|sig| {
+            wb.sheets.iter().find_map(|s| {
+                let sc = s.source_cells.as_ref()?;
+                (sc.style_part_sig() == Some(sig))
+                    .then(|| sc.style_map_arc())
+                    .flatten()
+            })
         })
-    });
-    let mut base_styles_xml = if styles_existed && !rebuild_ordered.is_empty() {
+    };
+    let mut base_styles_xml = if styles_existed && !rebuild_ordered.is_empty() && !compact_styles {
         Some(super::read_zip_text(&mut zip, STYLES_PART)?)
     } else {
         None
@@ -8368,7 +8427,13 @@ pub(super) fn rebuild_from_base(
     let mut fallback_ncx_inputs: Vec<(u64, Vec<(CellRef, u16, u16)>)> = Vec::new();
     let mut fallback_jobs: Vec<(String, &Sheet)> = Vec::new();
     for (part, sheet) in rebuild_ordered {
-        if let Some(out) = try_parallel_rebuild_from_clean_shell(
+        if !compact_styles
+            && !compact_sheets
+            && sheet
+                .source_cells
+                .as_ref()
+                .is_some_and(|sc| sc.style_part_sig() == base_style_sig)
+            && let Some(out) = try_parallel_rebuild_from_clean_shell(
             &part,
             wb,
             sheet,
@@ -8439,6 +8504,9 @@ pub(super) fn rebuild_from_base(
     let style_state = std::sync::Mutex::new((style_appender, base_styles_xml));
     let precomputed_cf_ref = &precomputed_cf_xml;
     let base_style_map_ref = base_style_map.as_deref();
+    let compacted_sid_to_xf = compacted_fresh_styles
+        .as_ref()
+        .map(|fs| fs.sid_to_xf.as_slice());
     let build_one_fallback = |part: &str,
                               sheet: &Sheet,
                               base_xml: &str|
@@ -8477,6 +8545,8 @@ pub(super) fn rebuild_from_base(
                             &formula_names,
                             cf_for_sheet,
                             base_style_map_ref,
+                            base_style_sig,
+                            compacted_sid_to_xf,
                             &style_state,
                         )?;
                         Ok(true)
@@ -8511,6 +8581,8 @@ pub(super) fn rebuild_from_base(
                     &formula_names,
                     cf_for_sheet,
                     base_style_map_ref,
+                    base_style_sig,
+                    compacted_sid_to_xf,
                     &style_state,
                 )?;
                 let s = vw.finish(Some("worksheet"))?;
@@ -8620,7 +8692,11 @@ pub(super) fn rebuild_from_base(
     let updated_styles_pair = style_appender.and_then(StyleAppender::finish_with_additions);
     let mut saved_styles: Option<super::delta::SavedStyles> = None;
     let mut final_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = None;
-    let updated_styles = if let Some((bytes, added_sids)) = updated_styles_pair {
+    let updated_styles = if let Some(fs) = compacted_fresh_styles {
+        trusted_parts.insert(STYLES_PART.to_owned(), fs.sig);
+        saved_styles = Some(fs.saved);
+        Some(fs.xml)
+    } else if let Some((bytes, added_sids)) = updated_styles_pair {
         let mut crc = flate2::Crc::new();
         crc.update(&bytes);
         let sig = (crc.sum(), bytes.len() as u64);

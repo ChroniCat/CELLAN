@@ -853,13 +853,15 @@ impl SheetApp {
     pub(crate) fn spawn_consolidate_ext_probe(
         path: PathBuf,
         en: bool,
+        asker: crate::file_password::Asker,
         wake: egui::Context,
     ) -> std::sync::mpsc::Receiver<Result<String, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         crate::bg_gate::spawn_named("cellan-app-dialogs-data", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-            let outcome = match sheetcore::xlsx::load(&path) {
-                Ok(ext_wb) => {
+            let ask = |path: &std::path::Path, wrong| asker.ask(path, wrong);
+            let outcome = match sheetcore::other_book::load_workbook(&path, &ask) {
+                Ok((ext_wb, _)) => {
                     let sh_name = ext_wb
                         .sheets
                         .first()
@@ -1042,7 +1044,12 @@ impl SheetApp {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let rx = Self::spawn_consolidate_ext_probe(path, en, ctx.clone());
+            let asker = self.dialogs.security.file_passwords.asker(
+                self.doc_uid,
+                crate::file_password::Reader::Consolidate,
+                Some(ctx.clone()),
+            );
+            let rx = Self::spawn_consolidate_ext_probe(path, en, asker, ctx.clone());
             d.ext_load = Some((label, rx));
             d.msg.clear();
         }

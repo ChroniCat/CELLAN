@@ -292,6 +292,9 @@ impl Record<'_> {
             allow_blank: flags & (1 << 8) != 0,
             show_dropdown: flags & (1 << 9) == 0,
             multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
             error_style,
             show_prompt: flags & (1 << 18) != 0,
             show_error: flags & (1 << 19) != 0,
@@ -465,6 +468,10 @@ fn encode_rule(
     remaining_budget: usize,
 ) -> Result<()> {
     ensure!(!rule.multi_select, "数据验证多选模式无法写入 .xls");
+    ensure!(
+        !rule.pill_style && rule.option_colors.is_empty() && !rule.cascade_clear,
+        "数据验证选项标签或联动自动清空设置无法写入 .xls，请另存为 .xlsx"
+    );
     ensure!(!rule.ranges.is_empty(), "数据验证区域为空，无法写入 .xls");
     let norm_ranges: Vec<(u32, u32, u32, u32)> = rule
         .ranges
