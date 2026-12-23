@@ -5501,8 +5501,8 @@ impl SheetApp {
         let status_w = 72.0;
         let spacing_w = ui.spacing().item_spacing.x * 5.0;
         let avail_w = ui.available_width();
-        let detail_w = (avail_w - (ts_w + user_w + action_w + loc_w + status_w + spacing_w + 18.0))
-            .max(180.0);
+        let detail_w = (avail_w - (ts_w + user_w + action_w + loc_w + status_w + spacing_w + 24.0))
+            .max(140.0);
         let table_w = ts_w + user_w + action_w + loc_w + detail_w + status_w + spacing_w;
 
         let my_pk = self.my_audit_pubkey().map(|s| s.to_string());
