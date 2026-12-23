@@ -78,6 +78,27 @@ impl SortVote {
     }
 }
 
+const DENIED_OTHER_WORKBOOK: &str = "共享地址已属于另一工作簿，请刷新协作会话";
+const DENIED_ROOM_CHANGED: &str =
+    "共享地址上的协作会话已变更，为保护当前工作簿未直接覆盖，请在新标签页重新加入";
+const DENIED_ROOM_REPLACED: &str =
+    "原共享会话已结束且该地址已被新房间占用，已停止自动重连以保护当前工作簿";
+const DENIED_SITE_CONFLICT: &str = "站点标识冲突，请重新加入协作会话";
+const DENIED_SITE_BOUND: &str = "历史站点标识已被绑定，不能冒用其他成员身份";
+
+/// 拒绝只是因为占用卡指向旧会话，或站点号暂时冲突。重新读卡并换新站点号后即可加入，
+/// 不同于口令错误、版本不兼容这类必须由用户处理的拒绝。
+pub(crate) fn join_denial_may_clear(reason: &str) -> bool {
+    [
+        DENIED_OTHER_WORKBOOK,
+        DENIED_ROOM_CHANGED,
+        DENIED_ROOM_REPLACED,
+        DENIED_SITE_CONFLICT,
+        DENIED_SITE_BOUND,
+    ]
+    .contains(&reason)
+}
+
 pub(crate) const UNCONFIRMED_TAKEOVER: &str =
     "无法确认新主持人已同步本地修改，已保留当前工作簿。请先另存副本，再加入新主持人的会话。";
 
@@ -2364,12 +2385,12 @@ impl RoomRoster {
         stream: &Arc<TcpStream>,
     ) -> Result<(u64, String, Vec<(u32, String, u8)>, Option<Arc<TcpStream>>), &'static str> {
         if site == 0 || site == self.host_site {
-            return Err("站点标识冲突，请重新加入协作会话");
+            return Err(DENIED_SITE_CONFLICT);
         }
         let auth_hash = (!auth.trim().is_empty()).then(|| sha256_bytes(auth.as_bytes()));
         if let Some(expected) = self.auth_hashes.get(&site) {
             if auth_hash != Some(*expected) {
-                return Err("历史站点标识已被绑定，不能冒用其他成员身份");
+                return Err(DENIED_SITE_BOUND);
             }
         }
         let mut evicted_stream = None;
@@ -2377,7 +2398,7 @@ impl RoomRoster {
             let can_evict_stale = auth_hash.is_some()
                 && self.auth_hashes.get(&site).copied() == auth_hash;
             if !can_evict_stale {
-                return Err("站点标识冲突，请重新加入协作会话");
+                return Err(DENIED_SITE_CONFLICT);
             }
             if let Some((_, _, old_w)) = self.peers.remove(&site) {
                 evicted_stream = old_w.upgrade();
@@ -18571,7 +18592,7 @@ fn join_session(
                                 }
                             };
                             if require_same_document && !same_document_title {
-                                let _ = evt_tx.send(NetEvent::Denied("共享地址已属于另一工作簿，请刷新协作会话".into()));
+                                let _ = evt_tx.send(NetEvent::Denied(DENIED_OTHER_WORKBOOK.into()));
                                 denied = true;
                                 break;
                             }
@@ -18592,7 +18613,7 @@ fn join_session(
                                 && room_id != *want_session
                             {
                                 let _ = evt_tx.send(NetEvent::Denied(
-                                    "共享地址上的协作会话已变更，为保护当前工作簿未直接覆盖，请在新标签页重新加入".into(),
+                                    DENIED_ROOM_CHANGED.into(),
                                 ));
                                 denied = true;
                                 break;
@@ -18612,7 +18633,7 @@ fn join_session(
                                 });
                                 if !verified_failover {
                                     let _ = evt_tx.send(NetEvent::Denied(
-                                        "原共享会话已结束且该地址已被新房间占用，已停止自动重连以保护当前工作簿".into(),
+                                        DENIED_ROOM_REPLACED.into(),
                                     ));
                                     denied = true;
                                     break;

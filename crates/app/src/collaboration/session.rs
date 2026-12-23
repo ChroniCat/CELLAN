@@ -26,6 +26,12 @@ pub(crate) enum HostDemotion<'a> {
     LeaseLost(&'a str),
 }
 
+/// 主持的房间里是否还有访客（人数含主持人自己）。
+fn room_has_guests(net: Option<&net::Net>, peers: &[(u32, String, u8)]) -> bool {
+    net.filter(|n| n.hosting)
+        .is_some_and(|n| n.host_peer_count().unwrap_or(peers.len() as u32) > 1)
+}
+
 pub(crate) fn run_file_election_preflight(
     path: &std::path::Path,
     my_host_session: Option<&str>,
@@ -139,7 +145,19 @@ pub(crate) fn run_file_election_preflight(
                         mark_auto_join_tried,
                     };
                 }
-                _ => {}
+                session_lock::HostLiveness::UnreachableButFresh => {
+                    // 前任已宣告退场，但占用卡没能撤掉。先替它撤卡；撤不掉就稍后重试，
+                    // 否则本机心跳会把这张残留卡当成仍在主持的对手，刚接任就退位。
+                    session_lock::remove_for_session(path, &info.session);
+                    session_lock::invalidate_read_cache(path);
+                    if session_lock::read_for_coordination(path, probe_cache).is_some() {
+                        election.release_now();
+                        return HostStartPreflightOutcome::ElectionBusy {
+                            mark_auto_join_tried,
+                        };
+                    }
+                }
+                session_lock::HostLiveness::Dead => {}
             }
         }
     }
@@ -1036,6 +1054,7 @@ impl SheetApp {
             hb.stop();
         }
         doc.state.collab.office_editor = None;
+        let had_guests = room_has_guests(doc.core.net.as_ref(), &doc.state.collab.peers_list);
         let my_session = doc
             .core.net
             .as_ref()
@@ -1117,14 +1136,20 @@ impl SheetApp {
             }
             HostDemotion::LeaseLost(reason) => {
                 doc.state.collab.auto_share = false;
+                if had_guests {
+                    doc.core.tasks.autosave_after_detach = Some(false);
+                }
                 doc.state.load.clear_notice_tag("collab_lock_publish_err");
-                let detail = if reason.trim().is_empty() {
+                let mut detail = if reason.trim().is_empty() {
                     "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
                 } else {
                     format!(
                         "共享盘协作租约已失效（{reason}），已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
                     )
                 };
+                if had_guests {
+                    detail.push_str("重新协作前不能直接保存原文件，以免覆盖接任者的内容。");
+                }
                 doc.state.load.push_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: "后台标签页协作主持租约已失效，已自动停止共享".into(),
@@ -1358,6 +1383,7 @@ impl SheetApp {
         self.tasks.shared_autosave = None;
         self.doc.collab.collab_ui_cache = None;
         self.release_lock();
+        let had_guests = room_has_guests(self.net.as_ref(), &self.doc.collab.peers_list);
         let my_session = self
             .net
             .as_ref()
@@ -1456,13 +1482,20 @@ impl SheetApp {
             }
             HostDemotion::LeaseLost(reason) => {
                 self.doc.collab.auto_share = false;
-                let detail = if reason.trim().is_empty() {
+                if had_guests {
+                    // 房间里的同事可能随时接任。此时再写原文件会让接任者保存时撞上外部修改。
+                    self.tasks.autosave_after_detach = Some(false);
+                }
+                let mut detail = if reason.trim().is_empty() {
                     "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
                 } else {
                     format!(
                         "共享盘协作租约已失效（{reason}），已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
                     )
                 };
+                if had_guests {
+                    detail.push_str("重新协作前不能直接保存原文件，以免覆盖接任者的内容。");
+                }
                 self.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: "协作主持租约已失效，已自动停止共享".into(),
@@ -2561,6 +2594,23 @@ impl SheetApp {
                 .is_some_and(|r| r.room_id == self.doc.collab.shift_intro.room_id)
     }
 
+    /// 监视线程发现的占用卡现在是否可以自动加入。同一张卡刚拒绝过时退避，换了卡立即重试。
+    fn auto_join_due(&self, info: &session_lock::LockInfo) -> bool {
+        self.doc.collab.join_backoff.as_ref().is_none_or(|b| {
+            std::time::Instant::now() >= b.next_try
+                || b.card != (info.session.clone(), info.join_spec())
+        })
+    }
+
+    /// 自动加入被临时拒绝：推迟对同一张占用卡的下一次尝试。
+    pub(crate) fn defer_auto_join_after_denial(&mut self) {
+        if let Some(b) = self.doc.collab.join_backoff.as_mut() {
+            b.failures = (b.failures + 1).min(5);
+            b.next_try =
+                std::time::Instant::now() + Duration::from_secs((1u64 << b.failures).min(30));
+        }
+    }
+
     /// 换了主持人立即重试；同一张卡刚失败过则退避，避免反复敲打错误的地址。
     fn guest_rejoin_due(&self, info: &session_lock::LockInfo) -> bool {
         self.doc.collab.guest_rejoin.as_ref().is_some_and(|r| {
@@ -2712,6 +2762,14 @@ impl SheetApp {
                     n.share_secret.clear();
                 }
                 self.doc.collab.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
+                let card = (info.session.clone(), spec.clone());
+                if self.doc.collab.join_backoff.as_ref().is_none_or(|b| b.card != card) {
+                    self.doc.collab.join_backoff = Some(crate::doc_session::JoinBackoff {
+                        card,
+                        failures: 0,
+                        next_try: std::time::Instant::now(),
+                    });
+                }
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
@@ -3304,7 +3362,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::JoinDiscovered(info) => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && self.doc.collab.auto_share {
+                    if self.net.is_none() && self.doc.collab.auto_share && self.auto_join_due(&info) {
                         self.join_lock(&info);
                     }
                 }
@@ -3370,7 +3428,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::JoinDiscovered(info) => {
                     app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() && app.doc.collab.auto_share {
+                    if app.net.is_none() && app.doc.collab.auto_share && app.auto_join_due(&info) {
                         app.join_lock(&info);
                     }
                 }

@@ -4304,3 +4304,243 @@ fn announced_notice_subjects_are_tracked_per_tag() {
     assert!(load.announce_once("collab_fw_blocked", "b".into()));
     assert!(!load.announce_once("collab_join_blocked_dirty", "a".into()));
 }
+
+#[test]
+fn temporary_join_denial_rejoins_current_host_with_backoff() {
+    let env = crate::test_env::TestEnv::new("temporary-join-denial");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("restarted-room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(50.0)).unwrap();
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.doc.collab.room_password = "pw".into();
+    host.start_host();
+    session_lock::flush_io_queue_bounded();
+
+    // 访客读到的还是主持人重启共享之前的占用卡。
+    let mut stale = session_lock::read(&path).unwrap();
+    stale.session = "previous-room-session".into();
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.workspace.has_open_workbook = true;
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.auto_share = true;
+    guest.doc.collab.room_password = "pw".into();
+    guest.join_lock(&stale);
+    review_183_poll_until(&mut [&mut host, &mut guest], 8000, "stale card denied", |p| {
+        p[1].net.is_none()
+    });
+    assert!(guest.doc.collab.auto_share, "临时拒绝不得关闭自动加入");
+    assert!(guest.status.contains("正在自动重新加入"), "{}", guest.status);
+    assert!(guest.doc.load.notice.is_none());
+    let backoff = guest.doc.collab.join_backoff.as_ref().unwrap();
+    assert_eq!((backoff.card.0.as_str(), backoff.failures), ("previous-room-session", 1));
+    assert!(backoff.next_try > Instant::now(), "同一张占用卡必须退避，不能反复敲打");
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !guest.doc.collab.joined_doc || guest.doc.collab.in_snapshot {
+        assert!(Instant::now() < deadline, "访客没有自动连回，status={}", guest.status);
+        host.poll_net();
+        guest.tick_session_monitor(&ctx);
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(guest.doc.collab.join_backoff.is_none());
+    guest.leave_session();
+    host.leave_session();
+
+    for reason in ["口令不正确", "口令不正确或客户端不支持加密协作", net::UNCONFIRMED_TAKEOVER] {
+        assert!(!net::join_denial_may_clear(reason), "{reason}");
+    }
+}
+
+#[test]
+fn graceful_takeover_withdraws_residual_card_and_keeps_hosting() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = crate::test_env::TestEnv::new("graceful-residual-card");
+    let path = env.path("residual/ledger.xlsx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    let old = "sess_old_host_residual";
+    let beat = session_lock::now_secs();
+    let started = session_lock::now_ms() - 60_000;
+    session_lock::ensure_sidecar_dir(&path).unwrap();
+    std::fs::write(
+        session_lock::elect_path(&path),
+        format!("machine=HOST-A\npid=4321\nbeat={beat}\nsession={old}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        session_lock::lock_path(&path),
+        format!(
+            "version=2\nfile=ledger.xlsx\nhost=no-such-host.invalid:7878\nhosts=no-such-host.invalid:7878\nuser=原主持人\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={old}\nstarted_ms={started}\npeers=2\n"
+        ),
+    )
+    .unwrap();
+    session_lock::invalidate_read_cache(&path);
+    let card = session_lock::read(&path).unwrap();
+    assert!(
+        session_lock::probe_host_for_file(&path, &card)
+            == session_lock::HostLiveness::UnreachableButFresh
+    );
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let takeover = || {
+        SheetApp::run_file_election_preflight_for_test(
+            &path, None, Some(old), true, false, &mut session_lock::ProbeCache::new(), &cancelled,
+        )
+    };
+
+    // 残留卡暂时删不掉：不接任，稍后重试，也不留下自己的选主记录。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(session_lock::lock_path(&path))
+        .unwrap();
+    assert!(matches!(
+        takeover(),
+        crate::doc_session::HostStartPreflightOutcome::ElectionBusy { .. }
+    ));
+    drop(held);
+
+    let crate::doc_session::HostStartPreflightOutcome::ReadyToHost {
+        session_id, started_ms, mut election, ..
+    } = takeover()
+    else {
+        panic!("前任已退场，残留卡可以撤除时必须能接任");
+    };
+    assert!(session_lock::read(&path).is_none(), "接任前必须撤掉残留卡");
+    election.as_mut().unwrap().disarm();
+    let mut hb = HostHeartbeat::start_with_interval(
+        path.clone(), 7879, "接任者".into(), session_id.clone(), started_ms, "s".into(),
+        None, None, None, true, Duration::from_millis(200),
+    );
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        let lost = hb.take_status().lease_lost;
+        assert!(lost.is_none(), "接任者误退位：{lost:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session_lock::read(&path).map(|c| c.session), Some(session_id));
+    hb.stop();
+}
+
+#[test]
+fn lease_lost_host_with_guests_never_writes_original_before_takeover() {
+    let env = crate::test_env::TestEnv::new("lease-lost-no-overwrite");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "lease-lost.xlsx", book(10.0));
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("17".into()));
+    assert!(host.commit_edit(None));
+    review_183_poll_until(&mut [&mut host, &mut guest], 6000, "A1=17", |p| {
+        p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0)
+    });
+    host.app.autosave = true;
+    let before = std::fs::read(&path).unwrap();
+    host.demote_lost_lease_host("共享盘中断");
+    assert!(host.shared_source_requires_host());
+    host.save(false);
+    assert!(host.tasks.saving.is_none(), "{}", host.status);
+    let end = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < end {
+        crate::doc_io::save::tick_autosave(&mut *host, None);
+        host.poll_save();
+        guest.poll_net();
+        assert!(host.tasks.saving.is_none(), "失去主持资格后不得自动保存原文件");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(host.wb.dirty);
+
+    // 同事接任后保存不会撞上外部修改。
+    assert!(guest.doc.collab.room_lost);
+    guest.promote_to_host();
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("23".into()));
+    assert!(guest.commit_edit(None));
+    guest.save(false);
+    takeover_wait("promoted guest saves", || {
+        guest.poll_save();
+        guest.tasks.saving.is_none() && !guest.wb.dirty
+    });
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(saved.sheet(0).value(0, 1), Value::Number(23.0));
+    guest.leave_session();
+}
+
+#[test]
+fn lease_lost_host_saves_again_after_rehosting_or_when_alone() {
+    let env = crate::test_env::TestEnv::new("lease-lost-rehost");
+    let edit = |p: &mut SheetApp, v: &str| {
+        p.sel = (0, 0);
+        p.sel_end = (0, 0);
+        p.begin_edit(Some(v.into()));
+        assert!(p.commit_edit(None));
+    };
+    let save = |p: &mut SheetApp| {
+        p.save(false);
+        takeover_wait("host saves", || {
+            p.poll_save();
+            p.tasks.saving.is_none() && !p.wb.dirty
+        });
+    };
+    // 没有人接任：原主持人重新开启共享后恢复保存。
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "rehost.xlsx", book(10.0));
+    guest.leave_session();
+    host.demote_lost_lease_host("共享盘中断");
+    host.tasks.autosave_after_detach = Some(false);
+    edit(&mut host, "31");
+    host.start_host();
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting), "{}", host.status);
+    save(&mut host);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(31.0));
+    host.leave_session();
+
+    // 房间里本来就没有别人：不会有人接任，仍可直接保存。
+    let path = env.path("alone.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(10.0)).unwrap();
+    let mut alone = app();
+    alone.workspace.show_start = false;
+    alone.wb = sheetcore::xlsx::load(&path).unwrap();
+    alone.start_host_auto(&path);
+    assert!(alone.net.as_ref().is_some_and(|n| n.hosting));
+    alone.demote_lost_lease_host("共享盘中断");
+    assert!(!alone.shared_source_requires_host());
+    edit(&mut alone, "41");
+    save(&mut alone);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(41.0));
+}
+
+#[test]
+fn parked_lease_lost_host_with_guests_blocks_original_save() {
+    let env = crate::test_env::TestEnv::new("parked-lease-lost");
+    let (_path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "parked.xlsx", book(10.0));
+    host.workspace.has_open_workbook = true;
+    let uid = host.doc_uid;
+    host.open_in_new_tab(PathBuf::new());
+    let doc = host
+        .workspace
+        .tabs
+        .iter_mut()
+        .find_map(|t| match t {
+            crate::TabSlot::Parked(d) if d.core.doc_uid == uid => Some(d),
+            _ => None,
+        })
+        .expect("host tab is parked");
+    SheetApp::demote_parked_lost_lease_host(doc, "共享盘中断");
+    assert!(crate::collab_session::doc_shared_source_requires_host(
+        doc.core.doc_uid,
+        doc.core.wb.path.as_ref(),
+        doc.core.net.as_ref(),
+        &doc.core.tasks,
+        &doc.state.collab,
+    ));
+    guest.leave_session();
+}

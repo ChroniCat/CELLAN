@@ -645,6 +645,8 @@ pub(crate) struct DocCollabState {
     pub(crate) lock_beat: Option<Instant>,
     /// 已经为哪个文件尝试过自动发现（避免反复重连）
     pub(crate) auto_join_tried: Option<PathBuf>,
+    /// 自动加入被临时拒绝后的退避；占用卡一变就立即重试
+    pub(crate) join_backoff: Option<JoinBackoff>,
     /// 打开共享文件后正在等待首次自动发现/加入结果（用于推迟 `refresh_pivots_on_open` 避免入房前私自弄脏工作簿，以及驱动后台打开标签完成首次共享探测）
     pub(crate) awaiting_initial_discovery: bool,
     /// 占用卡上写着的编辑者（没连上时显示在标题栏）
@@ -753,6 +755,14 @@ pub(crate) struct DocCollabState {
     pub(crate) media: crate::collab_media::GuestMediaState,
 }
 
+/// 对同一张占用卡重复自动加入的退避状态。
+pub(crate) struct JoinBackoff {
+    /// `(会话号, 地址)`
+    pub(crate) card: (String, String),
+    pub(crate) failures: u32,
+    pub(crate) next_try: Instant,
+}
+
 /// 已入房的访客更换连接时的核对依据。连接本身可能反复失败，依据必须留到核对完成。
 pub(crate) struct GuestRejoin {
     pub(crate) room_id: String,
@@ -792,6 +802,7 @@ impl DocCollabState {
             lock_first_at: None,
             lock_beat: None,
             auto_join_tried: None,
+            join_backoff: None,
             awaiting_initial_discovery: false,
             remote_editor: None,
             room_lost: false,

@@ -2565,6 +2565,7 @@ impl SheetApp {
                     }
                     self.dialogs.collab_chart_app.members_join_error = None;
                     self.clear_notice_tag("collab_join_denied");
+                    self.doc.collab.join_backoff = None;
                     self.clear_notice_tag("collab_lease_lost");
                     let was_in_snapshot = self.doc.collab.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
@@ -2687,6 +2688,7 @@ impl SheetApp {
                     self.clear_notice_tag("collab_fw_blocked");
                     self.clear_notice_tag("collab_join_blocked_dirty");
                     self.clear_notice_tag("collab_join_denied");
+                    self.doc.collab.join_backoff = None;
                     self.clear_notice_tag("collab_lease_lost");
                     self.doc.calc.deps_pending = false;
                     let pending_overlay = self.doc.collab.shift_intro.overlay.take();
@@ -3783,6 +3785,13 @@ impl SheetApp {
                         } else {
                             self.keep_guest_rejoin()
                         };
+                        // 占用卡指向旧会话之类的拒绝会自行消除，保留自动加入并按退避重试。
+                        let may_clear = self.wb.path.is_some() && net::join_denial_may_clear(&reason);
+                        let will_rejoin =
+                            !retrying && may_clear && self.doc.collab.auto_share && !self.wb.dirty;
+                        if may_clear {
+                            self.defer_auto_join_after_denial();
+                        }
                         // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
                         // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
                         if self.doc.collab.joined_doc || self.doc.collab.room_lost {
@@ -3811,11 +3820,15 @@ impl SheetApp {
                         self.doc.collab.media.clear();
                         let err_msg = if retrying {
                             format!("加入失败：{reason}。当前改动已保留在本地，正在自动重新加入")
+                        } else if will_rejoin {
+                            "协作会话已变更，正在自动重新加入当前主持人".to_string()
                         } else {
                             format!("加入失败：{reason}")
                         };
-                        if !retrying {
-                            self.doc.collab.auto_share = false;
+                        if !retrying && !will_rejoin {
+                            if !may_clear {
+                                self.doc.collab.auto_share = false;
+                            }
                             if self.wb.path.is_some() {
                                 self.set_collab_join_denied_notice(&reason);
                             }
