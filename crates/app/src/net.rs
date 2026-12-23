@@ -25515,9 +25515,9 @@ mod integrity_tests {
         )).is_some());
         assert!(wait_event(&modern, 5000, |ev| matches!(ev, NetEvent::SnapshotDone)).is_some());
 
-        // Released Gen 9 builds advertise media support but omit style_wire_version.
+        // An N-1 peer that omits style_wire_version still gets per-axis frames.
         let mut legacy = RawCompactPeer::connect(
-            port, 3, "Legacy", "AxisDoc", "pw-axis", 9, 8, true, true, true, true,
+            port, 3, "Legacy", "AxisDoc", "pw-axis", 11, 10, true, true, true, true,
         );
         let caps = legacy.welcome.effective_capabilities().unwrap();
         assert!(caps.supports_media_channel());
