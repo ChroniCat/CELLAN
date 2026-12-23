@@ -1126,7 +1126,6 @@ pub(crate) struct ChromeState {
     pub(crate) ribbon_sub: Option<(String, ribbon::Menu, Pos2)>,
     pub(crate) ribbon_collapsed: bool,
     pub(crate) ribbon_group_w: HashMap<String, f32>,
-    pub(crate) ribbon_compact: bool,
     pub(crate) keytips: bool,
     pub(crate) keytip_tab: Option<usize>,
     pub(crate) keytip_prefix: String,

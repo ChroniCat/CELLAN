@@ -656,7 +656,7 @@ impl SheetApp {
                             egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
                         );
                         let bg = self.wb.styles.get(sh.style_of(r, c)).fill
-                            .map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(grid_pal.grid_bg);
+                            .map(|rgb| super::retained::theme_cell_fill(rgb, grid_pal).0).unwrap_or(grid_pal.grid_bg);
                         self.paint_cell_image(spec, cell, &image_painter, ctx, bg, dumping);
                     }
                 }
@@ -699,7 +699,7 @@ impl SheetApp {
                 for i in 0..img_count {
                     let (spec, cell, bg_rgb) = self.caches.cf_inputs.grid.viewport.cell_images[i].clone();
                     let bg = bg_rgb
-                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                        .map(|rgb| super::retained::theme_cell_fill(rgb, grid_pal).0)
                         .unwrap_or(grid_pal.grid_bg);
                     self.paint_cell_image(spec, cell, &image_painter, ctx, bg, false);
                 }

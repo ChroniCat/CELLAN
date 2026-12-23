@@ -103,6 +103,7 @@ impl SheetApp {
         let pivot_vis = pivot_model.and_then(|p| p.render_cell_style(r, c));
         let mut effective_bg: Option<Color32> = None;
         let mut pivot_bg_adapted = false;
+        let mut cell_bg_adapted = false;
         // 选中不再用整格浅蓝填充（会和真实底色混淆），改成外描边，见选区绘制
         if let Some(tf) = table_fill {
             painter.rect_filled(rect, 0.0, tf);
@@ -139,10 +140,18 @@ impl SheetApp {
                 let (c_mapped, adapted) =
                     super::retained::theme_pivot_fill(pm, r, c, fill, false, pal);
                 pivot_bg_adapted = adapted;
-                c_mapped
+                adapted.then_some(c_mapped)
             } else {
-                Color32::from_rgb(fill[0], fill[1], fill[2])
+                None
             };
+            let col = col.unwrap_or_else(|| {
+                if non_solid_pat.is_some() {
+                    return Color32::from_rgb(fill[0], fill[1], fill[2]);
+                }
+                let (muted, adapted) = super::retained::theme_cell_fill(fill, pal);
+                cell_bg_adapted = adapted;
+                muted
+            });
             painter.rect_filled(rect, 0.0, col);
             effective_bg = Some(col);
             if dumping {
@@ -159,6 +168,7 @@ impl SheetApp {
         if let Some(ov) = ov {
             if let Some(f) = ov.fill {
                 let col = Color32::from_rgb(f[0], f[1], f[2]);
+                cell_bg_adapted = false;
                 painter.rect_filled(rect, 0.0, col);
                 effective_bg = Some(col);
                 if dumping {
@@ -304,6 +314,9 @@ impl SheetApp {
                         pal.default_cell_text
                     };
                 }
+                if cell_bg_adapted && let Some(bg) = effective_bg {
+                    color = super::retained::lift_text_on_dark(color, bg);
+                }
                 if st.underline && st.accounting_underline {
                     for line in accounting_underlines(rect, st.double_underline, color) {
                         painter.add(line);
@@ -437,14 +450,18 @@ impl SheetApp {
                         let rc_col = run
                             .color
                             .map(|c| {
-                                super::retained::resolve_cell_text_color(
+                                let col = super::retained::resolve_cell_text_color(
                                     c,
                                     false,
                                     c != [0, 0, 0],
                                     false,
                                     effective_bg,
                                     pal,
-                                )
+                                );
+                                match effective_bg {
+                                    Some(bg) if cell_bg_adapted => super::retained::lift_text_on_dark(col, bg),
+                                    _ => col,
+                                }
                             })
                             .unwrap_or(color);
                         job.append(

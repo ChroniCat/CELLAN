@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-arch-ui.txt (191 required regressions)
+# Domain data-integrity manifest: app-arch-ui.txt (197 required regressions)
 app-bin grid_render_cache::tests::cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent
 app-bin grid_render_cache::tests::allow_dup_fallback_disabled_for_large_stat_area
 app-bin grid_render_cache::tests::cf_worker_forget_respects_queue_order_and_rejects_late_results
@@ -190,3 +190,9 @@ app-bin companion_window_tests::watch_window_columns_line_up_and_scroll_under_a_
 app-bin companion_window_tests::accessibility_checker_stays_open_beside_a_usable_grid
 app-bin ribbon::tests::chart_type_and_theme_menus_match_the_design_pane
 app-bin action_feedback::tests::refused_shortcut_shows_toast_even_though_its_key_was_consumed
+app-bin ribbon::ui::compact_tests::narrow_ribbon_keeps_text_on_every_visible_labelled_button
+app-bin ribbon::tests::data_tab_order_unpacked_tools_mid_labels_and_canonical_terminology
+app-bin edit_regression_tests::loading_overlay_draws_scrim_card_and_half_progress
+app-bin xls_perf_ux_tests::loading_overlay_formats_basename_and_stage_cleanly
+app-bin grid::retained::tests::dark_mode_mutes_near_white_manual_fills_and_keeps_meaningful_colors
+app-bin edit_regression_tests::switching_sheet_or_document_cancels_pending_layout_drags_before_release

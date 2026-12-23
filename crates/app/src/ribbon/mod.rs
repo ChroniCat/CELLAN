@@ -49,6 +49,8 @@ pub struct Group {
     pub launcher: Option<Ctl>,
     pub compact_w: f32,
     pub compact_needs_text: bool,
+    /// 小图标网格里统一不画文字（以图标为主、只夹杂个别文字按钮的组）
+    pub compact_icons_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -489,34 +491,41 @@ fn compute_compact_leaf_count(list: &[Node]) -> usize {
         .sum()
 }
 
-fn compute_compact_needs_text(list: &[Node]) -> bool {
-    use std::collections::HashSet;
-    fn inspect<'a>(c: &'a Ctl, seen_icons: &mut HashSet<&'a str>) -> bool {
-        let len = c.label.as_deref().map(|s| s.chars().count()).unwrap_or(0);
-        if len <= 2 {
-            return false;
-        }
-        match c.image.as_deref() {
-            None => true,
-            // 同组内若有两个长标签按钮共用同一图标，压缩成纯图标会彼此不可区分
-            Some(img) => !seen_icons.insert(img),
+/// 小图标网格能否代替整组：返回（必须保留文字而不能压成图标，压缩后统一不画文字）。
+///
+/// 两字标签在网格里放得下，照常显示。含长标签的组只有在图标按钮本来就占多数时
+/// （如对齐方式）才压成图标，否则宁可收成「组名 ▾」，点开后仍是完整名称。
+fn compact_text_policy(list: &[Node]) -> (bool, bool) {
+    fn count(list: &[Node], plain: &mut usize, labelled: &mut usize, long: &mut usize) {
+        for n in list {
+            let c = match n {
+                Node::Button(c) | Node::Toggle(c) => c,
+                Node::Split { ctl, .. }
+                | Node::DropDown { ctl, .. }
+                | Node::Gallery { ctl, .. }
+                | Node::ComboBox { ctl, .. }
+                | Node::EditBox { ctl, .. }
+                | Node::Slider { ctl, .. } => ctl,
+                Node::Menu(m) => &m.ctl,
+                Node::Box { children, .. } => {
+                    count(children, plain, labelled, long);
+                    continue;
+                }
+                Node::Label(_) | Node::Spacer(_) | Node::Separator => continue,
+            };
+            match c.label.as_deref().map_or(0, |l| l.chars().count()) {
+                0 => *plain += 1,
+                n => {
+                    *labelled += 1;
+                    *long += (n > 2) as usize;
+                }
+            }
         }
     }
-    fn check<'a>(list: &'a [Node], seen_icons: &mut HashSet<&'a str>) -> bool {
-        list.iter().any(|n| match n {
-            Node::Button(c) | Node::Toggle(c) => inspect(c, seen_icons),
-            Node::Split { ctl, .. } => inspect(ctl, seen_icons),
-            Node::Menu(m) => inspect(&m.ctl, seen_icons),
-            Node::DropDown { ctl, .. }
-            | Node::Gallery { ctl, .. }
-            | Node::ComboBox { ctl, .. }
-            | Node::EditBox { ctl, .. }
-            | Node::Slider { ctl, .. } => inspect(ctl, seen_icons),
-            Node::Box { children, .. } => check(children, seen_icons),
-            Node::Label(_) | Node::Spacer(_) | Node::Separator => false,
-        })
-    }
-    check(list, &mut HashSet::new())
+    let (mut plain, mut labelled, mut long) = (0, 0, 0);
+    count(list, &mut plain, &mut labelled, &mut long);
+    let icons_only = long > 0 && plain > labelled;
+    (long > 0 && !icons_only, icons_only)
 }
 
 /// UI-23.1：XML 里未写 keytip 的控件补一个页签内唯一的序列。
@@ -625,6 +634,7 @@ fn read_group(e: &El) -> Result<Group, String> {
         launcher: None,
         compact_w: 0.0,
         compact_needs_text: false,
+        compact_icons_only: false,
     };
     if group.id.is_empty() {
         return Err(format!("group「{}」缺 id", group.label));
@@ -646,7 +656,7 @@ fn read_group(e: &El) -> Result<Group, String> {
     let n = compute_compact_leaf_count(&group.children);
     let cols: f32 = if n >= 6 { 4.0 } else { 3.0 };
     group.compact_w = (cols * 52.0 + 10.0).min(210.0);
-    group.compact_needs_text = compute_compact_needs_text(&group.children);
+    (group.compact_needs_text, group.compact_icons_only) = compact_text_policy(&group.children);
     Ok(group)
 }
 
@@ -1259,8 +1269,8 @@ pub(crate) mod tests {
             .find(|g| g.id == "GroupDataTools")
             .expect("GroupDataTools");
         assert!(
-            !tools_grp.compact_needs_text,
-            "数据工具所有按钮均有独立图标，窄屏时应支持二级图标压缩而非直接退化成单折叠箭头"
+            tools_grp.compact_needs_text && !tools_grp.compact_icons_only,
+            "数据工具靠文字辨认：窄屏先用短标签，再放不下就整组收起，不能压成纯图标"
         );
         let wps_grp = data
             .groups
@@ -1293,6 +1303,12 @@ pub(crate) mod tests {
         let review = r.tabs.iter().find(|t| t.id == "TabReview").expect("TabReview");
         let groups: Vec<_> = review.groups.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(groups, ["校对与文本", "批注", "保护与审计", "共享", "宏"], "审阅页不再一键一组");
+        let insert = r.tabs.iter().find(|t| t.id == "TabInsert").expect("TabInsert");
+        let groups: Vec<_> = insert.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(groups, ["表格与透视", "插图", "图表", "迷你图", "链接与批注", "文本与符号"], "插入页不再一键一组");
+        assert!(insert.groups.iter().all(|g| compute_compact_leaf_count(&g.children) >= 2));
+        let align = r.tabs[1].groups.iter().find(|g| g.id == "GroupAlign").expect("GroupAlign");
+        assert!(align.compact_icons_only && !align.compact_needs_text, "对齐方式以图标为主，可收成图标网格");
         let has = |tab: &Tab| {
             tab.groups.iter().flat_map(|g| &g.children).any(
                 |n| matches!(n, Node::Button(c) if c.action() == "TrackChanges" && c.label.as_deref() == Some("编辑审计")),

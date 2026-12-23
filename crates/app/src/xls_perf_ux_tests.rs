@@ -195,6 +195,16 @@ fn loading_overlay_formats_basename_and_stage_cleanly() {
     assert_eq!(t2, "正在调用本机 Office 转换原生格式");
     assert_eq!(d2, "财务报表.xls（45%，已等待 4.1s）");
 
+    // 真实 .xlsx 读完后不再报 100%，改报阶段
+    let env = TestEnv::new("open-finishing-stage");
+    let path = env.path("stage.xlsx");
+    sheetcore::xlsx::save(&path, &Workbook::new_blank()).unwrap();
+    let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
+    sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl.clone())).unwrap();
+    assert!(ctrl.total.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let (t, d) = format_open_overlay("stage.xlsx", crate::open_load_stage_label(&ctrl), ctrl.progress(), 3.0);
+    assert_eq!((t, d.as_str()), ("正在准备显示", "stage.xlsx（已等待 3.0s）"));
+
     let long = format!(r"C:\dir\{}.xls", "很长的文件名".repeat(10));
     let (_, d3) = format_open_overlay(&long, None, None, 0.5);
     assert!(d3.contains('…'), "overlong filename should truncate cleanly: {d3}");

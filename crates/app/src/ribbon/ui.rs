@@ -460,6 +460,10 @@ struct RibbonFrameCtx<'a> {
     cur: &'a sheetcore::style::CellStyle,
     a11y: bool,
     mid: bool,
+    /// 窄窗密度：小按钮改用最短标签，仍保留文字。
+    narrow: bool,
+    /// 小图标网格中不画文字，同组保持一致。
+    icons_only: bool,
     style_width: Option<f32>,
     font_mixed: bool,
     size_mixed: bool,
@@ -646,6 +650,8 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
         style_width: None,
         font_mixed,
         size_mixed,
+        narrow: false,
+        icons_only: false,
     };
     let pal = crate::theme::palette();
     let row_w = ui.available_width().max(120.0);
@@ -1434,12 +1440,13 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     };
     ui_kit::reset_groups();
     if single_line {
-        app.chrome.ribbon_compact = false;
         ui_kit::set_group_pad(5.0);
         let rc = RibbonFrameCtx {
             cur: &cur_style,
             a11y: a11y_active,
             mid: false,
+            narrow: false,
+            icons_only: false,
             style_width: None,
             font_mixed: inline_mixed.font,
             size_mixed: inline_mixed.size,
@@ -1455,16 +1462,18 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     // 更窄时优先保留排序、验证、模拟分析等命令的短标签。
     let label_min = if tab.id == "TabData" { 1200.0 } else { 1280.0 };
     let mid_tier = avail >= label_min && avail < 1720.0;
-    app.chrome.ribbon_compact = avail < label_min;
+    let narrow = avail < label_min;
     let rc = RibbonFrameCtx {
         cur: &cur_style,
         a11y: a11y_active,
-        mid: mid_tier,
+        mid: mid_tier || narrow,
+        narrow,
+        icons_only: false,
         style_width: None,
         font_mixed: inline_mixed.font,
         size_mixed: inline_mixed.size,
     };
-    ui_kit::set_group_pad(if mid_tier || app.chrome.ribbon_compact { 5.0 } else { 8.0 });
+    ui_kit::set_group_pad(if mid_tier || narrow { 5.0 } else { 8.0 });
     let panel_log = crate::debug_flags::panel_log();
     let mut used = 0.0f32;
     let mut collapsed_started = false;
@@ -1472,11 +1481,11 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut i = 0usize;
     while i < tab.groups.len() {
         let g = &tab.groups[i];
-        let cache_key = group_width_key(g, app.chrome.ribbon_compact, mid_tier);
+        let cache_key = group_width_key(g, narrow, mid_tier);
         let known = app.chrome.ribbon_group_w.get(cache_key).copied();
         let w = known.unwrap_or(160.0);
-        // UI-13.2 二级压缩：整组放不下时，先把大按钮收成小图标网格；
-        // 小图标也放不下，才退化成「组名 ▾」/「更多 ▾」。
+        // UI-13.2 二级压缩：整组放不下时，先换成最短标签；还放不下，本来就以图标为主的组
+        // 收成小图标网格，靠文字辨认的组直接收成「组名 ▾」/「更多 ▾」，不留下一排要猜的图标。
         // 「更多 ▾」的 60pt 只在后面还有组时才需要预留：最后一组放得下就照常画，
         // 否则悬浮卡片收窄 28px 后，1440 宽下 58px 的「加载项」会被白白挤进「更多」。
         let reserve = if i + 1 < tab.groups.len() { 60.0 } else { 0.0 };
@@ -1484,7 +1493,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         // 先把这组菜单收拢为一个入口，保留原 XML 顺序和所有子菜单。
         let favor_analysis = g.id == "GroupWpsData"
             && tab.groups.get(i + 1).is_some_and(|next| {
-                let key = group_width_key(next, app.chrome.ribbon_compact, mid_tier);
+                let key = group_width_key(next, narrow, mid_tier);
                 next.id == "GroupWhatIf" && app.chrome.ribbon_group_w.get(key)
                     .is_some_and(|next_w| used + w + next_w + reserve > avail)
             });
@@ -1500,6 +1509,20 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 "[layout] {:14} known={known:?} w={w:.0} used={used:.0} avail={avail:.0} compact={compact_w:.0}"
                 , g.label
             );
+        }
+        // 首次缩短时宽度未知，先画一遍量出来，下一帧再决定去留。
+        let short_w = app.chrome.ribbon_group_w.get(&g.id_compact).copied();
+        if known.is_some() && !full_fits && !favor_analysis && !narrow
+            && g.id != "GroupStyles"
+            && short_w.is_none_or(|sw| sw + 1.0 < w && used + sw + reserve <= avail)
+        {
+            let x0 = ui.cursor().min.x;
+            group(app, ui, RibbonFrameCtx { mid: true, narrow: true, ..rc }, g, panel_log);
+            let sw = (ui.cursor().min.x - x0).max(24.0);
+            remember_group_width(&mut app.chrome.ribbon_group_w, ui, &g.id_compact, short_w, sw);
+            used += sw;
+            i += 1;
+            continue;
         }
         if known.is_some() && !full_fits && compact_fits {
             let x0 = ui.cursor().min.x;
@@ -1580,14 +1603,29 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         let x0 = ui.cursor().min.x;
         group(app, ui, rc, g, panel_log);
         let w = (ui.cursor().min.x - x0).max(24.0);
-        if known != Some(w) {
-            app.chrome.ribbon_group_w.insert(cache_key.to_owned(), w);
-        }
+        remember_group_width(&mut app.chrome.ribbon_group_w, ui, cache_key, known, w);
         used += w;
         i += 1;
     }
     track_folded_popup(ui, folded_popup);
     popup(app, ui);
+}
+
+/// 记下实测组宽。宽度变化后补画一帧，让折叠判断立即用上新值。
+fn remember_group_width(
+    widths: &mut std::collections::HashMap<String, f32>,
+    ui: &egui::Ui,
+    key: &str,
+    known: Option<f32>,
+    w: f32,
+) {
+    if known == Some(w) {
+        return;
+    }
+    widths.insert(key.to_owned(), w);
+    if known.is_none_or(|old| (old - w).abs() > 0.5) {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// 不同密度的实测组宽分开缓存，使用 XML 解析期预计算的键。
@@ -1844,11 +1882,10 @@ fn nodes(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[
 
 /// 按可用宽度选择完整、精简标签或窄窗布局。
 fn nodes_auto(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[Node]) {
-    let mid = !app.chrome.ribbon_compact && rc.mid;
     for n in list {
-        if app.chrome.ribbon_compact {
+        if rc.narrow {
             node_narrow(app, ui, rc, n);
-        } else if mid {
+        } else if rc.mid {
             node_mid(app, ui, rc, n);
         } else {
             node(app, ui, rc, n);
@@ -1916,79 +1953,70 @@ fn node_mid(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &N
     }
 }
 
-/// 保留容易混淆的命令名。原文仍供悬停提示、辅助技术与展开后的菜单使用。
-fn narrow_data_label(id: &str) -> Option<&'static str> {
+/// 窄窗下的最短标签。没有列出的命令沿用中档标签；英文用中档译名，不另造缩写。
+fn narrow_label(id: &str) -> Option<&'static str> {
     if crate::i18n::is_en() {
         return None;
     }
     Some(match id {
+        "ImportCsv" => "CSV",
+        "ImportWorkbook" => "工作簿",
+        "LinkSheet" => "跨表",
         "TextToColumns" => "分列",
+        "RefreshImport" => "刷新",
+        "DataRefreshPivots" => "透视表",
         "SortAscending" => "升序",
         "SortDescending" => "降序",
         "DataFilter" => "筛选",
         "MultiSort" => "排序",
         "FilterAdvanced" => "高级",
         "RemoveDuplicates" => "去重",
+        "HighlightDuplicates" => "高亮",
+        "RejectDuplicates" => "防重复",
         "DataValidationBtn" => "验证",
         "FlashFill" => "填充",
         "Solver" => "规划",
         "GoalSeek" => "单变量",
         "DataTable" => "运算表",
         "ScenarioManager" => "方案",
+        "ForecastSheet" => "预测",
+        "SubtotalBtn" => "汇总",
+        "UngroupSelection" => "取消",
+        "OutlineSettings" => "设置",
+        "HideDetail" => "隐藏",
+        "ShowDetail" => "显示",
+        "OutlineAuto" => "自动",
         _ => return None,
     })
 }
 
+/// 窄窗布局：小按钮换成最短标签并按文字收紧宽度，同组不会出现“有的带字、有的只剩图标”。
 fn node_narrow(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node) {
     let narrow_ctl = |c: &Ctl| {
-        let mut compact = c.clone();
-        let label = compact.label.take();
-        if compact.screentip.is_none() {
-            compact.screentip = label;
+        let mut short = c.mid_view().0.clone();
+        if let Some(label) = narrow_label(&c.id) {
+            if short.screentip.is_none() {
+                short.screentip = c.label.clone();
+            }
+            short.label = Some(label.to_owned());
         }
-        compact.label = narrow_data_label(&c.id).map(str::to_owned);
-        compact.width = Some(24.0);
-        compact
+        // 绘制时会取文字所需宽度与此值的较大者。
+        short.width = Some(24.0);
+        short
     };
+    let has_text = |c: &Ctl| c.size != Size::Large && c.label.is_some() && c.image.is_some();
     match n {
-        Node::Button(c) | Node::Toggle(c)
-            if c.size != Size::Large && c.label.is_some() && c.image.is_some() =>
-        {
+        Node::Button(c) | Node::Toggle(c) if has_text(c) => {
             let toggle = matches!(n, Node::Toggle(_));
             button_a11y(app, ui, rc, &narrow_ctl(c), toggle, c.label.as_deref());
         }
-        Node::Split { ctl, menu } if ctl.size != Size::Large && ctl.image.is_some() => {
-            let mut c2 = narrow_ctl(ctl);
-            if c2.label.is_none() {
-                c2.arrow = Some(24.0);
-            }
-            split_a11y(app, ui, rc, &c2, menu, ctl.label.as_deref());
+        Node::Split { ctl, menu } if has_text(ctl) => {
+            split_a11y(app, ui, rc, &narrow_ctl(ctl), menu, ctl.label.as_deref());
         }
-        Node::Menu(m) if m.ctl.size != Size::Large && m.ctl.image.is_some() => {
+        Node::Menu(m) if has_text(&m.ctl) => {
             menu_a11y(app, ui, rc, &narrow_ctl(&m.ctl), m, m.ctl.label.as_deref());
         }
-        Node::Box {
-            vertical,
-            top,
-            gap,
-            children,
-        } => {
-            if *vertical {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = *gap;
-                    if *top > 0.0 {
-                        ui.add_space(*top);
-                    }
-                    nodes_auto(app, ui, rc, children);
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    nodes_auto(app, ui, rc, children);
-                });
-            }
-        }
-        _ => node(app, ui, rc, n),
+        _ => node_mid(app, ui, rc, n),
     }
 }
 
@@ -2034,7 +2062,7 @@ fn style_menu_width(ui: &egui::Ui, g: &Group) -> f32 {
 /// 样式组始终纵排三个下拉菜单，其他组在宽度不足时排成 3–4 列小图标。
 fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group) {
     let style_width = (g.id == "GroupStyles").then(|| style_menu_width(ui, g));
-    let rc = RibbonFrameCtx { style_width, ..rc };
+    let rc = RibbonFrameCtx { style_width, icons_only: g.compact_icons_only, ..rc };
     let w = style_width.unwrap_or(g.compact_w);
     let x0 = ui.cursor().min.x;
     let mut leaves = Vec::new();
@@ -2142,14 +2170,14 @@ fn node_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n
         }
         return;
     }
-    // 压缩态是“小图标”，不是把大按钮等比缩小：标签超过两个汉字就只画图标，
-    // 完整文字放进 screentip，避免 52px 宽按钮把“自动求和”截成“自动”。
+    // 压缩态是“小图标”，不是把大按钮等比缩小。两字标签照常显示；有长标签的组能走到这里，
+    // 说明它以图标为主（如对齐方式），整组统一只画图标，完整文字放进 screentip。
     let icon_ctl = |c: &Ctl| -> Ctl {
         let mut c = c.clone();
         c.size = Size::Normal;
         c.width = Some(28.0);
         if let Some(label) = c.label.take() {
-            if label.chars().count() > 2 {
+            if rc.icons_only && c.image.is_some() {
                 if c.screentip.is_none() && c.supertip.is_none() {
                     c.screentip = Some(label);
                 }
@@ -5068,7 +5096,7 @@ mod compact_tests {
             let arrow = probe.bounds("数据验证 选项");
             assert!(main.right() <= arrow.left() && arrow.width() >= 14.0);
         }
-        probe.width = 760.0;
+        probe.width = 1024.0;
         probe.click("批处理工具");
         probe.bounds("多表与批处理");
         assert!(probe.ctx.memory(|m| m.any_popup_open()));
@@ -5076,11 +5104,59 @@ mod compact_tests {
         probe.bounds("多表与批处理");
         assert!(!probe.ctx.memory(|m| m.any_popup_open()), "hidden group still captures input");
         probe.width = 760.0;
+        probe.bounds("更多");
         probe.click("数据验证 选项");
         probe.bounds("圈释无效数据");
         assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
             kind: PopupKind::Menu(m), ..
         }) if m.ctl.id == "DataValidationMenu"));
+    }
+
+    /// 任何宽度下，展开着的小按钮都要带文字；放不下时整组收起，而不是剩一排要猜的图标。
+    #[test]
+    fn narrow_ribbon_keeps_text_on_every_visible_labelled_button() {
+        let _env = crate::test_env::TestEnv::new("ribbon-narrow-text");
+        fn labelled<'a>(list: &'a [Node], out: &mut Vec<&'a str>) {
+            let mut leaves = Vec::new();
+            compact_leaves(list, &mut leaves);
+            out.extend(leaves.into_iter().filter_map(|n| match n {
+                Node::Button(c) | Node::Toggle(c) | Node::Split { ctl: c, .. } => Some(c),
+                Node::Menu(m) => Some(&m.ctl),
+                _ => None,
+            }).filter(|c| c.image.is_some()).filter_map(|c| c.label.as_deref()));
+        }
+        let ribbon = crate::ribbon::load();
+        for tab in 1..ribbon.tabs.len() {
+            let mut names = Vec::new();
+            for g in ribbon.tabs[tab].groups.iter().filter(|g| !g.compact_icons_only) {
+                labelled(&g.children, &mut names);
+            }
+            for width in [1440.0, 1280.0, 1024.0, 960.0, 760.0] {
+                let mut probe = RibbonProbe::new(width, false);
+                crate::install_fonts(&probe.ctx);
+                crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+                probe.app.chrome.ribbon_tab = tab;
+                let out = probe.settled();
+                let texts: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if !t.galley.text().trim().is_empty() =>
+                        Some(Rect::from_min_size(t.pos, t.galley.size())),
+                    _ => None,
+                }).collect();
+                let mut seen = 0;
+                for (_, node) in out.platform_output.accesskit_update.unwrap().nodes {
+                    let (Some(label), Some(b)) = (node.label(), node.bounds()) else { continue };
+                    // 页签栏与命令重名（如“批注”），只看功能区主体
+                    if b.y0 < 34.0 || !names.contains(&label) { continue; }
+                    let rect = Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                    assert!(texts.iter().any(|t| rect.expand(1.0).contains(t.center())),
+                        "{}/{label} 在宽 {width} 时只剩图标: {rect:?}", ribbon.tabs[tab].label);
+                    assert!(rect.right() <= width, "{label} 超出窗口: {rect:?} / {width}");
+                    seen += 1;
+                }
+                assert!(seen > 0, "{} 在宽 {width} 时没有任何可用按钮", ribbon.tabs[tab].label);
+            }
+        }
     }
 
     #[test]
@@ -5450,7 +5526,7 @@ mod compact_tests {
                 ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let cur = app.current_style();
-                        let rc = RibbonFrameCtx { cur: &cur, mid: false, a11y: true, style_width: None, font_mixed: false, size_mixed: false };
+                        let rc = RibbonFrameCtx { cur: &cur, mid: false, narrow: false, icons_only: false, a11y: true, style_width: None, font_mixed: false, size_mixed: false };
                         split(app, ui, rc, &ctl, &menu);
                     });
                 })

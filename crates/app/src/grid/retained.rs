@@ -446,6 +446,35 @@ pub(super) fn resolve_error_mark_color(raw: Color32, pal: theme::ThemePalette) -
     }
 }
 
+/// 深色画布上把手动填充的近白底纹（白、浅灰、极淡的隔行色）换成略亮于画布的深色，返回是否换过。
+///
+/// 只动最暗通道不低于 217 且彩度不超过 18 的颜色。黄、红、绿、浅蓝等带含义的底色保持原样，
+/// 文件里的颜色也不改。越白越接近画布，因此白底等同无底纹，浅灰仍能看出分区。
+#[inline]
+pub(super) fn theme_cell_fill(rgb: [u8; 3], pal: theme::ThemePalette) -> (Color32, bool) {
+    let raw = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let max = rgb[0].max(rgb[1]).max(rgb[2]);
+    let min = rgb[0].min(rgb[1]).min(rgb[2]);
+    if min < 217 || max - min > 18 || !is_dark_canvas(pal) {
+        return (raw, false);
+    }
+    let mean = (rgb[0] as f32 + rgb[1] as f32 + rgb[2] as f32) / 3.0;
+    if mean >= 254.0 {
+        return (pal.grid_bg, true);
+    }
+    let base = pal.grid_bg.lerp_to_gamma(Color32::WHITE, 0.05 + (255.0 - mean) / 38.0 * 0.10);
+    let tint = |b: u8, c: u8| (b as f32 + c as f32 - mean).round().clamp(0.0, 255.0) as u8;
+    (Color32::from_rgb(tint(base.r(), rgb[0]), tint(base.g(), rgb[1]), tint(base.b(), rgb[2])), true)
+}
+
+/// 底纹换成深色后，原本配浅底的深红、深蓝等文字会看不清：保留色相，提亮到至少 4.5:1。
+pub(super) fn lift_text_on_dark(color: Color32, bg: Color32) -> Color32 {
+    (0..=10)
+        .map(|i| color.lerp_to_gamma(Color32::WHITE, i as f32 * 0.1))
+        .find(|c| contrast_ratio(*c, bg) >= 4.5)
+        .unwrap_or(Color32::WHITE)
+}
+
 /// 当画布处于深色/高对比模式时，将透视表自动生成的浅色主题底色（表头、小计、总计、斑马条纹、页筛选）
 /// 和谐映射到深色/高对比层次表面，彻底消除“黑白斑马断裂”，同时原样保留浅色/护眼/暗色亮纸与用户自定义色。
 #[inline]
@@ -1406,6 +1435,7 @@ impl SheetApp {
             st.fill
         };
         let mut pivot_bg_adapted = false;
+        let mut cell_bg_adapted = false;
         let bg_fill = ov
             .and_then(|o| o.fill)
             .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
@@ -1414,10 +1444,16 @@ impl SheetApp {
                     if let Some(pm) = pivot_model {
                         let (col, adapted) = theme_pivot_fill(pm, r, c, rgb, false, pal);
                         pivot_bg_adapted = adapted;
-                        col
-                    } else {
-                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                        if adapted {
+                            return col;
+                        }
                     }
+                    if pattern.as_ref().is_some_and(|p| !p.kind.is_empty() && p.kind != "solid" && p.kind != "none") {
+                        return Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    }
+                    let (col, adapted) = theme_cell_fill(rgb, pal);
+                    cell_bg_adapted = adapted;
+                    col
                 })
             })
             .or(table_fill)
@@ -1565,6 +1601,9 @@ impl SheetApp {
                         pal.default_cell_text
                     };
                 }
+                if cell_bg_adapted && let Some(bg) = bg_fill {
+                    color = lift_text_on_dark(color, bg);
+                }
                 if st.underline && st.accounting_underline {
                     accounting_line = Some((color, st.double_underline));
                 }
@@ -1653,7 +1692,12 @@ impl SheetApp {
                         let rc_col = run
                             .color
                             .map(|c| {
-                                resolve_cell_text_color(c, false, c != [0, 0, 0], false, bg_fill, pal)
+                                let col =
+                                    resolve_cell_text_color(c, false, c != [0, 0, 0], false, bg_fill, pal);
+                                match bg_fill {
+                                    Some(bg) if cell_bg_adapted => lift_text_on_dark(col, bg),
+                                    _ => col,
+                                }
                             })
                             .unwrap_or(color);
                         job.append(
@@ -2951,6 +2995,41 @@ mod tests {
             theme_table_fill(false, Some([217, 225, 242]), dark_paper),
             Some(Color32::from_rgb(217, 225, 242))
         );
+    }
+
+    #[test]
+    fn dark_mode_mutes_near_white_manual_fills_and_keeps_meaningful_colors() {
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+        // 白、浅灰、极淡隔行色：换成深色，且与画布仍可区分（纯白等同无底纹）
+        assert_eq!(theme_cell_fill([255, 255, 255], dark), (dark.grid_bg, true));
+        for rgb in [[250, 250, 250], [242, 242, 242], [217, 217, 217], [247, 250, 253], [238, 243, 250]] {
+            for pal in [dark, hc] {
+                let (bg, adapted) = theme_cell_fill(rgb, pal);
+                assert!(adapted && relative_luminance(bg) < 0.12, "{rgb:?} -> {bg:?}");
+                assert_ne!(bg, pal.grid_bg, "{rgb:?} 仍应看得出分区");
+                // 默认黑字、炭灰字、深红、深蓝和链接都要看得清
+                for (fg, link) in [([0, 0, 0], false), ([51, 51, 51], false), ([192, 0, 0], false),
+                    ([31, 78, 121], false), ([0, 0, 0], true)] {
+                    let text = lift_text_on_dark(
+                        resolve_cell_text_color(fg, link, fg != [0, 0, 0], false, Some(bg), pal), bg);
+                    assert!(contrast_ratio(text, bg) >= 4.5, "{fg:?} on {rgb:?}: {text:?}");
+                }
+            }
+        }
+        let red = lift_text_on_dark(Color32::from_rgb(192, 0, 0), dark.grid_bg);
+        assert!(red.r() > red.g() && red.r() > red.b(), "提亮后仍是红色: {red:?}");
+        // 带含义的底色、浅色主题和深色亮纸都保持原样
+        for rgb in [[255, 242, 204], [255, 255, 0], [255, 199, 206], [198, 239, 206], [221, 235, 247], [191, 191, 191]] {
+            assert_eq!(theme_cell_fill(rgb, dark), (Color32::from_rgb(rgb[0], rgb[1], rgb[2]), false));
+        }
+        for pal in [
+            theme::palette_for(theme::AppTheme::Light),
+            theme::palette_for(theme::AppTheme::EyeCare),
+            effective_grid_palette(dark, true),
+        ] {
+            assert_eq!(theme_cell_fill([242, 242, 242], pal), (Color32::from_rgb(242, 242, 242), false));
+        }
     }
 
     #[test]
