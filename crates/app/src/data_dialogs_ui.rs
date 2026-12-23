@@ -17,6 +17,8 @@ use crate::{DataDlg, SortWarnAction, SortWarnDlg, icons, parse_a1_ref, parse_col
 /// 工作表摘要信息（用于规则管理器顶部的「显示规则范围」跨表切换）。
 /// 条件格式规则管理器的最小只读视图与开关。
 pub(crate) struct CfManagerCtx<'a> {
+    /// 新建/编辑规则框正开着：它按规则位置记录目标，管理器此时须锁住。
+    pub(crate) rule_dlg_open: bool,
     pub(crate) open: &'a mut bool,
     pub(crate) doc_uid: u64,
     pub(crate) wb_epoch: u64,
@@ -2475,6 +2477,8 @@ fn build_cf_mgr_prepared_sheet(
     CfMgrPreparedSheet { key, groups, rows }
 }
 
+const CF_MGR_WINDOW: &str = "cf_rules_manager";
+
 /// 渲染条件格式规则管理器窗口并返回待派发动作。
 pub(crate) fn show_cf_manager(
     ctx: &egui::Context,
@@ -2598,9 +2602,11 @@ pub(crate) fn show_cf_manager(
     let mut want_clear_sel = false;
     let mut want_clear_all = false;
 
+    // 管理器不锁表格：用户点回表格后，Delete / 方向键 / Esc 归表格，不得再改到规则。
+    let owns_keys = !state.rule_dlg_open && ui_kit::companion_active(ctx, CF_MGR_WINDOW);
     let any_popup_open = ctx.memory(|m| m.any_popup_open());
     let any_text_focused = ctx.wants_keyboard_input();
-    if !any_popup_open && !any_text_focused {
+    if owns_keys && !any_popup_open && !any_text_focused {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if let Some(editing) = ui_st.editing_range_for.take() {
                 ui_st.range_drafts.remove(&editing);
@@ -2635,18 +2641,23 @@ pub(crate) fn show_cf_manager(
     }
 
     let sel_sqref_text = format_cf_union_ranges(state.sel_rects);
-    let win_w = if en { 840.0_f32 } else { 780.0_f32 };
+    let win_w = if en { 720.0_f32 } else { 660.0_f32 };
 
-    ui_kit::window(
+    let mut window = ui_kit::window(
         ctx,
         tr("条件格式规则管理器", "Conditional Formatting Rules Manager"),
         win_w,
     )
+    .id_salt(CF_MGR_WINDOW)
     .open(&mut open)
     .default_width(win_w)
     .min_width(480.0)
-    .resizable(true)
-    .show(ctx, |ui| {
+    .resizable(true);
+    // 规则编辑框按规则位置记录目标，打开期间管理器必须锁住，防止删改规则后写错对象。
+    if !state.rule_dlg_open {
+        window = window.beside_grid();
+    }
+    window.show(ctx, |ui| {
         let avail_w = ui.available_width();
         let compact = avail_w < 560.0;
         ui.spacing_mut().item_spacing.y = if compact { 5.0 } else { 7.0 };

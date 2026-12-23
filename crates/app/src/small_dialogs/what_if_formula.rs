@@ -2060,7 +2060,10 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         let mut del: Option<usize> = None;
         let mut start_edit: Option<usize> = None;
         let mut submit = false;
-        let rows: Vec<(usize, String, String)> = ctx
+        // 等待用户再点一次确认的名称。窗口关闭或该名称不再存在时作废。
+        let confirm_id = egui::Id::new("name_mgr_delete_confirm");
+        let mut confirm = egui_ctx.data(|d| d.get_temp::<(String, Option<usize>)>(confirm_id));
+        let rows: Vec<(usize, String, String, String)> = ctx
             .wb
             .names
             .iter()
@@ -2071,43 +2074,31 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     .and_then(|s| ctx.wb.sheets.get(s))
                     .map(|x| x.name.clone())
                     .unwrap_or_else(|| tr("工作簿", "Workbook").into());
-                let refers_disp = if en {
-                    format!("{refers}  ({scope})")
-                } else {
-                    format!("{refers}  （{scope}）")
-                };
-                (orig_idx, name.clone(), refers_disp)
+                (orig_idx, name.clone(), refers.clone(), scope)
             })
             .collect();
+        const ROW_H: f32 = 34.0;
+        // 名称少时窗口紧凑，多时最多显示 10 行，其余在列表内滚动。
+        let height = ui_kit::list_table_height(rows.len().clamp(3, 10), ROW_H) + 215.0;
         ui_kit::window(
             egui_ctx,
             tr("名称管理器", "Name Manager"),
-            if en { 580.0_f32 } else { 540.0_f32 },
+            if en { 660.0_f32 } else { 620.0_f32 },
         )
         .open(&mut open)
         .resizable(true)
+        .min_width(480.0)
+        .default_size([if en { 660.0 } else { 620.0 }, height])
+        .scrollable(false)
         .show(egui_ctx, |ui| {
             let pal = theme::palette();
-            let hdr = |ui: &mut egui::Ui, text: &str| {
-                ui.label(
-                    egui::RichText::new(text)
-                        .font(ui_kit::medium_in(egui_ctx, 12.0))
-                        .color(pal.text_weak),
-                );
-            };
-            let list_max_h = (ui.available_height() - 180.0).max(140.0);
-            ui_kit::dialog_list_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let base_widgets = ui.visuals().widgets.clone();
-                ui_kit::style_list_scrollbar(ui);
-                egui::ScrollArea::vertical()
-                    .id_salt("name_mgr_scroll")
-                    .max_height(list_max_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.visuals_mut().widgets = base_widgets;
-                        if rows.is_empty() {
-                            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut draw_list = |ui: &mut egui::Ui, list_h: f32| {
+                if rows.is_empty() {
+                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height((list_h - 10.0).max(0.0));
+                        ui.centered_and_justified(|ui| {
                             ui.label(
                                 egui::RichText::new(tr(
                                     "当前工作簿尚无已定义名称。",
@@ -2116,41 +2107,56 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                                 .size(12.0)
                                 .color(pal.text_weak),
                             );
-                            ui.add_space(6.0);
-                        } else {
-                            egui::Grid::new("nm_grid")
-                                .striped(true)
-                                .num_columns(3)
-                                .spacing([10.0, 5.0])
-                                .show(ui, |ui| {
-                                    hdr(ui, tr("名称", "Name"));
-                                    hdr(ui, tr("引用位置", "Refers To"));
-                                    hdr(ui, "");
-                                    ui.end_row();
-                                    for (orig_idx, name, refers) in &rows {
-                                        ui.label(name);
-                                        ui.label(refers);
-                                        ui.horizontal(|ui| {
-                                            if ui_kit::compact_button(ui, tr("编辑", "Edit"))
-                                                .clicked()
-                                            {
-                                                start_edit = Some(*orig_idx);
-                                            }
-                                            if ui_kit::compact_danger_button(
-                                                ui,
-                                                tr("删除", "Delete"),
-                                            )
-                                            .clicked()
-                                            {
-                                                del = Some(*orig_idx);
-                                            }
-                                        });
-                                        ui.end_row();
-                                    }
-                                });
-                        }
+                        });
                     });
-            });
+                    return;
+                }
+                let cols = [
+                    ui_kit::ListCol::Flex(tr("名称", "Name"), 1.0),
+                    ui_kit::ListCol::Flex(tr("引用位置", "Refers To"), 1.5),
+                    ui_kit::ListCol::Fixed(tr("范围", "Scope"), 84.0),
+                    ui_kit::ListCol::Fixed("", if en { 150.0 } else { 130.0 }),
+                ];
+                ui_kit::list_table(ui, "name_mgr_rows", &cols, rows.len(), ROW_H, list_h, |ui, row, col| {
+                    let (orig_idx, name, refers, scope) = &rows[row];
+                    let text = match col {
+                        0 => name,
+                        1 => refers,
+                        2 => scope,
+                        _ => {
+                            let key = (name.clone(), ctx.wb.names[*orig_idx].1);
+                            if confirm.as_ref() == Some(&key) {
+                                if ui_kit::compact_danger_solid_button(ui, tr("确认删除", "Delete"))
+                                    .on_hover_text(tr(
+                                        "使用该名称的公式会显示 #NAME?，可按 Ctrl+Z 撤销",
+                                        "Formulas using this name will show #NAME?. Ctrl+Z undoes it",
+                                    ))
+                                    .clicked()
+                                {
+                                    del = Some(*orig_idx);
+                                }
+                                if ui_kit::compact_button(ui, tr("取消", "Cancel")).clicked() {
+                                    confirm = None;
+                                }
+                            } else {
+                                if ui_kit::compact_button(ui, tr("编辑", "Edit")).clicked() {
+                                    start_edit = Some(*orig_idx);
+                                    confirm = None;
+                                }
+                                if ui_kit::compact_danger_button(ui, tr("删除", "Delete")).clicked() {
+                                    confirm = Some(key);
+                                }
+                            }
+                            return;
+                        }
+                    };
+                    let color = if col == 2 { pal.text_weak } else { pal.text };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate(),
+                    );
+                });
+            };
+            ui_kit::list_above(ui, "name_mgr", 96.0, &mut draw_list, |ui| {
             ui.add_space(8.0);
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2221,6 +2227,16 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                 close = true;
             }
+            });
+        });
+        if !open || close || del.is_some() {
+            confirm = None;
+        }
+        egui_ctx.data_mut(|d| match confirm {
+            Some(key) => d.insert_temp(confirm_id, key),
+            None => {
+                d.remove_temp::<(String, Option<usize>)>(confirm_id);
+            }
         });
         ctx.formula_dlg.name_mgr = open && !close;
         if let Some(i) = start_edit {
@@ -2245,6 +2261,18 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             .is_ok_and(|changed| changed)
         {
             let ctx = host.ctx_mut();
+            // 正在编辑的条目按序号记录，删除后要跟着改，否则会保存到别的名称上。
+            // 协作时删除要等主持人确认，届时序号才变，所以直接退出编辑。
+            match ctx.formula_dlg.name_edit_idx {
+                Some(edit) if edit == i || (ctx.has_net && edit > i) => {
+                    ctx.formula_dlg.name_edit_idx = None;
+                    ctx.formula_dlg.name_new.clear();
+                    ctx.formula_dlg.name_refers.clear();
+                    ctx.formula_dlg.name_err.clear();
+                }
+                Some(edit) if edit > i => ctx.formula_dlg.name_edit_idx = Some(edit - 1),
+                _ => {}
+            }
             if !ctx.has_net {
                 *ctx.status = tr("已删除名称", "Defined name deleted").into();
             }
@@ -2381,7 +2409,7 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
         }
         let mut open = true;
         let mut jump: Option<(u32, u32)> = None;
-        let (rows, _truncated): (std::sync::Arc<Vec<(u32, u32, String, String)>>, bool) = {
+        let (rows, truncated): (std::sync::Arc<Vec<(u32, u32, String, String)>>, bool) = {
             let sh = ctx.wb.sheet(*ctx.sheet_idx);
             let cache_id = egui::Id::new("watch_window_rows_cache");
             let cache_key = (
@@ -2420,95 +2448,66 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
             .block_background(false)
             .open(&mut open)
             .resizable(true)
-            .default_size([560.0, 320.0])
+            .min_width(380.0)
+            .default_size([560.0, 340.0])
+            .default_pos(ui_kit::beside_grid_pos(egui_ctx, 560.0))
+            .scrollable(false)
             .show(egui_ctx, |ui| {
                 let pal = theme::palette();
-                if rows.is_empty() {
-                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(tr(
-                                "当前表没有公式单元格。",
-                                "No formula cells on the current sheet.",
-                            ))
-                            .size(12.0)
-                            .color(pal.text_weak),
-                        );
-                    });
-                } else {
-                    let watch_max_h = (ui.available_height() - 62.0).max(160.0);
-                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let base_widgets = ui.visuals().widgets.clone();
-                        ui_kit::style_list_scrollbar(ui);
-                        let avail_w = ui.available_width();
-                        let col_cell_w = 72.0_f32;
-                        let col_val_w = (avail_w * 0.28).clamp(90.0, 160.0);
-                        let col_form_w = (avail_w - col_cell_w - col_val_w - 36.0).max(140.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let hdr = |ui: &mut egui::Ui, w: f32, label: &str| {
-                                ui.add_sized(
-                                    [w, 18.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(label)
-                                            .font(ui_kit::medium_in(egui_ctx, 12.0))
-                                            .color(pal.text_weak),
-                                    )
-                                    .truncate(),
-                                );
-                            };
-                            hdr(ui, col_cell_w, tr("单元格", "Cell"));
-                            hdr(ui, col_form_w, tr("公式", "Formula"));
-                            hdr(ui, col_val_w, tr("值", "Value"));
-                        });
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .id_salt("watch_grid_scroll")
-                            .max_height(watch_max_h)
-                            .auto_shrink([false, false])
-                            .show_rows(ui, 22.0, rows.len(), |ui, row_range| {
-                                ui.visuals_mut().widgets = base_widgets.clone();
-                                for idx in row_range {
-                                    let (r, c, f, v) = &rows[idx];
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(col_cell_w, 20.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                if ui.link(cell_name(*r, *c)).clicked() {
-                                                    jump = Some((*r, *c));
-                                                }
-                                            },
-                                        );
-                                        ui.add_sized(
-                                            [col_form_w, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(f)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(pal.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add_sized(
-                                            [col_val_w, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(v)
-                                                    .size(11.0)
-                                                    .color(pal.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                }
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let note = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(egui::RichText::new(text).size(12.0).color(pal.text_weak));
+                };
+                let list = |ui: &mut egui::Ui, list_h: f32| {
+                    if rows.is_empty() {
+                        ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_height((list_h - 10.0).max(0.0));
+                            ui.centered_and_justified(|ui| {
+                                note(ui, tr(
+                                    "当前表没有公式单元格。",
+                                    "No formula cells on the current sheet.",
+                                ));
                             });
+                        });
+                        return;
+                    }
+                    let cols = [
+                        ui_kit::ListCol::Fixed(tr("单元格", "Cell"), 72.0),
+                        ui_kit::ListCol::Flex(tr("公式", "Formula"), 2.0),
+                        ui_kit::ListCol::Flex(tr("值", "Value"), 1.0),
+                    ];
+                    ui_kit::list_table(ui, "watch_rows", &cols, rows.len(), 24.0, list_h, |ui, row, col| {
+                        let (r, c, f, v) = &rows[row];
+                        match col {
+                            0 => {
+                                if ui_kit::list_link(ui, cell_name(*r, *c)).clicked() {
+                                    jump = Some((*r, *c));
+                                }
+                            }
+                            1 => {
+                                let text = egui::RichText::new(f).monospace().size(11.0).color(pal.text);
+                                ui.add(egui::Label::new(text).truncate());
+                            }
+                            _ => {
+                                let text = egui::RichText::new(v).size(12.0).color(pal.text);
+                                ui.add(egui::Label::new(text).truncate());
+                            }
+                        }
                     });
-                }
-                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
-                    open = false;
-                }
+                };
+                ui_kit::list_above(ui, "watch_window", 96.0, list, |ui| {
+                    if truncated {
+                        ui.add_space(8.0);
+                        note(ui, tr(
+                            "公式较多，仅列出前 500 个。",
+                            "Too many formulas; only the first 500 are listed.",
+                        ));
+                    }
+                    if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                        open = false;
+                    }
+                });
             });
         (open, jump)
     };

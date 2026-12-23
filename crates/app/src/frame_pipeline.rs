@@ -718,6 +718,7 @@ struct FloatingToastState {
     level: ui_kit::ToastLevel,
     started_at: f64,
     duration: f32,
+    next_step: Option<crate::action_feedback::NextStep>,
 }
 
 impl Default for FloatingToastState {
@@ -727,6 +728,7 @@ impl Default for FloatingToastState {
             level: ui_kit::ToastLevel::Info,
             started_at: 0.0,
             duration: 0.0,
+            next_step: None,
         }
     }
 }
@@ -742,6 +744,16 @@ pub(crate) fn push_floating_toast(
     level: ui_kit::ToastLevel,
     duration: f32,
 ) {
+    push_toast_with_next_step(ctx, message, level, duration, None);
+}
+
+fn push_toast_with_next_step(
+    ctx: &egui::Context,
+    message: impl Into<String>,
+    level: ui_kit::ToastLevel,
+    duration: f32,
+    next_step: Option<crate::action_feedback::NextStep>,
+) {
     let msg = message.into();
     if msg.trim().is_empty() || !duration.is_finite() || duration <= 0.0 {
         return;
@@ -755,29 +767,67 @@ pub(crate) fn push_floating_toast(
                 level,
                 started_at: now,
                 duration,
+                next_step,
             },
         );
     });
     ctx.request_repaint();
 }
 
-fn draw_active_floating_toast(ctx: &egui::Context) {
-    let Some(state) = ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id()))
-    else {
+/// 用户操作没有得到结果时，把状态消息同步弹到表格上方。状态栏和消息历史照常保留。
+fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    let acted = ctx.input(crate::action_feedback::has_user_action);
+    let st = host.ctx_mut();
+    if acted {
+        st.app.feedback.note_input(now);
+    }
+    let Some(notice) = st.app.take_action_notice(st.status, now) else {
         return;
     };
+    let next_step = (!st.workspace.show_start && !ui_kit::is_dialog_blocking(ctx))
+        .then(|| st.wb.sheets.get(*st.sheet_idx))
+        .flatten()
+        .and_then(|sheet| crate::action_feedback::next_step(&notice.text, sheet));
+    let level = match notice.level {
+        crate::app_state::StatusLevel::Info => ui_kit::ToastLevel::Info,
+        crate::app_state::StatusLevel::Warn => ui_kit::ToastLevel::Warn,
+        crate::app_state::StatusLevel::Error => ui_kit::ToastLevel::Error,
+    };
+    push_toast_with_next_step(
+        ctx,
+        crate::i18n::tr_status(&notice.text),
+        level,
+        notice.seconds(next_step.is_some()),
+        next_step,
+    );
+}
+
+/// 绘制当前通知，返回用户点击的下一步命令。
+fn draw_active_floating_toast(ctx: &egui::Context) -> Option<&'static str> {
+    let state = ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id()))?;
     let now = ctx.input(|i| i.time);
     let elapsed = (now - state.started_at).max(0.0) as f32;
-    let active = ui_kit::draw_floating_toast(
+    let (active, clicked) = ui_kit::draw_floating_toast_with_action(
         ctx,
         egui::Id::new("cellan_floating_toast_overlay"),
         &state.message,
         state.level,
         elapsed,
         state.duration,
+        state.next_step.map(|step| crate::i18n::pick(step.label.0, step.label.1)),
     );
-    if !active {
+    if !active || clicked {
         ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+    }
+    state.next_step.filter(|_| clicked).map(|step| step.command)
+}
+
+fn show_action_feedback(host: &mut impl FramePipelineHost, ctx: &egui::Context) {
+    surface_action_notice(host, ctx);
+    if let Some(command) = draw_active_floating_toast(ctx) {
+        host.ribbon_action(command, ctx);
+        ctx.request_repaint();
     }
 }
 
@@ -6593,16 +6643,22 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 } else {
                                     format!("{txt}\n点击查看消息历史")
                                 };
+                                // 固定靠左，消息长短变化时不会左右漂移。
                                 let msg_resp = ui
-                                    .add_sized(
-                                        [max_width, 18.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(&txt).size(11.0).color(fg),
-                                        )
-                                        .truncate()
-                                        .halign(egui::Align::Min)
-                                        .sense(Sense::click()),
+                                    .allocate_ui_with_layout(
+                                        Vec2::new(max_width, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&txt).size(11.0).color(fg),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                        },
                                     )
+                                    .inner
                                     .on_hover_text(msg_tip);
                                 if msg_resp.hovered() {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -6860,7 +6916,10 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
                 host.ctx_mut().chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
                 let run_grid_keys = {
                     let r = host.ctx();
-                    !r.app.backstage && !r.chrome.dialog_modal && !cmd_consumed
+                    !r.app.backstage
+                        && !r.chrome.dialog_modal
+                        && !cmd_consumed
+                        && !ui_kit::companion_owns_keyboard(ctx)
                 };
                 if run_grid_keys {
                     // 对话框打开/本帧刚由 Enter 关闭、或应用级快捷键已在本帧执行时，键盘不能落到网格；
@@ -7262,7 +7321,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     );
                 }
                 crate::wps_menus::request_live_style_preview_expire_if_stale(ctx);
-    draw_active_floating_toast(ctx);
+    show_action_feedback(host, ctx);
     host.commit_edit_before_close(ctx);
                 return;
             }
@@ -7389,7 +7448,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
         }
     }
     crate::wps_menus::request_live_style_preview_expire_if_stale(ctx);
-    draw_active_floating_toast(ctx);
+    show_action_feedback(host, ctx);
     host.commit_edit_before_close(ctx);
     host.advance_save_and_exit(ctx);
     // Dispatch isolated background recalculations on the edit frame itself instead of waiting
@@ -7488,6 +7547,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                 !st.workspace.show_start
                     && !st.app.backstage
                     && !st.chrome.dialog_modal
+                    && !ui_kit::companion_owns_keyboard(ctx)
                     && st.editing.is_none()
                     && st.interaction.ctx_menu.is_none()
                     && st.interaction.dv_open.is_none()

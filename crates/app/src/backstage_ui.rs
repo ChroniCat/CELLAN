@@ -845,10 +845,11 @@ pub(crate) fn show_options_dialog(
     let mut do_open_history = false;
     let mut do_open_profile = false;
 
-    ui_kit::window(ctx, pick("CELLAN 选项", "CELLAN Options"), 560.0)
+    ui_kit::window(ctx, pick("CELLAN 选项", "CELLAN Options"), 700.0)
         .id_salt("cellan_options_dialog")
         .open(&mut open)
         .resizable(false)
+        .scrollable(false)
         .show(ctx, |ui| {
             let pal = theme::palette();
             let tab_labels = [
@@ -858,14 +859,15 @@ pub(crate) fn show_options_dialog(
                 pick("更新与协作", "Updates & Collab"),
                 pick("错误检查", "Error Checking"),
             ];
-            ui_kit::dialog_tabs(ui, opts.tab, &tab_labels);
-            ui.add_space(6.0);
-            let max_body_h = (ctx.screen_rect().height() - 136.0).max(240.0);
+            let body_h = (ctx.screen_rect().height() - 164.0).clamp(240.0, 640.0);
+            let mut body = ui_kit::dialog_side_tabs(ui, opts.tab, &tab_labels, body_h);
             egui::ScrollArea::vertical()
                 .id_salt(("options_tab_body", *opts.tab))
-                .auto_shrink([false, true])
-                .max_height(max_body_h)
-                .show(ui, |ui| match *opts.tab {
+                .auto_shrink([false, false])
+                .show(&mut body, |ui| {
+                // 给滚动条让位，右侧控件不贴边。
+                ui.set_max_width(ui.available_width() - 10.0);
+                match *opts.tab {
                 0 => {
                     let cur_accent = theme::AppAccent::from_u8(opts.prefs.accent);
                     dlg_section(ui, pick("界面主题", "Theme"));
@@ -1702,8 +1704,9 @@ pub(crate) fn show_options_dialog(
                         .color(pal.text_weak),
                     );
                 }
+                }
+                ui_kit::scroll_to_focused_control(ui);
             });
-            ui.add_space(8.0);
             ui_kit::footer(ui, |ui| {
                 if ui_kit::primary_button(ui, pick("完成", "Done")).clicked() {
                     open = false;

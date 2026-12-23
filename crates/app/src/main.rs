@@ -16,6 +16,7 @@ mod collab_media;
 mod collab_outbox;
 mod collab_session;
 mod doc_session;
+mod action_feedback;
 mod app_state;
 use app_state::{
     AppRuntimeState, AppWorkspaceState, CellSheetDialogsState, ChromeState, ClipboardState,
@@ -187,6 +188,8 @@ mod xls_perf_ux_tests;
 mod edit_regression_tests;
 #[cfg(test)]
 mod edit_filter_regression_tests;
+#[cfg(test)]
+mod companion_window_tests;
 #[cfg(test)]
 mod wps_regression_tests;
 #[cfg(test)]
@@ -2253,6 +2256,8 @@ impl fill_ops::FillOpHost for SheetApp {
 #[derive(Default)]
 pub(crate) struct DvEditMeta {
     rects: Vec<(u32, u32, u32, u32)>,
+    /// `rects` 所属工作表的身份与坐标版本。窗口不锁表格，打开期间可能切表或增删行列。
+    target: Option<(u64, u64)>,
     source_rule: Option<sheetcore::dv::DataValidation>,
     has_other_same: bool,
     apply_to_same: bool,
@@ -2725,6 +2730,7 @@ impl SheetApp {
                 last_saved_win_geom: None,
                 win_geom_dirty_at: None,
                 status_at: 0.0,
+                feedback: Default::default(),
                 status_seen: String::new(),
                 status_level: app_state::StatusLevel::Info,
                 status_explicit_text: None,
@@ -6771,6 +6777,7 @@ impl SheetApp {
         let actions = data_dialogs_ui::show_cf_manager(
             ctx,
             &mut data_dialogs_ui::CfManagerCtx {
+                rule_dlg_open: self.dialogs.cell_sheet.cf_rule_dlg.is_some(),
                 open: &mut self.dialogs.cell_sheet.cf_mgr,
                 doc_uid,
                 wb_epoch,

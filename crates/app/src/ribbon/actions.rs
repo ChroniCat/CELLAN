@@ -6,8 +6,20 @@
 use eframe::egui;
 
 use super::CtlState;
+use crate::chart_ctx_menu::{ChartCtxAction, cartesian_kind, trendline_capable_kind};
 use crate::selection_edit::SelectionEdit;
 use crate::{cell_name, col_label, ui_prefs, FormatPainter, SheetApp};
+
+/// 内容可改的图表；扩展图表与未建模图种按只读保留，相应开关置灰。
+fn editable_chart(c: &sheetcore::charts::Chart) -> bool {
+    !c.is_chartex && !matches!(c.kind, sheetcore::charts::ChartKind::Unknown)
+}
+
+/// `ChartTheme:<代码>` 对应的配色主题；代码不认识时返回 `None`，不落到默认主题。
+pub(super) fn ribbon_chart_theme(action: &str) -> Option<sheetcore::charts::ChartThemeId> {
+    let code = action.strip_prefix("ChartTheme:")?;
+    sheetcore::charts::ChartThemeId::all().iter().copied().find(|t| t.code() == code)
+}
 
 /// Border entries are ordered left, right, top, bottom. None preserves the original edge.
 pub(super) fn preset_edges(action: &str, outside: [bool; 4], pen: u8) -> [Option<u8>; 4] {
@@ -551,9 +563,41 @@ impl SheetApp {
                 });
             }
             "ChartToggleTrendline" => {
+                let ch = self.chart_at_sel();
+                st.checked =
+                    ch.is_some_and(|c| c.series.iter().any(|s| !s.trendlines.is_empty()));
+                // 饼图、雷达图等没有趋势线；已带趋势线的外来图表仍允许移除。
+                st.enabled = ch.is_some_and(|c| {
+                    editable_chart(c) && (st.checked || trendline_capable_kind(c.kind))
+                });
+            }
+            "ChartTypeMenu" | "ChartThemeMenu" => {
+                st.enabled = self.chart_at_sel().is_some_and(editable_chart);
+            }
+            "ChartToggleTitle" => {
+                let ch = self.chart_at_sel();
+                st.checked = ch.is_some_and(|c| !c.title.is_empty());
+                st.enabled = ch.is_some_and(editable_chart);
+            }
+            "ChartToggleLegend" => {
+                let ch = self.chart_at_sel();
+                st.checked = ch.is_some_and(|c| c.legend);
+                st.enabled = ch.is_some_and(editable_chart);
+            }
+            "ChartToggleGridlines" => {
+                let ch = self.chart_at_sel().filter(|c| cartesian_kind(c.kind));
+                st.checked = ch.is_some_and(|c| c.y_axis.show_major_grid);
+                st.enabled = ch.is_some_and(editable_chart);
+            }
+            a if a.starts_with("ChartKind:") => {
                 st.checked = self
                     .chart_at_sel()
-                    .is_some_and(|c| c.series.iter().any(|s| !s.trendlines.is_empty()));
+                    .is_some_and(|c| a.strip_prefix("ChartKind:") == Some(c.kind.ext_code()));
+            }
+            a if a.starts_with("ChartTheme:") => {
+                st.checked = self
+                    .chart_at_sel()
+                    .is_some_and(|c| ribbon_chart_theme(a) == Some(c.style.theme));
             }
             "ChartToggleFitToCells" => {
                 let ch = self.chart_at_sel();
@@ -2372,11 +2416,26 @@ impl SheetApp {
                 }
             }
             "ChartSwitchRowCol" => self.switch_selected_chart_row_col(),
-            "ChartCycleTheme" => self.cycle_selected_chart_theme(),
             "ChartToggleFitToCells" => {
                 self.toggle_selected_chart_fit_to_cells();
             }
             "ChartFilter" => self.open_chart_filter_for_selected(ctx),
+            "ChartToggleTitle" => self.selected_chart_action(ChartCtxAction::ToggleTitle),
+            "ChartToggleLegend" => self.selected_chart_action(ChartCtxAction::ToggleLegend),
+            "ChartToggleGridlines" => self.selected_chart_action(ChartCtxAction::ToggleMajorGrid),
+            "ChartCopyPicture" => self.selected_chart_action(ChartCtxAction::CopyAsPicture),
+            a if a.starts_with("ChartKind:") => {
+                if let Some(kind) =
+                    a.strip_prefix("ChartKind:").and_then(sheetcore::charts::ChartKind::from_ext_code)
+                {
+                    self.selected_chart_action(ChartCtxAction::ChangeKind(kind));
+                }
+            }
+            a if a.starts_with("ChartTheme:") => {
+                if let Some(theme) = ribbon_chart_theme(a) {
+                    self.selected_chart_action(ChartCtxAction::SetTheme(theme));
+                }
+            }
             "ChartToggleLabels" => self.toggle_selected_chart_labels(),
             "ChartToggleTrendline" => self.toggle_selected_chart_trendline(),
             "ChartExportSvg" => {
