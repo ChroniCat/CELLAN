@@ -453,7 +453,11 @@ fn precompute_mid_nodes(nodes: &mut [Node]) {
             }
             Node::Split { ctl, .. } => {
                 let is_sum = ctl.id == "AutoSum";
-                let fw = (ctl.id == "DataValidationBtn").then_some(82.0);
+                let fw = match ctl.id.as_str() {
+                    "DataValidationBtn" => Some(82.0),
+                    "ImportWorkbook" => Some(90.0),
+                    _ => None,
+                };
                 ctl.mid = build_mid_ctl(ctl, is_sum, fw, is_sum.then_some(15.0));
             }
             Node::Menu(m) => {

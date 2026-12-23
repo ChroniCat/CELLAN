@@ -108,6 +108,8 @@ pub struct UiPrefs {
     pub gpu_backend_env: String,
     /// 是否已完成或跳过首次协作/批注显示名引导
     pub name_onboarded: bool,
+    /// 编辑区可视防泄密水印叠加开关（默认关闭；与打印水印共享 `sheet.page.watermark` 配置）
+    pub grid_watermark: bool,
 }
 
 impl Default for UiPrefs {
@@ -154,6 +156,7 @@ impl Default for UiPrefs {
             gpu_backend: String::new(),
             gpu_backend_env: String::new(),
             name_onboarded: false,
+            grid_watermark: false,
         }
     }
 }
@@ -556,6 +559,7 @@ impl UiPrefs {
                     me.gpu_backend_env = sanitize_ini_value(v);
                 }
                 "name_onboarded" => me.name_onboarded = v == "1",
+                "grid_watermark" => me.grid_watermark = v == "1",
                 _ => {}
             }
         }
@@ -608,6 +612,7 @@ impl UiPrefs {
         text.push_str(if self.flash_fill_preview { "flash_fill_preview=1\n" } else { "flash_fill_preview=0\n" });
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
         text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
+        text.push_str(if self.grid_watermark { "grid_watermark=1\n" } else { "grid_watermark=0\n" });
         text.push_str(&format!("lang={}\n", self.lang.min(2)));
         text.push_str(&format!("stat_num_sep={}\n", if self.stat_num_sep <= 2 { self.stat_num_sep } else { 0 }));
         text.push_str(&format!("accent={}\n", crate::theme::AppAccent::from_u8(self.accent) as u8));

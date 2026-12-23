@@ -7,6 +7,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod files;
 mod file_password;
+mod file_sharing_ui;
 mod csv_import;
 mod bg_gate;
 mod sheet_edit_target;
@@ -115,6 +116,7 @@ mod flash_ghost;
 use flash_fill::FlashFillSession;
 pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
+pub(crate) mod ai_quick_actions;
 mod ai_runtime;
 mod ai_sandbox;
 mod comments_panel;
@@ -3221,6 +3223,7 @@ impl SheetApp {
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,
+                    file_sharing_dlg: None,
                     file_passwords: Default::default(),
                 },
                 collab_chart_app: CollabChartAppDialogsState {
@@ -5309,6 +5312,83 @@ impl SheetApp {
         let kind = sheetcore::sync::SheetMetaKind::ClearOpenPassword { password };
         if self.commit_peer_eq_meta(0, "取消打开密码", kind).unwrap_or(false) && !was_guest {
             self.status = "已取消打开密码，保存后生效".into();
+        }
+    }
+
+    pub(crate) fn open_file_sharing_dialog(&mut self) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        if self.net.is_some() || self.doc.collab.room_lost {
+            self.status = crate::i18n::pick(
+                "协同编辑期间暂不支持修改「修改密码与只读建议」，请先退出协作后再操作",
+                "Modify password & read-only recommendation cannot be changed during collaboration",
+            )
+            .into();
+            return;
+        }
+        let user_name = load_display_name_from(&self.app.prefs.user_name);
+        self.dialogs.security.file_sharing_dlg = Some(Box::new(
+            file_sharing_ui::FileSharingDialog::new(
+                self.doc_uid,
+                self.wb.file_sharing.as_ref(),
+                &user_name,
+            ),
+        ));
+    }
+
+    pub(crate) fn toggle_grid_watermark(&mut self) {
+        let next = !self.app.prefs.grid_watermark;
+        self.app.prefs.grid_watermark = next;
+        self.app.prefs.save();
+        let mut seeded = false;
+        let si = self.sheet_idx;
+        if next && !self.wb.sheet(si).page.watermark.is_active() {
+            let before = self.wb.sheet(si).page.clone();
+            let mut after = before.clone();
+            let user_name = load_display_name_from(&self.app.prefs.user_name);
+            if crate::grid::watermark_overlay::default_grid_watermark_if_empty(
+                &mut after.watermark,
+                &user_name,
+            ) {
+                seeded = matches!(
+                    self.commit_peer_eq_meta(
+                        si,
+                        "启用编辑区水印",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    ),
+                    Ok(true)
+                );
+            }
+        }
+        self.status = crate::grid::watermark_overlay::grid_watermark_status_hint(
+            next,
+            seeded,
+            &self.wb.sheet(self.sheet_idx).page.watermark,
+        );
+    }
+
+    fn draw_file_sharing_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.security.file_sharing_dlg.take() else {
+            return;
+        };
+        match dlg.show(ctx) {
+            file_sharing_ui::FileSharingEvent::None => {
+                self.dialogs.security.file_sharing_dlg = Some(dlg);
+            }
+            file_sharing_ui::FileSharingEvent::Close => {}
+            file_sharing_ui::FileSharingEvent::Apply {
+                doc_uid,
+                sharing,
+                status_message,
+            } => {
+                if doc_uid == self.doc_uid {
+                    self.apply_workbook_file_sharing(sharing, status_message);
+                }
+            }
         }
     }
 
@@ -13197,6 +13277,8 @@ impl SheetApp {
             link_count: self.wb.links.len(),
             file_size_txt,
             has_encryption: self.wb.has_open_password(),
+            has_file_sharing_password: self.wb.file_sharing.as_ref().is_some_and(|f| f.has_password()),
+            read_only_recommended: self.wb.file_sharing.as_ref().is_some_and(|f| f.read_only_recommended),
             recent_entries,
             share,
             my_templates,
@@ -13259,6 +13341,12 @@ impl SheetApp {
                 backstage_ui::BackstageAction::OpenEncryptDialog => {
                     self.dialogs.security.enc_dlg =
                         Some(doc_io::dialogs::EncryptDialog::set(self.doc_uid));
+                }
+                backstage_ui::BackstageAction::OpenFileSharingDialog => {
+                    self.open_file_sharing_dialog();
+                }
+                backstage_ui::BackstageAction::OpenBatchConvert => {
+                    self.open_data_tool("BatchConvert");
                 }
                 backstage_ui::BackstageAction::CreateFromTemplate(ti) => {
                     self.create_from_template(ti);
@@ -15117,6 +15205,8 @@ impl SheetApp {
             is_ext_pivot: !is_native_pivot && self.external_pivot_at(self.sel).is_some(),
             pivot_sidebar_open: self.is_external_pivot_sidebar_open(),
             audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
+            has_formula: crate::ai_quick_actions::can_explain_formula(&self.wb, self.sheet_idx, self.sel),
+            formula_is_error: crate::ai_quick_actions::active_cell_is_formula_error(&self.wb, self.sheet_idx, self.sel),
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
@@ -16864,6 +16954,7 @@ impl SheetApp {
             || self.dialogs.security.pw_prompt.is_some()
             || self.dialogs.security.modify_password_prompt.is_some()
             || self.dialogs.security.enc_dlg.is_some()
+            || self.dialogs.security.file_sharing_dlg.is_some()
             || self.dialogs.security.file_passwords.asking(self.doc_uid)
             || self.dialogs.cell_sheet.rich_dlg.is_some()
             || self.dialogs.security.resign_dialog.is_some()
@@ -17000,7 +17091,8 @@ impl SheetApp {
             | (((self.dialogs.security.pw_prompt.is_some()
                 || self.dialogs.security.file_passwords.asking(self.doc_uid)) as u64) << 36)
             | ((self.dialogs.security.modify_password_prompt.is_some() as u64) << 37)
-            | ((self.dialogs.security.enc_dlg.is_some() as u64) << 38)
+            | (((self.dialogs.security.enc_dlg.is_some()
+                || self.dialogs.security.file_sharing_dlg.is_some()) as u64) << 38)
             | ((self.dialogs.cell_sheet.rich_dlg.is_some() as u64) << 39)
             | ((self.dialogs.security.resign_dialog.is_some() as u64) << 40)
             | ((self.dialogs.security.native_edit_dialog.is_some() as u64) << 41)
@@ -17337,6 +17429,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn run_phase2_chart_and_find_scan(&mut self, ctx: &egui::Context) {
         self.chart_dialog(ctx);
         self.show_wps_data_tools(ctx);
+        self.draw_file_sharing_dialog(ctx);
         self.draw_modern_chart_manager(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
@@ -20996,6 +21089,8 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::RequestSort { col, asc } => self.request_sort(col, asc),
             Op::RequestMultiSort => { self.request_multi_sort(); }
             Op::OpenFormatDialog => self.open_format_dialog(),
+            Op::OpenDataTool(action) => self.open_data_tool(action),
+            Op::InvokeAiQuickAction(kind) => self.invoke_ai_quick_action(kind),
             Op::OpenHyperlinkAtSel => self.open_hyperlink_at_sel(),
             Op::OpenHyperlinkDialog => { self.open_hyperlink_dialog(); }
             Op::ToggleMerge(m) => self.toggle_merge(m),

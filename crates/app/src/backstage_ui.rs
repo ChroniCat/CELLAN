@@ -35,6 +35,8 @@ pub(crate) struct BackstageCtx {
     pub(crate) link_count: usize,
     pub(crate) file_size_txt: Option<String>,
     pub(crate) has_encryption: bool,
+    pub(crate) has_file_sharing_password: bool,
+    pub(crate) read_only_recommended: bool,
     pub(crate) recent_entries: Vec<HomeRecentEntry>,
     pub(crate) share: Option<BackstageShareInfo>,
     /// 仅「新建」页需要。
@@ -62,6 +64,8 @@ pub(crate) enum BackstageAction {
     RegisterFileAssoc,
     ClearOpenPassword,
     OpenEncryptDialog,
+    OpenFileSharingDialog,
+    OpenBatchConvert,
     CreateFromTemplate(usize),
     UseMyTemplate(String),
     ManageTemplates,
@@ -468,6 +472,15 @@ pub(crate) fn show_backstage(
                                         } else if ui_kit::secondary_button(ui, pick("用密码加密…", "Encrypt with Password…")).clicked() {
                                             actions.push(BackstageAction::OpenEncryptDialog);
                                         }
+                                        let sharing_btn = if bs.has_file_sharing_password || bs.read_only_recommended {
+                                            pick("修改密码与只读建议（已启用）…", "Modify Password & Read-Only (Active)…")
+                                        } else {
+                                            pick("修改密码与只读建议…", "Modify Password & Read-Only…")
+                                        };
+                                        if ui_kit::secondary_button(ui, sharing_btn).clicked() {
+                                            actions.push(BackstageAction::OpenFileSharingDialog);
+                                            close = true;
+                                        }
                                     });
                                     if let Some(cb) = render_audit.take() {
                                         ui.add_space(4.0);
@@ -617,6 +630,15 @@ pub(crate) fn show_backstage(
                                 }
                                 if ui_kit::secondary_button(ui, pick("导出高清图片…", "Export HD Image…")).clicked() {
                                     actions.push(BackstageAction::ExportImage);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    pick("批量格式转换…", "Batch Convert Files…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(BackstageAction::OpenBatchConvert);
                                     close = true;
                                 }
                                 if ui_kit::secondary_button(
@@ -1788,6 +1810,8 @@ mod tests {
             link_count: 0,
             file_size_txt: None,
             has_encryption: false,
+            has_file_sharing_password: false,
+            read_only_recommended: false,
             recent_entries: Vec::new(),
             share: None,
             my_templates: Vec::new(),
@@ -1960,6 +1984,8 @@ mod tests {
             link_count: 0,
             file_size_txt: None,
             has_encryption: false,
+            has_file_sharing_password: false,
+            read_only_recommended: false,
             recent_entries: Vec::new(),
             share: None,
             my_templates: Vec::new(),

@@ -3476,6 +3476,110 @@ impl SheetApp {
         .map_err(|e| e.message().to_owned())
     }
 
+    /// Apply or clear a single/double diagonal header atomically as a single undoable transaction.
+    pub(crate) fn execute_diagonal_header_tx(
+        &mut self,
+        sheet: usize,
+        plan: sheetcore::diagonal_header::DiagonalHeaderPlan,
+    ) -> Result<(), String> {
+        let label = if plan.is_clear {
+            "清除斜线表头"
+        } else {
+            "设置斜线表头"
+        };
+        if self.net.is_some() || self.doc.collab.room_lost {
+            if plan.next_textboxes.is_some() {
+                return Err(
+                    "双斜线表头包含矢量斜线对象，暂不支持在实时协作房间内一步应用，请退出协作或使用单斜线模式"
+                        .into(),
+                );
+            }
+            let mut paste = sheetcore::tx::SheetPasteIntent::new(sheet);
+            let cell = plan.cell_text.as_ref().map(|t| {
+                if t.is_empty() {
+                    sheetcore::model::Cell::default()
+                } else {
+                    sheetcore::model::Cell {
+                        value: sheetcore::model::Value::text(t.as_str()),
+                        formula: None,
+                    }
+                }
+            });
+            paste.writes.push(sheetcore::tx::PasteCellWrite {
+                row: plan.anchor.0,
+                col: plan.anchor.1,
+                cell,
+                dynamic: None,
+                style: Some(sheetcore::tx::PasteStyleWrite::Style {
+                    style: plan.anchor_style.clone(),
+                    quote_prefix: false,
+                }),
+                rich: if plan.cell_text.is_some() {
+                    sheetcore::tx::PasteRichWrite::Clear
+                } else {
+                    sheetcore::tx::PasteRichWrite::Preserve
+                },
+            });
+            if let Some((col_idx, w)) = plan.col_width {
+                paste.col_widths.push((col_idx, w));
+            }
+            let mut req = AccessRequirements::for_sheet(sheet);
+            if plan.cell_text.is_some() {
+                req.content_cells.push(plan.anchor);
+            }
+            req.format_cell_coords.push(plan.anchor);
+            req.format_cells = true;
+            req.format_cols = !paste.col_widths.is_empty();
+            self.execute_sheet_paste_edit(
+                paste,
+                &req,
+                label,
+                (sheet, plan.anchor.0, plan.anchor.1),
+            )
+            .map_err(|e| match e {
+                TxError::WriteBlocked | TxError::CollabRejected => self.status.clone(),
+                TxError::NoOp => "当前斜线表头配置未产生变化".into(),
+                other => format!("{label}失败：{other:?}"),
+            })?;
+            return Ok(());
+        }
+        let focus = (sheet, plan.anchor.0, plan.anchor.1);
+        self.execute_local_tx(
+            TxIntent::DiagonalHeader {
+                sheet,
+                plan: Box::new(plan),
+            },
+            Some(label.into()),
+            focus,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            TxError::WriteBlocked => "工作表或目标单元格受保护，无法修改斜线表头".into(),
+            TxError::NoOp => "当前斜线表头配置未产生变化".into(),
+            other => format!("{label}失败：{other:?}"),
+        })
+    }
+
+    /// Update workbook `fileSharing` policy (modify password / read-only recommended) cleanly.
+    pub(crate) fn apply_workbook_file_sharing(
+        &mut self,
+        sharing: Option<sheetcore::file_sharing::FileSharing>,
+        status: String,
+    ) {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            self.status = crate::i18n::pick(
+                "协同编辑期间暂不支持修改「修改密码与只读建议」，请先退出协作后再操作",
+                "Modify password & read-only recommendation cannot be changed during collaboration",
+            )
+            .into();
+            return;
+        }
+        self.wb.file_sharing = sharing;
+        self.wb.protection_dirty = true;
+        self.finish_post_mutation_effects(&RecalcScope::None, false, false, false, None);
+        self.status = status;
+    }
+
     /// Shared images travel in the existing conditional paste protocol. Never publish
     /// a standalone DISPIMG formula before peers have the matching image bytes.
     pub(crate) fn submit_sandbox_image_batches(

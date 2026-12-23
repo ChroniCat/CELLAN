@@ -310,6 +310,7 @@ impl SheetApp {
             "ShowHeadings" | "ViewHeadings" => st.checked = self.doc.view.show_headings,
             "ShowFormulaBar" => st.checked = self.app.show_formula_bar,
             "TextSpill" => st.checked = self.app.text_spill,
+            "ToggleGridWatermark" => st.checked = self.app.prefs.grid_watermark,
             "ShowFormulas" => st.checked = self.doc.view.show_formulas,
             "ShowAllComments" => st.checked = self.app.show_all_comments,
             "CommentsPanel" => {
@@ -2096,6 +2097,8 @@ impl SheetApp {
             }
             "ShowFormulaBar" => self.app.show_formula_bar = !self.app.show_formula_bar,
             "TextSpill" => self.app.text_spill = !self.app.text_spill,
+            "ToggleGridWatermark" => self.toggle_grid_watermark(),
+            "FileSharing" => self.open_file_sharing_dialog(),
             "Zoom100" => self.set_zoom(1.0),
             "ToggleFileTree" => {
                 use crate::app_state::{CloseReason, RightSidebarSlot};
@@ -2521,6 +2524,7 @@ impl SheetApp {
             "LoadImageLinks" => self.enable_image_links(),
             "MergeTables" | "SplitTable" | "LookupFill" | "ReconcileTables" | "TextBatch" => self.open_data_tool(action),
             "Payslip" | "RowColClean" | "TableReshape" => self.open_data_tool(action),
+            "PdfImport" | "ImageToTable" | "TranslateCells" | "BatchConvert" | "DiagonalHeader" => self.open_data_tool(action),
             "SheetDirectory" | "ManageWorksheets" => self.open_data_tool(action),
             "IdBirthday" | "IdSex" | "IdCheck" => self.open_data_tool(action),
             "RmbText" | "MaskPhone" | "MaskCard" => self.open_data_tool(action),

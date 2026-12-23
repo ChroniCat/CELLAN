@@ -896,6 +896,8 @@ pub struct AiState {
     pub(crate) rollouts_scanned_doc: Option<(u64, Option<std::path::PathBuf>)>,
     pending_rollout_resume: Option<turn::PendingRolloutResume>,
     pub(crate) last_compaction_notice: Option<String>,
+    /// Multimodal image attachments staged in the AI sidebar composer for the next turn.
+    pub(crate) pending_images: Vec<crate::ai_runtime::protocol::ImageAttachment>,
 }
 
 fn ai_demo_enabled() -> bool {
@@ -1212,6 +1214,7 @@ impl Default for AiState {
             rollouts_scanned_doc: None,
             pending_rollout_resume: None,
             last_compaction_notice: None,
+            pending_images: Vec::new(),
         }
     }
 }
@@ -1501,6 +1504,7 @@ impl AiState {
         self.confirm_new_chat = false;
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
+        self.pending_images.clear();
         self.clear_render_caches();
         self.clear_sandbox_mounts();
     }
@@ -3284,6 +3288,9 @@ impl SheetApp {
         let mut clear_chat = false;
         let mut pick_ro_files = false;
         let mut pick_ro_mount = false;
+        let mut pick_vision_image = false;
+        let mut paste_vision_image = false;
+        let mut remove_vision_image: Option<usize> = None;
         let mut remove_ro_mount: Option<usize> = None;
         let mut pick_output_dir = false;
         let mut clear_output_dir = false;
@@ -5179,6 +5186,23 @@ impl SheetApp {
                                 let avail_w = ui.available_width();
                                 ui.set_max_width(avail_w);
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, if compact_composer { 2.0 } else { 5.0 });
+
+                                if !self.ai.pending_images.is_empty() && !compact_composer {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        for (img_idx, img) in self.ai.pending_images.iter().enumerate() {
+                                            let lbl = if img.label.trim().is_empty() {
+                                                format!("image_{}", img_idx + 1)
+                                            } else {
+                                                img.label.clone()
+                                            };
+                                            let chip_txt = format!("🖼 {lbl} ×");
+                                            if ui_kit::compact_button(ui, &chip_txt).clicked() && !self.ai.busy {
+                                                remove_vision_image = Some(img_idx);
+                                            }
+                                        }
+                                    });
+                                }
 
                                 let te_resp = egui::ScrollArea::vertical()
                                     .id_salt("ai_composer_scroll")
@@ -7269,7 +7293,7 @@ impl SheetApp {
         {
             let has_custom_out = self.ai.sandbox_output_dir.is_some();
             let menu_w = 216.0_f32;
-            let row_count = if has_custom_out { 4 } else { 3 };
+            let row_count = if has_custom_out { 6 } else { 5 };
             let menu_h = 12.0 + (row_count as f32) * 28.0 + 9.0 + 20.0;
             let screen = ctx.screen_rect();
             let desired_x = anchor
@@ -7329,6 +7353,36 @@ impl SheetApp {
                             .clicked()
                             {
                                 pick_ro_mount = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            if ai_attach_menu_row(
+                                ui,
+                                egui::Id::new("ai_menu_paste_image"),
+                                Icon::PastePic,
+                                crate::i18n::pick("粘贴截图（多模态）", "Paste Screenshot (Vision)"),
+                                crate::i18n::pick(
+                                    "将剪贴板图片随本轮消息发给多模态 AI 模型分析",
+                                    "Attach a clipboard screenshot to this turn for multimodal vision analysis",
+                                ),
+                            )
+                            .clicked()
+                            {
+                                paste_vision_image = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            if ai_attach_menu_row(
+                                ui,
+                                egui::Id::new("ai_menu_pick_image"),
+                                Icon::Image,
+                                crate::i18n::pick("附加图片（多模态）…", "Attach Image (Vision)…"),
+                                crate::i18n::pick(
+                                    "选择本地图片并随本轮消息发给多模态 AI 模型分析",
+                                    "Attach a local image file to this turn for multimodal vision analysis",
+                                ),
+                            )
+                            .clicked()
+                            {
+                                pick_vision_image = true;
                                 self.ai.attach_menu_open = false;
                             }
                             let (sep_r, _) = ui.allocate_exact_size(
@@ -7432,6 +7486,87 @@ impl SheetApp {
                 self.ai.add_sandbox_mount(self.doc_uid, dir);
             }
         }
+        if let Some(idx) = remove_vision_image
+            && !self.ai.busy
+            && idx < self.ai.pending_images.len()
+        {
+            self.ai.pending_images.remove(idx);
+        }
+        if paste_vision_image && !self.ai.busy {
+            if self.ai.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
+                self.ai.status_hint = crate::i18n::pick(
+                    "单轮最多附加 8 张图片",
+                    "At most 8 images can be attached per message",
+                )
+                .to_owned();
+            } else {
+                match crate::wps_data_tools::image_table::load_clipboard_image() {
+                    Ok(prepared) => {
+                        self.ai.status_hint = format!(
+                            "{} ({})",
+                            crate::i18n::pick("已附加截图", "Attached screenshot"),
+                            prepared.label
+                        );
+                        self.ai.pending_images.push(prepared.attachment);
+                    }
+                    Err(err) => {
+                        self.ai.status_hint = err;
+                    }
+                }
+            }
+        }
+        if pick_vision_image && !self.ai.busy {
+            if self.ai.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
+                self.ai.status_hint = crate::i18n::pick(
+                    "单轮最多附加 8 张图片",
+                    "At most 8 images can be attached per message",
+                )
+                .to_owned();
+            } else if let Some(path) = rfd::FileDialog::new()
+                .set_title(crate::i18n::pick("附加多模态图片", "Attach Image for Vision AI"))
+                .add_filter(
+                    crate::i18n::pick("图片文件", "Images"),
+                    crate::wps_data_tools::image_table::IMAGE_EXTENSIONS,
+                )
+                .pick_file()
+            {
+                const MAX_VISION_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+                let res = std::fs::metadata(&path)
+                    .map_err(|e| format!("读取图片失败：{e}"))
+                    .and_then(|meta| {
+                        if meta.len() > MAX_VISION_IMAGE_FILE_BYTES {
+                            Err(crate::i18n::pick(
+                                "图片文件超过 32 MB 上限，请先裁剪或压缩后再附加",
+                                "Image file exceeds the 32 MB limit",
+                            )
+                            .to_owned())
+                        } else {
+                            std::fs::read(&path).map_err(|e| format!("读取图片失败：{e}"))
+                        }
+                    })
+                    .and_then(|bytes| {
+                        let label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_owned();
+                        crate::wps_data_tools::image_table::prepare_image_bytes(&bytes, label)
+                    });
+                match res {
+                    Ok(prepared) => {
+                        self.ai.status_hint = format!(
+                            "{} ({})",
+                            crate::i18n::pick("已附加图片", "Attached image"),
+                            prepared.label
+                        );
+                        self.ai.pending_images.push(prepared.attachment);
+                    }
+                    Err(err) => {
+                        self.ai.status_hint = err;
+                    }
+                }
+            }
+        }
         if let Some(idx) = remove_ro_mount
             && !self.ai.busy
         {
@@ -7483,6 +7618,30 @@ impl SheetApp {
             self.steer_ai_turn(steer_msg);
         } else if let Some((display, wire)) = send_prompt {
             self.start_ai_prompt_with_wire(display, wire);
+        }
+    }
+
+    /// Invoke one of the 4 WPS-AI-style selection quick actions from Ribbon or cell context menu.
+    pub(crate) fn invoke_ai_quick_action(&mut self, kind: crate::ai_quick_actions::AiQuickKind) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let rects = self.sel_rects();
+        let prompt = crate::ai_quick_actions::build_quick_prompt(
+            kind,
+            &self.wb,
+            self.sheet_idx,
+            self.sel,
+            &rects,
+        );
+        self.ai.open = true;
+        self.ai.settings_open = false;
+        self.ai.attach_menu_open = false;
+        if prompt.auto_submit && !self.ai.busy {
+            self.start_ai_prompt_with_wire(prompt.display_text, Some(prompt.wire_text));
+        } else {
+            self.ai.draft = prompt.wire_text;
+            self.ai.request_input_focus = true;
         }
     }
 }

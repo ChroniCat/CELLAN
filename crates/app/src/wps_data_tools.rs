@@ -1,23 +1,32 @@
 mod clean;
+mod convert;
+mod diagonal_header;
+pub(crate) mod image_table;
 mod lookup;
 mod manage;
 mod merge;
 mod pair;
 mod payslip;
+mod pdf_import;
 mod reconcile;
 mod reshape;
 mod split;
 mod text_batch;
+mod translate;
 
 use crate::SheetApp;
 use anyhow::{Result, ensure};
 use clean::{CleanEvent, CleanPanel, CleanPlan};
+use convert::{ConvertEvent, ConvertOutput, ConvertPanel};
+use diagonal_header::{DiagonalHeaderEvent, DiagonalHeaderPanel};
 use eframe::egui;
+use image_table::{ImageTableEvent, ImageTableOutput, ImageTablePanel};
 use lookup::{LookupEvent, LookupPanel};
 use manage::{ManageEvent, ManageOutput, ManagePanel};
 use merge::{MergeEvent, MergeOutput, MergePanel, OpenTabBook};
 use pair::{FileRequest, OtherSource};
 use payslip::{PayslipEvent, PayslipOutput, PayslipPanel, PayslipTarget};
+use pdf_import::{PdfImportEvent, PdfImportOutput, PdfImportPanel, PdfImportTarget};
 use reconcile::{ReconcileEvent, ReconcilePanel};
 use reshape::{ReshapeEvent, ReshapeOutput, ReshapePanel, ReshapeTarget};
 use sheetcore::model::{Sheet, Value};
@@ -29,6 +38,7 @@ use std::{
     sync::Arc,
 };
 use text_batch::{TextBatchEvent, TextBatchPanel};
+use translate::{TranslateCommit, TranslateEvent, TranslatePanel};
 
 #[derive(Default)]
 pub(super) struct ToolsDialog {
@@ -42,6 +52,11 @@ pub(super) struct ToolsDialog {
     payslip: Option<Box<PayslipPanel>>,
     clean: Option<Box<CleanPanel>>,
     text: Option<Box<TextBatchPanel>>,
+    convert: Option<Box<ConvertPanel>>,
+    diagonal: Option<Box<DiagonalHeaderPanel>>,
+    image_table: Option<Box<ImageTablePanel>>,
+    pdf_import: Option<Box<PdfImportPanel>>,
+    translate: Option<Box<TranslatePanel>>,
 }
 
 impl SheetApp {
@@ -145,7 +160,17 @@ impl SheetApp {
         let reshape = (action == "TableReshape")
             .then(|| Box::new(ReshapePanel::new(current, self.sel)));
         let payslip = (action == "Payslip")
-            .then(|| Box::new(PayslipPanel::new(current, self.sel, folder)));
+            .then(|| Box::new(PayslipPanel::new(current, self.sel, folder.clone())));
+        let convert = (action == "BatchConvert")
+            .then(|| Box::new(ConvertPanel::new(folder.clone())));
+        let diagonal = (action == "DiagonalHeader")
+            .then(|| Box::new(DiagonalHeaderPanel::new(&self.split_view(), self.sheet_idx, self.sel)));
+        let image_table = (action == "ImageToTable")
+            .then(|| Box::new(ImageTablePanel::new(folder.clone())));
+        let pdf_import = (action == "PdfImport")
+            .then(|| Box::new(PdfImportPanel::new(folder)));
+        let translate = (action == "TranslateCells")
+            .then(|| Box::new(TranslatePanel::new(current, self.ai.cfg.clone())));
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
             merge,
@@ -157,6 +182,24 @@ impl SheetApp {
             payslip,
             clean: (action == "RowColClean").then(|| Box::new(CleanPanel::new(self.sel))),
             text: (action == "TextBatch").then(Box::default),
+            convert,
+            diagonal,
+            image_table,
+            pdf_import,
+            translate,
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn open_image_to_table_with_bytes(&mut self, bytes: Vec<u8>, label: String) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
+            document: self.doc_uid,
+            image_table: Some(Box::new(ImageTablePanel::with_image(bytes, label, folder))),
+            ..Default::default()
         });
     }
 
@@ -1357,6 +1400,444 @@ impl SheetApp {
         }
     }
 
+    fn show_convert_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.convert.as_mut() else { return };
+        match panel.show(ctx) {
+            ConvertEvent::None => {}
+            ConvertEvent::Close => return,
+            ConvertEvent::PickFiles => {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    crate::i18n::pick("电子表格", "Spreadsheets"),
+                    sheetcore::batch_convert::CONVERTIBLE_EXTENSIONS,
+                );
+                if let Some(dir) = panel.browse_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(paths) = dialog.pick_files() {
+                    panel.add_files(paths);
+                }
+            }
+            ConvertEvent::PickInputFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = panel.browse_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    panel.scan_folder(folder);
+                    ctx.request_repaint();
+                }
+            }
+            ConvertEvent::PickOutputFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = panel.output_dir().or_else(|| panel.browse_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    panel.set_output_dir(folder);
+                }
+            }
+            ConvertEvent::OpenFolder(folder) => {
+                if let Err(e) = crate::backup_center::open_folder_in_explorer(&folder) {
+                    panel.error = e;
+                }
+            }
+            ConvertEvent::Start => {
+                let asker = self.data_tool_asker();
+                panel.error = panel.start(Some(asker)).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            ConvertEvent::Finished {
+                succeeded,
+                skipped,
+                failed,
+                cancelled,
+                output_dir,
+            } => {
+                self.status = if cancelled {
+                    format!(
+                        "已停止批量转换（成功 {succeeded} / 跳过 {skipped} / 失败 {failed}）"
+                    )
+                } else {
+                    format!(
+                        "批量转换完成：成功 {succeeded} / 跳过 {skipped} / 失败 {failed}（{}）",
+                        output_dir.display()
+                    )
+                };
+            }
+            ConvertEvent::CommitReport(output) => {
+                match self.commit_convert_report(d.document, output) {
+                    Ok(()) => return,
+                    Err(e) => panel.error = e.to_string(),
+                }
+            }
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn commit_convert_report(&mut self, doc_uid: u64, output: ConvertOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        self.commit_settled_tool_sheets(
+            output.sheets,
+            &output.styles,
+            Default::default(),
+            "批量转换报告",
+            "未能插入转换报告表",
+            output.summary,
+        )
+    }
+
+    fn show_diagonal_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.diagonal.as_mut() else { return };
+        let ev = panel.show(ctx, &self.split_view(), self.sheet_idx);
+        match ev {
+            DiagonalHeaderEvent::None => {}
+            DiagonalHeaderEvent::Close => return,
+            DiagonalHeaderEvent::Commit(plan) | DiagonalHeaderEvent::Clear(plan) => {
+                if d.document != self.doc_uid {
+                    return;
+                }
+                if !self.finish_pending_edit() {
+                    panel.error = self.status.clone();
+                } else {
+                    let msg = diagonal_header::done_message(&plan);
+                    match self.execute_diagonal_header_tx(self.sheet_idx, plan) {
+                        Ok(()) => {
+                            if self.net.is_none() {
+                                self.status = msg;
+                            }
+                            return;
+                        }
+                        Err(err) => panel.error = err,
+                    }
+                }
+            }
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn show_image_table_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.image_table.as_mut() else { return };
+        let ev = panel.show(ctx, &self.split_view(), self.sheet_idx, self.sel, &self.ai.cfg);
+        match ev {
+            ImageTableEvent::None => {}
+            ImageTableEvent::Close => return,
+            ImageTableEvent::PickImageFile => {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    crate::i18n::pick("图片文件", "Images"),
+                    image_table::IMAGE_EXTENSIONS,
+                );
+                if let Some(dir) = panel.folder.as_deref() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    panel.load_image_file(&path);
+                }
+            }
+            ImageTableEvent::OpenAiSettings => {
+                self.ai.open = true;
+                self.ai.settings_open = true;
+            }
+            ImageTableEvent::Commit(output) => match self.commit_image_table(d.document, output) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn commit_image_table(&mut self, doc_uid: u64, output: ImageTableOutput) -> Result<()> {
+        use crate::tx_exec::{AccessRequirements, ValuesBatchOutcome};
+        use sheetcore::tx::TxError;
+
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        match output {
+            ImageTableOutput::Workbook { book, summary } => {
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = summary;
+                Ok(())
+            }
+            ImageTableOutput::Sheet {
+                sheets,
+                styles,
+                images,
+                summary,
+            } => self.commit_settled_tool_sheets(
+                sheets,
+                &styles,
+                images,
+                "图片转表格",
+                "未能加入识别结果表",
+                summary,
+            ),
+            ImageTableOutput::Paste {
+                sheet_identity,
+                mut plan,
+                summary,
+            } => {
+                let si = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == sheet_identity && !s.hidden)
+                    .ok_or_else(|| anyhow::anyhow!("目标工作表已不存在或被隐藏"))?;
+                plan.intent.sheet = si;
+                let mut req = AccessRequirements::for_sheet(si);
+                let mut any_style = false;
+                for w in &plan.intent.writes {
+                    if w.cell.is_some() {
+                        req.content_cells.push((w.row, w.col));
+                    }
+                    if w.style.is_some() {
+                        req.format_cell_coords.push((w.row, w.col));
+                        any_style = true;
+                    }
+                }
+                req.format_cells = any_style || plan.intent.merges.is_some();
+                req.format_cols = !plan.intent.col_widths.is_empty();
+                let focus = plan
+                    .intent
+                    .writes
+                    .first()
+                    .map_or(self.sel, |w| (w.row, w.col));
+                match self.execute_sheet_paste_edit(
+                    plan.intent,
+                    &req,
+                    "图片转表格",
+                    (si, focus.0, focus.1),
+                ) {
+                    Ok(ValuesBatchOutcome::Committed(_)) => {
+                        self.status = summary;
+                        Ok(())
+                    }
+                    Ok(ValuesBatchOutcome::QueuedInRoom | ValuesBatchOutcome::NoOp) => Ok(()),
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                        Err(anyhow::anyhow!("{}", self.status))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+                }
+            }
+        }
+    }
+
+    fn show_pdf_import_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.pdf_import.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            PdfImportEvent::None => {}
+            PdfImportEvent::Close => return,
+            PdfImportEvent::PickFile => {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    crate::i18n::pick("PDF 文档", "PDF Documents"),
+                    &["pdf"],
+                );
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    panel.set_file(path);
+                    ctx.request_repaint();
+                }
+            }
+            PdfImportEvent::Start => {
+                panel.error = self.start_pdf_import(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            PdfImportEvent::Commit(output) => match self.commit_pdf_import(d.document, output) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+            PdfImportEvent::HandoffScannedImage { png_or_jpeg, label } => {
+                let folder = panel.folder.clone();
+                d.pdf_import = None;
+                d.image_table = Some(Box::new(ImageTablePanel::with_image(
+                    png_or_jpeg,
+                    label,
+                    folder,
+                )));
+                ctx.request_repaint();
+            }
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_pdf_import(&mut self, panel: &mut PdfImportPanel) -> Result<(), String> {
+        if !self.finish_pending_edit() {
+            return Err(self.status.clone());
+        }
+        if panel.target == PdfImportTarget::CurrentWorkbook && !self.can_change_sheets() {
+            return Err(self.status.clone());
+        }
+        panel.start(&self.split_view())
+    }
+
+    fn commit_pdf_import(&mut self, doc_uid: u64, output: PdfImportOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        match output {
+            PdfImportOutput::Workbook { book, summary } => {
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = summary;
+                Ok(())
+            }
+            PdfImportOutput::Sheets {
+                sheets,
+                styles,
+                summary,
+            } => self.commit_settled_tool_sheets(
+                sheets,
+                &styles,
+                Default::default(),
+                "导入 PDF 表格",
+                "未能加入 PDF 导入工作表",
+                summary,
+            ),
+        }
+    }
+
+    fn show_translate_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.translate.as_mut() else { return };
+        panel.update_ai_config(self.ai.cfg.clone());
+        let rects = self.sel_rects();
+        match panel.show(ctx, &self.split_view(), self.sheet_idx, &rects) {
+            TranslateEvent::None => {}
+            TranslateEvent::Close => return,
+            TranslateEvent::OpenAiSettings => {
+                self.ai.open = true;
+                self.ai.settings_open = true;
+            }
+            TranslateEvent::Commit(commit) => match self.commit_translate(d.document, commit) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn commit_translate(&mut self, doc_uid: u64, commit: TranslateCommit) -> Result<()> {
+        use crate::tx_exec::{AccessRequirements, ValuesBatchOutcome};
+        use sheetcore::tx::{
+            CellBatchIntent, PasteCellWrite, PasteRichWrite, PasteStyleWrite, SheetPasteIntent,
+            TxError,
+        };
+
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        match commit {
+            TranslateCommit::InPlace {
+                sheet_identity,
+                stamp,
+                writes,
+                summary,
+            } => {
+                let si = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == sheet_identity && !s.hidden)
+                    .ok_or_else(|| anyhow::anyhow!("目标工作表已不存在或被隐藏"))?;
+                sheetcore::translate_cells::check_not_stale(stamp, self.wb.sheet(si))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let focus = writes.first().map_or(self.sel, |w| (w.row, w.col));
+                let intent = CellBatchIntent::new(si, writes);
+                match self.execute_cell_batch_edit(intent, "AI 翻译", (si, focus.0, focus.1)) {
+                    Ok(_) => {
+                        if self.net.is_none() {
+                            self.status = summary;
+                        }
+                        Ok(())
+                    }
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                        Err(anyhow::anyhow!("{}", self.status))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+                }
+            }
+            TranslateCommit::AdjacentColumns {
+                sheet_identity,
+                stamp,
+                plan,
+                summary,
+            } => {
+                let si = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == sheet_identity && !s.hidden)
+                    .ok_or_else(|| anyhow::anyhow!("目标工作表已不存在或被隐藏"))?;
+                sheetcore::translate_cells::check_not_stale(stamp, self.wb.sheet(si))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut intent = SheetPasteIntent::new(si);
+                let mut req = AccessRequirements::for_sheet(si);
+                let mut any_style = false;
+                for w in &plan.writes {
+                    req.content_cells.push((w.row, w.col));
+                    let style = (w.style_id != 0).then_some(PasteStyleWrite::Id(w.style_id));
+                    if style.is_some() {
+                        req.format_cell_coords.push((w.row, w.col));
+                        any_style = true;
+                    }
+                    intent.writes.push(PasteCellWrite {
+                        row: w.row,
+                        col: w.col,
+                        cell: Some(sheetcore::model::Cell {
+                            value: Value::text(w.text.as_str()),
+                            formula: None,
+                        }),
+                        dynamic: None,
+                        style,
+                        rich: PasteRichWrite::Clear,
+                    });
+                }
+                let in_room = self.net.is_some() || self.doc.collab.room_lost;
+                let skip_widths = in_room
+                    && intent.writes.len()
+                        > sheetcore::cell_shift_patch::MAX_CONDITIONAL_PASTE_ENTRIES;
+                if !skip_widths {
+                    intent.col_widths = plan
+                        .new_columns
+                        .iter()
+                        .map(|&(col, width, _)| (col, width))
+                        .collect();
+                }
+                req.format_cells = any_style;
+                req.format_cols = !intent.col_widths.is_empty();
+                let focus = plan
+                    .writes
+                    .first()
+                    .map_or(self.sel, |w| (w.row, w.col));
+                match self.execute_sheet_paste_edit(intent, &req, "AI 翻译", (si, focus.0, focus.1))
+                {
+                    Ok(ValuesBatchOutcome::Committed(_)) => {
+                        self.status = summary;
+                        Ok(())
+                    }
+                    Ok(ValuesBatchOutcome::QueuedInRoom | ValuesBatchOutcome::NoOp) => Ok(()),
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                        Err(anyhow::anyhow!("{}", self.status))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+                }
+            }
+            TranslateCommit::NewSheet {
+                sheet_identity: _,
+                sheet,
+                styles,
+                summary,
+            } => self.commit_settled_tool_sheets(
+                vec![sheet],
+                &styles,
+                Default::default(),
+                "AI 翻译",
+                "未能加入译文工作表",
+                summary,
+            ),
+        }
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
         let Some(d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
@@ -1391,11 +1872,32 @@ impl SheetApp {
         if d.text.is_some() {
             return self.show_text_batch_panel(ctx, d);
         }
+        if d.convert.is_some() {
+            return self.show_convert_panel(ctx, d);
+        }
+        if d.diagonal.is_some() {
+            return self.show_diagonal_panel(ctx, d);
+        }
+        if d.image_table.is_some() {
+            return self.show_image_table_panel(ctx, d);
+        }
+        if d.pdf_import.is_some() {
+            return self.show_pdf_import_panel(ctx, d);
+        }
+        if d.translate.is_some() {
+            return self.show_translate_panel(ctx, d);
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod clean_tests;
+#[cfg(test)]
+mod convert_tests;
+#[cfg(test)]
+mod diagonal_header_tests;
+#[cfg(test)]
+mod image_table_tests;
 #[cfg(test)]
 mod lookup_tests;
 #[cfg(test)]
@@ -1407,6 +1909,8 @@ mod other_file_tests;
 #[cfg(test)]
 mod payslip_tests;
 #[cfg(test)]
+mod pdf_import_tests;
+#[cfg(test)]
 mod reconcile_tests;
 #[cfg(test)]
 mod reshape_tests;
@@ -1414,6 +1918,8 @@ mod reshape_tests;
 pub(crate) mod split_tests;
 #[cfg(test)]
 pub(crate) mod text_batch_tests;
+#[cfg(test)]
+mod translate_tests;
 
 #[cfg(test)]
 mod tests {

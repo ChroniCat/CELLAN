@@ -496,6 +496,11 @@ pub enum TxIntent {
     WorkbookSlim(Box<crate::workbook_slim::WorkbookSlimIntent>),
     /// Atomic cascading dropdown wizard apply (helper sheet/area + defined names + data validations).
     CascadeValidation(Box<crate::cascade_dv::CascadeValidationIntent>),
+    /// Atomic single/double diagonal header apply or clear (cell text + border style + optional axis resize + lines).
+    DiagonalHeader {
+        sheet: usize,
+        plan: Box<crate::diagonal_header::DiagonalHeaderPlan>,
+    },
 }
 
 impl From<SubtotalIntent> for TxIntent {
@@ -752,6 +757,13 @@ impl TxIntent {
             }
             Self::WorkbookSlim(_) => "工作簿瘦身".into(),
             Self::CascadeValidation(_) => "设置多级联动下拉".into(),
+            Self::DiagonalHeader { plan, .. } => {
+                if plan.is_clear {
+                    "清除斜线表头".into()
+                } else {
+                    "设置斜线表头".into()
+                }
+            }
         }
     }
 }
@@ -1357,7 +1369,8 @@ impl TxPatch {
             | TxIntent::DeleteColIntervals { .. }
             | TxIntent::ImageBatch(_)
             | TxIntent::WorkbookSlim(_)
-            | TxIntent::CascadeValidation(_) => None,
+            | TxIntent::CascadeValidation(_)
+            | TxIntent::DiagonalHeader { .. } => None,
         }
     }
 
@@ -1773,6 +1786,106 @@ pub enum TxDelta {
     WorkbookSlim(Box<crate::workbook_slim::WorkbookSlimUndo>),
     /// Reversible single-step cascading dropdown wizard delta.
     CascadeValidation(Box<crate::cascade_dv::CascadeValidationDelta>),
+    /// Reversible single-step diagonal header apply/clear delta.
+    DiagonalHeader(Box<DiagonalHeaderUndoDelta>),
+}
+
+/// Atomic undo/redo delta for [`TxIntent::DiagonalHeader`].
+#[derive(Clone, Debug)]
+pub struct DiagonalHeaderUndoDelta {
+    pub sheet: usize,
+    pub sheet_id: u64,
+    pub anchor: (u32, u32),
+    pub cell_change: Option<(Cell, Cell)>,
+    pub style_before: Option<u16>,
+    pub style_after: u16,
+    pub rich_before: Option<Vec<crate::richtext::RichRun>>,
+    pub rich_after: Option<Vec<crate::richtext::RichRun>>,
+    pub col_width: Option<(u32, f32, f32)>,
+    pub row_height: Option<(u32, f32, bool, f32)>,
+    pub textboxes: Option<(Vec<crate::textbox::TextBox>, Vec<crate::textbox::TextBox>)>,
+}
+
+impl DiagonalHeaderUndoDelta {
+    pub fn is_empty(&self) -> bool {
+        self.cell_change.is_none()
+            && self.style_before == Some(self.style_after)
+            && self.rich_before == self.rich_after
+            && self.col_width.is_none()
+            && self.row_height.is_none()
+            && self.textboxes.is_none()
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>() + 128;
+        if let Some((a, b)) = &self.textboxes {
+            bytes += (a.len() + b.len()) * std::mem::size_of::<crate::textbox::TextBox>();
+        }
+        bytes
+    }
+
+    pub fn replay(&self, wb: &mut Workbook, redo: bool) -> Result<bool, TxError> {
+        let si = wb
+            .sheets
+            .iter()
+            .position(|s| s.identity == self.sheet_id)
+            .or_else(|| (self.sheet < wb.sheets.len()).then_some(self.sheet))
+            .ok_or(TxError::InvalidSheet)?;
+        let (r, c) = self.anchor;
+        let sh = wb.sheet_mut(si);
+        let mut cell_changed = false;
+        if let Some((before, after)) = &self.cell_change {
+            let target = if redo { after } else { before };
+            sh.restore_cell_from_history(r, c, Some(target.clone()), None);
+            cell_changed = true;
+        }
+        if redo {
+            sh.set_style(r, c, self.style_after);
+        } else {
+            sh.set_explicit_style(r, c, self.style_before);
+        }
+        let target_rich = if redo { &self.rich_after } else { &self.rich_before };
+        match target_rich {
+            Some(runs) => {
+                sh.rich.insert((r, c), runs.clone());
+                sh.rich_dirty = true;
+            }
+            None => {
+                if sh.rich.remove(&(r, c)).is_some() {
+                    sh.rich_dirty = true;
+                }
+            }
+        }
+        if let Some((col_idx, before_w, after_w)) = self.col_width {
+            sh.cols.set(col_idx, if redo { after_w } else { before_w });
+            sh.layout_dirty = true;
+        }
+        if let Some((row_idx, before_h, before_auto, after_h)) = self.row_height {
+            if redo {
+                sh.rows.set(row_idx, after_h);
+                sh.auto_row_heights.remove(&row_idx);
+            } else {
+                sh.rows.set(row_idx, before_h);
+                if before_auto {
+                    sh.auto_row_heights.insert(row_idx);
+                } else {
+                    sh.auto_row_heights.remove(&row_idx);
+                }
+            }
+            sh.layout_dirty = true;
+        }
+        if let Some((before_tbs, after_tbs)) = &self.textboxes {
+            sh.textboxes = if redo {
+                after_tbs.clone()
+            } else {
+                before_tbs.clone()
+            };
+            sh.textboxes_dirty = true;
+        }
+        sh.bump_display_style_revision();
+        wb.dirty = true;
+        Ok(cell_changed)
+    }
 }
 
 impl TxDelta {
@@ -1798,6 +1911,7 @@ impl TxDelta {
             Self::ImageBatch(edit) => edit.is_empty(),
             Self::WorkbookSlim(edit) => edit.is_empty(),
             Self::CascadeValidation(edit) => edit.is_empty(),
+            Self::DiagonalHeader(edit) => edit.is_empty(),
         }
     }
 
@@ -1814,6 +1928,7 @@ impl TxDelta {
                 | Self::ImageBatch(_)
                 | Self::WorkbookSlim(_)
                 | Self::CascadeValidation(_)
+                | Self::DiagonalHeader(_)
         )
     }
 }
@@ -3737,6 +3852,9 @@ impl WorkbookTx {
             TxIntent::ImageBatch(intent) => intent.preflight(wb),
             TxIntent::WorkbookSlim(intent) => crate::workbook_slim::preflight_slim(wb, intent),
             TxIntent::CascadeValidation(intent) => intent.preflight(wb),
+            TxIntent::DiagonalHeader { sheet, plan } => {
+                Self::preflight_diagonal_header(wb, *sheet, plan)
+            }
         }
     }
 
@@ -4060,7 +4178,138 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
+            TxIntent::DiagonalHeader { sheet, plan } => {
+                Self::execute_diagonal_header(wb, sheet, *plan, label, focus)
+            }
         }
+    }
+
+    fn preflight_diagonal_header(
+        wb: &Workbook,
+        sheet: usize,
+        plan: &crate::diagonal_header::DiagonalHeaderPlan,
+    ) -> Result<(), TxError> {
+        let Some(sh) = wb.sheets.get(sheet) else {
+            return Err(TxError::InvalidSheet);
+        };
+        let (r, c) = plan.anchor;
+        if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+            return Err(TxError::InvalidCellCoord);
+        }
+        if plan.cell_text.is_some() && sh.input_state(r, c).is_spill_tail() {
+            return Err(TxError::WriteBlocked);
+        }
+        if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
+            if !prot.perms.format_cells {
+                return Err(TxError::WriteBlocked);
+            }
+            if plan.cell_text.is_some() && wb.styles.get(sh.style_of(r, c)).locked {
+                return Err(TxError::WriteBlocked);
+            }
+            if plan.col_width.is_some() && !prot.perms.format_columns {
+                return Err(TxError::WriteBlocked);
+            }
+            if plan.row_height.is_some() && !prot.perms.format_rows {
+                return Err(TxError::WriteBlocked);
+            }
+            if plan.next_textboxes.is_some() && !prot.perms.edit_objects {
+                return Err(TxError::WriteBlocked);
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_diagonal_header(
+        wb: &mut Workbook,
+        sheet: usize,
+        plan: crate::diagonal_header::DiagonalHeaderPlan,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        Self::preflight_diagonal_header(wb, sheet, &plan)?;
+        let (r, c) = plan.anchor;
+        let sheet_id = wb.sheets[sheet].identity;
+        let base_sid = wb.sheets[sheet].style_of(r, c);
+        let style_before = wb.sheets[sheet].explicit_style_of(r, c);
+        let style_after = wb.styles.intern_derived(base_sid, plan.anchor_style.clone());
+        let cell_before = wb.sheets[sheet]
+            .authored_input(r, c)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+        let rich_before = wb.sheets[sheet].rich.get(&(r, c)).cloned();
+        let col_width = plan.col_width.map(|(col_idx, after_w)| {
+            let before_w = wb.sheets[sheet].cols.size(col_idx);
+            (col_idx, before_w, after_w)
+        });
+        let row_height = plan.row_height.map(|(row_idx, after_h)| {
+            let before_h = wb.sheets[sheet].rows.size(row_idx);
+            let before_auto = wb.sheets[sheet].auto_row_heights.contains(&row_idx);
+            (row_idx, before_h, before_auto, after_h)
+        });
+        let textboxes = plan
+            .next_textboxes
+            .map(|after_tbs| (wb.sheets[sheet].textboxes.clone(), after_tbs));
+
+        let cell_change = plan.cell_text.and_then(|text| {
+            let after = if text.is_empty() {
+                Cell::default()
+            } else {
+                Cell {
+                    value: crate::model::Value::text(text.as_str()),
+                    formula: None,
+                }
+            };
+            (!cell_before.same_input(&after)).then_some((cell_before, after))
+        });
+        let rich_after = if cell_change.is_some() {
+            None
+        } else {
+            rich_before.clone()
+        };
+
+        let delta = DiagonalHeaderUndoDelta {
+            sheet,
+            sheet_id,
+            anchor: (r, c),
+            cell_change,
+            style_before,
+            style_after,
+            rich_before,
+            rich_after,
+            col_width,
+            row_height,
+            textboxes,
+        };
+        if delta.is_empty() {
+            return Err(TxError::NoOp);
+        }
+        let cell_changed = delta.replay(wb, true)?;
+        let recalc = if cell_changed {
+            RecalcScope::Full
+        } else {
+            RecalcScope::None
+        };
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::DiagonalHeader(Box::new(delta)),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc,
+                invalidate_deps: cell_changed,
+                invalidate_render_caches: true,
+                coord_changed: false,
+                structural: false,
+                detached_sources: false,
+                revision_deltas: Default::default(),
+                touched_sheets: vec![sheet],
+                new_focus: None,
+                external_ref_changes: Vec::new(),
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
     }
 
     fn execute_data_table(
