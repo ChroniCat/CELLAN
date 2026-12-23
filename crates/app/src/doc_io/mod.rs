@@ -233,6 +233,7 @@ pub(crate) trait DocIoHost {
     fn start_host(&mut self);
     fn join_shared_in_place(&mut self);
     fn try_auto_join(&mut self);
+    fn try_auto_join_parked(&mut self, _doc_uid: u64) {}
     fn start_filter(&mut self);
 
     fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>);
@@ -245,6 +246,7 @@ pub(crate) trait DocIoHost {
     fn is_delegated_collab_client(&self) -> bool;
     fn host_receipt_covers_workbook(&self) -> bool;
     fn drain_collab_outbox_all(&mut self) {}
+    fn poll_pending_host_writes(&mut self) {}
     fn shared_source_requires_host(&self) -> bool;
     fn guest_send_audit_attest_before_save(&mut self);
     fn leave_session_at(&mut self, source: Option<&Path>);

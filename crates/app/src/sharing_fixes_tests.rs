@@ -2790,3 +2790,554 @@ fn wrap_text_collab_single_undo_and_host_receipt_coverage() {
     );
     drive_guest_delegated_save(&mut host, &mut guest, "wrap-collab-save");
 }
+
+#[test]
+fn shared_ooxml_clean_guest_advances_digest_on_host_save_and_saves_after_promotion() {
+    let env = crate::test_env::TestEnv::new("ooxml-clean-guest-advances-digest");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "clean-guest.xlsx", book(10.0));
+    let d0 = host.wb.package_digest_for_current_path().unwrap();
+    assert_eq!(guest.wb.package_digest_for_current_path(), Some(d0));
+    assert!(!guest.wb.dirty);
+
+    // Host makes a host-local view change (zoom_scale is per-user and not broadcast) and saves
+    // D0 -> D1 while guest remains completely clean (`!guest.wb.dirty`).
+    host.wb.sheets[0].zoom_scale = 125;
+    host.wb.sheets[0].view_dirty = true;
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some()
+        || guest.wb.package_digest_for_current_path() == Some(d0)
+    {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(
+            Instant::now() < deadline,
+            "clean guest must advance expected OOXML digest after host save (host_d={:?}, guest_d={:?}, pending={:?})",
+            host.wb.package_digest_for_current_path(),
+            guest.wb.package_digest_for_current_path(),
+            guest.doc.collab.pending_ooxml,
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+    assert_eq!(guest.wb.package_digest_for_current_path(), Some(d1));
+    assert!(guest.doc.collab.pending_ooxml.is_none());
+
+    // Host closes cleanly -> Guest promotes to Host -> edits and saves onto D1 without conflict!
+    host.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.doc.collab.room_lost {
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "guest should observe host closing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    guest.promote_to_host();
+    assert!(guest.net.as_ref().is_some_and(|n| n.hosting));
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("42".into()));
+    assert!(guest.commit_edit(None));
+    guest.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guest.tasks.saving.is_some() || guest.wb.dirty {
+        guest.poll_save();
+        assert!(
+            Instant::now() < deadline,
+            "promoted clean guest save timed out, status={}",
+            guest.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(42.0));
+    guest.leave_session();
+}
+
+#[test]
+fn shared_ooxml_late_joining_guest_rebases_to_host_disk_digest_and_saves_after_failover() {
+    let env = crate::test_env::TestEnv::new("ooxml-late-join-rebase");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("late-join.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(10.0)).unwrap();
+
+    // Guest reads D0 from the shared drive BEFORE Host saves D0 -> D1 (slow SMB open race).
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.app.my_name = "主持人".into();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host_auto(&path);
+    let (Some(addr), secret) = host.active_share_addr_and_secret() else {
+        panic!("host should listen");
+    };
+
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.app.my_name = "晚到访客".into();
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    let d0 = guest.wb.package_digest_for_current_path().unwrap();
+
+    // Host edits A1=55 and saves D0 -> D1 while guest is still opening D0.
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("55".into()));
+    assert!(host.commit_edit(None));
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some() || host.wb.dirty {
+        host.poll_save();
+        assert!(Instant::now() < deadline, "host save D0->D1 timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    // Late guest now joins Host (carrying D0 in memory while disk & Host are at D1).
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.doc.collab.room_password = secret;
+    guest.join_shared();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "late guest receives snapshot with host ooxml_source D1",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(55.0));
+    assert_eq!(
+        guest.wb.package_digest_for_current_path(),
+        Some(d1),
+        "late guest must rebase expected OOXML disk digest from D0 to D1 via overlay.ooxml_source"
+    );
+    assert!(!guest.wb.dirty, "clean late guest joining clean host at D1 must remain clean");
+
+    // Host closes -> Late guest promotes -> edits B1=88 and saves D1 -> D2 cleanly!
+    host.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.doc.collab.room_lost {
+        guest.poll_net();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    guest.promote_to_host();
+    assert!(guest.net.as_ref().is_some_and(|n| n.hosting));
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("88".into()));
+    assert!(guest.commit_edit(None));
+    guest.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guest.tasks.saving.is_some() || guest.wb.dirty {
+        guest.poll_save();
+        assert!(
+            Instant::now() < deadline,
+            "promoted late guest save D1->D2 timed out, status={}",
+            guest.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(55.0));
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(88.0));
+    guest.leave_session();
+}
+
+#[test]
+fn shared_ooxml_pending_revision_survives_host_close_and_guest_promotion_without_data_loss() {
+    let env = crate::test_env::TestEnv::new("ooxml-pending-promote-no-loss");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "pending-promote.xlsx", book(10.0));
+    let d0 = guest.wb.package_digest_for_current_path().unwrap();
+
+    // Host edits A1=17 and propagates to Guest.
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("17".into()));
+    assert!(host.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives A1=17",
+        |p| p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0),
+    );
+
+    // Host saves D0 -> D1 while Guest makes a newer concurrent edit B1=23 BEFORE receiving receipt.
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some() || host.wb.dirty {
+        host.poll_save();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("23".into()));
+    assert!(guest.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest parks D0->D1 in pending_ooxml while staying dirty with B1=23",
+        |p| p[1].doc.collab.pending_ooxml.is_some() && p[0].wb.sheet(0).value(0, 1) == Value::Number(23.0),
+    );
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.wb.package_digest_for_current_path(), Some(d0));
+
+    // Host leaves BEFORE a second save! Guest promotes with pending_ooxml and saves D1 -> D2.
+    host.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.doc.collab.room_lost {
+        guest.poll_net();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    guest.promote_to_host();
+    assert!(guest.net.as_ref().is_some_and(|n| n.hosting));
+    assert!(guest.doc.collab.pending_ooxml.is_none());
+    assert_eq!(
+        guest.wb.package_digest_for_current_path(),
+        Some(d1),
+        "finish_guest_promotion must rebase pending_ooxml onto D1"
+    );
+
+    guest.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guest.tasks.saving.is_some() || guest.wb.dirty {
+        guest.poll_save();
+        assert!(
+            Instant::now() < deadline,
+            "promoted guest with pending_ooxml save failed, status={}",
+            guest.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(23.0));
+    guest.leave_session();
+}
+
+#[test]
+fn shared_encrypted_xlsx_host_save_and_guest_promotion_save_roundtrip() {
+    let env = crate::test_env::TestEnv::new("ooxml-encrypted-shared-promote");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("vault.xlsx");
+    let pw = "vault-secret-123";
+    let mut initial = book(100.0);
+    initial.encryption = Some(sheetcore::crypto::EncryptionSettings::new(pw));
+    sheetcore::xlsx::save_atomic(&path, &initial).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.app.my_name = "加密主持人".into();
+    host.wb = sheetcore::xlsx::load_with_password(&path, pw).unwrap();
+    host.start_host_auto(&path);
+    let (Some(addr), _) = host.active_share_addr_and_secret() else {
+        panic!("encrypted host should listen");
+    };
+    let auto_secret = host.workbook_open_password_secret();
+    assert!(!auto_secret.is_empty());
+
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.app.my_name = "加密协作者".into();
+    guest.wb = sheetcore::xlsx::load_with_password(&path, pw).unwrap();
+    let d0 = guest.wb.package_digest_for_current_path().unwrap();
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.doc.collab.room_password = auto_secret;
+    guest.join_shared();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "encrypted guest joins host",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+
+    // Host edits A1=777 and saves encrypted D0 -> D1.
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("777".into()));
+    assert!(host.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "encrypted guest sees A1=777",
+        |p| p[1].wb.sheet(0).value(0, 0) == Value::Number(777.0),
+    );
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while host.tasks.saving.is_some() || host.wb.dirty || guest.wb.dirty {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "encrypted host save receipt timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.package_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+    assert_eq!(
+        guest.wb.package_digest_for_current_path(),
+        Some(d1),
+        "encrypted guest must accept shared OOXML revision D0->D1"
+    );
+
+    // Host leaves -> Guest promotes -> Guest edits B1=888 and saves encrypted D1 -> D2!
+    host.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.doc.collab.room_lost {
+        guest.poll_net();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    guest.promote_to_host();
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("888".into()));
+    assert!(guest.commit_edit(None));
+    guest.save(false);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while guest.tasks.saving.is_some() || guest.wb.dirty {
+        guest.poll_save();
+        assert!(
+            Instant::now() < deadline,
+            "promoted encrypted guest save failed, status={}",
+            guest.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sheetcore::crypto::is_encrypted(&path));
+    let reopened = sheetcore::xlsx::load_with_password(&path, pw).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(777.0));
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(888.0));
+    guest.leave_session();
+}
+
+#[test]
+fn shared_host_autosave_defers_pending_writes_and_detached_guest_never_overwrites() {
+    let env = crate::test_env::TestEnv::new("autosave-pending-writes-and-detached-guest");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "autosave-guards.xlsx", book(10.0));
+    let d0 = host.wb.package_digest_for_current_path().unwrap();
+
+    // Part A: Host makes local edit (so host is dirty & autosave due), while guest sends a new
+    // edit that arrives in host's network queue (`has_pending_host_writes() == true`).
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("20".into()));
+    assert!(host.commit_edit(None));
+    host.app.autosave = true;
+    host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("30".into()));
+    assert!(guest.commit_edit(None));
+    guest.drain_collab_outbox_frame();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !host.net.as_ref().is_some_and(|n| n.has_pending_host_writes()) {
+        guest.drain_collab_outbox_frame();
+        assert!(Instant::now() < deadline, "host never observed pending guest write");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Host autosave MUST defer while `has_pending_host_writes()` is true instead of saving with `cursor == None`!
+    host.tick_autosave(None);
+    assert!(
+        host.tasks.saving.is_none(),
+        "host autosave must defer while has_pending_host_writes() is true"
+    );
+
+    // Once host polls pending writes, autosave dispatches with a valid cursor and advances guest's digest.
+    host.poll_net();
+    assert!(!host.net.as_ref().unwrap().has_pending_host_writes());
+    host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+    host.tick_autosave(None);
+    assert!(host.tasks.saving.is_some());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some()
+        || host.wb.dirty
+        || guest.wb.dirty
+        || guest.wb.package_digest_for_current_path() == Some(d0)
+    {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "deferred host autosave did not deliver OOXML revision");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.package_digest_for_current_path().unwrap();
+    assert_eq!(guest.wb.package_digest_for_current_path(), Some(d1));
+
+    // Part B: Detached shared-file guest (`net == None`, `autosave_after_detach == None`,
+    // `shared_client_source == Some((uid, path))`) MUST NOT autosave onto the shared original!
+    let before_bytes = std::fs::read(&path).unwrap();
+    if let Some(n) = guest.net.take() {
+        n.shutdown();
+    }
+    guest.tasks.autosave_after_detach = None;
+    guest.app.autosave = true;
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.begin_edit(Some("999".into()));
+    assert!(guest.commit_edit(None));
+    guest.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+    guest.tick_autosave(None);
+    assert!(
+        guest.tasks.saving.is_none(),
+        "detached shared-file guest must never autosave onto the shared original"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+
+    host.leave_session();
+}
+
+#[test]
+fn shared_pivot_refresh_defers_for_discovery_and_dirty_or_fw_join_shows_notice() {
+    let env = crate::test_env::TestEnv::new("pivot-defer-and-collab-notices");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("shared-notices.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
+
+    // Part A: `refresh_pivots_on_open` stays deferred while `awaiting_initial_discovery` is true.
+    let mut deferred = app();
+    deferred.wb = sheetcore::xlsx::load(&path).unwrap();
+    deferred.tasks.refresh_pivots_on_open = vec![1];
+    deferred.doc.collab.awaiting_initial_discovery = true;
+    deferred.tick_pivot_auto_refresh();
+    assert_eq!(
+        deferred.tasks.refresh_pivots_on_open,
+        vec![1],
+        "refresh_pivots_on_open must wait until initial collab discovery finishes"
+    );
+    assert!(!deferred.wb.dirty);
+
+    // Part B: Dirty local workbook discovering a live host preserves local edits AND shows
+    // persistent `collab_join_blocked_dirty` warning banner.
+    let mut host = app();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host();
+    let ctx = egui::Context::default();
+
+    let mut dirty_guest = app();
+    dirty_guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    dirty_guest.doc.collab.auto_share = true;
+    queue_discovered_room(&mut dirty_guest, &ctx);
+    dirty_guest.sel = (1, 0);
+    dirty_guest.sel_end = (1, 0);
+    dirty_guest.begin_edit(Some("54321".into()));
+    assert!(dirty_guest.commit_edit(None));
+    dirty_guest.tick_session_monitor(&ctx);
+    assert!(dirty_guest.net.is_none());
+    assert_eq!(dirty_guest.wb.sheet(0).value(1, 0), Value::Number(54321.0));
+    assert_eq!(
+        dirty_guest.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_join_blocked_dirty"),
+        "dirty workbook blocked from auto-join must display persistent collab_join_blocked_dirty notice"
+    );
+
+    // Part C: FirewalledHost preflight outcome shows persistent `collab_fw_blocked` warning banner.
+    let mut fw_guest = app();
+    fw_guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    fw_guest.doc.collab.auto_share = true;
+    let fake_info = session_lock::LockInfo {
+        legacy_path: false,
+        file: "shared-notices.xlsx".into(),
+        host: "10.0.0.99:7878".into(),
+        hosts: vec!["10.0.0.99:7878".into()],
+        user: "财务同事".into(),
+        machine: "PC-FIN".into(),
+        pid: 1234,
+        beat: session_lock::now_secs(),
+        session: "sess-fw-test".into(),
+        started_ms: session_lock::now_ms(),
+        secret: String::new(),
+        peer_count: Some(1),
+        protocol_gen: Some(sheetcore::sync::PROTOCOL_GEN_CURRENT),
+        min_protocol_gen: Some(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED),
+    };
+    fw_guest.apply_host_start_outcome(
+        fw_guest.doc_uid,
+        fw_guest.workspace.wb_epoch,
+        fw_guest.wb.path.clone(),
+        crate::doc_session::HostStartKind::AutoJoin,
+        true,
+        crate::doc_session::HostStartPreflightOutcome::FirewalledHost {
+            info: fake_info,
+            write_hint_sent: true,
+            mark_auto_join_tried: true,
+        },
+        None,
+    );
+    assert_eq!(
+        fw_guest.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_fw_blocked"),
+        "firewalled host discovery must display persistent collab_fw_blocked notice"
+    );
+    host.leave_session();
+}
+
+#[test]
+fn host_heartbeat_reports_persistent_lock_publish_failure_and_clears_on_recovery() {
+    let env = crate::test_env::TestEnv::new("heartbeat-lock-publish-err");
+    let path = env.path("hb-fail/ledger.xlsx");
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+
+    // Place a regular file at `.~CELLAN` so `ensure_sidecar_dir` / `publish_session_card` fails!
+    let blocker = dir.join(".~CELLAN");
+    std::fs::write(&blocker, b"block-sidecar-dir").unwrap();
+
+    let mut hb = HostHeartbeat::start_with_interval(
+        path.clone(),
+        7878,
+        "主持人".into(),
+        "sess-hb-err".into(),
+        session_lock::now_ms(),
+        "sec".into(),
+        None,
+        None,
+        None,
+        true,
+        Duration::from_millis(40),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_err = false;
+    while Instant::now() < deadline {
+        if let Some(Some(msg)) = hb.take_status().lock_publish_error_update {
+            assert!(!msg.is_empty());
+            saw_err = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_err, "HostHeartbeat must report persistent publish_session_card failure");
+
+    // Remove the blocker file -> heartbeat must recover, publish `.lock`, and clear the error!
+    std::fs::remove_file(&blocker).unwrap();
+    hb.trigger_now();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_clear = false;
+    while Instant::now() < deadline {
+        if let Some(None) = hb.take_status().lock_publish_error_update {
+            saw_clear = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_clear, "HostHeartbeat must clear lock_publish_error_update upon recovery");
+    assert!(
+        session_lock::read(&path).is_some_and(|info| info.session == "sess-hb-err"),
+        "recovered heartbeat must publish .lock card"
+    );
+    hb.stop();
+}

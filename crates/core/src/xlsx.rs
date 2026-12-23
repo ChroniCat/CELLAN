@@ -5351,32 +5351,101 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     let verified = retained?;
     anyhow::ensure!(verified.wait_digest() == Some(base.digest),
         "原文件已被其他进程修改或移走，请重新打开或另存副本");
-    let retained = verified.preserved.ready_path().context("无法读取已保存的原件")?;
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(retained)?)?;
-    let book = read_zip_text(&mut zip, "xl/workbook.xml")?;
-    let rels = read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?;
+    let retained_path = verified.preserved.ready_path().context("无法读取已保存的原件")?;
+    let (book, rels) = if crate::crypto::is_encrypted(&retained_path) {
+        let credentials = wb
+            .source_encryption
+            .as_ref()
+            .or(wb.encryption.as_ref())
+            .context("缺少共享加密原件的打开密码，请重新打开原件")?;
+        if let Some(cached) = decrypted_cache_get_by_digest(base.digest, &credentials.password) {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(cached.as_slice()))?;
+            (
+                read_zip_text(&mut zip, "xl/workbook.xml")?,
+                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+            )
+        } else if std::fs::metadata(&retained_path)
+            .ok()
+            .is_some_and(|m| m.len() > DECRYPTED_CACHE_MAX_BYTES as u64)
+        {
+            let scratch = private_workbook_dir()?;
+            let plain_path = scratch.path().join("shared-base.xlsx");
+            crate::crypto::decrypt_to_file_cached(
+                &retained_path,
+                &plain_path,
+                &credentials.password,
+                Some(wb.crypto_keys()),
+            )
+            .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&plain_path)?)?;
+            (
+                read_zip_text(&mut zip, "xl/workbook.xml")?,
+                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+            )
+        } else {
+            let bytes = crate::crypto::decrypt_cached(
+                &retained_path,
+                &credentials.password,
+                Some(wb.crypto_keys()),
+            )
+            .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
+            let (book, rels) = {
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
+                (
+                    read_zip_text(&mut zip, "xl/workbook.xml")?,
+                    read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+                )
+            };
+            decrypted_cache_put_with_meta(
+                &retained_path,
+                &credentials.password,
+                bytes,
+                None,
+                Some(base.digest),
+            );
+            (book, rels)
+        }
+    } else {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&retained_path)?)?;
+        (
+            read_zip_text(&mut zip, "xl/workbook.xml")?,
+            read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
+        )
+    };
     let targets = crate::patch::sheet_targets_xml(Some(&book), Some(&rels));
-    anyhow::ensure!(targets.len() == base.sheets.len()
-        && base.sheets.values().all(|(name, _)| targets.contains_key(name)),
-        "无法核对协作保存时的工作表，请重新打开原件");
     let snapshot = wb.to_mut();
-    for sheet in &mut snapshot.sheets {
-        if let Some((name, version)) = base.sheets.get(&sheet.identity) {
-            sheet.source_part = Some(targets[name].clone());
-            sheet.saved_cells = Some(version.clone());
-            // Cached worksheet XML and style indices refer to the old package.
-            sheet.source_cells = None;
-        } else if sheet.source_part.is_some() {
-            // Undo can restore a sheet deleted before this receipt. Its old
-            // part may now belong to another sheet. Preserve its live identity.
-            sheet.source_part = None;
+    if base.full_rewrite {
+        snapshot.names_dirty = true;
+        snapshot.protection_dirty = true;
+        for sheet in &mut snapshot.sheets {
+            sheet.source_part = targets.get(&sheet.name).cloned();
             sheet.source_needs_dom_repair = false;
             sheet.saved_cells = None;
             sheet.source_cells = None;
             rewrite_shared_sheet(sheet);
         }
+    } else {
+        anyhow::ensure!(targets.len() == base.sheets.len()
+            && base.sheets.values().all(|(name, _)| targets.contains_key(name)),
+            "无法核对协作保存时的工作表，请重新打开原件");
+        for sheet in &mut snapshot.sheets {
+            if let Some((name, version)) = base.sheets.get(&sheet.identity) {
+                sheet.source_part = Some(targets[name].clone());
+                sheet.saved_cells = Some(version.clone());
+                // Cached worksheet XML and style indices refer to the old package.
+                sheet.source_cells = None;
+            } else if sheet.source_part.is_some() {
+                // Undo can restore a sheet deleted before this receipt. Its old
+                // part may now belong to another sheet. Preserve its live identity.
+                sheet.source_part = None;
+                sheet.source_needs_dom_repair = false;
+                sheet.saved_cells = None;
+                sheet.source_cells = None;
+                rewrite_shared_sheet(sheet);
+            }
+        }
+        crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
     }
-    crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
     snapshot.package_revision.set(Some(verified));
     Ok(())
 }
@@ -6218,11 +6287,54 @@ fn save_atomic_model_inner(
             Ok(receipt)
         }
         Err(e) => {
-            if dir.join(format!("~${name}")).exists() {
+            // Only attribute a replacement failure to Excel/WPS occupancy when the OS
+            // actually reports a sharing/lock violation (or a PermissionDenied/os error 5
+            // confirmed by a write-excluding open probe). Never attach WPS occupancy text
+            // to SHA-256 digest mismatch (`AlreadyExists`) merely because an orphaned `~$`
+            // lock file remains in the shared folder.
+            let is_sharing_err = matches!(e.raw_os_error(), Some(32 | 33));
+            let confirmed_lock = if is_sharing_err {
+                true
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(5)
+            {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let _paused = crate::write_guard::pause(path);
+                    matches!(
+                        std::fs::File::options()
+                            .read(true)
+                            .write(true)
+                            .share_mode(1)
+                            .open(path)
+                            .err()
+                            .and_then(|err| err.raw_os_error()),
+                        Some(32 | 33)
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            } else {
+                false
+            };
+            if confirmed_lock {
                 occupied_by_app = true;
             }
+            let office_lock = occupied_by_app
+                .then(|| crate::write_guard::office_owner(path))
+                .flatten();
             let detail = if occupied_by_app {
-                format!("{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存")
+                match office_lock.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(owner) => format!(
+                        "{e}；检测到该文件正被其他程序（如 Excel / WPS，占用者：{owner}）打开占用，请先关闭后再保存"
+                    ),
+                    None => format!(
+                        "{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存"
+                    ),
+                }
             } else {
                 e.to_string()
             };

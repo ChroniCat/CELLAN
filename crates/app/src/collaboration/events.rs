@@ -2678,8 +2678,12 @@ impl SheetApp {
                         _ => (None, None),
                     };
                     let shared_cells_only = self.only_shared_cell_edits();
+                    let was_dirty_before_snapshot = self.wb.dirty;
                     self.doc.collab.in_snapshot = false;
                     self.doc.collab.joined_doc = true;
+                    self.doc.collab.awaiting_initial_discovery = false;
+                    self.clear_notice_tag("collab_fw_blocked");
+                    self.clear_notice_tag("collab_join_blocked_dirty");
                     self.doc.calc.deps_pending = false;
                     let pending_overlay = self.doc.collab.shift_intro.overlay.take();
                     let has_full_overlay = pending_overlay
@@ -2870,6 +2874,31 @@ impl SheetApp {
                                         .filter(|(sheet, _)| *sheet < sheet_count)
                                         .filter_map(|(sheet, op)| sheetcore::structural::biff8_row_op(*sheet, op));
                                     self.wb.biff8_row_ops.extend(ops);
+                                }
+                            } else if !adopt_host_sheets
+                                && self.is_shared_client_source()
+                                && let Some(host_ooxml_digest) = overlay.ooxml_source()
+                            {
+                                if self.wb.rebase_shared_ooxml_disk_base(host_ooxml_digest, None) {
+                                    self.doc.collab.pending_ooxml = None;
+                                    self.doc.collab.wb_base_hash = hex::encode(host_ooxml_digest);
+                                } else if self.wb.package_digest_for_current_path()
+                                    == Some(host_ooxml_digest)
+                                {
+                                    self.doc.collab.pending_ooxml = None;
+                                    if self.doc.collab.wb_base_hash.is_empty() {
+                                        self.doc.collab.wb_base_hash = hex::encode(host_ooxml_digest);
+                                    }
+                                }
+                                if !self.doc.collab.snapshot_is_delta
+                                    && !was_dirty_before_snapshot
+                                    && overlay.host_clean() == Some(true)
+                                    && self.doc.collab.rejoin_outbox.is_none()
+                                    && !self.has_doc_rejoin_pivot_outbox()
+                                    && self.wb.package_digest_for_current_path()
+                                        == Some(host_ooxml_digest)
+                                {
+                                    self.wb.clear_clean_snapshot_dirty_flags();
                                 }
                             }
                             if !pre_snap_axis_styles.is_empty() {
@@ -3627,6 +3656,22 @@ impl SheetApp {
                             self.status = format!(
                                 "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"
                             );
+                            if self.wb.path.is_some() {
+                                let disp = self.dialogs.collab_chart_app.join_addr.clone();
+                                self.set_notice(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "无法连接共享主持人，当前处于离线单机状态".into(),
+                                    detail: format!(
+                                        "{msg}（目标：{disp}，对端防火墙可能拦截了协作端口，已通知对方一键放行）。在此期间的本地编辑无法直接覆盖原文件，请等待重连或「另存为」保留副本。"
+                                    ),
+                                    actions: vec![
+                                        ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                                        ("另存为".into(), NoticeAction::SaveAs),
+                                    ],
+                                    tag: Some("collab_fw_blocked"),
+                                    target_doc_uid: Some(self.doc_uid),
+                                });
+                            }
                             if self.dialogs.collab_chart_app.members_open {
                                 self.dialogs.collab_chart_app.members_join_error = Some(format!("连接失败：{msg}"));
                             }
@@ -3992,17 +4037,43 @@ impl SheetApp {
                     if self.is_shared_client_source() {
                         // A save can finish while the guest has newer edits. Keep
                         // its link, but authorize no write until a later receipt
-                        // actually covers the document. Never span rooms.
+                        // actually covers the document (or this guest promotes).
                         if let Some(mut revision) = ooxml_revision {
                             if let Some((room, pending)) = &self.doc.collab.pending_ooxml
-                                && *room == room_id && pending.saved == revision.previous
+                                && (*room == room_id
+                                    || self.wb.package_digest_for_current_path()
+                                        == Some(pending.previous))
+                                && pending.saved == revision.previous
                             {
                                 revision.previous = pending.previous;
                             }
-                            if dirty && !self.wb.dirty {
-                                self.doc.collab.pending_ooxml = None;
-                                self.wb.accept_shared_ooxml_revision(revision);
-                            } else if self.wb.package_digest_for_current_path() == Some(revision.previous) {
+                            let clean_receipt_covers = !dirty
+                                && !self.wb.dirty
+                                && self.tasks.saving.is_none()
+                                && self.doc.collab.outbox.batch_ack_satisfied(acked_op_ts)
+                                && self
+                                    .net
+                                    .as_ref()
+                                    .is_none_or(|n| n.save_watermark_satisfied(watermark_seq))
+                                && self
+                                    .doc
+                                    .collab
+                                    .peer
+                                    .as_ref()
+                                    .is_some_and(|p| p.clock <= clock);
+                            if (dirty && !self.wb.dirty) || clean_receipt_covers {
+                                if clean_receipt_covers
+                                    && let Some(net) = self.net.as_ref()
+                                {
+                                    net.clear_saved_watermark(watermark_seq);
+                                }
+                                if self.wb.accept_shared_ooxml_revision(revision) {
+                                    self.doc.collab.pending_ooxml = None;
+                                    self.doc.collab.wb_base_hash = hex::encode(revision.saved);
+                                }
+                            } else if self.wb.package_digest_for_current_path()
+                                == Some(revision.previous)
+                            {
                                 self.doc.collab.pending_ooxml = Some((room_id, revision));
                             }
                         }

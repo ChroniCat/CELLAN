@@ -15767,6 +15767,8 @@ pub(crate) struct HostHeartbeatStatus {
     pub(crate) fw_blocked_update: Option<Option<String>>,
     /// WPS/Excel 正在编辑原文件时为 `Some(Some(占用者))`，恢复占用后为 `Some(None)`；无变化为 `None`。
     pub(crate) office_editor_update: Option<Option<String>>,
+    /// 共享盘 `.lock` 状态卡持续写入失败时为 `Some(Some(错误))`，恢复成功后为 `Some(None)`；无变化为 `None`。
+    pub(crate) lock_publish_error_update: Option<Option<String>>,
 }
 
 struct HostHeartbeatShared {
@@ -15777,6 +15779,7 @@ struct HostHeartbeatShared {
     conflict_winner: Option<session_lock::LockInfo>,
     fw_blocked_update: Option<Option<String>>,
     office_editor_update: Option<Option<String>>,
+    lock_publish_error_update: Option<Option<String>>,
 }
 
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
@@ -15882,6 +15885,7 @@ impl HostHeartbeat {
                 conflict_winner: None,
                 fw_blocked_update: None,
                 office_editor_update: None,
+                lock_publish_error_update: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -15904,6 +15908,9 @@ impl HostHeartbeat {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
+            let mut first_publish_err: Option<std::time::Instant> = None;
+            let mut reported_publish_err: Option<String> = None;
+            let mut retry_soon = false;
             // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
             // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
             let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
@@ -15917,8 +15924,13 @@ impl HostHeartbeat {
                         .as_ref()
                         .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire));
                     if !do_beat_now && !g.stopped && !dead_net && !g.wake_now {
+                        let wait = if retry_soon {
+                            std::time::Duration::from_millis(500).min(interval)
+                        } else {
+                            interval
+                        };
                         let (g2, _) = cvar
-                            .wait_timeout(g, interval)
+                            .wait_timeout(g, wait)
                             .unwrap_or_else(|e| e.into_inner());
                         g = g2;
                     }
@@ -15997,7 +16009,7 @@ impl HostHeartbeat {
                 let ips = session_lock::local_lan_ips();
                 let addr = format!("{}:{port}", ips[0]);
                 let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                let _ = session_lock::publish_session_card(
+                let publish_res = session_lock::publish_session_card(
                     &worker_path,
                     &addr,
                     &hosts,
@@ -16012,6 +16024,28 @@ impl HostHeartbeat {
                     },
                     &mut probe_cache,
                 );
+                let mut publish_err_update: Option<Option<String>> = None;
+                match publish_res {
+                    Ok(()) => {
+                        first_publish_err = None;
+                        retry_soon = false;
+                        if reported_publish_err.take().is_some() {
+                            publish_err_update = Some(None);
+                        }
+                    }
+                    Err(err) => {
+                        retry_soon = true;
+                        let since = *first_publish_err.get_or_insert_with(std::time::Instant::now);
+                        let threshold = (interval * 3).min(std::time::Duration::from_secs(12));
+                        if since.elapsed() >= threshold {
+                            let msg = err.to_string();
+                            if reported_publish_err.as_deref() != Some(msg.as_str()) {
+                                reported_publish_err = Some(msg.clone());
+                                publish_err_update = Some(Some(msg));
+                            }
+                        }
+                    }
+                }
                 session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);
@@ -16027,7 +16061,7 @@ impl HostHeartbeat {
                 report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
                 worker_beats.fetch_add(1, std::sync::atomic::Ordering::Release);
 
-                // 3) 轮询防火墙受阻提示 `.fw`
+                // 3) 轮询防火墙受阻提示 `.fw` 与状态卡发布告警
                 let blocked = session_lock::read_join_blocked_hint(&worker_path);
                 let wake = {
                     let (lock, _) = &*worker_shared;
@@ -16039,9 +16073,17 @@ impl HostHeartbeat {
                     {
                         return;
                     }
+                    let mut changed = false;
                     if blocked != last_blocked {
                         last_blocked = blocked.clone();
                         g.fw_blocked_update = Some(blocked);
+                        changed = true;
+                    }
+                    if let Some(upd) = publish_err_update {
+                        g.lock_publish_error_update = Some(upd);
+                        changed = true;
+                    }
+                    if changed {
                         g.wake_ctx.clone()
                     } else {
                         None
@@ -16098,6 +16140,7 @@ impl HostHeartbeat {
             conflict_winner: g.conflict_winner.take(),
             fw_blocked_update: g.fw_blocked_update.take(),
             office_editor_update: g.office_editor_update.take(),
+            lock_publish_error_update: g.lock_publish_error_update.take(),
         }
     }
 
@@ -16189,6 +16232,7 @@ enum SessionMonitorEvent {
     JoinDiscovered(session_lock::LockInfo),
     ProbeFailed { disp: String },
     AutoHost { prev_expired: Option<String> },
+    InitialDiscoveryDone,
 }
 
 fn evaluate_failover_probe(
@@ -16279,7 +16323,11 @@ impl SessionMonitor {
                 } else {
                     None
                 };
-                let any_parked = parked.iter().any(|p| p.path.is_some() && p.room_lost && p.connected);
+                let any_parked = parked.iter().any(|p| {
+                    p.path.is_some()
+                        && ((p.room_lost && p.connected)
+                            || (!p.connected && !p.hosting && p.auto_share))
+                });
                 let mut any_fast_retry = false;
 
                 if active_path.is_some() || any_parked {
@@ -16445,14 +16493,19 @@ impl SessionMonitor {
                         last_editor = None;
                     }
 
-                    // 后台挂起标签页的无感顺延监控（宿主退出或崩溃后后台访客自动接任或转连新宿主）
+                    // 后台挂起标签页的无感顺延监控与首次共享盘发现（宿主退出或崩溃后后台访客自动接任/转连，以及后台加载完成后的共享盘自动发现）
                     let mut send_broken = false;
                     for p_cfg in &parked {
                         let Some(ref path) = p_cfg.path else {
                             continue;
                         };
-                        if !p_cfg.auto_share || p_cfg.hosting || !p_cfg.room_lost || !p_cfg.connected
-                        {
+                        let is_failover = p_cfg.auto_share
+                            && !p_cfg.hosting
+                            && p_cfg.room_lost
+                            && p_cfg.connected;
+                        let is_initial_discover =
+                            p_cfg.auto_share && !p_cfg.hosting && !p_cfg.connected;
+                        if !is_failover && !is_initial_discover {
                             continue;
                         }
                         let (last_auto_check, fast_retry) =
@@ -16473,8 +16526,51 @@ impl SessionMonitor {
                         let can_auto = p_cfg.auto_share
                             && (p_cfg.auto_share_forced || session_lock::is_network_path(path));
                         let mut probe_cache = session_lock::ProbeCache::new();
-                        let (ev_opt, next_fast_retry) =
-                            evaluate_failover_probe(path, p_cfg, can_auto, &mut probe_cache);
+                        let (ev_opt, next_fast_retry) = if is_failover {
+                            evaluate_failover_probe(path, p_cfg, can_auto, &mut probe_cache)
+                        } else {
+                            let info = session_lock::read_for_coordination(path, &mut probe_cache);
+                            let foreign_info = info.as_ref().filter(|i| {
+                                !session_lock::is_owned_by_session(i, p_cfg.my_session.as_deref())
+                            });
+                            if let Some(i) = foreign_info {
+                                match probe_cache.probe_host_for_file(path, i) {
+                                    session_lock::HostLiveness::Reachable => {
+                                        (Some(SessionMonitorEvent::JoinDiscovered(i.clone())), false)
+                                    }
+                                    session_lock::HostLiveness::UnreachableButFresh => {
+                                        let spec = i.join_spec();
+                                        let disp =
+                                            spec.split(',').next().unwrap_or(&spec).to_string();
+                                        session_lock::write_join_blocked_hint(path, &p_cfg.my_name);
+                                        (Some(SessionMonitorEvent::ProbeFailed { disp }), false)
+                                    }
+                                    session_lock::HostLiveness::Dead => {
+                                        if can_auto {
+                                            (
+                                                Some(SessionMonitorEvent::AutoHost {
+                                                    prev_expired: None,
+                                                }),
+                                                false,
+                                            )
+                                        } else {
+                                            (Some(SessionMonitorEvent::InitialDiscoveryDone), false)
+                                        }
+                                    }
+                                }
+                            } else if can_auto {
+                                if session_lock::has_fresh_election(path) {
+                                    (None, true)
+                                } else {
+                                    (
+                                        Some(SessionMonitorEvent::AutoHost { prev_expired: None }),
+                                        false,
+                                    )
+                                }
+                            } else {
+                                (Some(SessionMonitorEvent::InitialDiscoveryDone), false)
+                            }
+                        };
                         if let Some(ev) = ev_opt {
                             if evt_tx.send((p_cfg.clone(), ev)).is_err() {
                                 send_broken = true;
@@ -19983,6 +20079,24 @@ impl doc_io::DocIoHost for SheetApp {
     fn start_host(&mut self) { SheetApp::start_host(self); }
     fn join_shared_in_place(&mut self) { SheetApp::join_shared_in_place(self); }
     fn try_auto_join(&mut self) { SheetApp::try_auto_join(self); }
+    fn try_auto_join_parked(&mut self, doc_uid: u64) {
+        if let Some(idx) = self.find_tab_by_uid(doc_uid)
+            && idx != self.workspace.active_tab
+        {
+            let _ = self.with_parked_doc_shielded(idx, |app| {
+                if app
+                    .wb
+                    .path
+                    .as_deref()
+                    .is_some_and(session_lock::is_unc_path)
+                {
+                    app.doc.collab.auto_tick = None;
+                } else {
+                    app.try_auto_join();
+                }
+            });
+        }
+    }
     fn start_filter(&mut self) { SheetApp::start_filter(self); }
 
     fn set_deps(&mut self, deps: std::sync::Arc<sheetcore::formula::deps::Deps>) { SheetApp::set_deps(self, deps); }
@@ -19997,6 +20111,15 @@ impl doc_io::DocIoHost for SheetApp {
     fn is_delegated_collab_client(&self) -> bool { SheetApp::is_delegated_collab_client(self) }
     fn host_receipt_covers_workbook(&self) -> bool { SheetApp::host_receipt_covers_workbook(self) }
     fn drain_collab_outbox_all(&mut self) { let _ = SheetApp::drain_collab_outbox_all(self); }
+    fn poll_pending_host_writes(&mut self) {
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.hosting && n.has_pending_host_writes())
+        {
+            self.poll_net();
+        }
+    }
     fn shared_source_requires_host(&self) -> bool { SheetApp::shared_source_requires_host(self) }
     fn guest_send_audit_attest_before_save(&mut self) { SheetApp::guest_send_audit_attest_before_save(self); }
     fn leave_session_at(&mut self, source: Option<&std::path::Path>) { SheetApp::leave_session_at(self, source); }
