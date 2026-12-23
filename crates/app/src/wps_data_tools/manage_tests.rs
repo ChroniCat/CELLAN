@@ -645,3 +645,149 @@ fn manage_collab_room_syncs_batch_rename_sort_visibility_and_tab_color() {
             && g.wb.sheets.iter().all(|s| s.tab_color == teal)
     });
 }
+
+#[test]
+fn manage_small_screen_all_five_tabs_keep_footer_and_badges_visible() {
+    let env = TestEnv::new("manage-small-screen-five-tabs");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    let long_vis = "华东大区二零二六年度一季度财务费用明细汇总台账总表一";
+    let long_hid = "内部审计底稿超长工作表名称用于校验隐藏徽标不被截断一";
+    let long_vhid = "系统深度隐藏底稿超长名称用于校验深隐徽标不被挤出视口";
+    seed_sheets(&mut app.wb, &[long_vis, long_hid, long_vhid, "华南汇总"]);
+    app.wb.sheets[0].tab_color = Some([255, 255, 255]);
+    app.wb.sheets[1].tab_color = Some([237, 125, 49]);
+    app.wb.sheets[1].set_visibility(SheetVisibility::Hidden);
+    app.wb.sheets[2].set_visibility(SheetVisibility::VeryHidden);
+    for (idx, sh) in app.wb.sheets.iter_mut().enumerate() {
+        sh.set(0, 0, wps_data::text_cell(format!("表头{idx}")));
+        sh.set(1, 0, Cell { value: Value::Number(100.0 + idx as f64), formula: None });
+    }
+    let all = all_identities(&app.wb);
+
+    fn find_label_bounds(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_label_bounds(s, label)),
+            _ => None,
+        }
+    }
+
+    let render_at = |app: &mut SheetApp, w: f32, h: f32| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            out = Some(ctx.run(input, |ctx| app.show_wps_data_tools(ctx)));
+        }
+        out.unwrap()
+    };
+
+    let first_three: std::collections::HashSet<u64> = app
+        .wb
+        .sheets
+        .iter()
+        .take(3)
+        .map(|s| s.identity)
+        .collect();
+    app.ribbon_action("ManageWorksheets", &ctx);
+    let cases: &[(ManageTab, Option<RenameKind>, Option<StructureAction>, bool, &str)] = &[
+        (ManageTab::Rename, Some(RenameKind::Numbered), None, true, "重命名 4 张表"),
+        (ManageTab::Rename, Some(RenameKind::FromCell), None, true, "重命名 4 张表"),
+        (ManageTab::Structure, None, Some(StructureAction::Duplicate), true, "复制生成 4 张表"),
+        (ManageTab::Structure, None, Some(StructureAction::Delete), false, "删除 3 张表"),
+        (ManageTab::Structure, None, Some(StructureAction::TabColor), true, "应用颜色（4 张）"),
+        (ManageTab::Sort, None, None, true, "应用排序（移动 3 步）"),
+        (ManageTab::ExportFiles, None, None, true, "导出 4 个文件"),
+        (ManageTab::Directory, None, None, true, "生成目录（4 张）"),
+    ];
+
+    for (vw, vh) in [(1092.0_f32, 614.0_f32), (853.0_f32, 480.0_f32)] {
+        for &(tab, ren_kind, str_act, use_all, expected_ok) in cases {
+            {
+                let p = app
+                    .dialogs
+                    .data
+                    .wps_data_dialog
+                    .as_mut()
+                    .unwrap()
+                    .manage
+                    .as_mut()
+                    .unwrap();
+                p.tab = tab;
+                p.selected = if use_all { all.clone() } else { first_three.clone() };
+                p.error = "示例错误横幅：验证小屏高缩放时底部主按钮和取消按钮绝不被裁切".into();
+                p.folder = Some(env.root().to_path_buf());
+                if let Some(rk) = ren_kind {
+                    p.rename_kind = rk;
+                    p.num_prefix = "台账".into();
+                    p.cell_ref = "A1".into();
+                }
+                if let Some(sa) = str_act {
+                    p.structure_action = sa;
+                    p.target_color = Some([112, 173, 71]);
+                }
+                if tab == ManageTab::Sort {
+                    p.sort_order = SortOrder::Reverse;
+                }
+            }
+            let out = render_at(&mut app, vw, vh);
+            for btn in [expected_ok, "取消"] {
+                let (rect, clip) = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| find_label_bounds(&s.shape, btn).map(|r| (r, s.clip_rect)))
+                    .unwrap_or_else(|| {
+                        panic!("视口 {vw}x{vh} 页签 {tab:?} 未找到按钮「{btn}」")
+                    });
+                let center = rect.center();
+                assert!(
+                    clip.contains(center)
+                        && rect.top() >= 0.0
+                        && rect.bottom() <= vh
+                        && rect.left() >= 0.0
+                        && rect.right() <= vw,
+                    "视口 {vw}x{vh} 页签 {tab:?} 按钮「{btn}」被裁切：rect={rect:?}, clip={clip:?}"
+                );
+            }
+            // 同时校验左侧工作表列表中超长表名旁的「隐藏」「深度隐藏」徽标完整落在裁剪区内，
+            // 且水平方向不越过右侧配置栏标题（无栏间重叠）
+            let right_heading = match tab {
+                ManageTab::Rename => "重命名规则",
+                ManageTab::Structure => "批量操作",
+                ManageTab::Sort => "排序方式",
+                ManageTab::ExportFiles => "按工作表拆分工作簿",
+                ManageTab::Directory => "超链接目录设置",
+            };
+            let right_col_left = out
+                .shapes
+                .iter()
+                .find_map(|s| find_label_bounds(&s.shape, right_heading).map(|r| r.left()))
+                .unwrap_or_else(|| {
+                    panic!("视口 {vw}x{vh} 页签 {tab:?} 未找到右栏标题「{right_heading}」")
+                });
+            for badge in ["隐藏", "深度隐藏"] {
+                let (rect, clip) = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| find_label_bounds(&s.shape, badge).map(|r| (r, s.clip_rect)))
+                    .unwrap_or_else(|| {
+                        panic!("视口 {vw}x{vh} 页签 {tab:?} 未找到徽标「{badge}」")
+                    });
+                assert!(
+                    clip.contains(rect.center())
+                        && rect.right() <= clip.right() + 0.5
+                        && rect.right() < right_col_left,
+                    "视口 {vw}x{vh} 页签 {tab:?} 徽标「{badge}」被裁切或侵入右栏：rect={rect:?}, clip={clip:?}, right_col_left={right_col_left}"
+                );
+            }
+        }
+    }
+}

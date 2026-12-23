@@ -565,3 +565,126 @@ fn clean_dialog_all_three_tabs_reachable_and_fit_window() {
     assert!(app.dialogs.data.wps_data_dialog.is_none(), "{}", app.status);
     assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
 }
+
+#[test]
+fn clean_small_screen_all_modes_keep_footer_visible() {
+    let _env = TestEnv::new("clean-small-screen-dpi");
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    {
+        let sh = &mut app.wb.sheets[0];
+        sh.set(0, 0, wps_data::text_cell("部门名称超长列标题测试"));
+        sh.set(0, 1, wps_data::text_cell("摘要说明"));
+        for r in 1..=12u32 {
+            let dept = if r % 2 == 1 {
+                format!("华东大区第{r}事业部-超长财务核算中心名称展示")
+            } else {
+                String::new()
+            };
+            if !dept.is_empty() {
+                sh.set(r, 0, wps_data::text_cell(&dept));
+            }
+            sh.set(
+                r,
+                1,
+                wps_data::text_cell(format!("作废单据-{r:02}-超长业务流水说明文本用于验证截断与滚动条")),
+            );
+        }
+    }
+    app.sel = (0, 0);
+    app.sel_end = (12, 1);
+
+    fn find_label(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_label(s, label)),
+            _ => None,
+        }
+    }
+
+    let check_viewport = |app: &mut SheetApp,
+                          ctx: &egui::Context,
+                          size: egui::Vec2,
+                          expected_ok: &str,
+                          tag: &str| {
+        let mut draw_at = |a: &mut SheetApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| a.show_wps_data_tools(ctx))
+        };
+        let _ = draw_at(app);
+        let _ = draw_at(app);
+        let out = draw_at(app);
+        for btn in [expected_ok, "取消"] {
+            let (pos, clip) = out
+                .shapes
+                .iter()
+                .find_map(|s| find_label(&s.shape, btn).map(|p| (p, s.clip_rect)))
+                .unwrap_or_else(|| {
+                    panic!("[{tag} @ {}x{}] 找不到按钮「{btn}」", size.x, size.y)
+                });
+            assert!(
+                clip.contains(pos)
+                    && pos.x >= 0.0
+                    && pos.y >= 0.0
+                    && pos.x < size.x
+                    && pos.y < size.y,
+                "[{tag} @ {}x{}] 按钮「{btn}」被裁切：pos={pos:?}, clip={clip:?}",
+                size.x,
+                size.y
+            );
+        }
+    };
+
+    app.ribbon_action("RowColClean", &ctx);
+    for (w, h) in [(1092.0_f32, 614.0_f32), (853.0_f32, 480.0_f32)] {
+        let size = egui::vec2(w, h);
+
+        // 1. FillBlanks (6 preview samples + error banner)
+        {
+            let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+            let p = d.clean.as_mut().unwrap();
+            p.mode = CleanMode::FillBlanks;
+            p.fill_strategy = FillStrategy::Down;
+            p.error = "示例错误提示：验证小屏高缩放下底部按钮不被裁切".into();
+            p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+            app.dialogs.data.wps_data_dialog = Some(d);
+        }
+        check_viewport(&mut app, &ctx, size, "填充 6 格", "FillBlanks+err");
+
+        // 2. InsertRows (OnKeyChange + 6 samples + error banner)
+        {
+            let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+            let p = d.clean.as_mut().unwrap();
+            p.mode = CleanMode::InsertRows;
+            p.insert_mode = InsertSubMode::OnKeyChange;
+            p.insert_key_col = 0;
+            p.insert_count_key = 1.0;
+            p.error = "示例错误提示：验证小屏插行模式底部按钮可见".into();
+            p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+            app.dialogs.data.wps_data_dialog = Some(d);
+        }
+        check_viewport(&mut app, &ctx, size, "插入 11 行", "InsertRows+err");
+
+        // 3. DeleteRows (ColTextMatch — tallest form with condition + col + match + text + checkboxes + 6 samples + error banner)
+        {
+            let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+            let p = d.clean.as_mut().unwrap();
+            p.mode = CleanMode::DeleteRows;
+            p.delete_cond = DeleteCondKind::ColTextMatch;
+            p.delete_col = 1;
+            p.text_match_kind = TextMatchKind::StartsWith;
+            p.match_needle = "作废单据".into();
+            p.delete_skip_header = true;
+            p.invert_delete = false;
+            p.error = "示例错误提示：验证最复杂删行表单在小屏高缩放下底部按钮可见".into();
+            p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+            app.dialogs.data.wps_data_dialog = Some(d);
+        }
+        check_viewport(&mut app, &ctx, size, "删除 12 行", "DeleteRows+ColTextMatch+err");
+    }
+}

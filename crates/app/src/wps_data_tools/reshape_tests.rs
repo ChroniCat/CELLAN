@@ -467,6 +467,48 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
             &["华南", "研发", "深圳", "办公", "王五"],
         ],
     );
+    // 1. 默认 1280x800 桌面视口：Unpivot 整页（含「输出到」「表名」与底部按钮）无需滚动全部可见
+    {
+        let mut d = open_reshape(&mut app, &ctx);
+        d.reshape.as_mut().unwrap().settle(&app.split_view());
+        app.dialogs.data.wps_data_dialog = Some(d);
+        let run_desktop = |app: &mut SheetApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
+        };
+        let _ = run_desktop(&mut app);
+        let _ = run_desktop(&mut app);
+        let out = run_desktop(&mut app);
+        fn find_desktop_label(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_desktop_label(s, label)),
+                _ => None,
+            }
+        }
+        for label in ["本工作簿新工作表", "表名", "生成逆透视表", "取消"] {
+            let (pos, clip) = out
+                .shapes
+                .iter()
+                .find_map(|s| find_desktop_label(&s.shape, label).map(|p| (p, s.clip_rect)))
+                .unwrap_or_else(|| panic!("1280x800 未找到「{label}」"));
+            assert!(
+                clip.contains(pos) && pos.y < 800.0 && pos.x < 1280.0,
+                "「{label}」在 1280x800 下被裁切或掉到折叠线下：pos={pos:?}, clip={clip:?}"
+            );
+        }
+    }
+
+    // 2. 小屏高缩放（1366x768 @ 125% = 1092x614 与 1280x720 @ 150% = 853x480）+ 3 行标签 + JoinText + 错误条
+    app.dialogs.data.wps_data_dialog = None;
     app.ribbon_action("TableReshape", &ctx);
     let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
     {
@@ -481,21 +523,6 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
     }
     app.dialogs.data.wps_data_dialog = Some(d);
 
-    // 模拟 1366x768 @ 125% DPI 逻辑视口（约 1092x614）
-    let small_frame = |app: &mut SheetApp| {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1092.0, 614.0),
-            )),
-            ..Default::default()
-        };
-        ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
-    };
-    let _ = small_frame(&mut app);
-    let _ = small_frame(&mut app);
-    let out = small_frame(&mut app);
-
     fn find_label(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::epaint::Shape::Text(t) if t.galley.text() == label => {
@@ -505,15 +532,30 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
             _ => None,
         }
     }
-    for btn in ["生成交叉表", "取消"] {
-        let (pos, clip) = out
-            .shapes
-            .iter()
-            .find_map(|s| find_label(&s.shape, btn).map(|p| (p, s.clip_rect)))
-            .unwrap_or_else(|| panic!("小屏未找到按钮「{btn}」"));
-        assert!(
-            clip.contains(pos) && pos.y < 614.0 && pos.x < 1092.0,
-            "按钮「{btn}」在 1092x614 下被裁切：pos={pos:?}, clip={clip:?}"
-        );
+    for (w, h) in [(1092.0f32, 614.0f32), (853.0, 480.0)] {
+        let small_frame = |app: &mut SheetApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
+        };
+        let _ = small_frame(&mut app);
+        let _ = small_frame(&mut app);
+        let out = small_frame(&mut app);
+        for btn in ["生成交叉表", "取消"] {
+            let (pos, clip) = out
+                .shapes
+                .iter()
+                .find_map(|s| find_label(&s.shape, btn).map(|p| (p, s.clip_rect)))
+                .unwrap_or_else(|| panic!("{w}x{h} 未找到按钮「{btn}」"));
+            assert!(
+                clip.contains(pos) && pos.y < h && pos.x < w,
+                "按钮「{btn}」在 {w}x{h} 下被裁切：pos={pos:?}, clip={clip:?}"
+            );
+        }
     }
 }

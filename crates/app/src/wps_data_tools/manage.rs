@@ -708,7 +708,7 @@ impl ManagePanel {
 
         let mut open = true;
         let mut event = ManageEvent::None;
-        let width = (ctx.screen_rect().width() - 48.0).clamp(620.0, 760.0);
+        let width = (ctx.screen_rect().width() - 32.0).clamp(560.0, 760.0);
         ui_kit::window(ctx, pick("批量管理工作表", "Batch Worksheet Manager"), width)
             .id_salt("wps_sheet_manage_studio")
             .open(&mut open)
@@ -749,36 +749,50 @@ impl ManagePanel {
             }
         });
 
-        let list_h = (ui.ctx().screen_rect().height() - 360.0).clamp(180.0, 320.0);
-        let total_w = ui.available_width();
-        let left_w = (total_w * 0.37).clamp(220.0, 280.0);
-        let right_w = (total_w - left_w - 12.0).max(280.0);
+        let chrome_h = 232.0
+            + if !self.error.is_empty() { 76.0 } else { 0.0 }
+            + if self.exported.is_some() { 96.0 } else { 0.0 }
+            + if running { 30.0 } else { 0.0 };
+        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(96.0, 480.0);
+        let list_h = (body_max_h - 116.0).clamp(88.0, 260.0);
 
-        ui.add_enabled_ui(!running, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                // 左栏：工作表总览与多选器
-                ui.vertical(|ui| {
-                    ui.set_width(left_w);
-                    self.sheet_selector_panel(ui, list_h);
-                });
-                // 右栏：当前模式的参数与实时预览
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    match self.tab {
-                        ManageTab::Rename => self.rename_panel(ui, view, list_h),
-                        ManageTab::Structure => self.structure_panel(ui, view, list_h),
-                        ManageTab::Sort => self.sort_panel(ui, view, list_h),
-                        ManageTab::ExportFiles => {
-                            if self.export_panel(ui, view, list_h) {
-                                event = ManageEvent::PickFolder;
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("manage_body_scroll")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let total_w = ui.available_width();
+                let left_w = (total_w * 0.37).clamp(210.0, 276.0);
+                let right_w = (total_w - left_w - 12.0).max(260.0);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        // 左栏：工作表总览与多选器
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            ui.set_max_width(left_w);
+                            self.sheet_selector_panel(ui, list_h);
+                        });
+                        // 右栏：当前模式的参数与实时预览
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            ui.set_max_width(right_w);
+                            match self.tab {
+                                ManageTab::Rename => self.rename_panel(ui, view, list_h),
+                                ManageTab::Structure => self.structure_panel(ui, view, list_h),
+                                ManageTab::Sort => self.sort_panel(ui, view, list_h),
+                                ManageTab::ExportFiles => {
+                                    if self.export_panel(ui, view, list_h) {
+                                        event = ManageEvent::PickFolder;
+                                    }
+                                }
+                                ManageTab::Directory => self.directory_panel(ui, view, list_h),
                             }
-                        }
-                        ManageTab::Directory => self.directory_panel(ui, view, list_h),
-                    }
+                        });
+                    });
                 });
             });
-        });
 
         // 导出完成提示条与「打开文件夹」
         if let Some((count, folder)) = &self.exported {
@@ -956,6 +970,7 @@ impl ManagePanel {
                 .min_scrolled_height(list_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    set_compact_list_spacing(ui);
                     let mut shown = 0usize;
                     for sh in &self.summaries {
                         if !query.is_empty() && !sh.name.to_lowercase().contains(&query) {
@@ -972,17 +987,10 @@ impl ManagePanel {
                                     self.selected.remove(&sh.identity);
                                 }
                             }
-                            // 标签色小圆点
-                            if let Some([r, g, b]) = sh.tab_color {
-                                let (dot_rect, _) = ui
-                                    .allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
-                                ui.painter().circle_filled(
-                                    dot_rect.center(),
-                                    4.0,
-                                    egui::Color32::from_rgb(r, g, b),
-                                );
+                            // 标签色小圆点（浅/深主题自动补对比边）
+                            if let Some(rgb) = sh.tab_color {
+                                paint_tab_color_dot(ui, rgb, 16.0_f32);
                             }
-                            // 表名
                             let name_color = if sh.is_hidden() {
                                 pal.text_weak
                             } else {
@@ -1001,28 +1009,11 @@ impl ManagePanel {
                                     sh.used_rows, sh.used_cols, sh.cell_count
                                 )
                             };
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&sh.name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(name_color),
-                                )
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                            );
-                            if resp.clicked() {
-                                if self.selected.contains(&sh.identity) {
-                                    self.selected.remove(&sh.identity);
-                                } else {
-                                    self.selected.insert(sh.identity);
-                                }
-                            }
-                            resp.on_hover_text(format!("{} — {dims_tip}", sh.name));
-
-                            // 隐藏/深度隐藏徽标 + 轻量行列统计
+                            // 先从右侧布局尺寸和隐藏徽标，再把剩余宽度完整交给截断表名，防止长表名挤飞徽标
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     let dims = if sh.cell_count == 0 {
                                         pick("空", "Empty").to_owned()
                                     } else {
@@ -1052,6 +1043,30 @@ impl ManagePanel {
                                         }
                                         SheetVisibility::Visible => {}
                                     }
+                                    let name_w = ui.available_width().max(24.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&sh.name)
+                                                        .size(ui_kit::T_SMALL)
+                                                        .color(name_color),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if resp.clicked() {
+                                                if self.selected.contains(&sh.identity) {
+                                                    self.selected.remove(&sh.identity);
+                                                } else {
+                                                    self.selected.insert(sh.identity);
+                                                }
+                                            }
+                                            resp.on_hover_text(format!("{} — {dims_tip}", sh.name));
+                                        },
+                                    );
                                 },
                             );
                         });
@@ -1126,24 +1141,27 @@ impl ManagePanel {
             }
             RenameKind::Numbered => {
                 ui_kit::field(ui, pick("前缀", "Prefix"), |ui| {
+                    let avail = ui.available_width();
+                    let pre_w = (avail * 0.44).clamp(90.0, 150.0);
                     let _ = ui_kit::text_input_sized(
                         ui,
                         Some(ui.make_persistent_id("manage_num_prefix")),
                         &mut self.num_prefix,
                         pick("例如 台账（可留空）", "e.g. Sheet (optional)"),
-                        egui::vec2(160.0, 26.0),
+                        egui::vec2(pre_w, 26.0),
                     );
                     ui.label(
                         egui::RichText::new(pick("后缀", "Suffix"))
                             .size(ui_kit::T_SMALL)
                             .color(pal.text_weak),
                     );
+                    let suf_w = (ui.available_width() - 2.0).clamp(64.0, 120.0);
                     let _ = ui_kit::text_input_sized(
                         ui,
                         Some(ui.make_persistent_id("manage_num_suffix")),
                         &mut self.num_suffix,
                         pick("可留空", "Optional"),
-                        egui::vec2(100.0, 26.0),
+                        egui::vec2(suf_w, 26.0),
                     );
                 });
                 ui_kit::field(ui, pick("起始号", "Start"), |ui| {
@@ -1172,12 +1190,13 @@ impl ManagePanel {
                     );
                 });
                 ui_kit::field(ui, pick("替换为", "Replace"), |ui| {
+                    let input_w = (ui.available_width() - 108.0).clamp(110.0, 220.0);
                     let _ = ui_kit::text_input_sized(
                         ui,
                         Some(ui.make_persistent_id("manage_replace")),
                         &mut self.replace_text,
                         pick("新文字（留空即删除）", "Replacement (empty removes)"),
-                        egui::vec2(210.0, 26.0),
+                        egui::vec2(input_w, 26.0),
                     );
                     ui_kit::checkbox(
                         ui,
@@ -1195,15 +1214,18 @@ impl ManagePanel {
                         "A1",
                         egui::vec2(96.0, 26.0),
                     );
-                    ui.label(
+                });
+                ui.add(
+                    egui::Label::new(
                         egui::RichText::new(pick(
                             "按各表该格显示值命名；空格保留原名，非法字符自动清洗并限 31 字",
                             "Uses formatted display value; blanks keep original, invalid chars sanitized (max 31 chars)",
                         ))
                         .size(11.0)
                         .color(pal.text_weak),
-                    );
-                });
+                    )
+                    .wrap(),
+                );
             }
         }
 
@@ -1246,39 +1268,13 @@ impl ManagePanel {
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    set_compact_list_spacing(ui);
                     for entry in &plan.entries {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&entry.old_name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(pal.text_weak),
-                                )
-                                .truncate(),
-                            );
-                            ui.label(
-                                egui::RichText::new("→")
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text_weak),
-                            );
-                            let after_color = match entry.status {
-                                RenameStatus::Unchanged | RenameStatus::BlankCellKept => {
-                                    pal.text_weak
-                                }
-                                _ => pal.text,
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&entry.new_name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(after_color),
-                                )
-                                .truncate(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| match entry.status {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                match entry.status {
                                     RenameStatus::Changed => paint_inline_badge(
                                         ui,
                                         pick("更名", "Renamed"),
@@ -1309,9 +1305,24 @@ impl ManagePanel {
                                         pal.surface_subtle(),
                                         pal.text_weak,
                                     ),
-                                },
-                            );
-                        });
+                                }
+                                let after_color = match entry.status {
+                                    RenameStatus::Unchanged | RenameStatus::BlankCellKept => {
+                                        pal.text_weak
+                                    }
+                                    _ => pal.text,
+                                };
+                                let pair_w = ui.available_width().max(60.0);
+                                paint_before_after_pair(
+                                    ui,
+                                    pair_w,
+                                    &entry.old_name,
+                                    &entry.new_name,
+                                    pal.text_weak,
+                                    after_color,
+                                );
+                            },
+                        );
                     }
                 });
         });
@@ -1355,7 +1366,7 @@ impl ManagePanel {
         }
 
         let ids = self.selected_ids_ordered(view.book);
-        let preview_h = (list_h - 86.0).clamp(110.0, 220.0);
+        let preview_h = (list_h - 72.0).clamp(88.0, 210.0);
 
         match self.structure_action {
             StructureAction::Duplicate => {
@@ -1369,12 +1380,13 @@ impl ManagePanel {
                             .size(ui_kit::T_SMALL)
                             .color(pal.text_weak),
                     );
+                    let suf_w = (ui.available_width() - 2.0).clamp(80.0, 160.0);
                     let _ = ui_kit::text_input_sized(
                         ui,
                         Some(ui.make_persistent_id("manage_copy_suffix")),
                         &mut self.copy_suffix,
                         pick("留空默认 (2)", "Default (2)"),
-                        egui::vec2(140.0, 26.0),
+                        egui::vec2(suf_w, 26.0),
                     );
                 });
                 let req = DuplicateRequest {
@@ -1404,24 +1416,17 @@ impl ManagePanel {
                                 .min_scrolled_height(preview_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
+                                    set_compact_list_spacing(ui);
                                     for item in &plan.items {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&item.source_name)
-                                                    .size(ui_kit::T_SMALL)
-                                                    .color(pal.text_weak),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("→")
-                                                    .size(ui_kit::T_SMALL)
-                                                    .color(pal.text_weak),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&item.new_name)
-                                                    .size(ui_kit::T_SMALL)
-                                                    .color(pal.text),
-                                            );
-                                        });
+                                        let row_w = ui.available_width().max(60.0);
+                                        paint_before_after_pair(
+                                            ui,
+                                            row_w,
+                                            &item.source_name,
+                                            &item.new_name,
+                                            pal.text_weak,
+                                            pal.text,
+                                        );
                                     }
                                 });
                         });
@@ -1471,12 +1476,17 @@ impl ManagePanel {
                                 .min_scrolled_height(preview_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
+                                    set_compact_list_spacing(ui);
                                     for name in &plan.names {
-                                        ui.label(
-                                            egui::RichText::new(format!("• {name}"))
-                                                .size(ui_kit::T_SMALL)
-                                                .color(pal.err_fg),
-                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("• {name}"))
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.err_fg),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(name);
                                     }
                                 });
                         });
@@ -1553,6 +1563,7 @@ impl ManagePanel {
                                     .min_scrolled_height(preview_h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
+                                        set_compact_list_spacing(ui);
                                         for (_, name, before) in &plan.changed {
                                             let from_str = match before {
                                                 SheetVisibility::Visible => pick("可见", "Visible"),
@@ -1566,25 +1577,36 @@ impl ManagePanel {
                                             } else {
                                                 pick("可见", "Visible")
                                             };
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(name)
-                                                        .size(ui_kit::T_SMALL)
-                                                        .color(pal.text),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{from_str} → {to_str}"
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(pal.text_weak),
-                                                        );
-                                                    },
-                                                );
-                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{from_str} → {to_str}"
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                    );
+                                                    let name_w = ui.available_width().max(32.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(name_w, 18.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(name)
+                                                                        .size(ui_kit::T_SMALL)
+                                                                        .color(pal.text),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(name);
+                                                        },
+                                                    );
+                                                },
+                                            );
                                         }
                                     });
                             });
@@ -1662,6 +1684,53 @@ impl ManagePanel {
                                 .size(ui_kit::T_SMALL)
                                 .color(pal.text_weak),
                         );
+                        if !plan.updates.is_empty() {
+                            let color_preview_h = (preview_h - 46.0).clamp(72.0, 150.0);
+                            ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui_kit::style_list_scrollbar(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("manage_tab_color_preview_scroll")
+                                    .max_height(color_preview_h)
+                                    .min_scrolled_height(color_preview_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        set_compact_list_spacing(ui);
+                                        for (_, name, before, after) in &plan.updates {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    paint_optional_color_dot(ui, *after);
+                                                    ui.label(
+                                                        egui::RichText::new("→")
+                                                            .size(11.0)
+                                                            .color(pal.text_weak),
+                                                    );
+                                                    paint_optional_color_dot(ui, *before);
+                                                    let name_w = ui.available_width().max(32.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(name_w, 18.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(name)
+                                                                        .size(ui_kit::T_SMALL),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(name);
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                            });
+                        }
                     }
                 }
             }
@@ -1699,9 +1768,11 @@ impl ManagePanel {
                 "Unselected sheets stay in place; only selected slots are reordered.",
             )
         };
-        ui.label(egui::RichText::new(note).size(11.0).color(pal.text_weak));
+        ui.add(
+            egui::Label::new(egui::RichText::new(note).size(11.0).color(pal.text_weak)).wrap(),
+        );
 
-        let preview_h = (list_h - 46.0).clamp(120.0, 250.0);
+        let preview_h = (list_h - 46.0).clamp(96.0, 240.0);
         match sheet_manage::plan_sort(view.book, &ids, self.sort_order) {
             Err(e) => {
                 ui_kit::state_banner(
@@ -1732,6 +1803,7 @@ impl ManagePanel {
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    set_compact_list_spacing(ui);
                     for row in &plan.rows {
                         let moved = row.from_index != row.to_index;
                         ui.horizontal(|ui| {
@@ -1741,25 +1813,9 @@ impl ManagePanel {
                                     .size(ui_kit::T_SMALL)
                                     .color(if moved { pal.accent } else { pal.text_weak }),
                             );
-                            if let Some([r, g, b]) = row.tab_color {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::vec2(8.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    dot.center(),
-                                    4.0,
-                                    egui::Color32::from_rgb(r, g, b),
-                                );
+                            if let Some(rgb) = row.tab_color {
+                                paint_tab_color_dot(ui, rgb, 14.0_f32);
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&row.name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(if moved { pal.text } else { pal.text_weak }),
-                                )
-                                .truncate(),
-                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1772,6 +1828,26 @@ impl ManagePanel {
                                         egui::RichText::new(tag)
                                             .size(11.0)
                                             .color(if moved { pal.accent } else { pal.text_weak }),
+                                    );
+                                    let name_w = ui.available_width().max(32.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&row.name)
+                                                        .size(ui_kit::T_SMALL)
+                                                        .color(if moved {
+                                                            pal.text
+                                                        } else {
+                                                            pal.text_weak
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&row.name);
+                                        },
                                     );
                                 },
                             );
@@ -1793,7 +1869,8 @@ impl ManagePanel {
             }
             if let Some(folder) = &self.folder {
                 let path = folder.display().to_string();
-                ui.label(crate::small_dialogs::elide_middle(&path, 38))
+                let short = crate::small_dialogs::elide_middle(&path, 38);
+                ui.add(egui::Label::new(short).truncate())
                     .on_hover_text(&path);
             } else {
                 ui.label(
@@ -1805,12 +1882,13 @@ impl ManagePanel {
         });
 
         ui_kit::field(ui, pick("命名模板", "Filename"), |ui| {
+            let tpl_w = (ui.available_width() - 168.0).clamp(96.0, 170.0);
             let _ = ui_kit::text_input_sized(
                 ui,
                 Some(ui.make_persistent_id("manage_export_tpl")),
                 &mut self.export_template,
                 "{表名}",
-                egui::vec2(160.0, 26.0),
+                egui::vec2(tpl_w, 26.0),
             );
             for (tok, label) in [
                 ("{表名}", pick("表名", "Sheet")),
@@ -1852,10 +1930,12 @@ impl ManagePanel {
                 "Freezes all formulas to values while preserving embedded cell images; never overwrites existing folders.",
             ),
         };
-        ui.label(egui::RichText::new(hint).size(11.0).color(pal.text_weak));
+        ui.add(
+            egui::Label::new(egui::RichText::new(hint).size(11.0).color(pal.text_weak)).wrap(),
+        );
 
         let ids = self.selected_ids_ordered(view.book);
-        let preview_h = (list_h - 116.0).clamp(96.0, 190.0);
+        let preview_h = (list_h - 104.0).clamp(84.0, 180.0);
         match sheet_manage::plan_export_files(
             view.book,
             &ids,
@@ -1889,31 +1969,17 @@ impl ManagePanel {
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    set_compact_list_spacing(ui);
                     for e in entries {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&e.sheet_name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(pal.text_weak),
-                                )
-                                .truncate(),
-                            );
-                            ui.label(
-                                egui::RichText::new("→")
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text_weak),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&e.file_name)
-                                        .size(ui_kit::T_SMALL)
-                                        .color(pal.text),
-                                )
-                                .truncate(),
-                            );
-                        });
+                        let row_w = ui.available_width().max(60.0);
+                        paint_before_after_pair(
+                            ui,
+                            row_w,
+                            &e.sheet_name,
+                            &e.file_name,
+                            pal.text_weak,
+                            pal.text,
+                        );
                     }
                 });
         });
@@ -1961,9 +2027,11 @@ impl ManagePanel {
                 "Creates a styled directory sheet with clickable internal links and autofit widths without altering other sheets.",
             )
         };
-        ui.label(egui::RichText::new(note).size(11.0).color(pal.text_weak));
+        ui.add(
+            egui::Label::new(egui::RichText::new(note).size(11.0).color(pal.text_weak)).wrap(),
+        );
 
-        let preview_h = (list_h - 86.0).clamp(110.0, 220.0);
+        let preview_h = (list_h - 76.0).clamp(88.0, 210.0);
         ui_kit::dialog_list_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui_kit::style_list_scrollbar(ui);
@@ -1973,6 +2041,7 @@ impl ManagePanel {
                 .min_scrolled_height(preview_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    set_compact_list_spacing(ui);
                     if rows.is_empty() {
                         ui.label(
                             egui::RichText::new(pick(
@@ -1992,15 +2061,6 @@ impl ManagePanel {
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&r.sheet_name)
-                                        .size(ui_kit::T_SMALL)
-                                        .underline()
-                                        .color(pal.accent),
-                                )
-                                .truncate(),
-                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2017,6 +2077,23 @@ impl ManagePanel {
                                         .size(11.0)
                                         .color(pal.text_weak),
                                     );
+                                    let name_w = ui.available_width().max(32.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&r.sheet_name)
+                                                        .size(ui_kit::T_SMALL)
+                                                        .underline()
+                                                        .color(pal.accent),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&r.sheet_name);
+                                        },
+                                    );
                                 },
                             );
                         });
@@ -2024,6 +2101,12 @@ impl ManagePanel {
                 });
         });
     }
+}
+
+/// 列表与预览行采用紧凑密度，覆盖 `ui_kit::window` 的表单行高，让小屏下可同时看到更多条目。
+fn set_compact_list_spacing(ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().interact_size.y = 20.0;
 }
 
 /// 紧凑状态徽标（复用 `ui_kit::StatusBadge`，遵循全局调色板）。
@@ -2036,7 +2119,94 @@ fn paint_inline_badge(
     ui_kit::StatusBadge::new(ui, text, bg, egui::Color32::TRANSPARENT, fg, true).show(ui);
 }
 
-/// 预设标签颜色色块按钮（使用 `ui_kit` 焦点环与可访问性名牌，不调用裸 `ui.button`）。
+/// 紧凑「原名 → 新名」两栏等比截断行，确保超长工作表名/文件名始终双向可读且悬浮显示全文。
+fn paint_before_after_pair(
+    ui: &mut egui::Ui,
+    total_w: f32,
+    before: &str,
+    after: &str,
+    before_color: egui::Color32,
+    after_color: egui::Color32,
+) {
+    let pal = crate::theme::palette();
+    let arrow_w = 14.0_f32;
+    let gap = 5.0_f32;
+    let half = ((total_w - arrow_w - gap * 2.0) * 0.5).max(24.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                egui::vec2(half, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(before)
+                                .size(ui_kit::T_SMALL)
+                                .color(before_color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(before);
+                },
+            );
+            ui.label(
+                egui::RichText::new("→")
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
+            );
+            let right_w = ui.available_width().max(24.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(after)
+                                .size(ui_kit::T_SMALL)
+                                .color(after_color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(after);
+                },
+            );
+        },
+    );
+}
+
+/// 紧凑标签色小圆点（浅色/深色主题下自动补对比边，避免纯白/深黑标签色融入背景）。
+fn paint_tab_color_dot(ui: &mut egui::Ui, rgb: [u8; 3], height: f32) {
+    let pal = crate::theme::palette();
+    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, height), egui::Sense::hover());
+    let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    ui.painter().circle_filled(dot_rect.center(), 4.0_f32, fill);
+    if crate::theme::contrast_ratio(fill, pal.card_bg) < 1.35 {
+        ui.painter().circle_stroke(
+            dot_rect.center(),
+            4.0_f32,
+            egui::Stroke::new(1.0_f32, pal.card_border),
+        );
+    }
+}
+
+/// 预览行里的可选标签颜色指示（无色时显示简短文字「无」/「None」）。
+fn paint_optional_color_dot(ui: &mut egui::Ui, color: Option<[u8; 3]>) {
+    match color {
+        Some(rgb) => paint_tab_color_dot(ui, rgb, 14.0_f32),
+        None => {
+            ui.label(
+                egui::RichText::new(pick("无", "None"))
+                    .size(11.0)
+                    .color(crate::theme::palette().text_weak),
+            );
+        }
+    }
+}
+
+/// 预设标签颜色色块按钮（使用 `ui_kit` 焦点环与可访问性名牌，自动适配浅色/深色对比边）。
 fn paint_color_preset_swatch(
     ui: &mut egui::Ui,
     rgb: [u8; 3],
@@ -2062,10 +2232,18 @@ fn paint_color_preset_swatch(
         border,
         egui::StrokeKind::Inside,
     );
-    ui.painter().rect_filled(
+    let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let inner_stroke = if crate::theme::contrast_ratio(fill, pal.card_bg) < 1.35 {
+        egui::Stroke::new(1.0_f32, pal.card_border)
+    } else {
+        egui::Stroke::NONE
+    };
+    ui.painter().rect(
         rect.shrink(3.0_f32),
         2.0_f32,
-        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+        fill,
+        inner_stroke,
+        egui::StrokeKind::Inside,
     );
     ui_kit::focus_ring(ui, &resp, rect, 4.0_f32);
     ui_kit::a11y_name(&resp, tip, ui.is_enabled(), Some(active));

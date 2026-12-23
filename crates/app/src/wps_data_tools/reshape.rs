@@ -550,35 +550,47 @@ impl ReshapePanel {
 
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> ReshapeEvent {
         let running = self.job.is_some();
-        let chrome_h = 190.0
+        let chrome_h = 172.0
             + if !self.error.is_empty() { 84.0 } else { 0.0 }
             + if running { 28.0 } else { 0.0 };
-        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0, 540.0);
+        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0, 620.0);
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("reshape_body_scroll")
             .max_height(body_max_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.add_enabled_ui(!running, |ui| {
-                    self.mode_row(ui);
-                    self.source_rows(ui, view);
-                    if self.source_info().is_none() {
-                        ui_kit::state_banner(
-                            ui,
-                            ui_kit::StateKind::Empty,
-                            pick("这张表没有数据", "This sheet is empty"),
-                            pick("请选择包含数据的源工作表。", "Choose a source sheet with data."),
-                        );
-                        return;
-                    }
-                    match self.mode {
-                        ReshapeMode::Unpivot => self.unpivot_controls(ui),
-                        ReshapeMode::PivotExpand => self.pivot_controls(ui),
-                    }
-                    self.preview_section(ui);
-                    self.output_rows(ui, view);
-                });
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 10,
+                        top: 0,
+                        bottom: 2,
+                    })
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!running, |ui| {
+                            self.mode_row(ui);
+                            self.source_rows(ui, view);
+                            if self.source_info().is_none() {
+                                ui_kit::state_banner(
+                                    ui,
+                                    ui_kit::StateKind::Empty,
+                                    pick("这张表没有数据", "This sheet is empty"),
+                                    pick(
+                                        "请选择包含数据的源工作表。",
+                                        "Choose a source sheet with data.",
+                                    ),
+                                );
+                                return;
+                            }
+                            match self.mode {
+                                ReshapeMode::Unpivot => self.unpivot_controls(ui),
+                                ReshapeMode::PivotExpand => self.pivot_controls(ui),
+                            }
+                            self.preview_section(ui);
+                            self.output_rows(ui, view);
+                        });
+                    });
             });
 
         if !self.error.is_empty() {
@@ -775,7 +787,8 @@ impl ReshapePanel {
 
         let extra = usize::from(!self.guard_hint.is_empty())
             + 2 * usize::from(!self.error.is_empty());
-        let list_h = (ui.ctx().screen_rect().height() - 640.0 - 28.0 * extra as f32).clamp(80.0, 124.0);
+        let list_h =
+            (ui.ctx().screen_rect().height() - 680.0 - 24.0 * extra as f32).clamp(80.0, 108.0);
         ui_kit::dialog_list_frame(pal).show(ui, |ui| {
             ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()
@@ -1198,8 +1211,8 @@ impl ReshapePanel {
                 let extra = self.row_keys.len().saturating_sub(1)
                     + usize::from(self.agg == AggFunc::JoinText)
                     + 2 * usize::from(!self.error.is_empty());
-                let preview_h =
-                    (ui.ctx().screen_rect().height() - 620.0 - 28.0 * extra as f32).clamp(72.0, 120.0);
+                let preview_h = (ui.ctx().screen_rect().height() - 680.0 - 24.0 * extra as f32)
+                    .clamp(72.0, 104.0);
                 ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui_kit::style_list_scrollbar(ui);

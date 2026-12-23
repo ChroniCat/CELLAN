@@ -562,38 +562,49 @@ impl CleanPanel {
         active: (u32, u32),
         rects: &[Rect],
     ) -> CleanEvent {
-        let prev_mode = self.mode;
-        ui_kit::field(ui, pick("处理工具", "Tool"), |ui| {
-            if let Some(m) = ui_kit::dialog_segmented_pills(
-                ui,
-                Some(self.mode),
-                &[
-                    (CleanMode::FillBlanks, pick("填充空单元格", "Fill Blanks")),
-                    (CleanMode::InsertRows, pick("批量插行", "Insert Rows")),
-                    (CleanMode::DeleteRows, pick("按条件删行", "Delete Rows")),
-                ],
-            ) {
-                self.mode = m;
-            }
-        });
-        if self.mode != prev_mode {
-            self.error.clear();
-            self.focused_fixed = false;
-            self.focused_needle = false;
-            self.refresh_scope(view, sheet, active, rects);
-        }
+        let chrome_h = 184.0 + if !self.error.is_empty() { 96.0 } else { 0.0 };
+        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0, 560.0);
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("clean_body_scroll")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let prev_mode = self.mode;
+                ui_kit::field(ui, pick("处理工具", "Tool"), |ui| {
+                    if let Some(m) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.mode),
+                        &[
+                            (CleanMode::FillBlanks, pick("填充空单元格", "Fill Blanks")),
+                            (CleanMode::InsertRows, pick("批量插行", "Insert Rows")),
+                            (CleanMode::DeleteRows, pick("按条件删行", "Delete Rows")),
+                        ],
+                    ) {
+                        self.mode = m;
+                    }
+                });
+                if self.mode != prev_mode {
+                    self.error.clear();
+                    self.focused_fixed = false;
+                    self.focused_needle = false;
+                    self.refresh_scope(view, sheet, active, rects);
+                }
 
-        let before = self.plan_key(view, sheet, active, rects);
-        match self.mode {
-            CleanMode::FillBlanks => self.fill_body(ui, rects),
-            CleanMode::InsertRows => self.insert_body(ui),
-            CleanMode::DeleteRows => self.delete_body(ui),
-        }
-        if self.plan_key(view, sheet, active, rects) != before {
-            self.error.clear();
-        }
+                let before = self.plan_key(view, sheet, active, rects);
+                match self.mode {
+                    CleanMode::FillBlanks => self.fill_body(ui, rects),
+                    CleanMode::InsertRows => self.insert_body(ui),
+                    CleanMode::DeleteRows => self.delete_body(ui),
+                }
+                if self.plan_key(view, sheet, active, rects) != before {
+                    self.error.clear();
+                }
 
-        self.summary_card(ui, view);
+                ui.add_space(2.0);
+                self.summary_card(ui, view);
+            });
 
         if !self.error.is_empty() {
             ui_kit::state_banner(
@@ -649,8 +660,10 @@ impl CleanPanel {
     }
 
     fn fill_body(&mut self, ui: &mut egui::Ui, rects: &[Rect]) {
+        let range = range_text(rects);
         ui_kit::field(ui, pick("处理范围", "Range"), |ui| {
-            ui.add(egui::Label::new(range_text(rects)).truncate());
+            ui.add(egui::Label::new(&range).truncate())
+                .on_hover_text(&range);
         });
         ui_kit::field(ui, pick("填充方式", "Fill With"), |ui| {
             if let Some(s) = ui_kit::dialog_segmented_pills(
@@ -693,14 +706,17 @@ impl CleanPanel {
             ),
         };
         ui_kit::field(ui, "", |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(hint)
-                        .size(ui_kit::T_SMALL)
-                        .color(crate::theme::palette().text_weak),
-                )
-                .wrap(),
-            );
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(hint)
+                            .size(ui_kit::T_SMALL)
+                            .color(crate::theme::palette().text_weak),
+                    )
+                    .wrap(),
+                );
+            });
         });
         if self.fill_strategy == FillStrategy::Fixed {
             ui_kit::field(ui, pick("固定值", "Value"), |ui| {
@@ -902,7 +918,8 @@ impl CleanPanel {
             None => pick("当前工作表没有数据", "Sheet has no data").to_owned(),
         };
         ui_kit::field(ui, pick("作用范围", "Scope"), |ui| {
-            ui.add(egui::Label::new(text).truncate());
+            ui.add(egui::Label::new(&text).truncate())
+                .on_hover_text(&text);
         });
     }
 
@@ -916,7 +933,12 @@ impl CleanPanel {
                 if !p.samples.is_empty() {
                     ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui_kit::dialog_section_title(ui, pick("填充预览", "Fill Preview"));
+                        let header = if is_en() {
+                            format!("Fill Preview ({} cell(s))", p.writes.len())
+                        } else {
+                            format!("填充预览（共 {} 格）", p.writes.len())
+                        };
+                        ui_kit::dialog_section_title(ui, &header);
                         fill_sample_rows(ui, p);
                     });
                 }
@@ -1052,6 +1074,15 @@ fn fill_sample_rows(ui: &mut egui::Ui, plan: &FillPlan) {
             });
         });
     }
+    if plan.writes.len() > plan.samples.len() {
+        let more = plan.writes.len() - plan.samples.len();
+        let line = if is_en() {
+            format!("… and {more} more cell(s)")
+        } else {
+            format!("… 其余还有 {more} 个空单元格")
+        };
+        ui.label(egui::RichText::new(line).size(ui_kit::T_SMALL).color(weak));
+    }
 }
 
 fn fill_summary_lines(plan: &FillPlan) -> Vec<String> {
@@ -1090,16 +1121,33 @@ fn fill_summary_lines(plan: &FillPlan) -> Vec<String> {
 fn insert_sample_rows(ui: &mut egui::Ui, plan: &InsertPlan) {
     let weak = crate::theme::palette().text_weak;
     ui.spacing_mut().item_spacing.y = 4.0;
+    let badge_w = if is_en() { 84.0_f32 } else { 78.0_f32 };
+    let desc_w = (ui.available_width() - badge_w - ui.spacing().item_spacing.x - 4.0).max(100.0);
     for s in &plan.samples {
         let row_1 = s.after_row + 1;
-        let line = match (s.detail.is_empty(), is_en()) {
-            (true, false) => format!("第 {row_1} 行后插入 {} 行", s.count),
-            (true, true) => format!("Insert {} row(s) after row {row_1}", s.count),
-            (false, false) => format!("第 {row_1} 行后插入 {} 行（{}）", s.count, s.detail),
-            (false, true) => format!("Insert {} row(s) after row {row_1} ({})", s.count, s.detail),
+        let badge = if is_en() {
+            format!("After row {row_1}")
+        } else {
+            format!("第 {row_1} 行后")
         };
-        ui.add(egui::Label::new(egui::RichText::new(&line).color(weak)).truncate())
-            .on_hover_text(&line);
+        let desc = match (s.detail.is_empty(), is_en()) {
+            (true, false) => format!("插入 {} 行", s.count),
+            (true, true) => format!("Insert {} row(s)", s.count),
+            (false, false) => format!("插入 {} 行（{}）", s.count, s.detail),
+            (false, true) => format!("Insert {} row(s) ({})", s.count, s.detail),
+        };
+        ui.horizontal(|ui| {
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(badge_w, 20.0), layout, |ui| {
+                ui.set_min_width(badge_w);
+                ui.add(egui::Label::new(egui::RichText::new(&badge).color(weak)).truncate());
+            });
+            ui.allocate_ui_with_layout(egui::vec2(desc_w, 20.0), layout, |ui| {
+                ui.set_min_width(desc_w);
+                ui.add(egui::Label::new(&desc).truncate())
+                    .on_hover_text(&desc);
+            });
+        });
     }
     if plan.spot_count > plan.samples.len() {
         let more = plan.spot_count - plan.samples.len();
@@ -1115,7 +1163,7 @@ fn insert_sample_rows(ui: &mut egui::Ui, plan: &InsertPlan) {
 fn delete_sample_rows(ui: &mut egui::Ui, plan: &DeletePlan) {
     let weak = crate::theme::palette().text_weak;
     ui.spacing_mut().item_spacing.y = 4.0;
-    let sum_w = (ui.available_width() - 72.0 - ui.spacing().item_spacing.x).max(100.0);
+    let sum_w = (ui.available_width() - 72.0 - ui.spacing().item_spacing.x - 4.0).max(100.0);
     for s in &plan.samples {
         let row_lbl = if is_en() {
             format!("Row {}", s.row + 1)

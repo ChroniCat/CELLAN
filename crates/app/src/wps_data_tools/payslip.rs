@@ -566,7 +566,10 @@ impl PayslipPanel {
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> PayslipEvent {
         let running = self.job.is_some();
         let mut event = PayslipEvent::None;
-        let body_max_h = (ui.ctx().screen_rect().height() - 190.0).clamp(220.0, 540.0);
+        let chrome_h = 190.0_f32
+            + if self.finished.is_some() { 96.0_f32 } else { 0.0_f32 }
+            + if !self.error.is_empty() { 84.0_f32 } else { 0.0_f32 };
+        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0_f32, 560.0_f32);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
@@ -740,7 +743,8 @@ impl PayslipPanel {
 
         let suggested_banner = layout.suggested_banner.clone();
         ui_kit::field(ui, pick("标题横幅", "Banner"), |ui| {
-            ui.checkbox(
+            ui_kit::checkbox(
+                ui,
                 &mut self.include_banner,
                 pick("每条上方添加标题行", "Add title row"),
             );
@@ -785,16 +789,16 @@ impl PayslipPanel {
             if ui_kit::spin(ui, &mut sp, 0.0, f64::from(payslip::MAX_SPACER_ROWS), 1.0, 68.0) {
                 self.spacer_rows = sp as u32;
             }
-            ui.add_enabled_ui(self.spacer_rows > 0, |ui| {
-                ui.checkbox(
-                    &mut self.cut_line,
-                    pick("添加裁剪分隔线", "Add dashed cut line"),
-                )
-                .on_hover_text(pick(
-                    "在间隔空行绘制虚线底边框，打印后便于沿线裁切分发。",
-                    "Draws a dashed bottom border across the spacer row for printing and cutting.",
-                ));
-            });
+            ui_kit::checkbox_enabled(
+                ui,
+                self.spacer_rows > 0,
+                &mut self.cut_line,
+                pick("添加裁剪分隔线", "Add dashed cut line"),
+            )
+            .on_hover_text(pick(
+                "在间隔空行绘制虚线底边框，打印后便于沿线裁切分发。",
+                "Draws a dashed bottom border across the spacer row for printing and cutting.",
+            ));
         });
 
         ui_kit::field(ui, pick("打印分页", "Print"), |ui| {
@@ -811,7 +815,8 @@ impl PayslipPanel {
                 self.records_per_page = pp as u32;
             }
             ui.label(egui::RichText::new(pick("0 = 自动", "0 = auto")).color(weak));
-            ui.checkbox(
+            ui_kit::checkbox(
+                ui,
                 &mut self.fit_to_width,
                 pick("适应 1 页宽", "Fit 1 page wide"),
             );
@@ -819,22 +824,26 @@ impl PayslipPanel {
 
         ui_kit::field(ui, pick("过滤与公式", "Options"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
+                ui_kit::checkbox(
+                    ui,
                     &mut self.skip_totals,
                     pick("跳过合计、小计与落款行", "Skip totals & footers"),
                 );
-                ui.checkbox(
+                ui_kit::checkbox(
+                    ui,
                     &mut self.skip_blank_rows,
                     pick("跳过空白行", "Skip blank rows"),
                 );
                 if has_hidden || has_filter {
-                    ui.checkbox(
+                    ui_kit::checkbox(
+                        ui,
                         &mut self.visible_only,
                         pick("仅处理可见行", "Visible rows only"),
                     );
                 }
                 if has_formulas {
-                    ui.checkbox(
+                    ui_kit::checkbox(
+                        ui,
                         &mut self.keep_formulas,
                         pick("保留同行公式", "Keep same-row formulas"),
                     )
@@ -891,22 +900,22 @@ impl PayslipPanel {
                 ui_kit::style_list_scrollbar(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("payslip_cols_scroll")
-                    .max_height(96.0)
+                    .max_height(110.0_f32)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for col in &columns {
-                                let mut on = !self.excluded_cols.contains(&col.col);
-                                let cap = column_caption(col);
-                                if ui.checkbox(&mut on, cap).changed() {
-                                    if on {
-                                        self.excluded_cols.remove(&col.col);
-                                    } else {
-                                        self.excluded_cols.insert(col.col);
-                                    }
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        let row_w = (ui.available_width() - 4.0_f32).max(120.0_f32);
+                        for col in &columns {
+                            let on = !self.excluded_cols.contains(&col.col);
+                            let cap = column_caption(col);
+                            if ui_kit::check_row(ui, &cap, on, true, row_w).clicked() {
+                                if on {
+                                    self.excluded_cols.insert(col.col);
+                                } else {
+                                    self.excluded_cols.remove(&col.col);
                                 }
                             }
-                        });
+                        }
                     });
             });
         }
