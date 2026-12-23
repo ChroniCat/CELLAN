@@ -414,9 +414,23 @@ pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
 
     let mut out = Vec::with_capacity(ids.len());
     for (i, rid) in ids.iter().enumerate() {
-        let Some((target, _)) = rels.get(rid) else { continue };
+        let Some((target, _)) = rels.get(rid) else {
+            // Preserve 1-based `<externalReference>` slot alignment so `[k]` formulas never shift.
+            out.push(ExternalBook {
+                index: i + 1,
+                ..Default::default()
+            });
+            continue;
+        };
         let part = join_part("xl", target);
-        let Some(pb) = read_zip_part(zip, &part) else { continue };
+        let Some(pb) = read_zip_part(zip, &part) else {
+            out.push(ExternalBook {
+                index: i + 1,
+                part,
+                ..Default::default()
+            });
+            continue;
+        };
         let pxml = String::from_utf8_lossy(&pb);
         let parsed = parse_link_part(&pxml);
         let prels = read_zip_part(zip, &part_rels(&part))
@@ -995,6 +1009,54 @@ impl ResolvedFilter {
     }
 }
 
+fn mark_single_link_dyn_sheets(node: &crate::formula::Node, bf: &mut BookFilter) {
+    use crate::formula::Node;
+    match node {
+        Node::Ref(re) | Node::Spill(re) => {
+            if re.book.is_some() {
+                if let (Some(s1), Some(s2)) = (&re.sheet, &re.sheet2) {
+                    bf.add_three_d(s1, s2, (0, 0, 1_048_575, 16_383));
+                } else {
+                    bf.add_sheet_rect(re.sheet.as_deref(), (0, 0, 1_048_575, 16_383));
+                }
+            }
+        }
+        Node::Range(a, b) => {
+            if a.book.is_some() || b.book.is_some() {
+                let rep = if a.sheet2.is_some() { a } else { b };
+                if let (Some(s1), Some(s2)) = (&rep.sheet, &rep.sheet2) {
+                    bf.add_three_d(s1, s2, (0, 0, 1_048_575, 16_383));
+                } else {
+                    let sh = a.sheet.as_deref().or(b.sheet.as_deref());
+                    bf.add_sheet_rect(sh, (0, 0, 1_048_575, 16_383));
+                }
+            }
+        }
+        Node::ScopedName { book: Some(_), .. } => {
+            bf.any_ref = true;
+            bf.fallback_all = true;
+        }
+        Node::Func(_, args) => {
+            for a in args {
+                mark_single_link_dyn_sheets(a, bf);
+            }
+        }
+        Node::Union(items) => {
+            for item in items {
+                mark_single_link_dyn_sheets(item, bf);
+            }
+        }
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
+            mark_single_link_dyn_sheets(x, bf);
+        }
+        Node::Binary(_, l, r) | Node::Intersect(l, r) | Node::DynRange(l, r) => {
+            mark_single_link_dyn_sheets(l, bf);
+            mark_single_link_dyn_sheets(r, bf);
+        }
+        _ => {}
+    }
+}
+
 fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
     use crate::formula::Node;
     match node {
@@ -1033,6 +1095,21 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
         Node::ScopedName { book: Some(_), sheet, name } => {
             bf.add_name(sheet.as_deref(), name);
         }
+        Node::Union(items) => {
+            for item in items {
+                collect_single_link_node(item, bf);
+            }
+        }
+        Node::Intersect(a, b) => {
+            collect_single_link_node(a, bf);
+            collect_single_link_node(b, bf);
+        }
+        Node::DynRange(a, b) => {
+            collect_single_link_node(a, bf);
+            collect_single_link_node(b, bf);
+            mark_single_link_dyn_sheets(a, bf);
+            mark_single_link_dyn_sheets(b, bf);
+        }
         Node::Func(name, args) => {
             let amounts = if name == "SUMIF" || name == "AVERAGEIF" {
                 crate::formula::sumif_amount_range(args)
@@ -1063,6 +1140,9 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
 #[inline]
 fn resolve_book_tracking(wb: &Workbook, name: &str, depends_on_full_path: &mut bool) -> Option<usize> {
     let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
     if let Ok(i) = n.parse::<usize>() {
         if i >= 1 && i <= wb.links.len() {
             return Some(i - 1);
@@ -1079,6 +1159,65 @@ fn resolve_book_tracking(wb: &Workbook, name: &str, depends_on_full_path: &mut b
     }
     *depends_on_full_path = true;
     resolve_book(wb, n)
+}
+
+fn mark_wb_ext_dyn_sheets(
+    wb: &Workbook,
+    node: &crate::formula::Node,
+    filters: &mut [BookFilter],
+    depends_on_full_path: &mut bool,
+) {
+    use crate::formula::Node;
+    match node {
+        Node::Ref(re) | Node::Spill(re) => {
+            if let Some(bk) = re.book.as_deref()
+                && let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path)
+            {
+                if let (Some(s1), Some(s2)) = (&re.sheet, &re.sheet2) {
+                    filters[li].add_three_d(s1, s2, (0, 0, 1_048_575, 16_383));
+                } else {
+                    filters[li].add_sheet_rect(re.sheet.as_deref(), (0, 0, 1_048_575, 16_383));
+                }
+            }
+        }
+        Node::Range(a, b) => {
+            if let Some(bk) = a.book.as_deref().or(b.book.as_deref())
+                && let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path)
+            {
+                let rep = if a.sheet2.is_some() { a } else { b };
+                if let (Some(s1), Some(s2)) = (&rep.sheet, &rep.sheet2) {
+                    filters[li].add_three_d(s1, s2, (0, 0, 1_048_575, 16_383));
+                } else {
+                    let sh = a.sheet.as_deref().or(b.sheet.as_deref());
+                    filters[li].add_sheet_rect(sh, (0, 0, 1_048_575, 16_383));
+                }
+            }
+        }
+        Node::ScopedName { book: Some(bk), .. } => {
+            if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
+                filters[li].any_ref = true;
+                filters[li].fallback_all = true;
+            }
+        }
+        Node::Func(_, args) => {
+            for a in args {
+                mark_wb_ext_dyn_sheets(wb, a, filters, depends_on_full_path);
+            }
+        }
+        Node::Union(items) => {
+            for item in items {
+                mark_wb_ext_dyn_sheets(wb, item, filters, depends_on_full_path);
+            }
+        }
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
+            mark_wb_ext_dyn_sheets(wb, x, filters, depends_on_full_path);
+        }
+        Node::Binary(_, l, r) | Node::Intersect(l, r) | Node::DynRange(l, r) => {
+            mark_wb_ext_dyn_sheets(wb, l, filters, depends_on_full_path);
+            mark_wb_ext_dyn_sheets(wb, r, filters, depends_on_full_path);
+        }
+        _ => {}
+    }
 }
 
 fn walk_wb_ext_node(
@@ -1135,6 +1274,21 @@ fn walk_wb_ext_node(
             if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                 filters[li].add_name(sheet.as_deref(), name);
             }
+        }
+        Node::Union(items) => {
+            for item in items {
+                walk_wb_ext_node(wb, item, filters, depends_on_full_path);
+            }
+        }
+        Node::Intersect(a, b) => {
+            walk_wb_ext_node(wb, a, filters, depends_on_full_path);
+            walk_wb_ext_node(wb, b, filters, depends_on_full_path);
+        }
+        Node::DynRange(a, b) => {
+            walk_wb_ext_node(wb, a, filters, depends_on_full_path);
+            walk_wb_ext_node(wb, b, filters, depends_on_full_path);
+            mark_wb_ext_dyn_sheets(wb, a, filters, depends_on_full_path);
+            mark_wb_ext_dyn_sheets(wb, b, filters, depends_on_full_path);
         }
         Node::Func(name, args) => {
             let amounts = if name == "SUMIF" || name == "AVERAGEIF" {
@@ -3753,7 +3907,13 @@ fn file_part(s: &str) -> String {
 
 #[inline]
 fn link_file_name_matches_ci(link: &ExternalBook, want: &str, full_n: &str) -> bool {
+    if link.target.is_empty() || want.is_empty() {
+        return false;
+    }
     let tail = file_part_slice(&link.target);
+    if tail.is_empty() {
+        return false;
+    }
     if !tail.as_bytes().contains(&b'%') && tail.is_ascii() && want.is_ascii() && full_n.is_ascii() {
         tail.eq_ignore_ascii_case(want) || tail.eq_ignore_ascii_case(full_n)
     } else {
@@ -3770,6 +3930,9 @@ fn link_file_name_matches_ci(link: &ExternalBook, want: &str, full_n: &str) -> b
 /// `[N]` 或 `[文件名]` → links 下标（0 基）
 pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
     let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
     if let Ok(i) = n.parse::<usize>() {
         if i >= 1 && i <= wb.links.len() {
             return Some(i - 1);
@@ -3777,10 +3940,12 @@ pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
     }
     let want = file_part_slice(n);
     wb.links.iter().position(|l| {
-        crate::path_norm::eq_nfc_case_insensitive(&l.target, n)
-            || link_file_name_matches_ci(l, want, n)
+        (!l.target.is_empty()
+            && (crate::path_norm::eq_nfc_case_insensitive(&l.target, n)
+                || link_file_name_matches_ci(l, want, n)))
             || l.abs
                 .as_deref()
+                .filter(|a| !a.is_empty())
                 .is_some_and(|a| crate::path_norm::eq_nfc_case_insensitive(a, n))
     })
 }
@@ -3806,7 +3971,10 @@ pub fn display_formula(wb: &Workbook, f: &str) -> String {
     map_books(&readable, |tok| {
         if let Ok(i) = tok.parse::<usize>() {
             if let Some(l) = wb.links.get(i.saturating_sub(1)) {
-                return label(l);
+                let lbl = label(l);
+                if !lbl.is_empty() {
+                    return lbl;
+                }
             }
         }
         tok.to_string()
@@ -3821,14 +3989,458 @@ pub fn raw_formula(wb: &Workbook, f: &str) -> String {
     })
 }
 
-/// 断开第 `link_idx`（0 基）个外部链接：
-/// 把本簿内所有引用该外部工作簿的公式静态化为当前缓存值（保留 `cell.value`、清除 `formula`），
-/// 同时把后续链接序号 `[k]`（k > link_idx + 1）重排为 `[k - 1]`，并移除链接条目。
-/// 返回转换为静态数值的单元格数量。
-pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
-    if link_idx >= wb.links.len() {
-        return 0;
+fn node_uses_defined_names(
+    wb: &Workbook,
+    sheet_idx: usize,
+    node: &crate::formula::Node,
+    affected: &std::collections::HashSet<(Option<usize>, String)>,
+) -> bool {
+    use crate::formula::Node;
+    match node {
+        Node::Name(nm) => {
+            let low = nm.to_lowercase();
+            affected.contains(&(Some(sheet_idx), low.clone())) || affected.contains(&(None, low))
+        }
+        Node::ScopedName { book: None, sheet, name } => {
+            let low = name.to_lowercase();
+            match sheet.as_deref() {
+                Some(sn) => wb
+                    .sheets
+                    .iter()
+                    .position(|s| crate::path_norm::eq_nfc_case_insensitive(&s.name, sn))
+                    .is_some_and(|si| affected.contains(&(Some(si), low.clone()))),
+                None => affected.contains(&(None, low)),
+            }
+        }
+        Node::Func(_, args) => args
+            .iter()
+            .any(|a| node_uses_defined_names(wb, sheet_idx, a, affected)),
+        Node::Union(items) => items
+            .iter()
+            .any(|item| node_uses_defined_names(wb, sheet_idx, item, affected)),
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
+            node_uses_defined_names(wb, sheet_idx, x, affected)
+        }
+        Node::Binary(_, l, r) | Node::Intersect(l, r) | Node::DynRange(l, r) => {
+            node_uses_defined_names(wb, sheet_idx, l, affected)
+                || node_uses_defined_names(wb, sheet_idx, r, affected)
+        }
+        _ => false,
     }
+}
+
+/// Collect every formula cell in `wb` whose formula directly (or via a workbook defined name)
+/// references any 0-based external link index in `link_indices`.
+pub fn formula_cells_for_links(
+    wb: &Workbook,
+    link_indices: &[usize],
+) -> Option<Vec<(usize, u32, u32)>> {
+    if link_indices.is_empty() || wb.links.is_empty() {
+        return Some(Vec::new());
+    }
+    let targets: std::collections::HashSet<usize> = link_indices.iter().copied().collect();
+    let formula_hits_target = |f: &str| -> bool {
+        if !f.as_bytes().contains(&b'!') {
+            return false;
+        }
+        book_tokens(f).iter().any(|tok| {
+            let book = tok.decoded(f);
+            (tok.bracketed || !wb_has_sheet(wb, &book))
+                && resolve_book(wb, &book).is_some_and(|idx| targets.contains(&idx))
+        })
+    };
+
+    let mut affected_names: std::collections::HashSet<(Option<usize>, String)> =
+        std::collections::HashSet::new();
+    for (nm, scope, refers) in &wb.names {
+        if formula_hits_target(refers) {
+            affected_names.insert((*scope, nm.to_lowercase()));
+        }
+    }
+    if !affected_names.is_empty() {
+        loop {
+            let before = affected_names.len();
+            for (nm, scope, refers) in &wb.names {
+                let key = (*scope, nm.to_lowercase());
+                if affected_names.contains(&key) {
+                    continue;
+                }
+                let raw = refers.trim().trim_start_matches('=');
+                if let Ok(node) = crate::formula::parse(raw)
+                    && node_uses_defined_names(wb, scope.unwrap_or(0), &node, &affected_names)
+                {
+                    affected_names.insert(key);
+                }
+            }
+            if affected_names.len() == before {
+                break;
+            }
+        }
+    }
+    let name_needles: Vec<String> = affected_names
+        .iter()
+        .map(|(_, nm)| nm.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut out = Vec::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        for (pos, view) in sheet.formula_cells() {
+            let Some(fr) = view.formula_ref() else {
+                continue;
+            };
+            let f_cow = fr.as_cow();
+            let f = f_cow.as_ref();
+            if formula_hits_target(f) {
+                out.push((si, pos.row, pos.col));
+                continue;
+            }
+            if !name_needles.is_empty() {
+                let f_bytes = f.as_bytes();
+                let maybe_uses_name = name_needles.iter().any(|n| {
+                    if n.is_ascii() {
+                        contains_ascii_ci(f_bytes, n.as_bytes())
+                    } else {
+                        f.to_lowercase().contains(n.as_str())
+                    }
+                });
+                if maybe_uses_name {
+                    let raw = f.trim().trim_start_matches('=');
+                    let uses = match crate::formula::parse(raw) {
+                        Ok(node) => node_uses_defined_names(wb, si, &node, &affected_names),
+                        Err(_) => true,
+                    };
+                    if uses {
+                        out.push((si, pos.row, pos.col));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+/// Per-sheet reversible state captured during [`break_link_with_undo`].
+#[derive(Clone, Debug)]
+pub struct BreakLinkSheetDelta {
+    pub sheet: usize,
+    pub sheet_id: u64,
+    pub cell_deltas: Vec<crate::undo::CellDelta>,
+    /// Sorted spill-tail coordinates detached from `sheet.spilled` on break.
+    pub detached_spills: Vec<crate::model::CellRef>,
+    /// Dynamic array anchor `(pos, shape)` entries removed from `sheet.spill_shapes` on break.
+    pub removed_spill_shapes: Vec<(crate::model::CellRef, (u32, u32))>,
+    /// Legacy CSE array `(anchor, rect)` entries removed from `sheet.arrays` on break.
+    pub removed_arrays: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
+    pub cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
+    pub dv: Option<(Vec<crate::dv::DataValidation>, Vec<crate::dv::DataValidation>)>,
+}
+
+/// Complete reversible delta for breaking an external link (`Ctrl+Z` / `Ctrl+Y`).
+#[derive(Clone, Debug)]
+pub struct BreakLinkUndoDelta {
+    pub converted: usize,
+    pub links_before: Vec<ExternalBook>,
+    pub links_after: Vec<ExternalBook>,
+    pub links_removed_before: bool,
+    pub links_removed_after: bool,
+    pub names_before: Vec<(String, Option<usize>, String)>,
+    pub names_after: Vec<(String, Option<usize>, String)>,
+    pub sheets: Vec<BreakLinkSheetDelta>,
+}
+
+impl BreakLinkUndoDelta {
+    pub fn is_empty(&self) -> bool {
+        self.links_before == self.links_after
+            && self.links_removed_before == self.links_removed_after
+            && self.names_before == self.names_after
+            && self.sheets.is_empty()
+    }
+
+    pub fn touched_coords(&self) -> Vec<(usize, u32, u32)> {
+        let mut out = Vec::new();
+        for sh in &self.sheets {
+            for d in &sh.cell_deltas {
+                out.push((d.sheet, d.row, d.col));
+            }
+        }
+        out
+    }
+
+    pub fn all_cell_deltas(&self) -> Vec<crate::undo::CellDelta> {
+        let mut out = Vec::new();
+        for sh in &self.sheets {
+            out.extend(sh.cell_deltas.iter().cloned());
+        }
+        out
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes += (self.links_before.len() + self.links_after.len())
+            * (std::mem::size_of::<ExternalBook>() + 64);
+        for l in self.links_before.iter().chain(&self.links_after) {
+            bytes += l.cache.len() * 48 + l.sheets.len() * 24 + l.defined_names.len() * 64;
+        }
+        for (nm, _, f) in self.names_before.iter().chain(&self.names_after) {
+            bytes += nm.len() + f.len() + 32;
+        }
+        for sh in &self.sheets {
+            bytes += std::mem::size_of::<BreakLinkSheetDelta>()
+                + sh.cell_deltas.len() * std::mem::size_of::<crate::undo::CellDelta>()
+                + sh.detached_spills.len() * std::mem::size_of::<crate::model::CellRef>()
+                + sh.removed_spill_shapes.len() * 24
+                + sh.removed_arrays.len() * 32;
+            if let Some((a, b)) = &sh.cf {
+                bytes += (a.blocks.len() + b.blocks.len()) * 128;
+            }
+            if let Some((a, b)) = &sh.dv {
+                bytes += (a.len() + b.len()) * std::mem::size_of::<crate::dv::DataValidation>();
+            }
+        }
+        bytes
+    }
+
+    /// Verify CAS preconditions and per-cell collaboration guards before mutating `wb`.
+    pub fn matches_and_guards(
+        &self,
+        wb: &Workbook,
+        redo: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &crate::Cell) -> bool,
+    ) -> bool {
+        let (exp_links, exp_removed, exp_names) = if redo {
+            (&self.links_before, self.links_removed_before, &self.names_before)
+        } else {
+            (&self.links_after, self.links_removed_after, &self.names_after)
+        };
+        if wb.links != *exp_links || wb.links_removed != exp_removed || wb.names != *exp_names {
+            return false;
+        }
+        let blank = crate::Cell::default();
+        for sh in &self.sheets {
+            let Some(sheet) = wb.sheets.get(sh.sheet) else {
+                return false;
+            };
+            if sheet.identity != sh.sheet_id {
+                return false;
+            }
+            if let Some((b, a)) = &sh.cf {
+                let exp_cf = if redo { b } else { a };
+                if sheet.cf != *exp_cf {
+                    return false;
+                }
+            }
+            if let Some((b, a)) = &sh.dv {
+                let exp_dv = if redo { b } else { a };
+                if sheet.dv != *exp_dv {
+                    return false;
+                }
+            }
+            for d in &sh.cell_deltas {
+                let key = crate::model::CellRef::new(d.row, d.col);
+                let is_detached = sh.detached_spills.binary_search(&key).is_ok();
+                let state = sheet.input_state(d.row, d.col);
+                if is_detached && redo {
+                    let live_blank_uncovered = !state.is_spill_tail()
+                        && state.input.as_deref().is_none_or(crate::Cell::is_blank);
+                    if !(state.is_spill_tail() || live_blank_uncovered)
+                        || sheet.rich.contains_key(&(d.row, d.col))
+                        || sheet.formula_of(d.row, d.col).is_some()
+                        || !guard(sh.sheet, d.row, d.col, &blank)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if is_detached && !redo && state.is_spill_tail() {
+                    return false;
+                }
+                let expected = if redo { &d.before } else { &d.after };
+                let cur = state.input.as_deref().unwrap_or(&blank);
+                if !cur.same_input(expected)
+                    || d.dynamic.is_none_or(|(before_dyn, after_dyn)| {
+                        state.declared_dynamic == if redo { before_dyn } else { after_dyn }
+                    }) == false
+                    || !guard(sh.sheet, d.row, d.col, cur)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Apply this break-link delta in `redo` (forward) or Undo (`!redo`) direction.
+    /// Caller must have verified [`Self::matches_and_guards`] first.
+    pub fn apply(&self, wb: &mut Workbook, redo: bool) -> Vec<(usize, u32, u32)> {
+        if redo {
+            wb.links = self.links_after.clone();
+            wb.links_removed = self.links_removed_after;
+        } else {
+            wb.links = self.links_before.clone();
+            wb.links_removed = self.links_removed_before;
+        }
+        if self.names_before != self.names_after {
+            wb.names = if redo {
+                self.names_after.clone()
+            } else {
+                self.names_before.clone()
+            };
+            wb.names_dirty = true;
+        }
+        let mut touched = Vec::new();
+        for sh in &self.sheets {
+            let Some(sheet) = wb.sheets.get_mut(sh.sheet) else {
+                continue;
+            };
+            if redo {
+                for &(pos, _) in &sh.removed_spill_shapes {
+                    sheet.spill_shapes.remove(&pos);
+                }
+                for &(anchor, rect) in &sh.removed_arrays {
+                    sheet.arrays.retain(|&(a, r)| !(a == anchor && r == rect));
+                }
+                for d in &sh.cell_deltas {
+                    let key = crate::model::CellRef::new(d.row, d.col);
+                    let is_detached = sh.detached_spills.binary_search(&key).is_ok();
+                    sheet.restore_cell_from_history(
+                        d.row,
+                        d.col,
+                        Some(d.after.clone()),
+                        is_detached.then_some(false),
+                    );
+                    if let Some((_, after_dyn)) = d.dynamic {
+                        sheet.set_dynamic_formula_declaration(d.row, d.col, after_dyn);
+                    }
+                    touched.push((sh.sheet, d.row, d.col));
+                }
+            } else {
+                for d in &sh.cell_deltas {
+                    let key = crate::model::CellRef::new(d.row, d.col);
+                    let is_detached = sh.detached_spills.binary_search(&key).is_ok();
+                    sheet.restore_cell_from_history(
+                        d.row,
+                        d.col,
+                        Some(d.before.clone()),
+                        is_detached.then_some(true),
+                    );
+                    if let Some((before_dyn, _)) = d.dynamic {
+                        sheet.set_dynamic_formula_declaration(d.row, d.col, before_dyn);
+                    }
+                    touched.push((sh.sheet, d.row, d.col));
+                }
+                for &(pos, shape) in &sh.removed_spill_shapes {
+                    sheet.spill_shapes.insert(pos, shape);
+                }
+                for &(anchor, rect) in &sh.removed_arrays {
+                    if !sheet.arrays.iter().any(|&(a, r)| a == anchor && r == rect) {
+                        sheet.arrays.push((anchor, rect));
+                    }
+                }
+            }
+            if let Some((b, a)) = &sh.cf {
+                sheet.cf = if redo { a.clone() } else { b.clone() };
+                sheet.cf_dirty = true;
+            }
+            if let Some((b, a)) = &sh.dv {
+                sheet.dv = if redo { a.clone() } else { b.clone() };
+                sheet.dv_dirty = true;
+            }
+        }
+        wb.dirty = true;
+        touched
+    }
+}
+
+/// Preview all `(sheet_idx, coords)` cells that [`break_link_with_undo`] will mutate
+/// (including spilled tail cells of dynamic arrays referencing `link_idx`), for preflight checks.
+pub fn break_link_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, Vec<(u32, u32)>)> {
+    if link_idx >= wb.links.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        let mut coords: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
+        for (pos, view) in sheet.formula_cells() {
+            let Some(fr) = view.formula_ref() else {
+                continue;
+            };
+            if !fr.contains_bang() {
+                continue;
+            }
+            let f_cow = fr.as_cow();
+            let f = f_cow.as_ref();
+            let mut hits_target = false;
+            let mut hits_higher = false;
+            for tok in book_tokens(f) {
+                let book = tok.decoded(f);
+                if !tok.bracketed && wb_has_sheet(wb, &book) {
+                    continue;
+                }
+                let Some(idx) = resolve_book(wb, &book) else {
+                    continue;
+                };
+                if idx == link_idx {
+                    hits_target = true;
+                } else if idx > link_idx && book.parse::<usize>().is_ok() {
+                    hits_higher = true;
+                }
+            }
+            if hits_target || hits_higher {
+                coords.insert((pos.row, pos.col));
+            }
+            if hits_target {
+                if let Some(&(rows, cols)) = sheet.spill_shapes.get(&pos)
+                    && rows > 0
+                    && cols > 0
+                {
+                    let r2 = pos.row.saturating_add(rows - 1);
+                    let c2 = pos.col.saturating_add(cols - 1);
+                    for &tail in &sheet.spilled {
+                        if tail != pos
+                            && tail.row >= pos.row
+                            && tail.row <= r2
+                            && tail.col >= pos.col
+                            && tail.col <= c2
+                        {
+                            coords.insert((tail.row, tail.col));
+                        }
+                    }
+                }
+                for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
+                    if anchor == pos {
+                        for &tail in &sheet.spilled {
+                            if tail != pos
+                                && tail.row >= r1
+                                && tail.row <= r2
+                                && tail.col >= c1
+                                && tail.col <= c2
+                            {
+                                coords.insert((tail.row, tail.col));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !coords.is_empty() {
+            out.push((si, coords.into_iter().collect()));
+        }
+    }
+    out
+}
+
+/// 断开第 `link_idx`（0 基）个外部链接，并返回完整可逆撤销增量（供 `Ctrl+Z` / `Ctrl+Y` 精确回放）。
+pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakLinkUndoDelta> {
+    if link_idx >= wb.links.len() {
+        return None;
+    }
+    let links_before = wb.links.clone();
+    let links_removed_before = wb.links_removed;
+    let names_before = wb.names.clone();
     // Read every frozen operand against the original link ordering, before changing
     // any formula or name that another expression might reference.
     let base = wb.clone();
@@ -3861,8 +4473,10 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
         Some(out)
     };
 
-    let mut converted = 0;
+    let mut converted = 0usize;
+    let mut sheet_deltas = Vec::new();
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+        let sheet_id = sheet.identity;
         let formulas: Vec<_> = sheet
             .formula_cells()
             .filter_map(|(pos, view)| {
@@ -3880,41 +4494,202 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
                 has_link_ref.then(|| (pos, fr.to_arc()))
             })
             .collect();
+
+        let mut cell_deltas: Vec<crate::undo::CellDelta> = Vec::new();
+        let mut detached_spills: Vec<crate::model::CellRef> = Vec::new();
+        let mut removed_spill_shapes: Vec<(crate::model::CellRef, (u32, u32))> = Vec::new();
+        let mut removed_arrays: Vec<(crate::model::CellRef, (u32, u32, u32, u32))> = Vec::new();
+        let mut recorded_coords: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::new();
+
         for (pos, f) in formulas {
             match rewrite(&f, si, true) {
                 None => {
+                    let before_cell = sheet
+                        .get(pos.row, pos.col)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default();
+                    let before_style = sheet.style_of(pos.row, pos.col);
+                    let before_dyn = sheet.is_declared_dynamic_formula(pos.row, pos.col);
+                    let shape = sheet.spill_shapes.remove(&pos);
+                    if let Some(sh) = shape {
+                        removed_spill_shapes.push((pos, sh));
+                    }
+                    let mut anchor_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+                    if let Some((rows, cols)) = shape
+                        && rows > 0
+                        && cols > 0
+                    {
+                        anchor_rects.push((
+                            pos.row,
+                            pos.col,
+                            pos.row.saturating_add(rows - 1),
+                            pos.col.saturating_add(cols - 1),
+                        ));
+                    }
+                    let mut i_arr = 0usize;
+                    while i_arr < sheet.arrays.len() {
+                        if sheet.arrays[i_arr].0 == pos {
+                            let (_, rect) = sheet.arrays.remove(i_arr);
+                            removed_arrays.push((pos, rect));
+                            anchor_rects.push(rect);
+                        } else {
+                            i_arr += 1;
+                        }
+                    }
+
                     let value = sheet.value(pos.row, pos.col);
-                    sheet.set(
-                        pos.row,
-                        pos.col,
-                        crate::Cell {
-                            value,
-                            formula: None,
-                        },
-                    );
+                    let after_cell = crate::Cell {
+                        value,
+                        formula: None,
+                    };
+                    sheet.set(pos.row, pos.col, after_cell.clone());
+                    sheet.set_dynamic_formula_declaration(pos.row, pos.col, false);
+                    let after_style = sheet.style_of(pos.row, pos.col);
+                    if recorded_coords.insert((pos.row, pos.col)) {
+                        cell_deltas.push(crate::undo::CellDelta {
+                            dynamic: before_dyn.then_some((true, false)),
+                            sheet: si,
+                            row: pos.row,
+                            col: pos.col,
+                            before: before_cell,
+                            after: after_cell,
+                            before_style,
+                            after_style,
+                        });
+                    }
                     converted += 1;
+
+                    // Convert spilled tail cells of the frozen dynamic/CSE array into ordinary
+                    // static non-spilled values so subsequent recalculation never wipes them.
+                    if !anchor_rects.is_empty() && !sheet.spilled.is_empty() {
+                        let mut tails: Vec<crate::model::CellRef> = sheet
+                            .spilled
+                            .iter()
+                            .copied()
+                            .filter(|&tail| {
+                                tail != pos
+                                    && anchor_rects.iter().any(|&(r1, c1, r2, c2)| {
+                                        tail.row >= r1
+                                            && tail.row <= r2
+                                            && tail.col >= c1
+                                            && tail.col <= c2
+                                    })
+                            })
+                            .collect();
+                        tails.sort_unstable();
+                        tails.dedup();
+                        for tail in tails {
+                            let before_tail = sheet
+                                .get(tail.row, tail.col)
+                                .map(|c| c.into_owned())
+                                .unwrap_or_default();
+                            let tail_style = sheet.style_of(tail.row, tail.col);
+                            let after_tail = crate::Cell {
+                                value: before_tail.value.clone(),
+                                formula: None,
+                            };
+                            sheet.set(tail.row, tail.col, after_tail.clone());
+                            detached_spills.push(tail);
+                            if recorded_coords.insert((tail.row, tail.col)) {
+                                cell_deltas.push(crate::undo::CellDelta {
+                                    dynamic: None,
+                                    sheet: si,
+                                    row: tail.row,
+                                    col: tail.col,
+                                    before: before_tail,
+                                    after: after_tail,
+                                    before_style: tail_style,
+                                    after_style: sheet.style_of(tail.row, tail.col),
+                                });
+                            }
+                        }
+                    }
                 }
                 Some(next) if next != f.as_ref() => {
+                    let before_cell = sheet
+                        .get(pos.row, pos.col)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default();
+                    let style = sheet.style_of(pos.row, pos.col);
                     sheet.set_formula_in_place(pos.row, pos.col, next.into());
+                    let after_cell = sheet
+                        .get(pos.row, pos.col)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default();
+                    if recorded_coords.insert((pos.row, pos.col)) {
+                        cell_deltas.push(crate::undo::CellDelta {
+                            dynamic: None,
+                            sheet: si,
+                            row: pos.row,
+                            col: pos.col,
+                            before: before_cell,
+                            after: after_cell,
+                            before_style: style,
+                            after_style: style,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
+
+        let cf_before = (!sheet.cf.blocks.is_empty()).then(|| sheet.cf.clone());
+        let mut cf_changed = false;
         for block in &mut sheet.cf.blocks {
             for rule in &mut block.rules {
-                sheet.cf_dirty |= rule
+                if rule
                     .kind
-                    .rewrite_formulas(|f| rewrite(f, si, false).unwrap());
+                    .rewrite_formulas(|f| rewrite(f, si, false).unwrap())
+                {
+                    sheet.cf_dirty = true;
+                    cf_changed = true;
+                }
             }
         }
+        let cf = if cf_changed {
+            cf_before.map(|b| (b, sheet.cf.clone()))
+        } else {
+            None
+        };
+
+        let dv_before = (!sheet.dv.is_empty()).then(|| sheet.dv.clone());
+        let mut dv_changed = false;
         for dv in &mut sheet.dv {
             for f in [&mut dv.f1, &mut dv.f2] {
                 let next = rewrite(f, si, false).unwrap();
                 if next != *f {
                     *f = next;
                     sheet.dv_dirty = true;
+                    dv_changed = true;
                 }
             }
+        }
+        let dv = if dv_changed {
+            dv_before.map(|b| (b, sheet.dv.clone()))
+        } else {
+            None
+        };
+
+        detached_spills.sort_unstable();
+        detached_spills.dedup();
+        if !cell_deltas.is_empty()
+            || !detached_spills.is_empty()
+            || !removed_spill_shapes.is_empty()
+            || !removed_arrays.is_empty()
+            || cf.is_some()
+            || dv.is_some()
+        {
+            sheet_deltas.push(BreakLinkSheetDelta {
+                sheet: si,
+                sheet_id,
+                cell_deltas,
+                detached_spills,
+                removed_spill_shapes,
+                removed_arrays,
+                cf,
+                dv,
+            });
         }
     }
     for (_, scope, formula) in &mut wb.names {
@@ -3930,7 +4705,27 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
     for (k, l) in wb.links.iter_mut().enumerate() {
         l.index = k + 1;
     }
-    converted
+    let links_after = wb.links.clone();
+    let links_removed_after = wb.links_removed;
+    let names_after = wb.names.clone();
+    Some(BreakLinkUndoDelta {
+        converted,
+        links_before,
+        links_after,
+        links_removed_before,
+        links_removed_after,
+        names_before,
+        names_after,
+        sheets: sheet_deltas,
+    })
+}
+
+/// 断开第 `link_idx`（0 基）个外部链接：
+/// 把本簿内所有引用该外部工作簿的公式静态化为当前缓存值（保留 `cell.value`、清除 `formula`），
+/// 同时把后续链接序号 `[k]`（k > link_idx + 1）重排为 `[k - 1]`，并移除链接条目。
+/// 返回转换为静态数值的单元格数量。
+pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
+    break_link_with_undo(wb, link_idx).map_or(0, |d| d.converted)
 }
 
 struct BookToken {
@@ -7247,5 +8042,366 @@ mod tests {
                 Some("file:///D:/proj/v1/sub/预算%202026.xlsx")
             );
         }
+    }
+
+    #[test]
+    fn h13_missing_external_reference_preserves_slot_indices_across_load_eval_and_resave() {
+        for missing_mode in ["missing_part", "missing_rel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("h13_{missing_mode}.xlsx"));
+            let resaved = dir.path().join(format!("h13_{missing_mode}_resaved.xlsx"));
+
+            let mut wb = Workbook::new_blank();
+            let mut link1 = ExternalBook {
+                index: 1,
+                target: "A.xlsx".into(),
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            };
+            link1.cache.insert((0, 0, 0), Value::Number(111.0));
+            let mut link2 = ExternalBook {
+                index: 2,
+                target: "B.xlsx".into(),
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            };
+            link2.cache.insert((0, 0, 0), Value::Number(777.0));
+            wb.links = vec![link1, link2];
+            wb.sheet_mut(0).set(
+                0,
+                0,
+                crate::Cell {
+                    value: Value::Empty,
+                    formula: Some("=[1]Sheet1!A1".into()),
+                },
+            );
+            wb.sheet_mut(0).set(
+                0,
+                1,
+                crate::Cell {
+                    value: Value::Empty,
+                    formula: Some("=[2]Sheet1!A1".into()),
+                },
+            );
+            crate::formula::recalc_all_force(&mut wb);
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+            // Corrupt slot 1: either delete externalLink1.xml or remove its workbook.xml.rels target.
+            crate::patch::remove_entry(&path, "xl/externalLinks/externalLink1.xml").unwrap();
+            crate::patch::remove_entry(&path, "xl/externalLinks/_rels/externalLink1.xml.rels")
+                .unwrap();
+            if missing_mode == "missing_rel" {
+                let rels = String::from_utf8(
+                    crate::xlsx::read_part(&path, "xl/_rels/workbook.xml.rels").unwrap(),
+                )
+                .unwrap();
+                let mut mutated = rels.clone();
+                strip_package_entries(&mut mutated, "Relationship", |n| {
+                    n.attribute("Target")
+                        .is_some_and(|t| t.contains("externalLink1.xml"))
+                })
+                .unwrap();
+                assert_ne!(mutated, rels);
+                crate::patch::append_entry(
+                    &path,
+                    "xl/_rels/workbook.xml.rels",
+                    mutated.as_bytes(),
+                )
+                .unwrap();
+            }
+
+            let mut loaded = crate::xlsx::load(&path).unwrap();
+            assert_eq!(
+                loaded.links.len(),
+                2,
+                "{missing_mode}: placeholder must preserve 2 link slots"
+            );
+            assert_eq!(loaded.links[0].index, 1);
+            assert_eq!(loaded.links[1].index, 2);
+            assert_eq!(loaded.links[1].file_name(), "B.xlsx");
+            assert_eq!(loaded.links[1].cache.get(&(0, 0, 0)), Some(&Value::Number(777.0)));
+            assert_eq!(display_formula(&loaded, "=[1]Sheet1!A1"), "=[1]Sheet1!A1");
+            assert_eq!(display_formula(&loaded, "=[2]Sheet1!A1"), "=[B.xlsx]Sheet1!A1");
+
+            crate::formula::recalc_all_force(&mut loaded);
+            assert_eq!(
+                loaded.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Ref),
+                "{missing_mode}: [1] must evaluate to #REF!"
+            );
+            assert_eq!(
+                loaded.sheet(0).value(0, 1),
+                Value::Number(777.0),
+                "{missing_mode}: [2] must remain bound to B.xlsx (777)"
+            );
+
+            // Save to a fresh path, reload, and verify [2] alignment survives round-trip!
+            loaded.dirty = true;
+            crate::xlsx::save_atomic(&resaved, &loaded).unwrap();
+            let mut reopened = crate::xlsx::load(&resaved).unwrap();
+            assert_eq!(reopened.links.len(), 2);
+            assert_eq!(reopened.links[0].index, 1);
+            assert_eq!(reopened.links[1].index, 2);
+            assert_eq!(reopened.links[1].file_name(), "B.xlsx");
+            crate::formula::recalc_all_force(&mut reopened);
+            assert_eq!(
+                reopened.sheet(0).value(0, 0),
+                Value::Error(crate::formula::ErrKind::Ref)
+            );
+            assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(777.0));
+        }
+    }
+
+    #[test]
+    fn h14_book_filters_and_cache_preserve_union_intersect_and_dynrange_external_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h14_union_intersect.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        let mut link = ExternalBook {
+            index: 1,
+            target: "source_offline.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        for r in 0..3u32 {
+            link.cache.insert((0, r, 0), Value::Number((r + 1) as f64)); // A1:A3 = 1,2,3
+            link.cache.insert((0, r, 1), Value::Number(((r + 1) * 10) as f64)); // B1:B3 = 10,20,30
+            link.cache.insert((0, r, 2), Value::Number(((r + 1) * 100) as f64)); // C1:C3 = 100,200,300
+            link.cache.insert((0, r, 3), Value::Number(((r + 1) * 1000) as f64)); // D1:D3 = 1000..3000
+        }
+        link.cache.insert((0, 99, 25), Value::Number(9999.0)); // Z100 unreferenced
+        wb.links.push(link);
+
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=SUM(([1]Sheet1!A1:A3,[1]Sheet1!C1:C3))".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=SUM([1]Sheet1!A1:C3 [1]Sheet1!B1:D3)".into()),
+            },
+        );
+
+        let filters = build_book_filters(&wb);
+        let resolved = filters[0].resolve(&wb.links[0].sheets, &wb.links[0].defined_names);
+        assert!(resolved.includes_cell(0, 0, 0), "Union A1 must be included");
+        assert!(resolved.includes_cell(0, 2, 2), "Union C3 must be included");
+        assert!(resolved.includes_cell(0, 1, 1), "Intersect B2 must be included");
+        assert!(resolved.includes_cell(0, 2, 3), "Intersect D3 must be included");
+        assert!(!resolved.includes_cell(0, 99, 25), "Unreferenced Z100 must be excluded");
+
+        // Also verify collect_single_link_node parity via filter_for_single_link_formula.
+        let mut single_bf = BookFilter::default();
+        collect_single_link_node(
+            &crate::formula::parse("SUM(([1]Sheet1!A1:A3,[1]Sheet1!C1:C3))").unwrap(),
+            &mut single_bf,
+        );
+        collect_single_link_node(
+            &crate::formula::parse("SUM([1]Sheet1!A1:C3 [1]Sheet1!B1:D3)").unwrap(),
+            &mut single_bf,
+        );
+        let single_res = single_bf.resolve(&wb.links[0].sheets, &wb.links[0].defined_names);
+        assert!(single_res.includes_cell(0, 2, 0));
+        assert!(single_res.includes_cell(0, 2, 2));
+        assert!(single_res.includes_cell(0, 1, 1));
+        assert!(single_res.includes_cell(0, 2, 3));
+
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(606.0));
+
+        // Save + reload: cached cells for BOTH Union and Intersect survive write_cache/ensure_parts,
+        // while unreferenced Z100 is pruned.
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        for r in 0..3u32 {
+            assert_eq!(loaded.links[0].cache.get(&(0, r, 0)), Some(&Value::Number((r + 1) as f64)));
+            assert_eq!(loaded.links[0].cache.get(&(0, r, 1)), Some(&Value::Number(((r + 1) * 10) as f64)));
+            assert_eq!(loaded.links[0].cache.get(&(0, r, 2)), Some(&Value::Number(((r + 1) * 100) as f64)));
+            assert_eq!(loaded.links[0].cache.get(&(0, r, 3)), Some(&Value::Number(((r + 1) * 1000) as f64)));
+        }
+        assert_eq!(loaded.links[0].cache.get(&(0, 99, 25)), None);
+        crate::formula::recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Number(606.0));
+
+        // Verify DynRange conservatively preserves full-sheet rect for referenced external sheet
+        // across both filter builders and save/reload.
+        loaded.links[0].cache.insert((0, 4, 4), Value::Number(555.0)); // E5
+        loaded.links[0].refreshed = true;
+        loaded.sheet_mut(0).set(
+            2,
+            0,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=SUM([1]Sheet1!A1:INDEX([1]Sheet1!A1:E5,5,5))".into()),
+            },
+        );
+        let dyn_filters = build_book_filters(&loaded);
+        let dyn_res = dyn_filters[0].resolve(&loaded.links[0].sheets, &loaded.links[0].defined_names);
+        assert!(dyn_res.includes_cell(0, 4, 4), "DynRange must cover E5 on Sheet1");
+        let mut dyn_single = BookFilter::default();
+        collect_single_link_node(
+            &crate::formula::parse("SUM([1]Sheet1!A1:INDEX([1]Sheet1!A1:E5,5,5))").unwrap(),
+            &mut dyn_single,
+        );
+        let dyn_single_res = dyn_single.resolve(&loaded.links[0].sheets, &loaded.links[0].defined_names);
+        assert!(dyn_single_res.includes_cell(0, 4, 4));
+        let path2 = dir.path().join("h14_dynrange.xlsx");
+        crate::xlsx::save_atomic(&path2, &loaded).unwrap();
+        let reopened_dyn = crate::xlsx::load(&path2).unwrap();
+        assert_eq!(reopened_dyn.links[0].cache.get(&(0, 4, 4)), Some(&Value::Number(555.0)));
+    }
+
+    #[test]
+    fn c8_break_link_detaches_spilled_tails_and_is_fully_reversible_via_undo_redo() {
+        let mut wb = Workbook::new_blank();
+        let mut link_a = ExternalBook {
+            index: 1,
+            target: "A.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link_a.cache.insert((0, 0, 0), Value::Number(100.0));
+        link_a.cache.insert((0, 1, 0), Value::Number(101.0));
+        link_a.cache.insert((0, 2, 0), Value::Number(102.0));
+        let mut link_b = ExternalBook {
+            index: 2,
+            target: "B.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link_b.cache.insert((0, 0, 0), Value::Number(200.0));
+        wb.links = vec![link_a, link_b];
+        wb.names = vec![("RefA".into(), None, "=[1]Sheet1!A1".into())];
+        wb.sheet_mut(0).dv.push(crate::dv::DataValidation {
+            ranges: vec![(5, 0, 5, 0)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Greater,
+            f1: "=[2]Sheet1!A1".into(),
+            f2: String::new(),
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=[1]Sheet1!A1".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            0,
+            1,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=[2]Sheet1!A1".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            0,
+            2,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=[1]Sheet1!A1:A3".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            0,
+            3,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=RefA".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(101.0));
+        assert_eq!(wb.sheet(0).value(2, 2), Value::Number(102.0));
+        assert!(wb.sheet(0).spilled.contains(&crate::CellRef::new(1, 2)));
+        assert!(wb.sheet(0).spilled.contains(&crate::CellRef::new(2, 2)));
+        assert_eq!(
+            wb.sheet(0).spill_shapes.get(&crate::CellRef::new(0, 2)),
+            Some(&(3, 1))
+        );
+
+        let mut undo = crate::undo::UndoStack::new();
+        let commit = crate::tx::WorkbookTx::execute(
+            &mut wb,
+            crate::tx::TxIntent::BreakLink { link_idx: 0 },
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(
+            commit.collab_sync.cells.contains(&(0, 1, 2))
+                && commit.collab_sync.cells.contains(&(0, 2, 2)),
+            "detached spilled tails C2/C3 must be included in collab_sync.cells: {:?}",
+            commit.collab_sync.cells
+        );
+        undo.push_tx(commit);
+
+        // Frozen dynamic spill tails must be ordinary static cells and survive recalc.
+        assert_eq!(wb.links.len(), 1);
+        assert_eq!(wb.links[0].target, "B.xlsx");
+        assert!(wb.links_removed);
+        assert_eq!(wb.sheet(0).dv[0].f1, "=[1]Sheet1!A1");
+        assert!(!wb.sheet(0).spilled.contains(&crate::CellRef::new(1, 2)));
+        assert!(!wb.sheet(0).spilled.contains(&crate::CellRef::new(2, 2)));
+        assert!(!wb.sheet(0).spill_shapes.contains_key(&crate::CellRef::new(0, 2)));
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(200.0));
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(101.0));
+        assert_eq!(wb.sheet(0).value(2, 2), Value::Number(102.0));
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Number(100.0));
+
+        // Undo must restore links [1]/[2], formulas, spill metadata, defined name, DV, and emit ExternalLinks sync.
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo break_link");
+        assert!(undone.skipped == 0);
+        assert!(undo.take_needs_recalc());
+        assert!(undo.take_external_links_changed());
+        let meta_sync = undo.take_meta_sync();
+        assert!(
+            meta_sync
+                .iter()
+                .any(|(_, k)| matches!(k, crate::sync::SheetMetaKind::ExternalLinks { after, .. } if after.len() == 2))
+        );
+        assert_eq!(wb.links.len(), 2);
+        assert_eq!(wb.links[0].target, "A.xlsx");
+        assert_eq!(wb.links[1].target, "B.xlsx");
+        assert!(!wb.links_removed);
+        assert_eq!(wb.names, vec![("RefA".into(), None, "=[1]Sheet1!A1".into())]);
+        assert_eq!(wb.sheet(0).dv[0].f1, "=[2]Sheet1!A1");
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(200.0));
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(101.0));
+        assert_eq!(wb.sheet(0).value(2, 2), Value::Number(102.0));
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Number(100.0));
+        assert!(wb.sheet(0).spilled.contains(&crate::CellRef::new(1, 2)));
+
+        // Redo must re-break [1] cleanly and preserve frozen tails across recalc.
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo break_link");
+        assert!(redone.skipped == 0);
+        assert!(undo.take_external_links_changed());
+        assert_eq!(wb.links.len(), 1);
+        assert_eq!(wb.links[0].target, "B.xlsx");
+        assert!(wb.links_removed);
+        assert_eq!(wb.sheet(0).dv[0].f1, "=[1]Sheet1!A1");
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(200.0));
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(101.0));
+        assert_eq!(wb.sheet(0).value(2, 2), Value::Number(102.0));
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Number(100.0));
     }
 }

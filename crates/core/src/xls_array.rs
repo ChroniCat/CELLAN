@@ -171,12 +171,32 @@ pub(crate) fn plan(wb: &Workbook, names: &RangeNames, si: usize) -> HashMap<(u32
     if !sheet.has_formulas() {
         return cells;
     }
-    let spills = sheet.spill_shapes.iter().map(|(&anchor, &(rows, cols))| {
-        let last_row = anchor.row.saturating_add(rows.saturating_sub(1));
-        let last_col = anchor.col.saturating_add(cols.saturating_sub(1));
-        (anchor, (anchor.row, anchor.col, last_row, last_col))
-    });
     let mut decided = HashSet::new();
+    for (&anchor, &(rows, cols)) in &sheet.spill_shapes {
+        if rows == 0
+            || cols == 0
+            || matches!(
+                sheet.value(anchor.row, anchor.col),
+                Value::Error(crate::formula::ErrKind::Spill)
+            )
+        {
+            decided.insert((anchor.row, anchor.col));
+        }
+    }
+    let spills = sheet.spill_shapes.iter().filter_map(|(&anchor, &(rows, cols))| {
+        if rows == 0
+            || cols == 0
+            || matches!(
+                sheet.value(anchor.row, anchor.col),
+                Value::Error(crate::formula::ErrKind::Spill)
+            )
+        {
+            return None;
+        }
+        let last_row = anchor.row.saturating_add(rows - 1);
+        let last_col = anchor.col.saturating_add(cols - 1);
+        Some((anchor, (anchor.row, anchor.col, last_row, last_col)))
+    });
     for (anchor, rect) in sheet.arrays.iter().copied().chain(spills) {
         decided.insert((anchor.row, anchor.col));
         if !storable(sheet, anchor, rect) {

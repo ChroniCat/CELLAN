@@ -78,6 +78,9 @@ const ARRAY_REC: u16 = 0x0221;
 const STRING: u16 = 0x0207;
 const SUPBOOK: u16 = 0x01AE;
 const EXTERNSHEET: u16 = 0x0017;
+const EXTERNNAME: u16 = 0x0023;
+const XCT: u16 = 0x0059;
+const CRN: u16 = 0x005A;
 const NAME: u16 = 0x0018;
 const RECALCID: u16 = 0x01C1;
 
@@ -214,6 +217,185 @@ fn rec(out: &mut Vec<u8>, typ: u16, body: &[u8]) {
     out.extend_from_slice(&typ.to_le_bytes());
     out.extend_from_slice(&(body.len() as u16).to_le_bytes());
     out.extend_from_slice(body);
+}
+
+fn rec_continued(out: &mut Vec<u8>, typ: u16, body: &[u8]) {
+    const MAX_REC: usize = 8224;
+    if body.len() <= MAX_REC {
+        rec(out, typ, body);
+        return;
+    }
+    rec(out, typ, &body[..MAX_REC]);
+    let mut off = MAX_REC;
+    while off < body.len() {
+        let end = (off + MAX_REC).min(body.len());
+        rec(out, CONTINUE, &body[off..end]);
+        off = end;
+    }
+}
+
+fn biff_serar_err_code(e: crate::formula::ErrKind) -> u8 {
+    use crate::formula::ErrKind::*;
+    match e {
+        Null => 0x00,
+        Div0 => 0x07,
+        Value => 0x0F,
+        Ref => 0x17,
+        Name => 0x1D,
+        Num => 0x24,
+        Na => 0x2A,
+        Circular | Spill | Calc | Field => 0x0F,
+    }
+}
+
+fn encode_crn_serar(out: &mut Vec<u8>, val: &Value) {
+    match val {
+        Value::Empty => {
+            out.push(0x00);
+            out.extend_from_slice(&[0u8; 8]);
+        }
+        Value::Number(n) if n.is_finite() => {
+            out.push(0x01);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Number(_) => {
+            out.push(0x10);
+            out.extend_from_slice(&[biff_serar_err_code(crate::formula::ErrKind::Num), 0, 0, 0, 0, 0, 0, 0]);
+        }
+        Value::Text(s) => {
+            out.push(0x02);
+            push_unicode_str_capped(out, s, 32_767);
+        }
+        Value::Bool(b) => {
+            out.push(0x04);
+            out.extend_from_slice(&[u8::from(*b), 0, 0, 0, 0, 0, 0, 0]);
+        }
+        Value::Error(e) => {
+            out.push(0x10);
+            out.extend_from_slice(&[biff_serar_err_code(*e), 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+}
+
+fn emit_external_supbook_cache(
+    g: &mut Vec<u8>,
+    link: &crate::xlinks::ExternalBook,
+    sheet_count: usize,
+    resolved: Option<&crate::xlinks::ResolvedFilter>,
+) {
+    // 1. EXTERNNAME (0x0023) records for external defined names (MS-XLS §2.4.105).
+    for (name, scope, _refers) in &link.defined_names {
+        if name.is_empty() {
+            continue;
+        }
+        let mut en = Vec::with_capacity(12 + name.len() * 2);
+        en.extend_from_slice(&w16(0)); // flags = 0 (external defined name)
+        let itab = scope
+            .and_then(|s| s.checked_add(1))
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(0);
+        en.extend_from_slice(&w16(itab));
+        en.extend_from_slice(&w16(0)); // reserved
+        if name.is_ascii() {
+            let len = name.len().min(255);
+            en.push(len as u8);
+            en.push(0); // compressed 8-bit
+            en.extend_from_slice(&name.as_bytes()[..len]);
+        } else {
+            let units: Vec<u16> = name.encode_utf16().take(255).collect();
+            en.push(units.len() as u8);
+            en.push(1); // UTF-16LE
+            for u in units {
+                en.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        en.extend_from_slice(&w16(0)); // ExternNameParsedFormula cce = 0
+        rec(g, EXTERNNAME, &en);
+    }
+
+    if link.cache.is_empty() || sheet_count == 0 {
+        return;
+    }
+
+    // 2. XCT (0x0059) + CRN (0x005A) cached cell runs filtered by referenced ranges.
+    // BTreeMap key order is already sorted by (sheet_slot, row, col).
+    const MAX_CRN_BYTES: usize = 8224;
+    const MAX_XCT_CCRN: usize = i16::MAX as usize;
+    let mut by_sheet: std::collections::BTreeMap<usize, Vec<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    let mut cur_sheet: Option<usize> = None;
+    let mut cur_row: u16 = 0;
+    let mut cur_col_last: u8 = 0;
+    let mut cur_crn: Vec<u8> = Vec::new();
+    let mut val_buf: Vec<u8> = Vec::with_capacity(64);
+
+    let flush_crn = |by_sheet: &mut std::collections::BTreeMap<usize, Vec<Vec<u8>>>,
+                     cur_sheet: &mut Option<usize>,
+                     cur_col_last: u8,
+                     cur_crn: &mut Vec<u8>| {
+        if let Some(sid) = cur_sheet.take()
+            && cur_crn.len() >= 4
+        {
+            cur_crn[0] = cur_col_last;
+            by_sheet
+                .entry(sid)
+                .or_default()
+                .push(std::mem::take(cur_crn));
+        } else {
+            cur_crn.clear();
+        }
+    };
+
+    for (&(sid, row, col), val) in link.cache.iter() {
+        if sid >= sheet_count || row > u32::from(u16::MAX) || col > u32::from(u8::MAX) {
+            continue;
+        }
+        if let Some(rf) = resolved
+            && !rf.includes_cell(sid, row, col)
+        {
+            continue;
+        }
+        let rw = row as u16;
+        let c = col as u8;
+        val_buf.clear();
+        encode_crn_serar(&mut val_buf, val);
+
+        let can_extend = cur_sheet == Some(sid)
+            && cur_row == rw
+            && cur_col_last < u8::MAX
+            && c == cur_col_last + 1
+            && cur_crn.len() + val_buf.len() <= MAX_CRN_BYTES;
+        if can_extend {
+            cur_crn.extend_from_slice(&val_buf);
+            cur_col_last = c;
+        } else {
+            flush_crn(&mut by_sheet, &mut cur_sheet, cur_col_last, &mut cur_crn);
+            cur_crn.reserve(4 + val_buf.len());
+            cur_crn.push(c); // colLast placeholder
+            cur_crn.push(c); // colFirst
+            cur_crn.extend_from_slice(&rw.to_le_bytes());
+            cur_crn.extend_from_slice(&val_buf);
+            cur_sheet = Some(sid);
+            cur_row = rw;
+            cur_col_last = c;
+        }
+    }
+    flush_crn(&mut by_sheet, &mut cur_sheet, cur_col_last, &mut cur_crn);
+
+    for (sid, crns) in by_sheet {
+        let Ok(itab) = u16::try_from(sid) else {
+            continue;
+        };
+        for chunk in crns.chunks(MAX_XCT_CCRN) {
+            let mut xct = Vec::with_capacity(4);
+            xct.extend_from_slice(&w16(chunk.len() as u16));
+            xct.extend_from_slice(&w16(itab));
+            rec(g, XCT, &xct);
+            for body in chunk {
+                rec_continued(g, CRN, body);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2915,7 +3097,8 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         sb.extend_from_slice(&w16(0x0401)); // 自引用标记
         rec(&mut g, SUPBOOK, &sb);
 
-        // 1.. 外部簿：ctab + 文件名 + 各表名
+        // 1.. 外部簿：ctab + 文件名 + 各表名 + EXTERNNAME + XCT/CRN 缓存
+        let book_filters = (!externs.books.is_empty()).then(|| crate::xlinks::build_book_filters(wb));
         for b in &externs.books {
             let mut sb = Vec::new();
             sb.extend_from_slice(&w16(b.sheets.len().min(65535) as u16));
@@ -2924,6 +3107,18 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                 sb.extend_from_slice(&unicode_str(s));
             }
             rec(&mut g, SUPBOOK, &sb);
+            if let Some((link_idx, link)) = wb
+                .links
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.file_name().eq_ignore_ascii_case(&b.file))
+            {
+                let resolved = book_filters
+                    .as_ref()
+                    .and_then(|fs| fs.get(link_idx))
+                    .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
+                emit_external_supbook_cache(&mut g, link, b.sheets.len(), resolved.as_ref());
+            }
         }
         // 外部簿后是 add-in（2007+ 的 _xlfn 函数名靠它挂）
         if externs.addin {
@@ -4026,5 +4221,149 @@ mod tests {
         assert_eq!(layout.sheets[0].tab_color, Some([0x1F, 0x7A, 0xE0]));
         assert_eq!(layout.sheets[0].protection.as_ref().unwrap().perms, perms);
         assert_eq!(layout.sheets[0].protected_ranges, vec![range_a, range_b]);
+    }
+
+    #[test]
+    fn h15_xls_write_emits_xct_crn_and_externname_surviving_offline_reload_recalc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ext_cached.xls");
+
+        let mut wb = Workbook::new_blank();
+        let mut link = crate::xlinks::ExternalBook {
+            index: 1,
+            target: "missing_rates.xls".into(),
+            sheets: vec!["Rates".into(), "Meta".into()],
+            defined_names: vec![("GlobalTax".into(), None, "Rates!$A$1".into())],
+            ..Default::default()
+        };
+        link.cache.insert((0, 0, 0), Value::Number(42.5));
+        link.cache.insert((0, 0, 1), Value::Text("人民币USD".into()));
+        link.cache.insert((0, 0, 2), Value::Bool(true));
+        link.cache.insert((0, 0, 3), Value::Error(crate::formula::ErrKind::Div0));
+        link.cache.insert((0, 1, 0), Value::Number(100.0));
+        link.cache.insert((1, 0, 0), Value::Text("MetaOK".into()));
+        // Unreferenced cell must be filtered out by build_book_filters.
+        link.cache.insert((0, 50, 0), Value::Number(999.0));
+        wb.links.push(link);
+
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, crate::Cell { value: Value::Empty, formula: Some("=[1]Rates!A1".into()) });
+            sh.set(0, 1, crate::Cell { value: Value::Empty, formula: Some("=[1]Rates!B1".into()) });
+            sh.set(0, 2, crate::Cell { value: Value::Empty, formula: Some("=[1]Rates!C1".into()) });
+            sh.set(0, 3, crate::Cell { value: Value::Empty, formula: Some("=[1]Rates!D1".into()) });
+            sh.set(0, 4, crate::Cell { value: Value::Empty, formula: Some("=[1]Rates!A2".into()) });
+            sh.set(0, 5, crate::Cell { value: Value::Empty, formula: Some("=[1]Meta!A1".into()) });
+            sh.set(0, 6, crate::Cell { value: Value::Empty, formula: Some("=A1+E1".into()) });
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 6), Value::Number(142.5));
+
+        write(&path, &wb).expect("write ext_cached.xls");
+
+        // Verify raw BIFF8 stream includes EXTERNNAME, XCT, and CRN after external SUPBOOK.
+        let stream = crate::cfb::read_workbook_stream_file(&path).unwrap();
+        let mut saw_externname = false;
+        let mut saw_xct = false;
+        let mut saw_crn = false;
+        let mut off = 0usize;
+        while off + 4 <= stream.len() {
+            let tag = u16::from_le_bytes([stream[off], stream[off + 1]]);
+            let len = usize::from(u16::from_le_bytes([stream[off + 2], stream[off + 3]]));
+            let body = &stream[off + 4..(off + 4 + len).min(stream.len())];
+            match tag {
+                EXTERNNAME => {
+                    if crate::xls_formula::parse_externname(body).as_deref() == Some("GlobalTax") {
+                        saw_externname = true;
+                    }
+                }
+                XCT => saw_xct = true,
+                CRN => saw_crn = true,
+                0x000A => break,
+                _ => {}
+            }
+            off += 4 + len;
+        }
+        assert!(saw_externname, "must emit EXTERNNAME for external defined name");
+        assert!(saw_xct && saw_crn, "must emit XCT and CRN for cached external values");
+
+        // Reload offline (source missing_rates.xls does not exist) and force full recalculation.
+        let mut loaded = crate::xlsx::load(&path).expect("reload ext_cached.xls");
+        assert_eq!(loaded.links.len(), 1);
+        assert_eq!(loaded.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.5)));
+        assert_eq!(loaded.links[0].cache.get(&(0, 0, 1)), Some(&Value::Text("人民币USD".into())));
+        assert_eq!(loaded.links[0].cache.get(&(0, 0, 2)), Some(&Value::Bool(true)));
+        assert_eq!(
+            loaded.links[0].cache.get(&(0, 0, 3)),
+            Some(&Value::Error(crate::formula::ErrKind::Div0))
+        );
+        assert_eq!(loaded.links[0].cache.get(&(0, 1, 0)), Some(&Value::Number(100.0)));
+        assert_eq!(loaded.links[0].cache.get(&(1, 0, 0)), Some(&Value::Text("MetaOK".into())));
+        assert_eq!(
+            loaded.links[0].cache.get(&(0, 50, 0)),
+            None,
+            "unreferenced external cell must be omitted by build_book_filters"
+        );
+
+        crate::formula::recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Number(42.5));
+        assert_eq!(loaded.sheet(0).value(0, 1), Value::Text("人民币USD".into()));
+        assert_eq!(loaded.sheet(0).value(0, 2), Value::Bool(true));
+        assert_eq!(loaded.sheet(0).value(0, 3), Value::Error(crate::formula::ErrKind::Div0));
+        assert_eq!(loaded.sheet(0).value(0, 4), Value::Number(100.0));
+        assert_eq!(loaded.sheet(0).value(0, 5), Value::Text("MetaOK".into()));
+        assert_eq!(loaded.sheet(0).value(0, 6), Value::Number(142.5));
+    }
+
+    #[test]
+    fn h20_blocked_dynamic_spill_does_not_freeze_to_1x1_array_on_xls_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked_spill.xls");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            crate::Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(3)".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            crate::Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(
+            wb.sheet(0).value(0, 0),
+            Value::Error(crate::formula::ErrKind::Spill)
+        );
+        assert_eq!(
+            wb.sheet(0).spill_shapes.get(&crate::CellRef::new(0, 0)),
+            Some(&(0, 0))
+        );
+
+        write(&path, &wb).expect("write blocked_spill.xls");
+        let mut loaded = crate::xlsx::load(&path).expect("reload blocked_spill.xls");
+        assert!(
+            loaded.sheet(0).arrays.is_empty(),
+            "blocked #SPILL! must NOT be persisted as a fixed 1x1 BIFF8 ARRAY record: {:?}",
+            loaded.sheet(0).arrays
+        );
+
+        // Clear the obstacle A2 and recalculate: A1:A3 must spill [1, 2, 3].
+        loaded.sheet_mut(0).set(1, 0, crate::Cell::default());
+        crate::formula::recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(loaded.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(loaded.sheet(0).value(2, 0), Value::Number(3.0));
+        assert_eq!(
+            loaded.sheet(0).spill_shapes.get(&crate::CellRef::new(0, 0)),
+            Some(&(3, 1))
+        );
     }
 }

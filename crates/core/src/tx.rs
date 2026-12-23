@@ -501,6 +501,11 @@ pub enum TxIntent {
         sheet: usize,
         plan: Box<crate::diagonal_header::DiagonalHeaderPlan>,
     },
+    /// Atomic, fully reversible external link break (freezes referencing formulas + detaches
+    /// spilled tails + shifts higher `[k]` indices + rewrites names/CF/DV + removes link entry).
+    BreakLink {
+        link_idx: usize,
+    },
 }
 
 impl From<SubtotalIntent> for TxIntent {
@@ -764,6 +769,7 @@ impl TxIntent {
                     "设置斜线表头".into()
                 }
             }
+            Self::BreakLink { .. } => "断开外部链接".into(),
         }
     }
 }
@@ -1370,7 +1376,8 @@ impl TxPatch {
             | TxIntent::ImageBatch(_)
             | TxIntent::WorkbookSlim(_)
             | TxIntent::CascadeValidation(_)
-            | TxIntent::DiagonalHeader { .. } => None,
+            | TxIntent::DiagonalHeader { .. }
+            | TxIntent::BreakLink { .. } => None,
         }
     }
 
@@ -1788,6 +1795,8 @@ pub enum TxDelta {
     CascadeValidation(Box<crate::cascade_dv::CascadeValidationDelta>),
     /// Reversible single-step diagonal header apply/clear delta.
     DiagonalHeader(Box<DiagonalHeaderUndoDelta>),
+    /// Reversible single-step external link break delta (`wb.links`, `wb.names`, cells, spills, CF/DV).
+    BreakLink(Box<crate::xlinks::BreakLinkUndoDelta>),
 }
 
 /// Atomic undo/redo delta for [`TxIntent::DiagonalHeader`].
@@ -1912,6 +1921,7 @@ impl TxDelta {
             Self::WorkbookSlim(edit) => edit.is_empty(),
             Self::CascadeValidation(edit) => edit.is_empty(),
             Self::DiagonalHeader(edit) => edit.is_empty(),
+            Self::BreakLink(edit) => edit.is_empty(),
         }
     }
 
@@ -3855,6 +3865,12 @@ impl WorkbookTx {
             TxIntent::DiagonalHeader { sheet, plan } => {
                 Self::preflight_diagonal_header(wb, *sheet, plan)
             }
+            TxIntent::BreakLink { link_idx } => {
+                if *link_idx >= wb.links.len() {
+                    return Err(TxError::NoOp);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -4180,6 +4196,64 @@ impl WorkbookTx {
             }
             TxIntent::DiagonalHeader { sheet, plan } => {
                 Self::execute_diagonal_header(wb, sheet, *plan, label, focus)
+            }
+            TxIntent::BreakLink { link_idx } => {
+                let Some(delta) = crate::xlinks::break_link_with_undo(wb, link_idx) else {
+                    return Err(TxError::NoOp);
+                };
+                let touched = delta.touched_coords();
+                let revision_deltas = delta.all_cell_deltas();
+                let mut detached_spills: Vec<(usize, u32, u32)> = delta
+                    .sheets
+                    .iter()
+                    .flat_map(|s| {
+                        let si = s.sheet;
+                        s.detached_spills.iter().map(move |k| (si, k.row, k.col))
+                    })
+                    .collect();
+                detached_spills.sort_unstable();
+                let mut touched_sheets: Vec<usize> =
+                    delta.sheets.iter().map(|s| s.sheet).collect();
+                touched_sheets.sort_unstable();
+                touched_sheets.dedup();
+                let defined_names_changed = delta.names_before != delta.names_after;
+                let (data, styles, sync_cells, sync_styles) =
+                    classify_cell_deltas(&revision_deltas, &detached_spills);
+                let changes = TxChangeSet {
+                    data,
+                    styles,
+                    meta: TxMetaChanges {
+                        defined_names_changed,
+                        overwritten_spills: detached_spills,
+                        ..TxMetaChanges::default()
+                    },
+                };
+                let collab_sync = TxCollabSync {
+                    cells: if sync_cells.is_empty() { touched } else { sync_cells },
+                    styles: sync_styles,
+                    ..TxCollabSync::default()
+                };
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::BreakLink(Box::new(delta)),
+                    changes,
+                    collab_sync,
+                    effects: TxEffects {
+                        recalc: RecalcScope::None,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: false,
+                        structural: false,
+                        detached_sources: false,
+                        revision_deltas: Arc::new(revision_deltas),
+                        touched_sheets,
+                        new_focus: None,
+                        external_ref_changes: Vec::new(),
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
             }
         }
     }

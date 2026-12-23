@@ -643,3 +643,133 @@ fn biff8_compat_xls_with_sibling_external_link_opens_offline_and_saves_in_place(
     assert_eq!(reopened.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.0)));
     assert_eq!(reopened.links[0].cache.get(&(1, 0, 0)), Some(&Value::Number(100.0)));
 }
+
+#[test]
+fn h12_untrusted_unc_and_missing_local_xlinks_preserve_cached_values_on_open() {
+    let env = TestEnv::new("open-formula-h12-xlinks");
+
+    // 1. Untrusted UNC external link with empty <sheetDataSet/> must preserve cached <v>42</v>.
+    {
+        let path = env.path("unc_cached.xlsx");
+        write_fixture(
+            &path,
+            COMPLETED,
+            "<f>[1]Sheet1!A1</f>",
+            Some(42),
+            43,
+            1,
+        );
+        let unc_link = sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: r"\\untrusted-host\finance\secret.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        sheetcore::xlinks::ensure_parts(&path, &[unc_link]).unwrap();
+
+        let (mut app, ctx) = start_open(&path);
+        settle(&mut app, &ctx, &path);
+        assert_eq!(
+            app.wb.sheets[0].value(0, 1),
+            Value::Number(42.0),
+            "untrusted UNC link must preserve Excel cached value instead of clobbering to #REF!"
+        );
+        assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(43.0));
+        assert_eq!(app.wb.display_cell(0, 0, 3), LEGACY_TEXT);
+        assert!(!app.wb.dirty);
+    }
+
+    // 2. Missing local external link with empty <sheetDataSet/> must preserve cached <v>42</v>.
+    {
+        let path = env.path("missing_local_cached.xlsx");
+        write_fixture(
+            &path,
+            COMPLETED,
+            "<f>[1]Sheet1!A1</f>",
+            Some(42),
+            43,
+            1,
+        );
+        let missing_link = sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "does_not_exist_here.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        sheetcore::xlinks::ensure_parts(&path, &[missing_link]).unwrap();
+
+        let (mut app, ctx) = start_open(&path);
+        settle(&mut app, &ctx, &path);
+        assert_eq!(
+            app.wb.sheets[0].value(0, 1),
+            Value::Number(42.0),
+            "missing local link must preserve Excel cached value instead of clobbering to #REF!"
+        );
+        assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(43.0));
+        assert!(!app.wb.dirty);
+    }
+
+    // 3. Mixed: local link [1] changed (10 -> 25) while untrusted UNC link [2] has empty cache
+    // and cached formula value 42. Only formulas referencing [1] should recalculate; [2] keeps 42!
+    {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "Src".into();
+        src.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(25.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save(&env.path("changed_local.xlsx"), &src).unwrap();
+
+        let path = env.path("mixed_changed_and_unc.xlsx");
+        write_fixture(
+            &path,
+            COMPLETED,
+            "<f>[1]Src!A1</f>",
+            Some(10),
+            11,
+            1,
+        );
+        let sheet_xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <dimension ref="A1:D1"/>
+          <sheetData>
+            <row r="1">
+              <c r="A1"><f>[1]Src!A1</f><v>10</v></c>
+              <c r="B1"><f>A1+1</f><v>11</v></c>
+              <c r="C1"><f>[2]Sheet1!A1</f><v>42</v></c>
+              <c r="D1"><f>C1+1</f><v>43</v></c>
+            </row>
+          </sheetData></worksheet>"#;
+        sheetcore::patch::append_entry(&path, "xl/worksheets/sheet1.xml", sheet_xml.as_bytes())
+            .unwrap();
+
+        let mut local_link = sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "changed_local.xlsx".into(),
+            sheets: vec!["Src".into()],
+            ..Default::default()
+        };
+        local_link.cache.insert((0, 0, 0), Value::Number(10.0));
+        let unc_link = sheetcore::xlinks::ExternalBook {
+            index: 2,
+            target: r"\\untrusted-host\share\offline.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        sheetcore::xlinks::ensure_parts(&path, &[local_link, unc_link]).unwrap();
+
+        let (mut app, ctx) = start_open(&path);
+        settle(&mut app, &ctx, &path);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(25.0), "changed local [1] must refresh");
+        assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(26.0), "downstream of [1] must refresh");
+        assert_eq!(
+            app.wb.sheets[0].value(0, 2),
+            Value::Number(42.0),
+            "untrusted UNC [2] must NOT be clobbered to #REF! when [1] refreshes"
+        );
+        assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(43.0), "downstream of [2] stays 43");
+    }
+}

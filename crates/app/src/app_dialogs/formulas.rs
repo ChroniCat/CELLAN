@@ -1081,102 +1081,10 @@ impl SheetApp {
         }
         if let Some(i) = forget {
             if !offline_binary && i < self.wb.links.len() {
-                if self.edit_blocked() {
+                if self.execute_break_link_tx(i).is_none() {
                     self.dialogs.formula.xlink_dlg = open;
                     return;
                 }
-                let link_idx = self.wb.links[i].index;
-                let name = sheetcore::xlinks::label(&self.wb.links[i]);
-                let affected_by_sheet: Vec<(usize, Vec<(u32, u32)>)> = self
-                    .wb
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(si, sh)| {
-                        let coords: Vec<(u32, u32)> = sh
-                            .formula_cells()
-                            .filter_map(|(cref, view)| {
-                                let fref = view.formula_ref()?;
-                                (fref.has_bracket() || fref.contains_bang())
-                                    .then_some((cref.row, cref.col))
-                            })
-                            .collect();
-                        (!coords.is_empty()).then_some((si, coords))
-                    })
-                    .collect();
-                let break_lbl = tr("断开外部链接", "Break External Link");
-                for (si, coords) in &affected_by_sheet {
-                    if !self.write_preflight_on(*si, coords, break_lbl) {
-                        self.dialogs.formula.xlink_dlg = open;
-                        return;
-                    }
-                }
-                let captures: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = affected_by_sheet
-                    .iter()
-                    .map(|(si, coords)| {
-                        (*si, sheetcore::undo::capture(self.wb.sheet(*si), *si, coords))
-                    })
-                    .collect();
-                let before_links = self.wb.capture_external_links();
-                let was_shared = self.only_shared_cell_edits();
-                let converted = sheetcore::xlinks::break_link(&mut self.wb, i);
-                let mut deltas = Vec::new();
-                let mut broadcast_keys = Vec::new();
-                for (si, before) in captures {
-                    let sh_deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
-                    for d in &sh_deltas {
-                        broadcast_keys.push((d.sheet, d.row, d.col));
-                    }
-                    deltas.extend(sh_deltas);
-                }
-                if !deltas.is_empty() {
-                    self.record_revision("断开外部链接", &deltas);
-                    self.undo.push(sheetcore::undo::Action {
-                        label: "断开外部链接".into(),
-                        deltas,
-                        focus: (self.sheet_idx, self.sel.0, self.sel.1),
-                        merges: None,
-                        snap_before: None,
-                        snap_after: None,
-                        by_site: 0,
-                        pictures: None,
-                        shapes: None,
-                        refresh_sizes: None,
-                    });
-                }
-                if !broadcast_keys.is_empty() && (self.net.is_some() || self.doc.collab.room_lost) {
-                    self.broadcast_cells(&broadcast_keys);
-                }
-                let old_max = self.wb.links.len() + 1;
-                self.app.xlink_stamps.remove(&(uid, link_idx));
-                self.app.xlink_resolved.remove(&(uid, link_idx));
-                self.app.xlink_tab_gens.remove(&(uid, link_idx));
-                self.app.xlink_tab_uids.remove(&(uid, link_idx));
-                for k in (link_idx + 1)..=old_max {
-                    if let Some(v) = self.app.xlink_stamps.remove(&(uid, k)) {
-                        self.app.xlink_stamps.insert((uid, k - 1), v);
-                    }
-                    if let Some(v) = self.app.xlink_resolved.remove(&(uid, k)) {
-                        self.app.xlink_resolved.insert((uid, k - 1), v);
-                    }
-                    if let Some(v) = self.app.xlink_tab_gens.remove(&(uid, k)) {
-                        self.app.xlink_tab_gens.insert((uid, k - 1), v);
-                    }
-                    if let Some(v) = self.app.xlink_tab_uids.remove(&(uid, k)) {
-                        self.app.xlink_tab_uids.insert((uid, k - 1), v);
-                    }
-                }
-                self.app.xlink_bg_rx = None;
-                self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-                self.doc.calc.deps_built = true;
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.sync_external_links_meta(before_links, was_shared);
-                self.status = if en {
-                    format!("Broke link to {name} and converted {converted} formula(s) to values")
-                } else {
-                    format!("已断开 {name}，并将 {converted} 处公式转为当前数值")
-                };
             }
         }
         if let Some(only) = refresh {
