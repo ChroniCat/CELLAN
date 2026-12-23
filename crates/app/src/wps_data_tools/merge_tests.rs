@@ -218,7 +218,7 @@ fn merge_combine_as_sheets_single_undo_concurrent_styles_and_new_workbook_output
         p.selected_current.clear();
         p.options.mode = MergeMode::CombineAsSheets;
         p.options.sheet_name_prefix = true;
-        p.add_sources(sources);
+        p.add_sources(sources, app.data_tool_asker());
         p.settle(&app.split_view());
     }
     let p = d.merge.as_mut().unwrap();
@@ -250,7 +250,10 @@ fn merge_combine_as_sheets_single_undo_concurrent_styles_and_new_workbook_output
         p.options.mode = MergeMode::CombineAsSheets;
         p.options.target = MergeTarget::NewWorkbook;
         p.options.sheet_name_prefix = true;
-        p.add_sources(vec![a.other_source(p1.clone()), a.other_source(p2.clone())]);
+        p.add_sources(
+            vec![a.other_source(p1.clone()), a.other_source(p2.clone())],
+            a.data_tool_asker(),
+        );
     })
     .unwrap();
     assert_eq!(app.workspace.tabs.len(), tabs_before + 1);
@@ -310,7 +313,12 @@ fn merge_folder_scan_skips_temp_reports_corrupt_and_reuses_open_tab_unsaved_snap
         p.options.mode = MergeMode::AggregateByKey;
         p.options.agg_default_func = AggregateFunc::Sum;
         p.options.include_grand_total = true;
-        p.add_folder(folder.clone(), open_tabs, app.wb.path.clone());
+        p.add_folder(
+            folder.clone(),
+            open_tabs,
+            app.wb.path.clone(),
+            app.data_tool_asker(),
+        );
         p.settle(&app.split_view());
         assert_eq!(p.external_file_count(), 2, "读入 2 个有效文件（跳过 ~$ 与损坏文件）");
         assert!(

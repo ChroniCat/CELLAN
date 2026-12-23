@@ -319,7 +319,7 @@ impl SheetApp {
                 }
                 if let Some(paths) = dialog.pick_files() {
                     let sources = paths.into_iter().map(|p| self.other_source(p)).collect();
-                    panel.add_sources(sources);
+                    panel.add_sources(sources, self.data_tool_asker());
                     ctx.request_repaint();
                 }
             }
@@ -330,13 +330,13 @@ impl SheetApp {
                 }
                 if let Some(folder) = dialog.pick_folder() {
                     let open = self.collect_open_tab_books();
-                    panel.add_folder(folder, open, self.wb.path.clone());
+                    panel.add_folder(folder, open, self.wb.path.clone(), self.data_tool_asker());
                     ctx.request_repaint();
                 }
             }
             MergeEvent::ReloadFile(path) => {
                 let src = self.other_source(path.clone());
-                panel.reload_source(path, src);
+                panel.reload_source(path, src, self.data_tool_asker());
                 ctx.request_repaint();
             }
             MergeEvent::Start => {
@@ -1432,7 +1432,10 @@ mod tests {
         let mut app = SheetApp::new_with_context(&ctx, None);
         merge_tests::run_merge(&mut app, &ctx, |panel, host| {
             panel.selected_current.clear();
-            panel.add_sources(vec![host.other_source(source.clone())]);
+            panel.add_sources(
+                vec![host.other_source(source.clone())],
+                host.data_tool_asker(),
+            );
         })
         .unwrap();
         let saved = env.path("merged.xlsx");
@@ -1498,7 +1501,10 @@ mod tests {
         let extra = env.path("外部.xlsx");
         sheetcore::xlsx::save_atomic(&extra, &external).unwrap();
         merge_tests::run_merge(&mut app, &ctx, |panel, host| {
-            panel.add_sources(vec![host.other_source(extra.clone())]);
+            panel.add_sources(
+                vec![host.other_source(extra.clone())],
+                host.data_tool_asker(),
+            );
         })
         .unwrap();
         assert_eq!(app.wb.sheets.last().unwrap().value(4, 1).display(), "月末");

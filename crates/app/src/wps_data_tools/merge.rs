@@ -217,7 +217,11 @@ impl MergePanel {
     }
 
     /// 后台加载选中的外部文件（支持已打开标签页的未保存快照复用）。
-    pub(super) fn add_sources(&mut self, sources: Vec<Result<OtherSource, String>>) {
+    pub(super) fn add_sources(
+        &mut self,
+        sources: Vec<Result<OtherSource, String>>,
+        asker: crate::file_password::Asker,
+    ) {
         if sources.is_empty() {
             return;
         }
@@ -232,7 +236,7 @@ impl MergePanel {
                 }
                 match item {
                     Err(msg) => warnings.push(msg),
-                    Ok(source) => match load_other_source(source, ctl) {
+                    Ok(source) => match load_other_source(source, ctl, &asker) {
                         Ok(file) => loaded.push(file),
                         Err(e) => warnings.push(e),
                     },
@@ -248,7 +252,12 @@ impl MergePanel {
     }
 
     /// 后台重新读取单个外部文件，成功后保留其原先勾选的工作表名。
-    pub(super) fn reload_source(&mut self, path: PathBuf, source: Result<OtherSource, String>) {
+    pub(super) fn reload_source(
+        &mut self,
+        path: PathBuf,
+        source: Result<OtherSource, String>,
+        asker: crate::file_password::Asker,
+    ) {
         self.error.clear();
         self.loading = Some(RunningJob::spawn(move |ctl, progress| {
             progress.begin(1);
@@ -256,7 +265,7 @@ impl MergePanel {
             let mut warnings = Vec::new();
             match source {
                 Err(msg) => warnings.push(format!("{}: {msg}", merge_tables::path_file_name(&path))),
-                Ok(src) => match load_other_source(src, ctl) {
+                Ok(src) => match load_other_source(src, ctl, &asker) {
                     Ok(file) => loaded.push(file),
                     Err(e) => warnings.push(e),
                 },
@@ -276,6 +285,7 @@ impl MergePanel {
         folder: PathBuf,
         open_tabs: Vec<OpenTabBook>,
         current_path: Option<PathBuf>,
+        asker: crate::file_password::Asker,
     ) {
         self.folder = Some(folder.clone());
         self.error.clear();
@@ -326,7 +336,7 @@ impl MergePanel {
                 } else {
                     OtherSource::Disk(path)
                 };
-                match load_other_source(source, ctl) {
+                match load_other_source(source, ctl, &asker) {
                     Ok(file) => loaded.push(file),
                     Err(e) => warnings.push(e),
                 }
@@ -1537,11 +1547,19 @@ impl MergePanel {
     }
 }
 
-fn load_other_source(source: OtherSource, ctl: &SplitControl) -> Result<LoadedFileItem, String> {
+fn load_other_source(
+    source: OtherSource,
+    ctl: &SplitControl,
+    asker: &crate::file_password::Asker,
+) -> Result<LoadedFileItem, String> {
     let (path, book, from_open_tab) = match source {
         OtherSource::Disk(path) => {
-            let book = merge_tables::load_external_workbook(&path, ctl)
-                .map_err(|e| format!("{}：{e:#}", merge_tables::path_file_name(&path)))?;
+            let book = merge_tables::load_external_workbook_with_password(
+                &path,
+                ctl,
+                &|p, wrong| asker.ask(p, wrong),
+            )
+            .map_err(|e| format!("{}：{e:#}", merge_tables::path_file_name(&path)))?;
             (path, book, false)
         }
         OtherSource::Open { path, book, recalc } => {
@@ -1643,6 +1661,10 @@ impl MergePanel {
 
     pub(super) fn has_exec_job(&self) -> bool {
         self.exec_job.is_some()
+    }
+
+    pub(super) fn is_loading_or_planning(&self) -> bool {
+        self.loading.is_some() || self.planning.is_some()
     }
 
     pub(super) fn preview_result(&self) -> Option<Result<&MergePreview, &str>> {

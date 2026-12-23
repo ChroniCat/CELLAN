@@ -430,7 +430,16 @@ pub fn scan_folder_files(
 
 /// 读取一个外部表格文件（支持 `.xlsx/.xlsm/.xls/.xlsb/.csv/.tsv`），自动处理 CSV/TSV 表名与公式重算。
 pub fn load_external_workbook(path: &Path, ctl: &SplitControl) -> Result<Workbook> {
-    let mut book = other_book::load(path, &|| ctl.is_cancelled())?;
+    load_external_workbook_with_password(path, ctl, &|_, _| None)
+}
+
+/// 读取一个外部表格文件并在遇到打开密码时经 `ask` 询问密码。
+pub fn load_external_workbook_with_password(
+    path: &Path,
+    ctl: &SplitControl,
+    ask: other_book::AskPassword<'_>,
+) -> Result<Workbook> {
+    let mut book = other_book::load(path, &|| ctl.is_cancelled(), ask)?;
     book.path = Some(path.to_path_buf());
     // CSV/TSV 单表默认名为 "Sheet1"，改为文件名主干以便来源追踪与合为多表辨识
     let is_text = path

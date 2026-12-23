@@ -444,4 +444,3 @@ fn payslip_background_commit_preserves_concurrent_live_styles_and_remaps_new_sty
         5
     );
 }
-

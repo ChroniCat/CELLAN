@@ -396,9 +396,33 @@ fn protected_other_files_ask_in_place_for_reconcile_and_merge() {
         Some(sheetcore::crypto::EncryptionSettings { password: "另一个".into(), spin: 1000 });
     let other = save(&env, "加密分表.xlsx", &second);
     app.ribbon_action("MergeTables", &ctx);
-    app.dialogs.data.wps_data_dialog.as_mut().unwrap().files = vec![path, other.clone()];
-    click(&mut app, &ctx, "执行");
+    let sources = vec![app.other_source(path), app.other_source(other.clone())];
+    let asker = app.data_tool_asker();
+    app.dialogs
+        .data
+        .wps_data_dialog
+        .as_mut()
+        .unwrap()
+        .merge
+        .as_mut()
+        .unwrap()
+        .add_sources(sources, asker);
     assert_eq!(app.dialogs.security.file_passwords.reply(uid, Some("另一个")), (other, false));
+    frames_until(&mut app, &ctx, |a| {
+        let p = dialog(a).merge.as_ref().unwrap();
+        !p.is_loading_or_planning()
+            && p.external_file_count() == 2
+            && p.preview_result().is_some_and(|r| r.is_ok())
+    });
+    let rows = dialog(&app)
+        .merge
+        .as_ref()
+        .unwrap()
+        .preview_result()
+        .unwrap()
+        .unwrap()
+        .estimated_rows;
+    click(&mut app, &ctx, &format!("开始合并（{rows} 行）"));
     frames_until(&mut app, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
     let merged = app.wb.sheets.last().unwrap();
     let has = |text: &str| merged.iter().any(|(_, c)| c.value.display() == text);

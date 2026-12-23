@@ -5344,6 +5344,15 @@ fn paste_options_badge_switches_modes_and_dismisses_on_next_action() {
     fx.app.wb.path = Some(fx._env.path("saved_paste_badge.xlsx"));
     fx.app.save(false);
     assert!(fx.app.editor.last_paste.is_none());
+    let save_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fx.app.tasks.saving.is_some() {
+        assert!(
+            std::time::Instant::now() < save_deadline,
+            "background save timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = fx.settle(1);
+    }
 
     let _ = copy_and_paste(&mut fx);
     fx.app.set_canvas_focus(CanvasFocus::Chart(fx.chart_idx));
