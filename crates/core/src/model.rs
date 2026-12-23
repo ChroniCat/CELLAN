@@ -6038,6 +6038,10 @@ pub struct Workbook {
     pub calc_pending: bool,
     /// 手动模式下具体哪些工作表还有未算编辑；计算单表时不能误清别的表
     pub calc_pending_sheets: std::collections::BTreeSet<usize>,
+    /// 最近一次完整/增量重算中运行期实际命中的循环引用单元格（跨表坐标 `(sheet_idx, row, col)`）。
+    pub runtime_cycle_cells: std::collections::HashSet<(usize, u32, u32)>,
+    /// `runtime_cycle_cells` 是否已与当前工作簿的公式求值状态同步。
+    pub runtime_cycle_cells_valid: bool,
     /// 上次完整重算/同步缓存时各工作表的 `cell_revision`；用于保存时决定是否需要 `fullCalcOnLoad="1"`。
     pub recalc_cell_revs: Vec<(u64, u64)>,
     /// 打开密码设置；另存时继续加密
@@ -6358,6 +6362,8 @@ impl Workbook {
             calc_max_change: 0.001,
             calc_pending: false,
             calc_pending_sheets: std::collections::BTreeSet::new(),
+            runtime_cycle_cells: std::collections::HashSet::new(),
+            runtime_cycle_cells_valid: false,
             recalc_cell_revs: Vec::new(),
             dirty: false,
             chart_edits: Vec::new(),
@@ -6389,6 +6395,8 @@ impl Workbook {
         snap.calc_manual = self.calc_manual;
         snap.calc_pending = self.calc_pending;
         snap.calc_pending_sheets = self.calc_pending_sheets.clone();
+        snap.runtime_cycle_cells = self.runtime_cycle_cells.clone();
+        snap.runtime_cycle_cells_valid = self.runtime_cycle_cells_valid;
         snap.calc_iterate = self.calc_iterate;
         snap.calc_max_iterations = self.calc_max_iterations;
         snap.calc_max_change = self.calc_max_change;
@@ -6499,6 +6507,25 @@ impl Workbook {
     #[inline]
     pub(crate) fn bump_coord_epoch(&mut self) {
         self.coord_epoch = self.coord_epoch.wrapping_add(1);
+        self.runtime_cycle_cells.clear();
+        self.runtime_cycle_cells_valid = false;
+    }
+
+    /// 返回指定工作表上运行期命中的循环引用坐标（按行列排序）。
+    pub fn runtime_cycles_on_sheet(&self, sheet_idx: usize) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .runtime_cycle_cells
+            .iter()
+            .filter_map(|&(si, r, c)| (si == sheet_idx).then_some((r, c)))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// 从后台重算结果工作簿采纳运行期循环引用集合与有效标记。
+    pub fn adopt_runtime_cycles(&mut self, from: &Workbook) {
+        self.runtime_cycle_cells = from.runtime_cycle_cells.clone();
+        self.runtime_cycle_cells_valid = from.runtime_cycle_cells_valid;
     }
 
     /// 日期序列 ↔ 日历日期都走这里，避免各处各写一套 1462
