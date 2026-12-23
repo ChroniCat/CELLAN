@@ -1508,3 +1508,182 @@ fn m6_flash_multi_target_failure_is_atomic_and_tcp_replays_as_one() {
         assert_eq!(guest.undo.depth(), guest_before);
     }
 }
+
+#[test]
+fn m6_tier1_wps_tools_ribbon_entry_protection_and_fill_blanks_contract() {
+    let _env = TestEnv::new("m6-tier1-wps-tools-contract");
+    let ctx = egui::Context::default();
+
+    // 1. All 5 Tier 1 WPS actions open their real dialog from the Ribbon dispatch table.
+    let mut a = app();
+    a.wb.sheets[0].set(0, 0, literal(Value::text("部门")));
+    a.wb.sheets[0].set(0, 1, literal(Value::text("1月")));
+    a.wb.sheets[0].set(1, 0, literal(Value::text("市场")));
+    a.wb.sheets[0].set(1, 1, literal(Value::Number(100.0)));
+    for action in [
+        "MergeTables",
+        "ManageWorksheets",
+        "Payslip",
+        "RowColClean",
+        "TableReshape",
+    ] {
+        a.dialogs.data.wps_data_dialog = None;
+        a.ribbon_action(action, &ctx);
+        assert!(
+            a.dialogs.data.wps_data_dialog.is_some(),
+            "Ribbon action `{action}` must open its Tier 1 WPS dialog"
+        );
+    }
+    a.dialogs.data.wps_data_dialog = None;
+
+    // 2. Fill-blanks (`RowColClean`) respects M6 no-op & sheet protection without touching history or redo stack.
+    let mut b = app();
+    b.wb.sheets[0].set(0, 0, literal(Value::text("华东")));
+    b.wb.sheets[0].set(1, 0, literal(Value::text("华南")));
+    b.sel = (0, 0);
+    b.sel_end = (1, 0);
+    b.wb.dirty = false;
+    assert_unchanged(&mut b, crate::wps_data_tools::clean_tests::fill_down_blanks, true);
+
+    b.wb.sheets[0].remove(1, 0);
+    b.wb.sheets[0].protection = Some(SheetProtection::default());
+    b.wb.dirty = false;
+    assert_unchanged(&mut b, crate::wps_data_tools::clean_tests::fill_down_blanks, false);
+
+    b.wb.sheets[0].protection = None;
+    let before_depth = b.undo.depth();
+    assert!(crate::wps_data_tools::clean_tests::fill_down_blanks(&mut b));
+    assert_eq!(b.undo.depth(), (before_depth.0 + 1, 0));
+    assert_eq!(b.wb.sheet(0).value(1, 0), Value::text("华东"));
+    assert!(b.apply_undo(false));
+    assert!(b.wb.sheet(0).input_state(1, 0).is_empty());
+    assert!(b.apply_undo(true));
+    assert_eq!(b.wb.sheet(0).value(1, 0), Value::text("华东"));
+
+    // 3. Shared batch sheet-tab intents (`DuplicateMany`, `DeleteMany`, `Replace`) and
+    //    multi-sheet `commit_batch_tab_colors` commit as 1 undo step and reject under structure protection.
+    let mut c = app();
+    c.wb.sheets[0].name = "一月".into();
+    c.wb.sheets.push(sheetcore::Sheet::new("二月"));
+    c.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    assert!(c.commit_batch_tab_colors(&[(0, Some([68, 114, 196])), (1, Some([68, 114, 196]))], "标签颜色").is_err());
+    assert_eq!(c.wb.sheets[0].tab_color, None);
+    assert_eq!(c.wb.sheets[1].tab_color, None);
+    c.wb.protection = None;
+
+    let d0 = c.undo.depth().0;
+    assert_eq!(
+        c.commit_batch_tab_colors(&[(0, Some([68, 114, 196])), (1, Some([192, 0, 0]))], "标签颜色").unwrap(),
+        2
+    );
+    assert_eq!(c.undo.depth().0, d0 + 1);
+    assert_eq!(c.wb.sheets[0].tab_color, Some([68, 114, 196]));
+    assert_eq!(c.wb.sheets[1].tab_color, Some([192, 0, 0]));
+    assert!(c.apply_undo(false));
+    assert_eq!(c.wb.sheets[0].tab_color, None);
+    assert_eq!(c.wb.sheets[1].tab_color, None);
+    assert!(c.apply_undo(true));
+    assert_eq!(c.wb.sheets[0].tab_color, Some([68, 114, 196]));
+
+    let d1 = c.undo.depth().0;
+    c.execute_local_tx(
+        sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::DuplicateMany {
+            items: vec![(0, "一月_副本".into()), (1, "二月_副本".into())],
+        }),
+        Some("批量复制".into()),
+        (0, 0, 0),
+    )
+    .unwrap();
+    assert_eq!(c.wb.sheets.len(), 4);
+    assert_eq!(c.undo.depth().0, d1 + 1);
+    assert!(c.apply_undo(false));
+    assert_eq!(c.wb.sheets.len(), 2);
+    assert!(c.apply_undo(true));
+    assert_eq!(c.wb.sheets.len(), 4);
+
+    let d2 = c.undo.depth().0;
+    c.execute_local_tx(
+        sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::DeleteMany {
+            indices: vec![2, 3],
+        }),
+        Some("批量删除".into()),
+        (0, 0, 0),
+    )
+    .unwrap();
+    assert_eq!(c.wb.sheets.len(), 2);
+    assert_eq!(c.undo.depth().0, d2 + 1);
+    assert!(c.apply_undo(false));
+    assert_eq!(c.wb.sheets.len(), 4);
+    assert!(c.apply_undo(true));
+    assert_eq!(c.wb.sheets.len(), 2);
+
+    let mut replacement = sheetcore::Sheet::new("二月");
+    replacement.set(0, 0, literal(Value::text("新版目录")));
+    let d3 = c.undo.depth().0;
+    c.execute_local_tx(
+        sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::Replace {
+            index: 1,
+            sheet: Box::new(replacement),
+        }),
+        Some("更新工作表".into()),
+        (0, 0, 0),
+    )
+    .unwrap();
+    assert_eq!(c.undo.depth().0, d3 + 1);
+    assert_eq!(c.wb.sheets[1].value(0, 0), Value::text("新版目录"));
+    assert!(c.apply_undo(false));
+    assert!(c.wb.sheets[1].input_state(0, 0).is_empty());
+    assert!(c.apply_undo(true));
+    assert_eq!(c.wb.sheets[1].value(0, 0), Value::text("新版目录"));
+
+    // 4. `SheetTabIntent::Replace` guards: rejects replacing a sheet hosting a PivotTable
+    //    and rejects replacing the sole visible sheet with a hidden sheet (zero side effects).
+    let mut single_vis = app();
+    let mut hidden_repl = sheetcore::Sheet::new("Sheet1");
+    hidden_repl.set_visibility(sheetcore::model::SheetVisibility::Hidden);
+    let err_vis = single_vis.execute_local_tx(
+        sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::Replace {
+            index: 0,
+            sheet: Box::new(hidden_repl),
+        }),
+        Some("替换隐藏表".into()),
+        (0, 0, 0),
+    );
+    assert_eq!(err_vis.unwrap_err(), sheetcore::tx::TxError::CannotDeleteLastSheet);
+    assert!(!single_vis.wb.sheets[0].is_hidden());
+
+    let mut with_pivot = app();
+    with_pivot.wb.sheets.push(sheetcore::Sheet::new("透视页"));
+    let pv = sheetcore::pivot_engine::PivotTableModel::new(
+        "Pivot1".into(),
+        "Sheet1".into(),
+        None,
+        1,
+        (0, 0),
+        sheetcore::pivot_multi::PivotSpec2 {
+            source: (0, 0, 1, 1),
+            rows: Vec::new(),
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: Default::default(),
+        },
+    );
+    with_pivot.wb.pivots.push(pv);
+    let err_pv = with_pivot.execute_local_tx(
+        sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::Replace {
+            index: 1,
+            sheet: Box::new(sheetcore::Sheet::new("透视页")),
+        }),
+        Some("替换透视表页".into()),
+        (0, 0, 0),
+    );
+    assert_eq!(
+        err_pv.unwrap_err(),
+        sheetcore::tx::TxError::Conflict(sheetcore::structural::CellShiftConflict::Pivot)
+    );
+    assert_eq!(with_pivot.wb.sheets[1].name, "透视页");
+}

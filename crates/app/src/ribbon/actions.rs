@@ -2497,6 +2497,7 @@ impl SheetApp {
             "InsertCellImage" => self.choose_cell_image(),
             "LoadImageLinks" => self.enable_image_links(),
             "MergeTables" | "SplitTable" | "LookupFill" | "ReconcileTables" | "TextBatch" => self.open_data_tool(action),
+            "Payslip" | "RowColClean" | "TableReshape" => self.open_data_tool(action),
             "SheetDirectory" | "ManageWorksheets" => self.open_data_tool(action),
             "IdBirthday" | "IdSex" | "IdCheck" => self.open_data_tool(action),
             "RmbText" | "MaskPhone" | "MaskCard" => self.open_data_tool(action),

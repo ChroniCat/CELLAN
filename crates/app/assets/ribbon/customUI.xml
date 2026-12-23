@@ -916,45 +916,54 @@
           </box>
         </group>
         <group id="GroupWpsData" label="批处理工具">
-          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、核对、工作表批量管理、文本与数值批处理及单元格图片">
-            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
-            <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
-            <button id="LookupFill" label="查找录入…" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
-            <button id="ReconcileTables" label="两表核对…" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
-            <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
-            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
-            <menuSeparator id="WpsDataSepTrim"/>
-            <button id="TextBatch" label="批量处理文本…" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
-            <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
-            <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
-            <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
-            <menuSeparator id="WpsDataSepSelectionNumbers"/>
-            <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
-            <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
-            <button id="SelectionNumberFormat" label="设置小数位和千分位…" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
-            <menuSeparator id="WpsDataSepImage"/>
-            <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
-            <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
+          <menu id="WpsDataMenu" label="多表与重组" imageMso="Table" size="large" screentip="合并多表、按列拆分、查找录入、两表核对、二维/一维表互转与生成工资条">
+            <button id="MergeTables" label="合并多表…" imageMso="Consolidate" screentip="按表头名称、列位置、分类汇总或合并为多工作表，支持本簿、多文件与整文件夹合并" onAction="MergeTables"/>
+            <button id="SplitTable" label="按列拆分…" imageMso="SplitColumns" onAction="SplitTable"/>
+            <button id="LookupFill" label="查找录入…" imageMso="SheetRef" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
+            <button id="ReconcileTables" label="两表核对…" imageMso="Compare" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
+            <menuSeparator id="WpsDataSepRestructure"/>
+            <button id="TableReshape" label="二维/一维表互转…" imageMso="Table" screentip="将交叉矩阵二维表逆透视为明细一维表，或将一维流水表按行列聚合展开为二维交叉表" onAction="TableReshape"/>
+            <button id="Payslip" label="生成工资条…" imageMso="PrintArea" screentip="为每条记录重复表头、添加分隔行/裁剪线与分页符，支持生成新表或按人拆分导出独立文件" onAction="Payslip"/>
           </menu>
-          <menu id="WpsFinanceMenu" label="转换与脱敏" imageMso="Currency" size="large" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
-            <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
-            <menuSeparator id="WpsFinanceSepId"/>
-            <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
-            <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
-            <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
-            <menuSeparator id="WpsFinanceSepMask"/>
-            <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
-            <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
-          </menu>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <menu id="WpsSheetMenu" label="工作表管理" imageMso="Sheet" sizeString="96" screentip="批量管理工作表、生成超链接目录及嵌入/加载单元格图片">
+              <button id="ManageWorksheets" label="批量管理工作表…" imageMso="Sheet" screentip="批量重命名、复制、删除、隐藏/取消隐藏、设标签颜色、排序、按表拆分文件及生成目录" onAction="ManageWorksheets"/>
+              <button id="SheetDirectory" label="生成超链接目录" imageMso="Link" onAction="SheetDirectory"/>
+              <menuSeparator id="WpsSheetSepImage"/>
+              <button id="InsertCellImage" label="嵌入本地图片到单元格…" imageMso="Image" onAction="InsertCellImage"/>
+              <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" imageMso="Refresh" onAction="LoadImageLinks"/>
+            </menu>
+            <menu id="WpsCleanMenu" label="清洗与整理" imageMso="Eraser" sizeString="96" screentip="行列与空值处理、批量文本与空格整理、数值乘除及小数位格式">
+              <button id="RowColClean" label="行列与空值处理…" imageMso="Grid" screentip="批量向下/向上/左右/固定值填充空白格、按间隔或分组批量插空行、按条件或筛选隐藏批量删行" onAction="RowColClean"/>
+              <button id="TextBatch" label="批量处理文本…" imageMso="RichText" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
+              <button id="TrimSpaces" label="去除首尾空格" imageMso="Eraser" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
+              <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
+              <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
+              <menuSeparator id="WpsCleanSepNumbers"/>
+              <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
+              <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
+              <button id="SelectionNumberFormat" label="设置小数位和千分位…" imageMso="Comma" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
+            </menu>
+            <menu id="WpsFinanceMenu" label="转换与脱敏" imageMso="Currency" sizeString="96" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
+              <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
+              <menuSeparator id="WpsFinanceSepId"/>
+              <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
+              <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
+              <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
+              <menuSeparator id="WpsFinanceSepMask"/>
+              <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
+              <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
+            </menu>
+          </box>
         </group>
         <group id="GroupWhatIf" label="模拟分析">
           <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="98"/>
-            <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="98"/>
+            <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="90"/>
+            <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="90"/>
           </box>
           <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="98"/>
-            <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="98"/>
+            <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="90"/>
+            <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="90"/>
           </box>
         </group>
         <group id="GroupForecast" label="预测">

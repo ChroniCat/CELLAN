@@ -121,7 +121,7 @@ pub(super) const UI_TEXT_EN: &[(&str, &str)] = &[
     ("冻结", "Freeze"),
     ("跨表取数", "Cross-Sheet"),
     ("合并相同", "Merge Same"),
-    ("表与批处理", "Batch & Sheets"),
+    ("多表重组", "Tables & Reshape"),
     // Chart kinds / themes for dynamic ChartMeta
     ("柱形图", "Column"),
     ("条形图", "Bar"),

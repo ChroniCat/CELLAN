@@ -1075,10 +1075,59 @@ impl SheetTabPatch {
                 index: *index,
                 sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
             },
+            SheetTabIntent::Replace { index, sheet } => {
+                if wb.sheets.len() <= 1 || *index >= wb.sheets.len() {
+                    return None;
+                }
+                let target_id = wb.sheets[*index].identity;
+                if wb.pivots.iter().any(|p| p.target_sheet == *index)
+                    || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
+                {
+                    return None;
+                }
+                if sheet.is_hidden()
+                    && !wb
+                        .sheets
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| i != *index && !s.is_hidden())
+                {
+                    return None;
+                }
+                let old_name = wb.sheets[*index].name.clone();
+                let ops = vec![
+                    SheetTabOp::Delete {
+                        index: *index,
+                        name: old_name,
+                    },
+                    SheetTabOp::Insert {
+                        index: *index,
+                        sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
+                    },
+                ];
+                return Self::prepare_ops(wb, ops);
+            }
             SheetTabIntent::Delete { index } => SheetTabOp::Delete {
                 index: *index,
                 name: wb.sheets.get(*index)?.name.clone(),
             },
+            SheetTabIntent::DeleteMany { indices } => {
+                let mut desc = indices.clone();
+                desc.sort_unstable();
+                desc.dedup();
+                if desc.len() != indices.len() {
+                    return None;
+                }
+                desc.reverse();
+                let mut ops = Vec::with_capacity(desc.len());
+                for idx in desc {
+                    ops.push(SheetTabOp::Delete {
+                        index: idx,
+                        name: wb.sheets.get(idx)?.name.clone(),
+                    });
+                }
+                return Self::prepare_ops(wb, ops);
+            }
             SheetTabIntent::Move { from, to } => SheetTabOp::Move {
                 from: *from,
                 to: *to,
@@ -1094,6 +1143,19 @@ impl SheetTabPatch {
                 to: *to,
                 new_name: name.trim().to_owned(),
             },
+            SheetTabIntent::DuplicateMany { items } => {
+                let base = wb.sheets.len();
+                let mut ops = Vec::with_capacity(items.len());
+                for (i, (from, name)) in items.iter().enumerate() {
+                    ops.push(SheetTabOp::Duplicate {
+                        from: *from,
+                        from_name: wb.sheets.get(*from)?.name.clone(),
+                        to: base + i,
+                        new_name: name.trim().to_owned(),
+                    });
+                }
+                return Self::prepare_ops(wb, ops);
+            }
             SheetTabIntent::Visibility { index, visibility } => {
                 let sh = wb.sheets.get(*index)?;
                 let (after_hidden, after_very_hidden) = match visibility {
