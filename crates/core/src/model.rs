@@ -1052,6 +1052,21 @@ impl CellJournal {
         (bits[off / 64] & (1u64 << (off % 64))) != 0
     }
 
+    /// 覆盖全部标记的最小矩形，开销与页数成正比，不逐格展开。
+    pub(crate) fn bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        let pages = self.pages.iter().filter_map(|(&(p, col), bits)| {
+            let lo = (0..4).find(|&w| bits[w] != 0)?;
+            let hi = (0..4).rev().find(|&w| bits[w] != 0)?;
+            let base = p * crate::store::PAGE_ROWS;
+            let first = base + lo as u32 * 64 + bits[lo].trailing_zeros();
+            let last = base + hi as u32 * 64 + 63 - bits[hi].leading_zeros();
+            Some((first, col, last, col))
+        });
+        pages
+            .chain(self.rects.iter().copied())
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+    }
+
     pub fn insert(&mut self, key: CellRef) -> bool {
         if self.contains(&key) {
             return false;

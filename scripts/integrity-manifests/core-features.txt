@@ -225,3 +225,5 @@ core-lib audit_ops::tests::deleted_rows_record_what_was_lost_and_bands_align_in_
 core-lib audit_ops::tests::detail_quota_is_shared_per_person
 core-lib audit_ops::tests::history_continues_into_contiguous_archives_only
 core-lib audit_ops::tests::csv_field_neutralizes_formulas_but_keeps_numbers
+core-lib audit_ops::tests::steps_round_trip_and_only_travel_with_a_commit
+core-lib audit_ops::tests::condensing_steps_keeps_everyone_and_counts_what_was_dropped

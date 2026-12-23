@@ -30,6 +30,26 @@ pub(crate) struct PendingBulkOp {
     pub summary: String,
 }
 
+/// 尚未随提交签入的一步操作。`step.structural_before` 在保存时按 `seq` 计算。
+#[derive(Clone)]
+pub(crate) struct PendingStep {
+    pub seq: u64,
+    pub undo_id: Option<u64>,
+    pub sheet_id: u64,
+    /// 已被撤销抵消（含撤销动作本身）：照常记录，但不单独促成一次提交
+    pub cancelled: bool,
+    pub step: sheetcore::audit_ops::OpStep,
+}
+
+/// 撤销栈条目里没有、由专门入口补充的步骤信息（整行整列格式的范围、插删行列的说明）。
+#[derive(Clone)]
+pub(crate) struct StepHint {
+    undo_id: u64,
+    area: Option<(u32, u32, u32, u32)>,
+    cells: u64,
+    detail: String,
+}
+
 #[inline]
 fn normalize_dirty_author<'a>(au: &'a AuditAuthor, committer: &'a AuditAuthor) -> &'a AuditAuthor {
     if au.pubkey_hex.is_empty() && au.display_name == committer.display_name {
@@ -1298,6 +1318,11 @@ pub(crate) struct DocAuditState {
     pub saved_structural_ops: Vec<PendingStructuralOp>,
     /// 上次保存以来从待提交列表撤出的插删行列（保存回执据此识别飞行期间的撤销）
     pub(crate) popped_structural_ops: Vec<PendingStructuralOp>,
+    /// 本轮每步操作，按发生先后排列
+    pub(crate) pending_steps: Vec<PendingStep>,
+    pub(crate) step_hint: Option<Box<StepHint>>,
+    /// 撤销栈中已登记到的位置
+    pub(crate) step_cursor: u64,
     /// 本机归档的已折叠明细（后台载入）
     pub(crate) local_archives: LocalArchives,
     /// 协作访客提交单元格后的延迟 ECDSA 联署时间戳（首次与最近一次变脏时刻），
@@ -1480,6 +1505,69 @@ impl DocAuditState {
             kind: kind.into(),
             summary: summary.into(),
         });
+    }
+
+    /// 登记一步操作。`undo_id` 相同的上一步视为被它抵消（撤销或再次重做）。
+    pub(crate) fn push_step(
+        &mut self,
+        undo_id: Option<u64>,
+        sheet_id: u64,
+        mut step: sheetcore::audit_ops::OpStep,
+        replay: bool,
+    ) {
+        /// 长时间不保存时的内存上限；超出后把较早的一半压缩成摘要。
+        const MAX_PENDING: usize = 4_096;
+        step.action = step.action.chars().take(40).collect();
+        let mut cancelled = false;
+        if replay && let Some(prev) = self
+            .pending_steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.undo_id == undo_id && !s.cancelled)
+        {
+            prev.cancelled = true;
+            cancelled = true;
+        }
+        if self.pending_steps.len() >= MAX_PENDING {
+            let old: Vec<PendingStep> = self.pending_steps.drain(..MAX_PENDING / 2).collect();
+            let seq = old.last().map_or(0, |s| s.seq);
+            let steps = old
+                .into_iter()
+                .map(|s| self.with_structural_before(&s))
+                .collect();
+            // 压缩后不再区分先后坐标系，范围转为文字保留。
+            let condensed = sheetcore::audit_ops::condense_steps(steps, MAX_PENDING / 16);
+            self.pending_steps.splice(
+                0..0,
+                condensed.into_iter().map(|mut step| {
+                    step.detail = step.summary();
+                    step.area = None;
+                    step.merged = 1;
+                    PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, step }
+                }),
+            );
+        }
+        let seq = self.alloc_seq();
+        self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, step });
+    }
+
+    fn with_structural_before(&self, s: &PendingStep) -> sheetcore::audit_ops::OpStep {
+        let before = self.pending_structural_ops.partition_point(|o| o.seq < s.seq);
+        sheetcore::audit_ops::OpStep { structural_before: before as u32, ..s.step.clone() }
+    }
+
+    fn fill_step(step: &mut sheetcore::audit_ops::OpStep, hint: &StepHint) {
+        step.area = hint.area;
+        step.cells = hint.cells;
+        step.detail.clone_from(&hint.detail);
+    }
+
+    /// 补充某一步的范围或说明；该步可能已登记，也可能稍后才从撤销栈取到。
+    fn note_step_hint(&mut self, hint: StepHint) {
+        match self.pending_steps.iter_mut().rev().take(4).find(|s| s.undo_id == Some(hint.undo_id)) {
+            Some(s) => Self::fill_step(&mut s.step, &hint),
+            None => self.step_hint = Some(Box::new(hint)),
+        }
     }
 
     pub(crate) fn record_peer_attestation(&mut self, site: u32, attest: PeerAttestationInput) {
@@ -2035,6 +2123,7 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_audit_async_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        self.audit_sync_undo_steps();
         if let Some(rx) = &self.tasks.audit_verify_rx {
             match rx.try_recv() {
                 Ok((uid, doc_gen, ver)) => {
@@ -2547,6 +2636,7 @@ impl SheetApp {
             }
             audit_state.dirty_merge_authors.clear();
             audit_state.dirty_bulk_ops.clear();
+            audit_state.pending_steps.clear();
             audit_state.redo_bulk_ops.clear();
             audit_state.settle_structural_ops(u64::MAX);
             audit_state.guest_attest_first_dirty = None;
@@ -2580,6 +2670,7 @@ impl SheetApp {
             audit_state
                 .dirty_bulk_ops
                 .retain(|e| e.seq > synced_event_seq);
+            audit_state.pending_steps.retain(|s| s.seq > synced_event_seq);
             audit_state.settle_structural_ops(synced_event_seq);
             if !wb.dirty {
                 audit_state.verification = ver;
@@ -2795,6 +2886,7 @@ impl SheetApp {
         }
         self.doc.audit.audit_state.dirty_merge_authors.clear();
         self.doc.audit.audit_state.dirty_bulk_ops.clear();
+        self.doc.audit.audit_state.pending_steps.clear();
         self.doc.audit.audit_state.redo_bulk_ops.clear();
         self.doc.audit.audit_state.pending_structural_ops.clear();
         self.doc.audit.audit_state.redo_structural_ops.clear();
@@ -2878,6 +2970,7 @@ impl SheetApp {
                 }
                 self.doc.audit.audit_state.dirty_merge_authors.clear();
                 self.doc.audit.audit_state.dirty_bulk_ops.clear();
+                self.doc.audit.audit_state.pending_steps.clear();
                 self.doc.audit.audit_state.redo_bulk_ops.clear();
                 self.doc.audit.audit_state.pending_structural_ops.clear();
                 self.doc.audit.audit_state.redo_structural_ops.clear();
@@ -3016,6 +3109,14 @@ impl SheetApp {
                 sheetcore::model::cell_name(r2, c2)
             )
         };
+        if let Some(undo_id) = undo_id {
+            self.doc.audit.audit_state.note_step_hint(StepHint {
+                undo_id,
+                area: Some((r1, c1, r2, c2)),
+                cells: total_cells,
+                detail: String::new(),
+            });
+        }
         self.doc.audit.audit_state.push_bulk_op(
             undo_id,
             sheet_name,
@@ -3108,6 +3209,35 @@ impl SheetApp {
         op: &sheetcore::structural::Structural,
         undo_id: Option<u64>,
     ) {
+        self.audit_track_structural(site, sheet_idx, op, undo_id);
+        if site.is_some() || !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return; // 他人的插删行列由协作回调登记步骤
+        }
+        let detail = op.label();
+        match undo_id {
+            Some(undo_id) => self.doc.audit.audit_state.note_step_hint(StepHint {
+                undo_id,
+                area: None,
+                cells: 0,
+                detail,
+            }),
+            // 表太大、无法撤销的插删不进撤销栈，直接登记。
+            None => {
+                let author = self.local_audit_author_lightweight();
+                let (kind, _) = detail.split_once(' ').unwrap_or((&detail, ""));
+                let kind = format!("{kind}行列");
+                self.push_audit_step(author, sheet_idx, kind, None, 0, detail);
+            }
+        }
+    }
+
+    fn audit_track_structural(
+        &mut self,
+        site: Option<u32>,
+        sheet_idx: usize,
+        op: &sheetcore::structural::Structural,
+        undo_id: Option<u64>,
+    ) {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return;
         }
@@ -3165,6 +3295,153 @@ impl SheetApp {
         });
     }
 
+    fn push_audit_step(
+        &mut self,
+        author: Option<AuditAuthor>,
+        sheet_idx: usize,
+        action: String,
+        area: Option<(u32, u32, u32, u32)>,
+        cells: u64,
+        detail: String,
+    ) {
+        let (Some(author), Some(sh)) = (author, self.wb.sheets.get(sheet_idx)) else { return };
+        let step = sheetcore::audit_ops::OpStep {
+            ts_ms: sheetcore::revision::now_ms(),
+            author,
+            sheet_name: sh.name.clone(),
+            action,
+            area,
+            cells,
+            detail,
+            structural_before: 0,
+            merged: 1,
+        };
+        let sheet_id = sh.identity;
+        self.doc.audit.audit_state.push_step(None, sheet_id, step, false);
+    }
+
+    /// 从撤销栈取走新增动作登记为操作步骤。所有可撤销的编辑都会进撤销栈，
+    /// 因此排序、合并、图表、改表名等无需各自登记。没有新动作时只比较一次计数器。
+    pub(crate) fn audit_sync_undo_steps(&mut self) {
+        let next = self.undo.checkpoint();
+        let cursor = std::mem::replace(&mut self.doc.audit.audit_state.step_cursor, next);
+        if cursor == next || !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        for info in self.undo.steps_since(cursor) {
+            self.push_undo_step(info, None);
+        }
+    }
+
+    fn push_undo_step(&mut self, info: sheetcore::undo::StepInfo, replay: Option<bool>) {
+        let Some(author) = self.local_audit_author_lightweight() else { return };
+        let Some(sh) = self.wb.sheets.get(info.sheet).or_else(|| self.wb.sheets.last()) else { return };
+        let detail = match info.single.as_ref() {
+            Some((b, a)) if b.value != a.value || b.formula != a.formula => {
+                let (from, to) = if replay == Some(false) { (a, b) } else { (b, a) };
+                format!(
+                    "{} → {}",
+                    AuditSnap::from_cell(Some(from)).summary(),
+                    AuditSnap::from_cell(Some(to)).summary()
+                )
+            }
+            _ => String::new(),
+        };
+        let mut step = sheetcore::audit_ops::OpStep {
+            ts_ms: sheetcore::revision::now_ms(),
+            author,
+            sheet_name: sh.name.clone(),
+            action: match replay {
+                None => info.label,
+                Some(false) => format!("撤销{}", info.label),
+                Some(true) => format!("重做{}", info.label),
+            },
+            area: info.area,
+            cells: info.cells,
+            detail,
+            structural_before: 0,
+            merged: 1,
+        };
+        let sheet_id = sh.identity;
+        let state = &mut self.doc.audit.audit_state;
+        if replay.is_none() && let Some(hint) = state.step_hint.take_if(|h| h.undo_id == info.id) {
+            DocAuditState::fill_step(&mut step, &hint);
+        }
+        state.push_step(Some(info.id), sheet_id, step, replay.is_some());
+    }
+
+    /// 协作成员的单元格改动登记为操作步骤；同一人连续到达的分批改动并为一步。
+    pub(crate) fn audit_note_remote_steps(
+        &mut self,
+        ops: &[sheetcore::sync::Op],
+        befores: &[Option<sheetcore::model::Cell>],
+    ) {
+        const ACTION: &str = "编辑";
+        const SAME_STEP_MS: u64 = 1_500;
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        let mut start = 0;
+        for group in ops.chunk_by(|a, b| a.site == b.site && a.sheet == b.sheet) {
+            let first = &group[0];
+            let before = befores.get(start).and_then(Option::as_ref);
+            start += group.len();
+            let Some(sh) = self.wb.sheets.get(first.sheet) else { continue };
+            let area = group.iter().fold((first.row, first.col, first.row, first.col), |a, o| {
+                (a.0.min(o.row), a.1.min(o.col), a.2.max(o.row), a.3.max(o.col))
+            });
+            let detail = if group.len() == 1 {
+                let after = AuditSnap::from_cell_view(sh.get_view(first.row, first.col));
+                let before = AuditSnap::from_cell(before);
+                if before == after {
+                    continue;
+                }
+                format!("{} → {}", before.summary(), after.summary())
+            } else {
+                String::new()
+            };
+            let (sheet_id, author) = (sh.identity, self.audit_author_for_site(first.site));
+            let now = sheetcore::revision::now_ms();
+            let state = &mut self.doc.audit.audit_state;
+            let last_structural = state.pending_structural_ops.last().map_or(0, |o| o.seq);
+            let step = sheetcore::audit_ops::OpStep {
+                ts_ms: now,
+                author,
+                sheet_name: sh.name.clone(),
+                action: ACTION.into(),
+                area: Some(area),
+                cells: group.len() as u64,
+                detail,
+                structural_before: 0,
+                merged: 1,
+            };
+            if let Some(last) = state.pending_steps.last_mut()
+                && last.undo_id.is_none()
+                && last.sheet_id == sheet_id
+                && last.seq > last_structural
+                && last.step.action == ACTION
+                && last.step.author == step.author
+                && now.saturating_sub(last.step.ts_ms) < SAME_STEP_MS
+            {
+                last.step.absorb(&step);
+                last.step.merged = 1;
+                continue;
+            }
+            state.push_step(None, sheet_id, step, false);
+        }
+    }
+
+    /// 协作成员的非单元格操作（插删行列、移动、图表等）登记为操作步骤。
+    pub(crate) fn audit_note_remote_step(&mut self, site: u32, label: &str, sheet_idx: usize, note: &str) {
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        let action = label.trim_start_matches("远端").to_string();
+        let detail = if note == action { String::new() } else { note.to_string() };
+        let author = self.audit_author_for_site(site);
+        self.push_audit_step(Some(author), sheet_idx, action, None, 0, detail);
+    }
+
     /// 一次删除多段不连续的行。坐标为删除前的闭区间，按由下到上逐段登记即互不影响。
     pub(crate) fn audit_note_deleted_row_bands(
         &mut self,
@@ -3180,9 +3457,18 @@ impl SheetApp {
         }
         let mut bands = bands.to_vec();
         bands.sort_unstable_by(|a, b| b.cmp(a));
+        if let Some(undo_id) = undo_id {
+            let rows: u64 = bands.iter().map(|(lo, hi)| u64::from(hi - lo + 1)).sum();
+            self.doc.audit.audit_state.note_step_hint(StepHint {
+                undo_id,
+                area: None,
+                cells: 0,
+                detail: format!("删除 {rows} 行（{} 段）", bands.len()),
+            });
+        }
         for (lo, hi) in bands {
             let op = sheetcore::structural::Structural::DeleteRows { at: lo, n: hi - lo + 1 };
-            self.audit_note_structural(site, sheet_idx, &op, undo_id);
+            self.audit_track_structural(site, sheet_idx, &op, undo_id);
         }
     }
 
@@ -3204,7 +3490,7 @@ impl SheetApp {
             };
             let op = if redo { o.op } else { sheetcore::audit_ops::inverse_structural(&o.op) };
             // 不带 undo_id 登记，避免清空重做栈；随后补上标识供下一次撤销或重做配对。
-            self.audit_note_structural(None, si, &op, None);
+            self.audit_track_structural(None, si, &op, None);
             if let Some(last) = self.doc.audit.audit_state.pending_structural_ops.last_mut() {
                 last.undo_id = Some(id);
                 last.reverses_saved = !redo;
@@ -3217,6 +3503,7 @@ impl SheetApp {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return;
         }
+        self.note_replayed_step(undone_id, false);
         let mut matched = false;
         while let Some(entry) = self.doc.audit.audit_state.pop_structural_op(undone_id, false) {
             matched = true;
@@ -3249,6 +3536,7 @@ impl SheetApp {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return;
         }
+        self.note_replayed_step(redone_id, true);
         let mut matched = false;
         while let Some(entry) = self.doc.audit.audit_state.pop_structural_op(redone_id, true) {
             matched = true;
@@ -3279,6 +3567,32 @@ impl SheetApp {
                 entry.seq = self.doc.audit.audit_state.alloc_seq();
                 self.doc.audit.audit_state.dirty_bulk_ops.push(entry);
             }
+        }
+    }
+
+    fn note_replayed_step(&mut self, id: u64, redo: bool) {
+        self.audit_sync_undo_steps();
+        if let Some(mut info) = self.undo.step_info(id) {
+            // 范围和说明以原步骤登记的为准（可能含补充信息）。
+            let known = self
+                .doc
+                .audit
+                .audit_state
+                .pending_steps
+                .iter()
+                .rev()
+                .find(|s| s.undo_id == Some(id))
+                .map(|s| (s.step.area, s.step.cells, s.step.detail.clone()));
+            if info.single.is_none() && let Some((area, cells, detail)) = known {
+                info.area = area;
+                info.cells = cells;
+                self.push_undo_step(info, Some(redo));
+                if let Some(s) = self.doc.audit.audit_state.pending_steps.last_mut() {
+                    s.step.detail = detail;
+                }
+                return;
+            }
+            self.push_undo_step(info, Some(redo));
         }
     }
 
@@ -3394,6 +3708,18 @@ impl SheetApp {
             .iter()
             .map(|(&k, (_, au))| (k, normalize_author(au)))
             .collect();
+        let steps: Vec<sheetcore::audit_ops::OpStep> = audit_state
+            .pending_steps
+            .iter()
+            .map(|s| {
+                let mut step = audit_state.with_structural_before(s);
+                step.author = normalize_author(&step.author);
+                if let Some(sh) = wb.sheets.iter().find(|sh| sh.identity == s.sheet_id) {
+                    step.sheet_name.clone_from(&sh.name);
+                }
+                step
+            })
+            .collect();
         let has_other_authors = cell_attributions.has_other_authors(&committer)
             || bulk_ops
                 .iter()
@@ -3419,6 +3745,7 @@ impl SheetApp {
             && bulk_ops.is_empty()
             && structural_ops.is_empty()
             && merge_attributions.is_empty()
+            && steps.is_empty()
         {
             "启用审计记录".to_string()
         } else {
@@ -3466,6 +3793,9 @@ impl SheetApp {
             merge_attributions,
             bulk_ops,
             structural_ops,
+            steps,
+            force_steps: audit_state.pending_steps.iter().any(|s| !s.cancelled),
+            committed_step_seq: audit_state.pending_steps.last().map_or(0, |s| s.seq),
             co_signers,
             external_gap_hash: audit_state.pending_external_gap.clone(),
             committed_bulk_seq,
@@ -3515,6 +3845,7 @@ impl SheetApp {
                 auto_enable_disabled: true,
                 rev_count_at_last_save: audit_state.rev_count_at_last_save,
                 rev_dropped: audit_state.rev_dropped,
+                step_cursor: audit_state.step_cursor,
                 ..DocAuditState::default()
             };
             if is_xls && had_audit {
@@ -3545,6 +3876,7 @@ impl SheetApp {
                 .dirty_bulk_ops
                 .retain(|b| b.seq > rcpt.committed_bulk_seq);
             audit_state.redo_bulk_ops.clear();
+            audit_state.pending_steps.retain(|s| s.seq > rcpt.committed_step_seq);
             audit_state.settle_structural_ops(rcpt.committed_structural_seq);
             audit_state.dirty_merge_authors.retain(|k, (seq, _)| {
                 rcpt.committed_merge_seqs
@@ -3565,6 +3897,7 @@ impl SheetApp {
             // arrived: no new audit commit was appended during this save, so keeping the existing
             // signed baseline intact avoids both UI-thread cloning and silent baseline drift.
             audit_state.dirty_bulk_ops.clear();
+            audit_state.pending_steps.clear();
             audit_state.redo_bulk_ops.clear();
             clear_pending_structural_ops(&mut audit_state.pending_structural_ops);
             clear_pending_structural_ops(&mut audit_state.redo_structural_ops);
@@ -4147,7 +4480,8 @@ impl SheetApp {
         }
 
         // 2b. 批量/结构/样式/合并/恢复缺口摘要
-        for bo in &commit.bulk_ops {
+        // 操作步骤与净变更描述的是同一批改动，由「操作记录」视图展示。
+        for bo in commit.bulk_ops.iter().filter(|b| !sheetcore::audit_ops::is_step(&b.range_digest)) {
             let sh = log.sheet_of(bo.sheet_idx).to_string();
             let bo_author = author_of(bo.author_idx).or(committer).cloned();
             let user_name = bo_author
@@ -4181,12 +4515,16 @@ impl SheetApp {
         }
 
         // 2c. 工作簿级变更（例如公式名称/表属性改动或带缺口提交，无逐格与批量摘要时保底展示）
-        if commit.cells.is_empty() && commit.bulk_ops.is_empty() {
+        if commit.cells.is_empty()
+            && commit.bulk_ops.iter().all(|b| sheetcore::audit_ops::is_step(&b.range_digest))
+        {
             let action = format!("#{} {}", commit.seq, commit.action);
             let detail = if commit.external_gap_hash.is_some() {
                 "检测到绕过审计的外部修改/恢复状态缺口".to_string()
             } else if commit.total_cell_changes > 0 {
                 format!("{} 格改动（明细已折叠）", commit.total_cell_changes)
+            } else if !commit.bulk_ops.is_empty() {
+                "没有单元格净变化，每步经过见「操作记录」".to_string()
             } else {
                 "工作簿结构/名称或元数据变更".to_string()
             };
@@ -8073,6 +8411,7 @@ mod tests {
         let disposed_before = DISPOSED_DIRTY_CELL_AUTHORS.load(Ordering::Relaxed);
         let next_base = into_audit_baseline_arc(Workbook::new_blank());
         tasks.last_audit_saved_receipt = Some(crate::document_tasks::AuditSaveReceipt {
+            committed_step_seq: 0,
             baseline: Arc::clone(&next_base),
             committed_bulk_seq: 0,
             committed_structural_seq: 0,

@@ -248,3 +248,93 @@ fn jumping_from_an_old_record_follows_later_row_changes() {
     app.apply_local_structural(0, Structural::DeleteRows { at: 13, n: 1 });
     assert_eq!(app.resolve_audit_jump(&row(&app)), None, "数据已删除时不得跳到别的行");
 }
+
+/// 最新提交里的操作步骤：(动作, 说明)。
+fn steps(app: &SheetApp) -> Vec<(String, String)> {
+    head(app)
+        .bulk_ops
+        .iter()
+        .filter(|b| sheetcore::audit_ops::is_step(&b.range_digest))
+        .map(|b| (b.kind.clone(), b.summary.clone()))
+        .collect()
+}
+
+#[test]
+fn every_step_is_signed_with_its_own_time_range_and_values() {
+    let env = crate::test_env::TestEnv::new("audit-steps");
+    let mut app = audited(&env, "steps.xlsx", 5);
+    let before_edit = sheetcore::revision::now_ms();
+    type_in(&mut app, 0, 0, "250");
+    type_in(&mut app, 0, 0, "300");
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    app.clear_selection();
+    app.apply_local_structural(0, Structural::InsertRows { at: 0, n: 1 });
+    assert!(app.apply_undo(false));
+    save(&mut app);
+    let got = steps(&app);
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(got[0].1, "A1：1 → 250");
+    assert_eq!(got[1].1, "A1：250 → 300", "同一格多次修改须逐步保留");
+    assert_eq!(got[2].1, "A1:A5：共 5 格");
+    assert_eq!(got[3].1, "插入 1 行（第 1 行）");
+    assert!(got[4].0.starts_with("撤销"), "{got:?}");
+    let metas: Vec<_> = head(&app)
+        .bulk_ops
+        .iter()
+        .filter_map(|b| sheetcore::audit_ops::parse_step(&b.range_digest))
+        .collect();
+    assert!(metas[0].ts_ms >= before_edit && metas.is_sorted_by_key(|m| m.ts_ms));
+    assert_eq!(metas[2].area, Some((0, 0, 4, 0)));
+    assert!(app.doc.audit.audit_state.pending_steps.is_empty());
+    let v = app.doc.audit.audit_state.verification.as_ref().unwrap();
+    assert_eq!(v.severity, sheetcore::audit::AuditSeverity::Verified, "{:?}", v.issues);
+}
+
+#[test]
+fn retyped_back_values_are_recorded_but_plain_undo_is_not_a_commit() {
+    let env = crate::test_env::TestEnv::new("audit-steps-net-zero");
+    let mut app = audited(&env, "zero.xlsx", 3);
+    let seq = head(&app).seq;
+    type_in(&mut app, 0, 0, "99");
+    assert!(app.apply_undo(false));
+    app.wb.dirty = true;
+    save(&mut app);
+    assert_eq!(head(&app).seq, seq, "改完即撤销不单独产生提交");
+    assert_eq!(app.doc.audit.audit_state.pending_steps.len(), 2, "步骤留待下次一并签入");
+
+    type_in(&mut app, 0, 0, "99");
+    type_in(&mut app, 0, 0, "1");
+    save(&mut app);
+    assert_eq!(head(&app).seq, seq + 1);
+    assert_eq!(head(&app).total_cell_changes, 0);
+    assert_eq!(steps(&app).len(), 4, "改完又改回也要留下记录：{:?}", steps(&app));
+}
+
+#[test]
+fn a_long_unsaved_session_stays_bounded_in_memory_and_in_the_file() {
+    let env = crate::test_env::TestEnv::new("audit-steps-bound");
+    let mut app = audited(&env, "bound.xlsx", 1);
+    let step = |i: u32| sheetcore::audit_ops::OpStep {
+        ts_ms: u64::from(i),
+        author: Default::default(),
+        sheet_name: "Sheet1".into(),
+        action: if i % 2 == 0 { "编辑" } else { "清除" }.into(),
+        area: Some((i, 0, i, 0)),
+        cells: 1,
+        detail: String::new(),
+        structural_before: 0,
+        merged: 1,
+    };
+    let id = app.wb.sheets[0].identity;
+    for i in 0..10_000 {
+        app.doc.audit.audit_state.push_step(None, id, step(i), false);
+        assert!(app.doc.audit.audit_state.pending_steps.len() <= 4_096);
+    }
+    type_in(&mut app, 0, 0, "7");
+    save(&mut app);
+    let got = steps(&app);
+    assert!(got.len() <= sheetcore::audit_ops::MAX_COMMIT_STEPS, "{}", got.len());
+    assert!(got.iter().any(|(a, s)| a == "其余操作" && s.contains("未逐条列出")));
+    assert_eq!(got.last().unwrap().1, "A1：1 → 7");
+}

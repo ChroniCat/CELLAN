@@ -449,6 +449,198 @@ impl KeptCellSelector {
 }
 
 // ---------------------------------------------------------------------------
+// 操作步骤：一次提交内按时间先后记录每步操作
+// ---------------------------------------------------------------------------
+//
+// 每步写成一条普通的 `AuditBulkOp`，不改变文件格式：`kind` 是动作名，`summary` 是可读说明，
+// `range_digest` 以 `op1;` 开头存放时间、范围等。旧版本照常验签并显示说明文字。
+
+const STEP_PREFIX: &str = "op1;";
+/// 单次提交最多逐条写入的操作步骤数。
+pub const MAX_COMMIT_STEPS: usize = 200;
+const STEP_DETAIL_CHARS: usize = 80;
+
+/// 尚未落盘的一步操作。
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpStep {
+    pub ts_ms: u64,
+    pub author: AuditAuthor,
+    pub sheet_name: String,
+    pub action: String,
+    /// 操作当时的坐标
+    pub area: Option<(u32, u32, u32, u32)>,
+    pub cells: u64,
+    /// 单格的前后内容，或不针对单元格的说明
+    pub detail: String,
+    /// 本次提交内，此步之前已发生的插删行列数（用于把 `area` 换算到提交后的坐标）
+    pub structural_before: u32,
+    /// 由多少步合并而来
+    pub merged: u32,
+}
+
+/// 从已签名记录还原的步骤信息。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepMeta {
+    pub ts_ms: u64,
+    pub area: Option<(u32, u32, u32, u32)>,
+    pub cells: u64,
+    pub structural_before: u32,
+    pub merged: u32,
+}
+
+impl OpStep {
+    pub fn summary(&self) -> String {
+        let detail = clip(&self.detail, STEP_DETAIL_CHARS);
+        let mut s = match self.area {
+            Some(a) if detail.is_empty() => format!("{}：共 {} 格", rect_label(a), self.cells),
+            Some(a) => format!("{}：{detail}", rect_label(a)),
+            None => detail,
+        };
+        if self.merged > 1 {
+            s.push_str(&format!("（合并 {} 步）", self.merged));
+        }
+        s
+    }
+
+    pub(crate) fn meta_string(&self) -> String {
+        let mut s = format!("{STEP_PREFIX}t={};n={}", self.ts_ms, self.cells);
+        if let Some((r1, c1, r2, c2)) = self.area {
+            s.push_str(&format!(";r={r1},{c1},{r2},{c2}"));
+        }
+        if self.structural_before > 0 {
+            s.push_str(&format!(";q={}", self.structural_before));
+        }
+        if self.merged > 1 {
+            s.push_str(&format!(";m={}", self.merged));
+        }
+        s
+    }
+
+    /// 同一人在同一张表、同一坐标系内连续做的同名单元格操作可以合并。
+    fn merges_with(&self, next: &OpStep) -> bool {
+        self.author == next.author
+            && self.sheet_name == next.sheet_name
+            && self.action == next.action
+            && self.structural_before == next.structural_before
+            && self.area.is_some()
+            && next.area.is_some()
+    }
+
+    pub fn absorb(&mut self, next: &OpStep) {
+        if let (Some(a), Some(b)) = (self.area, next.area) {
+            self.area = Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+        }
+        self.cells += next.cells;
+        self.merged += next.merged;
+        self.detail.clear();
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let one_line = s.replace(['\r', '\n'], " ");
+    match one_line.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &one_line[..i]),
+        None => one_line,
+    }
+}
+
+/// 是否为操作步骤；为真时该条目与净变更明细描述的是同一批改动，不应重复计数。
+pub fn is_step(range_digest: &str) -> bool {
+    range_digest.starts_with(STEP_PREFIX)
+}
+
+/// 解析步骤信息；未知字段忽略，便于以后扩展。
+pub fn parse_step(range_digest: &str) -> Option<StepMeta> {
+    let mut m = StepMeta { merged: 1, ..StepMeta::default() };
+    for part in range_digest.strip_prefix(STEP_PREFIX)?.split(';') {
+        let Some((k, v)) = part.split_once('=') else { continue };
+        match k {
+            "t" => m.ts_ms = v.parse().ok()?,
+            "n" => m.cells = v.parse().ok()?,
+            "q" => m.structural_before = v.parse().ok()?,
+            "m" => m.merged = v.parse().ok()?,
+            "r" => {
+                let n: Vec<u32> = v.split(',').map(str::parse).collect::<Result<_, _>>().ok()?;
+                let &[r1, c1, r2, c2] = n.as_slice() else { return None };
+                (r1 <= r2 && c1 <= c2).then_some(())?;
+                m.area = Some((r1, c1, r2, c2));
+            }
+            _ => {}
+        }
+    }
+    Some(m)
+}
+
+/// 把步骤数压到 `max` 以内：先合并相邻的同类操作，仍超出时按人均分名额，
+/// 每人保留最近的若干步，更早的并成一条「其余操作」并写明步数。
+pub fn condense_steps(steps: Vec<OpStep>, max: usize) -> Vec<OpStep> {
+    if steps.len() <= max {
+        return steps;
+    }
+    let mut merged: Vec<OpStep> = Vec::new();
+    for s in steps {
+        match merged.last_mut() {
+            Some(last) if last.merges_with(&s) => last.absorb(&s),
+            _ => merged.push(s),
+        }
+    }
+    if merged.len() <= max {
+        return merged;
+    }
+    let mut authors: Vec<(AuditAuthor, usize)> = Vec::new();
+    let owner: Vec<usize> = merged
+        .iter()
+        .map(|s| {
+            let i = authors.iter().position(|(a, _)| *a == s.author).unwrap_or_else(|| {
+                authors.push((s.author.clone(), 0));
+                authors.len() - 1
+            });
+            authors[i].1 += 1;
+            i
+        })
+        .collect();
+    // 每人预留一条汇总，其余名额注水分配：步数少的人全部保留。
+    let mut left = max.saturating_sub(authors.len());
+    let mut order: Vec<usize> = (0..authors.len()).collect();
+    order.sort_by_key(|&i| authors[i].1);
+    let mut quota = vec![0usize; authors.len()];
+    for (done, &i) in order.iter().enumerate() {
+        quota[i] = authors[i].1.min(left / (authors.len() - done));
+        left -= quota[i];
+    }
+    let mut drop_left: Vec<usize> =
+        authors.iter().zip(&quota).map(|((_, n), q)| n - q).collect();
+    let mut rest: Vec<Option<usize>> = vec![None; authors.len()];
+    let mut out: Vec<OpStep> = Vec::with_capacity(max);
+    for (s, &i) in merged.iter().zip(&owner) {
+        if drop_left[i] == 0 {
+            out.push(s.clone());
+            continue;
+        }
+        drop_left[i] -= 1;
+        let at = *rest[i].get_or_insert_with(|| {
+            out.push(OpStep {
+                action: "其余操作".into(),
+                area: None,
+                cells: 0,
+                detail: String::new(),
+                merged: 0,
+                ..s.clone()
+            });
+            out.len() - 1
+        });
+        out[at].cells += s.cells;
+        out[at].merged += s.merged;
+    }
+    for at in rest.into_iter().flatten() {
+        let o = &mut out[at];
+        o.detail = format!("另有 {} 步较早的操作未逐条列出，涉及 {} 格", o.merged, o.cells);
+        o.merged = 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // 冷归档包的紧凑编码（本机归档目录使用；对外导出仍为 `.cellan-audit` JSON）
 // ---------------------------------------------------------------------------
 
@@ -732,5 +924,80 @@ mod tests {
         assert_eq!(csv_field("-a"), "'-a");
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
         assert_eq!(csv_field("普通"), "普通");
+    }
+
+    fn step(who: &str, action: &str, r: u32, ts: u64) -> OpStep {
+        OpStep {
+            ts_ms: ts,
+            author: AuditAuthor { display_name: who.into(), ..Default::default() },
+            sheet_name: "Sheet1".into(),
+            action: action.into(),
+            area: Some((r, 0, r, 0)),
+            cells: 1,
+            detail: "1 → 2".into(),
+            structural_before: 0,
+            merged: 1,
+        }
+    }
+
+    #[test]
+    fn steps_round_trip_and_only_travel_with_a_commit() {
+        let mut s = step("甲", "粘贴", 4, 77);
+        s.area = Some((4, 1, 9, 3));
+        s.cells = 18;
+        s.detail = String::new();
+        s.structural_before = 2;
+        assert_eq!(s.summary(), "B5:D10：共 18 格");
+        let m = parse_step(&s.meta_string()).unwrap();
+        assert_eq!((m.ts_ms, m.area, m.cells, m.structural_before, m.merged), (77, s.area, 18, 2, 1));
+        assert!(parse_step("op1;t=1;n=2;r=5,0,4,0").is_none());
+        assert!(!is_step("") && !is_step("deadbeef"));
+        assert_eq!(parse_step("op1;t=1;n=2;z=未来字段").unwrap().cells, 2);
+
+        let mut base = Workbook::new_blank();
+        num(&mut base, 0, 0, 1.0);
+        let mut rig = Rig::new(&base);
+        rig.log.staged_steps = vec![s.clone()];
+        let hash = crate::audit::workbook_state_hash(&base);
+        let none = rig.log.append_commit_from_diff_with_state_hash(
+            &base, &base, hash, rig.me.clone(), &rig.kp, "保存修改",
+            &HashMap::new(), &HashMap::new(), &[], &[], &[], None, 9, false,
+        );
+        assert!(none.unwrap().is_none(), "步骤本身不得凭空产生提交");
+
+        let mut cur = base.clone();
+        num(&mut cur, 0, 0, 2.0);
+        rig.log.staged_steps = vec![s.clone()];
+        let c = rig.save(&base, &cur, &HashMap::new(), &[]);
+        assert!(rig.log.staged_steps.is_empty());
+        let signed: Vec<_> = c.bulk_ops.iter().filter(|b| is_step(&b.range_digest)).collect();
+        assert_eq!(signed.len(), 1);
+        assert_eq!((signed[0].kind.as_str(), signed[0].summary.as_str()), ("粘贴", "B5:D10：共 18 格"));
+        assert_eq!(rig.log.author_of(signed[0].author_idx).unwrap().display_name, "甲");
+    }
+
+    #[test]
+    fn condensing_steps_keeps_everyone_and_counts_what_was_dropped() {
+        // 连续录入合并为一段。
+        let typed: Vec<_> = (0..300).map(|i| step("甲", "编辑", i, u64::from(i))).collect();
+        let c = condense_steps(typed, 200);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].cells, c[0].merged, c[0].area), (300, 300, Some((0, 0, 299, 0))));
+
+        // 无法合并时按人分配，步数少的人一步不丢。
+        let mut mixed = Vec::new();
+        for i in 0..400u32 {
+            mixed.push(step("甲", if i % 2 == 0 { "编辑" } else { "清除" }, i, u64::from(i)));
+            if i % 40 == 0 {
+                mixed.push(step("乙", "粘贴", i, u64::from(i)));
+            }
+        }
+        let c = condense_steps(mixed, 200);
+        assert!(c.len() <= 200, "{}", c.len());
+        assert_eq!(c.iter().filter(|s| s.author.display_name == "乙").count(), 10);
+        let rest = c.iter().find(|s| s.action == "其余操作").unwrap();
+        let kept = c.iter().filter(|s| s.author.display_name == "甲").count() - 1;
+        assert!(rest.detail.contains(&format!("另有 {} 步", 400 - kept)), "{}", rest.detail);
+        assert_eq!(c.last().unwrap().ts_ms, 399, "保留的是最近的操作");
     }
 }

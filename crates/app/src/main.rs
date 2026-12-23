@@ -5316,6 +5316,7 @@ impl SheetApp {
         befores: Vec<Option<sheetcore::model::Cell>>,
     ) {
         self.audit_note_remote_ops(ops);
+        self.audit_note_remote_steps(ops, &befores);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5385,6 +5386,7 @@ impl SheetApp {
         if site == 0 {
             return;
         }
+        self.audit_note_remote_step(site, label, sheet_idx, &note);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5404,6 +5406,7 @@ impl SheetApp {
     }
 
     fn record_revision_sample(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta], total: usize) {
+        self.audit_sync_undo_steps();
         self.audit_note_local_deltas(label, deltas);
         let Some(path) = self.wb.path.clone() else {
             return; // 没保存过的新文件还不知道日志放哪

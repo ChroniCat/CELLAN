@@ -1024,6 +1024,8 @@ pub struct AuditLog {
     pub last_compacted: Option<Arc<AuditColdArchive>>,
     /// 已从文件折叠、尚未写入本机归档目录的明细（不写入 `.xlsx`；写入失败时留待下次保存重试）
     pub unarchived: Vec<Arc<AuditColdArchive>>,
+    /// 等待随下一次提交签入的操作步骤（不写入 `.xlsx`；本身不会触发提交）
+    pub staged_steps: Vec<crate::audit_ops::OpStep>,
     /// 紧凑编码字节缓存（按 128-bit 结构指纹自校验，避免 `compact_if_needed` / `verify_against_workbook` / 保存落盘重复执行 JSON + Varint + Level-6 DEFLATE）
     compact_cache: CompactBytesCache,
 }
@@ -3202,6 +3204,7 @@ impl AuditLog {
             strict_tamper_alert,
             last_compacted: None,
             unarchived: Vec::new(),
+            staged_steps: Vec::new(),
             compact_cache: CompactBytesCache::default(),
         };
         let committer_idx = log.intern_author(author);
@@ -3555,6 +3558,19 @@ impl AuditLog {
                 kind: kind.clone(),
                 summary: summary.clone(),
                 range_digest: range_digest.clone(),
+            });
+        }
+        let steps = std::mem::take(&mut self.staged_steps);
+        for s in crate::audit_ops::condense_steps(steps, crate::audit_ops::MAX_COMMIT_STEPS) {
+            let sheet_idx = resolve_slot(self, &s.sheet_name);
+            let author_idx = self.intern_author_ref(&s.author);
+            note_author(author_idx);
+            bulk_ops.push(AuditBulkOp {
+                author_idx,
+                sheet_idx,
+                summary: s.summary(),
+                range_digest: s.meta_string(),
+                kind: s.action,
             });
         }
         for o in &kept.omitted {
@@ -5139,6 +5155,7 @@ impl AuditLog {
             strict_tamper_alert,
             last_compacted: None,
             unarchived: Vec::new(),
+            staged_steps: Vec::new(),
             compact_cache: CompactBytesCache::default(),
         };
         // 对旧版未开启 serde_json/float_roundtrip 时因重开再保存写入磁盘的 ±1~2 ULP 浮点漂移，
