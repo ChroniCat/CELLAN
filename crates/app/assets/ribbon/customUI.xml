@@ -982,10 +982,8 @@
 
       <!-- ======================================================== 审阅 -->
       <tab id="TabReview" label="审阅" keytip="R">
-        <group id="GroupProofing" label="校对">
+        <group id="GroupProofing" label="校对与文本">
           <button id="Spelling" label="排版校对" size="large" imageMso="Spelling" screentip="查重复空格、全角字母数字、重复标点等排版问题（F7）" onAction="Spelling"/>
-        </group>
-        <group id="GroupZh" label="中文简繁转换">
           <box boxStyle="vertical">
             <splitButton id="ConvertTraditionalSplit">
               <button id="ConvertTraditional" label="简转繁" imageMso="ZhS" screentip="通用繁体；右侧箭头选地区" onAction="ConvertTraditional" sizeString="74" keytip="Y2"/>
@@ -999,6 +997,8 @@
             </splitButton>
             <button id="ConvertSimplified" label="繁转简" imageMso="ZhT" screentip="把选区里的繁体转成简体" onAction="ConvertSimplified" sizeString="92" keytip="Y1"/>
           </box>
+          <button id="A11yChecker" label="检查辅助功能" size="large" imageMso="A11y" screentip="合并单元格/空表头/缺替代文字等" onAction="A11yChecker" keytip="A"/>
+          <button id="RichText" label="富文本" size="large" imageMso="RichText" onAction="RichText"/>
         </group>
         <group id="GroupComments" label="批注">
           <button id="NewComment" label="新建批注" size="large" imageMso="Comment" onAction="NewComment" keytip="C"/>
@@ -1011,16 +1011,8 @@
           <toggleButton id="CommentsPanel" label="批注面板" size="large" imageMso="Comment" screentip="打开右侧批注管理侧边栏：搜索、筛选、快速回复、批量处理与导出汇总表" onAction="CommentsPanel" keytip="P"/>
           <button id="ExportCommentsSheet" label="导出汇总表" size="large" imageMso="Table" screentip="一键生成包含全部批注与线程会话的「批注汇总」工作表（带超链接回跳）" onAction="ExportCommentsSheet" keytip="E"/>
         </group>
-        <group id="GroupA11y" label="辅助功能">
-          <button id="A11yChecker" label="检查辅助功能" size="large" imageMso="A11y" screentip="合并单元格/空表头/缺替代文字等" onAction="A11yChecker" keytip="A"/>
-        </group>
-        <group id="GroupInsertText" label="文本">
-          <button id="RichText" label="富文本" size="large" imageMso="RichText" onAction="RichText"/>
-        </group>
-        <group id="GroupProtect" label="保护">
+        <group id="GroupProtect" label="保护与审计">
           <button id="ProtectSheet" label="保护工作表" size="large" imageMso="Lock" onAction="ProtectSheet"/>
-        </group>
-        <group id="GroupChanges" label="编辑审计">
           <button id="ReviewTrackChanges" label="编辑审计" size="large" imageMso="Revision" screentip="查看单元格编辑审计记录、防篡改校验与撤回变更" onAction="TrackChanges" keytip="G"/>
         </group>
         <group id="GroupReviewShare" label="共享">
@@ -1106,9 +1098,6 @@
             <toggleButton id="PageLayoutView" label="页面布局" imageMso="PageLayout" screentip="按打印页显示，含页边距和页眉页脚" onAction="PageLayoutView" sizeString="96" keytip="P"/>
             <toggleButton id="PageBreakPreview" label="分页预览" imageMso="PageBreak" screentip="显示分页符和页码" onAction="PageBreakPreview" sizeString="96" keytip="I"/>
           </box>
-        </group>
-        <group id="GroupViewChanges" label="编辑审计">
-          <button id="ViewTrackChanges" label="编辑审计" size="large" imageMso="Revision" onAction="TrackChanges"/>
         </group>
       </tab>
 
@@ -1200,27 +1189,80 @@
       </tabSet>
       <tabSet idMso="TabSetChartTools" label="图表工具">
         <tab id="TabChartTools" label="图表工具">
-          <group id="GroupChartStudio" label="设计器">
-            <toggleButton id="ChartStudioToggle" label="设计器面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧图表格式面板" onAction="ChartStudioToggle"/>
+          <group id="GroupChartType" label="类型与数据">
+            <menu id="ChartTypeMenu" label="更改图表类型" size="large" sizeString="78" imageMso="Chart" screentip="把当前图表换成其他类型，数据与标题保持不变">
+              <menu id="ChartTypeMenu1" label="柱形/条形" imageMso="Chart">
+                <button id="ChartKind:column" label="柱状图" onAction="ChartKind:column"/>
+                <button id="ChartKind:columnStacked" label="堆积柱状图" onAction="ChartKind:columnStacked"/>
+                <button id="ChartKind:columnStacked100" label="百分比堆积柱图" onAction="ChartKind:columnStacked100"/>
+                <button id="ChartKind:bar" label="条形图" onAction="ChartKind:bar"/>
+                <button id="ChartKind:barStacked" label="堆积条形图" onAction="ChartKind:barStacked"/>
+                <button id="ChartKind:barStacked100" label="百分比堆积条图" onAction="ChartKind:barStacked100"/>
+              </menu>
+              <menu id="ChartTypeMenu2" label="折线/面积" imageMso="SparkLine">
+                <button id="ChartKind:line" label="折线图" onAction="ChartKind:line"/>
+                <button id="ChartKind:lineStacked" label="堆积折线图" onAction="ChartKind:lineStacked"/>
+                <button id="ChartKind:area" label="面积图" onAction="ChartKind:area"/>
+                <button id="ChartKind:areaStacked" label="堆积面积图" onAction="ChartKind:areaStacked"/>
+                <button id="ChartKind:areaStacked100" label="百分比堆积面积" onAction="ChartKind:areaStacked100"/>
+              </menu>
+              <menu id="ChartTypeMenu3" label="组合/瀑布" imageMso="SparkColumn">
+                <button id="ChartKind:combo" label="组合图" onAction="ChartKind:combo"/>
+                <button id="ChartKind:waterfall" label="瀑布图" onAction="ChartKind:waterfall"/>
+                <button id="ChartKind:funnel" label="转化漏斗图" onAction="ChartKind:funnel"/>
+              </menu>
+              <menu id="ChartTypeMenu4" label="占比/层级" imageMso="Chart">
+                <button id="ChartKind:pie" label="饼图" onAction="ChartKind:pie"/>
+                <button id="ChartKind:doughnut" label="圆环图" onAction="ChartKind:doughnut"/>
+                <button id="ChartKind:treemap" label="矩形树图" onAction="ChartKind:treemap"/>
+              </menu>
+              <menu id="ChartTypeMenu5" label="统计/相关" imageMso="Chart">
+                <button id="ChartKind:scatter" label="散点图" onAction="ChartKind:scatter"/>
+                <button id="ChartKind:bubble" label="气泡图" onAction="ChartKind:bubble"/>
+                <button id="ChartKind:histogram" label="直方图" onAction="ChartKind:histogram"/>
+                <button id="ChartKind:boxWhisker" label="箱线图" onAction="ChartKind:boxWhisker"/>
+                <button id="ChartKind:radar" label="雷达图" onAction="ChartKind:radar"/>
+              </menu>
+            </menu>
             <box boxStyle="vertical">
-              <button id="ChartCycleTheme" label="切换配色主题" imageMso="Chart" screentip="切换图表配色主题" onAction="ChartCycleTheme" sizeString="108"/>
-              <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="108"/>
-              <toggleButton id="ChartToggleFitToCells" label="贴合单元格" imageMso="PrintGrid" screentip="切换图表为贴合单元格网格线或自由固定长宽" onAction="ChartToggleFitToCells" sizeString="108"/>
+              <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="96"/>
+              <toggleButton id="ChartFilter" label="图表筛选" imageMso="Filter" screentip="按系列或类别筛选当前图表数据" onAction="ChartFilter" sizeString="96"/>
             </box>
           </group>
-          <group id="GroupChartAnalytics" label="元素与分析">
+          <group id="GroupChartStyle" label="样式">
+            <menu id="ChartThemeMenu" label="配色主题" size="large" sizeString="65" imageMso="Fill" screentip="选择图表配色主题">
+              <button id="ChartTheme:cellanModern" label="现代商务" onAction="ChartTheme:cellanModern"/>
+              <button id="ChartTheme:financial" label="金融研报" onAction="ChartTheme:financial"/>
+              <button id="ChartTheme:executive" label="深蓝高管" onAction="ChartTheme:executive"/>
+              <button id="ChartTheme:morandi" label="莫兰迪雅灰" onAction="ChartTheme:morandi"/>
+              <button id="ChartTheme:colorblindSafe" label="色盲友好" onAction="ChartTheme:colorblindSafe"/>
+              <button id="ChartTheme:darkBi" label="暗夜大屏" onAction="ChartTheme:darkBi"/>
+              <button id="ChartTheme:monochrome" label="极简灰度" onAction="ChartTheme:monochrome"/>
+              <button id="ChartTheme:officeClassic" label="经典 Office" onAction="ChartTheme:officeClassic"/>
+            </menu>
+            <toggleButton id="ChartStudioToggle" label="设计面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧面板，细调坐标轴、系列、字号等全部选项" onAction="ChartStudioToggle"/>
+          </group>
+          <group id="GroupChartElements" label="图表元素">
             <box boxStyle="vertical">
-              <toggleButton id="ChartFilter" label="图表筛选" imageMso="Filter" screentip="按系列或类别筛选当前图表数据" onAction="ChartFilter" sizeString="96"/>
+              <toggleButton id="ChartToggleTitle" label="图表标题" imageMso="ShowHeadings" screentip="显示或隐藏图表标题" onAction="ChartToggleTitle" sizeString="96"/>
+              <toggleButton id="ChartToggleLegend" label="图例" imageMso="ChartList" screentip="显示或隐藏图例" onAction="ChartToggleLegend" sizeString="96"/>
               <toggleButton id="ChartToggleLabels" label="数据标签" imageMso="ShowComment" screentip="显示或隐藏数值数据标签" onAction="ChartToggleLabels" sizeString="96"/>
+            </box>
+            <box boxStyle="vertical">
+              <toggleButton id="ChartToggleGridlines" label="主要网格线" imageMso="Grid" screentip="显示或隐藏数值轴的主要网格线" onAction="ChartToggleGridlines" sizeString="96"/>
               <toggleButton id="ChartToggleTrendline" label="回归趋势线" imageMso="SparkLine" screentip="快速添加/移除线性回归趋势线（显示公式与 R²）" onAction="ChartToggleTrendline" sizeString="96"/>
             </box>
           </group>
-          <group id="GroupChartTools" label="导出与管理">
-            <button id="ChartExportSvg" label="导出 SVG" size="large" imageMso="Image" screentip="将当前图表导出为 SVG 矢量图" onAction="ChartExportSvg"/>
+          <group id="GroupChartTools" label="排列与导出">
             <box boxStyle="vertical">
-              <button id="ChartDuplicate" label="复制图表" imageMso="Chart" screentip="克隆当前图表及全部样式分析配置" onAction="ChartDuplicate" sizeString="92"/>
-              <button id="ChartToolsManager" label="图表管理" imageMso="ChartList" screentip="管理本表所有图表" onAction="ChartManager" sizeString="92"/>
-              <button id="ChartDelete" label="删除图表" imageMso="Close" screentip="删除当前选中图表（Ctrl+Z 可恢复）" onAction="ChartDelete" sizeString="92"/>
+              <toggleButton id="ChartToggleFitToCells" label="贴合单元格" imageMso="PrintGrid" screentip="切换图表为贴合单元格网格线或自由固定长宽" onAction="ChartToggleFitToCells" sizeString="96"/>
+              <button id="ChartDuplicate" label="复制图表" imageMso="Copy" screentip="克隆当前图表及全部样式分析配置" onAction="ChartDuplicate" sizeString="96"/>
+              <button id="ChartDelete" label="删除图表" imageMso="Close" screentip="删除当前选中图表（Ctrl+Z 可恢复）" onAction="ChartDelete" sizeString="96"/>
+            </box>
+            <box boxStyle="vertical">
+              <button id="ChartCopyPicture" label="复制为图片" imageMso="Image" screentip="把当前图表复制成图片，可粘贴到其他软件" onAction="ChartCopyPicture" sizeString="96"/>
+              <button id="ChartExportSvg" label="导出 SVG" imageMso="Image" screentip="将当前图表导出为 SVG 矢量图" onAction="ChartExportSvg" sizeString="96"/>
+              <button id="ChartToolsManager" label="图表管理" imageMso="ChartList" screentip="管理本表所有图表" onAction="ChartManager" sizeString="96"/>
             </box>
           </group>
           <group id="GroupCurrentChart" label="当前图表">

@@ -6,6 +6,7 @@
 //! - 支持 `SC_LANG=en|zh` 环境变量覆盖，便于回归测试与英文截图验收。
 
 mod ribbon_dict;
+mod status_dict;
 mod ui_dict;
 
 use std::collections::HashMap;
@@ -196,6 +197,9 @@ fn en_text_map() -> &'static HashMap<&'static str, &'static str> {
         }
         for &(k, v) in ui_dict::UI_TEXT_EN {
             m.insert(k, v);
+        }
+        for &(k, v) in status_dict::STATUS_TEXT_EN {
+            m.entry(k).or_insert(v);
         }
         m
     })
@@ -452,13 +456,30 @@ pub fn tr_status(raw: &str) -> String {
     {
         return format!("Opened ({n} cells)");
     }
+    if let Some(n) = raw
+        .strip_prefix("已打开并重算完成（")
+        .and_then(|s| s.strip_suffix(" 个非空单元格）"))
+    {
+        return format!("Opened and recalculated ({n} cells)");
+    }
+    if let Some((files, n)) = raw
+        .strip_prefix("已打开并自动同步外部链接：")
+        .and_then(|s| s.strip_suffix(" 个非空单元格）"))
+        .and_then(|s| s.rsplit_once("（共 "))
+    {
+        return format!("Opened, external links updated: {files} ({n} cells)");
+    }
     if let Some(rest) = raw.strip_prefix("正在打开 ").and_then(|s| s.strip_suffix('…')) {
         return format!("Opening {rest}…");
     }
     if let Some(rest) = raw.strip_prefix("正在重算 ").and_then(|s| s.strip_suffix("（Esc 取消）")) {
         return format!("Recalculating {rest} (Esc to cancel)");
     }
-    tr_dynamic_label(raw)
+    let text = tr_dynamic_label(raw);
+    match status_dict::protected_text(raw) {
+        Some(en) if text == raw => en.to_string(),
+        _ => text,
+    }
 }
 
 #[cfg(test)]

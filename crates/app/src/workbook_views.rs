@@ -928,13 +928,7 @@ mod window_and_object_review {
         app.do_undo(true);
         let anchors: Vec<_> = app.wb.sheets[0].charts.iter().map(|c| c.anchor).collect();
         app.reorder_chart(0, true);
-        app.apply_chart_interaction(
-            1,
-            ChartInteractionOut {
-                quick_action: Some(ChartQuickAction::Rotate),
-                ..Default::default()
-            },
-        );
+        app.apply_chart_ctx_action(1, crate::chart_ctx_menu::ChartCtxAction::Rotate90Cw);
         app.copy_selection_as_picture(&ctx);
         let (w, h, bytes) = app.clipboard.clip_pic.as_ref().expect("chart PNG");
         assert!(*w > 100 && *h > 100 && bytes.starts_with(b"\x89PNG"));

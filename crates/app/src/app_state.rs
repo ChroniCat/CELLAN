@@ -437,27 +437,7 @@ pub(crate) fn status_message_visibility(
     }
 }
 
-/// 面向未迁移原始 `self.status = ...` 写入的兜底级别分类器。
-pub(crate) fn classify_status_message(text: &str) -> StatusLevel {
-    if text.contains("失败")
-        || text.contains("错误")
-        || text.contains("无法")
-        || text.contains("冲突")
-    {
-        StatusLevel::Error
-    } else if text.contains("不能")
-        || text.contains("找不到")
-        || text.contains("中断")
-        || text.contains("警告")
-        || text.contains("已清空")
-        || text.contains("不支持")
-        || text.contains("超出")
-    {
-        StatusLevel::Warn
-    } else {
-        StatusLevel::Info
-    }
-}
+pub(crate) use crate::action_feedback::classify as classify_status_message;
 
 /// 状态历史用的本地墙钟时间（UTC+8，格式 `HH:MM:SS`）。
 pub(crate) fn status_now_hhmmss() -> String {
@@ -583,6 +563,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) last_saved_win_geom: Option<(i32, i32, i32, i32, bool)>,
     /// 窗口几何变更的防抖计时起点
     pub(crate) win_geom_dirty_at: Option<Instant>,
+    /// 操作反馈：哪些消息要在表格上方弹出
+    pub(crate) feedback: crate::action_feedback::FeedbackTracker,
     /// 状态消息出现的时间（秒）
     pub(crate) status_at: f64,
     pub(crate) status_seen: String,
@@ -740,6 +722,7 @@ impl AppRuntimeState {
         if current != self.status_seen {
             self.status_seen = current.to_string();
             self.status_at = now_t;
+            self.feedback.note_new_message();
             if self.status_explicit_text.as_deref() != Some(current) {
                 self.status_explicit_text = None;
                 self.status_level = classify_status_message(current);

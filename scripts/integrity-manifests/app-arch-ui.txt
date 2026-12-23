@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-arch-ui.txt (173 required regressions)
+# Domain data-integrity manifest: app-arch-ui.txt (187 required regressions)
 app-bin grid_render_cache::tests::cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent
 app-bin grid_render_cache::tests::allow_dup_fallback_disabled_for_large_stat_area
 app-bin grid_render_cache::tests::cf_worker_forget_respects_queue_order_and_rejects_late_results
@@ -172,3 +172,17 @@ app-bin ui_kit::actions::tests::wrapped_buttons_keep_single_line_labels_and_move
 app-bin ui_kit::checkmark::tests::fluent_checkbox_renders_rounded_square_and_respects_click_and_disabled
 app-bin ribbon::ui::compact_tests::home_sort_filter_split_and_menu_show_active_state_and_tooltips
 app-bin arch_guard_tests::all_core_integration_test_files_are_registered_in_cargo_or_hubs
+app-bin action_feedback::tests::refused_actions_are_never_classified_as_plain_info
+app-bin action_feedback::tests::successes_mentioning_errors_are_not_red
+app-bin action_feedback::tests::refused_command_shows_toast_every_time_and_background_message_does_not
+app-bin action_feedback::tests::next_step_only_offered_when_it_can_help
+app-bin action_feedback::tests::toast_next_step_button_opens_the_existing_command_without_touching_the_grid
+app-bin action_feedback::tests::refused_messages_are_english_in_english_ui
+app-bin companion_window_tests::rule_manager_leaves_grid_usable_and_delete_follows_the_last_click
+app-bin companion_window_tests::rule_manager_locks_while_a_rule_is_being_edited
+app-bin companion_window_tests::validation_window_keeps_its_target_when_selection_or_sheet_changes
+app-bin companion_window_tests::validation_window_refuses_a_target_shifted_by_row_changes
+app-bin companion_window_tests::options_window_uses_side_categories_and_keeps_its_size
+app-bin companion_window_tests::chart_tab_changes_type_theme_and_elements_with_undo
+app-bin ribbon::tests::chart_type_and_theme_menus_match_the_design_pane
+app-bin action_feedback::tests::refused_shortcut_shows_toast_even_though_its_key_was_consumed

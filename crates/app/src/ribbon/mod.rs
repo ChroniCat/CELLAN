@@ -1114,6 +1114,9 @@ pub(crate) mod tests {
                 || a.starts_with("DrawShape:")
                 || a.starts_with("ChangeShape:")
                 || a.starts_with("ShapePreset:")
+                || a.strip_prefix("ChartKind:")
+                    .is_some_and(|c| sheetcore::charts::ChartKind::from_ext_code(c).is_some())
+                || super::actions::ribbon_chart_theme(&a).is_some()
                 || a.starts_with("ShapeFill:")
                 || a.starts_with("ShapeOutline:")
                 || a.starts_with("ShapeLineWidth:")
@@ -1288,8 +1291,53 @@ pub(crate) mod tests {
         assert!(!xml.contains("财务与脱敏"));
         assert!(!xml.contains("财务瀑布图"));
         let review = r.tabs.iter().find(|t| t.id == "TabReview").expect("TabReview");
-        assert!(review.groups.iter().any(|g| g.id == "GroupChanges" && g.label == "编辑审计"));
+        let groups: Vec<_> = review.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(groups, ["校对与文本", "批注", "保护与审计", "共享", "宏"], "审阅页不再一键一组");
+        let has = |tab: &Tab| {
+            tab.groups.iter().flat_map(|g| &g.children).any(
+                |n| matches!(n, Node::Button(c) if c.action() == "TrackChanges" && c.label.as_deref() == Some("编辑审计")),
+            )
+        };
+        assert!(has(review));
         let view = r.tabs.iter().find(|t| t.id == "TabView").expect("TabView");
-        assert!(view.groups.iter().any(|g| g.id == "GroupViewChanges" && g.label == "编辑审计"));
+        assert!(!has(view), "编辑审计只在审阅页提供，避免两处重复入口");
+    }
+
+    /// 更改类型、配色主题菜单须与设计面板同源：不多、不少、名称一致。
+    #[test]
+    fn chart_type_and_theme_menus_match_the_design_pane() {
+        fn collect(m: &Menu, out: &mut Vec<(String, String)>) {
+            for i in &m.items {
+                match i {
+                    MenuNode::Button(c) => {
+                        out.push((c.action().into(), c.label.clone().unwrap_or_default()));
+                    }
+                    MenuNode::Menu(sub) => collect(sub, out),
+                    _ => {}
+                }
+            }
+        }
+        let r = load();
+        let tab = &r.context.iter().find(|c| c.tab.id == "TabChartTools").unwrap().tab;
+        let menu = |id: &str| {
+            let mut out = Vec::new();
+            for n in tab.groups.iter().flat_map(|g| &g.children) {
+                if let Node::Menu(m) = n && m.ctl.id == id {
+                    collect(m, &mut out);
+                }
+            }
+            out
+        };
+        let kinds: Vec<_> = crate::chart_ui::CHART_CATEGORIES
+            .iter()
+            .flat_map(|(_, kinds)| kinds.iter())
+            .map(|k| (format!("ChartKind:{}", k.ext_code()), k.label().to_string()))
+            .collect();
+        assert_eq!(menu("ChartTypeMenu"), kinds);
+        let themes: Vec<_> = sheetcore::charts::ChartThemeId::all()
+            .iter()
+            .map(|t| (format!("ChartTheme:{}", t.code()), t.label().to_string()))
+            .collect();
+        assert_eq!(menu("ChartThemeMenu"), themes);
     }
 }

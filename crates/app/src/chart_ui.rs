@@ -2567,6 +2567,13 @@ impl SheetApp {
         ok
     }
 
+    /// 功能区入口：对当前选中的图表执行与右键菜单相同的动作。
+    pub(crate) fn selected_chart_action(&mut self, act: crate::chart_ctx_menu::ChartCtxAction) {
+        if let Some(ci) = self.interaction.selected_chart() {
+            self.apply_chart_ctx_action(ci, act);
+        }
+    }
+
     /// 分发图表右键菜单与顶部迷你工具条的所有动作。
     pub(crate) fn apply_chart_ctx_action(
         &mut self,
@@ -2976,26 +2983,6 @@ impl SheetApp {
         };
     }
 
-    /// 轮换 8 套出版级配色主题
-    pub(crate) fn cycle_selected_chart_theme(&mut self) {
-        let mut next_name = "";
-        let ok = self.mutate_selected_chart("切换图表主题", |ch| {
-            let all = ChartThemeId::all();
-            let pos = all.iter().position(|&t| t == ch.style.theme).unwrap_or(0);
-            let next = all[(pos + 1) % all.len()];
-            ch.style.theme = next;
-            next_name = chart_theme_label(next);
-            true
-        });
-        if ok {
-            self.status = if is_en() {
-                format!("Chart theme switched to \"{next_name}\"")
-            } else {
-                format!("图表主题已切换为「{next_name}」")
-            };
-        }
-    }
-
     /// 快捷开关数据标签
     pub(crate) fn toggle_selected_chart_labels(&mut self) {
         let mut now_on = false;
@@ -3247,12 +3234,7 @@ impl SheetApp {
         if let Some(act) = out.quick_action {
             self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
             match act {
-                chart_view::ChartQuickAction::CycleTheme => self.cycle_selected_chart_theme(),
-                chart_view::ChartQuickAction::SwitchRowCol => self.switch_selected_chart_row_col(),
                 chart_view::ChartQuickAction::ToggleLabels => self.toggle_selected_chart_labels(),
-                chart_view::ChartQuickAction::ToggleTrendline => {
-                    self.toggle_selected_chart_trendline()
-                }
                 chart_view::ChartQuickAction::OpenStudio => self.open_chart_studio_for_selected(),
                 chart_view::ChartQuickAction::OpenElements => {
                     self.open_or_toggle_chart_popover(
@@ -3288,15 +3270,6 @@ impl SheetApp {
                     }
                 }
                 chart_view::ChartQuickAction::CopyPicture => self.copy_chart_as_picture(ci),
-                chart_view::ChartQuickAction::Rotate => {
-                    self.mutate_chart_at(ci, "旋转图表", |ch| {
-                        ch.rotation = (ch.rotation.rem_euclid(360*60_000) + 90*60_000) % (360*60_000);
-                        true
-                    });
-                }
-                chart_view::ChartQuickAction::BringToFront => self.reorder_chart(ci, true),
-                chart_view::ChartQuickAction::SendToBack => self.reorder_chart(ci, false),
-                chart_view::ChartQuickAction::ExportSvg => self.export_chart_svg_dialog(ci),
                 chart_view::ChartQuickAction::Duplicate => self.duplicate_chart_at(ci),
                 chart_view::ChartQuickAction::Delete => self.delete_chart_at(ci),
             }
@@ -8265,7 +8238,7 @@ mod tests {
 
         // 切换主题 + 行列互换 + 趋势线 + 删除 → 全程一步一撤销
         let orig_theme = app.wb.sheet(0).charts[0].style.theme;
-        app.cycle_selected_chart_theme();
+        app.ribbon_action("ChartTheme:morandi", &ctx);
         assert_ne!(app.wb.sheet(0).charts[0].style.theme, orig_theme);
 
         app.switch_selected_chart_row_col();
