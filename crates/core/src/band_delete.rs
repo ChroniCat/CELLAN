@@ -111,6 +111,10 @@ impl BandMap {
         self.cols
     }
 
+    pub(crate) fn is_restore(&self) -> bool {
+        matches!(self.rows, RowRuns::Restore(_))
+    }
+
     pub(crate) fn min_row(&self) -> u32 {
         match &self.rows {
             RowRuns::Delete(del) => del.min_at(),
@@ -513,11 +517,63 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
                 }
             }
         }
-        for rule in sheet.cf.blocks.iter_mut().flat_map(|b| b.rules.iter_mut()) {
-            sheet.cf_dirty |= rule.kind.rewrite_formulas(&rewrite);
+        let on_target = si == sheet_idx;
+        let post_delta_for = |ranges: &[(u32, u32, u32, u32)]| -> (i64, i64) {
+            if !on_target {
+                return (0, 0);
+            }
+            let Some((ar, ac)) = crate::transform::ranges_anchor(ranges) else {
+                return (0, 0);
+            };
+            if map.inv_coord(ar, ac).is_some() {
+                return (0, 0);
+            }
+            let Some((mr, mc)) = map.map_coord(ar, ac) else {
+                return (0, 0);
+            };
+            (i64::from(ar) - i64::from(mr), i64::from(ac) - i64::from(mc))
+        };
+        for blk in sheet.cf.blocks.iter_mut() {
+            let (pdr, pdc) = post_delta_for(&blk.ranges);
+            for rule in blk.rules.iter_mut() {
+                sheet.cf_dirty |= rule.kind.rewrite_formulas(|f| {
+                    let mut next = rewrite(f);
+                    if pdr != 0 || pdc != 0 {
+                        next = crate::refs::translate_for_target_sheet(
+                            &next,
+                            pdr,
+                            pdc,
+                            &target,
+                            &own,
+                        );
+                    }
+                    next
+                });
+            }
         }
         for dv in sheet.dv.iter_mut() {
-            let (f1, f2) = (rewrite(&dv.f1), rewrite(&dv.f2));
+            let (pdr, pdc) = post_delta_for(&dv.ranges);
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
+            let f1 = if inline_list {
+                dv.f1.clone()
+            } else {
+                let mut next = rewrite(&dv.f1);
+                if pdr != 0 || pdc != 0 {
+                    next = crate::refs::translate_for_target_sheet(
+                        &next,
+                        pdr,
+                        pdc,
+                        &target,
+                        &own,
+                    );
+                }
+                next
+            };
+            let mut f2 = rewrite(&dv.f2);
+            if pdr != 0 || pdc != 0 {
+                f2 = crate::refs::translate_for_target_sheet(&f2, pdr, pdc, &target, &own);
+            }
             sheet.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
             (dv.f1, dv.f2) = (f1, f2);
         }
@@ -529,7 +585,7 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
             if old_cat.is_some() {
                 sheet.charts_dirty |=
                     chart.remap_hidden_categories_with(old_cat.as_ref(), &target, &own, |r, c| {
-                        map.map_rect((r, c, r, c)).map(|(nr, nc, _, _)| (nr, nc))
+                        map.map_coord(r, c)
                     });
             }
         }
@@ -659,5 +715,99 @@ mod tests {
             let calls = visits(&rows);
             assert!(calls <= ROWS + 4 * pages * COLS, "{} 段共换算 {calls} 次行号", rows.len());
         }
+    }
+
+    #[test]
+    fn ocr_h7_band_delete_shifts_cf_dv_ranges_and_rebases_formulas() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::dv::{DataValidation, DvKind};
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // A1:A5 inside band col A with both in-band `$A$4` and out-of-band `$B$4`
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 4, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr { formula: "=A1+$A$4>$B$4".into(), dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            // A1:B5 spanning band col A into col B
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 4, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr { formula: "=A1>0".into(), dxf: 0 },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 4, 0)],
+                kind: DvKind::Custom,
+                f1: "=A1>$A$4".into(),
+                ..Default::default()
+            });
+        }
+        let bands = vec![BandRowIntervals {
+            cols: (0, 0),
+            rows: vec![(0, 0), (2, 2)],
+        }];
+        apply(&mut wb, 0, &bands);
+        let sh = wb.sheet(0);
+        assert_eq!(sh.cf.blocks[0].ranges, vec![(0, 0, 2, 0)]);
+        assert_eq!(
+            sh.cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1+$A$2>$B$4".into(), dxf: 0 }
+        );
+        assert_eq!(sh.cf.blocks[1].ranges, vec![(0, 0, 2, 0), (0, 1, 4, 1)]);
+        assert_eq!(
+            sh.cf.blocks[1].rules[0].kind,
+            CfKind::Expr { formula: "=A1>0".into(), dxf: 0 }
+        );
+        assert_eq!(sh.dv[0].ranges, vec![(0, 0, 2, 0)]);
+        assert_eq!(sh.dv[0].f1, "=A1>$A$2");
+    }
+
+    #[test]
+    fn ocr_m5_band_delete_chart_hidden_categories_respects_column_band() {
+        use crate::charts::{Chart, Series};
+
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).charts.push(Chart {
+            source_range: "Sheet1!$D$1:$E$5".into(),
+            series: vec![Series {
+                cat_ref: "Sheet1!$D$1:$D$5".into(),
+                val_ref: "Sheet1!$E$1:$E$5".into(),
+                ..Default::default()
+            }],
+            hidden_categories: vec![1, 3],
+            ..Default::default()
+        });
+
+        // Band-deleting rows 1..=2 in Col A must NOT disturb Col D's hidden_categories!
+        apply(
+            &mut wb,
+            0,
+            &[BandRowIntervals {
+                cols: (0, 0),
+                rows: vec![(0, 1)],
+            }],
+        );
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1, 3]);
+
+        // Band-deleting rows 1..=2 in Col D drops deleted index 1 and shifts index 3 -> 1.
+        apply(
+            &mut wb,
+            0,
+            &[BandRowIntervals {
+                cols: (3, 3),
+                rows: vec![(0, 1)],
+            }],
+        );
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1]);
     }
 }

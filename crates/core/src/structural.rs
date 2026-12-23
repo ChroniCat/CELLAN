@@ -244,6 +244,10 @@ impl Sheet {
     /// 加入房间时用：格子由宿主的快照给出（已经是新坐标），
     /// 再按历史搬一次就会搬两遍。
     pub fn apply_structural_structure_only(&mut self, op: &Structural) {
+        self.apply_structural_structure_only_inner(op, false);
+    }
+
+    fn apply_structural_structure_only_inner(&mut self, op: &Structural, rebase_pre: bool) {
         let shift = op.reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
         let orphans = self.shift_array_and_hyperlink_ranges(&shift);
@@ -259,8 +263,8 @@ impl Sheet {
                     })
                     .collect();
                 self.shift_notes(&shift);
-                self.shift_cf(&shift);
-                self.shift_dv(&shift);
+                self.shift_cf_with_rebase(&shift, rebase_pre);
+                self.shift_dv_with_rebase(&shift, rebase_pre);
                 self.shift_sparklines(&shift);
                 if let Some((r, c)) = self.freeze {
                     let nr = if r > *at {
@@ -287,8 +291,8 @@ impl Sheet {
                     })
                     .collect();
                 self.shift_notes(&shift);
-                self.shift_cf(&shift);
-                self.shift_dv(&shift);
+                self.shift_cf_with_rebase(&shift, rebase_pre);
+                self.shift_dv_with_rebase(&shift, rebase_pre);
                 self.shift_sparklines(&shift);
                 if let Some((fr, fc)) = self.freeze {
                     let nf = if fr >= at.saturating_add(*n) { fr - *n } else { (*at).min(fr) };
@@ -310,8 +314,8 @@ impl Sheet {
                     })
                     .collect();
                 self.shift_notes(&shift);
-                self.shift_cf(&shift);
-                self.shift_dv(&shift);
+                self.shift_cf_with_rebase(&shift, rebase_pre);
+                self.shift_dv_with_rebase(&shift, rebase_pre);
                 self.shift_sparklines(&shift);
                 if let Some((fr, fc)) = self.freeze {
                     if fc > *at {
@@ -334,8 +338,8 @@ impl Sheet {
                     })
                     .collect();
                 self.shift_notes(&shift);
-                self.shift_cf(&shift);
-                self.shift_dv(&shift);
+                self.shift_cf_with_rebase(&shift, rebase_pre);
+                self.shift_dv_with_rebase(&shift, rebase_pre);
                 self.shift_sparklines(&shift);
                 if let Some((fr, fc)) = self.freeze {
                     let nf = if fc >= at.saturating_add(*n) { fc - *n } else { (*at).min(fc) };
@@ -354,11 +358,15 @@ impl Sheet {
 
     /// 应用一次结构性改动
     pub fn apply_structural(&mut self, op: &Structural) {
+        self.apply_structural_with_rebase(op, false);
+    }
+
+    fn apply_structural_with_rebase(&mut self, op: &Structural, rebase_pre: bool) {
         match op {
-            Structural::InsertRows { at, n } => self.insert_rows(*at, *n),
-            Structural::DeleteRows { at, n } => self.delete_rows(*at, *n),
-            Structural::InsertCols { at, n } => self.insert_cols(*at, *n),
-            Structural::DeleteCols { at, n } => self.delete_cols(*at, *n),
+            Structural::InsertRows { at, n } => self.insert_rows_inner(*at, *n, true, rebase_pre),
+            Structural::DeleteRows { at, n } => self.delete_rows_inner(*at, *n, true, rebase_pre),
+            Structural::InsertCols { at, n } => self.insert_cols_inner(*at, *n, true, rebase_pre),
+            Structural::DeleteCols { at, n } => self.delete_cols_inner(*at, *n, true, rebase_pre),
         }
     }
 
@@ -997,13 +1005,34 @@ impl Sheet {
             }
             changed
         };
+        let own_name = self.name.clone();
+        let inv_perm = |v: u32| crate::refs::permute_index(v, at, n, from);
+        let permute_pre_delta = |old_anchor: Option<(u32, u32)>,
+                                 new_anchor: Option<(u32, u32)>|
+         -> (i64, i64) {
+            let (Some((or, oc)), Some((nr, nc))) = (old_anchor, new_anchor) else {
+                return (0, 0);
+            };
+            let (pr, pc) = if rows { (inv_perm(nr), nc) } else { (nr, inv_perm(nc)) };
+            (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc))
+        };
         for blk in &mut self.cf.blocks {
+            let old_anchor = crate::transform::ranges_anchor(&blk.ranges);
             if permute_rect_list(&mut blk.ranges) {
+                self.cf_dirty = true;
+            }
+            let (dr, dc) = permute_pre_delta(old_anchor, crate::transform::ranges_anchor(&blk.ranges));
+            if crate::transform::translate_cf_block_rules(blk, dr, dc, &own_name) {
                 self.cf_dirty = true;
             }
         }
         for rule in &mut self.dv {
+            let old_anchor = crate::transform::ranges_anchor(&rule.ranges);
             if permute_rect_list(&mut rule.ranges) {
+                self.dv_dirty = true;
+            }
+            let (dr, dc) = permute_pre_delta(old_anchor, crate::transform::ranges_anchor(&rule.ranges));
+            if crate::transform::translate_dv_formulas(rule, dr, dc, &own_name) {
                 self.dv_dirty = true;
             }
         }
@@ -1805,28 +1834,28 @@ impl Sheet {
     }
 
     pub fn insert_rows(&mut self, at: u32, n: u32) {
-        self.insert_rows_inner(at, n, true);
+        self.insert_rows_inner(at, n, true, false);
     }
 
-    fn insert_rows_deferred_fills(&mut self, at: u32, n: u32) -> Vec<TableRowFill> {
+    fn insert_rows_deferred_fills(&mut self, at: u32, n: u32, rebase_pre: bool) -> Vec<TableRowFill> {
         if n == 0 {
             return Vec::new();
         }
         let fills = self.capture_table_row_fills(at, n, &[]);
         let shift = (Structural::InsertRows { at, n }).reference_shift();
-        self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true);
+        self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true, rebase_pre);
         self.extend_table_dv_for_row_insert(at, n);
         self.adjust_tables_for_row_insert(at, n);
         fills
     }
 
-    fn insert_rows_inner(&mut self, at: u32, n: u32, move_cells: bool) {
+    fn insert_rows_inner(&mut self, at: u32, n: u32, move_cells: bool, rebase_pre: bool) {
         if n == 0 {
             return;
         }
         let fills = self.capture_table_row_fills(at, n, &[]);
         let shift = (Structural::InsertRows { at, n }).reference_shift();
-        self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, move_cells);
+        self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, move_cells, rebase_pre);
         self.extend_table_dv_for_row_insert(at, n);
         self.adjust_tables_for_row_insert(at, n);
         if move_cells {
@@ -1840,11 +1869,11 @@ impl Sheet {
         }
     }
 
-    fn insert_mapped_rows(&mut self, shift: &MappedShift) {
-        self.insert_mapped_rows_inner(shift, true);
+    fn insert_mapped_rows(&mut self, shift: &MappedShift, rebase_pre: bool) {
+        self.insert_mapped_rows_inner(shift, true, rebase_pre);
     }
 
-    fn insert_mapped_rows_inner(&mut self, shift: &MappedShift, move_cells: bool) {
+    fn insert_mapped_rows_inner(&mut self, shift: &MappedShift, move_cells: bool, rebase_pre: bool) {
         self.shift_row_cells_and_ranges(shift, move_cells);
         let min_at = if shift.insertions.is_empty() {
             shift.at
@@ -1863,8 +1892,8 @@ impl Sheet {
             self.merges_dirty = true;
         }
         self.shift_notes(shift);
-        self.shift_cf(shift);
-        self.shift_dv(shift);
+        self.shift_cf_with_rebase(shift, rebase_pre);
+        self.shift_dv_with_rebase(shift, rebase_pre);
         self.shift_sparklines(shift);
         if let Some((r, c)) = self.freeze {
             let max_row = crate::sync::MAX_ROWS - 1;
@@ -1893,10 +1922,10 @@ impl Sheet {
     }
 
     pub fn delete_rows(&mut self, at: u32, n: u32) {
-        self.delete_rows_inner(at, n, true);
+        self.delete_rows_inner(at, n, true, false);
     }
 
-    fn delete_rows_inner(&mut self, at: u32, n: u32, move_cells: bool) {
+    fn delete_rows_inner(&mut self, at: u32, n: u32, move_cells: bool, rebase_pre: bool) {
         if n == 0 {
             return;
         }
@@ -1915,8 +1944,8 @@ impl Sheet {
             self.merges_dirty = true;
         }
         self.shift_notes(&shift);
-        self.shift_cf(&shift);
-        self.shift_dv(&shift);
+        self.shift_cf_with_rebase(&shift, rebase_pre);
+        self.shift_dv_with_rebase(&shift, rebase_pre);
         self.shift_sparklines(&shift);
         if let Some((fr, fc)) = self.freeze {
             let nf = if fr >= at.saturating_add(n) { fr - n } else { at.min(fr) };
@@ -1933,10 +1962,10 @@ impl Sheet {
     }
 
     pub fn insert_cols(&mut self, at: u32, n: u32) {
-        self.insert_cols_inner(at, n, true);
+        self.insert_cols_inner(at, n, true, false);
     }
 
-    fn insert_cols_inner(&mut self, at: u32, n: u32, move_cells: bool) {
+    fn insert_cols_inner(&mut self, at: u32, n: u32, move_cells: bool, rebase_pre: bool) {
         if n == 0 {
             return;
         }
@@ -1959,8 +1988,8 @@ impl Sheet {
             self.merges_dirty = true;
         }
         self.shift_notes(&shift);
-        self.shift_cf(&shift);
-        self.shift_dv(&shift);
+        self.shift_cf_with_rebase(&shift, rebase_pre);
+        self.shift_dv_with_rebase(&shift, rebase_pre);
         self.shift_sparklines(&shift);
         if let Some((fr, fc)) = self.freeze {
             if fc > at {
@@ -1980,7 +2009,7 @@ impl Sheet {
     /// Single-pass equivalent of inserting one column at each sorted original position in
     /// `shift.insertions`, processed from right to left. Coordinates move once; table column
     /// names and IDs keep the sequential right-to-left allocation order.
-    fn insert_mapped_cols(&mut self, shift: &MappedShift) {
+    fn insert_mapped_cols(&mut self, shift: &MappedShift, rebase_pre: bool) {
         let positions = shift.insertions;
         let Some(&min_at) = positions.first() else { return };
         let orphans = self.shift_array_and_hyperlink_ranges(shift);
@@ -1998,8 +2027,8 @@ impl Sheet {
             self.merges_dirty = true;
         }
         self.shift_notes(shift);
-        self.shift_cf(shift);
-        self.shift_dv(shift);
+        self.shift_cf_with_rebase(shift, rebase_pre);
+        self.shift_dv_with_rebase(shift, rebase_pre);
         self.shift_sparklines(shift);
         if let Some((fr, fc)) = self.freeze {
             let added = positions.partition_point(|&at| at < fc) as u32;
@@ -2067,10 +2096,10 @@ impl Sheet {
     }
 
     pub fn delete_cols(&mut self, at: u32, n: u32) {
-        self.delete_cols_inner(at, n, true);
+        self.delete_cols_inner(at, n, true, false);
     }
 
-    fn delete_cols_inner(&mut self, at: u32, n: u32, move_cells: bool) {
+    fn delete_cols_inner(&mut self, at: u32, n: u32, move_cells: bool, rebase_pre: bool) {
         if n == 0 {
             return;
         }
@@ -2093,8 +2122,8 @@ impl Sheet {
             self.merges_dirty = true;
         }
         self.shift_notes(&shift);
-        self.shift_cf(&shift);
-        self.shift_dv(&shift);
+        self.shift_cf_with_rebase(&shift, rebase_pre);
+        self.shift_dv_with_rebase(&shift, rebase_pre);
         self.shift_sparklines(&shift);
         if let Some((fr, fc)) = self.freeze {
             let nf = if fc >= at.saturating_add(n) { fc - n } else { at.min(fc) };
@@ -2772,16 +2801,82 @@ impl Sheet {
         self.sparklines_dirty = true;
     }
 
-    fn shift_cf(&mut self, shift: &MappedShift) {
+    fn shift_cf_with_rebase(&mut self, shift: &MappedShift, rebase_pre: bool) {
+        let own_name = self.name.clone();
         self.cf_dirty |= !self.cf.blocks.is_empty();
-        for block in &mut self.cf.blocks { shift_rule_ranges(&mut block.ranges, shift); }
+        for block in &mut self.cf.blocks {
+            let old_anchor = crate::transform::ranges_anchor(&block.ranges);
+            shift_rule_ranges(&mut block.ranges, shift);
+            if rebase_pre
+                && let (Some((or, oc)), Some((nr, nc))) =
+                    (old_anchor, crate::transform::ranges_anchor(&block.ranges))
+                && let Some((pr, pc)) = inv_mapped_shift_cell(shift, nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                crate::transform::translate_cf_block_rules(block, dr, dc, &own_name);
+            }
+        }
         self.cf.blocks.retain(|block| !block.ranges.is_empty());
     }
 
-    fn shift_dv(&mut self, shift: &MappedShift) {
+    fn shift_dv_with_rebase(&mut self, shift: &MappedShift, rebase_pre: bool) {
+        let own_name = self.name.clone();
         self.dv_dirty |= !self.dv.is_empty();
-        for rule in &mut self.dv { shift_rule_ranges(&mut rule.ranges, shift); }
+        for rule in &mut self.dv {
+            let old_anchor = crate::transform::ranges_anchor(&rule.ranges);
+            shift_rule_ranges(&mut rule.ranges, shift);
+            if rebase_pre
+                && let (Some((or, oc)), Some((nr, nc))) =
+                    (old_anchor, crate::transform::ranges_anchor(&rule.ranges))
+                && let Some((pr, pc)) = inv_mapped_shift_cell(shift, nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                crate::transform::translate_dv_formulas(rule, dr, dc, &own_name);
+            }
+        }
         self.dv.retain(|rule| !rule.ranges.is_empty());
+    }
+}
+
+fn inv_mapped_shift_axis(shift: &MappedShift, new_v: u32) -> Option<u32> {
+    let limit = shift.axis_limit();
+    if new_v >= limit {
+        return None;
+    }
+    if !shift.insertions.is_empty() {
+        let (mut lo, mut hi) = (0u32, new_v);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if shift.map_bounded(mid).is_some_and(|v| v < new_v) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return shift.map_bounded(lo).filter(|&v| v == new_v).map(|_| lo);
+    }
+    if shift.n == 0 {
+        return Some(new_v);
+    }
+    if shift.delete {
+        if new_v < shift.at {
+            Some(new_v)
+        } else {
+            new_v.checked_add(shift.n).filter(|&v| v < limit)
+        }
+    } else if new_v < shift.at {
+        Some(new_v)
+    } else if new_v < shift.at.saturating_add(shift.n) {
+        None
+    } else {
+        Some(new_v - shift.n)
+    }
+}
+
+fn inv_mapped_shift_cell(shift: &MappedShift, row: u32, col: u32) -> Option<(u32, u32)> {
+    match shift.axis {
+        crate::refs::Axis::Row => inv_mapped_shift_axis(shift, row).map(|r| (r, col)),
+        crate::refs::Axis::Col => inv_mapped_shift_axis(shift, col).map(|c| (row, c)),
     }
 }
 
@@ -3146,11 +3241,11 @@ impl CellShift {
         let sheet = &mut wb.sheets[sheet_idx];
         let n = self.count();
         if self.insert {
-            if !crate::cells::try_insert(sheet, self.rect, self.direction, n) {
+            if !crate::cells::try_insert_with_rebase(sheet, self.rect, self.direction, n, true) {
                 return false;
             }
         } else {
-            crate::cells::delete(sheet, self.rect, self.direction, n);
+            crate::cells::delete_with_rebase(sheet, self.rect, self.direction, n, true);
         }
         self.update_references(wb, sheet_idx);
         true
@@ -3190,9 +3285,12 @@ impl crate::model::Workbook {
     /// snapshots may omit defined names and other workbook references as well as
     /// the row journal. The reference pass also records pivot shifts exactly once.
     pub fn replay_snapshot_structure(&mut self, sheet_idx: usize, op: &Structural) {
+        let rebase_pre = self.biff8_source.is_some()
+            && self.path.is_some()
+            && biff8_row_op(sheet_idx, op).is_some();
         let Some(sheet) = self.sheets.get_mut(sheet_idx) else { return };
-        sheet.apply_structural_structure_only(op);
-        if self.biff8_source.is_some() && self.path.is_some()
+        sheet.apply_structural_structure_only_inner(op, rebase_pre);
+        if rebase_pre
             && let Some(row_op) = biff8_row_op(sheet_idx, op)
         {
             crate::transform::CoordTransform::from_structural(sheet_idx, op).apply_workbook_references(self);
@@ -3253,16 +3351,16 @@ fn apply_structural_wb_inner(
     let borders = inherit_borders.then(|| InsertedBorders::plan(sheet, &wb.styles, op)).flatten();
     let mut deferred_fills = if let Structural::InsertRows { at, n } = *op {
         if with_table_fills {
-            sheet.insert_rows_deferred_fills(at, n)
+            sheet.insert_rows_deferred_fills(at, n, true)
         } else {
             let shift = (Structural::InsertRows { at, n }).reference_shift();
-            sheet.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true);
+            sheet.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true, true);
             sheet.extend_table_dv_for_row_insert(at, n);
             sheet.adjust_tables_for_row_insert(at, n);
             Vec::new()
         }
     } else {
-        sheet.apply_structural(op);
+        sheet.apply_structural_with_rebase(op, true);
         Vec::new()
     };
     if let Some(borders) = borders {
@@ -3401,7 +3499,7 @@ pub(crate) fn insert_rows_at_positions(wb: &mut crate::model::Workbook, sheet_id
         }
         let map = MappedShift { shift: &shift, insertions: grouped };
         let sheet = &mut wb.sheets[sheet_idx];
-        sheet.insert_mapped_rows(&map);
+        sheet.insert_mapped_rows(&map, true);
         for plan in borders { plan.apply(sheet, &mut wb.styles); }
         let max_row = crate::sync::MAX_ROWS - 1;
         for table in &mut sheet.tables {
@@ -3461,7 +3559,7 @@ pub(crate) fn insert_cols_at_positions(wb: &mut crate::model::Workbook, sheet_id
         .has_in_place_advanced_filter(&wb.styles, wb.date_system)
         .then(|| sheet.hidden_rows.clone());
     let shift = (Structural::InsertCols { at, n: 1 }).reference_shift();
-    sheet.insert_mapped_cols(&MappedShift { shift: &shift, insertions: positions });
+    sheet.insert_mapped_cols(&MappedShift { shift: &shift, insertions: positions }, true);
     if inherit_borders {
         let has_any_border = (0..wb.styles.len()).any(|id| {
             wb.styles
@@ -3812,13 +3910,17 @@ impl Sheet {
     /// Delete multiple sorted/unsorted closed row intervals `[(r1, r2), ...]` in a single pass
     /// over cells, styles, axis spans, hidden intervals, and sheet metadata (`O(affected_pages + K)`).
     pub fn delete_row_intervals(&mut self, intervals: &[(u32, u32)]) {
+        self.delete_row_intervals_inner(intervals, false);
+    }
+
+    fn delete_row_intervals_inner(&mut self, intervals: &[(u32, u32)], rebase_pre: bool) {
         let Some(del_map) = RowDeleteMap::from_intervals(intervals) else {
             return;
         };
         self.separate_table_filter();
         if del_map.intervals.len() == 1 {
             let (lo, hi) = del_map.intervals[0];
-            self.delete_rows(lo, hi - lo + 1);
+            self.delete_rows_inner(lo, hi - lo + 1, true, rebase_pre);
             return;
         }
         let min_at = del_map.min_at();
@@ -4004,8 +4106,10 @@ impl Sheet {
         }
 
         if !self.cf.blocks.is_empty() {
+            let own_name = self.name.clone();
             self.cf_dirty = true;
             for block in &mut self.cf.blocks {
+                let old_anchor = crate::transform::ranges_anchor(&block.ranges);
                 block.ranges.retain_mut(|(r1, _, r2, _)| {
                     if *r1 == 0 && *r2 == 1_048_575 {
                         return true;
@@ -4017,13 +4121,23 @@ impl Sheet {
                     *r2 = b;
                     true
                 });
+                if rebase_pre
+                    && let (Some((or, oc)), Some((nr, nc))) =
+                        (old_anchor, crate::transform::ranges_anchor(&block.ranges))
+                    && let Some(pr) = del_map.inverse_map(nr)
+                {
+                    let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(nc) - i64::from(oc));
+                    crate::transform::translate_cf_block_rules(block, dr, dc, &own_name);
+                }
             }
             self.cf.blocks.retain(|b| !b.ranges.is_empty());
         }
 
         if !self.dv.is_empty() {
+            let own_name = self.name.clone();
             self.dv_dirty = true;
             for rule in &mut self.dv {
+                let old_anchor = crate::transform::ranges_anchor(&rule.ranges);
                 rule.ranges.retain_mut(|(r1, _, r2, _)| {
                     if *r1 == 0 && *r2 == 1_048_575 {
                         return true;
@@ -4035,6 +4149,14 @@ impl Sheet {
                     *r2 = b;
                     true
                 });
+                if rebase_pre
+                    && let (Some((or, oc)), Some((nr, nc))) =
+                        (old_anchor, crate::transform::ranges_anchor(&rule.ranges))
+                    && let Some(pr) = del_map.inverse_map(nr)
+                {
+                    let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(nc) - i64::from(oc));
+                    crate::transform::translate_dv_formulas(rule, dr, dc, &own_name);
+                }
             }
             self.dv.retain(|r| !r.ranges.is_empty());
         }
@@ -4355,7 +4477,7 @@ pub fn delete_row_intervals_wb(
     };
     let had_adv = wb.has_in_place_advanced_filter(sheet_idx);
     let filters_before = wb.sheets[sheet_idx].filters().count();
-    wb.sheets[sheet_idx].delete_row_intervals(&del_map.intervals);
+    wb.sheets[sheet_idx].delete_row_intervals_inner(&del_map.intervals, true);
     if !had_adv {
         if wb.sheets[sheet_idx].filters().count() < filters_before {
             let hidden = wb.filtered_rows_for_sheet(sheet_idx);
@@ -4506,7 +4628,13 @@ pub fn delete_row_intervals_wb(
             }
         }
         for dv in sheet.dv.iter_mut() {
-            let f1 = del_map.rewrite_formula(&dv.f1, &own_name, &target_name);
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
+            let f1 = if inline_list {
+                dv.f1.clone()
+            } else {
+                del_map.rewrite_formula(&dv.f1, &own_name, &target_name)
+            };
             let f2 = del_map.rewrite_formula(&dv.f2, &own_name, &target_name);
             sheet.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
             (dv.f1, dv.f2) = (f1, f2);
@@ -5478,5 +5606,237 @@ mod wave5_structural_tests {
             wb_adv.sheet(0).hidden_rows.contains(&1),
             "active in-place advanced filter row must survive DeleteCols dropping unrelated table"
         );
+    }
+
+    #[test]
+    fn ocr_h7_cf_dv_formula_rebasing_on_delete_permute_insert_and_intervals() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::dv::{DataValidation, DvKind};
+
+        // 1. Delete row 1 on A1:A5 rebases relative CF & DV formulas while keeping absolute/inline rules accurate.
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 4, 0)],
+                rules: vec![
+                    CfRule { kind: CfKind::Expr { formula: "=A1>0".into(), dxf: 0 }, stop: false, priority: 1 },
+                    CfRule { kind: CfKind::Expr { formula: "=A1>$B$2".into(), dxf: 0 }, stop: false, priority: 2 },
+                    CfRule { kind: CfKind::Expr { formula: "=A1>$B$1".into(), dxf: 0 }, stop: false, priority: 3 },
+                ],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 4, 0)],
+                kind: DvKind::Custom,
+                f1: "=A1>0".into(),
+                ..Default::default()
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 4, 1)],
+                kind: DvKind::List,
+                f1: "\"A1,B1\"".into(),
+                ..Default::default()
+            });
+        }
+        apply_structural_wb(&mut wb, 0, &Structural::DeleteRows { at: 0, n: 1 });
+        assert_eq!(wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 3, 0)]);
+        assert_eq!(
+            wb.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>0".into(), dxf: 0 }
+        );
+        assert_eq!(
+            wb.sheet(0).cf.blocks[0].rules[1].kind,
+            CfKind::Expr { formula: "=A1>$B$1".into(), dxf: 0 }
+        );
+        assert_eq!(
+            wb.sheet(0).cf.blocks[0].rules[2].kind,
+            CfKind::Expr { formula: "=A1>#REF!".into(), dxf: 0 }
+        );
+        assert_eq!(wb.sheet(0).dv[0].ranges, vec![(0, 0, 3, 0)]);
+        assert_eq!(wb.sheet(0).dv[0].f1, "=A1>0");
+        assert_eq!(wb.sheet(0).dv[1].f1, "\"A1,B1\"");
+
+        // 2. Delete col A on A1:C1 rebases col-relative formulas.
+        let mut wb_col = Workbook::new_blank();
+        wb_col.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 2)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=A1>$B$1".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        apply_structural_wb(&mut wb_col, 0, &Structural::DeleteCols { at: 0, n: 1 });
+        assert_eq!(wb_col.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 0, 1)]);
+        assert_eq!(
+            wb_col.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>$A$1".into(), dxf: 0 }
+        );
+
+        // 3. Permute row 1 -> row 4 and col A -> col D rebase relative anchor while moving absolute ref.
+        let mut wb_perm = Workbook::new_blank();
+        wb_perm.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=A1>$B$1".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        move_rows_wb(&mut wb_perm, 0, 0, 1, 4);
+        assert_eq!(
+            wb_perm.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>$B$4".into(), dxf: 0 }
+        );
+
+        let mut wb_perm_c = Workbook::new_blank();
+        wb_perm_c.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 4)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=A1>$A$2".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        move_cols_wb(&mut wb_perm_c, 0, 0, 1, 4);
+        assert_eq!(
+            wb_perm_c.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>$D$2".into(), dxf: 0 }
+        );
+
+        // 4. Insert row 1 on full-column A:A keeps relative A1 anchored at A1 without corrupting foreign Sheet2!B1.
+        let mut wb_full = Workbook::new_blank();
+        wb_full.sheets.push(Sheet::new("Sheet2"));
+        wb_full.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, crate::sync::MAX_ROWS - 1, 0)],
+            rules: vec![
+                CfRule { kind: CfKind::Expr { formula: "=A1>$B$1".into(), dxf: 0 }, stop: false, priority: 1 },
+                CfRule { kind: CfKind::Expr { formula: "=A1>Sheet2!B1".into(), dxf: 0 }, stop: false, priority: 2 },
+            ],
+            pivot: false,
+        });
+        apply_structural_wb(&mut wb_full, 0, &Structural::InsertRows { at: 0, n: 1 });
+        assert_eq!(
+            wb_full.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>$B$2".into(), dxf: 0 }
+        );
+        assert_eq!(
+            wb_full.sheet(0).cf.blocks[0].rules[1].kind,
+            CfKind::Expr { formula: "=A1>Sheet2!B1".into(), dxf: 0 }
+        );
+
+        // 5. `delete_row_intervals_wb` rebases CF & DV across multi-interval deletes.
+        let mut wb_iv = Workbook::new_blank();
+        wb_iv.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=A1>$B$4".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb_iv.sheet_mut(0).dv.push(DataValidation {
+            ranges: vec![(0, 0, 4, 0)],
+            kind: DvKind::Custom,
+            f1: "=A1>$B$4".into(),
+            ..Default::default()
+        });
+        delete_row_intervals_wb(&mut wb_iv, 0, &[(0, 0), (2, 2)]);
+        assert_eq!(wb_iv.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 2, 0)]);
+        assert_eq!(
+            wb_iv.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A1>$B$2".into(), dxf: 0 }
+        );
+        assert_eq!(wb_iv.sheet(0).dv[0].ranges, vec![(0, 0, 2, 0)]);
+        assert_eq!(wb_iv.sheet(0).dv[0].f1, "=A1>$B$2");
+    }
+
+    #[test]
+    fn ocr_h7_cell_shift_shifts_cf_dv_ranges_rebases_formulas_and_roundtrips_patch() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::dv::{DataValidation, DvKind};
+        use crate::cell_shift_patch::CellShiftPatch;
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // Block 0: A1:A5 wholly in band col A
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 4, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr { formula: "=A1>0".into(), dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            // Block 1: A1:B2 spanning band col A into col B
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr { formula: "=A1>0".into(), dxf: 0 },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 1, 0)],
+                kind: DvKind::Custom,
+                f1: "=A1>0".into(),
+                ..Default::default()
+            });
+        }
+
+        // Insert 1 cell down at A1 -> Block 0 shifts to A2:A6 (`=A2>0`), Block 1 splits to A2:A3 + B1:B2.
+        let ins = CellShift::new((0, 0, 0, 0), crate::cells::Shift::Vertical, true);
+        let patch_ins = CellShiftPatch::prepare(&wb, 0, ins).unwrap();
+        let mut via_patch = wb.clone();
+        assert!(ins.apply(&mut wb, 0));
+        assert_eq!(wb.sheet(0).cf.blocks[0].ranges, vec![(1, 0, 5, 0)]);
+        assert_eq!(
+            wb.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A2>0".into(), dxf: 0 }
+        );
+        assert_eq!(wb.sheet(0).cf.blocks[1].ranges, vec![(1, 0, 2, 0), (0, 1, 1, 1)]);
+        assert_eq!(wb.sheet(0).dv[0].ranges, vec![(1, 0, 2, 0)]);
+        assert_eq!(wb.sheet(0).dv[0].f1, "=A2>0");
+        assert!(patch_ins.apply(&mut via_patch, true));
+        assert_eq!(via_patch.sheet(0).cf, wb.sheet(0).cf);
+        assert_eq!(via_patch.sheet(0).dv, wb.sheet(0).dv);
+        assert!(patch_ins.apply(&mut via_patch, false));
+        assert_eq!(via_patch.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 4, 0)]);
+
+        // Delete A2:A3 completely removes DV rule and leaves only B1:B2 in Block 1 rebased to `=B1>0`!
+        let del = CellShift::new((1, 0, 2, 0), crate::cells::Shift::Vertical, false);
+        let patch_del = CellShiftPatch::prepare(&wb, 0, del).unwrap();
+        let wire = serde_json::to_string(&patch_del).unwrap();
+        let decoded: CellShiftPatch = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+        let mut via_del = wb.clone();
+        assert!(del.apply(&mut wb, 0));
+        assert_eq!(wb.sheet(0).cf.blocks[0].ranges, vec![(1, 0, 3, 0)]);
+        assert_eq!(
+            wb.sheet(0).cf.blocks[0].rules[0].kind,
+            CfKind::Expr { formula: "=A2>0".into(), dxf: 0 }
+        );
+        assert_eq!(wb.sheet(0).cf.blocks[1].ranges, vec![(0, 1, 1, 1)]);
+        assert_eq!(
+            wb.sheet(0).cf.blocks[1].rules[0].kind,
+            CfKind::Expr { formula: "=B1>0".into(), dxf: 0 }
+        );
+        assert!(wb.sheet(0).dv.is_empty(), "wholly deleted DV rule must be removed");
+
+        assert!(decoded.apply(&mut via_del, true));
+        assert_eq!(via_del.sheet(0).cf, wb.sheet(0).cf);
+        assert!(via_del.sheet(0).dv.is_empty());
+        assert!(decoded.apply(&mut via_del, false));
+        assert_eq!(via_del.sheet(0).dv.len(), 1);
+        assert_eq!(via_del.sheet(0).dv[0].ranges, vec![(1, 0, 2, 0)]);
     }
 }

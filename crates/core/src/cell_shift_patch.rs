@@ -893,24 +893,24 @@ impl SourceGeometry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct NameChange {
-    name: String,
-    scope: Option<usize>,
-    before: String,
-    after: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameChange {
+    pub name: String,
+    pub scope: Option<usize>,
+    pub before: String,
+    pub after: String,
 }
 
-fn shared_name(name: &str) -> bool {
+pub(crate) fn shared_name(name: &str) -> bool {
     !name.starts_with("_sc_src_") // Legacy import definitions may contain local file paths.
 }
 
-fn valid_defined_name(name: &str, scope: Option<usize>) -> bool {
+pub(crate) fn valid_defined_name(name: &str, scope: Option<usize>) -> bool {
     !name.is_empty() && name.chars().count() <= 255 && shared_name(name)
         && scope.is_none_or(|index| index < crate::sync::MAX_SHEET_INDEX)
 }
 
-fn valid_name_formula(text: &str) -> bool {
+pub(crate) fn valid_name_formula(text: &str) -> bool {
     text.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
 }
 
@@ -922,11 +922,20 @@ struct SourceChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct RuleChange<T> {
-    sheet: usize,
-    index: usize,
-    before: T,
-    after: T,
+pub struct RuleChange<T> {
+    pub sheet: usize,
+    pub index: usize,
+    pub before: T,
+    pub after: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCalcColChange {
+    pub sheet: usize,
+    pub table: String,
+    pub column: String,
+    pub before: String,
+    pub after: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1102,6 +1111,12 @@ pub struct CellShiftPatch {
     ignored_errors: Vec<ShiftPoint<bool>>,
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_dv: Option<(Vec<DataValidation>, Vec<DataValidation>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_calc_cols: Vec<TableCalcColChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charts: Vec<ChartRefChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1131,6 +1146,12 @@ struct CellShiftPatchWire {
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
     #[serde(default)]
+    target_cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
+    #[serde(default)]
+    target_dv: Option<(Vec<DataValidation>, Vec<DataValidation>)>,
+    #[serde(default)]
+    table_calc_cols: Vec<TableCalcColChange>,
+    #[serde(default)]
     charts: Vec<ChartRefChange>,
     #[serde(default)]
     sparklines: Vec<SparklinePointChange>,
@@ -1158,6 +1179,9 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             ignored_errors: w.ignored_errors,
             cf: w.cf,
             dv: w.dv,
+            target_cf: w.target_cf,
+            target_dv: w.target_dv,
+            table_calc_cols: w.table_calc_cols,
             charts: w.charts,
             sparklines: w.sparklines,
             sources: w.sources,
@@ -1193,6 +1217,7 @@ impl CellShiftPatch {
         sheets.extend(self.cells.iter().map(|c| c.sheet));
         sheets.extend(self.cf.iter().map(|c| c.sheet));
         sheets.extend(self.dv.iter().map(|c| c.sheet));
+        sheets.extend(self.table_calc_cols.iter().map(|t| t.sheet));
         sheets.extend(self.charts.iter().map(|c| c.sheet));
         sheets.extend(self.sparklines.iter().map(|s| s.sheet));
         sheets.extend(self.names.iter().filter_map(|n| n.scope));
@@ -1280,6 +1305,18 @@ impl CellShiftPatch {
                         + crate::undo::estimate_dv_bytes(&r.after)
                 })
                 .sum::<usize>()
+            + self.target_cf.as_ref().map_or(0, |(a, b)| {
+                crate::undo::estimate_cf_sheet_bytes(a) + crate::undo::estimate_cf_sheet_bytes(b)
+            })
+            + self.target_dv.as_ref().map_or(0, |(a, b)| {
+                crate::undo::estimate_dv_slice_bytes(a) + crate::undo::estimate_dv_slice_bytes(b)
+            })
+            + self.table_calc_cols.capacity() * size_of::<TableCalcColChange>()
+            + self
+                .table_calc_cols
+                .iter()
+                .map(|t| t.table.len() + t.column.len() + t.before.len() + t.after.len())
+                .sum::<usize>()
             + self.charts.capacity() * size_of::<ChartRefChange>()
             + self
                 .charts
@@ -1328,6 +1365,9 @@ impl CellShiftPatch {
             + self.ignored_errors.len()
             + self.cf.len()
             + self.dv.len()
+            + usize::from(self.target_cf.is_some())
+            + usize::from(self.target_dv.is_some())
+            + self.table_calc_cols.len()
             + self.charts.len()
             + self.sparklines.len()
             + self.sources.len()
@@ -1379,6 +1419,35 @@ impl CellShiftPatch {
                         .chain(&c.after.ranges)
                         .all(valid_rect)
             })
+            && self.target_cf.as_ref().is_none_or(|(before, after)| {
+                before != after
+                    && self.cf.iter().all(|c| c.sheet != self.sheet)
+                    && before
+                        .blocks
+                        .iter()
+                        .chain(&after.blocks)
+                        .all(|b| b.ranges.iter().all(valid_rect))
+            })
+            && self.target_dv.as_ref().is_none_or(|(before, after)| {
+                before != after
+                    && self.dv.iter().all(|c| c.sheet != self.sheet)
+                    && before
+                        .iter()
+                        .chain(after)
+                        .all(|d| d.ranges.iter().all(valid_rect))
+            })
+            && {
+                let mut seen = std::collections::HashSet::with_capacity(self.table_calc_cols.len());
+                self.table_calc_cols.iter().all(|t| {
+                    t.sheet < max_sheet
+                        && valid_excel_label(&t.table)
+                        && valid_excel_label(&t.column)
+                        && t.before != t.after
+                        && valid_name_formula(&t.before)
+                        && valid_name_formula(&t.after)
+                        && seen.insert((t.sheet, t.table.to_lowercase(), t.column.to_lowercase()))
+                })
+            }
             && {
                 let mut seen = std::collections::HashSet::with_capacity(self.charts.len());
                 self.charts.iter().all(|c| {
@@ -1452,6 +1521,9 @@ impl CellShiftPatch {
             merges: Vec::new(),
             cf: Vec::new(),
             dv: Vec::new(),
+            target_cf: None,
+            target_dv: None,
+            table_calc_cols: Vec::new(),
             charts: Vec::new(),
             sparklines: Vec::new(),
             sources: Vec::new(),
@@ -1572,24 +1644,33 @@ impl CellShiftPatch {
             }
             P::ConditionalAndValidation => {
                 for (idx, (a, b)) in wb.sheets.iter().zip(&result.sheets).enumerate() {
-                    for (index, (old, new)) in a.cf.blocks.iter().zip(&b.cf.blocks).enumerate() {
-                        if old != new {
-                            self.cf.push(RuleChange {
-                                sheet: idx,
-                                index,
-                                before: old.clone(),
-                                after: new.clone(),
-                            });
+                    if idx == sheet && a.cf.blocks.len() != b.cf.blocks.len() {
+                        self.target_cf = Some((a.cf.clone(), b.cf.clone()));
+                    } else {
+                        for (index, (old, new)) in a.cf.blocks.iter().zip(&b.cf.blocks).enumerate()
+                        {
+                            if old != new {
+                                self.cf.push(RuleChange {
+                                    sheet: idx,
+                                    index,
+                                    before: old.clone(),
+                                    after: new.clone(),
+                                });
+                            }
                         }
                     }
-                    for (index, (old, new)) in a.dv.iter().zip(&b.dv).enumerate() {
-                        if old != new {
-                            self.dv.push(RuleChange {
-                                sheet: idx,
-                                index,
-                                before: old.clone(),
-                                after: new.clone(),
-                            });
+                    if idx == sheet && a.dv.len() != b.dv.len() {
+                        self.target_dv = Some((a.dv.clone(), b.dv.clone()));
+                    } else {
+                        for (index, (old, new)) in a.dv.iter().zip(&b.dv).enumerate() {
+                            if old != new {
+                                self.dv.push(RuleChange {
+                                    sheet: idx,
+                                    index,
+                                    before: old.clone(),
+                                    after: new.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1678,8 +1759,31 @@ impl CellShiftPatch {
                         .collect();
                 }
             }
-            P::Tables
-            | P::Pivots
+            P::Tables => {
+                for (idx, (a, b)) in wb.sheets.iter().zip(&result.sheets).enumerate() {
+                    for (ta, tb) in a.tables.iter().zip(&b.tables) {
+                        if ta.calculated_columns == tb.calculated_columns {
+                            continue;
+                        }
+                        for col in &ta.columns {
+                            if let (Some(before), Some(after)) = (
+                                ta.calculated_columns.get(col),
+                                tb.calculated_columns.get(col),
+                            ) && before != after
+                            {
+                                self.table_calc_cols.push(TableCalcColChange {
+                                    sheet: idx,
+                                    table: ta.name.clone(),
+                                    column: col.clone(),
+                                    before: before.clone(),
+                                    after: after.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            P::Pivots
             | P::ArraysAndSpills
             | P::AutoFilter
             | P::ScenariosAndProtectedRanges
@@ -1795,6 +1899,12 @@ impl CellShiftPatch {
                 .sparklines
                 .iter()
                 .all(|p| wb.sheets.get(p.sheet).is_some())
+            && self.table_calc_cols.iter().all(|t| {
+                wb.sheets
+                    .get(t.sheet)
+                    .and_then(|s| s.tables.iter().find(|tb| tb.name == t.table))
+                    .is_some_and(|tb| tb.calculated_columns.contains_key(&t.column))
+            })
     }
 
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
@@ -1937,11 +2047,20 @@ impl CellShiftPatch {
                     && self.merges_complete(sheet, effective_op, forward)
             }
             P::ConditionalAndValidation => {
-                self.cf.iter().all(|c| {
-                    wb.sheets[c.sheet].cf.blocks[c.index] == *pick(&c.before, &c.after, !forward)
-                }) && self.dv.iter().all(|c| {
-                    wb.sheets[c.sheet].dv[c.index] == *pick(&c.before, &c.after, !forward)
-                })
+                self.target_cf
+                    .as_ref()
+                    .is_none_or(|(b, a)| sheet.cf == *pick(b, a, !forward))
+                    && self
+                        .target_dv
+                        .as_ref()
+                        .is_none_or(|(b, a)| sheet.dv == *pick(b, a, !forward))
+                    && self.cf.iter().all(|c| {
+                        wb.sheets[c.sheet].cf.blocks[c.index]
+                            == *pick(&c.before, &c.after, !forward)
+                    })
+                    && self.dv.iter().all(|c| {
+                        wb.sheets[c.sheet].dv[c.index] == *pick(&c.before, &c.after, !forward)
+                    })
             }
             P::Charts => self.charts_match(wb, forward, allow_missing_sources, eff_transform),
             P::Sparklines => self.sparklines_match(wb, forward, eff_transform),
@@ -1963,8 +2082,41 @@ impl CellShiftPatch {
                     !listed_ignored.contains(&(r, c)) && eff_transform.map_cell(r, c) != Some((r, c))
                 })
             }
-            P::Tables
-            | P::Pivots
+            P::Tables => {
+                let mut listed: std::collections::HashSet<(usize, &str, &str)> =
+                    std::collections::HashSet::with_capacity(self.table_calc_cols.len());
+                for t in &self.table_calc_cols {
+                    let expected = pick(&t.before, &t.after, !forward);
+                    let live = wb.sheets[t.sheet]
+                        .tables
+                        .iter()
+                        .find(|tb| tb.name == t.table)
+                        .and_then(|tb| tb.calculated_columns.get(&t.column));
+                    if live != Some(expected) {
+                        return false;
+                    }
+                    listed.insert((t.sheet, t.table.as_str(), t.column.as_str()));
+                }
+                let target_name = wb.sheets[self.sheet].name.as_str();
+                for (si, sh) in wb.sheets.iter().enumerate() {
+                    let own_name = sh.name.as_str();
+                    for tb in &sh.tables {
+                        for (col, formula) in &tb.calculated_columns {
+                            if listed.contains(&(si, tb.name.as_str(), col.as_str())) {
+                                continue;
+                            }
+                            if eff_transform.formula_may_be_affected(formula)
+                                && eff_transform.rewrite_formula(formula, target_name, own_name)
+                                    != *formula
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            P::Pivots
             | P::ArraysAndSpills
             | P::AutoFilter
             | P::ScenariosAndProtectedRanges
@@ -2224,6 +2376,16 @@ impl CellShiftPatch {
                 self.merge_history.install(sh, &self.merges, forward);
             }
             P::ConditionalAndValidation => {
+                if let Some((before, after)) = &self.target_cf {
+                    let sh = &mut wb.sheets[self.sheet];
+                    sh.cf.clone_from(pick(before, after, forward));
+                    sh.cf_dirty = true;
+                }
+                if let Some((before, after)) = &self.target_dv {
+                    let sh = &mut wb.sheets[self.sheet];
+                    sh.dv.clone_from(pick(before, after, forward));
+                    sh.dv_dirty = true;
+                }
                 for c in &self.cf {
                     let sh = &mut wb.sheets[c.sheet];
                     sh.cf.blocks[c.index].clone_from(pick(&c.before, &c.after, forward));
@@ -2319,8 +2481,18 @@ impl CellShiftPatch {
                     sh.ignored_errors_dirty = true;
                 }
             }
-            P::Tables
-            | P::Pivots
+            P::Tables => {
+                for t in &self.table_calc_cols {
+                    let sh = &mut wb.sheets[t.sheet];
+                    if let Some(tb) = sh.tables.iter_mut().find(|tb| tb.name == t.table)
+                        && let Some(slot) = tb.calculated_columns.get_mut(&t.column)
+                    {
+                        slot.clone_from(pick(&t.before, &t.after, forward));
+                        sh.tables_dirty = true;
+                    }
+                }
+            }
+            P::Pivots
             | P::ArraysAndSpills
             | P::AutoFilter
             | P::ScenariosAndProtectedRanges
@@ -2512,5 +2684,66 @@ mod palette_perf_tests {
             assert!(!invalid.apply(&mut wb, true));
             assert_eq!(wb.sheet(0).explicit_style_of(0, 0), Some(sid));
         }
+    }
+
+    #[test]
+    fn ocr_h11_structural_undo_and_cell_shift_patch_track_foreign_table_calc_cols() {
+        use crate::table::Table;
+        use crate::undo::{UndoStack, snapshot_structure};
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let mut s2 = Sheet::new("Calc");
+        let mut calc_cols = std::collections::BTreeMap::new();
+        calc_cols.insert("Val".into(), "Data!A1*2".into());
+        s2.tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 2, 0),
+            columns: vec!["Val".into()],
+            column_ids: vec![1],
+            header_row: true,
+            calculated_columns: calc_cols,
+            ..Default::default()
+        });
+        wb.sheets.push(s2);
+
+        // 1. Structural insert row + UndoStack tracks & restores foreign table calculated_columns.
+        let mut undo = UndoStack::new();
+        let op = crate::structural::Structural::InsertRows { at: 0, n: 1 };
+        let snap = snapshot_structure(&wb, 0, &op);
+        crate::structural::apply_structural_wb(&mut wb, 0, &op);
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A2*2");
+        let after_snap = snap.capture_after(&wb);
+        undo.push_structure("InsertRow", snap, after_snap, (0, 0, 0));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A1*2");
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A2*2");
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+
+        // 2. CellShiftPatch captures foreign table calculated_columns, roundtrips JSON, and CAS-checks.
+        let shift = CellShift::new((0, 0, 0, 0), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, shift).unwrap();
+        assert_eq!(patch.table_calc_cols.len(), 1);
+        assert_eq!(patch.table_calc_cols[0].before, "Data!A1*2");
+        assert_eq!(patch.table_calc_cols[0].after, "Data!A2*2");
+        let json = serde_json::to_string(&patch).unwrap();
+        let decoded: CellShiftPatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, patch);
+        assert!(decoded.apply(&mut wb, true));
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A2*2");
+
+        // Concurrent mutation to foreign calculated_columns rejects undo CAS.
+        wb.sheets[1].tables[0]
+            .calculated_columns
+            .insert("Val".into(), "Data!A2*9".into());
+        assert!(!decoded.matches(&wb, false));
+        wb.sheets[1].tables[0]
+            .calculated_columns
+            .insert("Val".into(), "Data!A2*2".into());
+        assert!(decoded.apply(&mut wb, false));
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A1*2");
     }
 }

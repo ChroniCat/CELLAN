@@ -151,11 +151,18 @@ impl SheetApp {
         let si = self.sheet_idx;
         let before = self.wb.sheet(si).dv.clone();
         if let Some((clip, movement)) = self.clipboard.clip.as_ref().zip(movement) {
+            let ext_move = movement.to_external_ref_change();
             let source = self.wb.sheet_mut(clip.sheet);
-            let old = (clip.sheet != si).then(|| source.dv.clone());
+            let old = (clip.sheet != si).then(|| {
+                history
+                    .original_dv(source.identity)
+                    .map_or_else(|| source.dv.clone(), |dv| dv.to_vec())
+            });
+            history.restore_original_dv(source);
             super::CopiedValidations::remove_from_source(
                 source, clip.rect, clip.source_rows.as_deref(), clip.source_cols.as_deref(),
             );
+            sheetcore::undo::MoveReferences::rewrite_sheet_dv(source, &ext_move);
             if let Some(old) = old {
                 history.record_pasted_dv(source, old);
             }

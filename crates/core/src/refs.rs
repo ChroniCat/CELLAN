@@ -299,22 +299,23 @@ enum AxisMapperKind<'a> {
 struct AxisMapper<'a> {
     kind: AxisMapperKind<'a>,
     ext_book: Option<&'a ExternalBookMatcher>,
+    translate_target_only: bool,
 }
 
 impl<'a> AxisMapper<'a> {
     #[inline]
     fn mapped(ms: &'a MappedShift<'a>) -> Self {
-        Self { kind: AxisMapperKind::Mapped(ms), ext_book: None }
+        Self { kind: AxisMapperKind::Mapped(ms), ext_book: None, translate_target_only: false }
     }
 
     #[inline]
     fn mapped_ext(ms: &'a MappedShift<'a>, ext_book: Option<&'a ExternalBookMatcher>) -> Self {
-        Self { kind: AxisMapperKind::Mapped(ms), ext_book }
+        Self { kind: AxisMapperKind::Mapped(ms), ext_book, translate_target_only: false }
     }
 
     #[inline]
     fn biff8_row_insert(ms: &'a MappedShift<'a>) -> Self {
-        Self { kind: AxisMapperKind::Biff8RowInsert(ms), ext_book: None }
+        Self { kind: AxisMapperKind::Biff8RowInsert(ms), ext_book: None, translate_target_only: false }
     }
 
     #[inline]
@@ -325,12 +326,12 @@ impl<'a> AxisMapper<'a> {
         at: u32,
         ext_book: Option<&'a ExternalBookMatcher>,
     ) -> Self {
-        Self { kind: AxisMapperKind::Permute { shift, from, n, at }, ext_book }
+        Self { kind: AxisMapperKind::Permute { shift, from, n, at }, ext_book, translate_target_only: false }
     }
 
     #[inline]
     fn lift_biff8_bottom(shift: &'a Shift, extra: u32) -> Self {
-        Self { kind: AxisMapperKind::LiftBiff8Bottom { shift, extra }, ext_book: None }
+        Self { kind: AxisMapperKind::LiftBiff8Bottom { shift, extra }, ext_book: None, translate_target_only: false }
     }
 }
 
@@ -408,37 +409,50 @@ impl AxisMapper<'_> {
         }
     }
 
-    fn map_reference_range(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+    /// Map a range `[a, b]` along the active axis. Returns `(mapped_a, mapped_b, swapped)` where
+    /// `swapped == true` indicates the returned pair inverted the original `(a, b)` endpoint order
+    /// (e.g. normalizing a reversed range `5:2` -> `2:5`, or a permutation moving `a` past `b`),
+    /// so callers MUST swap the corresponding axis `$` absolute flags to keep locks on their
+    /// original endpoints.
+    fn map_reference_range(&self, a: u32, b: u32) -> Option<(u32, u32, bool)> {
         match &self.kind {
-            AxisMapperKind::Mapped(ms) => ms.map_reference_range(a, b),
+            AxisMapperKind::Mapped(ms) => {
+                let (lo, hi) = ms.map_reference_range(a, b)?;
+                Some((lo, hi, a > b))
+            }
             AxisMapperKind::Biff8RowInsert(ms) => {
                 let (first, last) = ms.map_reference_range(a, b)?;
                 let bottom = u32::from(u16::MAX);
                 // Only an existing range ending at the BIFF8 grid edge is pinned.
                 // Never project a typed overflow or silently move an off-grid start.
-                if a.min(b) == 0 && a.max(b) == bottom {
-                    Some((0, bottom))
+                let (lo, hi) = if a.min(b) == 0 && a.max(b) == bottom {
+                    (0, bottom)
                 } else if a.max(b) == bottom && first <= bottom {
-                    Some((first, last.min(bottom)))
+                    (first, last.min(bottom))
                 } else {
-                    Some((first, last))
-                }
+                    (first, last)
+                };
+                Some((lo, hi, a > b))
             }
             AxisMapperKind::Permute { from, n, at, .. } => {
-                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                let (rlo, rhi) = if a <= b { (a, b) } else { (b, a) };
                 let lo = (*from).min(*at);
                 let hi = (*from + *n).max(*at + *n);
-                if b < lo || a >= hi {
-                    // 完全落在置换区间外：保持不动
-                    return Some((a, b));
+                if rhi < lo || rlo >= hi {
+                    // 完全落在置换区间外：保持原序不变
+                    return Some((a, b, false));
                 }
-                if a <= lo && b >= hi - 1 {
-                    // 完整覆盖整个置换区间：包含的行列集合不变
-                    return Some((a, b));
+                if rlo <= lo && rhi >= hi - 1 {
+                    // 完整覆盖整个置换区间：包含的行列集合不变，保持原序不变
+                    return Some((a, b, false));
                 }
                 let na = permute_index(a, *from, *n, *at);
                 let nb = permute_index(b, *from, *n, *at);
-                Some((na.min(nb), na.max(nb)))
+                if na <= nb {
+                    Some((na, nb, false))
+                } else {
+                    Some((nb, na, true))
+                }
             }
             AxisMapperKind::LiftBiff8Bottom { extra, .. } => {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
@@ -447,7 +461,7 @@ impl AxisMapper<'_> {
                 } else {
                     hi
                 };
-                Some(if a <= b { (lo, nhi) } else { (nhi, lo) })
+                Some(if a <= b { (lo, nhi, false) } else { (nhi, lo, false) })
             }
         }
     }
@@ -681,6 +695,11 @@ impl RefBuf {
 enum RefChange {
     Unchanged,
     Replaced(RefBuf),
+    ReplacedRangeWithQual {
+        lhs: RefBuf,
+        repeated_qual: (usize, usize),
+        rhs: RefBuf,
+    },
 }
 
 struct ParsedRef {
@@ -709,6 +728,99 @@ impl ParsedRef {
             }
         }
     }
+
+    #[inline]
+    fn from_range_with_qual(
+        b: &[u8],
+        start: usize,
+        colon: usize,
+        qual_end: usize,
+        end: usize,
+        lhs: RefBuf,
+        rhs: RefBuf,
+    ) -> Self {
+        if lhs.as_bytes() == &b[start..colon] && rhs.as_bytes() == &b[qual_end..end] {
+            Self::unchanged(end)
+        } else {
+            Self {
+                end,
+                change: RefChange::ReplacedRangeWithQual {
+                    lhs,
+                    repeated_qual: (colon + 1, qual_end),
+                    rhs,
+                },
+            }
+        }
+    }
+}
+
+/// If `qual` is a sheet qualifier and `b[q..]` begins with an identical sheet qualifier
+/// terminated by `!`, return the byte offset immediately after `!`.
+fn match_repeated_qualifier(
+    b: &[u8],
+    formula: &str,
+    q: usize,
+    qual: QualRef<'_>,
+) -> Option<usize> {
+    match qual {
+        QualRef::LocalSheet(ref_sheet) => {
+            let end = consume_sheet_atom(b, q)?;
+            if b.get(end) != Some(&b'!') {
+                return None;
+            }
+            let raw = &formula[q..end];
+            let unquoted = raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"));
+            let name = unquoted.as_deref().unwrap_or(raw);
+            name.eq_ignore_ascii_case(ref_sheet).then_some(end + 1)
+        }
+        QualRef::ExternalSheet(book, ref_sheet) => {
+            let p = parse_quoted_ext_qualifier(b, formula, q)
+                .or_else(|| parse_ext_qualifier(b, formula, q))?;
+            if p.book_tok.eq_ignore_ascii_case(book)
+                && matches!(&p.sheet_part, ExtSheetPart::Single(s) if s.eq_ignore_ascii_case(ref_sheet))
+            {
+                Some(p.after_bang)
+            } else {
+                None
+            }
+        }
+        QualRef::Own | QualRef::ExternalOr3D => None,
+    }
+}
+
+/// Advance past a balanced `[...]` group starting at `b[i] == b'['`, honoring
+/// Excel's single-quote escape (`'x`) inside structured references with full UTF-8 safety.
+/// Returns `(end_offset, closed)`.
+pub(crate) fn skip_bracket_group_checked(b: &[u8], s: &str, mut i: usize) -> (usize, bool) {
+    let mut depth = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            i += 1;
+            if i < b.len() {
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        match b[i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            return (i, true);
+        }
+    }
+    (i, depth == 0)
+}
+
+/// Advance past a balanced `[...]` group starting at `b[i] == b'['`, honoring
+/// Excel's single-quote escape (`'x`) inside structured references with full UTF-8 safety.
+pub(crate) fn skip_bracket_group(b: &[u8], s: &str, i: usize) -> usize {
+    skip_bracket_group_checked(b, s, i).0
 }
 
 fn translated_axis(value: u32, offset: i64, absolute: bool, limit: i64) -> Option<u32> {
@@ -717,7 +829,13 @@ fn translated_axis(value: u32, offset: i64, absolute: bool, limit: i64) -> Optio
 }
 
 /// 整行引用也保留每一端自己的锁定标记；列方向偏移不影响它。
-fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: QualRef<'_>) -> Option<ParsedRef> {
+fn parse_row_ref(
+    b: &[u8],
+    formula: &str,
+    start: usize,
+    sh: &AxisMapper,
+    qualified: QualRef<'_>,
+) -> Option<ParsedRef> {
     let mut i = start;
     let abs1 = b.get(i) == Some(&b'$');
     i += usize::from(abs1);
@@ -729,7 +847,9 @@ fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: QualRef<'_>
     if b.get(i) != Some(&b':') {
         return None;
     }
-    i += 1;
+    let colon = i;
+    let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qualified);
+    i = repeated_end.unwrap_or(colon + 1);
     let abs2 = b.get(i) == Some(&b'$');
     i += usize::from(abs2);
     let second = i;
@@ -749,29 +869,59 @@ fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: QualRef<'_>
     }
     let mapped = match sh.translate {
         Some((dr, _)) => translated_axis(r1, dr, abs1, 1_048_576)
-            .zip(translated_axis(r2, dr, abs2, 1_048_576)),
+            .zip(translated_axis(r2, dr, abs2, 1_048_576))
+            .map(|(a, b)| (a, b, false)),
         None => sh.map_reference_range(r1, r2),
     };
-    let mut rb = RefBuf::new();
     match mapped {
-        Some((nr1, nr2)) => {
-            if abs1 {
-                rb.push_byte(b'$');
+        Some((nr1, nr2, swapped)) => {
+            let (out_abs1, out_abs2) = if swapped { (abs2, abs1) } else { (abs1, abs2) };
+            if let Some(q_end) = repeated_end {
+                let mut lhs = RefBuf::new();
+                if out_abs1 {
+                    lhs.push_byte(b'$');
+                }
+                lhs.push_u32(nr1 + 1);
+                let mut rhs = RefBuf::new();
+                if out_abs2 {
+                    rhs.push_byte(b'$');
+                }
+                rhs.push_u32(nr2 + 1);
+                Some(ParsedRef::from_range_with_qual(b, start, colon, q_end, i, lhs, rhs))
+            } else {
+                let mut rb = RefBuf::new();
+                if out_abs1 {
+                    rb.push_byte(b'$');
+                }
+                rb.push_u32(nr1 + 1);
+                rb.push_byte(b':');
+                if out_abs2 {
+                    rb.push_byte(b'$');
+                }
+                rb.push_u32(nr2 + 1);
+                Some(ParsedRef::from_buf(b, start, i, rb))
             }
-            rb.push_u32(nr1 + 1);
-            rb.push_byte(b':');
-            if abs2 {
-                rb.push_byte(b'$');
-            }
-            rb.push_u32(nr2 + 1);
         }
-        None => rb.push_bytes(b"#REF!"),
+        None => {
+            let mut end = i;
+            if b.get(end) == Some(&b'#') {
+                end += 1;
+            }
+            let mut rb = RefBuf::new();
+            rb.push_bytes(b"#REF!");
+            Some(ParsedRef::from_buf(b, start, end, rb))
+        }
     }
-    Some(ParsedRef::from_buf(b, start, i, rb))
 }
 
 /// 解析一个单元格引用或区域；识别但不需改动的引用也返回 `Unchanged`，以消费表名限定符。
-fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'_>) -> Option<ParsedRef> {
+fn parse_ref(
+    b: &[u8],
+    formula: &str,
+    start: usize,
+    sh: &AxisMapper,
+    qualified_sheet: QualRef<'_>,
+) -> Option<ParsedRef> {
     let mut i = start;
     let d1 = if b.get(i) == Some(&b'$') {
         i += 1;
@@ -785,7 +935,7 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
     }
     let letters = &b[ls..i];
     if letters.is_empty() {
-        return parse_row_ref(b, start, sh, qualified_sheet);
+        return parse_row_ref(b, formula, start, sh, qualified_sheet);
     }
     if letters.len() > 3 {
         return None;
@@ -805,7 +955,9 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
     // 整列引用 A:C
     if digits.is_empty() {
         if b.get(i) == Some(&b':') {
-            let mut j = i + 1;
+            let colon = i;
+            let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qualified_sheet);
+            let mut j = repeated_end.unwrap_or(colon + 1);
             let d3 = b.get(j) == Some(&b'$');
             j += usize::from(d3);
             let ls2 = j;
@@ -826,33 +978,59 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
                     }
                     let mapped = match sh.translate {
                         Some((_, dc)) => translated_axis(c1, dc, d1, 16_384)
-                            .zip(translated_axis(c2, dc, d3, 16_384)),
+                            .zip(translated_axis(c2, dc, d3, 16_384))
+                            .map(|(a, b)| (a, b, false)),
                         None => sh.map_reference_range(c1, c2),
                     };
-                    let mut rb = RefBuf::new();
-                    match mapped {
-                        Some((x, y)) => {
-                            if d1 {
-                                rb.push_byte(b'$');
+                    return match mapped {
+                        Some((x, y, swapped)) => {
+                            let (out_d1, out_d3) = if swapped { (d3, d1) } else { (d1, d3) };
+                            if let Some(q_end) = repeated_end {
+                                let mut lhs = RefBuf::new();
+                                if out_d1 {
+                                    lhs.push_byte(b'$');
+                                }
+                                lhs.push_col(x);
+                                let mut rhs = RefBuf::new();
+                                if out_d3 {
+                                    rhs.push_byte(b'$');
+                                }
+                                rhs.push_col(y);
+                                Some(ParsedRef::from_range_with_qual(
+                                    b, start, colon, q_end, j, lhs, rhs,
+                                ))
+                            } else {
+                                let mut rb = RefBuf::new();
+                                if out_d1 {
+                                    rb.push_byte(b'$');
+                                }
+                                rb.push_col(x);
+                                rb.push_byte(b':');
+                                if out_d3 {
+                                    rb.push_byte(b'$');
+                                }
+                                rb.push_col(y);
+                                Some(ParsedRef::from_buf(b, start, j, rb))
                             }
-                            rb.push_col(x);
-                            rb.push_byte(b':');
-                            if d3 {
-                                rb.push_byte(b'$');
-                            }
-                            rb.push_col(y);
                         }
-                        None => rb.push_bytes(b"#REF!"),
-                    }
-                    return Some(ParsedRef::from_buf(b, start, j, rb));
+                        None => {
+                            let mut end = j;
+                            if b.get(end) == Some(&b'#') {
+                                end += 1;
+                            }
+                            let mut rb = RefBuf::new();
+                            rb.push_bytes(b"#REF!");
+                            Some(ParsedRef::from_buf(b, start, end, rb))
+                        }
+                    };
                 }
             }
         }
         return None;
     }
 
-    // 函数名（LOG10( 之类）不是引用
-    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$') || is_ident_at(b, i) {
+    // 函数名（LOG10( 之类）或表名限定（Q1! 之类）不是单元格引用
+    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, i) {
         return None;
     }
     // 前面紧挨着字母/数字说明是更长标识符的一部分
@@ -862,9 +1040,12 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
 
     let c1 = col_index(letters)?;
     let r1 = row_index(digits)?;
-    // 区域：A1:B2
+    // 区域：A1:B2 或 Sheet2!A1:Sheet2!B5；若 `:` 后不是有效单元格终点（如 `A1:INDEX(...)`），
+    // 回落到独立处理左侧单元格 `A1` 而不是直接放弃。
     if b.get(i) == Some(&b':') {
-        let mut j = i + 1;
+        let colon = i;
+        let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qualified_sheet);
+        let mut j = repeated_end.unwrap_or(colon + 1);
         let d3 = if b.get(j) == Some(&b'$') {
             j += 1;
             true
@@ -886,61 +1067,107 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
         while j < b.len() && b[j].is_ascii_digit() {
             j += 1;
         }
-        if !letters2.is_empty() && !b[ds2..j].is_empty() {
-            if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
-                if b.get(j).is_some_and(|c| *c == b'(' || *c == b'$') || is_ident_at(b, j) {
-                    return None;
-                }
-                if !mapper_applies(sh, qualified_sheet) {
-                    return Some(ParsedRef::unchanged(j));
-                }
-                let none2 = (None::<u32>, None::<u32>);
-                if sh.translate.is_none() && (!allowed(sh, r1, c1) || !allowed(sh, r2, c2)) {
-                    return Some(ParsedRef::unchanged(j));
-                }
-                let (p1, p2) = if sh.translate.is_some() {
-                    (apply(sh, r1, c1, d2, d1), apply(sh, r2, c2, d4, d3))
-                } else if sh.axis == Axis::Row {
-                    // 已经 map 过了，不能再走 apply（否则平移两次）
-                    match sh.map_reference_range(r1, r2) {
-                        Some((x, y)) => ((Some(x), Some(c1)), (Some(y), Some(c2))),
-                        None => (none2, none2),
+        if !letters2.is_empty()
+            && !b[ds2..j].is_empty()
+            && !b
+                .get(j)
+                .is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!')
+            && !is_ident_at(b, j)
+            && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j]))
+        {
+            if !mapper_applies(sh, qualified_sheet) {
+                return Some(ParsedRef::unchanged(j));
+            }
+            let none2 = (None::<u32>, None::<u32>);
+            if sh.translate.is_none() && (!allowed(sh, r1, c1) || !allowed(sh, r2, c2)) {
+                return Some(ParsedRef::unchanged(j));
+            }
+            let (p1, p2, out_d1, out_d2, out_d3, out_d4) = if sh.translate.is_some() {
+                (
+                    apply(sh, r1, c1, d2, d1),
+                    apply(sh, r2, c2, d4, d3),
+                    d1,
+                    d2,
+                    d3,
+                    d4,
+                )
+            } else if sh.axis == Axis::Row {
+                // 已经 map 过了，不能再走 apply（否则平移两次）
+                match sh.map_reference_range(r1, r2) {
+                    Some((x, y, swapped)) => {
+                        let (nd2, nd4) = if swapped { (d4, d2) } else { (d2, d4) };
+                        ((Some(x), Some(c1)), (Some(y), Some(c2)), d1, nd2, d3, nd4)
                     }
-                } else {
-                    match sh.map_reference_range(c1, c2) {
-                        Some((x, y)) => ((Some(r1), Some(x)), (Some(r2), Some(y))),
-                        None => (none2, none2),
+                    None => (none2, none2, d1, d2, d3, d4),
+                }
+            } else {
+                match sh.map_reference_range(c1, c2) {
+                    Some((x, y, swapped)) => {
+                        let (nd1, nd3) = if swapped { (d3, d1) } else { (d1, d3) };
+                        ((Some(r1), Some(x)), (Some(r2), Some(y)), nd1, d2, nd3, d4)
                     }
-                };
-                let (nr1, nc1) = p1;
-                let (nr2, nc2) = p2;
-                let mut rb = RefBuf::new();
-                match (nr1, nc1, nr2, nc2) {
-                    (Some(a), Some(b1), Some(c), Some(d)) => {
-                        if d1 {
+                    None => (none2, none2, d1, d2, d3, d4),
+                }
+            };
+            let (nr1, nc1) = p1;
+            let (nr2, nc2) = p2;
+            return match (nr1, nc1, nr2, nc2) {
+                (Some(a), Some(b1), Some(c), Some(d)) => {
+                    if let Some(q_end) = repeated_end {
+                        let mut lhs = RefBuf::new();
+                        if out_d1 {
+                            lhs.push_byte(b'$');
+                        }
+                        lhs.push_col(b1);
+                        if out_d2 {
+                            lhs.push_byte(b'$');
+                        }
+                        lhs.push_u32(a + 1);
+                        let mut rhs = RefBuf::new();
+                        if out_d3 {
+                            rhs.push_byte(b'$');
+                        }
+                        rhs.push_col(d);
+                        if out_d4 {
+                            rhs.push_byte(b'$');
+                        }
+                        rhs.push_u32(c + 1);
+                        Some(ParsedRef::from_range_with_qual(
+                            b, start, colon, q_end, j, lhs, rhs,
+                        ))
+                    } else {
+                        let mut rb = RefBuf::new();
+                        if out_d1 {
                             rb.push_byte(b'$');
                         }
                         rb.push_col(b1);
-                        if d2 {
+                        if out_d2 {
                             rb.push_byte(b'$');
                         }
                         rb.push_u32(a + 1);
                         rb.push_byte(b':');
-                        if d3 {
+                        if out_d3 {
                             rb.push_byte(b'$');
                         }
                         rb.push_col(d);
-                        if d4 {
+                        if out_d4 {
                             rb.push_byte(b'$');
                         }
                         rb.push_u32(c + 1);
+                        Some(ParsedRef::from_buf(b, start, j, rb))
                     }
-                    _ => rb.push_bytes(b"#REF!"),
                 }
-                return Some(ParsedRef::from_buf(b, start, j, rb));
-            }
+                _ => {
+                    let mut end = j;
+                    if b.get(end) == Some(&b'#') {
+                        end += 1;
+                    }
+                    let mut rb = RefBuf::new();
+                    rb.push_bytes(b"#REF!");
+                    Some(ParsedRef::from_buf(b, start, end, rb))
+                }
+            };
         }
-        return None;
     }
 
     if !mapper_applies(sh, qualified_sheet) || !allowed(sh, r1, c1) {
@@ -948,6 +1175,7 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
     }
     let (nr, nc) = apply(sh, r1, c1, d2, d1);
     let mut rb = RefBuf::new();
+    let mut end = i;
     match (nr, nc) {
         (Some(r), Some(c)) => {
             if d1 {
@@ -959,9 +1187,14 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
             }
             rb.push_u32(r + 1);
         }
-        _ => rb.push_bytes(b"#REF!"),
+        _ => {
+            if b.get(end) == Some(&b'#') {
+                end += 1;
+            }
+            rb.push_bytes(b"#REF!");
+        }
     }
-    Some(ParsedRef::from_buf(b, start, i, rb))
+    Some(ParsedRef::from_buf(b, start, end, rb))
 }
 
 /// 平移或结构位移的统一出口
@@ -984,8 +1217,8 @@ fn apply(sh: &AxisMapper, r: u32, c: u32, row_absolute: bool, col_absolute: bool
 }
 
 fn mapper_applies(sh: &AxisMapper<'_>, qualified: QualRef<'_>) -> bool {
-    // 复制时带表名的相对引用也要移动；只有结构编辑才受目标表/目标工作簿限制。
-    if sh.translate.is_some() {
+    // 复制时带表名的相对引用也要移动；只有结构编辑（或定向反平移）才受目标表/目标工作簿限制。
+    if sh.translate.is_some() && !sh.translate_target_only {
         return true;
     }
     match sh.ext_book {
@@ -1018,6 +1251,38 @@ pub fn translate(formula: &str, dr: i64, dc: i64, _sheet: &str) -> String {
     // Copy shifts apply equally to qualified references, regardless of sheet name.
     let sh = Shift { translate: Some((dr, dc)), ..Default::default() };
     rewrite(formula, &sh)
+}
+
+/// 仅对指向 `target_sheet` 的相对引用按 `(dr, dc)` 平移（保留绝对锁定及跨表引用不变），
+/// 用于整行/整列条件格式与数据验证规则在首行/首列插入后反平移锚点偏移。
+pub(crate) fn translate_for_target_sheet(
+    formula: &str,
+    dr: i64,
+    dc: i64,
+    target_sheet: &str,
+    own_sheet: &str,
+) -> String {
+    if (dr == 0 && dc == 0) || formula.is_empty() {
+        return formula.to_string();
+    }
+    let sh = Shift {
+        translate: Some((dr, dc)),
+        target_sheet: target_sheet.to_string(),
+        own_sheet: own_sheet.to_string(),
+        ..Default::default()
+    };
+    let ms = MappedShift { shift: &sh, insertions: &[] };
+    let mapper = AxisMapper {
+        kind: AxisMapperKind::Mapped(&ms),
+        ext_book: None,
+        translate_target_only: true,
+    };
+    let mut out = Vec::with_capacity(formula.len());
+    if rewrite_with_into(formula, &mapper, &mut out) {
+        String::from_utf8(out).unwrap_or_else(|_| formula.to_string())
+    } else {
+        formula.to_string()
+    }
 }
 
 /// 整行/整列移动（把 `[from, from+n)` 移至最终起始下标 `at`）时，按真实坐标置换重写公式中
@@ -1147,6 +1412,20 @@ pub(crate) enum SlotQual {
     ExternalOr3D,
 }
 
+impl SlotQual {
+    #[inline]
+    fn as_qual_ref(&self) -> QualRef<'_> {
+        match self {
+            Self::Own => QualRef::Own,
+            Self::Sheet(s) => QualRef::LocalSheet(s.as_ref()),
+            Self::External { book, sheet } => {
+                QualRef::ExternalSheet(book.as_ref(), sheet.as_ref())
+            }
+            Self::ExternalOr3D => QualRef::ExternalOr3D,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SharedSlotKind {
     Cell {
@@ -1154,6 +1433,7 @@ enum SharedSlotKind {
         col: u32,
         row_abs: bool,
         col_abs: bool,
+        has_spill_hash: bool,
     },
     Range {
         r1: u32,
@@ -1202,6 +1482,7 @@ struct SharedSlot {
     lit_end: usize,
     kind: SharedSlotKind,
     qual: SlotQual,
+    repeated_qual: Option<std::sync::Arc<str>>,
 }
 
 /// Pre-tokenized shared-formula template compiled once and reused across all cells in a
@@ -1265,7 +1546,12 @@ fn push_u32_decimal(out: &mut String, mut v: u32) {
     out.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[idx..]) });
 }
 
-fn parse_row_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
+fn parse_row_ref_slot(
+    b: &[u8],
+    formula: &str,
+    start: usize,
+    qual: QualRef<'_>,
+) -> Option<(usize, SharedSlotKind, Option<std::sync::Arc<str>>)> {
     let mut i = start;
     let abs1 = b.get(i) == Some(&b'$');
     i += usize::from(abs1);
@@ -1277,7 +1563,9 @@ fn parse_row_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)>
     if b.get(i) != Some(&b':') {
         return None;
     }
-    i += 1;
+    let colon = i;
+    let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qual);
+    i = repeated_end.unwrap_or(colon + 1);
     let abs2 = b.get(i) == Some(&b'$');
     i += usize::from(abs2);
     let second = i;
@@ -1296,10 +1584,16 @@ fn parse_row_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)>
             r2,
             r2_abs: abs2,
         },
+        repeated_end.map(|end| std::sync::Arc::from(&formula[colon + 1..end])),
     ))
 }
 
-fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
+fn parse_ref_slot(
+    b: &[u8],
+    formula: &str,
+    start: usize,
+    qual: QualRef<'_>,
+) -> Option<(usize, SharedSlotKind, Option<std::sync::Arc<str>>)> {
     let mut i = start;
     let d1 = b.get(i) == Some(&b'$');
     i += usize::from(d1);
@@ -1309,7 +1603,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
     }
     let letters = &b[ls..i];
     if letters.is_empty() {
-        return parse_row_ref_slot(b, start);
+        return parse_row_ref_slot(b, formula, start, qual);
     }
     if letters.len() > 3 {
         return None;
@@ -1325,7 +1619,9 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
     // Whole-column range A:C
     if digits.is_empty() {
         if b.get(i) == Some(&b':') {
-            let mut j = i + 1;
+            let colon = i;
+            let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qual);
+            let mut j = repeated_end.unwrap_or(colon + 1);
             let d3 = b.get(j) == Some(&b'$');
             j += usize::from(d3);
             let ls2 = j;
@@ -1345,6 +1641,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
                             c2,
                             c2_abs: d3,
                         },
+                        repeated_end.map(|end| std::sync::Arc::from(&formula[colon + 1..end])),
                     ));
                 }
             }
@@ -1361,7 +1658,9 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
     let c1 = col_index(letters)?;
     let r1 = row_index(digits)?;
     if b.get(i) == Some(&b':') {
-        let mut j = i + 1;
+        let colon = i;
+        let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qual);
+        let mut j = repeated_end.unwrap_or(colon + 1);
         let d3 = b.get(j) == Some(&b'$');
         j += usize::from(d3);
         let ls2 = j;
@@ -1375,27 +1674,33 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
         while j < b.len() && b[j].is_ascii_digit() {
             j += 1;
         }
-        if !letters2.is_empty() && !b[ds2..j].is_empty() {
-            if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
-                if b.get(j).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, j) {
-                    return None;
-                }
-                return Some((
-                    j,
-                    SharedSlotKind::Range {
-                        r1,
-                        c1,
-                        r1_abs: d2,
-                        c1_abs: d1,
-                        r2,
-                        c2,
-                        r2_abs: d4,
-                        c2_abs: d3,
-                    },
-                ));
-            }
+        if !letters2.is_empty()
+            && !b[ds2..j].is_empty()
+            && !b
+                .get(j)
+                .is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!')
+            && !is_ident_at(b, j)
+            && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j]))
+        {
+            return Some((
+                j,
+                SharedSlotKind::Range {
+                    r1,
+                    c1,
+                    r1_abs: d2,
+                    c1_abs: d1,
+                    r2,
+                    c2,
+                    r2_abs: d4,
+                    c2_abs: d3,
+                },
+                repeated_end.map(|end| std::sync::Arc::from(&formula[colon + 1..end])),
+            ));
         }
-        return None;
+    }
+    let has_spill_hash = b.get(i) == Some(&b'#');
+    if has_spill_hash {
+        i += 1;
     }
     Some((
         i,
@@ -1404,7 +1709,9 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
             col: c1,
             row_abs: d2,
             col_abs: d1,
+            has_spill_hash,
         },
+        None,
     ))
 }
 
@@ -1421,7 +1728,7 @@ fn consume_sheet_atom(b: &[u8], i: usize) -> Option<usize> {
 }
 
 fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
-    if is_ident_before(b, i) {
+    if i > 0 && (matches!(b[i - 1], b'!' | b':' | b'$' | b'#') || is_ident_before(b, i)) {
         return None;
     }
     let ea = consume_sheet_atom(b, i)?;
@@ -1592,25 +1899,7 @@ impl SharedFormulaTemplate {
             }
             if c == b'[' {
                 let start = i;
-                let mut depth = 0usize;
-                while i < b.len() {
-                    if b[i] == b'\'' {
-                        i += 1;
-                        if i < b.len() {
-                            i += norm[i..].chars().next().map_or(1, char::len_utf8);
-                        }
-                        continue;
-                    }
-                    match b[i] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
+                i = skip_bracket_group(b, norm, i);
                 literals.push_str(&norm[start..i]);
                 continue;
             }
@@ -1630,12 +1919,14 @@ impl SharedFormulaTemplate {
             if c == b'$' || c.is_ascii_alphabetic() || c.is_ascii_digit() {
                 let boundary = !is_ident_before(b, i);
                 if boundary
-                    && let Some((end, kind)) = parse_ref_slot(b, i)
+                    && let Some((end, kind, repeated_qual)) =
+                        parse_ref_slot(b, norm, i, qual.as_qual_ref())
                 {
                     slots.push(SharedSlot {
                         lit_end: literals.len(),
                         kind,
                         qual: std::mem::replace(&mut qual, SlotQual::Own),
+                        repeated_qual,
                     });
                     i = end;
                     continue;
@@ -1759,6 +2050,7 @@ impl SharedFormulaTemplate {
                     col,
                     row_abs,
                     col_abs,
+                    ..
                 } => {
                     translated_axis(row, dr, row_abs, 1_048_576).is_some()
                         && translated_axis(col, dc, col_abs, 16_384).is_some()
@@ -1815,6 +2107,7 @@ impl SharedFormulaTemplate {
                     col,
                     row_abs,
                     col_abs,
+                    ..
                 } => {
                     translated_axis(row, dr, row_abs, 65_536).is_some()
                         && translated_axis(col, dc, col_abs, 256).is_some()
@@ -1870,7 +2163,7 @@ impl SharedFormulaTemplate {
         let mut prev = 0usize;
         for slot in slots {
             buf.push_str(&literals[prev..slot.lit_end]);
-            Self::emit_slot(&slot.kind, dr, dc, buf);
+            Self::emit_slot(&slot.kind, slot.repeated_qual.as_deref(), dr, dc, buf);
             prev = slot.lit_end;
         }
         buf.push_str(&literals[prev..]);
@@ -1915,13 +2208,20 @@ impl SharedFormulaTemplate {
     }
 
     #[inline]
-    fn emit_slot(kind: &SharedSlotKind, dr: i64, dc: i64, out: &mut String) {
+    fn emit_slot(
+        kind: &SharedSlotKind,
+        repeated_qual: Option<&str>,
+        dr: i64,
+        dc: i64,
+        out: &mut String,
+    ) {
         match *kind {
             SharedSlotKind::Cell {
                 row,
                 col,
                 row_abs,
                 col_abs,
+                has_spill_hash,
             } => {
                 if let (Some(nr), Some(nc)) = (
                     translated_axis(row, dr, row_abs, 1_048_576),
@@ -1935,6 +2235,9 @@ impl SharedFormulaTemplate {
                         out.push('$');
                     }
                     push_u32_decimal(out, nr + 1);
+                    if has_spill_hash {
+                        out.push('#');
+                    }
                 } else {
                     out.push_str("#REF!");
                 }
@@ -1964,6 +2267,9 @@ impl SharedFormulaTemplate {
                     }
                     push_u32_decimal(out, nr1 + 1);
                     out.push(':');
+                    if let Some(rq) = repeated_qual {
+                        out.push_str(rq);
+                    }
                     if c2_abs {
                         out.push('$');
                     }
@@ -1991,6 +2297,9 @@ impl SharedFormulaTemplate {
                     }
                     append_copy_column(out, nc1);
                     out.push(':');
+                    if let Some(rq) = repeated_qual {
+                        out.push_str(rq);
+                    }
                     if c2_abs {
                         out.push('$');
                     }
@@ -2014,6 +2323,9 @@ impl SharedFormulaTemplate {
                     }
                     push_u32_decimal(out, nr1 + 1);
                     out.push(':');
+                    if let Some(rq) = repeated_qual {
+                        out.push_str(rq);
+                    }
                     if r2_abs {
                         out.push('$');
                     }
@@ -2142,6 +2454,7 @@ impl TemplateRewriteCache {
                         lit_end: new_literals.len(),
                         kind: slot.kind,
                         qual: slot.qual.clone(),
+                        repeated_qual: slot.repeated_qual.clone(),
                     });
                 }
                 SlotEdit::ToRefError => {
@@ -2152,6 +2465,7 @@ impl TemplateRewriteCache {
                         lit_end: new_literals.len(),
                         kind: *kind,
                         qual: slot.qual.clone(),
+                        repeated_qual: slot.repeated_qual.clone(),
                     });
                 }
             }
@@ -2559,6 +2873,7 @@ fn rewrite_shared_run_with_mapper(
                     col,
                     row_abs,
                     col_abs,
+                    ..
                 } => {
                     let r_lo = translated_axis(row, dr_lo, row_abs, 1_048_576).unwrap();
                     let r_hi = translated_axis(row, dr_hi, row_abs, 1_048_576).unwrap();
@@ -2694,7 +3009,7 @@ fn rewrite_shared_run_with_mapper(
                                     any_non_rel_row_change = true;
                                     actions.push(UniformSlot::ToRefError);
                                 }
-                                (Some((a1, a2)), Some((b1, b2))) => {
+                                (Some((a1, a2, false)), Some((b1, b2, false))) => {
                                     let ok1 = if r1_abs {
                                         a1 == b1
                                     } else {
@@ -2762,16 +3077,20 @@ fn rewrite_shared_run_with_mapper(
                                     any_non_rel_row_change = true;
                                     actions.push(UniformSlot::ToRefError);
                                 }
-                                Some((nc1, nc2)) if nc1 == c1_eff && nc2 == c2_eff => {
+                                Some((nc1, nc2, false)) if nc1 == c1_eff && nc2 == c2_eff => {
                                     actions.push(UniformSlot::Unchanged);
                                 }
-                                Some((nc1, nc2)) => {
+                                Some((nc1, nc2, false)) => {
                                     seg_changed = true;
                                     any_non_rel_row_change = true;
                                     actions.push(UniformSlot::ColUpdate {
                                         c1_new: nc1,
                                         c2_new: Some(nc2),
                                     });
+                                }
+                                Some((_, _, true)) => {
+                                    uniform_ok = false;
+                                    break;
                                 }
                             }
                         }
@@ -2801,16 +3120,20 @@ fn rewrite_shared_run_with_mapper(
                             any_non_rel_row_change = true;
                             actions.push(UniformSlot::ToRefError);
                         }
-                        Some((nc1, nc2)) if nc1 == c1_eff && nc2 == c2_eff => {
+                        Some((nc1, nc2, false)) if nc1 == c1_eff && nc2 == c2_eff => {
                             actions.push(UniformSlot::Unchanged);
                         }
-                        Some((nc1, nc2)) => {
+                        Some((nc1, nc2, false)) => {
                             seg_changed = true;
                             any_non_rel_row_change = true;
                             actions.push(UniformSlot::ColUpdate {
                                 c1_new: nc1,
                                 c2_new: Some(nc2),
                             });
+                        }
+                        Some((_, _, true)) => {
+                            uniform_ok = false;
+                            break;
                         }
                     }
                 }
@@ -2847,7 +3170,7 @@ fn rewrite_shared_run_with_mapper(
                             any_non_rel_row_change = true;
                             actions.push(UniformSlot::ToRefError);
                         }
-                        (Some((a1, a2)), Some((b1, b2))) => {
+                        (Some((a1, a2, false)), Some((b1, b2, false))) => {
                             let ok1 = if r1_abs {
                                 a1 == b1
                             } else {
@@ -3416,6 +3739,7 @@ fn rewrite_shared_run_delete_intervals_inner(
                 col,
                 row_abs,
                 col_abs,
+                ..
             } => {
                 let (Some(a), Some(b), Some(_)) = (
                     translated_axis(row, dr_lo, row_abs, 1_048_576),
@@ -4109,21 +4433,10 @@ fn relocate_cut_references(
         }
     };
     let fmt_qual = |name: &str| -> String {
-        let needs_q = name.is_empty()
-            || !name.chars().next().is_some_and(|c| {
-                c.is_ascii_alphabetic()
-                    || c == '_'
-                    || (c > '\u{7f}' && crate::formula::is_unicode_ident_start(c))
-            })
-            || !name.chars().all(|c| {
-                c.is_ascii_alphanumeric()
-                    || c == '_'
-                    || (c > '\u{7f}' && crate::formula::is_unicode_ident_continue(c))
-            });
-        if needs_q {
-            format!("'{}'!", name.replace('\'', "''"))
-        } else {
+        if is_unquoted_local_sheet(name) {
             format!("{name}!")
+        } else {
+            format!("'{}'!", name.replace('\'', "''"))
         }
     };
     let write_destination = |out: &mut Vec<u8>, qual: &mut Option<(String, usize)>| {
@@ -4209,18 +4522,7 @@ fn relocate_cut_references(
         }
         if c == b'[' {
             let start = i;
-            let mut depth = 0usize;
-            while i < b.len() {
-                match b[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
+            i = skip_bracket_group(b, formula, i);
             out.extend_from_slice(&b[start..i]);
             qual = None;
             continue;
@@ -4244,8 +4546,11 @@ fn relocate_cut_references(
         if (full_rows || full_cols || formula_moves && !same_sheet)
             && (c == b'$' || c.is_ascii_alphanumeric())
             && !is_ident_before(b, i)
-            && let Some((end, mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }))) =
-                parse_ref_slot(b, i)
+            && let Some((
+                end,
+                mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }),
+                _,
+            )) = parse_ref_slot(b, formula, i, QualRef::Own)
         {
             let ref_sheet = qual.as_ref().map_or(own_sheet, |(s, _)| s.as_str());
             let moved = ref_sheet.eq_ignore_ascii_case(src_sheet) && match &mut axis {
@@ -4271,7 +4576,7 @@ fn relocate_cut_references(
             if moved {
                 write_destination(&mut out, &mut qual);
                 let mut text = String::new();
-                SharedFormulaTemplate::emit_slot(&axis, 0, 0, &mut text);
+                SharedFormulaTemplate::emit_slot(&axis, None, 0, 0, &mut text);
                 out.extend_from_slice(text.as_bytes());
             } else {
                 if formula_moves && !same_sheet && qual.is_none() {
@@ -4401,7 +4706,12 @@ fn relocate_cut_references(
                                         if d3 { "$" } else { "" }, col_label(nc2),
                                         if d4 { "$" } else { "" }, nr2 + 1,
                                     ),
-                                    _ => "#REF!".to_string(),
+                                    _ => {
+                                        if b.get(q) == Some(&b'#') {
+                                            q += 1;
+                                        }
+                                        "#REF!".to_string()
+                                    }
                                 };
                                 out.extend_from_slice(txt.as_bytes());
                             } else {
@@ -4427,7 +4737,12 @@ fn relocate_cut_references(
                                 if d1 { "$" } else { "" }, col_label(nc),
                                 if d2 { "$" } else { "" }, nr + 1,
                             ),
-                            None => "#REF!".to_string(),
+                            None => {
+                                if b.get(p) == Some(&b'#') {
+                                    p += 1;
+                                }
+                                "#REF!".to_string()
+                            }
                         };
                         out.extend_from_slice(txt.as_bytes());
                     } else {
@@ -4435,6 +4750,9 @@ fn relocate_cut_references(
                             out.extend_from_slice(fmt_qual(src_sheet).as_bytes());
                         }
                         if report.is_some_and(|m| ref_sheet.eq_ignore_ascii_case(dst_sheet) && m.overwrites(r1, c1)) {
+                            if b.get(p) == Some(&b'#') {
+                                p += 1;
+                            }
                             out.extend_from_slice(b"#REF!");
                         } else {
                             out.extend_from_slice(&b[i..p]);
@@ -4568,18 +4886,7 @@ pub fn relocate_external_moved_range(
         }
         if c == b'[' {
             let start = i;
-            let mut depth = 0usize;
-            while i < b.len() {
-                match b[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
+            i = skip_bracket_group(b, formula, i);
             out.extend_from_slice(&b[start..i]);
             ext_qual = None;
             continue;
@@ -4605,7 +4912,8 @@ pub fn relocate_external_moved_range(
                 && let Some((
                     end,
                     mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }),
-                )) = parse_ref_slot(b, i)
+                    _,
+                )) = parse_ref_slot(b, formula, i, QualRef::Own)
             {
                 let moved = match &mut axis {
                     SharedSlotKind::RowRange { r1, r2, .. }
@@ -4650,7 +4958,7 @@ pub fn relocate_external_moved_range(
                         out.extend_from_slice(repl.as_bytes());
                     }
                     let mut text = String::new();
-                    SharedFormulaTemplate::emit_slot(&axis, 0, 0, &mut text);
+                    SharedFormulaTemplate::emit_slot(&axis, None, 0, 0, &mut text);
                     out.extend_from_slice(text.as_bytes());
                 } else {
                     out.extend_from_slice(&b[i..end]);
@@ -4824,7 +5132,12 @@ pub fn relocate_external_moved_range(
                                             if d4 { "$" } else { "" },
                                             nr2 + 1,
                                         ),
-                                        _ => "#REF!".to_string(),
+                                        _ => {
+                                            if b.get(q) == Some(&b'#') {
+                                                q += 1;
+                                            }
+                                            "#REF!".to_string()
+                                        }
                                     };
                                     out.extend_from_slice(txt.as_bytes());
                                 } else {
@@ -4853,7 +5166,12 @@ pub fn relocate_external_moved_range(
                                     if d2 { "$" } else { "" },
                                     nr + 1,
                                 ),
-                                None => "#REF!".to_string(),
+                                None => {
+                                    if b.get(p) == Some(&b'#') {
+                                        p += 1;
+                                    }
+                                    "#REF!".to_string()
+                                }
                             };
                             out.extend_from_slice(txt.as_bytes());
                         } else {
@@ -5101,7 +5419,15 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
             i = after_bang;
             continue;
         }
-        // 带引号的表名：'Sheet 1'!
+        // 本地三维限定符：`Sheet1:Sheet3!` / `'Sheet 1':'Sheet 3'!` / `Q1:Q4!`
+        if matches!(qual, QualState::Own)
+            && let Some(after_bang) = consume_3d_qualifier(b, i)
+        {
+            qual = QualState::ExternalOr3D;
+            i = after_bang;
+            continue;
+        }
+        // 带引号的表名：'Sheet 1'! 或整段引号三维区间 'S1:S3'!
         if c == b'\'' {
             i += 1;
             let ns = i;
@@ -5122,11 +5448,15 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
             // 后跟 ! 才算表名限定（顺手把这个 ! 吃掉，否则下面会被当成
             // 新的限定符起点，把刚记下的表名清掉）
             if b.get(i) == Some(&b'!') {
-                qual = QualState::LocalSheet(if name.contains("''") {
-                    std::borrow::Cow::Owned(name.replace("''", "'"))
+                if name.contains(':') {
+                    qual = QualState::ExternalOr3D;
                 } else {
-                    std::borrow::Cow::Borrowed(name)
-                });
+                    qual = QualState::LocalSheet(if name.contains("''") {
+                        std::borrow::Cow::Owned(name.replace("''", "'"))
+                    } else {
+                        std::borrow::Cow::Borrowed(name)
+                    });
+                }
                 i += 1;
             }
             continue;
@@ -5150,18 +5480,7 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
         }
         // 表格列名和外部工作簿名中的 A1 等字样不是单元格引用。
         if c == b'[' {
-            let mut depth = 0usize;
-            while i < b.len() {
-                match b[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
+            i = skip_bracket_group(b, formula, i);
             continue;
         }
         // 裸表名：Sheet2!A1 / _Data!A1 / 数据!A1（表名可含下划线与中文）
@@ -5181,18 +5500,40 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
         if c == b'$' || c.is_ascii_alphabetic() || c.is_ascii_digit() {
             let boundary = !is_ident_before(b, i);
             if boundary {
-                if let Some(r) = parse_ref(b, i, sh, qual.as_ref()) {
-                    if let RefChange::Replaced(rb) = r.change {
-                        if !changed {
-                            changed = true;
-                            out.clear();
-                            if out.capacity() < b.len() + 16 {
-                                out.reserve(b.len() + 16);
+                if let Some(r) = parse_ref(b, formula, i, sh, qual.as_ref()) {
+                    match r.change {
+                        RefChange::Unchanged => {}
+                        RefChange::Replaced(rb) => {
+                            if !changed {
+                                changed = true;
+                                out.clear();
+                                if out.capacity() < b.len() + 16 {
+                                    out.reserve(b.len() + 16);
+                                }
                             }
+                            out.extend_from_slice(&b[copied_until..i]);
+                            out.extend_from_slice(rb.as_bytes());
+                            copied_until = r.end;
                         }
-                        out.extend_from_slice(&b[copied_until..i]);
-                        out.extend_from_slice(rb.as_bytes());
-                        copied_until = r.end;
+                        RefChange::ReplacedRangeWithQual {
+                            lhs,
+                            repeated_qual: (qs, qe),
+                            rhs,
+                        } => {
+                            if !changed {
+                                changed = true;
+                                out.clear();
+                                if out.capacity() < b.len() + 16 {
+                                    out.reserve(b.len() + 16);
+                                }
+                            }
+                            out.extend_from_slice(&b[copied_until..i]);
+                            out.extend_from_slice(lhs.as_bytes());
+                            out.push(b':');
+                            out.extend_from_slice(&b[qs..qe]);
+                            out.extend_from_slice(rhs.as_bytes());
+                            copied_until = r.end;
+                        }
                     }
                     i = r.end;
                     qual = QualState::Own;
@@ -5259,7 +5600,7 @@ pub fn rewrite_external_sheet(
                             i = p.after_bang;
                         } else {
                             out.extend_from_slice(b"#REF!");
-                            i = consume_ref_after(b, p.after_bang, &identity);
+                            i = consume_ref_after(b, formula, p.after_bang, &identity);
                         }
                     } else {
                         out.extend_from_slice(&b[i..p.after_bang]);
@@ -5315,12 +5656,12 @@ pub fn rewrite_external_sheet(
                             }
                             _ => {
                                 out.extend_from_slice(b"#REF!");
-                                i = consume_ref_after(b, p.after_bang, &identity);
+                                i = consume_ref_after(b, formula, p.after_bang, &identity);
                             }
                         }
                     } else {
                         out.extend_from_slice(b"#REF!");
-                        i = consume_ref_after(b, p.after_bang, &identity);
+                        i = consume_ref_after(b, formula, p.after_bang, &identity);
                     }
                 }
             }
@@ -5332,18 +5673,7 @@ pub fn rewrite_external_sheet(
             continue;
         }
         if b[i] == b'[' {
-            let mut depth = 0usize;
-            while i < b.len() {
-                if b[i] == b'[' {
-                    depth += 1;
-                } else if b[i] == b']' {
-                    depth -= 1;
-                }
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
+            i = skip_bracket_group(b, formula, i);
             out.extend_from_slice(&b[start..i]);
             continue;
         }
@@ -5376,14 +5706,32 @@ fn name_at(b: &[u8], formula: &str, i: usize) -> Option<(String, usize)> {
     (end > i).then(|| (formula[i..end].to_owned(), end))
 }
 
+fn is_valid_unquoted_3d_atom(raw: &str) -> bool {
+    if raw.is_empty() || raw.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    crate::formula::parse_a1(raw).is_none()
+}
+
 /// 识别 `Sheet1:Sheet3!` 的三维限定符。返回：
 /// (bang 之后的位置, 起始表名, 结束表名, 起始名结束, 结束名结束)。
 fn scan_3d(b: &[u8], formula: &str, i: usize) -> Option<(usize, String, String, usize, usize)> {
+    if i > 0 && (matches!(b[i - 1], b'!' | b':' | b'$' | b'#') || is_ident_before(b, i)) {
+        return None;
+    }
+    let a_quoted = b.get(i) == Some(&b'\'');
     let (a, ea) = name_at(b, formula, i)?;
+    if !a_quoted && !is_valid_unquoted_3d_atom(&a) {
+        return None;
+    }
     if b.get(ea) != Some(&b':') {
         return None;
     }
+    let z_quoted = b.get(ea + 1) == Some(&b'\'');
     let (z, ez) = name_at(b, formula, ea + 1)?;
+    if !z_quoted && !is_valid_unquoted_3d_atom(&z) {
+        return None;
+    }
     (b.get(ez) == Some(&b'!')).then_some((ez + 1, a, z, ea, ez))
 }
 
@@ -5409,27 +5757,19 @@ fn whole_3d_quote(a: &str, z: &str) -> String {
     format!("'{}:{}'!", a.replace('\'', "''"), z.replace('\'', "''"))
 }
 
-/// 三维表名在公式里的显示形式；有空格、引号等字符时加单引号。
+/// 三维表名在公式里的显示形式；不满足裸表名规则（含空格、引号、纯数字、A1/R1C1、布尔）时加单引号。
 fn quote_3d_sheet(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-    {
+    if is_unquoted_local_sheet(s) {
         s.to_owned()
     } else {
         format!("'{}'", s.replace('\'', "''"))
     }
 }
 
-/// 删除端点时沿用原公式的引号风格，避免中文/空格名被改写成另一种
-/// 合法但用户没写过的形式。
+/// 删除端点时沿用原公式的引号风格，避免合法名被改写成另一种形式；需要引号时自动加引号。
 fn render_endpoint(name: &str, was_quoted: bool) -> String {
     if was_quoted {
         format!("'{}'", name.replace('\'', "''"))
-    } else if name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-    {
-        name.to_owned()
     } else {
         quote_3d_sheet(name)
     }
@@ -5464,13 +5804,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
         }
         if b[i] == b'[' {
             // A nested table selector, or the workbook part of [Book]Sheet!A1.
-            let mut depth = 0;
-            while i < b.len() {
-                if b[i] == b'[' { depth += 1; }
-                if b[i] == b']' { depth -= 1; }
-                i += 1;
-                if depth == 0 { break; }
-            }
+            i = skip_bracket_group(b, formula, i);
             // Consume an external sheet qualifier too, so it cannot be renamed
             // merely because it shares the local sheet's name.
             let mut end = i;
@@ -5493,7 +5827,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
                 i = after_bang;
             } else if hit_a || hit_z {
                 out.extend_from_slice(b"#REF!");
-                i = consume_ref_after(b, after_bang, &identity);
+                i = consume_ref_after(b, formula, after_bang, &identity);
             } else {
                 out.extend_from_slice(&b[i..after_bang]);
                 i = after_bang;
@@ -5503,45 +5837,33 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
         if let Some((after_bang, a, z, ea, ez)) = scan_3d(b, formula, i) {
             let hit_a = a.eq_ignore_ascii_case(old);
             let hit_z = z.eq_ignore_ascii_case(old);
-            if let Some(new) = new {
-                if hit_a {
-                    out.extend_from_slice(quote_3d_sheet(new).as_bytes());
+            if (hit_a || hit_z) && let Some(new) = new {
+                let sa = if hit_a { new } else { a.as_str() };
+                let sz = if hit_z { new } else { z.as_str() };
+                if (!is_unquoted_local_sheet(sa) && (hit_a || b.get(i) != Some(&b'\'')))
+                    || (!is_unquoted_local_sheet(sz) && (hit_z || b.get(ea + 1) != Some(&b'\'')))
+                {
+                    out.extend_from_slice(whole_3d_quote(sa, sz).as_bytes());
                 } else {
-                    out.extend_from_slice(&b[i..ea]);
+                    if hit_a {
+                        out.extend_from_slice(quote_3d_sheet(new).as_bytes());
+                    } else {
+                        out.extend_from_slice(&b[i..ea]);
+                    }
+                    out.push(b':');
+                    if hit_z {
+                        out.extend_from_slice(quote_3d_sheet(new).as_bytes());
+                    } else {
+                        out.extend_from_slice(&b[ea + 1..ez]);
+                    }
+                    out.push(b'!');
                 }
-                out.push(b':');
-                if hit_z {
-                    out.extend_from_slice(quote_3d_sheet(new).as_bytes());
-                } else {
-                    out.extend_from_slice(&b[ea + 1..ez]);
-                }
-                out.push(b'!');
                 i = after_bang;
             } else if hit_a || hit_z {
                 // 删除三维区间端点：整个三维引用失去端点，按 Excel 的
                 // 失败方式写成 #REF!，并吞掉后面的单元格/区域。
-                let mut j = after_bang;
-                let id_ms = MappedShift { shift: &identity, insertions: &[] };
-                let id_mapper = AxisMapper::mapped(&id_ms);
-                if b[j..].starts_with(b"#REF!") {
-                    j += 5;
-                } else if let Some(reference) = parse_ref(b, j, &id_mapper, QualRef::Own) {
-                    j = reference.end;
-                    // 三维引用也可能是 A1:B2/整行区间；吞掉第二个端点，
-                    // 否则会留下 `#REF!:B2` 这种不可解析的残片。
-                    if b.get(j) == Some(&b':') {
-                        if let Some(second) = parse_ref(b, j + 1, &id_mapper, QualRef::Own) {
-                            j = second.end;
-                        }
-                    }
-                } else {
-                    j = skip_ident_or_dollar_chars(b, j);
-                }
-                if b.get(j) == Some(&b'#') {
-                    j += 1;
-                }
                 out.extend_from_slice(b"#REF!");
-                i = j;
+                i = consume_ref_after(b, formula, after_bang, &identity);
             } else {
                 out.extend_from_slice(&b[i..after_bang]);
                 i = after_bang;
@@ -5568,20 +5890,20 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
             None
         };
         if b.get(i) == Some(&b'!') && name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(old))
-            && (start == 0 || !matches!(b[start - 1], b':' | b'#'))
+            && (start == 0 || b[start - 1] != b'#')
         {
             if let Some(new) = new {
                 out.extend_from_slice(format!("'{}'!", new.replace('\'', "''")).as_bytes());
                 i += 1;
             } else {
                 i += 1;
-                // Consume a complete A1/range reference (including whole rows
-                // and columns), or a sheet-scoped name after the qualifier.
+                // Consume a complete A1/range reference (including whole rows,
+                // columns, and matching repeated sheet qualifiers), or a sheet-scoped name.
                 let id_ms = MappedShift { shift: &identity, insertions: &[] };
                 let id_mapper = AxisMapper::mapped(&id_ms);
                 if b[i..].starts_with(b"#REF!") {
                     i += 5;
-                } else if let Some(reference) = parse_ref(b, i, &id_mapper, QualRef::Own) {
+                } else if let Some(reference) = parse_ref(b, formula, i, &id_mapper, QualRef::LocalSheet(old)) {
                     i = reference.end;
                 } else {
                     i = skip_ident_or_dollar_chars(b, i);
@@ -5631,6 +5953,11 @@ pub fn retarget_3d_endpoint(formula: &str, old: &str, order: &[String]) -> Strin
             i = after_bang;
             continue;
         }
+        if b[i] == b'[' {
+            i = skip_bracket_group(b, formula, i);
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
         if let Some((after_bang, a, z, _qe)) = scan_quoted_3d(b, formula, i) {
             let hit_a = a.eq_ignore_ascii_case(old);
             let hit_z = z.eq_ignore_ascii_case(old);
@@ -5652,7 +5979,7 @@ pub fn retarget_3d_endpoint(formula: &str, old: &str, order: &[String]) -> Strin
                     }
                     _ => {
                         out.extend_from_slice(b"#REF!");
-                        i = consume_ref_after(b, after_bang, &identity);
+                        i = consume_ref_after(b, formula, after_bang, &identity);
                     }
                 }
             } else {
@@ -5677,25 +6004,31 @@ pub fn retarget_3d_endpoint(formula: &str, old: &str, order: &[String]) -> Strin
                 };
                 let (Some(sa), Some(sz)) = (sa, sz) else {
                     out.extend_from_slice(b"#REF!");
-                    i = consume_ref_after(b, after_bang, &identity);
+                    i = consume_ref_after(b, formula, after_bang, &identity);
                     continue;
                 };
-                if hit_a {
-                    out.extend_from_slice(
-                        render_endpoint(&sa, b.get(i) == Some(&b'\'')).as_bytes(),
-                    );
+                if (!is_unquoted_local_sheet(&sa) && (hit_a || b.get(i) != Some(&b'\'')))
+                    || (!is_unquoted_local_sheet(&sz) && (hit_z || b.get(ea + 1) != Some(&b'\'')))
+                {
+                    out.extend_from_slice(whole_3d_quote(&sa, &sz).as_bytes());
                 } else {
-                    out.extend_from_slice(&b[i..ea]);
+                    if hit_a {
+                        out.extend_from_slice(
+                            render_endpoint(&sa, b.get(i) == Some(&b'\'')).as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(&b[i..ea]);
+                    }
+                    out.push(b':');
+                    if hit_z {
+                        out.extend_from_slice(
+                            render_endpoint(&sz, b.get(ea + 1) == Some(&b'\'')).as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(&b[ea + 1..ez]);
+                    }
+                    out.push(b'!');
                 }
-                out.push(b':');
-                if hit_z {
-                    out.extend_from_slice(
-                        render_endpoint(&sz, b.get(ea + 1) == Some(&b'\'')).as_bytes(),
-                    );
-                } else {
-                    out.extend_from_slice(&b[ea + 1..ez]);
-                }
-                out.push(b'!');
                 i = after_bang;
             } else {
                 out.extend_from_slice(&b[i..after_bang]);
@@ -5762,16 +6095,16 @@ fn neighbor_name(
     pick.map(|p| order[p].clone())
 }
 
-fn consume_ref_after(b: &[u8], mut j: usize, identity: &Shift) -> usize {
+fn consume_ref_after(b: &[u8], formula: &str, mut j: usize, identity: &Shift) -> usize {
     if b[j..].starts_with(b"#REF!") {
         return j + 5;
     }
     let id_ms = MappedShift { shift: identity, insertions: &[] };
     let id_mapper = AxisMapper::mapped(&id_ms);
-    if let Some(reference) = parse_ref(b, j, &id_mapper, QualRef::Own) {
+    if let Some(reference) = parse_ref(b, formula, j, &id_mapper, QualRef::Own) {
         j = reference.end;
         if b.get(j) == Some(&b':') {
-            if let Some(second) = parse_ref(b, j + 1, &id_mapper, QualRef::Own) {
+            if let Some(second) = parse_ref(b, formula, j + 1, &id_mapper, QualRef::Own) {
                 j = second.end;
             }
         }
@@ -6045,17 +6378,7 @@ pub fn rewrite_cross_workbook_qualifiers(
         }
         if b[i] == b'[' {
             // Structured table selector (e.g. `Table1[Amount]`, `Table1[[#This Row],[Price]]`).
-            let mut depth = 1usize;
-            i += 1;
-            while i < b.len() && depth != 0 {
-                match b[i] {
-                    b'\'' if i + 1 < b.len() => i += 1,
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
+            i = skip_bracket_group(b, formula, i);
             out.extend_from_slice(&b[start..i]);
             continue;
         }
@@ -7188,5 +7511,389 @@ mod cell_shift_tests {
                 "normal sheet name `{plain}` should not need quoting"
             );
         }
+    }
+
+    fn assert_shared_parity_mapped(formula: &str, ms: &MappedShift<'_>) {
+        let tpl = std::sync::Arc::new(SharedFormulaTemplate::compile(formula));
+        let mut cache = TemplateRewriteCache::default();
+        let mask = [0b111u64, 0, 0, 0];
+        let res = rewrite_shared_run_mapped_shift(&tpl, 0, 0, mask, ms, false, &mut cache);
+        for dr in 0..3u32 {
+            let rendered_before = tpl.render_cow(i64::from(dr), 0).into_owned();
+            let expected = rewrite_mapped(&rendered_before, ms);
+            let actual = match &res {
+                TemplateRewriteResult::Unchanged => rendered_before,
+                TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                    template.render_cow(i64::from(*dr0) + i64::from(dr), i64::from(*dc)).into_owned()
+                }
+                TemplateRewriteResult::Split { runs, overrides } => {
+                    if let Some((_, f)) = overrides.iter().find(|(ro, _)| *ro == dr as u8) {
+                        f.to_string()
+                    } else if let Some(run) = runs.iter().find(|r| (r.mask[(dr / 64) as usize] & (1u64 << (dr % 64))) != 0) {
+                        run.template
+                            .render_cow(i64::from(run.dr0) + i64::from(dr), i64::from(run.dc))
+                            .into_owned()
+                    } else {
+                        rendered_before
+                    }
+                }
+            };
+            assert_eq!(
+                actual, expected,
+                "SharedFormulaTemplate mismatch vs per-cell oracle for `{formula}` at dr={dr}"
+            );
+        }
+    }
+
+    fn assert_shared_parity_permute(
+        formula: &str,
+        axis: Axis,
+        from: u32,
+        n: u32,
+        at: u32,
+        target: &str,
+        own: &str,
+    ) {
+        let tpl = std::sync::Arc::new(SharedFormulaTemplate::compile(formula));
+        let mut cache = TemplateRewriteCache::default();
+        let mask = [0b111u64, 0, 0, 0];
+        let sh = Shift {
+            axis,
+            target_sheet: target.to_string(),
+            own_sheet: own.to_string(),
+            ..Default::default()
+        };
+        let res = rewrite_shared_run_permute(&tpl, 0, 0, mask, &sh, from, n, at, &mut cache);
+        for dr in 0..3u32 {
+            let rendered_before = tpl.render_cow(i64::from(dr), 0).into_owned();
+            let expected = permute_axis(&rendered_before, axis, from, n, at, target, own);
+            let actual = match &res {
+                TemplateRewriteResult::Unchanged => rendered_before,
+                TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                    template.render_cow(i64::from(*dr0) + i64::from(dr), i64::from(*dc)).into_owned()
+                }
+                TemplateRewriteResult::Split { runs, overrides } => {
+                    if let Some((_, f)) = overrides.iter().find(|(ro, _)| *ro == dr as u8) {
+                        f.to_string()
+                    } else if let Some(run) = runs.iter().find(|r| (r.mask[(dr / 64) as usize] & (1u64 << (dr % 64))) != 0) {
+                        run.template
+                            .render_cow(i64::from(run.dr0) + i64::from(dr), i64::from(run.dc))
+                            .into_owned()
+                    } else {
+                        rendered_before
+                    }
+                }
+            };
+            assert_eq!(
+                actual, expected,
+                "SharedFormulaTemplate permute mismatch for `{formula}` at dr={dr}"
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_c5_3d_qualifiers_a1_sheet_names_and_colon_rhs_with_shared_template_parity() {
+        let ins_s3 = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet3".into(),
+            own_sheet: "Summary".into(),
+            ..Default::default()
+        };
+        let ins_s3_q = Shift {
+            target_sheet: "S3".into(),
+            ..ins_s3.clone()
+        };
+        // (a) 3D qualifiers (unquoted and quoted) must NOT shift when an endpoint sheet shifts.
+        assert_eq!(rewrite("=SUM(Sheet1:Sheet3!A1)", &ins_s3), "=SUM(Sheet1:Sheet3!A1)");
+        assert_eq!(rewrite("=SUM('S1:S3'!A1)", &ins_s3_q), "=SUM('S1:S3'!A1)");
+        assert_shared_parity_mapped("=SUM(Sheet1:Sheet3!A1)", &MappedShift { shift: &ins_s3, insertions: &[] });
+        assert_shared_parity_mapped("=SUM('S1:S3'!A1)", &MappedShift { shift: &ins_s3_q, insertions: &[] });
+
+        // (b) A1-shaped sheet names (Q1, Q4) must never be parsed as cell refs.
+        let ins_own = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        assert_eq!(rewrite("=SUM(Q1:Q4!A1)", &ins_own), "=SUM(Q1:Q4!A1)");
+        assert_eq!(rewrite("=SUM(Q1!A1:Q1!B5)", &ins_own), "=SUM(Q1!A1:Q1!B5)");
+        let ins_q1 = Shift {
+            target_sheet: "Q1".into(),
+            own_sheet: "Sheet1".into(),
+            ..ins_own.clone()
+        };
+        assert_eq!(rewrite("=SUM(Q1!A1:Q1!B5)", &ins_q1), "=SUM(Q1!A2:Q1!B6)");
+        assert_shared_parity_mapped("=SUM(Q1:Q4!A1)", &MappedShift { shift: &ins_own, insertions: &[] });
+        assert_shared_parity_mapped("=SUM(Q1!A1:Q1!B5)", &MappedShift { shift: &ins_q1, insertions: &[] });
+
+        // (c) Colon with non-cell RHS (INDEX) and repeated sheet qualifier (Sheet2!A1:Sheet2!B5).
+        assert_eq!(
+            rewrite("=SUM(A1:INDEX(A1:A10,5))", &ins_own),
+            "=SUM(A2:INDEX(A2:A11,5))"
+        );
+        let del_own = Shift { delete: true, ..ins_own.clone() };
+        assert_eq!(
+            rewrite("=SUM(A1:INDEX(A1:A10,5))", &del_own),
+            "=SUM(#REF!:INDEX(A1:A9,5))"
+        );
+        assert_shared_parity_mapped(
+            "=SUM(A1:INDEX(A1:A10,5))",
+            &MappedShift { shift: &ins_own, insertions: &[] },
+        );
+        assert_shared_parity_mapped(
+            "=SUM(A1:INDEX(A1:A10,5))",
+            &MappedShift { shift: &del_own, insertions: &[] },
+        );
+
+        let ins_s2 = Shift { target_sheet: "Sheet2".into(), own_sheet: "Sheet1".into(), ..ins_own.clone() };
+        let del_s2_r1 = Shift { delete: true, ..ins_s2.clone() };
+        let del_s2_all = Shift { n: 5, ..del_s2_r1.clone() };
+        assert_eq!(rewrite("=SUM(Sheet2!A1:Sheet2!B5)", &ins_s2), "=SUM(Sheet2!A2:Sheet2!B6)");
+        assert_eq!(
+            rewrite("=SUM(Sheet2!A1:Sheet2!B5)", &del_s2_r1),
+            "=SUM(Sheet2!A1:Sheet2!B4)",
+            "deleting top row of repeated-qualifier range must shrink it as one range"
+        );
+        assert_eq!(rewrite("=SUM(Sheet2!A1:Sheet2!B5)", &del_s2_all), "=SUM(Sheet2!#REF!)");
+        assert_shared_parity_mapped(
+            "=SUM(Sheet2!A1:Sheet2!B5)",
+            &MappedShift { shift: &ins_s2, insertions: &[] },
+        );
+        assert_shared_parity_mapped(
+            "=SUM(Sheet2!A1:Sheet2!B5)",
+            &MappedShift { shift: &del_s2_r1, insertions: &[] },
+        );
+    }
+
+    #[test]
+    fn ocr_c6_dynamic_array_spill_hash_dropped_on_ref_error_across_all_paths() {
+        let del_r1 = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: true,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        let rw = rewrite("=IFERROR(A1#,0)", &del_r1);
+        assert_eq!(rw, "=IFERROR(#REF!,0)");
+        assert!(crate::formula::parse(rw.trim_start_matches('=')).is_ok(), "rewritten `{rw}` must parse cleanly");
+
+        // Shift OOB drops trailing `#` too.
+        let ins_r1 = Shift { delete: false, ..del_r1.clone() };
+        let oob = rewrite("=A1048576#", &ins_r1);
+        assert_eq!(oob, "=#REF!");
+        assert!(crate::formula::parse(oob.trim_start_matches('=')).is_ok());
+
+        // Cut-move OOB and pivot-report overwrite both drop `#`, while valid move keeps `#`.
+        let cut_oob = relocate_moved_rect("=IFERROR(A1#,0)", "Sheet1", "Sheet1", (0, 0, 0, 0), "Sheet1", -1, 0);
+        assert_eq!(cut_oob, "=IFERROR(#REF!,0)");
+        assert!(crate::formula::parse(cut_oob.trim_start_matches('=')).is_ok());
+        let cut_overwrite = relocate_pivot_report("=IFERROR(A1#,0)", "Sheet1", "Sheet1", (5, 0, 5, 0), "Sheet1", -5, 0, false, false);
+        assert_eq!(cut_overwrite, "=IFERROR(#REF!,0)");
+        assert!(crate::formula::parse(cut_overwrite.trim_start_matches('=')).is_ok());
+        let cut_valid = relocate_moved_rect("=IFERROR(A1#,0)", "Sheet1", "Sheet1", (0, 0, 0, 0), "Sheet1", 4, 2);
+        assert_eq!(cut_valid, "=IFERROR(C5#,0)");
+
+        // External move OOB drops `#`, while valid move keeps `#`.
+        let ext_matcher = ExternalBookMatcher {
+            indices: vec![1],
+            targets: vec!["other.xlsx".into()],
+            file_names: vec!["other.xlsx".into()],
+            abs_urls: Vec::new(),
+        };
+        let ext_oob = relocate_external_moved_range(
+            "=IFERROR([1]Sheet1!A1048576#,0)",
+            "Sheet1",
+            (1_048_575, 0, 1_048_575, 0),
+            "Sheet1",
+            1,
+            0,
+            None,
+            None,
+            &ext_matcher,
+        );
+        assert_eq!(ext_oob, "=IFERROR([1]Sheet1!#REF!,0)");
+        assert!(crate::formula::parse(ext_oob.trim_start_matches('=')).is_ok());
+        let ext_ok = relocate_external_moved_range(
+            "=IFERROR([1]Sheet1!A1#,0)",
+            "Sheet1",
+            (0, 0, 0, 0),
+            "Sheet1",
+            2,
+            1,
+            None,
+            None,
+            &ext_matcher,
+        );
+        assert_eq!(ext_ok, "=IFERROR([1]Sheet1!B3#,0)");
+
+        // SharedFormulaTemplate parity: row 0 becomes #REF! without `#`, rows 1..2 keep `#`.
+        assert_shared_parity_mapped("=IFERROR(A1#,0)", &MappedShift { shift: &del_r1, insertions: &[] });
+        assert_shared_parity_mapped("=A1#", &MappedShift { shift: &ins_r1, insertions: &[] });
+    }
+
+    #[test]
+    fn ocr_c7_sheet_rename_delete_colon_repeated_3d_guard_and_quoting() {
+        // (a) Qualifier preceded by `:` must be renamed and deleted.
+        assert_eq!(
+            rewrite_sheet("=INDEX(Sheet2!A:A,1):Sheet2!B5", "Sheet2", Some("Data")),
+            "=INDEX('Data'!A:A,1):'Data'!B5"
+        );
+        assert_eq!(
+            rewrite_sheet("=Sheet2!A1:Sheet2!B2", "Sheet2", Some("Data")),
+            "='Data'!A1:'Data'!B2"
+        );
+        assert_eq!(
+            rewrite_sheet("=INDEX(Sheet2!A:A,1):Sheet2!B5", "Sheet2", None),
+            "=INDEX(#REF!,1):#REF!"
+        );
+        assert_eq!(
+            rewrite_sheet("=Sheet2!A1:Sheet2!B2", "Sheet2", None),
+            "=#REF!"
+        );
+
+        // (b) `scan_3d` must not swallow `$A$1:Sheet2!` or `A1:Q1!` as 3D spans.
+        assert_eq!(
+            rewrite_sheet("=Sheet1!$A$1:Sheet2!$B$2", "Sheet2", None),
+            "=Sheet1!$A$1:#REF!"
+        );
+        assert_eq!(
+            rewrite_sheet("=Q1!A1:Q1!B2", "Q1", None),
+            "=#REF!"
+        );
+        assert_eq!(
+            rewrite_sheet("=Q1!A1+Q1!B2", "Q1", None),
+            "=#REF!+#REF!"
+        );
+
+        // (c) Numeric / A1 / R1C1 / bool sheet names must be quoted in 3D and cut relocation.
+        for special in ["2026", "Q1", "R1C1", "TRUE", "FALSE", "Sheet 1"] {
+            assert_eq!(
+                rewrite_sheet("=SUM(Sheet1:Sheet3!A1)", "Sheet1", Some(special)),
+                format!("=SUM('{special}:Sheet3'!A1)")
+            );
+            assert_eq!(
+                rewrite_sheet("=SUM(Sheet1:Sheet3!A1)", "Sheet3", Some(special)),
+                format!("=SUM('Sheet1:{special}'!A1)")
+            );
+            let order = vec!["Sheet1".to_string(), special.to_string(), "Sheet3".to_string()];
+            assert_eq!(
+                retarget_3d_endpoint("=SUM(Sheet1:Sheet3!A1)", "Sheet1", &order),
+                format!("=SUM('{special}:Sheet3'!A1)")
+            );
+            assert_eq!(
+                relocate_moved_rect("=SUM(Sheet1!A1:A2)", "Other", "Sheet1", (0, 0, 1, 0), special, 0, 0),
+                format!("=SUM('{special}'!A1:A2)")
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_h8_reversed_ranges_and_permute_preserve_dollar_locks() {
+        let ins_r10 = Shift {
+            axis: Axis::Row,
+            at: 9,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        let ins_c10 = Shift { axis: Axis::Col, ..ins_r10.clone() };
+        // Unrelated inserts canonicalize reversed ranges while swapping `$` to the matching endpoint.
+        assert_eq!(rewrite("=SUM($A$5:A2)", &ins_r10), "=SUM($A2:A$5)");
+        assert_eq!(rewrite("=SUM($B1:A2)", &ins_c10), "=SUM(A1:$B2)");
+        assert_eq!(rewrite("=SUM($5:2)", &ins_r10), "=SUM(2:$5)");
+        assert_eq!(rewrite("=SUM($C:A)", &ins_c10), "=SUM(A:$C)");
+
+        // Related insert row 1 shifts both ends and keeps `$` locked to the original endpoint.
+        let ins_r1 = Shift { at: 0, ..ins_r10.clone() };
+        assert_eq!(rewrite("=SUM($A$5:A2)", &ins_r1), "=SUM($A3:A$6)");
+        // BIFF8 row insert path preserves `$` lock on reversed range too.
+        assert_eq!(rewrite_cell_for_source("=SUM($A$5:A2)", &ins_r1, true), "=SUM($A3:A$6)");
+
+        // Permute inverting endpoints (`$A$1:A3` with row 1 moved to row 4 -> rows 0->3, 2->1) swaps row `$`.
+        assert_eq!(
+            permute_axis("=SUM($A$1:A3)", Axis::Row, 0, 1, 3, "Sheet1", "Sheet1"),
+            "=SUM($A2:A$4)"
+        );
+
+        // SharedFormulaTemplate parity on reversed ranges & inverting permutation.
+        assert_shared_parity_mapped("=SUM($A$5:A2)", &MappedShift { shift: &ins_r1, insertions: &[] });
+        assert_shared_parity_mapped("=SUM($5:2)", &MappedShift { shift: &ins_r1, insertions: &[] });
+        assert_shared_parity_permute("=SUM($A$1:A3)", Axis::Row, 0, 1, 3, "Sheet1", "Sheet1");
+    }
+
+    #[test]
+    fn ocr_h9_escaped_apostrophe_brackets_across_all_scanners() {
+        let ins_r1 = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        assert_eq!(rewrite("=Table1[A1']B1]+C1", &ins_r1), "=Table1[A1']B1]+C2");
+        assert_eq!(rewrite("=Table1[Qty'[A1]+B5", &ins_r1), "=Table1[Qty'[A1]+B6");
+        assert_eq!(rewrite("=Table1[单价']A1]+B5", &ins_r1), "=Table1[单价']A1]+B6");
+        assert_shared_parity_mapped("=Table1[A1']B1]+C1", &MappedShift { shift: &ins_r1, insertions: &[] });
+        assert_shared_parity_mapped("=Table1[Qty'[A1]+B5", &MappedShift { shift: &ins_r1, insertions: &[] });
+
+        // Cut-move, external move, sheet rename, and 3D retarget all honor escaped quotes in `[...]`.
+        assert_eq!(
+            relocate_moved_rect("=Table1[Qty'[A1]+B5", "Sheet1", "Sheet1", (4, 1, 4, 1), "Sheet1", 2, 0),
+            "=Table1[Qty'[A1]+B7"
+        );
+        let ext = ExternalBookMatcher {
+            indices: vec![1],
+            targets: vec!["other.xlsx".into()],
+            file_names: vec!["other.xlsx".into()],
+            abs_urls: Vec::new(),
+        };
+        assert_eq!(
+            relocate_external_moved_range(
+                "=Table1[Qty'[A1]+[1]Sheet1!B5",
+                "Sheet1",
+                (4, 1, 4, 1),
+                "Sheet1",
+                2,
+                0,
+                None,
+                None,
+                &ext,
+            ),
+            "=Table1[Qty'[A1]+[1]Sheet1!B7"
+        );
+        assert_eq!(
+            rewrite_sheet("=Table1[Sheet1'!A1]+Sheet1!B5", "Sheet1", Some("Renamed")),
+            "=Table1[Sheet1'!A1]+'Renamed'!B5"
+        );
+        assert_eq!(
+            rewrite_external_sheet("=Table1['[1']Sheet1'!A1]+[1]Sheet1!B5", "Sheet1", Some("New Tab"), None, &ext),
+            "=Table1['[1']Sheet1'!A1]+'[1]New Tab'!B5"
+        );
+        let order = vec!["Sheet1".to_string(), "Sheet2".to_string(), "Sheet3".to_string()];
+        assert_eq!(
+            retarget_3d_endpoint("=Table1[Sheet1:Sheet3'!A1]+SUM(Sheet1:Sheet3!B1)", "Sheet1", &order),
+            "=Table1[Sheet1:Sheet3'!A1]+SUM(Sheet2:Sheet3!B1)"
+        );
+        let q_order = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+        assert_eq!(
+            retarget_3d_endpoint("=Table1['S1:S3'!A1]+SUM('S1:S3'!B1)", "S1", &q_order),
+            "=Table1['S1:S3'!A1]+SUM('S2:S3'!B1)"
+        );
+        assert!(crate::transform::formula_may_be_affected_from("=TABLE1[QTY'[A1]+B10", Axis::Row, 5));
+        assert!(!crate::transform::formula_may_be_affected_from("=TABLE1[A99']B99]+C1", Axis::Row, 5));
     }
 }

@@ -66,6 +66,7 @@ pub(crate) struct CellShiftMetaDiffView<'a> {
     pub(crate) wb_after: &'a Workbook,
     pub(crate) foreign_cf_changed: bool,
     pub(crate) foreign_dv_changed: bool,
+    pub(crate) foreign_tables_changed: bool,
     pub(crate) foreign_charts_changed: bool,
     pub(crate) foreign_sparklines_changed: bool,
 }
@@ -992,10 +993,11 @@ impl CoordParticipant {
             Self::RichAndHyperlinks => !target.rich.is_empty() || !target.hyperlinks.is_empty(),
             Self::Merges => !target.merges.is_empty(),
             Self::IgnoredErrors => !target.ignored_errors.is_empty(),
-            Self::ConditionalAndValidation => wb
-                .sheets
-                .iter()
-                .any(|sh| !sh.cf.blocks.is_empty() || !sh.dv.is_empty()),
+            Self::ConditionalAndValidation => wb.sheets.iter().any(|sh| {
+                !sh.cf.blocks.is_empty()
+                    || !sh.dv.is_empty()
+                    || sh.tables.iter().any(|t| !t.calculated_columns.is_empty())
+            }),
             Self::Charts => wb.sheets.iter().any(|sh| !sh.charts.is_empty()),
             Self::Sparklines => wb.sheets.iter().any(|sh| !sh.sparklines.is_empty()),
             Self::DefinedNames => !wb.names.is_empty(),
@@ -1036,8 +1038,10 @@ impl CoordParticipant {
             Self::ConditionalAndValidation => {
                 view.target_before.cf != view.target_after.cf
                     || view.target_before.dv != view.target_after.dv
+                    || view.target_before.tables != view.target_after.tables
                     || view.foreign_cf_changed
                     || view.foreign_dv_changed
+                    || view.foreign_tables_changed
             }
             Self::Charts => {
                 !chart_refs_match(&view.target_before.charts, &view.target_after.charts, false)
@@ -1114,9 +1118,11 @@ impl CoordParticipant {
                     dst.spilled = src.spilled.clone();
                 }
             }
+            Self::Tables => {
+                dst.tables = src.tables.clone();
+            }
             Self::DefinedNames
             | Self::ExternalSources
-            | Self::Tables
             | Self::Pivots
             | Self::AutoFilter
             | Self::ScenariosAndProtectedRanges
