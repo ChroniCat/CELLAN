@@ -797,6 +797,7 @@ impl SessionWorker {
                     id,
                     text: steer_text.clone(),
                     attachments: attached_paths.clone(),
+                    images: Vec::new(),
                     steered: true,
                 },
             );
@@ -1145,6 +1146,7 @@ impl SessionWorker {
                     .iter()
                     .map(|a| a.virtual_path.clone())
                     .collect(),
+                images: input.images.clone(),
                 steered: false,
             },
         );
@@ -2836,6 +2838,7 @@ mod tests {
                 id: 1,
                 text: "之前的任务目标：对账".to_owned(),
                 attachments: Vec::new(),
+                images: Vec::new(),
                 steered: false,
             }))
             .unwrap();

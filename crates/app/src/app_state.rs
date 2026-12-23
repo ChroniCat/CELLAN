@@ -1436,6 +1436,7 @@ pub(crate) struct SecurityDialogsState {
     pub(crate) resign_dialog: Option<document_sign_ui::ResignDialog>,
     pub(crate) native_edit_dialog: Option<native_edit_ui::PrivatePartEdit>,
     pub(crate) enc_dlg: Option<crate::doc_io::dialogs::EncryptDialog>,
+    pub(crate) file_sharing_dlg: Option<Box<crate::file_sharing_ui::FileSharingDialog>>,
     /// 后台读取别的文件时要打开密码
     pub(crate) file_passwords: crate::file_password::FilePasswords,
 }

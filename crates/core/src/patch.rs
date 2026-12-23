@@ -5131,7 +5131,41 @@ pub fn set_workbook_protection(
     out
 }
 
-/// 保存收尾：把工作簿结构/窗口保护写回 `xl/workbook.xml`
+/// 写/删工作簿修改密码与只读建议标签 `<fileSharing .../>`（OOXML 顺序：`<fileVersion>` 后、`<workbookPr>` 前）
+pub fn set_file_sharing(
+    xml: &str,
+    sharing: Option<&crate::file_sharing::FileSharing>,
+) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return xml.to_owned() };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let elements = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == ns);
+    let existing = elements().find(|n| n.tag_name().name() == "fileSharing");
+    let mut tag = sharing.map(|s| s.to_xml()).unwrap_or_default();
+    if let Some(ns) = ns
+        && root.default_namespace() != Some(ns)
+        && !tag.is_empty()
+    {
+        tag.insert_str(
+            "<fileSharing".len(),
+            &format!(r#" xmlns="{}""#, crate::model::xml_escape(ns)),
+        );
+    }
+    let mut out = xml.to_owned();
+    if let Some(node) = existing {
+        out.replace_range(node.range(), &tag);
+    } else if !tag.is_empty() {
+        let at = elements()
+            .find(|n| n.tag_name().name() != "fileVersion")
+            .map(|n| n.range().start)
+            .or_else(|| xml.rfind("</"))
+            .unwrap_or(root.range().end);
+        out.insert_str(at, &tag);
+    }
+    out
+}
+
+/// 保存收尾：把工作簿结构/窗口保护及修改密码（`fileSharing`）写回 `xl/workbook.xml`
 pub fn apply_workbook_protection(
     path: &std::path::Path,
     wb: &crate::model::Workbook,
@@ -5143,6 +5177,7 @@ pub fn apply_workbook_protection(
     let bytes = stage_read_part(path, part).context("缺少工作簿部件")?;
     let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
     let next = set_workbook_protection(&xml, wb.protection.as_ref());
+    let next = set_file_sharing(&next, wb.file_sharing.as_ref());
     if next != xml {
         crate::patch::append_entry(path, part, next.as_bytes())?;
     }

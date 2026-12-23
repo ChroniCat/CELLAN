@@ -28,6 +28,7 @@
         </group>
         <group id="GroupPrint" label="打印">
           <button id="FilePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
+          <button id="FileBatchConvert" label="批量格式转换" size="large" imageMso="FolderPlus" screentip="批量将多个 .xls/.xlsb/.csv/.xlsx 文件或整文件夹转换为 .xlsx / .pdf / .csv" onAction="BatchConvert"/>
           <box boxStyle="vertical">
             <button id="ExportPdf" label="导出 PDF" imageMso="PdfExport" screentip="把当前表导出成 PDF" onAction="ExportPdf" sizeString="90"/>
             <button id="ExportCsv" label="导出 CSV" imageMso="ImportCsv" screentip="导出当前表为 CSV/TSV（支持 UTF-8 BOM / GB18030 / 自定义分隔符）" onAction="ExportCsv" sizeString="90"/>
@@ -155,6 +156,7 @@
                   <menu id="BorderColorMenu" label="线条颜色" imageMso="FontColor"/>
                   <menu id="BorderLineMenu" label="线型" imageMso="Borders"/>
                   <menuSeparator id="BordersSep4"/>
+                  <button id="DiagonalHeader" label="斜线表头…" imageMso="Borders" screentip="向导式创建单斜线（两项）或双斜线（三项）表头，实时预览并原生保存" onAction="DiagonalHeader"/>
                   <button id="MoreBorders" label="其他边框…" imageMso="FormatCells" onAction="MoreBorders"/>
                 </menu>
               </splitButton>
@@ -888,7 +890,15 @@
         <group id="GroupGetData" label="获取数据">
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <button id="ImportCsv" label="导入 CSV/TSV" imageMso="ImportCsv" onAction="ImportCsv" sizeString="108"/>
-            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="从其他工作簿导入工作表" onAction="ImportWorkbook" sizeString="108"/>
+            <splitButton id="ImportWorkbookSplit" sizeString="108" arrowWidth="16">
+              <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="从其他工作簿导入工作表；点击箭头可导入 PDF 表格或 AI 图片转表格" onAction="ImportWorkbook" sizeString="92"/>
+              <menu id="ImportExternalMenu">
+                <button id="ImportWorkbookMenuItem" label="导入工作簿…" imageMso="ImportBook" screentip="从其他工作簿导入工作表" onAction="ImportWorkbook"/>
+                <menuSeparator id="ImportExtSep1"/>
+                <button id="PdfImport" label="导入 PDF 表格…" imageMso="PdfExport" screentip="纯本地解析 PDF 矢量表格（含框线与无线财务表），扫描页可一键转交多模态 AI 识别" onAction="PdfImport"/>
+                <button id="ImageToTable" label="图片转表格 (AI)…" imageMso="Image" screentip="粘贴截图或选择图片，调用多模态 AI 识别为可编辑电子表格" onAction="ImageToTable"/>
+              </menu>
+            </splitButton>
             <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
@@ -947,6 +957,7 @@
             <menuSeparator id="WpsDataSepRestructure"/>
             <button id="TableReshape" label="二维/一维表互转…" imageMso="Table" screentip="将交叉矩阵二维表逆透视为明细一维表，或将一维流水表按行列聚合展开为二维交叉表" onAction="TableReshape"/>
             <button id="Payslip" label="生成工资条…" imageMso="PrintArea" screentip="为每条记录重复表头、添加分隔行/裁剪线与分页符，支持生成新表或按人拆分导出独立文件" onAction="Payslip"/>
+            <button id="BatchConvert" label="批量格式转换…" imageMso="FolderPlus" screentip="批量将多个 .xls/.xlsb/.csv/.xlsx 文件或整文件夹转换为 .xlsx / .pdf / .csv" onAction="BatchConvert"/>
           </menu>
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <menu id="WpsSheetMenu" label="工作表管理" imageMso="Sheet" sizeString="96" screentip="批量管理工作表、生成超链接目录及嵌入/加载单元格图片">
@@ -958,6 +969,7 @@
             </menu>
             <menu id="WpsCleanMenu" label="清洗与整理" imageMso="Eraser" sizeString="96" screentip="行列与空值处理、批量文本与空格整理、数值乘除及小数位格式">
               <button id="RowColClean" label="行列与空值处理…" imageMso="Grid" screentip="批量向下/向上/左右/固定值填充空白格、按间隔或分组批量插空行、按条件或筛选隐藏批量删行" onAction="RowColClean"/>
+              <button id="DataTranslateCells" label="AI 翻译…" imageMso="Compare" screentip="批量翻译选区或工作表文本（自动跳过公式/数值/编号，支持原地替换、右侧对照列或译文新表）" onAction="TranslateCells"/>
               <button id="TextBatch" label="批量处理文本…" imageMso="RichText" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
               <button id="TrimSpaces" label="去除首尾空格" imageMso="Eraser" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
               <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
@@ -1016,7 +1028,7 @@
       <tab id="TabReview" label="审阅" keytip="R">
         <group id="GroupProofing" label="校对与文本">
           <button id="Spelling" label="排版校对" size="large" imageMso="Spelling" screentip="查重复空格、全角字母数字、重复标点等排版问题（F7）" onAction="Spelling"/>
-          <box boxStyle="vertical">
+          <box boxStyle="vertical" paddingTop="0" gap="2">
             <splitButton id="ConvertTraditionalSplit">
               <button id="ConvertTraditional" label="简转繁" imageMso="ZhS" screentip="通用繁体；右侧箭头选地区" onAction="ConvertTraditional" sizeString="74" keytip="Y2"/>
               <menu id="ConvertTraditionalMenu">
@@ -1028,6 +1040,7 @@
               </menu>
             </splitButton>
             <button id="ConvertSimplified" label="繁转简" imageMso="ZhT" screentip="把选区里的繁体转成简体" onAction="ConvertSimplified" sizeString="92" keytip="Y1"/>
+            <button id="ReviewTranslateCells" label="AI 翻译…" imageMso="Compare" screentip="批量翻译选区或工作表文本（自动跳过公式/数值/编号，支持原地替换、右侧对照列或译文新表）" onAction="TranslateCells" sizeString="92"/>
           </box>
           <button id="A11yChecker" label="检查辅助功能" size="large" imageMso="A11y" screentip="合并单元格/空表头/缺替代文字等" onAction="A11yChecker" keytip="A"/>
           <button id="RichText" label="富文本" size="large" imageMso="RichText" onAction="RichText"/>
@@ -1045,6 +1058,7 @@
         </group>
         <group id="GroupProtect" label="保护与审计">
           <button id="ProtectSheet" label="保护工作表" size="large" imageMso="Lock" onAction="ProtectSheet"/>
+          <button id="FileSharing" label="修改密码" size="large" imageMso="DocLink" screentip="设置或清除工作簿修改密码与打开时建议只读" onAction="FileSharing"/>
           <button id="ReviewTrackChanges" label="编辑审计" size="large" imageMso="Revision" screentip="查看单元格编辑审计记录、防篡改校验与撤回变更" onAction="TrackChanges" keytip="G"/>
         </group>
         <group id="GroupReviewShare" label="共享">
@@ -1070,9 +1084,10 @@
             <toggleButton id="ShowGridlines" label="网格线" imageMso="Grid" screentip="显示单元格之间的浅灰网格线" onAction="ShowGridlines" sizeString="84" keytip="VG"/>
             <toggleButton id="ShowHeadings" label="标题" imageMso="ShowHeadings" screentip="显示列标和行号" onAction="ShowHeadings" sizeString="84" keytip="VH"/>
           </box>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <toggleButton id="ShowFormulaBar" label="编辑栏" imageMso="FormulaBar" screentip="显示名称框和 fx 输入行" onAction="ShowFormulaBar" sizeString="84" keytip="VF"/>
-            <toggleButton id="TextSpill" label="文字溢出" imageMso="TextSpill" screentip="长文本允许越过右边界（Excel 默认）；关闭则裁剪在格子里" onAction="TextSpill" sizeString="84"/>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <toggleButton id="ShowFormulaBar" label="编辑栏" imageMso="FormulaBar" screentip="显示名称框和 fx 输入行" onAction="ShowFormulaBar" sizeString="94" keytip="VF"/>
+            <toggleButton id="TextSpill" label="文字溢出" imageMso="TextSpill" screentip="长文本允许越过右边界（Excel 默认）；关闭则裁剪在格子里" onAction="TextSpill" sizeString="94"/>
+            <toggleButton id="ToggleGridWatermark" label="编辑区水印" imageMso="PageLayout" screentip="在表格编辑区叠加可视防泄密水印（与打印水印共享配置，零遮挡点击）" onAction="ToggleGridWatermark" sizeString="94"/>
           </box>
           <button id="ViewPrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <button id="ToggleFileTree" label="文件列表" size="large" imageMso="ViewPane" screentip="打开或隐藏左侧文件树" onAction="ToggleFileTree"/>

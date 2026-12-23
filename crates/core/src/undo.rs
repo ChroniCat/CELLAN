@@ -4960,6 +4960,28 @@ impl TxAction {
                     true,
                 ))
             }
+            TxDelta::DiagonalHeader(edit) => {
+                let cell_changed = edit.replay(wb, redo).ok()?;
+                let touched = vec![(edit.sheet, edit.anchor.0, edit.anchor.1)];
+                Some((
+                    Applied {
+                        touched: touched.clone(),
+                        style_changes: touched,
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 1,
+                        recalc_journal: None,
+                        style_only: !cell_changed,
+                    },
+                    cell_changed,
+                ))
+            }
             TxDelta::SparseShift { .. }
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
@@ -10751,6 +10773,7 @@ impl UndoStack {
             TxDelta::ImageBatch(edit) => edit.payload_bytes(),
             TxDelta::WorkbookSlim(edit) => crate::workbook_slim::slim_undo_payload_bytes(edit),
             TxDelta::CascadeValidation(edit) => edit.payload_bytes(),
+            TxDelta::DiagonalHeader(edit) => edit.payload_bytes(),
         }
     }
 

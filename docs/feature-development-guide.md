@@ -248,6 +248,17 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 - 固定焦点的多行框使用 `ui_kit::multiline_edit_with_id`。用多帧 `RawInput` 打开菜单后检查 Enter、Tab、Esc、IME 上屏和关闭后的正常提交。状态栏分别测统计图标与右键「就绪」，覆盖关闭全部统计后换选区的情况。
 - [回归矩阵第 6–12 项](ACCEPTANCE_CHECKLIST.md#三复合交互场景回归矩阵)的用例逐名登记到 `scripts/test-data-integrity.ps1`。每个测试都用独立的 `TestEnv`，无需连接真实 AI 服务。
 
+## Tier 3 WPS 数据与多模态 AI 工具
+
+- **PDF 表格导入（`PdfImport`）**：入口在「数据 → 导入工作簿下拉 → 导入 PDF 表格…」。纯 Rust 解析原生 PDF 文本与框线/三线表（支持多页合并去重表头或分表、加密 PDF 口令提示、扫描件识别）。识别到纯图片扫描页时支持一键转交「图片转表格（AI 视觉）」弹窗；写入当前工作簿走 `commit_settled_tool_sheets`（`SheetTabIntent::AppendMany`，单步撤销与协作），写入新建工作簿走独立未保存标签页。
+- **图片转表格与多模态 AI 侧栏（`ImageToTable` + `ai_runtime`）**：入口在「数据 → 导入工作簿下拉 → 图片转表格…」，AI 侧栏 `+` 菜单支持粘贴截图或附加图片作为多模态上下文。纯视觉模型调用共用 `ai_runtime::provider::complete_single_turn`（兼容 OpenAI Chat Completions 与 Responses API），不引入本地 OCR 引擎；识别结果可在线编辑预览并分别写入活动单元格（`execute_sheet_paste_edit`）、当前簿新表或新建工作簿。
+- **单元格 AI 翻译与右键 AI 快捷操作（`TranslateCells` + `ai_quick_actions`）**：入口在「审阅 → 校对 → AI 翻译…」、「数据 → 清洗与整理 → AI 翻译…」及单元格右键「AI 助手」子菜单（解释公式/诊断错误、清洗建议、总结数据、基于选区提问、AI 翻译选中区域）。翻译自动跳过公式/数值/日期/错误/隐藏行/编码类单元格，按去重分批并发调用并在落盘前通过 `SheetTranslateStamp` 校验防陈旧覆盖；支持原地替换、右侧新建译文列（带列宽与样式）和新建双语对照表三种原子撤销落盘模式。
+- **批量格式转换（`BatchConvert`）**：入口在「数据 → 多表与重组 → 批量格式转换…」、「文件 → 打印 → 批量格式转换」及 Backstage「导出 → 批量格式转换…」。支持 `.xlsx`/`.xlsm`/`.xls`/`.csv`/`.tsv` 互转与批量导出 PDF（复用 `print_studio::build_pdf_font_pack()` 多字体回退链与书签目录），后台线程可随时取消且零残留半成品；默认自动重命名或跳过防覆盖，并可将转换汇总单步写入报告表。
+- **斜线表头、编辑区水印与修改密码（`DiagonalHeader` / `ToggleGridWatermark` / `FileSharing`）**：
+  - 斜线表头入口在「开始 → 边框下拉 → 斜线表头…」与单元格右键菜单；支持单斜线（原生 `diagonal_down` 边框）与双斜线（合并单元格与锚定矢量线，通过 `TxIntent::DiagonalHeader` 单步撤销/重做与 `.xlsx` 往返）。
+  - 编辑区水印入口在「视图 → 显示 → 编辑区水印」，复用 `PageSetup::watermark`，仅在网格正文区低不透明度绘制且零交互拦截，深浅主题自动校正对比度，首次启用空白水印时自动预置默认防泄密文案。
+  - 修改密码与只读建议入口在「审阅 → 保护 → 修改密码」与 Backstage「权限与加密」，统一读写 OOXML `<fileSharing>`（SHA-512 口令哈希与 `patch.rs::set_file_sharing` 增量保真保存）。
+
 ## 各阶段怎么验证
 
 按[验证记录](performance-governance.md#验证记录)交付功能与性能证据。涉及共享时，分别报告[双人三表回归](shared-performance.md)实际使用的规模和构建配置。缩量测试检查正确性，优化构建专项单独报告耗时。

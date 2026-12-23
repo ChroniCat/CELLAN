@@ -25,12 +25,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::protocol::{
-    AgentItem, CompactionMode, ModelProviderConfig, ReasoningEffort, TokenUsage, WireApi,
+    AgentItem, CompactionMode, ImageAttachment, MAX_IMAGE_ATTACHMENT_BASE64_BYTES,
+    MAX_IMAGES_PER_MESSAGE, ModelProviderConfig, ReasoningEffort, TokenUsage, WireApi,
 };
 use super::traits::{
     CancelToken, CompactionRequest, CompactionResponse, ModelProvider, ProviderEvent,
@@ -44,6 +47,7 @@ const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACCUMULATED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_IMAGES_BASE64_BYTES: usize = 24 * 1024 * 1024;
 const MAX_TOOL_CALLS_PER_ROUND: usize = 32;
 const MAX_ROUND_DURATION: Duration = Duration::from_secs(600);
 // A few gateways leave their text-only final data line without an SSE separator or EOF.
@@ -234,6 +238,118 @@ fn is_responses_reasoning_param_rejected(status: u32, body: &str) -> bool {
     }
     let lower = body.to_ascii_lowercase();
     lower.contains("reasoning") && body_mentions_param_rejection(&lower)
+}
+
+/// Returns `true` when a [`ProviderError`] indicates the selected model or endpoint
+/// rejected multimodal image content (e.g. HTTP 400/422 on a text-only model).
+#[must_use]
+pub(crate) fn is_vision_unsupported_error(err: &ProviderError) -> bool {
+    let msg = match err {
+        ProviderError::Protocol(s) | ProviderError::UnsupportedEndpoint(s) => s.as_str(),
+        _ => return false,
+    };
+    let lower = msg.to_ascii_lowercase();
+    let direct = [
+        "image_url",
+        "input_image",
+        "does not support image",
+        "doesn't support image",
+        "not support image",
+        "not support vision",
+        "does not support vision",
+        "unsupported image",
+        "only supports text",
+        "not a multimodal",
+        "not multimodal",
+        "cannot read image",
+        "multimodal is not supported",
+        "unknown variant `image_url`",
+        "unknown variant `input_image`",
+        "不支持图片",
+        "不支持图像",
+        "不支持多模态",
+        "不支持视觉",
+    ];
+    if direct.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    let mentions_image =
+        lower.contains("image") || lower.contains("vision") || lower.contains("multimodal");
+    let mentions_reject = [
+        "unsupported",
+        "not supported",
+        "does not support",
+        "invalid",
+        "unrecognized",
+        "cannot",
+        "must be a string",
+        "expected a string",
+        "不支持",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    mentions_image && mentions_reject
+}
+
+/// Validates multimodal image attachments before building or transmitting a wire payload.
+pub(crate) fn validate_image_attachments(images: &[ImageAttachment]) -> Result<(), ProviderError> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    if images.len() > MAX_IMAGES_PER_MESSAGE {
+        return Err(ProviderError::Protocol(format!(
+            "单次请求最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片（当前 {} 张）",
+            images.len()
+        )));
+    }
+    let mut total_b64 = 0usize;
+    for img in images {
+        let mime = img.mime_type.trim();
+        let valid_mime = mime.starts_with("image/")
+            && mime.len() > "image/".len()
+            && mime.len() <= 64
+            && mime
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.'));
+        if !valid_mime {
+            return Err(ProviderError::Protocol(format!(
+                "图片 MIME 类型无效：{mime}"
+            )));
+        }
+        let b64 = img.base64_data.trim();
+        if b64.is_empty() {
+            return Err(ProviderError::Protocol("图片内容为空，无法发送".to_owned()));
+        }
+        if b64.len() > MAX_IMAGE_ATTACHMENT_BASE64_BYTES {
+            return Err(ProviderError::Protocol(
+                "单张图片编码后体积超过安全上限（10 MB），请先压缩或裁剪后再试".to_owned(),
+            ));
+        }
+        if !b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        {
+            return Err(ProviderError::Protocol(
+                "图片 Base64 数据包含无效字符".to_owned(),
+            ));
+        }
+        total_b64 = total_b64.saturating_add(b64.len());
+        if total_b64 > MAX_TOTAL_IMAGES_BASE64_BYTES {
+            return Err(ProviderError::Protocol(
+                "附加图片总大小超过单次请求上限，请减少图片数量或降低分辨率".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_request_images(items: &[AgentItem]) -> Result<(), ProviderError> {
+    for item in items {
+        if let AgentItem::UserMessage { images, .. } = item {
+            validate_image_attachments(images)?;
+        }
+    }
+    Ok(())
 }
 
 /// Classifies an HTTP status code + error body snippet into a [`ProviderError`].
@@ -662,15 +778,27 @@ fn serialize_responses_input(items: &[AgentItem]) -> Vec<JsonValue> {
     for item in items {
         match item {
             AgentItem::UserMessage {
-                text, attachments, ..
+                text,
+                attachments,
+                images,
+                ..
             } => {
+                let mut content = Vec::with_capacity(images.len() + 1);
+                content.push(json!({
+                    "type": "input_text",
+                    "text": format_user_text(text, attachments),
+                }));
+                for img in images {
+                    content.push(json!({
+                        "type": "input_image",
+                        "image_url": img.data_url(),
+                        "detail": "high",
+                    }));
+                }
                 input.push(json!({
                     "type": "message",
                     "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": format_user_text(text, attachments),
-                    }]
+                    "content": content,
                 }));
             }
             AgentItem::EnvironmentContext { content, .. } => {
@@ -934,12 +1062,37 @@ fn serialize_chat_messages(
     while idx < items.len() {
         match &items[idx] {
             AgentItem::UserMessage {
-                text, attachments, ..
+                text,
+                attachments,
+                images,
+                ..
             } => {
-                messages.push(json!({
-                    "role": "user",
-                    "content": format_user_text(text, attachments),
-                }));
+                let formatted = format_user_text(text, attachments);
+                if images.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": formatted,
+                    }));
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    parts.push(json!({
+                        "type": "text",
+                        "text": formatted,
+                    }));
+                    for img in images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": img.data_url(),
+                                "detail": "high",
+                            },
+                        }));
+                    }
+                    messages.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
+                }
                 idx += 1;
             }
             AgentItem::EnvironmentContext { content, .. } => {
@@ -1147,8 +1300,39 @@ fn serialize_text_tool_chat_messages(
             );
         } else {
             let role = message["role"].as_str().unwrap_or("user");
-            let content = message["content"].as_str().unwrap_or_default().to_owned();
-            push_alternating(&mut result, role, content);
+            if let Some(parts) = message["content"].as_array() {
+                if let Some(prev) = result.last_mut()
+                    && prev["role"].as_str() == Some(role)
+                {
+                    if let Some(prev_arr) = prev["content"].as_array_mut() {
+                        prev_arr.extend(parts.iter().cloned());
+                    } else if let Some(prev_text) = prev["content"].as_str().map(str::to_owned) {
+                        let mut merged = Vec::with_capacity(parts.len() + 1);
+                        if !prev_text.is_empty() {
+                            merged.push(json!({ "type": "text", "text": prev_text }));
+                        }
+                        merged.extend(parts.iter().cloned());
+                        prev["content"] = JsonValue::Array(merged);
+                    }
+                } else {
+                    result.push(json!({
+                        "role": role,
+                        "content": JsonValue::Array(parts.clone()),
+                    }));
+                }
+            } else {
+                let content = message["content"].as_str().unwrap_or_default().to_owned();
+                if let Some(prev) = result.last_mut()
+                    && prev["role"].as_str() == Some(role)
+                    && let Some(prev_arr) = prev["content"].as_array_mut()
+                {
+                    if !content.is_empty() {
+                        prev_arr.push(json!({ "type": "text", "text": content }));
+                    }
+                } else {
+                    push_alternating(&mut result, role, content);
+                }
+            }
         }
     }
     result
@@ -3997,6 +4181,7 @@ impl HttpModelProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        validate_request_images(&req.items)?;
 
         let requested_wire = req.wire_api;
         let ep = validate_provider_endpoint(&req.config, requested_wire)?;
@@ -4256,6 +4441,7 @@ impl HttpModelProvider {
             text: prompt,
             attachments: Vec::new(),
             steered: false,
+            images: Vec::new(),
         });
 
         let summary_req = ProviderRequest {
@@ -4346,6 +4532,127 @@ impl ModelProvider for HttpModelProvider {
         self.compact_via_llm(&req, cancel)
             .map_err(|e| e.to_string())
     }
+}
+
+// ============================================================================
+// Reusable Single-Turn Completion Helpers (Multimodal + Data Tools)
+// ============================================================================
+
+/// Executes a single tool-free streaming turn against the configured model provider
+/// using a [`CancelToken`] directly for zero-latency WinHTTP/socket abort.
+///
+/// Reuses [`HttpModelProvider::stream_round_typed`] so data tools (e.g. Multimodal
+/// Image-to-Table and AI Cell Translation) automatically inherit DPAPI API keys,
+/// `WireApi` (`Auto` / `Responses` / `ChatCompletions`), private-LAN consent,
+/// DNS pinning, and `stream_options` / reasoning fallback without duplicating HTTP code.
+pub(crate) fn complete_single_turn_with_token(
+    cfg: &ModelProviderConfig,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[ImageAttachment],
+    cancel: CancelToken,
+    mut on_delta: impl FnMut(&str),
+) -> Result<String, ProviderError> {
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    validate_image_attachments(images)?;
+
+    let mut effective_cfg = cfg.clone();
+    // Single-shot tool-free calls always use canonical message serialization so
+    // multimodal content arrays and clean JSON outputs are never wrapped in text-tool tags.
+    effective_cfg.native_tools = true;
+
+    let req = ProviderRequest {
+        wire_api: effective_cfg.wire_api,
+        config: effective_cfg,
+        system_prompt: system_prompt.to_owned(),
+        items: vec![AgentItem::UserMessage {
+            id: 1,
+            text: user_text.to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+            images: images.to_vec(),
+        }]
+        .into(),
+        tools: Default::default(),
+        parallel_tool_calls: false,
+        previous_response_id: None,
+        prompt_cache_key: None,
+    };
+
+    let mut streamed = String::new();
+    let mut completed_text: Option<String> = None;
+    HttpModelProvider::new().stream_round_typed(req, cancel, &mut |ev| match ev {
+        ProviderEvent::TextDelta(chunk) => {
+            if !chunk.is_empty() {
+                streamed.push_str(&chunk);
+                on_delta(&chunk);
+            }
+        }
+        ProviderEvent::Completed { visible_text, .. } => {
+            completed_text = Some(visible_text);
+        }
+        _ => {}
+    })?;
+
+    let final_text = completed_text
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(streamed);
+    if final_text.trim().is_empty() {
+        return Err(ProviderError::Protocol("模型未返回有效文本内容".to_owned()));
+    }
+    Ok(final_text)
+}
+
+/// Executes a single tool-free streaming turn with cooperative `&AtomicBool` cancellation.
+///
+/// Uses a scoped condvar watcher thread to forward `cancel` to an internal [`CancelToken`]
+/// within ~25 ms even while blocked waiting for slow HTTP headers/TTFB, and tears down
+/// immediately on completion with zero polling sleep overhead.
+pub(crate) fn complete_single_turn(
+    cfg: &ModelProviderConfig,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[ImageAttachment],
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str),
+) -> Result<String, ProviderError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ProviderError::Cancelled);
+    }
+    let token = CancelToken::new();
+    let done_gate = (Mutex::new(false), Condvar::new());
+    std::thread::scope(|scope| {
+        let watcher_token = token.clone();
+        let gate_ref = &done_gate;
+        scope.spawn(move || {
+            let (lock, cvar) = gate_ref;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                if cancel.load(Ordering::Acquire) {
+                    watcher_token.cancel();
+                    break;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(finished, Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = guard;
+            }
+        });
+        let result = complete_single_turn_with_token(
+            cfg,
+            system_prompt,
+            user_text,
+            images,
+            token,
+            on_delta,
+        );
+        let (lock, cvar) = &done_gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+        result
+    })
 }
 
 // ============================================================================
@@ -4648,6 +4955,7 @@ mod tests {
                 text: "汇总 Q1 收入".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             },
         ];
 
@@ -4808,6 +5116,7 @@ mod tests {
                 text: "请核对表数据".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: sample_tools_unsorted().into(),
             parallel_tool_calls: true,
@@ -4940,6 +5249,7 @@ mod tests {
                 text: "长对话历史".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }],
             previous_response_id: None,
             custom_instructions: None,
@@ -5011,6 +5321,7 @@ mod tests {
                 text: "需要压缩".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }],
             previous_response_id: None,
             custom_instructions: Some("保留对账差异".to_owned()),
@@ -5204,6 +5515,7 @@ mod tests {
                 text: "查看 A1".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: sample_tools_unsorted().into(),
             parallel_tool_calls: true,
@@ -5299,6 +5611,7 @@ mod tests {
                     text: "帮我检查 C 列".to_owned(),
                     attachments: Vec::new(),
                     steered: false,
+            images: Vec::new(),
                 },
             ].into(),
             tools: sample_tools_unsorted().into(),
@@ -5377,6 +5690,7 @@ mod tests {
                 text: "too long".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -5416,6 +5730,7 @@ mod tests {
                     text: "流式中断测试".to_owned(),
                     attachments: Vec::new(),
                     steered: false,
+            images: Vec::new(),
                 }].into(),
                 tools: Default::default(),
                 parallel_tool_calls: false,
@@ -5506,6 +5821,7 @@ mod tests {
                 text: "hi".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -5670,6 +5986,7 @@ mod tests {
                 text: "hi".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -5762,6 +6079,7 @@ mod tests {
                 text: "round 2".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -5812,6 +6130,7 @@ mod tests {
                 text: "分析利润表".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -5911,6 +6230,7 @@ mod tests {
                 text: "请核对利润".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -6005,6 +6325,7 @@ mod tests {
                 text: "测试 include 单引号回退".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -6037,6 +6358,7 @@ mod tests {
                 text: "核对 A 列与 B 列".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             },
             // Round 1: Reasoning + ToolCall -> ToolOutput
             AgentItem::Reasoning {
@@ -6298,6 +6620,7 @@ mod tests {
                 text: "测试回退".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -6354,6 +6677,7 @@ mod tests {
                 text: "不应重复重试".to_owned(),
                 attachments: Vec::new(),
                 steered: false,
+            images: Vec::new(),
             }].into(),
             tools: Default::default(),
             parallel_tool_calls: false,
@@ -6368,5 +6692,324 @@ mod tests {
             1,
             "must not retry when neither reasoning_effort nor thinking was sent"
         );
+    }
+
+    #[test]
+    fn multimodal_empty_images_keeps_exact_legacy_wire_format() {
+        let ep = parse_provider_endpoint("https://api.openai.com/v1", WireApi::ChatCompletions)
+            .unwrap();
+        let item = AgentItem::UserMessage {
+            id: 1,
+            text: "请汇总 A1:C10".to_owned(),
+            attachments: vec!["/mnt/report.csv".to_owned()],
+            steered: false,
+            images: Vec::new(),
+        };
+        let req_chat = ProviderRequest {
+            config: ModelProviderConfig {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                model: "gpt-4o".to_owned(),
+                wire_api: WireApi::ChatCompletions,
+                ..ModelProviderConfig::default()
+            },
+            wire_api: WireApi::ChatCompletions,
+            system_prompt: "SYS".to_owned(),
+            items: vec![item.clone()].into(),
+            tools: Default::default(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+        let chat_body = build_chat_completions_request_body(&ep, &req_chat, true);
+        // Must remain a plain string, NOT an array of content parts.
+        assert_eq!(
+            chat_body["messages"][1],
+            json!({
+                "role": "user",
+                "content": "请汇总 A1:C10\n[附件: /mnt/report.csv]"
+            })
+        );
+
+        let req_resp = ProviderRequest {
+            wire_api: WireApi::Responses,
+            ..req_chat
+        };
+        let resp_body = build_responses_request_body(&req_resp);
+        assert_eq!(
+            resp_body["input"][0],
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "请汇总 A1:C10\n[附件: /mnt/report.csv]"
+                }]
+            })
+        );
+
+        // JSONL rollout compatibility: empty `images` is omitted on serialize, and legacy JSON
+        // without `images` deserializes cleanly.
+        let serialized = serde_json::to_string(&item).unwrap();
+        assert!(!serialized.contains("\"images\""), "{serialized}");
+        let legacy_json = r#"{"type":"user_message","id":7,"text":"hi","attachments":[],"steered":false}"#;
+        let decoded: AgentItem = serde_json::from_str(legacy_json).unwrap();
+        assert!(matches!(
+            decoded,
+            AgentItem::UserMessage { id: 7, images, .. } if images.is_empty()
+        ));
+    }
+
+    #[test]
+    fn multimodal_chat_completions_and_responses_serialize_image_parts() {
+        let ep = parse_provider_endpoint("https://api.openai.com/v1", WireApi::ChatCompletions)
+            .unwrap();
+        let img = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "iVBORw0KGgo=".to_owned(),
+            label: "receipt.png".to_owned(),
+        };
+        let item = AgentItem::UserMessage {
+            id: 1,
+            text: "提取表格".to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+            images: vec![img.clone()],
+        };
+        let make_req = |native_tools: bool, wire_api: WireApi| ProviderRequest {
+            config: ModelProviderConfig {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                model: "gpt-4o".to_owned(),
+                wire_api,
+                native_tools,
+                ..ModelProviderConfig::default()
+            },
+            wire_api,
+            system_prompt: "SYS".to_owned(),
+            items: vec![item.clone()].into(),
+            tools: Default::default(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+
+        let expected_url = "data:image/png;base64,iVBORw0KGgo=";
+
+        // ChatCompletions (native_tools = true)
+        let chat_body =
+            build_chat_completions_request_body(&ep, &make_req(true, WireApi::ChatCompletions), true);
+        assert_eq!(
+            chat_body["messages"][1],
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "提取表格" },
+                    { "type": "image_url", "image_url": { "url": expected_url, "detail": "high" } }
+                ]
+            })
+        );
+
+        // ChatCompletions (native_tools = false text-tool path must ALSO preserve images!)
+        let text_tool_body = build_chat_completions_request_body(
+            &ep,
+            &make_req(false, WireApi::ChatCompletions),
+            true,
+        );
+        assert_eq!(
+            text_tool_body["messages"][1]["content"][1]["image_url"]["url"],
+            json!(expected_url)
+        );
+
+        // Responses API
+        let resp_body = build_responses_request_body(&make_req(true, WireApi::Responses));
+        assert_eq!(
+            resp_body["input"][0],
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "提取表格" },
+                    { "type": "input_image", "image_url": expected_url, "detail": "high" }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn multimodal_attachment_validation_and_vision_error_classifier() {
+        let valid = ImageAttachment {
+            mime_type: "image/jpeg".to_owned(),
+            base64_data: "/9j/4AAQSkZJRg==".to_owned(),
+            label: "scan.jpg".to_owned(),
+        };
+        assert!(validate_image_attachments(&[valid.clone()]).is_ok());
+
+        let bad_mime = ImageAttachment {
+            mime_type: "text/html".to_owned(),
+            ..valid.clone()
+        };
+        assert!(validate_image_attachments(&[bad_mime]).is_err());
+
+        let empty_data = ImageAttachment {
+            base64_data: "   ".to_owned(),
+            ..valid.clone()
+        };
+        assert!(validate_image_attachments(&[empty_data]).is_err());
+
+        let bad_chars = ImageAttachment {
+            base64_data: "abc\n<script>".to_owned(),
+            ..valid.clone()
+        };
+        assert!(validate_image_attachments(&[bad_chars]).is_err());
+
+        let oversized = ImageAttachment {
+            base64_data: "A".repeat(MAX_IMAGE_ATTACHMENT_BASE64_BYTES + 1),
+            ..valid.clone()
+        };
+        assert!(validate_image_attachments(&[oversized]).is_err());
+
+        let too_many = vec![valid; MAX_IMAGES_PER_MESSAGE + 1];
+        assert!(validate_image_attachments(&too_many).is_err());
+
+        // Vision-unsupported error classifier
+        let err_400_img = classify_http_status(
+            400,
+            r#"{"error":{"message":"unknown variant `image_url`, expected `text`"}}"#,
+        );
+        assert!(is_vision_unsupported_error(&err_400_img));
+        let err_400_cn = classify_http_status(400, "当前模型不支持图片输入");
+        assert!(is_vision_unsupported_error(&err_400_cn));
+        let err_401 = classify_http_status(401, "invalid api key");
+        assert!(!is_vision_unsupported_error(&err_401));
+    }
+
+    #[test]
+    fn complete_single_turn_chat_completions_responses_and_cancel_loopback() {
+        let img = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "iVBORw0KGgo=".to_owned(),
+            label: "shot.png".to_owned(),
+        };
+
+        // 1) ChatCompletions loopback with multimodal image + streaming deltas
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let mut req = accept_http_request(&listener);
+                assert!(req.request_line.starts_with("POST /v1/chat/completions "));
+                let body: JsonValue = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["messages"][0]["role"], json!("system"));
+                assert_eq!(body["messages"][1]["content"][0]["type"], json!("text"));
+                assert_eq!(
+                    body["messages"][1]["content"][1]["image_url"]["url"],
+                    json!("data:image/png;base64,iVBORw0KGgo=")
+                );
+                req.stream.write_all(SSE_HEADERS).unwrap();
+                write_chunk(
+                    &mut req.stream,
+                    b"data: {\"id\":\"cmpl_v1\",\"choices\":[{\"delta\":{\"content\":\"{\\\"rows\\\":\"},\"finish_reason\":null}]}\n\n",
+                );
+                write_chunk(
+                    &mut req.stream,
+                    b"data: {\"id\":\"cmpl_v1\",\"choices\":[{\"delta\":{\"content\":\"[[\\\"A\\\"]]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                );
+                finish_chunked(&mut req.stream);
+            });
+
+            let cfg = loopback_config(port, "/v1", WireApi::ChatCompletions);
+            let cancel = AtomicBool::new(false);
+            let mut deltas = Vec::new();
+            let out = complete_single_turn(
+                &cfg,
+                "EXTRACT_JSON",
+                "请提取表格",
+                &[img.clone()],
+                &cancel,
+                |d| deltas.push(d.to_owned()),
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(out, r#"{"rows":[["A"]]}"#);
+            assert_eq!(deltas.concat(), r#"{"rows":[["A"]]}"#);
+        }
+
+        // 2) Responses API loopback with multimodal image + streaming deltas
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let mut req = accept_http_request(&listener);
+                assert!(req.request_line.starts_with("POST /v1/responses "));
+                let body: JsonValue = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["instructions"], json!("EXTRACT_JSON"));
+                assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
+                assert_eq!(body["input"][0]["content"][1]["type"], json!("input_image"));
+                assert_eq!(
+                    body["input"][0]["content"][1]["image_url"],
+                    json!("data:image/png;base64,iVBORw0KGgo=")
+                );
+                req.stream.write_all(SSE_HEADERS).unwrap();
+                write_chunk(
+                    &mut req.stream,
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"rows\\\":[[\\\"B\\\"]]}\"}\n\n",
+                );
+                write_chunk(
+                    &mut req.stream,
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_v1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"rows\\\":[[\\\"B\\\"]]}\"}]}]}}\n\n",
+                );
+                finish_chunked(&mut req.stream);
+            });
+
+            let cfg = loopback_config(port, "/v1", WireApi::Responses);
+            let cancel = AtomicBool::new(false);
+            let mut deltas = String::new();
+            let out = complete_single_turn(
+                &cfg,
+                "EXTRACT_JSON",
+                "请提取表格",
+                &[img],
+                &cancel,
+                |d| deltas.push_str(d),
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(out, r#"{"rows":[["B"]]}"#);
+            assert_eq!(deltas, r#"{"rows":[["B"]]}"#);
+        }
+
+        // 3) Live AtomicBool cancellation aborts a stalled HTTP server promptly
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let server = thread::spawn(move || {
+                let req = accept_http_request(&listener);
+                let _ = accepted_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                drop(req.stream);
+            });
+
+            let cfg = loopback_config(port, "/v1", WireApi::ChatCompletions);
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let cancel_trigger = std::sync::Arc::clone(&cancel);
+            let killer = thread::spawn(move || {
+                accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                cancel_trigger.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let res = complete_single_turn(&cfg, "SYS", "stall", &[], &cancel, |_| {});
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            killer.join().unwrap();
+            server.join().unwrap();
+            assert!(matches!(res, Err(ProviderError::Cancelled)), "{res:?}");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "cancellation should abort promptly, took {elapsed:?}"
+            );
+        }
     }
 }

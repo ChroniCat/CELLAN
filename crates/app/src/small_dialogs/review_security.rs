@@ -2803,6 +2803,7 @@ mod tests {
                     protect_dlg: None,
                     pw_prompt: None,
                     modify_password_prompt: None,
+                    file_sharing_dlg: None,
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,

@@ -15,6 +15,7 @@ pub(crate) use headers::{OutlineMetrics, cached_axis_visible_count, format_name_
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
 pub(crate) mod scroll_bounds;
+pub(crate) mod watermark_overlay;
 use headers::GridLines;
 mod gestures;
 mod cells;
@@ -4068,6 +4069,16 @@ impl SheetApp {
                     }
                 }
             }
+        }
+
+        if self.app.prefs.grid_watermark {
+            watermark_overlay::paint_grid_watermark(
+                &painter,
+                grid_content_rect,
+                &self.wb.sheet(self.sheet_idx).page.watermark,
+                grid_pal.is_dark_canvas(),
+                self.doc.view.zoom,
+            );
         }
 
         self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);

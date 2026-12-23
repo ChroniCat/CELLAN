@@ -1451,9 +1451,13 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     // UI-13.2：窄窗口把放不下的分组折叠成「组名 ▾」按钮，点开仍能执行全部命令。
     // 宽度取上一帧实测值；首帧先完整画一遍，第二帧起稳定。
     let avail = (ui.clip_rect().width() - 24.0).max(200.0);
-    // 1280 宽的窗口扣掉卡片边距后仍能容下数据页常用命令的完整名称。
+    // 1280 宽的窗口扣掉卡片边距后（avail ≈ 1222）仍能容下数据/审阅/视图页常用命令的完整名称。
     // 更窄时优先保留排序、验证、模拟分析等命令的短标签。
-    let label_min = if tab.id == "TabData" { 1200.0 } else { 1280.0 };
+    let label_min = if matches!(tab.id.as_str(), "TabData" | "TabReview" | "TabView") {
+        1200.0
+    } else {
+        1280.0
+    };
     let mid_tier = avail >= label_min && avail < 1720.0;
     app.chrome.ribbon_compact = avail < label_min;
     let rc = RibbonFrameCtx {
@@ -5839,17 +5843,17 @@ mod compact_tests {
         let _env = crate::test_env::TestEnv::new("ribbon-wps-zh-en");
         let orig_lang = crate::i18n::current_lang();
         let ribbon = crate::ribbon::load();
-        // Verify each of the 4 reorganized menus stays compact (<= 8 actions) and preserves all 24 buttons.
+        // Verify each of the 4 reorganized menus stays compact (<= 9 actions) and preserves all commands.
         let mut counts = std::collections::BTreeMap::new();
         for id in ["WpsDataMenu", "WpsSheetMenu", "WpsCleanMenu", "WpsFinanceMenu"] {
             let m = ribbon.find_menu(id).unwrap_or_else(|| panic!("missing menu {id}"));
             let btns = m.items.iter().filter(|n| matches!(n, crate::ribbon::MenuNode::Button(_) | crate::ribbon::MenuNode::Toggle(_))).count();
-            assert!(btns <= 8, "menu {id} should stay compact (<=8 buttons), got {btns}");
+            assert!(btns <= 9, "menu {id} should stay compact (<=9 buttons), got {btns}");
             counts.insert(id, btns);
         }
-        assert_eq!(counts["WpsDataMenu"], 6);
+        assert_eq!(counts["WpsDataMenu"], 7);
         assert_eq!(counts["WpsSheetMenu"], 4);
-        assert_eq!(counts["WpsCleanMenu"], 8);
+        assert_eq!(counts["WpsCleanMenu"], 9);
         assert_eq!(counts["WpsFinanceMenu"], 6);
 
         for lang in [crate::i18n::AppLang::ZhCn, crate::i18n::AppLang::EnUs] {
@@ -5950,6 +5954,107 @@ mod compact_tests {
                 assert!(r.height() >= 18.0, "lang={lang:?} missing {item_label:?}");
                 probe.app.chrome.ribbon_popup = None;
             }
+        }
+        crate::i18n::sync_current_lang(orig_lang);
+    }
+
+    #[test]
+    fn tier3_ribbon_entries_fit_cleanly_at_1246px_in_zh_and_en() {
+        let _env = crate::test_env::TestEnv::new("ribbon-tier3-zh-en");
+        let orig_lang = crate::i18n::current_lang();
+        let ribbon = crate::ribbon::load();
+
+        // Confirm all new Tier 3 menu items exist in customUI.xml.
+        let import_menu = ribbon
+            .find_menu("ImportExternalMenu")
+            .expect("missing ImportExternalMenu");
+        let import_ids: Vec<&str> = import_menu
+            .items
+            .iter()
+            .filter_map(|n| match n {
+                crate::ribbon::MenuNode::Button(b) => Some(b.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(import_ids.contains(&"PdfImport"), "missing PdfImport in ImportExternalMenu");
+        assert!(
+            import_ids.contains(&"ImageToTable"),
+            "missing ImageToTable in ImportExternalMenu"
+        );
+
+        let borders_menu = ribbon.find_menu("BordersMenu").expect("missing BordersMenu");
+        assert!(
+            borders_menu.items.iter().any(|n| matches!(
+                n,
+                crate::ribbon::MenuNode::Button(b) if b.id == "DiagonalHeader"
+            )),
+            "missing DiagonalHeader in BordersMenu"
+        );
+
+        for lang in [crate::i18n::AppLang::ZhCn, crate::i18n::AppLang::EnUs] {
+            let mut probe = RibbonProbe::new(1440.0, false);
+            crate::install_fonts(&probe.ctx);
+            probe.app.app.prefs.lang = lang as u8;
+            crate::i18n::sync_current_lang(lang);
+
+            // Check TabData (5), TabReview (6), TabView (7) across standard & narrow widths.
+            for tab_idx in [5usize, 6, 7] {
+                probe.app.chrome.ribbon_tab = tab_idx;
+                for width in [1920.0_f32, 1440.0, 1366.0, 1280.0, 1246.0] {
+                    probe.width = width;
+                    let out = probe.settled();
+                    for s in &out.shapes {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            let rect = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(
+                                !t.galley.elided && rect.right() <= width + 1.0,
+                                "tab={tab_idx} lang={lang:?} width={width} text {:?} clipped/elided: {rect:?}",
+                                t.galley.text()
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Confirm Tier 3 & vertical-box labels stay visible (not collapsed to icons) on
+            // TabReview and TabView even at real 1280x800 inner width (probe.width = 1246.0).
+            probe.width = 1246.0;
+            probe.app.chrome.ribbon_tab = 6; // TabReview
+            let _ = probe.settled();
+            assert!(
+                !probe.app.chrome.ribbon_compact,
+                "TabReview must not enter compact icon-only mode at 1246px (lang={lang:?})"
+            );
+            let (tr_label, st_label, fs_label) = match lang {
+                crate::i18n::AppLang::EnUs => ("AI Translate…", "Simp → Trad", "Modify\nPassword"),
+                _ => ("AI 翻译…", "简转繁", "修改密码"),
+            };
+            assert!(probe.bounds(tr_label).height() >= 16.0);
+            assert!(probe.bounds(st_label).height() >= 16.0);
+            if lang != crate::i18n::AppLang::EnUs {
+                assert!(probe.bounds(fs_label).height() >= 16.0);
+            } else {
+                // At 1246–1280px English TabReview keeps GroupProofing/Comments labels unfolded and
+                // compacts GroupProtect cleanly; at 1366px GroupProtect also renders full-size.
+                probe.width = 1366.0;
+                let _ = probe.settled();
+                assert!(probe.bounds(fs_label).height() >= 16.0);
+                probe.width = 1246.0;
+            }
+
+            probe.app.chrome.ribbon_tab = 7; // TabView
+            let _ = probe.settled();
+            assert!(
+                !probe.app.chrome.ribbon_compact,
+                "TabView must not enter compact icon-only mode at 1246px (lang={lang:?})"
+            );
+            let (wm_label, gl_label, fb_label) = match lang {
+                crate::i18n::AppLang::EnUs => ("Watermark", "Gridlines", "Formula Bar"),
+                _ => ("编辑区水印", "网格线", "编辑栏"),
+            };
+            assert!(probe.bounds(wm_label).height() >= 16.0);
+            assert!(probe.bounds(gl_label).height() >= 16.0);
+            assert!(probe.bounds(fb_label).height() >= 16.0);
         }
         crate::i18n::sync_current_lang(orig_lang);
     }

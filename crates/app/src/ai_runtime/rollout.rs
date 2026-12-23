@@ -1347,10 +1347,61 @@ impl RolloutRecorder {
         Ok(line)
     }
 
+    fn strip_item_image_payloads(item: &AgentItem) -> Option<AgentItem> {
+        let AgentItem::UserMessage {
+            id,
+            text,
+            attachments,
+            images,
+            steered,
+        } = item
+        else {
+            return None;
+        };
+        if images.is_empty() {
+            return None;
+        }
+        let labels: Vec<&str> = images
+            .iter()
+            .map(|img| {
+                let lbl = img.label.trim();
+                if lbl.is_empty() {
+                    img.mime_type.as_str()
+                } else {
+                    lbl
+                }
+            })
+            .collect();
+        let note = format!("[已附加图片（未持久化图像字节）：{}]", labels.join("、"));
+        let text = if text.is_empty() {
+            note
+        } else {
+            format!("{text}\n{note}")
+        };
+        Some(AgentItem::UserMessage {
+            id: *id,
+            text,
+            attachments: attachments.clone(),
+            images: Vec::new(),
+            steered: *steered,
+        })
+    }
+
+    fn strip_payload_image_payloads(payload: RolloutPayload) -> RolloutPayload {
+        match payload {
+            RolloutPayload::Item(item) => {
+                let cleaned = Self::strip_item_image_payloads(&item).unwrap_or(item);
+                RolloutPayload::Item(cleaned)
+            }
+            other => other,
+        }
+    }
+
     fn record_inner(&mut self, payload: RolloutPayload) -> Result<String, String> {
         if self.tx.is_none() {
             return Err("会话日志记录器已关闭".to_owned());
         }
+        let payload = Self::strip_payload_image_payloads(payload);
         let is_compaction_summary = matches!(
             &payload,
             RolloutPayload::Item(AgentItem::CompactionSummary { .. })
@@ -1377,7 +1428,9 @@ impl RolloutRecorder {
         if self.tx.is_none() {
             return Err("会话日志记录器已关闭".to_owned());
         }
-        let is_compaction_summary = matches!(item, AgentItem::CompactionSummary { .. });
+        let stripped = Self::strip_item_image_payloads(item);
+        let item_ref = stripped.as_ref().unwrap_or(item);
+        let is_compaction_summary = matches!(item_ref, AgentItem::CompactionSummary { .. });
         let seq = self.next_seq;
         let line = {
             let raw_record = BorrowedItemRecord {
@@ -1385,7 +1438,7 @@ impl RolloutRecorder {
                 seq,
                 timestamp_ms: now_unix_ms(),
                 session_id: &self.session_id,
-                payload: BorrowedItemPayload::Item(item),
+                payload: BorrowedItemPayload::Item(item_ref),
             };
             Self::prepare_record_line(&raw_record, is_compaction_summary)?
         };
@@ -1398,6 +1451,7 @@ impl RolloutRecorder {
         if self.tx.is_none() {
             return Err("会话日志记录器已关闭".to_owned());
         }
+        let payload = Self::strip_payload_image_payloads(payload);
         let is_compaction_summary = matches!(
             &payload,
             RolloutPayload::Item(AgentItem::CompactionSummary { .. })
@@ -1776,6 +1830,7 @@ mod tests {
             id: 1,
             text: "请汇总本月费用".to_owned(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         }))
         .unwrap();
@@ -1856,6 +1911,7 @@ mod tests {
             text: "Authorization: Bearer supersecret_token_987654321 and sk-1234567890abcdefghij"
                 .to_owned(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         }))
         .unwrap();
@@ -2012,6 +2068,7 @@ mod tests {
                     id,
                     text: format!("msg {id}"),
                     attachments: Vec::new(),
+                    images: Vec::new(),
                     steered: false,
                 }))
                 .unwrap();
@@ -2037,6 +2094,7 @@ mod tests {
                 id: 6,
                 text: "msg 6".to_owned(),
                 attachments: Vec::new(),
+                images: Vec::new(),
                 steered: true,
             }))
             .unwrap();
@@ -2068,6 +2126,7 @@ mod tests {
                 id: i,
                 text: format!("record-{i}-{}", "x".repeat(220)),
                 attachments: Vec::new(),
+                images: Vec::new(),
                 steered: false,
             }))
             .unwrap();
@@ -2140,6 +2199,7 @@ mod tests {
             id: 1,
             text: "first".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         }))
         .unwrap();
@@ -2157,6 +2217,7 @@ mod tests {
             id: 2,
             text: "second".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         }))
         .unwrap();
@@ -2222,6 +2283,7 @@ mod tests {
                 id: i as u64,
                 text: format!("msg {i}"),
                 attachments: Vec::new(),
+                images: Vec::new(),
                 steered: false,
             };
             recorder.record_item_entry(&item).unwrap();
@@ -2231,6 +2293,7 @@ mod tests {
             id: 999_999,
             text: "x".repeat(MAX_ROLLOUT_LINE_BYTES + 16),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         };
         assert!(recorder.record_item_entry(&oversized).is_err());
@@ -2238,6 +2301,7 @@ mod tests {
             id: (burst + 1) as u64,
             text: "after-reject".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             steered: false,
         };
         recorder.record_item_entry(&after).unwrap();
@@ -2246,5 +2310,49 @@ mod tests {
         let loaded = RolloutRecorder::load_session(&path).unwrap();
         assert_eq!(loaded.len(), burst + 1);
         assert_eq!(loaded.last().unwrap().seq, (burst + 1) as u64);
+    }
+
+    #[test]
+    fn rollout_strips_multimodal_image_base64_and_stays_under_line_limit() {
+        let env = TestEnv::new("ai-rollout-multimodal");
+        let path = env.path("rollouts/multimodal.jsonl");
+        let mut recorder = RolloutRecorder::open("sess-mm", path.clone()).unwrap();
+
+        // 4 x 3 MiB = 12 MiB of base64 image data (> 8 MiB MAX_ROLLOUT_LINE_BYTES).
+        let big_b64 = "A".repeat(3 * 1024 * 1024);
+        let item = AgentItem::UserMessage {
+            id: 1,
+            text: "请提取截图里的收支明细".into(),
+            attachments: Vec::new(),
+            images: (1..=4)
+                .map(|i| super::super::protocol::ImageAttachment {
+                    mime_type: "image/png".into(),
+                    base64_data: big_b64.clone(),
+                    label: format!("page_{i}.png"),
+                })
+                .collect(),
+            steered: false,
+        };
+        recorder.record_item_entry(&item).unwrap();
+        recorder.close().unwrap();
+
+        let raw_jsonl = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw_jsonl.len() < 4096,
+            "rollout must not persist raw base64 image bytes (got {} bytes)",
+            raw_jsonl.len()
+        );
+        assert!(!raw_jsonl.contains("AAAAAAAAAAAA"));
+
+        let loaded = RolloutRecorder::load_session(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        match &loaded[0].payload {
+            RolloutPayload::Item(AgentItem::UserMessage { text, images, .. }) => {
+                assert!(images.is_empty(), "resumed rollout item must have empty images");
+                assert!(text.contains("请提取截图里的收支明细"));
+                assert!(text.contains("page_1.png") && text.contains("page_4.png"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
     }
 }
