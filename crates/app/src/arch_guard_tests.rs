@@ -2128,7 +2128,6 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
 /// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（M5 收官压降至 122 处；
 /// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/app_dialogs/data.rs", 1),
     ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 2),
     ("crates/app/src/cell_edit_ops.rs", 3),
@@ -2137,7 +2136,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/collaboration/pivot_sync.rs", 1),
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/csv_import.rs", 1),
-    ("crates/app/src/data_reorder.rs", 2),
+    ("crates/app/src/data_reorder.rs", 1),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/headless_probes.rs", 3),
     ("crates/app/src/main.rs", 2),

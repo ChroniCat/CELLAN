@@ -681,10 +681,43 @@ impl SheetApp {
                     self.restore_edit_origin_markers();
                     return false;
                 }
+                if self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .hidden_rows
+                    .intersects_range(cse_r1, cse_r2)
+                {
+                    self.status = "不能跨越筛选隐藏行写入数组公式".into();
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+                if !self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .merges
+                    .overlapping_rect(cse_r1, cse_c1, cse_r2, cse_c2)
+                    .is_empty()
+                {
+                    self.status = "不能在包含合并单元格的区域写入数组公式".into();
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
                 // rect_keys truncates dense selections. Check even empty cells and
                 // leases beyond that cutoff before changing the first input.
-                let access = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx)
+                let cse_has_rich = {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    !sh.rich.is_empty()
+                        && sh.rich.keys().any(|&(rr, cc)| {
+                            rr >= cse_r1 && rr <= cse_r2 && cc >= cse_c1 && cc <= cse_c2
+                        })
+                };
+                let mut access = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx)
                     .with_content_rect((cse_r1, cse_c1, cse_r2, cse_c2));
+                if cse_has_rich {
+                    access = access.with_format_cells();
+                }
                 if self.preflight_access(&access, "写入数组公式").is_err() {
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
@@ -717,16 +750,14 @@ impl SheetApp {
                 target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
             let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
             let mut has_ext_formula = false;
+            let mut pending_ext_formula: Option<String> = None;
             let cell_st_for_rich = self.wb.styles.get(old_sid_for_fmt).clone();
-            let cell = if let Some(mut text) = normalized_formula {
+            let mut cell = if let Some(mut text) = normalized_formula {
                 // 跨工作簿引用（点选或手输 `[货柜跟踪表.xlsx]Sheet1!$A:$A`）：
-                // 优先绑定已打开标签页并登记外部链接，再折回 Excel 标准的 `[N]` 形式
+                // 延迟到全部门禁/房间预检通过后再登记外部工作簿，避免被拒编辑污染 `wb.links` 或误广播。
                 if sheetcore::xlinks::is_external_formula(&text) {
                     has_ext_formula = true;
-                    let added = self.register_external_books_for_formula(&text);
-                    if added > 0 {
-                        self.status = format!("已登记 {added} 个外部工作簿");
-                    }
+                    pending_ext_formula = Some(text.clone());
                     text = sheetcore::xlinks::raw_formula(&self.wb, &text);
                 }
                 let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
@@ -765,7 +796,7 @@ impl SheetApp {
                 style_update = st_upd;
                 Cell { value: val, formula: None }
             };
-            let cell_clone = cell.clone();
+            let mut cell_clone = cell.clone();
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
             let mut growth = if !is_cse && !cell_clone.is_blank() && extra_sheets.is_empty() {
                 if self.wb.sheet(self.sheet_idx).protection.is_none() {
@@ -984,11 +1015,47 @@ impl SheetApp {
             }
             let submit_via_room = (self.net.is_some() || self.doc.collab.room_lost)
                 && (table_grew || !rich_changes.is_empty());
-            if submit_via_room && self.net.is_none() {
+            if submit_via_room && (self.net.is_none() || self.doc.collab.room_lost) {
                 self.status = "协作会话已关闭，已保留输入".into();
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
+            }
+            let before_ext_links = pending_ext_formula
+                .as_ref()
+                .map(|_| self.wb.capture_external_links());
+            if let Some(ext_text) = pending_ext_formula.take() {
+                let added = self.register_external_books_for_formula(&ext_text);
+                if added > 0 {
+                    self.status = format!("已登记 {added} 个外部工作簿");
+                }
+                let rewritten = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+                let formula_arc: std::sync::Arc<str> = rewritten.as_str().into();
+                cell = Cell {
+                    value: Value::Text(formula_arc.clone().into()),
+                    formula: Some(formula_arc),
+                };
+                cell_clone = cell.clone();
+                if growth.is_some() {
+                    growth = if self.wb.sheet(self.sheet_idx).protection.is_none() {
+                        let extend_dv = self.net.as_ref().is_none_or(|n| n.supports_validation_sync())
+                            && !self.doc.collab.room_lost;
+                        table_growth::TableGrowth::plan_with_dv(
+                            self.wb.sheet(self.sheet_idx),
+                            r,
+                            c,
+                            &cell_clone,
+                            extend_dv,
+                        )
+                    } else {
+                        table_growth::TableGrowth::plan_calculated_column(
+                            self.wb.sheet(self.sheet_idx),
+                            r,
+                            c,
+                            &cell_clone,
+                        )
+                    };
+                }
             }
             // Large offline Table calculated column (> COW_BATCH_THRESHOLD = 16,384 rows): commit
             // via CoW batch + SharedFormula slabs instead of materializing 200k+ `fill_keys` & `CellDelta`s.
@@ -1045,6 +1112,25 @@ impl SheetApp {
             let before_arrays_canonical = is_cse
                 .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
                 .flatten();
+            let cse_before_rich: Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)> = if is_cse {
+                let sh = self.wb.sheet(self.sheet_idx);
+                if sh.rich.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut entries: Vec<_> = sh
+                        .rich
+                        .iter()
+                        .filter(|&(&(rr, cc), _)| {
+                            rr >= cse_r1 && rr <= cse_r2 && cc >= cse_c1 && cc <= cse_c2
+                        })
+                        .map(|(&pos, runs)| (pos, runs.clone()))
+                        .collect();
+                    entries.sort_unstable_by_key(|(pos, _)| *pos);
+                    entries
+                }
+            } else {
+                Vec::new()
+            };
 
             if is_cse {
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
@@ -1096,6 +1182,10 @@ impl SheetApp {
             }
             if let Some(original) = room_original {
                 if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
+                    if let Some((prev_links, prev_removed)) = before_ext_links {
+                        self.wb.links = prev_links;
+                        self.wb.links_removed = prev_removed;
+                    }
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
                     return false;
@@ -1133,6 +1223,20 @@ impl SheetApp {
                         after: after_arrays,
                     }),
                 );
+                if !cse_before_rich.is_empty() {
+                    let si = self.sheet_idx;
+                    let sh = self.wb.sheet(si);
+                    let mut rich_edit = sheetcore::undo::NoteUndoEdit::default();
+                    for (pos, before_runs) in cse_before_rich {
+                        let after_runs = sh.rich.get(&pos).cloned();
+                        if Some(&before_runs) != after_runs.as_ref() {
+                            rich_edit.rich.push((si, pos, Some(before_runs), after_runs));
+                        }
+                    }
+                    if !rich_edit.is_empty() {
+                        self.undo.attach_notes_to_last(rich_edit);
+                    }
+                }
                 self.status = format!(
                     "已按数组公式写入 {}{}:{}{}",
                     sheetcore::model::col_label(cse_c1),
@@ -1913,14 +2017,15 @@ impl SheetApp {
         let mut rich_changes = Vec::new();
         let is_formula = normalized_formula.is_some();
         let mut has_ext_formula = false;
-        let mut base_formula = if let Some(mut text) = normalized_formula {
+        let mut pending_ext_formula: Option<String> = None;
+        let mut base_formula = if let Some(text) = normalized_formula {
             if sheetcore::xlinks::is_external_formula(&text) {
                 has_ext_formula = true;
-                let _ = self.register_external_books_for_formula(&text);
-                text = sheetcore::xlinks::raw_formula(&self.wb, &text);
+                pending_ext_formula = Some(text.clone());
+                sheetcore::xlinks::raw_formula(&self.wb, &text)
+            } else {
+                text
             }
-            self.note_committed_formula_fns(&text);
-            text
         } else {
             String::new()
         };
@@ -1940,6 +2045,71 @@ impl SheetApp {
             } else {
                 false
             };
+            let before_ext_links = if let Some(ext_text) = pending_ext_formula.take() {
+                // Validate bounds, preflight, protection, locks, and batch constraints BEFORE
+                // registering external workbooks so rejected fills never pollute `wb.links`
+                // or broadcast `SheetMetaKind::ExternalLinks`.
+                let mut probe_cache = sheetcore::refs::FillFormulas::default();
+                let mut probe_writes = Vec::with_capacity(keys.len());
+                for &(r, c) in &keys {
+                    let cell_is_text = any_text_fmt_style
+                        && self
+                            .wb
+                            .styles
+                            .get(self.wb.sheet(si).style_of(r, c))
+                            .format
+                            .trim()
+                            == "@";
+                    if !cell_is_text {
+                        let dr = i64::from(r) - i64::from(ar);
+                        let dc = i64::from(c) - i64::from(ac);
+                        let ftxt = if dr == 0 && dc == 0 {
+                            base_formula.clone()
+                        } else {
+                            probe_cache.translate(&base_formula, dr, dc)
+                        };
+                        let formula_arc: std::sync::Arc<str> = ftxt.into();
+                        let cell = Cell {
+                            value: Value::Text(formula_arc.clone().into()),
+                            formula: Some(formula_arc),
+                        };
+                        probe_writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
+                    } else {
+                        probe_writes.push(sheetcore::tx::CellWrite::cell(
+                            r,
+                            c,
+                            Cell {
+                                value: Value::Text(ed.buf.as_str().into()),
+                                formula: None,
+                            },
+                        ));
+                    }
+                }
+                if self
+                    .prepare_cell_batch_tx(
+                        sheetcore::tx::CellBatchIntent {
+                            sheet: si,
+                            writes: probe_writes,
+                        },
+                        "批量填充选区",
+                        None,
+                    )
+                    .is_err()
+                {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+                let snap = self.wb.capture_external_links();
+                let _ = self.register_external_books_for_formula(&ext_text);
+                base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+                Some(snap)
+            } else {
+                None
+            };
+            if is_formula {
+                self.note_committed_formula_fns(&base_formula);
+            }
             let mut writes = Vec::with_capacity(keys.len());
             for &(r, c) in &keys {
                 let cell_is_text = any_text_fmt_style
@@ -1974,7 +2144,6 @@ impl SheetApp {
                     });
                 }
             }
-            let _ = &mut base_formula;
             let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
             if self
                 .execute_cell_batch_tx_opts(
@@ -1986,6 +2155,10 @@ impl SheetApp {
                 )
                 .is_err()
             {
+                if let Some((prev_links, prev_removed)) = before_ext_links {
+                    self.wb.links = prev_links;
+                    self.wb.links_removed = prev_removed;
+                }
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
@@ -2001,6 +2174,23 @@ impl SheetApp {
             self.release_lock();
             self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
             return true;
+        }
+        if room_original.is_some() && (self.net.is_none() || self.doc.collab.room_lost) {
+            self.status = "协作会话已关闭，已保留输入".into();
+            self.editing = Some(ed);
+            self.restore_edit_origin_markers();
+            return false;
+        }
+        let before_ext_links = if let Some(ext_text) = pending_ext_formula.take() {
+            let snap = self.wb.capture_external_links();
+            let _ = self.register_external_books_for_formula(&ext_text);
+            base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+            Some(snap)
+        } else {
+            None
+        };
+        if is_formula {
+            self.note_committed_formula_fns(&base_formula);
         }
         let txn = self.txn_begin(&keys);
         let mut touched = Vec::with_capacity(keys.len());
@@ -2058,6 +2248,10 @@ impl SheetApp {
         }
         if let Some(original) = room_original && !rich_changes.is_empty() {
             if !self.submit_room_paste(original, false, true) {
+                if let Some((prev_links, prev_removed)) = before_ext_links {
+                    self.wb.links = prev_links;
+                    self.wb.links_removed = prev_removed;
+                }
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
@@ -3373,5 +3567,107 @@ mod f09_calculated_column_tests {
         assert!(cse.commit_edit(None));
         assert_eq!(cse.wb.sheet(0).formula_of(1, 1), Some("=A2*2"));
         assert!(cse.wb.sheet(0).authored_input(2, 1).is_none(), "CSE array edit must not auto-fill table column");
+    }
+
+    #[test]
+    fn m3_rejected_external_formula_edit_and_fill_do_not_pollute_wb_links() {
+        use sheetcore::richtext::RichRun;
+
+        let _env = crate::test_env::TestEnv::new("m3-rejected-ext-formula-links");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // (a) commit_edit rejected because room_lost blocks rich-text-clearing submit_via_room:
+        //     `wb.links` must remain completely untouched!
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("OldRich".into()), formula: None });
+            sh.rich.insert((0, 0), vec![RichRun { bold: true, ..RichRun::plain("OldRich") }]);
+        }
+        app.doc.collab.room_lost = true;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.begin_edit(Some("=[NeverRegisteredA.xlsx]Sheet1!A1".into()));
+        assert!(!app.commit_edit(None), "room_lost must reject rich-clearing commit_edit");
+        assert!(
+            app.wb.links.is_empty(),
+            "rejected commit_edit must NOT pollute wb.links: {:?}",
+            app.wb.links
+        );
+
+        // (b) commit_edit_fill_selection rejected on `.xls` bounds guard inside prepare_cell_batch_tx:
+        //     `wb.links` must remain completely untouched!
+        app.doc.collab.room_lost = false;
+        app.wb.path = Some(std::path::PathBuf::from("legacy.xls"));
+        app.sel = (65_536, 0); // past BIFF8 65,536-row limit
+        app.sel_end = (65_537, 0);
+        app.begin_edit(Some("=[NeverRegisteredB.xlsx]Sheet1!A1".into()));
+        assert!(
+            !app.commit_edit_fill_selection(),
+            "BIFF8 bounds guard must reject commit_edit_fill_selection"
+        );
+        assert!(
+            app.wb.links.is_empty(),
+            "rejected commit_edit_fill_selection must NOT pollute wb.links: {:?}",
+            app.wb.links
+        );
+    }
+
+    #[test]
+    fn m4_cse_array_entry_rejects_hidden_rows_and_merges_and_restores_rich_on_undo() {
+        use sheetcore::richtext::RichRun;
+
+        let _env = crate::test_env::TestEnv::new("m4-cse-hidden-merge-rich-undo");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // (a) Hidden rows inside CSE range -> rejected with zero mutation.
+        app.wb.sheet_mut(0).hidden_rows.insert(1);
+        app.sel = (0, 0);
+        app.sel_end = (2, 1);
+        app.begin_edit(Some("={1,2;3,4;5,6}".into()));
+        app.editor.cse_pending = true;
+        assert!(!app.commit_edit(None), "CSE over hidden_rows must reject");
+        assert!(app.status.contains("隐藏行"), "{}", app.status);
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        app.wb.sheet_mut(0).hidden_rows.clear();
+
+        // (b) Merge overlapping CSE range -> rejected with zero mutation.
+        app.wb.sheet_mut(0).merges.push((1, 0, 1, 1));
+        app.sel = (0, 0);
+        app.sel_end = (2, 1);
+        app.begin_edit(Some("={1,2;3,4;5,6}".into()));
+        app.editor.cse_pending = true;
+        assert!(!app.commit_edit(None), "CSE over merges must reject");
+        assert!(app.status.contains("合并"), "{}", app.status);
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        app.wb.sheet_mut(0).merges.clear();
+
+        // (c) CSE over cells with Sheet::rich -> Do clears rich, Undo restores rich, Redo clears again!
+        let runs_anchor = vec![RichRun { bold: true, ..RichRun::plain("Anchor") }];
+        let runs_other = vec![RichRun { italic: true, ..RichRun::plain("Other") }];
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Anchor".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Text("Other".into()), formula: None });
+            sh.rich.insert((0, 0), runs_anchor.clone());
+            sh.rich.insert((1, 1), runs_other.clone());
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 1);
+        app.begin_edit(Some("=A5:B6".into()));
+        app.editor.cse_pending = true;
+        assert!(app.commit_edit(None), "CSE commit failed: {}", app.status);
+        assert_eq!(app.wb.sheet(0).arrays.len(), 1);
+        assert!(app.wb.sheet(0).rich.is_empty(), "CSE must clear overwritten rich runs");
+
+        assert!(app.apply_undo(false), "undo CSE");
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&runs_anchor));
+        assert_eq!(app.wb.sheet(0).rich.get(&(1, 1)), Some(&runs_other));
+
+        assert!(app.apply_undo(true), "redo CSE");
+        assert_eq!(app.wb.sheet(0).arrays.len(), 1);
+        assert!(app.wb.sheet(0).rich.is_empty());
     }
 }

@@ -616,6 +616,10 @@ impl CoordParticipant {
                     .spilled
                     .iter()
                     .any(|k| overflows(if rows { k.row } else { k.col }))
+                    || sheet
+                        .declared_dynamic_formulas
+                        .iter()
+                        .any(|k| overflows(if rows { k.row } else { k.col }))
                     || sheet.spill_shapes.iter().any(|(&anchor, &(h, w))| {
                         let end = if rows {
                             anchor.row.saturating_add(h.saturating_sub(1))
@@ -1076,7 +1080,11 @@ impl CoordParticipant {
     ) {
         match self {
             // `search_snapshot()` already shares cells, styles, row_styles, col_styles.
-            Self::CellsAndStyles => {}
+            Self::CellsAndStyles => {
+                if is_target {
+                    dst.declared_dynamic_formulas = src.declared_dynamic_formulas.clone();
+                }
+            }
             Self::CellNotesAndThreads => {
                 if is_target {
                     dst.notes = src.notes.clone();

@@ -1769,12 +1769,15 @@ pub enum TxDelta {
         /// Only changed styles inherited from an axis default need an ownership mask.
         /// A compound batch may target more than one sheet.
         inherited_before: Vec<(usize, crate::model::CellJournal)>,
+        /// Fully-covered legacy CSE arrays removed atomically when overwritten by this batch.
+        arrays: Vec<crate::undo::ArrayEdit>,
     },
     /// Atomic cell + legacy CSE array registry edit (used by background Data Table commits).
     DataTable {
         sheet: usize,
         sheet_id: u64,
         deltas: Arc<Vec<CellDelta>>,
+        rich: Vec<CellRichDelta>,
         arrays: crate::undo::ArrayEdit,
     },
     /// Page-level CoW snapshot diff produced by compound single-sheet paste transactions;
@@ -1797,6 +1800,7 @@ pub struct DiagonalHeaderUndoDelta {
     pub sheet_id: u64,
     pub anchor: (u32, u32),
     pub cell_change: Option<(Cell, Cell)>,
+    pub dynamic_change: Option<(bool, bool)>,
     pub style_before: Option<u16>,
     pub style_after: u16,
     pub rich_before: Option<Vec<crate::richtext::RichRun>>,
@@ -1809,6 +1813,7 @@ pub struct DiagonalHeaderUndoDelta {
 impl DiagonalHeaderUndoDelta {
     pub fn is_empty(&self) -> bool {
         self.cell_change.is_none()
+            && self.dynamic_change.is_none()
             && self.style_before == Some(self.style_after)
             && self.rich_before == self.rich_after
             && self.col_width.is_none()
@@ -1829,7 +1834,6 @@ impl DiagonalHeaderUndoDelta {
             .sheets
             .iter()
             .position(|s| s.identity == self.sheet_id)
-            .or_else(|| (self.sheet < wb.sheets.len()).then_some(self.sheet))
             .ok_or(TxError::InvalidSheet)?;
         let (r, c) = self.anchor;
         let sh = wb.sheet_mut(si);
@@ -1837,6 +1841,10 @@ impl DiagonalHeaderUndoDelta {
         if let Some((before, after)) = &self.cell_change {
             let target = if redo { after } else { before };
             sh.restore_cell_from_history(r, c, Some(target.clone()), None);
+            cell_changed = true;
+        }
+        if let Some((before_dyn, after_dyn)) = self.dynamic_change {
+            sh.set_dynamic_formula_declaration(r, c, if redo { after_dyn } else { before_dyn });
             cell_changed = true;
         }
         if redo {
@@ -1894,10 +1902,18 @@ impl TxDelta {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::SparseShift { deltas, .. } => deltas.is_empty(),
-            Self::CellBatch { deltas, rich, .. } => deltas.is_empty() && rich.is_empty(),
-            Self::DataTable { deltas, arrays, .. } => {
-                deltas.is_empty() && arrays.before == arrays.after
-            }
+            Self::CellBatch {
+                deltas,
+                rich,
+                arrays,
+                ..
+            } => deltas.is_empty() && rich.is_empty() && arrays.is_empty(),
+            Self::DataTable {
+                deltas,
+                rich,
+                arrays,
+                ..
+            } => deltas.is_empty() && rich.is_empty() && arrays.before == arrays.after,
             Self::CowBatch(_) => false,
             Self::Meta(edit) => edit.is_empty(),
             Self::DefinedNames { before, after } => before == after,
@@ -1980,17 +1996,19 @@ impl TxCommit {
                 deltas,
                 rich,
                 overwritten_spills,
+                arrays,
                 ..
             } => {
                 let (data, styles, mut sync_cells, sync_styles) =
                     classify_cell_deltas(deltas, overwritten_spills);
                 append_stripped_rich_sync_coords(rich, &mut sync_cells);
+                let array_meta = legacy_arrays_meta_from_edits(arrays);
                 (
                     TxChangeSet {
                         data,
                         styles,
                         meta: TxMetaChanges {
-                            sheet_meta: Vec::new(),
+                            sheet_meta: array_meta.clone(),
                             rich: rich.clone(),
                             overwritten_spills: overwritten_spills.clone(),
                             defined_names_changed: false,
@@ -1999,24 +2017,32 @@ impl TxCommit {
                     TxCollabSync {
                         cells: sync_cells,
                         styles: sync_styles,
-                        meta: Vec::new(),
+                        meta: array_meta,
                         rich: rich.clone(),
                         overwritten_spills: overwritten_spills.clone(),
                     },
                 )
             }
-            TxDelta::DataTable { deltas, .. } => {
-                let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(deltas, &[]);
+            TxDelta::DataTable { deltas, rich, .. } => {
+                let (data, styles, mut sync_cells, sync_styles) = classify_cell_deltas(deltas, &[]);
+                append_stripped_rich_sync_coords(rich, &mut sync_cells);
                 (
                     TxChangeSet {
                         data,
                         styles,
-                        meta: TxMetaChanges::default(),
+                        meta: TxMetaChanges {
+                            sheet_meta: Vec::new(),
+                            rich: rich.clone(),
+                            overwritten_spills: Vec::new(),
+                            defined_names_changed: false,
+                        },
                     },
                     TxCollabSync {
                         cells: sync_cells,
                         styles: sync_styles,
-                        ..TxCollabSync::default()
+                        meta: Vec::new(),
+                        rich: rich.clone(),
+                        overwritten_spills: Vec::new(),
                     },
                 )
             }
@@ -2123,6 +2149,7 @@ impl TxCommit {
                 rich,
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             changes,
             collab_sync,
@@ -2511,7 +2538,7 @@ impl TxCommit {
             return true;
         }
         scratch
-            .undo_workbook(wb, |_, _, _, _| true)
+            .undo_workbook_unchecked(wb)
             .is_some_and(|applied| applied.skipped == 0)
     }
 }
@@ -3572,9 +3599,9 @@ impl WorkbookTx {
             // `execute_cell_batches` checks every sheet before the first write.
             TxIntent::CellBatches(_) => Ok(()),
             TxIntent::CellBatch(batch) | TxIntent::CellBatchStripRich(batch) => {
-                if wb.sheets.get(batch.sheet).is_none() {
+                let Some(sh) = wb.sheets.get(batch.sheet) else {
                     return Err(TxError::InvalidSheet);
-                }
+                };
                 if batch
                     .writes
                     .iter()
@@ -3582,12 +3609,27 @@ impl WorkbookTx {
                 {
                     return Err(TxError::InvalidCellCoord);
                 }
+                if !sh.arrays.is_empty() {
+                    let mut coords: Vec<(u32, u32)> = batch
+                        .writes
+                        .iter()
+                        .filter(|w| w.cell.is_some())
+                        .map(|w| (w.row, w.col))
+                        .collect();
+                    if !coords.is_empty() {
+                        coords.sort_unstable();
+                        coords.dedup();
+                        if has_partial_array_coverage(&sh.arrays, &coords) {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                        }
+                    }
+                }
                 Ok(())
             }
             TxIntent::CellBatchRich { batch, rich } => {
-                if wb.sheets.get(batch.sheet).is_none() {
+                let Some(sh) = wb.sheets.get(batch.sheet) else {
                     return Err(TxError::InvalidSheet);
-                }
+                };
                 if batch
                     .writes
                     .iter()
@@ -3597,6 +3639,21 @@ impl WorkbookTx {
                         .any(|&(r, c, _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
                 {
                     return Err(TxError::InvalidCellCoord);
+                }
+                if !sh.arrays.is_empty() {
+                    let mut coords: Vec<(u32, u32)> = batch
+                        .writes
+                        .iter()
+                        .filter(|w| w.cell.is_some())
+                        .map(|w| (w.row, w.col))
+                        .collect();
+                    if !coords.is_empty() {
+                        coords.sort_unstable();
+                        coords.dedup();
+                        if has_partial_array_coverage(&sh.arrays, &coords) {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -3627,6 +3684,21 @@ impl WorkbookTx {
                 {
                     return Err(TxError::InvalidCellCoord);
                 }
+                if !sh.arrays.is_empty() {
+                    let mut coords: Vec<(u32, u32)> = paste
+                        .writes
+                        .iter()
+                        .filter(|w| w.cell.is_some())
+                        .map(|w| (w.row, w.col))
+                        .collect();
+                    if !coords.is_empty() {
+                        coords.sort_unstable();
+                        coords.dedup();
+                        if has_partial_array_coverage(&sh.arrays, &coords) {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                        }
+                    }
+                }
                 if let Some((removed, added)) = &paste.merges {
                     for &(r1, c1, r2, c2) in added {
                         if r1 > r2 || c1 > c2 || r2 >= crate::sync::MAX_ROWS || c2 >= crate::sync::MAX_COLS {
@@ -3652,9 +3724,9 @@ impl WorkbookTx {
                 out_rect: (r1, c1, r2, c2),
                 cells,
             } => {
-                if wb.sheets.get(*sheet).is_none() {
+                let Some(sh) = wb.sheets.get(*sheet) else {
                     return Err(TxError::InvalidSheet);
-                }
+                };
                 if r1 > r2
                     || c1 > c2
                     || *r2 >= crate::sync::MAX_ROWS
@@ -3664,6 +3736,54 @@ impl WorkbookTx {
                     })
                 {
                     return Err(TxError::InvalidCellCoord);
+                }
+                let out_rect = (*r1, *c1, *r2, *c2);
+                if rect_overlaps_any_workbook_pivot(wb, *sheet, out_rect)
+                    || cells
+                        .iter()
+                        .any(|&((r, c), _)| rect_overlaps_any_workbook_pivot(wb, *sheet, (r, c, r, c)))
+                {
+                    return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                }
+                if !sh.merges.overlapping_rect(*r1, *c1, *r2, *c2).is_empty()
+                    || cells
+                        .iter()
+                        .any(|&((r, c), _)| sh.merges.at(r, c).is_some())
+                {
+                    return Err(TxError::Conflict(CellShiftConflict::PartialMerge));
+                }
+                if sh.hidden_rows.intersects_range(*r1, *r2)
+                    || cells.iter().any(|&((r, _), _)| sh.hidden_rows.contains(&r))
+                {
+                    return Err(TxError::WriteBlocked);
+                }
+                if !sh.arrays.is_empty() {
+                    let mut extra_cells: Vec<(u32, u32)> = cells
+                        .iter()
+                        .map(|&(pos, _)| pos)
+                        .filter(|&(r, c)| r < *r1 || r > *r2 || c < *c1 || c > *c2)
+                        .collect();
+                    extra_cells.sort_unstable();
+                    extra_cells.dedup();
+                    for &(_, raw_arr) in &sh.arrays {
+                        let (ar1, ac1, ar2, ac2) = (
+                            raw_arr.0.min(raw_arr.2),
+                            raw_arr.1.min(raw_arr.3),
+                            raw_arr.0.max(raw_arr.2),
+                            raw_arr.1.max(raw_arr.3),
+                        );
+                        let overlaps_out = ar1 <= *r2 && *r1 <= ar2 && ac1 <= *c2 && *c1 <= ac2;
+                        let covered_by_out = ar1 >= *r1 && ar2 <= *r2 && ac1 >= *c1 && ac2 <= *c2;
+                        if overlaps_out && !covered_by_out {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                        }
+                        if !overlaps_out
+                            && !extra_cells.is_empty()
+                            && array_coverage_kind(raw_arr, &extra_cells) == 1
+                        {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -3742,6 +3862,15 @@ impl WorkbookTx {
                     return Err(TxError::NoOp);
                 }
                 tx.preflight(wb)?;
+                match *op {
+                    Structural::InsertRows { at, n } if n > 0 => {
+                        axis_insert_splits_merge_or_array(sh, false, at)?;
+                    }
+                    Structural::InsertCols { at, n } if n > 0 => {
+                        axis_insert_splits_merge_or_array(sh, true, at)?;
+                    }
+                    _ => {}
+                }
                 for w in writes {
                     if w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS {
                         return Err(TxError::InvalidCellCoord);
@@ -3771,17 +3900,90 @@ impl WorkbookTx {
                     }
                 };
                 CoordTransform::from_structural(intent.sheet, &op).preflight(wb)?;
+                axis_insert_splits_merge_or_array(sh, intent.is_col, intent.target)?;
                 for w in &intent.cells {
                     if w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS {
                         return Err(TxError::InvalidCellCoord);
                     }
                 }
-                if let Some((src_si, _)) = &intent.clear_source {
+                if let Some((src_si, src_indices)) = &intent.clear_source {
                     let Some(src_sh) = wb.sheets.get(*src_si) else {
                         return Err(TxError::InvalidSheet);
                     };
                     if src_sh.protection.as_ref().is_some_and(|p| p.sheet) {
                         return Err(TxError::WriteBlocked);
+                    }
+                    let axis_limit = if intent.is_col {
+                        crate::sync::MAX_COLS
+                    } else {
+                        crate::sync::MAX_ROWS
+                    };
+                    if src_indices.iter().any(|&idx| idx >= axis_limit) {
+                        return Err(TxError::InvalidCellCoord);
+                    }
+                    let idx_set: std::collections::HashSet<u32> =
+                        src_indices.iter().copied().collect();
+                    if !idx_set.is_empty() {
+                        // Reject if clear_source hits any pivot table on src_si.
+                        for p in wb.pivots.iter().filter(|p| p.target_sheet == *src_si) {
+                            let (mut lo, mut hi) = if intent.is_col {
+                                (
+                                    p.rect.1.min(p.rect.3).min(p.anchor.1),
+                                    p.rect.1.max(p.rect.3).max(p.anchor.1),
+                                )
+                            } else {
+                                (
+                                    p.rect.0.min(p.rect.2).min(p.anchor.0),
+                                    p.rect.0.max(p.rect.2).max(p.anchor.0),
+                                )
+                            };
+                            for b in &p.last_meta.filter_buttons {
+                                let pos = if intent.is_col { b.col } else { b.row };
+                                lo = lo.min(pos);
+                                hi = hi.max(pos);
+                            }
+                            if idx_set.iter().any(|&x| x >= lo && x <= hi) {
+                                return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                            }
+                        }
+                        for p in wb
+                            .external_pivots
+                            .iter()
+                            .filter(|p| p.sheet_id == src_sh.identity)
+                        {
+                            let (lo, hi) = if intent.is_col {
+                                (p.rect.1.min(p.rect.3), p.rect.1.max(p.rect.3))
+                            } else {
+                                (p.rect.0.min(p.rect.2), p.rect.0.max(p.rect.2))
+                            };
+                            if idx_set.iter().any(|&x| x >= lo && x <= hi) {
+                                return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                            }
+                        }
+                        // Reject if clear_source splits or overlaps any CSE array on src_si.
+                        for &(_, (ar1, ac1, ar2, ac2)) in &src_sh.arrays {
+                            let (lo, hi) = if intent.is_col {
+                                (ac1.min(ac2), ac1.max(ac2))
+                            } else {
+                                (ar1.min(ar2), ar1.max(ar2))
+                            };
+                            if idx_set.iter().any(|&x| x >= lo && x <= hi) {
+                                return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                            }
+                        }
+                        // Reject if clear_source partially slices a merge extending outside src_indices.
+                        for &(mr1, mc1, mr2, mc2) in src_sh.merges.iter() {
+                            let (lo, hi) = if intent.is_col {
+                                (mc1.min(mc2), mc1.max(mc2))
+                            } else {
+                                (mr1.min(mr2), mr1.max(mr2))
+                            };
+                            let hits = idx_set.iter().filter(|&&x| x >= lo && x <= hi).count() as u64;
+                            let span = u64::from(hi - lo) + 1;
+                            if hits > 0 && hits < span {
+                                return Err(TxError::Conflict(CellShiftConflict::PartialMerge));
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -3900,6 +4102,21 @@ impl WorkbookTx {
             SubtotalIntent::Remove { .. } => !old_rows.is_empty(),
             SubtotalIntent::Apply { opts, .. } => opts.replace_existing && !old_rows.is_empty(),
         };
+        let old_intervals: Vec<(u32, u32)> = if will_delete_old {
+            let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(old_rows.len());
+            for &rr in &old_rows {
+                if let Some(last) = intervals.last_mut()
+                    && rr == last.1 + 1
+                {
+                    last.1 = rr;
+                } else {
+                    intervals.push((rr, rr));
+                }
+            }
+            intervals
+        } else {
+            Vec::new()
+        };
         if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
             if matches!(intent, SubtotalIntent::Apply { .. })
                 && !prot.can(crate::protection::ProtOp::InsertRows)
@@ -3911,6 +4128,41 @@ impl WorkbookTx {
             }
             if crate::axis_structural_sync::rect_has_any_locked_cell(wb, sh, region) {
                 return Err(TxError::WriteBlocked);
+            }
+            if will_delete_old
+                && crate::subtotal::row_intervals_have_any_locked_cell(wb, sh, &old_intervals)
+            {
+                return Err(TxError::WriteBlocked);
+            }
+        }
+        if will_delete_old {
+            match crate::room_tx::validate_delete_row_intervals_on_workbook(
+                wb,
+                sheet,
+                &old_intervals,
+            ) {
+                Ok(()) => {}
+                Err(msg) if msg.contains("透视表") => {
+                    return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                }
+                Err(msg) if msg.contains("数组公式") => {
+                    return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                }
+                Err(msg) if msg.contains("受保护") => return Err(TxError::WriteBlocked),
+                Err(_) => return Err(TxError::InvalidCellCoord),
+            }
+        }
+        if let SubtotalIntent::Apply {
+            region,
+            key_col,
+            opts,
+            ..
+        } = intent
+        {
+            if let Err(err) = crate::subtotal::preflight_subtotal_apply_insertions(
+                wb, sheet, *region, *key_col, *opts,
+            ) {
+                return Err(map_subtotal_error(err));
             }
         }
         Ok(())
@@ -3948,13 +4200,7 @@ impl WorkbookTx {
                 let plan = crate::subtotal::try_subtotal_workbook_opts_plan(
                     wb, sheet_idx, *region, *key_col, value_cols, *func, *opts,
                 )
-                .map_err(|e| {
-                    if e == crate::subtotal::FILTER_CONFLICT {
-                        TxError::WriteBlocked
-                    } else {
-                        TxError::Conflict(CellShiftConflict::Overflow)
-                    }
-                })?;
+                .map_err(map_subtotal_error)?;
                 if plan.report.groups == 0 {
                     return Err(TxError::NoOp);
                 }
@@ -4196,8 +4442,20 @@ impl WorkbookTx {
         if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
             return Err(TxError::InvalidCellCoord);
         }
-        if plan.cell_text.is_some() && sh.input_state(r, c).is_spill_tail() {
-            return Err(TxError::WriteBlocked);
+        if rect_overlaps_any_workbook_pivot(wb, sheet, plan.rect) {
+            return Err(TxError::Conflict(CellShiftConflict::Pivot));
+        }
+        if plan.cell_text.is_some() {
+            if sh.input_state(r, c).is_spill_tail() {
+                return Err(TxError::WriteBlocked);
+            }
+            if sh.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                let (r1, r2) = (ar1.min(ar2), ar1.max(ar2));
+                let (c1, c2) = (ac1.min(ac2), ac1.max(ac2));
+                r >= r1 && r <= r2 && c >= c1 && c <= c2
+            }) {
+                return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+            }
         }
         if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
             if !prot.perms.format_cells {
@@ -4236,6 +4494,14 @@ impl WorkbookTx {
             .authored_input(r, c)
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_default();
+        let dynamic_before = wb.sheets[sheet].is_declared_dynamic_formula(r, c);
+        let dynamic_after = if plan.cell_text.is_some() {
+            false
+        } else {
+            dynamic_before
+        };
+        let dynamic_change =
+            (dynamic_before != dynamic_after).then_some((dynamic_before, dynamic_after));
         let rich_before = wb.sheets[sheet].rich.get(&(r, c)).cloned();
         let col_width = plan.col_width.map(|(col_idx, after_w)| {
             let before_w = wb.sheets[sheet].cols.size(col_idx);
@@ -4272,6 +4538,7 @@ impl WorkbookTx {
             sheet_id,
             anchor: (r, c),
             cell_change,
+            dynamic_change,
             style_before,
             style_after,
             rich_before,
@@ -4323,23 +4590,73 @@ impl WorkbookTx {
         let Some(sh_ro) = wb.sheets.get(sheet) else {
             return Err(TxError::InvalidSheet);
         };
+        let before_sheet = sh_ro.clone();
         let sheet_id = sh_ro.identity;
         let keys: Vec<(u32, u32)> = cells.iter().map(|&(pos, _)| pos).collect();
         let before_cells = crate::undo::capture(sh_ro, sheet, &keys);
         let before_arrays = sh_ro.arrays.clone();
-        let (or1, oc1, _, _) = out_rect;
+        let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
+            Vec::new();
+        if !sh_ro.rich.is_empty() {
+            let mut seen = std::collections::HashSet::with_capacity(keys.len().min(sh_ro.rich.len()));
+            for &pos in &keys {
+                if seen.insert(pos)
+                    && let Some(runs) = sh_ro.rich.get(&pos)
+                {
+                    let before_cell = sh_ro
+                        .get(pos.0, pos.1)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default();
+                    before_rich.push((pos, before_cell, Some(runs.clone())));
+                }
+            }
+        }
+        let (or1, oc1, or2, oc2) = out_rect;
         {
             let sh = wb.sheet_mut(sheet);
             for ((r, c), cell) in cells {
                 sh.set(r, c, cell);
+                if !sh.rich.is_empty() && sh.rich.remove(&(r, c)).is_some() {
+                    sh.rich_dirty = true;
+                    sh.bump_display_style_revision();
+                }
             }
             let anchor = crate::model::CellRef::new(or1, oc1);
-            sh.arrays.retain(|(a, _)| *a != anchor);
+            // Drop any legacy CSE array replaced at the same anchor OR fully covered by `out_rect`.
+            sh.arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
+                if a == anchor {
+                    return false;
+                }
+                let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
+                let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
+                !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
+            });
             sh.arrays.push((anchor, out_rect));
         }
-        let after_arrays = wb.sheet(sheet).arrays.clone();
-        let deltas = crate::undo::finish(before_cells, wb.sheet(sheet));
-        if deltas.is_empty() && before_arrays == after_arrays {
+        let sh_after = wb.sheet(sheet);
+        let after_arrays = sh_after.arrays.clone();
+        let deltas = crate::undo::finish(before_cells, sh_after);
+        let mut rich = Vec::new();
+        for (pos, before_cell, prev) in before_rich {
+            let after = sh_after.rich.get(&pos).cloned();
+            if prev != after {
+                let after_cell = sh_after
+                    .get(pos.0, pos.1)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                rich.push(CellRichDelta {
+                    sheet,
+                    row: pos.0,
+                    col: pos.1,
+                    before_cell,
+                    after_cell,
+                    before_runs: prev,
+                    after_runs: after,
+                });
+            }
+        }
+        if deltas.is_empty() && rich.is_empty() && before_arrays == after_arrays {
+            wb.sheets[sheet] = before_sheet;
             return Err(TxError::NoOp);
         }
         wb.dirty = true;
@@ -4347,7 +4664,7 @@ impl WorkbookTx {
         let effects = TxEffects {
             recalc: RecalcScope::Full,
             invalidate_deps: true,
-            invalidate_render_caches: false,
+            invalidate_render_caches: !rich.is_empty(),
             coord_changed: false,
             structural: false,
             detached_sources: false,
@@ -4360,6 +4677,7 @@ impl WorkbookTx {
             sheet,
             sheet_id,
             deltas: deltas_arc,
+            rich,
             arrays: crate::undo::ArrayEdit {
                 sheet,
                 before: before_arrays,
@@ -5488,6 +5806,7 @@ impl WorkbookTx {
         //    may hold cross-sheet formulas. Foreign `CellStyles` are never mutated by
         //    `CellShift::apply`.
         let target_name = wb.sheets[sheet_idx].name.as_str();
+        let before_dynamic = wb.sheets[sheet_idx].dynamic_formula_declarations().clone();
         let before_stores: Vec<_> = wb
             .sheets
             .iter()
@@ -5532,7 +5851,12 @@ impl WorkbookTx {
                     false
                 }
             };
-            if before_cells.version == after_sheet.cells().version && !styles_changed {
+            let dynamic_changed =
+                idx == sheet_idx && before_dynamic != *after_sheet.dynamic_formula_declarations();
+            if before_cells.version == after_sheet.cells().version
+                && !styles_changed
+                && !dynamic_changed
+            {
                 continue;
             }
             let mut touched = CellJournal::default();
@@ -5541,6 +5865,12 @@ impl WorkbookTx {
             }
             if let Some(bs) = before_styles.as_ref().filter(|_| styles_changed) {
                 bs.diff_into_journal(&after_sheet.styles, &mut touched);
+            }
+            if dynamic_changed {
+                let after_dynamic = after_sheet.dynamic_formula_declarations();
+                for &k in before_dynamic.symmetric_difference(after_dynamic) {
+                    touched.insert(k);
+                }
             }
             if touched.is_empty() {
                 continue;
@@ -5570,15 +5900,24 @@ impl WorkbookTx {
                     ),
                     None => after_style,
                 };
+                let (was_dyn, now_dyn) = if idx == sheet_idx {
+                    (
+                        before_dynamic.contains(&key),
+                        after_sheet.is_declared_dynamic_formula(r, c),
+                    )
+                } else {
+                    (false, false)
+                };
                 if crate::undo::undo_values_eq(&before.value, &after.value)
                     && before.formula == after.formula
                     && before_style == after_style
+                    && was_dyn == now_dyn
                 {
                     continue;
                 }
                 sheet_had_delta = true;
                 deltas.push(CellDelta {
-                    dynamic: None,
+                    dynamic: (was_dyn || now_dyn).then_some((was_dyn, now_dyn)),
                     sheet: idx,
                     row: r,
                     col: c,
@@ -6519,6 +6858,7 @@ impl WorkbookTx {
         let mut rich = Vec::new();
         let mut spills = Vec::new();
         let mut inherited = Vec::new();
+        let mut arrays = Vec::new();
         for intent in intents {
             let TxIntent::CellBatch(batch) = intent else { unreachable!() };
             let commit = Self::execute_cell_batch(wb, batch, label.clone(), focus)?;
@@ -6526,7 +6866,12 @@ impl WorkbookTx {
                 return Ok(commit);
             }
             let TxDelta::CellBatch {
-                deltas: part, sheet_ids: ids, rich: runs, overwritten_spills, inherited_before,
+                deltas: part,
+                sheet_ids: ids,
+                rich: runs,
+                overwritten_spills,
+                inherited_before,
+                arrays: arr_edits,
             } = commit.delta else { unreachable!() };
             drop(commit.effects);
             deltas.extend(Arc::unwrap_or_clone(part));
@@ -6534,6 +6879,7 @@ impl WorkbookTx {
             rich.extend(runs);
             spills.extend(overwritten_spills);
             inherited.extend(inherited_before);
+            arrays.extend(arr_edits);
         }
         let mut commit = TxCommit::from_cell_batch(
             label, focus, deltas, sheet_ids, rich, spills, wb.precision_as_displayed,
@@ -6541,6 +6887,7 @@ impl WorkbookTx {
         if let TxDelta::CellBatch { inherited_before, .. } = &mut commit.delta {
             *inherited_before = inherited;
         }
+        attach_cell_batch_arrays(&mut commit, arrays);
         Ok(commit)
     }
 
@@ -6601,6 +6948,19 @@ impl WorkbookTx {
         }
 
         let before_sheet = wb.sheets[si].clone();
+        let content_coords_for_arrays: Vec<(u32, u32)> = if !before_sheet.arrays.is_empty() {
+            let mut coords: Vec<(u32, u32)> = intent
+                .writes
+                .iter()
+                .filter(|w| w.cell.is_some())
+                .map(|w| (w.row, w.col))
+                .collect();
+            coords.sort_unstable();
+            coords.dedup();
+            coords
+        } else {
+            Vec::new()
+        };
 
         if let Some((removed, added)) = intent.merges {
             if let Some(edit) = crate::undo::MergeEdit::between(si, &removed, &added) {
@@ -6655,7 +7015,13 @@ impl WorkbookTx {
                         if let Some(declared) = w.dynamic {
                             sh.set_with_dynamic_declaration(w.row, w.col, cell, declared);
                         } else {
-                            sh.set(w.row, w.col, cell);
+                            let changed = match sh.get(w.row, w.col) {
+                                Some(cur) => cell_input_changed(cur.as_ref(), &cell),
+                                None => !cell.is_blank(),
+                            };
+                            if changed || is_spilled {
+                                sh.set(w.row, w.col, cell);
+                            }
                         }
                     }
                 }
@@ -6765,6 +7131,9 @@ impl WorkbookTx {
                 sh.hyperlinks_dirty = true;
                 sh.bump_display_style_revision();
             }
+            if !content_coords_for_arrays.is_empty() && !sh.arrays.is_empty() {
+                remove_fully_covered_arrays(&mut sh.arrays, &content_coords_for_arrays);
+            }
         }
 
         let mut width_deltas: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
@@ -6812,8 +7181,11 @@ impl WorkbookTx {
                 && before_sheet.dynamic_formula_declarations()
                     == after_sheet.dynamic_formula_declarations()
                 && before_sheet.tables == after_sheet.tables;
+            let arrays_changed = before_sheet.arrays != after_sheet.arrays;
             let cell_changes = prepared.cell_change_count();
-            let recalc = if wb.precision_as_displayed && prepared.changed_count() > 0 {
+            let recalc = if arrays_changed
+                || (wb.precision_as_displayed && prepared.changed_count() > 0)
+            {
                 RecalcScope::Full
             } else if cell_changes > 0 {
                 if safe_incremental && cell_changes <= 4_096 {
@@ -6862,6 +7234,7 @@ impl WorkbookTx {
             ));
         }
 
+        wb.sheets[si] = before_sheet;
         Ok(TxCommit {
             label,
             focus,
@@ -6871,6 +7244,7 @@ impl WorkbookTx {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             changes: TxChangeSet::default(),
             collab_sync: TxCollabSync::default(),
@@ -6911,6 +7285,7 @@ impl WorkbookTx {
         if ordered && batch.writes.len() >= 256
             && rich_updates.is_empty()
             && sh.spilled.is_empty() && sh.rich.is_empty()
+            && sh.arrays.is_empty()
             && sh.dynamic_formula_declarations().is_empty()
             && batch.writes.iter().all(|w| {
                 w.style.is_none()
@@ -6938,7 +7313,7 @@ impl WorkbookTx {
                 });
             }
             return Ok(Self::finish_cell_batch(
-                wb, sheet_idx, label, focus, deltas, Vec::new(), Vec::new(), None,
+                wb, sheet_idx, label, focus, deltas, Vec::new(), Vec::new(), None, None,
             ));
         }
         let mut keys: Vec<_> = batch.writes.iter().map(|w| (w.row, w.col)).collect();
@@ -7013,6 +7388,21 @@ impl WorkbookTx {
             }
         }
         let mut inherited_before = None;
+        let before_arrays = (!wb.sheets[sheet_idx].arrays.is_empty())
+            .then(|| wb.sheets[sheet_idx].arrays.clone());
+        let mut content_coords_for_arrays: Vec<(u32, u32)> = if before_arrays.is_some() {
+            let mut coords: Vec<(u32, u32)> = batch
+                .writes
+                .iter()
+                .filter(|w| w.cell.is_some())
+                .map(|w| (w.row, w.col))
+                .collect();
+            coords.sort_unstable();
+            coords.dedup();
+            coords
+        } else {
+            Vec::new()
+        };
         {
             let sh = &mut wb.sheets[sheet_idx];
             for w in batch.writes {
@@ -7072,8 +7462,19 @@ impl WorkbookTx {
                     }
                 }
             }
+            if !content_coords_for_arrays.is_empty() && !sh.arrays.is_empty() {
+                remove_fully_covered_arrays(&mut sh.arrays, &content_coords_for_arrays);
+            }
         }
+        content_coords_for_arrays.clear();
         let sh = &wb.sheets[sheet_idx];
+        let array_edit = before_arrays.and_then(|before_arr| {
+            (before_arr != sh.arrays).then(|| crate::undo::ArrayEdit {
+                sheet: sheet_idx,
+                before: before_arr,
+                after: sh.arrays.clone(),
+            })
+        });
         let overwritten_spills: Vec<(usize, u32, u32)> = was_spilled
             .into_iter()
             .filter(|&(r, c)| !sh.spilled.contains(&CellRef::new(r, c)))
@@ -7107,10 +7508,19 @@ impl WorkbookTx {
             }
         }
         Ok(Self::finish_cell_batch(
-            wb, sheet_idx, label, focus, deltas, rich, overwritten_spills, inherited_before,
+            wb,
+            sheet_idx,
+            label,
+            focus,
+            deltas,
+            rich,
+            overwritten_spills,
+            inherited_before,
+            array_edit,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_cell_batch(
         wb: &mut Workbook,
         sheet_idx: usize,
@@ -7120,8 +7530,9 @@ impl WorkbookTx {
         rich: Vec<CellRichDelta>,
         overwritten_spills: Vec<(usize, u32, u32)>,
         inherited_before: Option<CellJournal>,
+        array_edit: Option<crate::undo::ArrayEdit>,
     ) -> TxCommit {
-        let has_changes = !deltas.is_empty() || !rich.is_empty();
+        let has_changes = !deltas.is_empty() || !rich.is_empty() || array_edit.is_some();
         if has_changes {
             wb.dirty = true;
         }
@@ -7141,6 +7552,9 @@ impl WorkbookTx {
         );
         if let TxDelta::CellBatch { inherited_before: target, .. } = &mut commit.delta {
             target.extend(inherited_before.map(|mask| (sheet_idx, mask)));
+        }
+        if let Some(arr) = array_edit {
+            attach_cell_batch_arrays(&mut commit, vec![arr]);
         }
         commit
     }
@@ -7375,10 +7789,8 @@ impl WorkbookTx {
                         if cur != hide {
                             if hide {
                                 sh.hidden_rows_user.insert(r);
-                                sh.hidden_rows.insert(r);
                             } else {
                                 sh.hidden_rows_user.remove(&r);
-                                sh.hidden_rows.remove(&r);
                             }
                             sh.layout_dirty = true;
                             changed = true;
@@ -7575,6 +7987,7 @@ impl WorkbookTx {
                 rich: rich_changes,
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             changes,
             collab_sync: TxCollabSync::default(),
@@ -7593,6 +8006,166 @@ impl WorkbookTx {
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
         })
+    }
+}
+
+#[inline]
+fn map_subtotal_error(err: &str) -> TxError {
+    if err == crate::subtotal::FILTER_CONFLICT {
+        TxError::WriteBlocked
+    } else if err == crate::subtotal::PIVOT_CONFLICT {
+        TxError::Conflict(CellShiftConflict::Pivot)
+    } else if err == crate::subtotal::ARRAY_CONFLICT {
+        TxError::Conflict(CellShiftConflict::ArrayOrSpill)
+    } else {
+        TxError::Conflict(CellShiftConflict::Overflow)
+    }
+}
+
+fn rect_overlaps_any_workbook_pivot(wb: &Workbook, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
+    let Some(sh) = wb.sheets.get(sheet) else {
+        return false;
+    };
+    let (r1, c1, r2, c2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    let overlaps = |a: (u32, u32, u32, u32)| {
+        let (ar1, ac1, ar2, ac2) = (a.0.min(a.2), a.1.min(a.3), a.0.max(a.2), a.1.max(a.3));
+        ar1 <= r2 && r1 <= ar2 && ac1 <= c2 && c1 <= ac2
+    };
+    for p in wb.pivots.iter().filter(|p| p.target_sheet == sheet) {
+        if overlaps(p.rect) || overlaps((p.anchor.0, p.anchor.1, p.anchor.0, p.anchor.1)) {
+            return true;
+        }
+        if p.last_meta
+            .filter_buttons
+            .iter()
+            .any(|b| overlaps((b.row, b.col, b.row, b.col)))
+        {
+            return true;
+        }
+    }
+    wb.external_pivots
+        .iter()
+        .any(|p| p.sheet_id == sh.identity && overlaps(p.rect))
+}
+
+fn axis_insert_splits_merge_or_array(sh: &Sheet, is_col: bool, target: u32) -> Result<(), TxError> {
+    for &(mr1, mc1, mr2, mc2) in sh.merges.iter() {
+        let (lo, hi) = if is_col {
+            (mc1.min(mc2), mc1.max(mc2))
+        } else {
+            (mr1.min(mr2), mr1.max(mr2))
+        };
+        if lo < target && target <= hi {
+            return Err(TxError::Conflict(CellShiftConflict::PartialMerge));
+        }
+    }
+    for &(_, (ar1, ac1, ar2, ac2)) in &sh.arrays {
+        let (lo, hi) = if is_col {
+            (ac1.min(ac2), ac1.max(ac2))
+        } else {
+            (ar1.min(ar2), ar1.max(ar2))
+        };
+        if lo < target && target <= hi {
+            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+        }
+    }
+    Ok(())
+}
+
+/// Count how many distinct sorted-dedup `(row, col)` coords fall inside normalized `raw_rect`
+/// and compare against its cell area.
+fn array_coverage_kind(
+    raw_rect: (u32, u32, u32, u32),
+    sorted_dedup_coords: &[(u32, u32)],
+) -> u8 {
+    let (r1, c1, r2, c2) = (
+        raw_rect.0.min(raw_rect.2),
+        raw_rect.1.min(raw_rect.3),
+        raw_rect.0.max(raw_rect.2),
+        raw_rect.1.max(raw_rect.3),
+    );
+    let lo = sorted_dedup_coords.partition_point(|&(r, _)| r < r1);
+    let hi = lo + sorted_dedup_coords[lo..].partition_point(|&(r, _)| r <= r2);
+    let hits = sorted_dedup_coords[lo..hi]
+        .iter()
+        .filter(|&&(_, c)| c >= c1 && c <= c2)
+        .count() as u64;
+    if hits == 0 {
+        0 // Disjoint
+    } else {
+        let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+        if hits == area { 2 } else { 1 } // 2 = Full, 1 = Partial
+    }
+}
+
+fn has_partial_array_coverage(
+    arrays: &[(CellRef, (u32, u32, u32, u32))],
+    sorted_dedup_coords: &[(u32, u32)],
+) -> bool {
+    arrays
+        .iter()
+        .any(|&(_, rect)| array_coverage_kind(rect, sorted_dedup_coords) == 1)
+}
+
+/// Canonicalize legacy CSE array entries (`(anchor, rect)`) into deterministic sorted order.
+pub fn canonical_legacy_arrays(
+    arrays: &[(CellRef, (u32, u32, u32, u32))],
+) -> Vec<(CellRef, (u32, u32, u32, u32))> {
+    crate::peer_meta::canonical_legacy_arrays(arrays)
+}
+
+/// Remove every legacy CSE array entry in `arrays` whose full normalized rectangle is
+/// completely covered by `sorted_dedup_coords`, returning `true` if any entry was removed.
+pub fn remove_fully_covered_arrays(
+    arrays: &mut Vec<(CellRef, (u32, u32, u32, u32))>,
+    sorted_dedup_coords: &[(u32, u32)],
+) -> bool {
+    let prev = arrays.len();
+    arrays.retain(|&(_, rect)| array_coverage_kind(rect, sorted_dedup_coords) != 2);
+    arrays.len() != prev
+}
+
+fn legacy_arrays_meta_from_edits(
+    edits: &[crate::undo::ArrayEdit],
+) -> Vec<(usize, crate::sync::SheetMetaKind)> {
+    let mut out = Vec::new();
+    for edit in edits {
+        let before = crate::peer_meta::canonical_legacy_arrays(&edit.before);
+        let after = crate::peer_meta::canonical_legacy_arrays(&edit.after);
+        if before != after {
+            out.push((
+                edit.sheet,
+                crate::sync::SheetMetaKind::LegacyArrays { before, after },
+            ));
+        }
+    }
+    out
+}
+
+fn attach_cell_batch_arrays(commit: &mut TxCommit, arrays: Vec<crate::undo::ArrayEdit>) {
+    if arrays.is_empty() {
+        return;
+    }
+    let meta = legacy_arrays_meta_from_edits(&arrays);
+    for edit in &arrays {
+        if !commit.effects.touched_sheets.contains(&edit.sheet) {
+            commit.effects.touched_sheets.push(edit.sheet);
+        }
+    }
+    commit.effects.touched_sheets.sort_unstable();
+    commit.effects.touched_sheets.dedup();
+    commit.effects.recalc = RecalcScope::Full;
+    commit.effects.invalidate_deps = true;
+    commit.effects.invalidate_render_caches = true;
+    commit.changes.meta.sheet_meta.extend(meta.clone());
+    commit.collab_sync.meta.extend(meta);
+    if let TxDelta::CellBatch { arrays: target, .. } = &mut commit.delta {
+        *target = arrays;
     }
 }
 
@@ -8907,5 +9480,418 @@ mod tests {
         assert!(wb.sheets[0].merges.contains(&(5, 0, 5, 1)));
         assert_eq!(wb.sheets[0].notes.get(&CellRef::new(2, 3)).unwrap().text, "memo");
         assert!((wb.sheets[0].cols.size(3) - 140.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sheet_paste_noop_restores_edited_flag_and_cells_version() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheets[0].edited = false;
+        let ver_before = wb.sheets[0].cells().version.clone();
+
+        // Compound paste (with unchanged col width so it takes the CoW path, not simple CellBatch).
+        let mut intent = SheetPasteIntent::new(0);
+        intent.writes.push(PasteCellWrite {
+            row: 0,
+            col: 0,
+            cell: Some(Cell { value: Value::Number(10.0), formula: None }),
+            dynamic: None,
+            style: None,
+            rich: PasteRichWrite::Preserve,
+        });
+        let default_w = wb.sheets[0].cols.default_size();
+        intent.col_widths.push((0, default_w));
+
+        let commit = WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::SheetPaste(Box::new(intent)),
+            Some("粘贴".into()),
+            (0, 0, 0),
+        )
+        .expect("noop paste");
+        assert!(commit.is_noop());
+        assert!(!wb.sheets[0].edited, "NoOp SheetPaste must not set sh.edited");
+        assert_eq!(
+            wb.sheets[0].cells().version,
+            ver_before,
+            "NoOp SheetPaste must preserve cells().version"
+        );
+    }
+
+    #[test]
+    fn data_table_preflight_noop_and_rich_undo_redo() {
+        let mut wb = Workbook::new_blank();
+        let runs = vec![crate::richtext::RichRun {
+            bold: true,
+            ..crate::richtext::RichRun::plain("old")
+        }];
+        wb.sheets[0].set(1, 1, Cell { value: Value::Text("old".into()), formula: None });
+        wb.sheets[0].rich.insert((1, 1), runs.clone());
+        wb.sheets[0].edited = false;
+
+        // 1) Merge overlap -> rejected cleanly.
+        wb.sheets[0].merges.push((1, 1, 1, 2));
+        let dt = TxIntent::DataTable {
+            sheet: 0,
+            out_rect: (1, 1, 2, 2),
+            cells: vec![((1, 1), Cell { value: Value::Number(1.0), formula: Some("=TABLE(,A1)".into()) })],
+        };
+        assert_eq!(
+            WorkbookTx::execute(&mut wb, dt.clone(), (0, 1, 1)).unwrap_err(),
+            TxError::Conflict(CellShiftConflict::PartialMerge)
+        );
+        wb.sheets[0].merges.clear();
+
+        // 2) Filter-hidden row overlap -> rejected cleanly.
+        wb.sheets[0].hidden_rows.insert(2);
+        assert_eq!(
+            WorkbookTx::execute(&mut wb, dt.clone(), (0, 1, 1)).unwrap_err(),
+            TxError::WriteBlocked
+        );
+        wb.sheets[0].hidden_rows.clear();
+
+        // 3) Commit captures rich text and clears it; Undo restores rich text; Redo clears it again.
+        let dt_cells = vec![
+            ((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(,A1)".into()) }),
+            ((2, 1), Cell { value: Value::Number(20.0), formula: Some("=TABLE(,A1)".into()) }),
+        ];
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::DataTable {
+                sheet: 0,
+                out_rect: (1, 1, 2, 1),
+                cells: dt_cells.clone(),
+            },
+            (0, 1, 1),
+        )
+        .expect("data table commit");
+        let mut undo = UndoStack::new();
+        undo.push_tx(commit);
+        assert!(wb.sheets[0].rich.is_empty());
+        assert_eq!(wb.sheets[0].arrays.len(), 1);
+
+        // 4) Re-executing identical DataTable is Err(NoOp) and keeps sh.edited == false!
+        wb.sheets[0].edited = false;
+        let noop_err = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::DataTable {
+                sheet: 0,
+                out_rect: (1, 1, 2, 1),
+                cells: dt_cells,
+            },
+            (0, 1, 1),
+        )
+        .unwrap_err();
+        assert_eq!(noop_err, TxError::NoOp);
+        assert!(!wb.sheets[0].edited, "NoOp DataTable must leave sh.edited == false");
+
+        // 5) Undo restores rich text + removes arrays; Redo reapplies.
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].rich.get(&(1, 1)), Some(&runs));
+        assert!(wb.sheets[0].arrays.is_empty());
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].rich.is_empty());
+        assert_eq!(wb.sheets[0].arrays.len(), 1);
+    }
+
+    #[test]
+    fn diagonal_header_preserves_dynamic_formula_and_requires_exact_sheet_id() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set_with_dynamic_declaration(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=SEQUENCE(2)".into()),
+            },
+            true,
+        );
+        assert!(wb.sheets[0].is_declared_dynamic_formula(0, 0));
+
+        let plan = crate::diagonal_header::DiagonalHeaderPlan {
+            rect: (0, 0, 0, 0),
+            anchor: (0, 0),
+            is_clear: false,
+            cell_text: Some("项目 / 金额".into()),
+            anchor_style: crate::style::CellStyle::default(),
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (120.0, 44.0),
+        };
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::DiagonalHeader {
+                sheet: 0,
+                plan: Box::new(plan),
+            },
+            (0, 0, 0),
+        )
+        .expect("diagonal header commit");
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(0, 0));
+        let TxDelta::DiagonalHeader(delta) = commit.delta else {
+            panic!("expected DiagonalHeader delta");
+        };
+
+        // Undo must restore declared_dynamic_formulas.
+        delta.replay(&mut wb, false).expect("undo diagonal header");
+        assert!(wb.sheets[0].is_declared_dynamic_formula(0, 0));
+        assert_eq!(wb.sheets[0].formula_of(0, 0), Some("=SEQUENCE(2)"));
+
+        // Redo clears it again.
+        delta.replay(&mut wb, true).expect("redo diagonal header");
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(0, 0));
+
+        // Replacing sheet 0 with a different identity must fail with InvalidSheet (no index fallback!).
+        wb.sheets[0] = Sheet::new("Replaced");
+        assert_eq!(delta.replay(&mut wb, false), Err(TxError::InvalidSheet));
+    }
+
+    #[test]
+    fn structural_with_cells_and_insert_copied_axis_reject_split_merge_array_and_bad_clear_source() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Dst"));
+
+        // 1) StructuralWithCells inserting row inside vertical merge (0..=2) must fail.
+        wb.sheets[0].merges.push((0, 0, 2, 0));
+        let swc = TxIntent::StructuralWithCells {
+            sheet: 0,
+            op: Structural::InsertRows { at: 1, n: 1 },
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &swc),
+            Err(TxError::Conflict(CellShiftConflict::PartialMerge))
+        );
+        wb.sheets[0].merges.clear();
+
+        // 2) InsertCopiedAxis inserting col inside horizontal CSE array (0..=2) must fail.
+        wb.sheets[1]
+            .arrays
+            .push((CellRef::new(0, 0), (0, 0, 0, 2)));
+        let ica_split_arr = TxIntent::InsertCopiedAxis(Box::new(InsertCopiedAxisIntent {
+            sheet: 1,
+            is_col: true,
+            target: 2,
+            count: 1,
+            cells: Vec::new(),
+            style_runs: Vec::new(),
+            merges: Vec::new(),
+            axis_sizes: Vec::new(),
+            axis_styles: Vec::new(),
+            clear_source: None,
+        }));
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &ica_split_arr),
+            Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill))
+        );
+        wb.sheets[1].arrays.clear();
+
+        // 3) InsertCopiedAxis clear_source hitting pivot, CSE array, or partial merge must fail.
+        let src_id = wb.sheets[0].identity;
+        let base_ica = || InsertCopiedAxisIntent {
+            sheet: 1,
+            is_col: false,
+            target: 0,
+            count: 1,
+            cells: Vec::new(),
+            style_runs: Vec::new(),
+            merges: Vec::new(),
+            axis_sizes: Vec::new(),
+            axis_styles: Vec::new(),
+            clear_source: Some((0, vec![1])),
+        };
+        wb.external_pivots.push(
+            crate::pivot_parse::external::ExternalPivot::stub_for_test(
+                src_id,
+                "SrcPivot".into(),
+                "xl/pivotTables/p1.xml".into(),
+                (0, 0, 2, 2),
+            ),
+        );
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::InsertCopiedAxis(Box::new(base_ica()))),
+            Err(TxError::Conflict(CellShiftConflict::Pivot))
+        );
+        wb.external_pivots.clear();
+
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(1, 0), (1, 0, 1, 2)));
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::InsertCopiedAxis(Box::new(base_ica()))),
+            Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill))
+        );
+        wb.sheets[0].arrays.clear();
+
+        wb.sheets[0].merges.push((0, 0, 2, 0));
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::InsertCopiedAxis(Box::new(base_ica()))),
+            Err(TxError::Conflict(CellShiftConflict::PartialMerge))
+        );
+    }
+
+    #[test]
+    fn cell_batch_and_sheet_paste_clear_fully_covered_cse_array_with_undo_redo() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        // Setup 2x1 CSE array at A1:A2.
+        for r in 0..=1 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: Some("=B1:B2".into()),
+                },
+            );
+        }
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(0, 0), (0, 0, 1, 0)));
+
+        // Partial CellBatch overwrite rejected cleanly.
+        assert_eq!(
+            WorkbookTx::execute(
+                &mut wb,
+                TxIntent::from_cell_batch(
+                    0,
+                    vec![CellWrite::cell(
+                        0,
+                        0,
+                        Cell {
+                            value: Value::Number(99.0),
+                            formula: None,
+                        },
+                    )],
+                ),
+                (0, 0, 0),
+            )
+            .unwrap_err(),
+            TxError::Conflict(CellShiftConflict::ArrayOrSpill)
+        );
+        assert_eq!(wb.sheets[0].arrays.len(), 1);
+
+        // Full-coverage CellBatch removes sh.arrays entry, Undo restores it, Redo clears it again.
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![
+                    CellWrite::cell(0, 0, Cell { value: Value::Number(10.0), formula: None }),
+                    CellWrite::cell(1, 0, Cell { value: Value::Number(20.0), formula: None }),
+                ],
+            ),
+            (0, 0, 0),
+        )
+        .expect("full-coverage CSE cell batch");
+        assert!(wb.sheets[0].arrays.is_empty(), "covered CSE array must be cleared");
+        assert!(commit.collab_sync.meta.iter().any(|(si, k)| {
+            *si == 0 && matches!(k, crate::sync::SheetMetaKind::LegacyArrays { .. })
+        }));
+        undo.push_tx(commit);
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].arrays, vec![(CellRef::new(0, 0), (0, 0, 1, 0))]);
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].arrays.is_empty());
+
+        // Also test compound SheetPaste full coverage on a fresh CSE array at C1:C2.
+        for r in 0..=1 {
+            wb.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(1.0),
+                    formula: Some("=D1:D2".into()),
+                },
+            );
+        }
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(0, 2), (0, 2, 1, 2)));
+        let mut paste = SheetPasteIntent::new(0);
+        paste.writes.push(PasteCellWrite {
+            row: 0,
+            col: 2,
+            cell: Some(Cell { value: Value::Text("x".into()), formula: None }),
+            dynamic: None,
+            style: None,
+            rich: PasteRichWrite::Clear,
+        });
+        paste.writes.push(PasteCellWrite {
+            row: 1,
+            col: 2,
+            cell: Some(Cell { value: Value::Text("y".into()), formula: None }),
+            dynamic: None,
+            style: None,
+            rich: PasteRichWrite::Clear,
+        });
+        paste.col_widths.push((2, 120.0)); // force compound CowBatch path
+        let commit2 = WorkbookTx::execute(&mut wb, TxIntent::SheetPaste(Box::new(paste)), (0, 0, 2))
+            .expect("full-coverage compound SheetPaste");
+        assert!(wb.sheets[0].arrays.is_empty());
+        undo.push_tx(commit2);
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].arrays, vec![(CellRef::new(0, 2), (0, 2, 1, 2))]);
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].arrays.is_empty());
+    }
+
+    #[test]
+    fn remote_sync_hidden_rows_mutates_only_hidden_rows_user() {
+        let mut wb = Workbook::new_blank();
+        // Row 2 is hidden by active AutoFilter (`hidden_rows`); row 3 is visible.
+        wb.sheets[0].hidden_rows.insert(2);
+        let payload = TxCollabPayload {
+            meta: vec![(
+                0,
+                crate::sync::SheetMetaKind::HiddenRows(vec![(3, true), (2, false)]),
+            )],
+            ..TxCollabPayload::default()
+        };
+        let commit = WorkbookTx::apply_remote_sync(&mut wb, &payload).expect("remote sync");
+        assert!(!commit.is_noop());
+        assert!(wb.sheets[0].hidden_rows_user.contains(&3));
+        assert!(!wb.sheets[0].hidden_rows_user.contains(&2));
+        // Filter bitmap `hidden_rows` must be completely untouched!
+        assert!(
+            wb.sheets[0].hidden_rows.contains(&2),
+            "unhiding manual row must not clear filter-hidden bitmap"
+        );
+        assert!(
+            !wb.sheets[0].hidden_rows.contains(&3),
+            "manual hide must not pollute filter-hidden bitmap"
+        );
+    }
+
+    #[test]
+    fn offline_cell_shift_preserves_declared_dynamic_formulas_on_undo_redo() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        wb.sheets[0].set_with_dynamic_declaration(
+            1,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=SEQUENCE(2)".into()),
+            },
+            true,
+        );
+        let op = CellShift::new((0, 0, 0, 0), crate::cells::Shift::Vertical, true);
+        let commit =
+            WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 0, 0))
+                .expect("offline cell shift");
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(1, 0));
+        assert!(wb.sheets[0].is_declared_dynamic_formula(2, 0));
+        undo.push_tx(commit);
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].is_declared_dynamic_formula(1, 0));
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(2, 0));
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(1, 0));
+        assert!(wb.sheets[0].is_declared_dynamic_formula(2, 0));
     }
 }

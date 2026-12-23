@@ -1178,6 +1178,18 @@ impl SheetApp {
         if !self.write_preflight_on(si, &keys, label) {
             return;
         }
+        let target_name = self.wb.sheet(si).name.clone();
+        for other_si in 0..self.wb.sheets.len() {
+            if other_si == si || self.wb.sheet(other_si).protection.is_none() {
+                continue;
+            }
+            let foreign_keys =
+                op.affected_formula_positions(self.wb.sheet(other_si), &target_name);
+            if !foreign_keys.is_empty() && !self.write_preflight_on(other_si, &foreign_keys, label)
+            {
+                return;
+            }
+        }
         if self.net.is_some() {
             self.request_room_shift(si, op);
             return;
@@ -1296,23 +1308,36 @@ impl SheetApp {
             self.status = err.message().into();
             return;
         }
+        let target_name = self.wb.sheet(si).name.clone();
+        let protected_foreign: Vec<usize> = (0..self.wb.sheets.len())
+            .filter(|&other_si| other_si != si && self.wb.sheet(other_si).protection.is_some())
+            .collect();
         for band in &bands {
             let (top, bottom) = (band.first_row(), band.rows.last().map_or(0, |r| r.1));
             let rect = (top, band.cols.0, bottom, band.cols.1);
+            let op = sheetcore::structural::CellShift::new(
+                rect,
+                sheetcore::cells::Shift::Vertical,
+                false,
+            );
             let sh = self.wb.sheet(si);
             // 只有受保护的工作表才需要知道上移会波及哪些单元格和公式。
             let (extent, formulas) = if sh.protection.is_some() {
-                let op = sheetcore::structural::CellShift::new(
-                    rect,
-                    sheetcore::cells::Shift::Vertical,
-                    false,
-                );
-                (moved_extent(sh, rect, false, 0), op.affected_formula_positions(sh, &sh.name))
+                (moved_extent(sh, rect, false, 0), op.affected_formula_positions(sh, &target_name))
             } else {
                 (rect, Vec::new())
             };
             if !self.check_sparse_rect_preflight(si, extent, &formulas, LABEL) {
                 return;
+            }
+            for &other_si in &protected_foreign {
+                let foreign_keys =
+                    op.affected_formula_positions(self.wb.sheet(other_si), &target_name);
+                if !foreign_keys.is_empty()
+                    && !self.write_preflight_on(other_si, &foreign_keys, LABEL)
+                {
+                    return;
+                }
             }
         }
 
@@ -1537,6 +1562,14 @@ impl SheetApp {
             .ok_or("目标工作表已更改，已保留历史记录")?;
         if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
+        }
+        if !patch.declared_dynamic.is_empty()
+            && self.net.as_ref().is_some_and(|n| !n.supports_dynamic_array_tx())
+        {
+            return Err(
+                "当前协作房间存在旧版客户端，暂不支持位移包含动态数组公式的单元格，请升级客户端后再试"
+                    .into(),
+            );
         }
         let effective_op = sheetcore::structural::CellShift::new(
             patch.rect,
@@ -3122,6 +3155,11 @@ impl SheetApp {
                         {
                             return Err("工作表受保护，不能更改列宽".into());
                         }
+                        if !s.hidden_rows_user.is_empty()
+                            && !protection.can(sheetcore::protection::ProtOp::FormatRows)
+                        {
+                            return Err("工作表受保护，不能更改隐藏行".into());
+                        }
                         if s.hyperlinks.iter().any(|p| p.before.iter().chain(&p.after).any(|link| {
                             crate::column_clip::rect_has_any_locked(&self.wb,self.wb.sheet(s.sheet),link.rect((p.row,p.col)))
                         })) {
@@ -3479,13 +3517,13 @@ impl SheetApp {
             return Err(if forward {
                 BAND_DELETE_CHANGED.into()
             } else {
-                "删除后引用过被删单元格的公式已更改，无法撤销，已保留历史记录".into()
+                "删除后关联公式或工作表对象已更改，无法撤销，已保留历史记录".into()
             });
         }
         self.check_band_delete_protection(patch, forward)
     }
 
-    /// 受保护的工作表上，位移经过的锁定单元格和会被改写的锁定公式都不允许改动。
+    /// 受保护的工作表上，位移经过的锁定单元格和会被改写的锁定公式（含跨表受保护工作表）都不允许改动。
     fn check_band_delete_protection(
         &self,
         patch: &DeleteBandRowsPatch,
@@ -3493,7 +3531,8 @@ impl SheetApp {
     ) -> Result<(), String> {
         let si = patch.target_sheet();
         let sh = self.wb.sheets.get(si).ok_or("目标工作表已更改，请重新操作")?;
-        for band in patch.bands.iter().filter(|_| sh.protection.is_some()) {
+        let target_name = &sh.name;
+        for band in &patch.bands {
             let bottom = band.rows.last().map_or(0, |r| r.1);
             let rect = (band.first_row(), band.cols.0, bottom, band.cols.1);
             let op = sheetcore::structural::CellShift::new(
@@ -3501,12 +3540,42 @@ impl SheetApp {
                 sheetcore::cells::Shift::Vertical,
                 !forward,
             );
-            let extent = moved_extent(sh, rect, false, if forward { 0 } else { op.count() });
-            let formulas = op.affected_formula_positions(sh, &sh.name);
-            if Self::rect_has_protected_locked_cell(&self.wb, sh, extent)
-                || formulas.iter().any(|&(r, c)| self.cell_locked_on(si, r, c))
+            if sh.protection.is_some() {
+                let extent = moved_extent(sh, rect, false, if forward { 0 } else { op.count() });
+                let formulas = op.affected_formula_positions(sh, target_name);
+                if Self::rect_has_protected_locked_cell(&self.wb, sh, extent)
+                    || formulas.iter().any(|&(r, c)| self.cell_locked_on(si, r, c))
+                {
+                    return Err("工作表受保护：目标区域含锁定单元格，不能删除单元格".into());
+                }
+            }
+            for (other_si, other_sh) in self.wb.sheets.iter().enumerate() {
+                if other_si == si || other_sh.protection.is_none() {
+                    continue;
+                }
+                let foreign_formulas = op.affected_formula_positions(other_sh, target_name);
+                if foreign_formulas
+                    .iter()
+                    .any(|&(r, c)| self.cell_locked_on(other_si, r, c))
+                {
+                    return Err(format!(
+                        "工作表「{}」受保护：关联公式单元格已锁定，不能{}单元格",
+                        other_sh.name,
+                        if forward { "删除" } else { "还原" }
+                    ));
+                }
+            }
+        }
+        for (gsi, r, c) in patch.formula_guard_coords(forward) {
+            if let Some(gsh) = self.wb.sheets.get(gsi)
+                && gsh.protection.is_some()
+                && self.cell_locked_on(gsi, r, c)
             {
-                return Err("工作表受保护：目标区域含锁定单元格，不能删除单元格".into());
+                return Err(format!(
+                    "工作表「{}」受保护：关联公式单元格已锁定，不能{}单元格",
+                    gsh.name,
+                    if forward { "删除" } else { "还原" }
+                ));
             }
         }
         Ok(())
@@ -3609,8 +3678,13 @@ impl SheetApp {
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
                 let record_move = patch.needs_record_move_sync();
+                let has_hidden_rows_user = p.sheets.iter().any(|s| !s.hidden_rows_user.is_empty());
                 let carries_formula_values = p.carries_formula_values();
-                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || p.uses_cf() || record_move)
+                let previously_shared = (p.uses_table_or_image()
+                    || p.uses_validations()
+                    || p.uses_cf()
+                    || record_move
+                    || has_hidden_rows_user)
                     && crate::collab_session::doc_room_has_every_edit(
                         self.doc_uid, self.doc_gen, &self.wb, &self.doc.collab,
                     );
@@ -3726,6 +3800,13 @@ impl SheetApp {
                         if s.rules.is_some() {
                             let sh = self.wb.sheet(s.sheet);
                             self.doc.collab.synced_cf.insert((self.doc_uid, sh.identity), sh.cf.clone());
+                        }
+                        if !s.hidden_rows_user.is_empty() {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.doc.collab.synced_layout_revs.insert(
+                                (self.doc_uid, sh.identity),
+                                crate::collab_session::sheet_layout_revs(sh),
+                            );
                         }
                     }
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
@@ -6057,6 +6138,108 @@ mod track_d_tests {
             named.wb.sheets[0].value(0, 1),
             Value::Number(130.0),
             "formula referencing shifted defined name must not silently miss recalculation"
+        );
+    }
+
+    #[test]
+    fn h7_shift_cells_and_band_delete_reject_locked_formulas_on_protected_foreign_sheet() {
+        let _env = crate::test_env::TestEnv::new("h7-foreign-protected-formulas");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets[0].name = "Sheet1".into();
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        for r in 0..6u32 {
+            app.wb.sheets[0].set(r, 0, num_cell((r + 1) as f64));
+        }
+        // Locked formula on protected Sheet2 referencing Sheet1!A4 (row 3, col 0).
+        app.wb.sheets[1].set(0, 0, formula_cell("=Sheet1!A4*2"));
+        app.wb.sheets[1].protection = Some(sheetcore::protection::SheetProtection::default());
+
+        // 1) Offline shift_cells (delete A2 shift up) MUST refuse with zero mutation on BOTH sheets.
+        app.sheet_idx = 0;
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.shift_cells(false, false);
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Number(2.0), "Sheet1 must remain untouched");
+        assert_eq!(app.wb.sheets[0].value(3, 0), Value::Number(4.0), "Sheet1!A4 must remain untouched");
+        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A4*2"), "Sheet2 locked formula must not be rewritten");
+        assert_eq!(app.undo.depth(), (0, 0), "rejected shift_cells must not record undo");
+
+        // 2) Offline execute_band_delete MUST refuse with zero mutation on BOTH sheets.
+        let bands = vec![BandRowIntervals {
+            cols: (0, 0),
+            rows: vec![(0, 0), (2, 2)],
+        }];
+        app.execute_band_delete(0, bands.clone());
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(1.0), "Sheet1!A1 must remain untouched");
+        assert_eq!(app.wb.sheets[0].value(3, 0), Value::Number(4.0), "Sheet1!A4 must remain untouched");
+        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A4*2"), "Sheet2 locked formula must remain untouched");
+        assert_eq!(app.undo.depth(), (0, 0));
+
+        // 3) Collab check_band_delete_protection rejects both forward and undo (via formula_guard_coords).
+        let patch = DeleteBandRowsPatch::prepare(&app.wb, 0, bands, "删除单元格")
+            .expect("prepare band delete patch");
+        assert!(
+            app.check_band_delete_protection(&patch, true).is_err(),
+            "forward band delete protection check must reject locked formula on foreign Sheet2"
+        );
+
+        // Apply patch while Sheet2 is unprotected, then protect Sheet2 and verify Undo protection check rejects!
+        app.wb.sheets[1].protection = None;
+        assert!(patch.apply(&mut app.wb, true), "apply band delete forward");
+        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A2*2"));
+        app.wb.sheets[1].protection = Some(sheetcore::protection::SheetProtection::default());
+        assert!(
+            app.check_band_delete_protection(&patch, false).is_err(),
+            "undo band delete protection check must reject locked formula on foreign Sheet2"
+        );
+    }
+
+    #[test]
+    fn h11_room_tx_conditional_paste_rejects_hidden_rows_user_without_format_rows() {
+        let _env = crate::test_env::TestEnv::new("h11-room-tx-hidden-rows-user");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        for r in 0..3u32 {
+            app.wb.sheets[0].set(r, 0, num_cell((r + 1) as f64));
+            app.wb.sheets[0].set_style(r, 0, unlocked);
+        }
+        app.wb.sheets[0].hidden_rows_user.insert(1);
+        let mut after_wb = app.wb.clone();
+        after_wb.sheets[0].set(1, 0, num_cell(3.0));
+        after_wb.sheets[0].set(2, 0, num_cell(2.0));
+        after_wb.sheets[0].hidden_rows_user.remove(&1);
+        after_wb.sheets[0].hidden_rows_user.insert(2);
+
+        let cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_wb,
+            0,
+            (0, 0, 2, 0),
+            true,
+        )
+        .expect("build reorder ConditionalPastePatch with hidden_rows_user");
+        assert!(
+            cp.sheets.iter().any(|s| !s.hidden_rows_user.is_empty()),
+            "patch must record hidden_rows_user"
+        );
+        let room_patch = RoomTxPatch::ConditionalPaste(cp);
+
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.perms.format_rows = false;
+        app.wb.sheets[0].protection = Some(prot);
+        let err = app
+            .check_room_tx_inner(1, CellShiftPhase::Forward, &room_patch, false)
+            .expect_err("must reject hidden_rows_user change when FormatRows is denied");
+        assert!(err.contains("隐藏行"), "unexpected err: {err}");
+
+        app.wb.sheets[0].protection.as_mut().unwrap().perms.format_rows = true;
+        assert!(
+            app.check_room_tx_inner(1, CellShiftPhase::Forward, &room_patch, false)
+                .is_ok(),
+            "must allow hidden_rows_user change when FormatRows is granted"
         );
     }
 }

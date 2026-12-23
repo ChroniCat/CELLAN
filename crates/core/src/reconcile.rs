@@ -439,16 +439,24 @@ fn settle_marks(
         .collect();
     if !marked.is_empty() {
         let mut stale = Vec::new();
+        let has_merges = !sh.merges.is_empty();
         for col in layout.cols.0..=layout.cols.1 {
             for &(row, _) in rows {
-                let base = sh.style_of(row, col);
+                let (ar, ac) = if has_merges {
+                    anchor(sh, row, col)
+                } else {
+                    (row, col)
+                };
+                let base = sh.style_of(ar, ac);
                 if marked.contains(&base)
-                    && marks.binary_search_by_key(&(col, row), |m| (m.col, m.row)).is_err()
+                    && marks.binary_search_by_key(&(ac, ar), |m| (m.col, m.row)).is_err()
                 {
-                    stale.push(Mark { row, col, base, issue: None });
+                    stale.push(Mark { row: ar, col: ac, base, issue: None });
                 }
             }
         }
+        stale.sort_unstable_by_key(|m| (m.col, m.row));
+        stale.dedup_by_key(|m| (m.col, m.row));
         marks.retain(|m| book.styles.get(m.base).fill != m.issue.map(Issue::fill));
         marks.extend(stale);
         marks.sort_unstable_by_key(|m| (m.col, m.row));
@@ -927,5 +935,47 @@ mod tests {
         assert!(plan.reports.is_empty());
         assert!(plan.reports_error.unwrap().contains("协作房间"));
         assert_eq!(plan.marks[0].len(), rows as usize, "仍然可以标色");
+    }
+
+    #[test]
+    fn reconcile_settle_marks_clears_stale_mark_on_merge_anchor_once() {
+        // Vertical merge C2:C3 (rows 1..=2, col 2) previously marked as Differ on anchor (1, 2).
+        let mut wb = book(
+            &[&["部门", "姓名", "金额"], &["市场", "甲", "10"], &["", "乙", ""], &["研发", "丙", "30"]],
+            &[&["部门", "姓名", "金额"], &["市场", "甲", "99"], &["市场", "乙", "99"], &["研发", "丙", "30"]],
+        );
+        wb.sheets[0].merges.push((1, 0, 2, 0));
+        wb.sheets[0].merges.push((1, 2, 2, 2));
+        let req = request(&wb, &[(0, 0), (1, 1)], &[(2, 2)]);
+
+        // First reconcile: C2:C3 differs -> marks anchor (1, 2) once.
+        let plan1 = run(&wb, &req);
+        assert_eq!(marks(&plan1, 0), [(1, 2, Some(Issue::Differ))]);
+        let marked_sid = mark_style(&mut wb.styles, 0, Some(Issue::Differ)).unwrap();
+        wb.sheets[0].set_style(1, 2, marked_sid);
+
+        // Re-reconcile while still differing: anchor already has Differ fill -> no-op (must NOT emit stale clear for slave (2, 2)).
+        let plan_same = run(&wb, &req);
+        assert!(marks(&plan_same, 0).is_empty(), "anchor already marked and slave must not clear it: {:?}", plan_same.marks[0]);
+
+        // Fix right sheet so both rows match left sheet's merged value 10.
+        wb.sheets[1].set(1, 2, cell("10"));
+        wb.sheets[1].set(2, 2, cell("10"));
+        let plan2 = run(&wb, &req);
+        assert_eq!(
+            marks(&plan2, 0),
+            [(1, 2, None)],
+            "resolved merge must emit exactly one stale clear on anchor (1, 2), deduplicated across rows 1..=2"
+        );
+
+        // Even when only the slave row (row 2) is visible because row 1 is filter-hidden,
+        // settle_marks must still resolve the anchor (1, 2) and clear its stale mark.
+        wb.sheets[0].hidden_rows.insert(1);
+        let plan3 = run(&wb, &req);
+        assert_eq!(
+            marks(&plan3, 0),
+            [(1, 2, None)],
+            "slave row alone must still resolve anchor (1, 2) to clear stale mark"
+        );
     }
 }

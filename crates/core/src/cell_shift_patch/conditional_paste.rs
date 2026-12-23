@@ -23,6 +23,8 @@ pub struct PasteSheet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperlinks: Vec<ShiftPoint<Option<Hyperlink>>>,
     pub widths: Vec<(u32, f32, f32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_rows_user: Vec<(u32, bool, bool)>,
 }
 
 /// The table and its attached filter move together with the edited cells. Tracking
@@ -592,6 +594,7 @@ impl PasteSheet {
                 })
                 .sum::<usize>()
             + self.widths.capacity() * size_of::<(u32, f32, f32)>()
+            + self.hidden_rows_user.capacity() * size_of::<(u32, bool, bool)>()
     }
 
     pub fn changed_format_ranges(&self) -> Vec<Rect> {
@@ -910,6 +913,7 @@ impl ConditionalPastePatch {
                     rich,
                     hyperlinks,
                     widths,
+                    hidden_rows_user: Vec::new(),
                 });
             }
         }
@@ -1015,6 +1019,7 @@ impl ConditionalPastePatch {
             || s.notes.iter().any(|p| (p.row, p.col) == (r, c))
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
             || s.widths.iter().any(|(col, ..)| *col == c)
+            || s.hidden_rows_user.iter().any(|&(row, ..)| row == r)
             || s.changed_format_ranges().iter().any(covers)
             || s.changed_validation_ranges().iter().any(covers)
     }
@@ -1132,6 +1137,11 @@ impl ConditionalPastePatch {
                         c < crate::sync::MAX_COLS
                             && [a, b].iter().all(|x| x.is_finite() && *x >= 0.)
                     })
+                    && s.hidden_rows_user.len() <= MAX_ENTRIES
+                    && s.hidden_rows_user.windows(2).all(|w| w[0].0 < w[1].0)
+                    && s.hidden_rows_user
+                        .iter()
+                        .all(|&(r, a, b)| r < crate::sync::MAX_ROWS && a != b)
             })
     }
     // A computed DISPIMG id depends on other cells, including cells updated in this
@@ -1217,6 +1227,9 @@ impl ConditionalPastePatch {
                     && s.widths
                         .iter()
                         .all(|(c, a, b)| sh.cols.size(*c) == *pick(a, b, !forward))
+                    && s.hidden_rows_user.iter().all(|&(r, a, b)| {
+                        sh.hidden_rows_user.contains(&r) == *pick(&a, &b, !forward)
+                    })
             })
     }
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
@@ -1334,6 +1347,17 @@ impl ConditionalPastePatch {
                     .set_many(s.widths.iter().map(|(c, a, b)| (*c, *pick(a, b, forward))));
                 sh.layout_dirty = true;
             }
+            if !s.hidden_rows_user.is_empty() {
+                for &(r, a, b) in &s.hidden_rows_user {
+                    if *pick(&a, &b, forward) {
+                        sh.hidden_rows_user.insert(r);
+                    } else {
+                        sh.hidden_rows_user.remove(&r);
+                    }
+                }
+                sh.layout_dirty = true;
+                sh.bump_display_style_revision();
+            }
         }
         self.references.apply(wb, forward);
         wb.dirty = true;
@@ -1352,6 +1376,7 @@ impl ConditionalPastePatch {
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
                     && s.widths.is_empty()
+                    && s.hidden_rows_user.is_empty()
             })
     }
     pub fn label(&self) -> &'static str {
@@ -1375,6 +1400,7 @@ impl ConditionalPastePatch {
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
                     && s.widths.is_empty()
+                    && s.hidden_rows_user.is_empty()
             })
         {
             "数据验证"
@@ -1388,6 +1414,7 @@ impl ConditionalPastePatch {
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
                     && s.widths.is_empty()
+                    && s.hidden_rows_user.is_empty()
             })
         {
             "条件格式"
@@ -1961,6 +1988,7 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         rich: Vec::new(),
         hyperlinks: Vec::new(),
         widths: Vec::new(),
+        hidden_rows_user: Vec::new(),
     };
 
     // Duplicates: [R, R] -> [R] must report R's range instead of empty.

@@ -177,6 +177,76 @@ impl SheetApp {
         (notes, threads)
     }
 
+    /// Plan redirected merge anchors for `apply_pasted_notes` BEFORE preflight.
+    /// Rejects (`Err(())`) if any redirected merge anchor lies on a filter-hidden row (`hidden_rows`);
+    /// otherwise returns `(extra_anchors, hits_existing_thread)` for anchors outside the raw target cell.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_pasted_note_anchors(
+        &self,
+        target_sheet: usize,
+        origin: (u32, u32),
+        target_rows: Option<NoteRows<'_>>,
+        h: u32,
+        w: u32,
+        base_h: u32,
+        base_w: u32,
+        src_notes: &[(u32, u32, sheetcore::notes::Note)],
+        src_threads: &[(u32, u32, sheetcore::notes::ThreadedComment)],
+        target_merges_will_be_replaced: bool,
+    ) -> Result<(Vec<(u32, u32)>, bool), ()> {
+        if (src_notes.is_empty() && src_threads.is_empty()) || h == 0 || w == 0 || base_h == 0 || base_w == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let sh = self.wb.sheet(target_sheet);
+        if sh.merges.is_empty() || target_merges_will_be_replaced {
+            return Ok((Vec::new(), false));
+        }
+        let (r0, c0) = origin;
+        let tile_r = (h / base_h).max(1);
+        let tile_c = (w / base_w).max(1);
+        let mut extra_anchors = Vec::new();
+        let mut hits_existing_thread = false;
+        let mut visit = |ri: u32, ci: u32, is_thread: bool| -> Result<(), ()> {
+            for tr in 0..tile_r {
+                for tc in 0..tile_c {
+                    let out_r_idx = tr * base_h + ri;
+                    let out_c_idx = tc * base_w + ci;
+                    if out_r_idx >= h || out_c_idx >= w {
+                        continue;
+                    }
+                    let raw_r = target_rows
+                        .map(|rows| rows.at(out_r_idx))
+                        .unwrap_or(r0 + out_r_idx);
+                    let raw_c = c0 + out_c_idx;
+                    let Some((ar, ac, _, _)) = sh.merge_at(raw_r, raw_c) else {
+                        continue;
+                    };
+                    if sh.hidden_rows.contains(&ar) {
+                        return Err(());
+                    }
+                    if (ar, ac) != (raw_r, raw_c) {
+                        extra_anchors.push((ar, ac));
+                        if is_thread || sh.threads.contains_key(&sheetcore::model::CellRef::new(ar, ac)) {
+                            hits_existing_thread = true;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        for (ri, ci, _) in src_notes {
+            visit(*ri, *ci, false)?;
+        }
+        for (ri, ci, _) in src_threads {
+            visit(*ri, *ci, true)?;
+        }
+        extra_anchors.sort_unstable();
+        extra_anchors.dedup();
+        Ok((extra_anchors, hits_existing_thread))
+    }
+
+    /// 3) 计算写入目标位置（支持平铺粘贴与合并锚点归位），并补全 before 快照
+    /// 供 `apply_pasted_notes` 内部使用：同时防卫式跳过位于 `hidden_rows` 上的合并锚点。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_pasted_notes(
         &mut self,
@@ -297,6 +367,9 @@ impl SheetApp {
                             .merge_at(raw_r, raw_c)
                             .map(|(mr1, mc1, _, _)| (mr1, mc1))
                             .unwrap_or((raw_r, raw_c));
+                        if sh.hidden_rows.contains(&ar) {
+                            continue;
+                        }
                         before_notes.entry((target_sheet, ar, ac)).or_insert_with(|| {
                             sh.notes.get(&sheetcore::model::CellRef::new(ar, ac)).cloned()
                         });
@@ -319,6 +392,9 @@ impl SheetApp {
                             .merge_at(raw_r, raw_c)
                             .map(|(mr1, mc1, _, _)| (mr1, mc1))
                             .unwrap_or((raw_r, raw_c));
+                        if sh.hidden_rows.contains(&ar) {
+                            continue;
+                        }
                         before_threads.entry((target_sheet, ar, ac)).or_insert_with(|| {
                             sh.threads.get(&sheetcore::model::CellRef::new(ar, ac)).cloned()
                         });

@@ -2477,6 +2477,24 @@ fn multi_sort_order_with_context(
         }
     });
     let (mut r1, mut c1, mut r2, mut c2) = region;
+    if horizontal {
+        if header {
+            c1 = c1.saturating_add(1);
+        }
+        if c2 <= c1 || r2 < r1 || keys.is_empty() {
+            return Ok(None);
+        }
+        crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
+    } else {
+        if header {
+            let skip = crate::sort_filter::sort_header_rows(sheet, (r1, c1, r2, c2)).max(1);
+            r1 = r1.saturating_add(skip);
+        }
+        if r2 <= r1 || c2 < c1 || keys.is_empty() {
+            return Ok(None);
+        }
+        crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
+    }
     if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 200_000 {
         let mut bound = record_move_bounds(sheet, (r1, c1, r2, c2));
         if uses_cf {
@@ -2509,13 +2527,9 @@ fn multi_sort_order_with_context(
         c2 = c2.min(tc2);
     }
     if horizontal {
-        if header {
-            c1 = c1.saturating_add(1);
-        }
         if c2 <= c1 || r2 < r1 || keys.is_empty() {
             return Ok(None);
         }
-        crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
         let active: Vec<&SortKey> = keys.iter().filter(|k| (r1..=r2).contains(&k.col)).collect();
         if active.is_empty() {
             return Ok(None);
@@ -2532,14 +2546,9 @@ fn multi_sort_order_with_context(
         return Ok(Some(((r1, c1, r2, c2), true, order)));
     }
     // 垂直排序（含颜色/图标排序键）
-    if header {
-        let skip = crate::sort_filter::sort_header_rows(sheet, (r1, c1, r2, c2)).max(1);
-        r1 = r1.saturating_add(skip);
-    }
     if r2 <= r1 || c2 < c1 || keys.is_empty() {
         return Ok(None);
     }
-    crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
     let active: Vec<&SortKey> = keys.iter().filter(|k| (c1..=c2).contains(&k.col)).collect();
     if active.is_empty() {
         return Ok(None);
@@ -3073,17 +3082,24 @@ fn multi_sort_order(sheet: &Sheet, region: (u32,u32,u32,u32), keys: &[SortKey], 
     if r2 <= r1 || c2 < c1 || keys.is_empty() {
         return Ok(None);
     }
+    // Validate merges/arrays/spills across the full post-header selection BEFORE trimming >200k tails.
+    crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
     if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-        let Some((_, _, ur2, uc2)) = sheet.used_bounds() else {
+        let Some((_, _, tr2, tc2)) = record_move_bounds(sheet, (r1, c1, r2, c2)) else {
             return Ok(None);
         };
-        r2 = r2.min(ur2);
-        c2 = c2.min(uc2.max(keys.iter().map(|k| k.col).max().unwrap_or(c1)));
+        let max_key_col = keys
+            .iter()
+            .filter(|k| (c1..=c2).contains(&k.col))
+            .map(|k| k.col)
+            .max()
+            .unwrap_or(c1);
+        r2 = r2.min(tr2);
+        c2 = c2.min(tc2.max(max_key_col));
         if r2 <= r1 || c2 < c1 {
             return Ok(None);
         }
     }
-    crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
     let mut order: Vec<u32> = (r1..=r2).collect();
     let active: Vec<&SortKey> = keys.iter().filter(|k| (c1..=c2).contains(&k.col)).collect();
     if active.is_empty() {
@@ -4295,6 +4311,32 @@ pub struct SplitLimitExceeded {
     pub rows_split: usize,
 }
 
+/// 分列规划前置校验失败原因（在修改工作表前原子拒绝）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SplitPlanError {
+    LimitExceeded(SplitLimitExceeded),
+    OutOfBounds(String),
+    MergeConflict(String),
+    ArrayConflict(String),
+}
+
+impl SplitPlanError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::LimitExceeded(_) => "分列展开后超过 20 万格，请分批处理".to_string(),
+            Self::OutOfBounds(m) | Self::MergeConflict(m) | Self::ArrayConflict(m) => m.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for SplitPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for SplitPlanError {}
+
 /// 预拆分计划：一次扫描拆分整列、流式校验输出规模并统计覆盖格数，
 /// 供调用方确认与预检后直接应用，消除 `dry_run=true` + `dry_run=false` 重复拆两遍的开销。
 #[derive(Clone, Debug)]
@@ -4321,33 +4363,52 @@ pub struct SplitPastePlan {
 }
 
 #[inline]
-fn split_expanded_rect(
+fn split_expanded_rect_checked(
     region: (u32, u32, u32, u32),
     row_span: (u32, u32),
     width: usize,
     destination: Option<(u32, u32)>,
     right_shift_last_col: Option<u32>,
-) -> (u32, u32, u32, u32) {
+) -> Result<(u32, u32, u32, u32), String> {
     let (r1, c1, _r2, c2) = region;
     let (min_row, max_row) = row_span;
     let (dst_r0, dst_c0) = destination.unwrap_or((r1, c1));
     let in_place = destination.is_none() || destination == Some((r1, c1));
     let shift = width.saturating_sub(1) as u32;
-    let dst_r1 = dst_r0.saturating_add(min_row.saturating_sub(r1)).min(1_048_575);
-    let dst_r2 = dst_r0.saturating_add(max_row.saturating_sub(r1)).min(1_048_575);
-    let expanded_c2 = dst_c0.saturating_add(shift);
+    let dst_r1 = dst_r0
+        .checked_add(min_row.saturating_sub(r1))
+        .filter(|&r| r < crate::sync::MAX_ROWS)
+        .ok_or_else(|| "分列结果超出工作表最大行数，无法执行".to_string())?;
+    let dst_r2 = dst_r0
+        .checked_add(max_row.saturating_sub(r1))
+        .filter(|&r| r < crate::sync::MAX_ROWS)
+        .ok_or_else(|| "分列结果超出工作表最大行数，无法执行".to_string())?;
+    if dst_c0 >= crate::sync::MAX_COLS {
+        return Err("分列目标列超出工作表最大列数，无法执行".to_string());
+    }
+    let expanded_c2 = if width == 0 {
+        dst_c0
+    } else {
+        dst_c0
+            .checked_add(shift)
+            .filter(|&c| c < crate::sync::MAX_COLS)
+            .ok_or_else(|| "分列结果超出工作表最大列数，无法执行".to_string())?
+    };
     let mut dst_c2 = if in_place {
-        expanded_c2.max(c2)
+        expanded_c2.max(c2.min(crate::sync::MAX_COLS - 1))
     } else {
         expanded_c2
     };
     if in_place && shift > 0 {
         if let Some(last) = right_shift_last_col.filter(|&l| l > c1) {
-            dst_c2 = dst_c2.max(last.saturating_add(shift));
+            let shifted_last = last
+                .checked_add(shift)
+                .filter(|&c| c < crate::sync::MAX_COLS)
+                .ok_or_else(|| "分列右移后右侧单元格超出工作表最大列数，无法执行".to_string())?;
+            dst_c2 = dst_c2.max(shifted_last);
         }
     }
-    dst_c2 = dst_c2.min(16_383);
-    (dst_r1, dst_c0, dst_r2.max(dst_r1), dst_c2.max(dst_c0))
+    Ok((dst_r1, dst_c0, dst_r2.max(dst_r1), dst_c2.max(dst_c0)))
 }
 
 /// 稀疏扫描行区间 `min_row..=max_row` 内位于源列 `c1` 右侧（`col > c1`）的最右已占列号
@@ -4598,13 +4659,14 @@ impl SplitPlan {
     /// （原地拆分时覆盖所有被整体右移的列 `c1..=last + shift`）。
     pub fn expanded_rect(&self) -> Option<(u32, u32, u32, u32)> {
         let span = self.non_empty_row_span?;
-        Some(split_expanded_rect(
+        split_expanded_rect_checked(
             self.region,
             span,
             self.preview.width,
             self.opts.destination,
             self.right_shift_last_col,
-        ))
+        )
+        .ok()
     }
 
     /// 直接把已规划好的拆分结果写回工作表，不再重复拆分源列文本。
@@ -5052,16 +5114,17 @@ impl SplitPlan {
 }
 
 /// 规划分列（只读扫描一次）：
+/// - 在任何修改前校验边界、合并单元格与 CSE 数组冲突；
 /// - 若提供 `max_output_cells`：先以 O(pages) 探测源列实际非空可见行跨度做前置快检，
 ///   并在逐行拆分循环中流式维护 `min_row..=max_row` 与 `max_cols`，一旦展开后单元格数超过上限
-///   立即提前中止返回 `Err(SplitLimitExceeded)`，绝不拆完百万行后再拒绝。
+///   立即提前中止返回 `Err(SplitPlanError::LimitExceeded(..))`，绝不拆完百万行后再拒绝。
 /// - 未超限时同时统计覆盖格数并返回可直接 `apply` 的 [`SplitPlan`]。
 pub fn plan_text_to_columns(
     sheet: &Sheet,
     region: (u32, u32, u32, u32),
     opts: &SplitOpts,
     max_output_cells: Option<u64>,
-) -> Result<SplitPlan, SplitLimitExceeded> {
+) -> Result<SplitPlan, SplitPlanError> {
     let (r1, c1, r2, c2) = region;
     let Some((first_non_empty, last_non_empty)) = split_column_non_empty_bounds(sheet, r1, c1, r2)
     else {
@@ -5080,21 +5143,22 @@ pub fn plan_text_to_columns(
     } else {
         None
     };
+    let min_rect = split_expanded_rect_checked(
+        region,
+        (first_non_empty, last_non_empty),
+        1,
+        opts.destination,
+        right_shift_last_col,
+    )
+    .map_err(SplitPlanError::OutOfBounds)?;
     if let Some(limit) = max_output_cells {
-        let min_rect = split_expanded_rect(
-            region,
-            (first_non_empty, last_non_empty),
-            1,
-            opts.destination,
-            right_shift_last_col,
-        );
         let min_cells = split_rect_cells(min_rect);
         if min_cells > limit {
-            return Err(SplitLimitExceeded {
+            return Err(SplitPlanError::LimitExceeded(SplitLimitExceeded {
                 estimated_cells: min_cells,
                 limit,
                 rows_split: 0,
-            });
+            }));
         }
     }
 
@@ -5130,36 +5194,170 @@ pub fn plan_text_to_columns(
         report.width = report.width.max(kept);
         rows.push((k.row, fields));
 
+        let cur_rect = split_expanded_rect_checked(
+            region,
+            (cur_min, max_row),
+            report.width,
+            opts.destination,
+            right_shift_last_col,
+        )
+        .map_err(SplitPlanError::OutOfBounds)?;
+        let known_end_rect = split_expanded_rect_checked(
+            region,
+            (cur_min, last_non_empty),
+            report.width,
+            opts.destination,
+            right_shift_last_col,
+        )
+        .map_err(SplitPlanError::OutOfBounds)?;
         if let Some(limit) = max_output_cells {
-            let cur_cells = split_rect_cells(split_expanded_rect(
-                region,
-                (cur_min, max_row),
-                report.width,
-                opts.destination,
-                right_shift_last_col,
-            ));
-            let known_end_cells = split_rect_cells(split_expanded_rect(
-                region,
-                (cur_min, last_non_empty),
-                report.width,
-                opts.destination,
-                right_shift_last_col,
-            ));
-            let est = cur_cells.max(known_end_cells);
+            let est = split_rect_cells(cur_rect).max(split_rect_cells(known_end_rect));
             if est > limit {
-                return Err(SplitLimitExceeded {
+                return Err(SplitPlanError::LimitExceeded(SplitLimitExceeded {
                     estimated_cells: est,
                     limit,
                     rows_split: rows.len(),
-                });
+                }));
             }
         }
     }
 
     let non_empty_row_span = min_row.map(|lo| (lo, max_row));
+    let right_shift_last_col = if in_place {
+        if let Some((lo, hi)) = non_empty_row_span
+            && (lo, hi) != (first_non_empty, last_non_empty)
+        {
+            right_shift_last_col_in_rows(sheet, lo, hi, c1)
+        } else {
+            right_shift_last_col
+        }
+    } else {
+        None
+    };
+
     let (dst_r0, dst_c0) = opts.destination.unwrap_or((r1, c1));
-    let skip_n = if in_place { 1 } else { 0 };
     let has_hidden_dst = !sheet.hidden_rows.is_empty();
+    if let Some((lo, hi)) = non_empty_row_span {
+        let (dst_r1, dst_c1, dst_r2, dst_c2) = split_expanded_rect_checked(
+            region,
+            (lo, hi),
+            report.width,
+            opts.destination,
+            right_shift_last_col,
+        )
+        .map_err(SplitPlanError::OutOfBounds)?;
+
+        let row_count_kept = |fields: &[String]| -> usize {
+            match &opts.col_modes {
+                Some(modes) => fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        modes.get(*i).copied().unwrap_or(ColMode::General) != ColMode::Skip
+                    })
+                    .count(),
+                None => fields.len(),
+            }
+        };
+
+        // 1) Merge conflict checks (source rows, output cells, and in-place shifted column span).
+        if !sheet.merges.is_empty() {
+            if in_place {
+                let vis_bands: Vec<(u32, u32)> = if has_hidden_src {
+                    sheet.hidden_rows.complement_in(lo, hi)
+                } else {
+                    vec![(lo, hi)]
+                };
+                for &(br1, br2) in &vis_bands {
+                    if !sheet.merges.overlapping_rect(br1, c1, br2, dst_c2).is_empty() {
+                        return Err(SplitPlanError::MergeConflict(
+                            "分列源区域或右移区域包含合并单元格，请先取消合并后再分列".into(),
+                        ));
+                    }
+                }
+            } else {
+                let src_hits = sheet.merges.overlapping_rect(lo, c1, hi, c1);
+                if !src_hits.is_empty()
+                    && rows.iter().any(|&(r, _)| {
+                        src_hits.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                            r >= mr1 && r <= mr2 && c1 >= mc1 && c1 <= mc2
+                        })
+                    })
+                {
+                    return Err(SplitPlanError::MergeConflict(
+                        "分列源区域包含合并单元格，请先取消合并后再分列".into(),
+                    ));
+                }
+                let dst_hits = sheet.merges.overlapping_rect(dst_r1, dst_c1, dst_r2, dst_c2);
+                if !dst_hits.is_empty() {
+                    for (r, fields) in &rows {
+                        let dr = dst_r0 + (*r - r1);
+                        if has_hidden_dst && sheet.hidden_rows.contains(&dr) {
+                            continue;
+                        }
+                        let kept = row_count_kept(fields);
+                        if kept == 0 {
+                            continue;
+                        }
+                        let oc2 = dst_c0 + (kept as u32 - 1);
+                        if dst_hits.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                            dr >= mr1 && dr <= mr2 && dst_c0 <= mc2 && oc2 >= mc1
+                        }) {
+                            return Err(SplitPlanError::MergeConflict(
+                                "分列目标区域包含合并单元格，请先取消合并或更换目标位置".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) CSE array conflict checks (in-place shifted span or destination output cells).
+        if !sheet.arrays.is_empty() {
+            if in_place {
+                let vis_bands: Vec<(u32, u32)> = if has_hidden_src {
+                    sheet.hidden_rows.complement_in(lo, hi)
+                } else {
+                    vec![(lo, hi)]
+                };
+                for &(br1, br2) in &vis_bands {
+                    if sheet.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                        ar1 <= br2 && ar2 >= br1 && ac1 <= dst_c2 && ac2 >= c1
+                    }) {
+                        return Err(SplitPlanError::ArrayConflict(
+                            "分列源区域或右移区域包含数组公式，无法执行分列".into(),
+                        ));
+                    }
+                }
+            } else {
+                let any_overlap = sheet.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                    ar1 <= dst_r2 && ar2 >= dst_r1 && ac1 <= dst_c2 && ac2 >= dst_c1
+                });
+                if any_overlap {
+                    for (r, fields) in &rows {
+                        let dr = dst_r0 + (*r - r1);
+                        if has_hidden_dst && sheet.hidden_rows.contains(&dr) {
+                            continue;
+                        }
+                        let kept = row_count_kept(fields);
+                        if kept == 0 {
+                            continue;
+                        }
+                        let oc2 = dst_c0 + (kept as u32 - 1);
+                        if sheet.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                            dr >= ar1 && dr <= ar2 && dst_c0 <= ac2 && oc2 >= ac1
+                        }) {
+                            return Err(SplitPlanError::ArrayConflict(
+                                "分列目标区域包含数组公式，无法执行分列".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let skip_n = if in_place { 1 } else { 0 };
     for (r, fields) in &rows {
         let dr = dst_r0.saturating_add(*r - r1);
         if dr >= 1_048_576 || (has_hidden_dst && sheet.hidden_rows.contains(&dr)) {
@@ -5212,8 +5410,9 @@ pub fn text_to_columns_ex(
     opts: &SplitOpts,
     dry_run: bool,
 ) -> SplitReport {
-    let plan = plan_text_to_columns(sheet, region, opts, None)
-        .expect("unbounded text_to_columns_ex cannot exceed limit");
+    let Ok(plan) = plan_text_to_columns(sheet, region, opts, None) else {
+        return SplitReport::default();
+    };
     if dry_run {
         plan.preview
     } else {
@@ -5905,13 +6104,15 @@ mod wave5_data_tools_tests {
         for r in 0..200_005u32 {
             full_col.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
         }
-        let err = plan_text_to_columns(
+        let SplitPlanError::LimitExceeded(err) = plan_text_to_columns(
             &full_col,
             (0, 0, 200_004, 0),
             &opts,
             Some(MAX_SPLIT_OUTPUT_CELLS),
         )
-        .unwrap_err();
+        .unwrap_err() else {
+            panic!("expected LimitExceeded");
+        };
         assert_eq!(err.rows_split, 0, "must fail in O(pages) pre-check before splitting any row");
         assert_eq!(err.limit, MAX_SPLIT_OUTPUT_CELLS);
         assert_eq!(err.estimated_cells, 200_005);
@@ -5922,13 +6123,15 @@ mod wave5_data_tools_tests {
         for r in 0..80_000u32 {
             wide_first.set(r, 0, Cell { value: three_col.clone(), formula: None });
         }
-        let err_wide = plan_text_to_columns(
+        let SplitPlanError::LimitExceeded(err_wide) = plan_text_to_columns(
             &wide_first,
             (0, 0, 79_999, 0),
             &opts,
             Some(MAX_SPLIT_OUTPUT_CELLS),
         )
-        .unwrap_err();
+        .unwrap_err() else {
+            panic!("expected LimitExceeded");
+        };
         assert_eq!(err_wide.rows_split, 1, "must abort immediately once first 3-col row pushes span*width > 200k");
         assert_eq!(err_wide.estimated_cells, 240_000);
 
@@ -5939,13 +6142,15 @@ mod wave5_data_tools_tests {
             let v = if r == 100 { three_col.clone() } else { two_col.clone() };
             mid_jump.set(r, 0, Cell { value: v, formula: None });
         }
-        let err_mid = plan_text_to_columns(
+        let SplitPlanError::LimitExceeded(err_mid) = plan_text_to_columns(
             &mid_jump,
             (0, 0, 79_999, 0),
             &opts,
             Some(MAX_SPLIT_OUTPUT_CELLS),
         )
-        .unwrap_err();
+        .unwrap_err() else {
+            panic!("expected LimitExceeded");
+        };
         assert_eq!(err_mid.rows_split, 101, "must abort immediately at row 100 instead of scanning all 80,000 rows");
         assert_eq!(err_mid.estimated_cells, 240_000);
 
@@ -6524,5 +6729,189 @@ mod wave5_data_tools_tests {
         assert!(live.hidden_rows_user.contains(&1), "concurrent outside hide (< r1) preserved");
         assert!(live.hidden_rows_user.contains(&20), "existing outside hide preserved");
         assert!(live.hidden_rows_user.contains(&25), "concurrent outside hide (> r2) preserved");
+    }
+
+    #[test]
+    fn split_plan_rejects_merges_and_cse_arrays_before_mutation() {
+        let opts = SplitOpts::default();
+
+        // 1) Source merge rejected (both in-place and explicit destination)
+        let mut sh = Sheet::new("SrcMerge");
+        sh.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh.merges.push((0, 0, 1, 0));
+        assert!(matches!(
+            plan_text_to_columns(&sh, (0, 0, 1, 0), &opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::MergeConflict(_))
+        ));
+        let dst_opts = SplitOpts { destination: Some((0, 5)), ..opts.clone() };
+        assert!(matches!(
+            plan_text_to_columns(&sh, (0, 0, 1, 0), &dst_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::MergeConflict(_))
+        ));
+
+        // 2) In-place shifted column span intersecting a merge rejected
+        let mut sh_shift_merge = Sheet::new("ShiftMerge");
+        sh_shift_merge.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh_shift_merge.set(0, 1, Cell { value: Value::Text("right".into()), formula: None });
+        sh_shift_merge.merges.push((0, 2, 0, 3)); // C1:D1 intersects expanded_c2=2
+        assert!(matches!(
+            plan_text_to_columns(&sh_shift_merge, (0, 0, 0, 0), &opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::MergeConflict(_))
+        ));
+
+        // 3) Destination output cell intersecting a merge rejected
+        let mut sh_dst_merge = Sheet::new("DstMerge");
+        sh_dst_merge.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh_dst_merge.merges.push((0, 6, 1, 6)); // G1:G2 hits second output col (0, 6)
+        assert!(matches!(
+            plan_text_to_columns(&sh_dst_merge, (0, 0, 0, 0), &dst_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::MergeConflict(_))
+        ));
+
+        // 4) In-place shift overlapping CSE array rejected
+        let mut sh_arr = Sheet::new("ShiftArray");
+        sh_arr.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh_arr.set(0, 2, Cell { value: Value::Number(1.0), formula: Some("=1".into()) });
+        sh_arr.arrays.push((crate::CellRef::new(0, 2), (0, 2, 0, 3)));
+        assert!(matches!(
+            plan_text_to_columns(&sh_arr, (0, 0, 0, 0), &opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::ArrayConflict(_))
+        ));
+
+        // 5) Destination output overlapping CSE array rejected
+        let mut sh_dst_arr = Sheet::new("DstArray");
+        sh_dst_arr.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh_dst_arr.arrays.push((crate::CellRef::new(0, 6), (0, 6, 0, 7)));
+        assert!(matches!(
+            plan_text_to_columns(&sh_dst_arr, (0, 0, 0, 0), &dst_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::ArrayConflict(_))
+        ));
+    }
+
+    #[test]
+    fn split_plan_rejects_out_of_bounds_without_clamping() {
+        let base_opts = SplitOpts::default();
+
+        // 1) Row overflow: dest_r + span_r >= MAX_ROWS
+        let mut sh_row = Sheet::new("RowOob");
+        sh_row.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+        sh_row.set(2, 0, Cell { value: Value::Text("c,d".into()), formula: None });
+        let row_opts = SplitOpts {
+            destination: Some((crate::sync::MAX_ROWS - 2, 0)),
+            ..base_opts.clone()
+        };
+        assert!(matches!(
+            plan_text_to_columns(&sh_row, (0, 0, 2, 0), &row_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::OutOfBounds(_))
+        ));
+
+        // 2) Column overflow: dest_c + max_cols > MAX_COLS
+        let mut sh_col = Sheet::new("ColOob");
+        sh_col.set(0, 0, Cell { value: Value::Text("a,b,c".into()), formula: None });
+        let col_opts = SplitOpts {
+            destination: Some((0, crate::sync::MAX_COLS - 2)),
+            ..base_opts.clone()
+        };
+        assert!(matches!(
+            plan_text_to_columns(&sh_col, (0, 0, 0, 0), &col_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+            Err(SplitPlanError::OutOfBounds(_))
+        ));
+
+        // 3) In-place right-shift overflow: occupied rightmost col + shift >= MAX_COLS
+        let last_col = crate::sync::MAX_COLS - 1;
+        for kind in ["cell", "style", "rich", "note", "thread", "hyperlink"] {
+            let mut sh = Sheet::new(kind);
+            sh.set(0, 0, Cell { value: Value::Text("a,b".into()), formula: None });
+            match kind {
+                "cell" => sh.set(0, last_col, Cell { value: Value::Number(1.0), formula: None }),
+                "style" => sh.set_style(0, last_col, 3),
+                "rich" => {
+                    sh.rich.insert(
+                        (0, last_col),
+                        vec![crate::richtext::RichRun::plain("x")],
+                    );
+                }
+                "note" => {
+                    sh.notes.insert(
+                        crate::CellRef::new(0, last_col),
+                        crate::notes::Note { r: 0, c: last_col, text: "n".into(), author: "a".into() },
+                    );
+                }
+                "thread" => {
+                    sh.threads.insert(
+                        crate::CellRef::new(0, last_col),
+                        crate::notes::ThreadedComment {
+                            r: 0,
+                            c: last_col,
+                            resolved: false,
+                            entries: vec![crate::notes::ThreadEntry {
+                                id: "1".into(),
+                                author: "a".into(),
+                                timestamp: "2026-01-01T00:00:00Z".into(),
+                                text: "t".into(),
+                            }],
+                        },
+                    );
+                }
+                "hyperlink" => {
+                    sh.hyperlinks.insert(
+                        (0, last_col),
+                        crate::hyperlinks::Hyperlink {
+                            target: "https://example.com".into(),
+                            external: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    plan_text_to_columns(&sh, (0, 0, 0, 0), &base_opts, Some(MAX_SPLIT_OUTPUT_CELLS)),
+                    Err(SplitPlanError::OutOfBounds(_))
+                ),
+                "in-place right-shift overflow for {kind} must return OutOfBounds instead of clamping"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_sort_order_uses_record_move_bounds_and_validates_before_trimming() {
+        // 1) Metadata-only trailing column (col 2 has only notes, no cells) on >200,000-cell selection
+        let mut sh = Sheet::new("SortMetaBound");
+        sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::Number(1.0), formula: None });
+        sh.notes.insert(
+            crate::CellRef::new(1, 2),
+            crate::notes::Note { r: 1, c: 2, text: "row1-note".into(), author: "u".into() },
+        );
+        sh.notes.insert(
+            crate::CellRef::new(2, 2),
+            crate::notes::Note { r: 2, c: 2, text: "row2-note".into(), author: "u".into() },
+        );
+        let keys = [SortKey {
+            col: 0,
+            asc: true,
+            ignore_case: true,
+            mode: SortMode::Default,
+        }];
+        let changes = plan_sort_multi(&sh, 0, (0, 0, 100_000, 2), &keys, true).unwrap();
+        let (rect, horiz, order) = changes.permutation.clone().expect("permutation present");
+        assert!(!horiz);
+        assert_eq!(rect, (1, 0, 2, 2), "must preserve metadata-only col 2 via record_move_bounds");
+        assert_eq!(order, vec![2, 1]);
+        assert_eq!(changes.notes.notes.len(), 2, "notes in col 2 must move with sorted rows");
+
+        // 2) Merge located beyond used_bounds() inside the >200,000 selection MUST still be rejected
+        sh.merges.push((50, 0, 50, 1));
+        let err = plan_sort_multi(&sh, 0, (0, 0, 100_000, 2), &keys, true).unwrap_err();
+        assert!(err.contains("合并单元格"), "must catch merge beyond used_bounds before trimming: {err}");
+
+        // 3) CSE array located beyond used_bounds() inside >200,000 selection MUST still be rejected
+        sh.merges.clear();
+        sh.arrays.push((crate::CellRef::new(60, 0), (60, 0, 61, 1)));
+        let err_arr = plan_sort_multi(&sh, 0, (0, 0, 100_000, 2), &keys, true).unwrap_err();
+        assert!(err_arr.contains("数组公式"), "must catch array beyond used_bounds before trimming: {err_arr}");
     }
 }

@@ -1386,6 +1386,14 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         self.flush_before_ordered_change().is_ok()
     }
 
+    fn range_edit_allowed(
+        &self,
+        sheet_id: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool {
+        SheetApp::range_edit_allowed(self, sheet_id, pr)
+    }
+
     fn ctx_mut(&mut self) -> structural_ops::StructuralOpsCtx<'_> {
         let editing_starts_with_eq = self.can_switch_target_for_formula_ref();
         structural_ops::StructuralOpsCtx {
@@ -6173,14 +6181,6 @@ impl SheetApp {
         if dlg.sort_by_row {
             let row = self.sel.0.clamp(r1, r2);
             let asc = dlg.keys.first().map(|(_, a, _)| *a).unwrap_or(true);
-            let header_col = dlg.header
-                || sheetcore::sort_filter::has_header_col(
-                    self.wb.sheet(self.sheet_idx),
-                    r1,
-                    c1,
-                    r2,
-                    c2,
-                );
             let row_keys = vec![sheetcore::data_tools::SortKey {
                 col: row,
                 asc,
@@ -6191,7 +6191,7 @@ impl SheetApp {
                 rect,
                 data_reorder::Operation::Multi {
                     keys: row_keys,
-                    header: header_col,
+                    header: dlg.header,
                     horizontal: true,
                     styles: styles_arc,
                     cf_book,
@@ -6343,12 +6343,18 @@ impl SheetApp {
             return;
         };
         let (dst_r0, dst_c0) = destination.unwrap_or((r1, c1));
-        let pre_dst_r1 = dst_r0.saturating_add(min_row - r1).min(1_048_575);
-        let pre_dst_r2 = dst_r0.saturating_add(max_row - r1).min(1_048_575);
+        if dst_c0 >= sheetcore::sync::MAX_COLS
+            || u64::from(dst_r0) + u64::from(max_row - r1) >= u64::from(sheetcore::sync::MAX_ROWS)
+        {
+            self.status = "分列结果超出工作表边界，无法执行".into();
+            return;
+        }
+        let pre_dst_r1 = dst_r0 + (min_row - r1);
+        let pre_dst_r2 = dst_r0 + (max_row - r1);
         let pre_dst_c2 = if destination.is_none() {
-            dst_c0.max(c2).min(16_383)
+            dst_c0.max(c2.min(sheetcore::sync::MAX_COLS - 1))
         } else {
-            dst_c0.min(16_383)
+            dst_c0
         };
         let min_expanded_cells = (u64::from(pre_dst_r2.saturating_sub(pre_dst_r1)) + 1)
             .saturating_mul(u64::from(pre_dst_c2.saturating_sub(dst_c0)) + 1);
@@ -6377,7 +6383,7 @@ impl SheetApp {
             .into();
             return;
         }
-        // 单次流式规划：超限立即中止，未超限直接复用已拆结果（消除 dry_run + apply 重复拆分两遍）
+        // 单次流式规划：超限/越界/合并冲突/数组冲突立即中止，未超限直接复用已拆结果（消除 dry_run + apply 重复拆分两遍）
         let plan = match sheetcore::data_tools::plan_text_to_columns(
             self.wb.sheet(si),
             (r1, c1, r2, c2),
@@ -6385,8 +6391,12 @@ impl SheetApp {
             Some(sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS),
         ) {
             Ok(plan) => plan,
-            Err(_) => {
+            Err(sheetcore::data_tools::SplitPlanError::LimitExceeded(_)) => {
                 self.status = "分列展开后超过 20 万格，请分批处理".into();
+                return;
+            }
+            Err(err) => {
+                self.status = err.message();
                 return;
             }
         };
@@ -10721,6 +10731,45 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
         SheetApp::check_sparse_rect_preflight(self, sheet_idx, rect, sparse_keys, op)
     }
 
+    fn preflight_access(
+        &mut self,
+        req: &crate::tx_exec::AccessRequirements,
+        label: &str,
+    ) -> bool {
+        match SheetApp::preflight_access(self, req, label) {
+            Ok(()) => true,
+            Err(
+                err @ (sheetcore::tx::TxError::InvalidSheet
+                | sheetcore::tx::TxError::InvalidCellCoord),
+            ) => {
+                self.status = err.message().into();
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn commit_cell_action_with_notes_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_notes_tx(
+            self,
+            action,
+            notes,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            &[],
+            broadcast_notes,
+        )
+    }
+
     fn has_net(&self) -> bool {
         self.net.is_some()
     }
@@ -13157,8 +13206,19 @@ impl SheetApp {
         f: sheetcore::consolidate::ConsFn,
         plan: sheetcore::consolidate::ConsPlan,
     ) -> Result<String, String> {
+        if sheet_idx >= self.wb.sheets.len() {
+            let msg = "目标工作表不存在".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if let Err(err) = sheetcore::consolidate::validate_target_sheet(self.wb.sheet(sheet_idx), &plan) {
+            self.status = err.clone();
+            return Err(err);
+        }
         let keys: Vec<(u32, u32)> = plan.writes.iter().map(|(pos, _)| *pos).collect();
-        if !self.write_preflight(&keys, "合并计算") {
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(sheet_idx);
+        req.content_cells = keys;
+        if self.preflight_access(&req, "合并计算").is_err() {
             return Err(self.status.clone());
         }
         let rep = plan.report;
@@ -15186,11 +15246,17 @@ impl SheetApp {
         let current = self.selected_filter();
         let has_adv_filter = current.is_none() && self.has_in_place_advanced_filter_cached();
         let blocked = self.is_edit_blocked();
+        let doc_blocked = self.doc.calc.deps_pending
+            || self.net.as_ref().is_some_and(net::Net::pending_structure);
+        let can_filter = !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::AutoFilter);
+        let can_sort = !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::Sort);
         let is_native_pivot = self.pivot_at_sel().is_some();
         let input = ctx_menu_ops::CellCtxMenuInput {
             has_filter: current.is_some() || has_adv_filter,
             filter_has_criteria: current.is_some_and(|f| f.has_any_active()) || has_adv_filter,
             blocked,
+            can_filter,
+            can_sort,
             paste_ok: self.has_pasteable_clip() && !blocked,
             merge_ok: self.can_merge_selection() && !blocked,
             unmerge_ok: self.selection_has_merge() && !blocked,
@@ -15221,6 +15287,10 @@ impl SheetApp {
     /// 动态计算行号/列标右键菜单各行灰态（显式传入右击的行号/列号，委托至 `ctx_menu_ops::build_head_ctx_menu_rows`）。
     pub(crate) fn head_ctx_menu_rows_at(&self, is_col: bool, clicked_idx: u32) -> Vec<CtxRow> {
         let blocked = self.is_edit_blocked();
+        let doc_blocked = self.doc.calc.deps_pending
+            || self.net.as_ref().is_some_and(net::Net::pending_structure);
+        let can_filter = !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::AutoFilter);
+        let can_sort = !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::Sort);
         let rects = self.sel_rects();
         let sh = self.wb.sheet(self.sheet_idx);
         let (can_hide, can_unhide) =
@@ -15241,6 +15311,8 @@ impl SheetApp {
             is_col,
             clicked_idx,
             blocked,
+            can_filter,
+            can_sort,
             paste_ok: self.has_pasteable_clip() && !blocked,
             del_note_ok: self.selection_has_comment() && !blocked,
             del_dv_ok: self.selection_has_dv() && !blocked,

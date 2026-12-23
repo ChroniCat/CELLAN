@@ -441,6 +441,10 @@ pub struct UndoStack {
     last_meta_sync: Vec<(usize, crate::sync::SheetMetaKind)>,
     /// 最近一次撤销/重做涉及定义名称等需触发重算的簿级变更
     last_needs_recalc: bool,
+    /// 最近一次 MetaEdit 筛选撤销/重做是否已显式恢复 `in_place_advanced_filter`
+    last_filter_adv_explicit: bool,
+    /// 最近一次撤销/重做因原子冲突被整体拒绝并保留在原栈上
+    last_atomic_refused: bool,
 }
 
 /// 撤销/重做实际改了哪些格子
@@ -540,12 +544,13 @@ struct EntryStamp {
     row_heights: Option<Box<RowHeightSidecar>>,
     sort_created: Option<u64>,
     sort_replay: Option<(u64, bool, Option<u64>)>,
+    recalc_filter_on_undo: bool,
     id: u64,
     payload_bytes: usize,
 }
 
 fn next_entry(payload_bytes: usize) -> EntryStamp {
-    EntryStamp { added_images: None, link_source: None, move_refs: None, row_heights: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
+    EntryStamp { added_images: None, link_source: None, move_refs: None, row_heights: None, sort_created: None, sort_replay: None, recalc_filter_on_undo: false, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
 }
 
 impl EntryStamp {
@@ -1067,9 +1072,14 @@ struct PrecompressedReplacement {
 }
 
 /// Includes the retained heap size, which can be measured on a worker.
-pub struct PreparedAction(Action, usize, Option<PrecompressedReplacement>);
+pub struct PreparedAction(Action, usize, Option<PrecompressedReplacement>, Vec<ArrayEdit>);
 
 impl PreparedAction {
+    /// Attach CSE array-registry edits cleared by this replacement batch so they
+    /// commit through the existing `push_prepared_replacement_with_notes` entry point.
+    pub fn set_arrays(&mut self, arrays: Vec<ArrayEdit>) {
+        self.3 = arrays;
+    }
     /// Build the large undo journal alongside the staged replacement without a `before` snapshot.
     /// Retain deltas until commit so late conflicts can still be removed exactly.
     pub fn precompress_replacement(&mut self) {
@@ -1117,7 +1127,7 @@ impl PreparedAction {
 impl Action {
     pub fn prepare(self) -> PreparedAction {
         let bytes = self.payload_bytes();
-        PreparedAction(self, bytes, None)
+        PreparedAction(self, bytes, None, Vec::new())
     }
 
     fn payload_bytes(&self) -> usize {
@@ -1553,6 +1563,10 @@ pub struct MetaEdit {
     /// delta records explicit worksheet `hidden_rows` (in-place Advanced Filter,
     /// Reapply Filter, or clearing an in-place Advanced Filter).
     pub filter_hidden_explicit: bool,
+    /// Explicit `(before_in_place_adv, after_in_place_adv)` flags for worksheet
+    /// filter replay so Undo/Redo restores `Sheet::in_place_advanced_filter` directly
+    /// without misclassifying stale Table filters or losing AdvFilter state over tables.
+    pub filter_adv_flags: Option<(bool, bool)>,
     pub tables: Option<(Vec<crate::table::Table>, Vec<crate::table::Table>)>,
     pub outline: Option<(
         crate::model::CellMetadata<u32, u8>,
@@ -1958,6 +1972,9 @@ impl MetaEdit {
                 sh.layout_dirty = true;
                 sh.bump_display_style_revision();
             }
+            if let Some((before_adv, after_adv)) = self.filter_adv_flags {
+                sh.in_place_advanced_filter = if redo { after_adv } else { before_adv };
+            }
         }
         if let Some((tb, ta)) = &self.tables {
             sh.tables = if redo { ta.clone() } else { tb.clone() };
@@ -2285,15 +2302,7 @@ impl PivotUndoEdit {
             for (index, inserted) in self.inserted_sheets.iter().rev() {
                 if !wb.sheets.get(*index).is_some_and(|s| s.identity == inserted.identity) { continue; }
                 wb.sheets.remove(*index);
-                for (_, local, _) in &mut wb.names {
-                    if let Some(i) = local.as_mut() && *i > *index {
-                        *i -= 1;
-                        wb.names_dirty = true;
-                    }
-                }
-                for entry in &mut wb.pivot_calc_fields {
-                    if entry.0 > *index { entry.0 -= 1; }
-                }
+                crate::sheet_ops::shift_removed_sheet_indices(wb, *index);
                 wb.bump_coord_epoch();
             }
         }
@@ -3093,7 +3102,7 @@ impl ChartDiffAction {
 struct CellsEntry {
     action: Action,
     permutation: Option<crate::data_tools::LinePermutation>,
-    arrays: Option<ArrayEdit>,
+    arrays: Vec<ArrayEdit>,
     notes: Option<NoteUndoEdit>,
 }
 
@@ -3190,8 +3199,16 @@ impl Entry {
                             }
                         }
                     }
-                    TxDelta::SparseShift { deltas, .. } | TxDelta::DataTable { deltas, .. } => {
+                    TxDelta::SparseShift { deltas, .. } => {
                         acc.add_deltas(deltas.iter());
+                    }
+                    TxDelta::DataTable { deltas, rich, .. } => {
+                        acc.add_deltas(deltas.iter());
+                        if deltas.is_empty() {
+                            for d in rich {
+                                acc.add(d.sheet, (d.row, d.col, d.row, d.col), 1);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -3234,6 +3251,22 @@ impl Entry {
         action: Action,
         permutation: Option<crate::data_tools::LinePermutation>,
         arrays: Option<ArrayEdit>,
+        notes: Option<NoteUndoEdit>,
+    ) -> Self {
+        Self::cells_with_arrays(
+            stamp,
+            action,
+            permutation,
+            arrays.into_iter().collect(),
+            notes,
+        )
+    }
+
+    fn cells_with_arrays(
+        stamp: EntryStamp,
+        action: Action,
+        permutation: Option<crate::data_tools::LinePermutation>,
+        arrays: Vec<ArrayEdit>,
         notes: Option<NoteUndoEdit>,
     ) -> Self {
         Self::Cells(
@@ -3289,11 +3322,22 @@ impl Entry {
         match self {
             Self::Tx(_, tx) => {
                 let crate::tx::TxDelta::CellBatch {
-                    deltas, sheet_ids, rich, overwritten_spills, inherited_before,
+                    deltas, sheet_ids, rich, overwritten_spills, inherited_before, arrays,
                 } = &tx.delta else {
                     return true;
                 };
                 sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
+                    && arrays.iter().all(|arr| {
+                        let before_c = crate::peer_meta::canonical_legacy_arrays(&arr.before);
+                        let after_c = crate::peer_meta::canonical_legacy_arrays(&arr.after);
+                        if before_c == after_c {
+                            return true;
+                        }
+                        let expected = if redo { &before_c } else { &after_c };
+                        wb.sheets.get(arr.sheet).is_some_and(|sh| {
+                            crate::peer_meta::canonical_legacy_arrays(&sh.arrays) == *expected
+                        })
+                    })
                     && deltas.iter().all(|d| {
                         let Some(sh) = wb.sheets.get(d.sheet) else { return false };
                         let key = CellRef::new(d.row, d.col);
@@ -3329,7 +3373,7 @@ impl Entry {
         if self.stamp().row_heights.is_some() { return None; }
         match self {
             Self::Cells(_, c)
-                if c.arrays.is_none()
+                if c.arrays.is_empty()
                     && c.notes.is_none()
                     && c.action.snap_before.is_none()
                     && c.action.snap_after.is_none()
@@ -3341,7 +3385,9 @@ impl Entry {
                 Some(Box::new(c.action.deltas.iter().map(|d| (d.sheet, d.row, d.col))))
             }
             Self::Tx(_, tx) => match &tx.delta {
-                crate::tx::TxDelta::CellBatch { deltas, rich, .. } => {
+                crate::tx::TxDelta::CellBatch { deltas, rich, arrays, .. }
+                    if arrays.is_empty() =>
+                {
                     Some(Box::new(deltas.iter().map(|d| (d.sheet, d.row, d.col))
                         .chain(rich.iter().map(|d| (d.sheet, d.row, d.col)))))
                 }
@@ -3354,7 +3400,8 @@ impl Entry {
                     && a.dv.is_none()
                     && a.paste_widths.is_none()
                     && a.notes.is_none()
-                    && a.refresh_sizes.is_none() =>
+                    && a.refresh_sizes.is_none()
+                    && a.iter_sheets().all(|p| p.arrays.is_none()) =>
             {
                 Some(Box::new(a.iter_sheets().flat_map(|part| {
                     let sheet = part.sheet;
@@ -4197,13 +4244,14 @@ impl TxAction {
         sheets: &mut [Sheet],
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
-    ) -> Option<(Applied, bool, bool)> {
+    ) -> Option<(Applied, bool, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
         let crate::tx::TxDelta::CellBatch {
             deltas,
             sheet_ids,
             rich,
             overwritten_spills,
             inherited_before,
+            arrays,
         } = &mut self.delta
         else {
             return None;
@@ -4243,7 +4291,153 @@ impl TxAction {
             sheet.rich.get(&(r, c)) == expected_runs.as_ref()
         };
 
+        let changed_arrays: Vec<usize> = arrays
+            .iter()
+            .enumerate()
+            .filter_map(|(ai, arr)| {
+                let b = crate::peer_meta::canonical_legacy_arrays(&arr.before);
+                let a = crate::peer_meta::canonical_legacy_arrays(&arr.after);
+                (b != a).then_some(ai)
+            })
+            .collect();
+        if !changed_arrays.is_empty() {
+            let mut array_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
+            let mut array_conflict = false;
+            for &ai in &changed_arrays {
+                let arr = &arrays[ai];
+                array_sheets.insert(arr.sheet);
+                let Some(sh) = sheets.get(arr.sheet).filter(|s| id_matches(arr.sheet, s)) else {
+                    array_conflict = true;
+                    break;
+                };
+                let expected = if redo {
+                    crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                } else {
+                    crate::peer_meta::canonical_legacy_arrays(&arr.after)
+                };
+                if crate::peer_meta::canonical_legacy_arrays(&sh.arrays) != expected {
+                    array_conflict = true;
+                    break;
+                }
+            }
+            if array_conflict {
+                return Some((
+                    Applied {
+                        touched: Vec::new(),
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: deltas.len().max(1),
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    true,
+                    false,
+                    Vec::new(),
+                    true,
+                ));
+            }
+            // Atomic pre-check of all deltas and rich entries on sheets whose CSE array registry changes.
+            let mut precheck_skipped = 0usize;
+            let mut delta_coords_on_arr = std::collections::HashSet::new();
+            let blank_guard = Cell::default();
+            for d in deltas.iter() {
+                if !array_sheets.contains(&d.sheet) {
+                    continue;
+                }
+                delta_coords_on_arr.insert((d.sheet, d.row, d.col));
+                let Some(sheet) = sheets.get(d.sheet) else {
+                    precheck_skipped += 1;
+                    continue;
+                };
+                let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
+                let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                let is_cse_tail = redo
+                    && live_spill
+                    && changed_arrays
+                        .iter()
+                        .any(|&ai| arrays[ai].sheet == d.sheet && is_cse_array_tail(&arrays[ai].before, d.row, d.col));
+                let ok = if redo {
+                    id_matches(d.sheet, sheet)
+                        && !(was_spill && !live_spill)
+                        && !(was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_some())
+                        && rich_matches_expected(d.sheet, sheet, d.row, d.col)
+                        && if is_cse_tail {
+                            !sheet.rich.contains_key(&(d.row, d.col))
+                                && (d.before_style == d.after_style
+                                    || sheet.style_of(d.row, d.col) == d.before_style)
+                                && guard(d.sheet, d.row, d.col, &blank_guard)
+                        } else {
+                            d.can_replay_with_spill(sheet, true, was_spill, guard)
+                        }
+                } else {
+                    id_matches(d.sheet, sheet)
+                        && !(was_spill && live_spill)
+                        && !(was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_none())
+                        && rich_matches_expected(d.sheet, sheet, d.row, d.col)
+                        && d.can_replay(sheet, false, guard)
+                };
+                if !ok {
+                    precheck_skipped += 1;
+                }
+            }
+            let blank = Cell::default();
+            for rd in rich.iter() {
+                if !array_sheets.contains(&rd.sheet) {
+                    continue;
+                }
+                if delta_coords_on_arr.contains(&(rd.sheet, rd.row, rd.col)) {
+                    continue;
+                }
+                let Some(sheet) = sheets.get(rd.sheet) else {
+                    precheck_skipped += 1;
+                    continue;
+                };
+                let cur_cell = sheet.authored_input(rd.row, rd.col);
+                let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
+                let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                if !id_matches(rd.sheet, sheet)
+                    || !cur_cell.same_input(expected_cell)
+                    || sheet.rich.get(&(rd.row, rd.col)) != expected_runs.as_ref()
+                    || !guard(rd.sheet, rd.row, rd.col, cur_cell)
+                {
+                    precheck_skipped += 1;
+                }
+            }
+            if precheck_skipped > 0 {
+                return Some((
+                    Applied {
+                        touched: Vec::new(),
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: precheck_skipped,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    true,
+                    false,
+                    Vec::new(),
+                    true,
+                ));
+            }
+        }
+
         if redo {
+            let blank_guard = Cell::default();
             for (i, d) in deltas.iter().enumerate() {
                 let Some(sheet) = sheets.get_mut(d.sheet) else {
                     excluded.insert(i);
@@ -4252,12 +4446,24 @@ impl TxAction {
                 };
                 let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                let is_cse_tail = live_spill
+                    && changed_arrays
+                        .iter()
+                        .any(|&ai| arrays[ai].sheet == d.sheet && is_cse_array_tail(&arrays[ai].before, d.row, d.col));
+                let can_replay_cell = if is_cse_tail {
+                    !sheet.rich.contains_key(&(d.row, d.col))
+                        && (d.before_style == d.after_style
+                            || sheet.style_of(d.row, d.col) == d.before_style)
+                        && guard(d.sheet, d.row, d.col, &blank_guard)
+                } else {
+                    d.can_replay_with_spill(sheet, true, was_spill, guard)
+                };
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && !live_spill)
                     // An intervening explicit pin can have the same ID as the inherited style.
                     || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_some())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
-                    || !d.can_replay_with_spill(sheet, true, was_spill, guard)
+                    || !can_replay_cell
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
@@ -4269,7 +4475,13 @@ impl TxAction {
                 if crate::tx::delta_changes_input(d, was_spill) {
                     any_input_changed = true;
                 }
-                d.replay_with_spill(sheet, true, was_spill.then_some(false), false, &mut style_changes);
+                d.replay_with_spill(
+                    sheet,
+                    true,
+                    (was_spill || is_cse_tail).then_some(false),
+                    false,
+                    &mut style_changes,
+                );
                 if track_applied {
                     applied_coords.insert((d.sheet, d.row, d.col));
                 }
@@ -4362,6 +4574,31 @@ impl TxAction {
             sheets[si].bump_display_style_revision();
         }
 
+        let mut meta_sync = Vec::new();
+        if !changed_arrays.is_empty() {
+            for &ai in &changed_arrays {
+                let arr = &arrays[ai];
+                let before_arr = sheets.get(arr.sheet).map(|s| s.arrays.clone());
+                arr.apply(sheets, redo, &mut touched);
+                touched_spilled = true;
+                if let Some(b) = before_arr
+                    && let Some(after) = sheets.get(arr.sheet).map(|s| s.arrays.clone())
+                {
+                    let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                    let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                    if cb != ca {
+                        meta_sync.push((
+                            arr.sheet,
+                            crate::sync::SheetMetaKind::LegacyArrays {
+                                before: cb,
+                                after: ca,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
         let skipped = excluded.len() + standalone_rich_skipped;
         if !excluded.is_empty() {
             overwritten_spills.retain(|pos| applied_coords.contains(pos));
@@ -4384,7 +4621,7 @@ impl TxAction {
             });
         }
         let total_touched = touched.len();
-        let style_only = !any_input_changed && !touched_spilled && rich.is_empty();
+        let style_only = !any_input_changed && !touched_spilled && rich.is_empty() && changed_arrays.is_empty();
         let applied = Applied {
             touched,
             style_changes,
@@ -4400,7 +4637,13 @@ impl TxAction {
             recalc_journal: None,
             style_only,
         };
-        Some((applied, !deltas.is_empty() || !rich.is_empty(), touched_spilled))
+        Some((
+            applied,
+            !deltas.is_empty() || !rich.is_empty() || !changed_arrays.is_empty(),
+            touched_spilled,
+            meta_sync,
+            false,
+        ))
     }
 
     fn apply_meta(
@@ -4996,11 +5239,12 @@ impl TxAction {
         sheets: &mut [Sheet],
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
-    ) -> Option<(Applied, bool, Option<(usize, crate::sync::SheetMetaKind)>)> {
+    ) -> Option<(Applied, bool, Option<(usize, crate::sync::SheetMetaKind)>, bool)> {
         let crate::tx::TxDelta::DataTable {
             sheet,
             sheet_id,
             deltas,
+            rich,
             arrays,
         } = &mut self.delta
         else {
@@ -5014,7 +5258,7 @@ impl TxAction {
                     touched: Vec::new(),
                     label: self.label.clone(),
                     focus: self.focus,
-                    skipped: deltas.len(),
+                    skipped: deltas.len().max(rich.len()).max(1),
                     structural: false,
                     coord_changed: false,
                     refresh_sizes: None,
@@ -5025,9 +5269,23 @@ impl TxAction {
                     recalc_journal: None,
                     style_only: false,
                 },
-                false,
+                true,
                 None,
+                true,
             ));
+        };
+        let rich_by_coord: std::collections::HashMap<(usize, u32, u32), usize> = rich
+            .iter()
+            .enumerate()
+            .map(|(idx, rd)| ((rd.sheet, rd.row, rd.col), idx))
+            .collect();
+        let rich_matches_expected = |sh: &Sheet, s: usize, r: u32, c: u32| -> bool {
+            let Some(&ri) = rich_by_coord.get(&(s, r, c)) else {
+                return true;
+            };
+            let rd = &rich[ri];
+            let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+            sh.rich.get(&(r, c)) == expected_runs.as_ref()
         };
         let before_canonical = crate::peer_meta::canonical_legacy_arrays(&arrays.before);
         let after_canonical = crate::peer_meta::canonical_legacy_arrays(&arrays.after);
@@ -5037,13 +5295,13 @@ impl TxAction {
             let cur_canonical = crate::peer_meta::canonical_legacy_arrays(&target_sh.arrays);
             if cur_canonical != *expected_arrays {
                 // Another peer modified sheet.arrays (e.g., added/changed a CSE array).
-                // Refuse atomically before mutating cells so we never clobber peer CSE arrays.
+                // Refuse atomically before mutating cells and leave the entry intact on its stack.
                 return Some((
                     Applied {
                         touched: Vec::new(),
                         label: self.label.clone(),
                         focus: self.focus,
-                        skipped: deltas.len().max(1),
+                        skipped: deltas.len().max(rich.len()).max(1),
                         structural: false,
                         coord_changed: false,
                         refresh_sizes: None,
@@ -5054,30 +5312,57 @@ impl TxAction {
                         recalc_journal: None,
                         style_only: false,
                     },
-                    false,
+                    true,
                     None,
+                    true,
                 ));
             }
-            // Pre-check all cell deltas in a single guard pass before mutating any cell so a
-            // partial cell conflict cannot leave a zombie sheet.arrays entry or a poisoned redo.
+            // Pre-check all cell deltas and rich deltas in a single guard pass before mutating
+            // any cell so a partial conflict cannot leave a zombie sheet.arrays entry or drop history.
             let mut precheck_skipped = 0usize;
+            let mut delta_coords = std::collections::HashSet::with_capacity(deltas.len());
             if redo {
                 for d in deltas.iter() {
-                    let ok = sheets
-                        .get(d.sheet)
-                        .is_some_and(|sh| sh.identity == expected_id && d.can_replay(sh, true, guard));
+                    delta_coords.insert((d.sheet, d.row, d.col));
+                    let ok = sheets.get(d.sheet).is_some_and(|sh| {
+                        sh.identity == expected_id
+                            && rich_matches_expected(sh, d.sheet, d.row, d.col)
+                            && d.can_replay(sh, true, guard)
+                    });
                     if !ok {
                         precheck_skipped += 1;
                     }
                 }
             } else {
                 for d in deltas.iter().rev() {
-                    let ok = sheets
-                        .get(d.sheet)
-                        .is_some_and(|sh| sh.identity == expected_id && d.can_replay(sh, false, guard));
+                    delta_coords.insert((d.sheet, d.row, d.col));
+                    let ok = sheets.get(d.sheet).is_some_and(|sh| {
+                        sh.identity == expected_id
+                            && rich_matches_expected(sh, d.sheet, d.row, d.col)
+                            && d.can_replay(sh, false, guard)
+                    });
                     if !ok {
                         precheck_skipped += 1;
                     }
+                }
+            }
+            let blank = Cell::default();
+            for rd in rich.iter() {
+                if delta_coords.contains(&(rd.sheet, rd.row, rd.col)) {
+                    continue;
+                }
+                let ok = sheets.get(rd.sheet).is_some_and(|sh| {
+                    let cur_cell = sh.authored_input(rd.row, rd.col);
+                    let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
+                    let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                    let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                    sh.identity == expected_id
+                        && cur_cell.same_input(expected_cell)
+                        && sh.rich.get(&(rd.row, rd.col)) == expected_runs.as_ref()
+                        && guard(rd.sheet, rd.row, rd.col, cur_cell)
+                });
+                if !ok {
+                    precheck_skipped += 1;
                 }
             }
             if precheck_skipped > 0 {
@@ -5097,25 +5382,30 @@ impl TxAction {
                         recalc_journal: None,
                         style_only: false,
                     },
-                    false,
+                    true,
                     None,
+                    true,
                 ));
             }
         }
         let mut touched = Vec::with_capacity(deltas.len());
         let mut style_changes = Vec::new();
         let mut excluded = std::collections::HashSet::new();
+        let mut applied_coords = std::collections::HashSet::new();
+        let mut skipped_coords = std::collections::HashSet::new();
         if arrays_changed {
             if redo {
                 for d in deltas.iter() {
                     let sh = &mut sheets[d.sheet];
                     d.replay(sh, true, &mut style_changes);
+                    applied_coords.insert((d.sheet, d.row, d.col));
                     touched.push((d.sheet, d.row, d.col));
                 }
             } else {
                 for d in deltas.iter().rev() {
                     let sh = &mut sheets[d.sheet];
                     d.replay(sh, false, &mut style_changes);
+                    applied_coords.insert((d.sheet, d.row, d.col));
                     touched.push((d.sheet, d.row, d.col));
                 }
             }
@@ -5123,30 +5413,97 @@ impl TxAction {
             for (i, d) in deltas.iter().enumerate() {
                 let Some(sh) = sheets.get_mut(d.sheet) else {
                     excluded.insert(i);
+                    skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
-                if sh.identity != expected_id || !d.can_replay(sh, true, guard) {
+                if sh.identity != expected_id
+                    || !rich_matches_expected(sh, d.sheet, d.row, d.col)
+                    || !d.can_replay(sh, true, guard)
+                {
                     excluded.insert(i);
+                    skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 }
                 d.replay(sh, true, &mut style_changes);
+                applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
         } else {
             for (i, d) in deltas.iter().enumerate().rev() {
                 let Some(sh) = sheets.get_mut(d.sheet) else {
                     excluded.insert(i);
+                    skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
-                if sh.identity != expected_id || !d.can_replay(sh, false, guard) {
+                if sh.identity != expected_id
+                    || !rich_matches_expected(sh, d.sheet, d.row, d.col)
+                    || !d.can_replay(sh, false, guard)
+                {
                     excluded.insert(i);
+                    skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 }
                 d.replay(sh, false, &mut style_changes);
+                applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
         }
-        let skipped = excluded.len();
+
+        // Replay `rich` AFTER `delta.replay` (`Sheet::set` strips rich runs).
+        let mut excluded_rich = std::collections::HashSet::new();
+        let mut standalone_rich_skipped = 0usize;
+        let mut rich_dirty_sheets = std::collections::HashSet::new();
+        let blank = Cell::default();
+        for (ri, rd) in rich.iter().enumerate() {
+            let Some(sh) = sheets.get_mut(rd.sheet) else {
+                excluded_rich.insert(ri);
+                if !skipped_coords.contains(&(rd.sheet, rd.row, rd.col)) {
+                    standalone_rich_skipped += 1;
+                }
+                continue;
+            };
+            if skipped_coords.contains(&(rd.sheet, rd.row, rd.col)) {
+                excluded_rich.insert(ri);
+                continue;
+            }
+            if !applied_coords.contains(&(rd.sheet, rd.row, rd.col)) {
+                let cur_cell = sh.authored_input(rd.row, rd.col);
+                let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
+                let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                if sh.identity != expected_id
+                    || !cur_cell.same_input(expected_cell)
+                    || sh.rich.get(&(rd.row, rd.col)) != expected_runs.as_ref()
+                    || !guard(rd.sheet, rd.row, rd.col, cur_cell)
+                {
+                    excluded_rich.insert(ri);
+                    standalone_rich_skipped += 1;
+                    continue;
+                }
+                touched.push((rd.sheet, rd.row, rd.col));
+            }
+            let target_runs = if redo { &rd.after_runs } else { &rd.before_runs };
+            let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+            match target_runs {
+                Some(runs) if !runs.is_empty() => {
+                    if sh.rich.get(&(rd.row, rd.col)) != Some(runs) {
+                        sh.rich.insert((rd.row, rd.col), runs.clone());
+                        rich_dirty_sheets.insert(rd.sheet);
+                    }
+                }
+                _ => {
+                    if sh.rich.remove(&(rd.row, rd.col)).is_some() || expected_runs.is_some() {
+                        rich_dirty_sheets.insert(rd.sheet);
+                    }
+                }
+            }
+        }
+        for r_si in rich_dirty_sheets {
+            sheets[r_si].rich_dirty = true;
+            sheets[r_si].bump_display_style_revision();
+        }
+
+        let skipped = excluded.len() + standalone_rich_skipped;
         let array_sync = if skipped == 0 && arrays_changed {
             let before_arr = sheets.get(arrays.sheet).map(|s| s.arrays.clone());
             arrays.apply(sheets, redo, &mut touched);
@@ -5165,8 +5522,8 @@ impl TxAction {
         } else {
             None
         };
-        if skipped != 0 {
-            let mut next = Vec::with_capacity(deltas.len().saturating_sub(skipped));
+        if !excluded.is_empty() {
+            let mut next = Vec::with_capacity(deltas.len().saturating_sub(excluded.len()));
             for (i, d) in deltas.iter().enumerate() {
                 if !excluded.contains(&i) {
                     next.push(d.clone());
@@ -5174,7 +5531,15 @@ impl TxAction {
             }
             *deltas = std::sync::Arc::new(next);
         }
-        let keep = !deltas.is_empty() || (skipped == 0 && arrays_changed);
+        if !excluded_rich.is_empty() {
+            let mut i = 0usize;
+            rich.retain(|_| {
+                let keep = !excluded_rich.contains(&i);
+                i += 1;
+                keep
+            });
+        }
+        let keep = !deltas.is_empty() || !rich.is_empty() || (skipped == 0 && arrays_changed);
         let total_touched = touched.len();
         Some((
             Applied {
@@ -5194,6 +5559,7 @@ impl TxAction {
             },
             keep,
             array_sync,
+            false,
         ))
     }
 }
@@ -5381,6 +5747,7 @@ struct CowBatchAction {
     all_mask: crate::model::CellJournal,
     excluded: crate::model::CellJournal,
     merges: Option<MergeEdit>,
+    arrays: Option<ArrayEdit>,
     cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
     dv: Option<move_refs::PastedValidation>,
     tables: Option<Box<(Vec<crate::table::Table>, Vec<crate::table::Table>)>>,
@@ -5710,6 +6077,7 @@ impl CowBatchAction {
         rich: &[crate::tx::CellRichDelta],
         overwritten_spills: &[(usize, u32, u32)],
         inherited_before: &[(usize, crate::model::CellJournal)],
+        arrays: &[ArrayEdit],
         label: String,
         focus: (usize, u32, u32),
         by_site: u32,
@@ -5717,6 +6085,9 @@ impl CowBatchAction {
         if deltas.len() <= COW_BATCH_THRESHOLD {
             return None;
         }
+        let array_for = |si: usize| -> Option<ArrayEdit> {
+            arrays.iter().find(|a| a.sheet == si).cloned()
+        };
         let sid_of = |si: usize| -> u64 {
             sheet_ids
                 .iter()
@@ -5744,10 +6115,11 @@ impl CowBatchAction {
 
         let first_sheet = deltas[0].sheet;
         let single_sheet = deltas.iter().all(|d| d.sheet == first_sheet)
-            && rich.iter().all(|r| r.sheet == first_sheet);
+            && rich.iter().all(|r| r.sheet == first_sheet)
+            && arrays.iter().all(|a| a.sheet == first_sheet);
         if single_sheet {
             let mut arcs = ArcHeapCounter::default();
-            let (batch, base_bytes) = Self::from_sheet_deltas(
+            let (mut batch, mut base_bytes) = Self::from_sheet_deltas(
                 first_sheet,
                 deltas,
                 label,
@@ -5760,6 +6132,10 @@ impl CowBatchAction {
                 rich.to_vec(),
                 &mut arcs,
             )?;
+            if let Some(arr) = array_for(first_sheet) {
+                base_bytes = base_bytes.saturating_add((arr.before.len() + arr.after.len()) * 32);
+                batch.arrays = Some(arr);
+            }
             return Some((batch, base_bytes.saturating_add(arcs.bytes())));
         }
 
@@ -5818,7 +6194,7 @@ impl CowBatchAction {
             } else {
                 bucketed.get(&si).map_or(&[], Vec::as_slice)
             };
-            if let Some((part, part_bytes)) = Self::from_sheet_deltas(
+            if let Some((mut part, mut part_bytes)) = Self::from_sheet_deltas(
                 si,
                 slice,
                 label.clone(),
@@ -5831,6 +6207,11 @@ impl CowBatchAction {
                 sheet_rich,
                 &mut arcs,
             ) {
+                if let Some(arr) = array_for(si) {
+                    part_bytes =
+                        part_bytes.saturating_add((arr.before.len() + arr.after.len()) * 32);
+                    part.arrays = Some(arr);
+                }
                 built.push(part);
                 total_base_bytes = total_base_bytes.saturating_add(part_bytes);
             }
@@ -6639,6 +7020,7 @@ impl CowBatchAction {
                 all_mask,
                 excluded: Default::default(),
                 merges: None,
+                arrays: None,
                 cf: None,
                 dv: None,
                 tables: None,
@@ -6827,6 +7209,11 @@ impl CowBatchAction {
         } else {
             None
         };
+        let arrays = (before.arrays != after.arrays).then(|| ArrayEdit {
+            sheet: sheet_idx,
+            before: before.arrays.clone(),
+            after: after.arrays.clone(),
+        });
         let cf = (before.cf != after.cf).then(|| (before.cf.clone(), after.cf.clone()));
         let dv = (before.dv != after.dv)
             .then(|| move_refs::PastedValidation::new(after, before.dv.clone()));
@@ -6862,6 +7249,7 @@ impl CowBatchAction {
             && row_style_deltas.is_empty()
             && col_style_deltas.is_empty()
             && merges.is_none()
+            && arrays.is_none()
             && cf.is_none()
             && dv.is_none()
             && tables.is_none()
@@ -6987,6 +7375,9 @@ impl CowBatchAction {
             + blank_style_mask.payload_bytes()
             + all_mask.payload_bytes()
             + merges_bytes
+            + arrays
+                .as_ref()
+                .map_or(0, |a| (a.before.len() + a.after.len()) * 32)
             + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
             + tables_bytes
             + notes_bytes
@@ -7024,6 +7415,7 @@ impl CowBatchAction {
                 all_mask,
                 excluded: Default::default(),
                 merges,
+                arrays,
                 cf,
                 dv,
                 tables,
@@ -7348,6 +7740,7 @@ impl CowBatchAction {
             self.excluded = Default::default();
             self.inherited_before = Default::default();
             self.cell_rich = Default::default();
+            self.arrays = None;
         }
         self.notes = batch_notes.filter(|n| !n.is_empty());
         Some((combined, keep_any, meta_sync, touched_spilled))
@@ -7378,7 +7771,11 @@ impl CowBatchAction {
             recalc_journal: None,
             style_only: false,
         };
-        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some();
+        let arrays_changed = self.arrays.as_ref().is_some_and(|arr| {
+            crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                != crate::peer_meta::canonical_legacy_arrays(&arr.after)
+        });
+        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some() || arrays_changed;
         let standalone_rich_count = |all_mask: &crate::model::CellJournal,
                                      rich: &[crate::tx::CellRichDelta]|
          -> usize {
@@ -7399,6 +7796,18 @@ impl CowBatchAction {
                 + standalone_rich_count(&self.all_mask, &self.cell_rich);
             self.cell_rich.clear();
             return Some((applied, false, Vec::new(), false));
+        }
+        if let Some(arr) = &self.arrays
+            && arrays_changed
+        {
+            let expected = if redo {
+                crate::peer_meta::canonical_legacy_arrays(&arr.before)
+            } else {
+                crate::peer_meta::canonical_legacy_arrays(&arr.after)
+            };
+            if crate::peer_meta::canonical_legacy_arrays(&sheet.arrays) != expected {
+                return None;
+            }
         }
         if self.dv.as_ref().is_some_and(|dv| !dv.matches(sheet, redo))
             || (atomic_paste && self.cf.as_ref().is_some_and(|(before, after)| {
@@ -7672,7 +8081,7 @@ impl CowBatchAction {
                     sheet.edited = true;
                 }
             }
-            let meta_sync = if let Some(ref mut note_edit) = self.notes {
+            let mut meta_sync = if let Some(ref mut note_edit) = self.notes {
                 note_edit.apply_history(sheets, redo, &mut applied.skipped)
             } else {
                 Vec::new()
@@ -7684,12 +8093,36 @@ impl CowBatchAction {
             for k in self.all_mask.iter().take(2_001) {
                 applied.touched.push((self.sheet, k.row, k.col));
             }
-            if !touched_spilled && self.tables.is_none() {
+            if let Some(arr) = &self.arrays
+                && arrays_changed
+            {
+                let before_arr = sheets.get(arr.sheet).map(|s| s.arrays.clone());
+                arr.apply(sheets, redo, &mut applied.touched);
+                applied.total_touched = applied.total_touched.max(applied.touched.len());
+                touched_spilled = true;
+                if let Some(b) = before_arr
+                    && let Some(after) = sheets.get(arr.sheet).map(|s| s.arrays.clone())
+                {
+                    let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                    let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                    if cb != ca {
+                        meta_sync.push((
+                            arr.sheet,
+                            crate::sync::SheetMetaKind::LegacyArrays {
+                                before: cb,
+                                after: ca,
+                            },
+                        ));
+                    }
+                }
+            }
+            if !touched_spilled && self.tables.is_none() && !arrays_changed {
                 applied.recalc_journal = Some((self.sheet, self.cell_mask.clone()));
             }
             applied.style_only = self.cell_mask.is_empty()
                 && !touched_spilled
                 && self.merges.is_none()
+                && !arrays_changed
                 && self.refresh_sizes.is_none()
                 && self.notes.is_none()
                 && self.dv.is_none()
@@ -7823,7 +8256,13 @@ impl CowBatchAction {
                                 || sheet.is_declared_dynamic_formula(row, col)
                                     == expected_dynamic.contains(&k))
                     } else if live_is_spill {
-                        if !self.from_snapshots && tgt_is_spill {
+                        let is_cse_tail = redo
+                            && arrays_changed
+                            && self
+                                .arrays
+                                .as_ref()
+                                .is_some_and(|a| is_cse_array_tail(&a.before, row, col));
+                        if !self.from_snapshots && tgt_is_spill && !is_cse_tail {
                             false
                         } else {
                             let exp_is_blank = exp_view.is_none_or(|v| v.is_blank());
@@ -7840,7 +8279,7 @@ impl CowBatchAction {
                             } else {
                                 sheet.style_of(row, col)
                             };
-                            exp_is_blank
+                            (exp_is_blank || is_cse_tail)
                                 && !sheet.rich.contains_key(&(row, col))
                                 && sheet.style_of(row, col) == exp_style
                                 && (!track_any_dynamic
@@ -8281,7 +8720,15 @@ impl CowBatchAction {
                     let tgt_sp = target_spilled.contains(&k);
                     let restore_spilled = if exp_sp != tgt_sp {
                         Some(tgt_sp)
-                    } else if !self.from_snapshots && redo && sheet.spilled.contains(&k) {
+                    } else if redo
+                        && sheet.spilled.contains(&k)
+                        && (!self.from_snapshots
+                            || (arrays_changed
+                                && self
+                                    .arrays
+                                    .as_ref()
+                                    .is_some_and(|a| is_cse_array_tail(&a.before, k.row, k.col))))
+                    {
                         Some(false)
                     } else {
                         None
@@ -8449,10 +8896,35 @@ impl CowBatchAction {
         if let Some(widths) = &mut self.paste_widths {
             meta_sync.extend(widths.apply_with_guard(sheets, redo, guard).0);
         }
+        if let Some(arr) = &self.arrays
+            && arrays_changed
+            && applied.skipped == 0
+        {
+            let before_arr = sheets.get(arr.sheet).map(|s| s.arrays.clone());
+            arr.apply(sheets, redo, &mut applied.touched);
+            applied.total_touched = applied.total_touched.max(applied.touched.len());
+            touched_spilled = true;
+            if let Some(b) = before_arr
+                && let Some(after) = sheets.get(arr.sheet).map(|s| s.arrays.clone())
+            {
+                let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                if cb != ca {
+                    meta_sync.push((
+                        arr.sheet,
+                        crate::sync::SheetMetaKind::LegacyArrays {
+                            before: cb,
+                            after: ca,
+                        },
+                    ));
+                }
+            }
+        }
         applied.style_only = accepted_cell_count == 0
             && !touched_spilled
             && self.cell_mask.is_empty()
             && self.merges.is_none()
+            && !arrays_changed
             && self.refresh_sizes.is_none()
             && self.notes.is_none()
             && self.cell_rich.is_empty()
@@ -8469,6 +8941,7 @@ impl CowBatchAction {
             || !self.row_style_deltas.is_empty()
             || !self.col_style_deltas.is_empty()
             || self.merges.is_some()
+            || arrays_changed
             || self.cf.is_some()
             || self.dv.is_some()
             || self.paste_widths.is_some()
@@ -10244,6 +10717,43 @@ fn restore_structure(
         restored.style_edits.union_from(&extra_style_diff);
         restored.loading = false;
         restored.edited = true;
+        restored.layout_dirty |= live_extra.layout_dirty
+            || restored.rows != live_extra.rows
+            || restored.cols != live_extra.cols
+            || restored.hidden_rows != live_extra.hidden_rows
+            || restored.hidden_rows_user != live_extra.hidden_rows_user
+            || restored.auto_row_heights != live_extra.auto_row_heights
+            || restored.hidden_cols != live_extra.hidden_cols
+            || restored.row_levels != live_extra.row_levels
+            || restored.col_levels != live_extra.col_levels;
+        restored.pictures_dirty |=
+            live_extra.pictures_dirty || restored.pictures != live_extra.pictures;
+        restored.textboxes_dirty |=
+            live_extra.textboxes_dirty || restored.textboxes != live_extra.textboxes;
+        restored.foreign_anchors_dirty |= live_extra.foreign_anchors_dirty
+            || restored.foreign_anchors != live_extra.foreign_anchors;
+        restored.scenarios_dirty |= live_extra.scenarios_dirty
+            || restored.scenarios != live_extra.scenarios
+            || restored.scenario_settings != live_extra.scenario_settings;
+        restored.ignored_errors_dirty |=
+            live_extra.ignored_errors_dirty || restored.ignored_errors != live_extra.ignored_errors;
+        restored.protected_ranges_dirty |= live_extra.protected_ranges_dirty
+            || restored.protected_ranges != live_extra.protected_ranges;
+        restored.outline_pr_dirty |= live_extra.outline_pr_dirty
+            || restored.outline_summary_below != live_extra.outline_summary_below
+            || restored.outline_summary_right != live_extra.outline_summary_right
+            || restored.outline_symbols != live_extra.outline_symbols;
+        restored.tab_color_dirty |=
+            live_extra.tab_color_dirty || restored.tab_color != live_extra.tab_color;
+        restored.protect_dirty |=
+            live_extra.protect_dirty || restored.protection != live_extra.protection;
+        restored.hidden_dirty |= live_extra.hidden_dirty
+            || restored.hidden != live_extra.hidden
+            || restored.very_hidden != live_extra.very_hidden;
+        restored.rich_dirty |= live_extra.rich_dirty || restored.rich != live_extra.rich;
+        restored.hyperlinks_dirty |=
+            live_extra.hyperlinks_dirty || restored.hyperlinks != live_extra.hyperlinks;
+        restored.tables_dirty |= live_extra.tables_dirty || restored.tables != live_extra.tables;
         restored.row_styles_dirty |=
             live_extra.row_styles_dirty || restored.row_styles != live_extra.row_styles;
         restored.col_styles_dirty |=
@@ -10252,6 +10762,16 @@ fn restore_structure(
             || restored.row_styles_dirty
             || restored.col_styles_dirty;
         restored.merges_dirty |= live_extra.merges_dirty || restored.merges != live_extra.merges;
+        restored.cf_dirty |= live_extra.cf_dirty || restored.cf != live_extra.cf;
+        restored.dv_dirty |= live_extra.dv_dirty || restored.dv != live_extra.dv;
+        restored.notes_dirty |= live_extra.notes_dirty || restored.notes != live_extra.notes;
+        restored.threads_dirty |= live_extra.threads_dirty || restored.threads != live_extra.threads;
+        restored.freeze_dirty |= live_extra.freeze_dirty || restored.freeze != live_extra.freeze;
+        restored.filter_dirty |= live_extra.filter_dirty || restored.filter != live_extra.filter;
+        restored.page_dirty |= live_extra.page_dirty || restored.page != live_extra.page;
+        restored.charts_dirty |= live_extra.charts_dirty || restored.charts != live_extra.charts;
+        restored.sparklines_dirty |=
+            live_extra.sparklines_dirty || restored.sparklines != live_extra.sparklines;
         wb.sheets[*extra_si] = restored;
     }
     for foreign in &snap.foreign {
@@ -10334,6 +10854,8 @@ impl Default for UndoStack {
             site: 0,
             last_meta_sync: Vec::new(),
             last_needs_recalc: false,
+            last_filter_adv_explicit: false,
+            last_atomic_refused: false,
         }
     }
 }
@@ -10347,8 +10869,46 @@ impl UndoStack {
         std::mem::take(&mut self.last_meta_sync)
     }
 
+    pub fn has_pending_meta_sync(&self) -> bool {
+        !self.last_meta_sync.is_empty()
+    }
+
     pub fn take_needs_recalc(&mut self) -> bool {
         std::mem::take(&mut self.last_needs_recalc)
+    }
+
+    pub fn take_filter_adv_explicit(&mut self) -> bool {
+        std::mem::take(&mut self.last_filter_adv_explicit)
+    }
+
+    pub fn take_atomic_refused(&mut self) -> bool {
+        std::mem::take(&mut self.last_atomic_refused)
+    }
+
+    pub fn tag_recalc_filter_on_undo(&mut self) {
+        if let Some(entry) = self.done.last_mut() {
+            entry.stamp_mut().recalc_filter_on_undo = true;
+        }
+    }
+
+    pub fn next_needs_filter_recalc(&self, redo: bool) -> bool {
+        let entry = if redo { self.undone.last() } else { self.done.last() };
+        self.next_is_sort(redo) || entry.is_some_and(|e| e.stamp().recalc_filter_on_undo)
+    }
+
+    pub fn next_filter_target_sheet(&self, redo: bool) -> Option<usize> {
+        let entry = if redo { self.undone.last()? } else { self.done.last()? };
+        match entry {
+            Entry::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::Meta(edit)
+                    if edit.filter_table.is_some() || edit.is_sheet_filter_edit() =>
+                {
+                    Some(edit.sheet)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// 记一步。相同格子在一步里只记第一次（后写的 after 覆盖）
@@ -10526,6 +11086,7 @@ impl UndoStack {
             ref rich,
             ref overwritten_spills,
             ref inherited_before,
+            ref arrays,
         } = commit.delta
             && deltas.len() > COW_BATCH_THRESHOLD
             && let Some((cow, cow_bytes)) = CowBatchAction::from_tx_cell_batch(
@@ -10534,6 +11095,7 @@ impl UndoStack {
                 rich,
                 overwritten_spills,
                 inherited_before,
+                arrays,
                 commit.label.clone(),
                 commit.focus,
                 commit.by_site,
@@ -10557,16 +11119,18 @@ impl UndoStack {
                 edit.removed_before.shrink_to_fit();
                 edit.removed_after.shrink_to_fit();
             }
-            crate::tx::TxDelta::CellBatch { deltas, rich, .. } => {
+            crate::tx::TxDelta::CellBatch { deltas, rich, arrays, .. } => {
                 if let Some(v) = std::sync::Arc::get_mut(deltas) {
                     v.shrink_to_fit();
                 }
                 rich.shrink_to_fit();
+                arrays.shrink_to_fit();
             }
-            crate::tx::TxDelta::DataTable { deltas, .. } => {
+            crate::tx::TxDelta::DataTable { deltas, rich, .. } => {
                 if let Some(v) = std::sync::Arc::get_mut(deltas) {
                     v.shrink_to_fit();
                 }
+                rich.shrink_to_fit();
             }
             crate::tx::TxDelta::SparseShift { deltas, .. } => {
                 if let Some(v) = std::sync::Arc::get_mut(deltas) {
@@ -10618,7 +11182,33 @@ impl UndoStack {
                 }
                 deltas.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes()
             }
-            TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, .. } => {
+            TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, arrays, .. } => {
+                let mut arcs = ArcHeapCounter::default();
+                for d in deltas.iter() {
+                    arcs.add_cell_pair(&d.before, &d.after);
+                }
+                let rich_bytes: usize = rich
+                    .iter()
+                    .map(|rd| {
+                        arcs.add_cell_pair(&rd.before_cell, &rd.after_cell);
+                        std::mem::size_of::<crate::tx::CellRichDelta>()
+                            + estimate_rich_runs_opt_bytes(&rd.before_runs)
+                            + estimate_rich_runs_opt_bytes(&rd.after_runs)
+                    })
+                    .sum();
+                let arrays_bytes: usize = arrays
+                    .iter()
+                    .map(|a| (a.before.len() + a.after.len()) * 32)
+                    .sum();
+                deltas.capacity() * std::mem::size_of::<CellDelta>()
+                    + arcs.bytes()
+                    + rich_bytes
+                    + arrays_bytes
+                    + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
+                    + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
+            }
+            TxDelta::CowBatch(prepared) => prepared.payload_bytes(),
+            TxDelta::DataTable { deltas, rich, arrays, .. } => {
                 let mut arcs = ArcHeapCounter::default();
                 for d in deltas.iter() {
                     arcs.add_cell_pair(&d.before, &d.after);
@@ -10635,17 +11225,6 @@ impl UndoStack {
                 deltas.capacity() * std::mem::size_of::<CellDelta>()
                     + arcs.bytes()
                     + rich_bytes
-                    + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
-                    + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
-            }
-            TxDelta::CowBatch(prepared) => prepared.payload_bytes(),
-            TxDelta::DataTable { deltas, arrays, .. } => {
-                let mut arcs = ArcHeapCounter::default();
-                for d in deltas.iter() {
-                    arcs.add_cell_pair(&d.before, &d.after);
-                }
-                deltas.capacity() * std::mem::size_of::<CellDelta>()
-                    + arcs.bytes()
                     + (arrays.before.len() + arrays.after.len()) * 32
             }
             TxDelta::Structure(history) => history.initial_bytes,
@@ -11143,13 +11722,15 @@ impl UndoStack {
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
-    pub fn push_prepared(&mut self, prepared: PreparedAction) {
-        self.push_prepared_inner(prepared, None, None);
+    pub fn push_prepared(&mut self, mut prepared: PreparedAction) {
+        let arrays = std::mem::take(&mut prepared.3);
+        self.push_prepared_inner(prepared, None, None, arrays);
     }
 
     /// Preserve the identity of matched formula results across history compression.
-    pub fn push_prepared_replacement(&mut self, prepared: PreparedAction, before: &Workbook) {
-        self.push_prepared_inner(prepared, Some(before), None);
+    pub fn push_prepared_replacement(&mut self, mut prepared: PreparedAction, before: &Workbook) {
+        let arrays = std::mem::take(&mut prepared.3);
+        self.push_prepared_inner(prepared, Some(before), None, arrays);
     }
 
     pub fn push_prepared_replacement_with_notes(
@@ -11158,7 +11739,26 @@ impl UndoStack {
         before: &Workbook,
         notes: Option<NoteUndoEdit>,
     ) {
+        let arrays = std::mem::take(&mut prepared.3);
+        self.push_prepared_replacement_with_notes_and_arrays(prepared, before, notes, arrays);
+    }
+
+    pub fn push_prepared_replacement_with_notes_and_arrays(
+        &mut self,
+        mut prepared: PreparedAction,
+        before: &Workbook,
+        notes: Option<NoteUndoEdit>,
+        mut arrays: Vec<ArrayEdit>,
+    ) {
+        arrays.extend(std::mem::take(&mut prepared.3));
         let notes = notes.filter(|n| !n.is_empty());
+        let arrays: Vec<ArrayEdit> = arrays
+            .into_iter()
+            .filter(|a| {
+                crate::peer_meta::canonical_legacy_arrays(&a.before)
+                    != crate::peer_meta::canonical_legacy_arrays(&a.after)
+            })
+            .collect();
         if let Some(PrecompressedReplacement {
             mut cow,
             bytes,
@@ -11178,12 +11778,29 @@ impl UndoStack {
                     n.notes.iter().all(|&(si, ..)| si == cow.sheet)
                         && n.threads.iter().all(|&(si, ..)| si == cow.sheet)
                 });
-            if spilled_ok && notes_ok {
+            let mut arr_sheets = HashSet::new();
+            let arrays_ok = arrays.iter().all(|arr| {
+                arr_sheets.insert(arr.sheet)
+                    && cow.iter_sheets().any(|part| part.sheet == arr.sheet)
+            });
+            if spilled_ok && notes_ok && arrays_ok {
                 // Site and rich text are authoritative only after live access checks.
                 cow.set_site_if_zero(self.site);
+                let mut arrays_bytes = 0usize;
+                for arr in arrays {
+                    arrays_bytes = arrays_bytes
+                        .saturating_add((arr.before.len() + arr.after.len()) * 32);
+                    if cow.sheet == arr.sheet {
+                        cow.arrays = Some(arr);
+                    } else if let Some(extra) =
+                        cow.extra_sheets.iter_mut().find(|e| e.sheet == arr.sheet)
+                    {
+                        extra.arrays = Some(arr);
+                    }
+                }
                 let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
                 cow.notes = notes;
-                let total = bytes.saturating_add(notes_bytes);
+                let total = bytes.saturating_add(notes_bytes).saturating_add(arrays_bytes);
                 self.push_done(Entry::CowBatch(next_entry(total), cow));
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
                 // Releasing hundreds of thousands of text references can stall a frame.
@@ -11194,19 +11811,32 @@ impl UndoStack {
                 return;
             }
         }
-        self.push_prepared_inner(prepared, Some(before), notes);
+        self.push_prepared_inner(prepared, Some(before), notes, arrays);
     }
 
     fn push_prepared_inner(
         &mut self,
-        PreparedAction(action, bytes, _): PreparedAction,
+        PreparedAction(action, bytes, _, mut extra_arrays): PreparedAction,
         before: Option<&Workbook>,
         notes: Option<NoteUndoEdit>,
+        mut arrays: Vec<ArrayEdit>,
     ) {
+        arrays.append(&mut extra_arrays);
         let notes = notes.filter(|n| !n.is_empty());
-        if action.is_empty() && notes.is_none() {
+        let arrays: Vec<ArrayEdit> = arrays
+            .into_iter()
+            .filter(|a| {
+                crate::peer_meta::canonical_legacy_arrays(&a.before)
+                    != crate::peer_meta::canonical_legacy_arrays(&a.after)
+            })
+            .collect();
+        if action.is_empty() && notes.is_none() && arrays.is_empty() {
             return;
         }
+        let arrays_bytes: usize = arrays
+            .iter()
+            .map(|a| (a.before.len() + a.after.len()) * 32)
+            .sum();
         // 记下是谁做的：协作时撤销只退自己的
         let mut action = action;
         if action.by_site == 0 {
@@ -11224,26 +11854,63 @@ impl UndoStack {
                     n.notes.iter().all(|&(si, ..)| si == cow.sheet)
                         && n.threads.iter().all(|&(si, ..)| si == cow.sheet)
                 });
-            if notes_ok {
+            let mut arr_sheets = HashSet::new();
+            let arrays_ok = arrays.iter().all(|arr| {
+                arr_sheets.insert(arr.sheet)
+                    && cow.iter_sheets().any(|part| part.sheet == arr.sheet)
+            });
+            if notes_ok && arrays_ok {
                 cow.set_site_if_zero(self.site);
+                for arr in arrays {
+                    if cow.sheet == arr.sheet {
+                        cow.arrays = Some(arr);
+                    } else if let Some(extra) =
+                        cow.extra_sheets.iter_mut().find(|e| e.sheet == arr.sheet)
+                    {
+                        extra.arrays = Some(arr);
+                    }
+                }
                 let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
                 cow.notes = notes;
                 self.push_done(Entry::CowBatch(
-                    next_entry(cow_bytes.saturating_add(notes_bytes)),
+                    next_entry(
+                        cow_bytes
+                            .saturating_add(notes_bytes)
+                            .saturating_add(arrays_bytes),
+                    ),
                     cow,
                 ));
                 offload_action = true;
             } else {
-                let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-                self.push_done(Entry::cells(next_entry(total_bytes), action, None, None, notes));
+                let total_bytes = bytes
+                    + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes)
+                    + arrays_bytes;
+                self.push_done(Entry::cells_with_arrays(
+                    next_entry(total_bytes),
+                    action,
+                    None,
+                    arrays,
+                    notes,
+                ));
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
                 return;
             }
-        } else if notes.is_none() && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
+        } else if notes.is_none()
+            && arrays.is_empty()
+            && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action)
+        {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
-            let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.push_done(Entry::cells(next_entry(total_bytes), action, None, None, notes));
+            let total_bytes = bytes
+                + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes)
+                + arrays_bytes;
+            self.push_done(Entry::cells_with_arrays(
+                next_entry(total_bytes),
+                action,
+                None,
+                arrays,
+                notes,
+            ));
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
             return;
         }
@@ -11599,14 +12266,16 @@ impl UndoStack {
         }
         let (deltas, rich, spills): (&[CellDelta], &[crate::tx::CellRichDelta], &[_]) = match entry {
             Entry::Tx(_, tx) => match &tx.delta {
-                crate::tx::TxDelta::CellBatch { deltas, rich, overwritten_spills, .. } => {
+                crate::tx::TxDelta::CellBatch { deltas, rich, overwritten_spills, arrays, .. }
+                    if arrays.is_empty() =>
+                {
                     (deltas, rich, overwritten_spills)
                 }
                 _ => return result,
             },
             Entry::Cells(_, c)
                 if c.permutation.is_none()
-                    && c.arrays.is_none()
+                    && c.arrays.is_empty()
                     && c.notes.is_none()
                     && c.action.merges.is_none()
                     && c.action.snap_before.is_none()
@@ -11618,7 +12287,8 @@ impl UndoStack {
                 (&c.action.deltas, &[], &[])
             }
             Entry::CowBatch(_, a) if a.permutation.is_none() && a.merges.is_none()
-                && a.notes.is_none() && a.dv.is_none() && a.cf.is_none() => {
+                && a.notes.is_none() && a.dv.is_none() && a.cf.is_none()
+                && a.iter_sheets().all(|p| p.arrays.is_none()) => {
                 // Keep page bitmaps shared even for a million-cell format action.
                 for part in a.iter_sheets() {
                     if !part.style_mask.is_empty() {
@@ -12363,10 +13033,1207 @@ impl UndoStack {
         }
     }
 
-    pub fn undo_workbook(&mut self, wb: &mut Workbook, mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool) -> Option<Applied> {
+    /// Atomically verify sheet protection (`SheetProtection`, `ProtectedRange`, `ProtOp`) and
+    /// workbook structure/window protection (`WorkbookProtection`) against the top undo/redo
+    /// entry's actual target sheet(s) BEFORE popping or mutating anything.
+    pub fn check_next_protection(
+        &mut self,
+        wb: &Workbook,
+        redo: bool,
+        range_allowed: impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+    ) -> Result<(), String> {
+        use crate::protection::ProtOp;
+        use crate::sync::SheetMetaKind;
+        use crate::tx::TxDelta;
+
+        self.settle_before_replay(if redo {
+            BudgetAnchor::UndoneTop
+        } else {
+            BudgetAnchor::DoneTop
+        });
+        let Some(entry) = (if redo { self.undone.last() } else { self.done.last() }) else {
+            return Ok(());
+        };
+
+        let cell_locked = |si: usize, r: u32, c: u32| -> bool {
+            let Some(sh) = wb.sheets.get(si) else {
+                return false;
+            };
+            prot_cell_locked(wb, sh, r, c, &range_allowed)
+        };
+        let check_locked_cell = |si: usize, r: u32, c: u32, what: &str| -> Result<(), String> {
+            if cell_locked(si, r, c) {
+                let name = wb.sheets.get(si).map_or("", |s| s.name.as_str());
+                return Err(format!("工作表「{name}」受保护，不能{what}"));
+            }
+            Ok(())
+        };
+        let check_locked_rect =
+            |si: usize, rect: (u32, u32, u32, u32), what: &str| -> Result<(), String> {
+                if let Some(sh) = wb.sheets.get(si)
+                    && prot_rect_has_locked(wb, sh, rect, &range_allowed)
+                {
+                    return Err(format!("工作表「{}」受保护，不能{what}", sh.name));
+                }
+                Ok(())
+            };
+        let check_delta = |d: &CellDelta, was_spill: bool| -> Result<(), String> {
+            if let Some(sh) = wb.sheets.get(d.sheet)
+                && sh.protection.as_ref().is_some_and(|p| p.sheet)
+            {
+                if d.before_style != d.after_style {
+                    check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                    if wb.styles.get(d.before_style).locked != wb.styles.get(d.after_style).locked {
+                        return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
+                    }
+                }
+                let changes_content = !d.before.same_input(&d.after)
+                    || d.dynamic.is_some_and(|(a, b)| a != b)
+                    || was_spill;
+                if changes_content && prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
+                    return Err(format!("工作表「{}」受保护，不能编辑锁定单元格", sh.name));
+                }
+            }
+            Ok(())
+        };
+        let check_rich_delta = |rd: &crate::tx::CellRichDelta| -> Result<(), String> {
+            if let Some(sh) = wb.sheets.get(rd.sheet)
+                && sh.protection.as_ref().is_some_and(|p| p.sheet)
+            {
+                let runs_changed = rd.before_runs != rd.after_runs;
+                let input_changed = !rd.before_cell.same_input(&rd.after_cell);
+                if runs_changed {
+                    check_sheet_op(wb, rd.sheet, ProtOp::FormatCells, "更改富文本格式")?;
+                }
+                if (runs_changed || input_changed)
+                    && prot_cell_locked(wb, sh, rd.row, rd.col, &range_allowed)
+                {
+                    return Err(format!("工作表「{}」受保护，不能编辑锁定单元格", sh.name));
+                }
+            }
+            Ok(())
+        };
+        let check_merge_edit = |m: &MergeEdit| -> Result<(), String> {
+            for diff in &m.sheets {
+                check_sheet_op(wb, diff.sheet, ProtOp::FormatCells, "合并或取消合并单元格")?;
+                for &rect in diff.added.iter().chain(&diff.removed) {
+                    check_locked_rect(diff.sheet, rect, "修改锁定单元格的合并区域")?;
+                }
+            }
+            Ok(())
+        };
+        let check_array_edit = |arr: &ArrayEdit| -> Result<(), String> {
+            if crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                == crate::peer_meta::canonical_legacy_arrays(&arr.after)
+            {
+                return Ok(());
+            }
+            for &(_, rect) in arr.before.iter().chain(&arr.after) {
+                check_locked_rect(arr.sheet, rect, "修改锁定单元格的数组公式")?;
+            }
+            Ok(())
+        };
+        let check_move_refs = |refs: &MoveReferences, fallback_sheets: &[usize]| -> Result<(), String> {
+            if refs.names_changed() {
+                check_wb_structure_unlocked(wb, "修改定义名称")?;
+            }
+            for &(sheet_id, ..) in refs.chart_edits() {
+                if let Some(si) = wb.sheets.iter().position(|s| s.identity == sheet_id) {
+                    check_sheet_op(wb, si, ProtOp::EditObjects, "编辑图表引用")?;
+                }
+            }
+            if refs.changes_conditional_formats() {
+                for &si in fallback_sheets {
+                    check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
+                }
+            }
+            if refs.changes_pasted_validation() {
+                for &si in fallback_sheets {
+                    if let Some(sh) = wb.sheets.get(si)
+                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                    {
+                        return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        match entry {
+            Entry::Cells(stamp, c) => {
+                let mut touched_sheets: Vec<usize> = c.action.deltas.iter().map(|d| d.sheet).collect();
+                if touched_sheets.is_empty() {
+                    touched_sheets.push(c.action.focus.0);
+                }
+                touched_sheets.sort_unstable();
+                touched_sheets.dedup();
+                if stamp.added_images.is_some() {
+                    for &si in &touched_sheets {
+                        check_sheet_op(wb, si, ProtOp::EditObjects, "编辑单元格图片")?;
+                    }
+                }
+                if let Some(refs) = &stamp.move_refs {
+                    check_move_refs(refs, &touched_sheets)?;
+                }
+                if let Some(snap) = if redo { &c.action.snap_after } else { &c.action.snap_before }
+                    && let Some(sh) = wb.sheets.get(snap.sheet)
+                    && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                {
+                    return Err(format!("工作表「{}」受保护，无法还原整表快照", sh.name));
+                }
+                if let Some(p) = &c.action.pictures {
+                    check_sheet_op(wb, p.sheet, ProtOp::EditObjects, "编辑图片")?;
+                }
+                if let Some(s) = &c.action.shapes {
+                    check_sheet_op(wb, s.sheet, ProtOp::EditObjects, "编辑形状")?;
+                }
+                if let Some(m) = &c.action.merges {
+                    check_merge_edit(m)?;
+                }
+                if let Some((region, _, _)) = c.permutation {
+                    for &si in &touched_sheets {
+                        check_sheet_op(wb, si, ProtOp::Sort, "排序")?;
+                        check_locked_rect(si, region, "排序锁定单元格")?;
+                    }
+                }
+                for arr in &c.arrays {
+                    check_array_edit(arr)?;
+                }
+                for d in &c.action.deltas {
+                    check_delta(d, false)?;
+                }
+                if let Some(notes) = &c.notes {
+                    check_notes_protection(wb, notes, &range_allowed)?;
+                }
+            }
+            Entry::CowBatch(stamp, action) => {
+                for part in action.iter_sheets() {
+                    let si = part.sheet;
+                    if stamp.added_images.is_some() {
+                        check_sheet_op(wb, si, ProtOp::EditObjects, "编辑单元格图片")?;
+                    }
+                    if let Some(notes) = &part.notes {
+                        check_notes_protection(wb, notes, &range_allowed)?;
+                    }
+                    if let Some(m) = &part.merges {
+                        check_merge_edit(m)?;
+                    }
+                    if let Some(arr) = &part.arrays {
+                        check_array_edit(arr)?;
+                    }
+                    let Some(sh) = wb.sheets.get(si) else {
+                        continue;
+                    };
+                    if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                        continue;
+                    }
+                    if part.dv.is_some() {
+                        return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
+                    }
+                    if part.tables.is_some() {
+                        return Err(format!("工作表「{}」受保护，不能修改表格", sh.name));
+                    }
+                    if part.cf.is_some() {
+                        check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
+                    }
+                    if part.paste_widths.is_some() {
+                        check_sheet_op(wb, si, ProtOp::FormatColumns, "更改列宽")?;
+                    }
+                    if !part.row_style_deltas.is_empty() {
+                        check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
+                        check_sheet_op(wb, si, ProtOp::FormatRows, "设置行格式")?;
+                        for &(_, b, a) in &part.row_style_deltas {
+                            if wb.styles.get(b).locked != wb.styles.get(a).locked {
+                                return Err(format!("工作表「{}」受保护，不能更改行锁定状态", sh.name));
+                            }
+                        }
+                    }
+                    if !part.col_style_deltas.is_empty() {
+                        check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
+                        check_sheet_op(wb, si, ProtOp::FormatColumns, "设置列格式")?;
+                        for &(_, b, a) in &part.col_style_deltas {
+                            if wb.styles.get(b).locked != wb.styles.get(a).locked {
+                                return Err(format!("工作表「{}」受保护，不能更改列锁定状态", sh.name));
+                            }
+                        }
+                    }
+                    if !part.style_mask.is_empty() {
+                        check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
+                        for k in part.style_mask.iter() {
+                            if part.excluded.contains(&k) {
+                                continue;
+                            }
+                            let bs = effective_snapshot_style(
+                                &part.before_styles,
+                                &part.before_row_styles,
+                                &part.before_col_styles,
+                                k.row,
+                                k.col,
+                            );
+                            let as_ = effective_snapshot_style(
+                                &part.after_styles,
+                                &part.after_row_styles,
+                                &part.after_col_styles,
+                                k.row,
+                                k.col,
+                            );
+                            if wb.styles.get(bs).locked != wb.styles.get(as_).locked {
+                                return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
+                            }
+                        }
+                    }
+                    if let Some((region, _, _)) = part.permutation {
+                        check_sheet_op(wb, si, ProtOp::Sort, "排序")?;
+                        check_locked_rect(si, region, "排序锁定单元格")?;
+                    }
+                    if !part.cell_mask.is_empty() {
+                        for k in part.cell_mask.iter() {
+                            if part.excluded.contains(&k) {
+                                continue;
+                            }
+                            if prot_cell_locked(wb, sh, k.row, k.col, &range_allowed) {
+                                return Err(format!("工作表「{}」受保护，不能编辑锁定单元格", sh.name));
+                            }
+                        }
+                    }
+                    for rd in &part.cell_rich {
+                        check_rich_delta(rd)?;
+                    }
+                }
+            }
+            Entry::NumericSort(_, action) => {
+                let si = action.sort.sheet();
+                check_sheet_op(wb, si, ProtOp::Sort, "排序")?;
+                check_locked_rect(si, action.sort.region(), "排序锁定单元格")?;
+                if let Some(notes) = &action.notes {
+                    check_notes_protection(wb, notes, &range_allowed)?;
+                }
+            }
+            Entry::ShapeDiff(_, diff) => {
+                check_sheet_op(wb, diff.sheet, ProtOp::EditObjects, "编辑形状")?;
+            }
+            Entry::ChartDiff(_, diff) => {
+                check_sheet_op(wb, diff.sheet, ProtOp::EditObjects, "编辑图表")?;
+            }
+            Entry::CompactPivot(_, cp) => {
+                if !cp.inserted_sheets.is_empty() {
+                    check_wb_structure_unlocked(wb, "增删透视表工作表")?;
+                }
+                let inserted_set: HashSet<usize> =
+                    cp.inserted_sheets.iter().map(|(i, _)| *i).collect();
+                let mut pivot_sheets = std::collections::BTreeSet::new();
+                if cp.inserted_sheets.is_empty() {
+                    pivot_sheets.insert(cp.target_sheet);
+                }
+                match &cp.deltas {
+                    CompactPivotDeltas::Compact(c) => {
+                        if !inserted_set.contains(&c.sheet) {
+                            pivot_sheets.insert(c.sheet);
+                        }
+                    }
+                    CompactPivotDeltas::Raw(raw) => {
+                        for d in raw {
+                            if !inserted_set.contains(&d.sheet) {
+                                pivot_sheets.insert(d.sheet);
+                            }
+                        }
+                    }
+                }
+                for si in pivot_sheets {
+                    check_sheet_op(wb, si, ProtOp::PivotTables, "操作数据透视表")?;
+                }
+                for lc in &cp.linked_charts {
+                    if let Some(si) = wb.sheets.iter().position(|s| s.identity == lc.sheet_id) {
+                        check_sheet_op(wb, si, ProtOp::EditObjects, "编辑透视图")?;
+                    }
+                }
+                if let Some(reloc) = &cp.relocation {
+                    check_move_refs(&reloc.references, &[cp.target_sheet])?;
+                    check_notes_protection(wb, &reloc.annotations, &range_allowed)?;
+                }
+            }
+            Entry::Tx(stamp, tx) => match &tx.delta {
+                TxDelta::CellBatch {
+                    deltas,
+                    rich,
+                    overwritten_spills,
+                    arrays,
+                    ..
+                } => {
+                    if stamp.added_images.is_some() {
+                        let mut img_sheets: Vec<usize> = deltas.iter().map(|d| d.sheet).collect();
+                        if img_sheets.is_empty() {
+                            img_sheets.push(tx.focus.0);
+                        }
+                        img_sheets.sort_unstable();
+                        img_sheets.dedup();
+                        for si in img_sheets {
+                            check_sheet_op(wb, si, ProtOp::EditObjects, "编辑单元格图片")?;
+                        }
+                    }
+                    for arr in arrays {
+                        check_array_edit(arr)?;
+                    }
+                    for d in deltas.iter() {
+                        let was_spill = overwritten_spills
+                            .binary_search(&(d.sheet, d.row, d.col))
+                            .is_ok();
+                        check_delta(d, was_spill)?;
+                    }
+                    for rd in rich {
+                        check_rich_delta(rd)?;
+                    }
+                }
+                TxDelta::SparseShift { deltas, .. } => {
+                    for d in deltas.iter() {
+                        check_delta(d, false)?;
+                    }
+                }
+                TxDelta::DataTable { deltas, rich, arrays, .. } => {
+                    check_array_edit(arrays)?;
+                    for d in deltas.iter() {
+                        check_delta(d, false)?;
+                    }
+                    for rd in rich {
+                        check_rich_delta(rd)?;
+                    }
+                }
+                TxDelta::Meta(edit) => {
+                    if !edit.batch_tab_colors.is_empty() {
+                        check_wb_structure_unlocked(wb, "更改工作表标签颜色")?;
+                    }
+                    if edit.names.is_some() {
+                        check_wb_structure_unlocked(wb, "修改定义名称")?;
+                    }
+                    let si = edit.sheet;
+                    if let Some(sh) = wb.sheets.get(si)
+                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                    {
+                        if edit.page_breaks.is_some() {
+                            return Err(format!("工作表「{}」受保护，不能更改分页符", sh.name));
+                        }
+                        if !edit.col_widths.is_empty() || !edit.hidden_cols.is_empty() {
+                            check_sheet_op(wb, si, ProtOp::FormatColumns, "设置列格式")?;
+                        }
+                        if !edit.row_heights.is_empty()
+                            || !edit.row_height_auto.is_empty()
+                            || !edit.hidden_rows_user.is_empty()
+                        {
+                            check_sheet_op(wb, si, ProtOp::FormatRows, "设置行格式")?;
+                        }
+                        if let Some((rb, ra, cb, ca)) = &edit.outline {
+                            if rb != ra {
+                                check_sheet_op(wb, si, ProtOp::FormatRows, "更改行分级显示")?;
+                            }
+                            if cb != ca {
+                                check_sheet_op(wb, si, ProtOp::FormatColumns, "更改列分级显示")?;
+                            }
+                        }
+                        for &((r, c), ..) in &edit.notes {
+                            check_locked_cell(si, r, c, "编辑锁定单元格的批注")?;
+                        }
+                        for &((r, c), ..) in &edit.threads {
+                            check_locked_cell(si, r, c, "编辑锁定单元格的批注会话")?;
+                        }
+                        for &((r, c), ..) in &edit.ignored_errors {
+                            check_locked_cell(si, r, c, "更改锁定单元格的错误忽略状态")?;
+                        }
+                        if edit.cf.is_some() {
+                            check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
+                        }
+                        if edit.filter.is_some() || edit.filter_table.is_some() {
+                            check_sheet_op(wb, si, ProtOp::AutoFilter, "使用自动筛选")?;
+                        }
+                        if edit.tables.is_some() {
+                            return Err(format!("工作表「{}」受保护，不能修改表格", sh.name));
+                        }
+                        if edit.dv.is_some() {
+                            return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
+                        }
+                        if edit.sparklines.is_some() {
+                            check_sheet_op(wb, si, ProtOp::EditObjects, "编辑迷你图")?;
+                        }
+                        for ((r, c), bc, ac, br, ar) in &edit.rich {
+                            if br != ar {
+                                check_sheet_op(wb, si, ProtOp::FormatCells, "更改富文本格式")?;
+                            }
+                            if !bc.same_input(ac) || br != ar {
+                                check_locked_cell(si, *r, *c, "编辑锁定单元格")?;
+                            }
+                        }
+                        for ((r, c), before, after) in &edit.hyperlinks {
+                            check_sheet_op(wb, si, ProtOp::InsertHyperlinks, "编辑超链接")?;
+                            check_locked_cell(si, *r, *c, "编辑锁定单元格的超链接")?;
+                            for link in before.iter().chain(after) {
+                                check_locked_rect(si, link.rect((*r, *c)), "编辑锁定单元格的超链接")?;
+                            }
+                        }
+                    }
+                    for k in &edit.kinds {
+                        match k {
+                            SheetMetaKind::TabColor { .. } => {
+                                check_wb_structure_unlocked(wb, "更改工作表标签颜色")?;
+                            }
+                            SheetMetaKind::Freeze(_) => {
+                                if wb.protection.as_ref().is_some_and(|p| p.lock_windows) {
+                                    return Err("工作簿窗口受保护，不能更改冻结窗格".into());
+                                }
+                            }
+                            SheetMetaKind::PageSetup { .. } => {
+                                if let Some(sh) = wb.sheets.get(si)
+                                    && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                                {
+                                    return Err(format!("工作表「{}」受保护，不能更改页面设置", sh.name));
+                                }
+                            }
+                            SheetMetaKind::ColWidths(_) | SheetMetaKind::HiddenCols(_) => {
+                                check_sheet_op(wb, si, ProtOp::FormatColumns, "设置列格式")?;
+                            }
+                            SheetMetaKind::RowHeights(_)
+                            | SheetMetaKind::RowHeightsAuto(_)
+                            | SheetMetaKind::HiddenRows(_) => {
+                                check_sheet_op(wb, si, ProtOp::FormatRows, "设置行格式")?;
+                            }
+                            SheetMetaKind::AutoFilter { .. }
+                            | SheetMetaKind::SheetFilter { .. }
+                            | SheetMetaKind::TableFilter { .. } => {
+                                check_sheet_op(wb, si, ProtOp::AutoFilter, "使用自动筛选")?;
+                            }
+                            SheetMetaKind::Sparklines { .. } => {
+                                check_sheet_op(wb, si, ProtOp::EditObjects, "编辑迷你图")?;
+                            }
+                            SheetMetaKind::Scenarios { .. } => {
+                                check_sheet_op(wb, si, ProtOp::EditScenarios, "编辑方案")?;
+                            }
+                            SheetMetaKind::Outline { before, after } => {
+                                if let Some(sh) = wb.sheets.get(si)
+                                    && let Some(p) = sh.protection.as_ref().filter(|p| p.sheet)
+                                {
+                                    if before.row_levels != after.row_levels
+                                        && !p.can(ProtOp::FormatRows)
+                                    {
+                                        return Err(format!("工作表「{}」受保护，不能更改行分级显示", sh.name));
+                                    }
+                                    if before.col_levels != after.col_levels
+                                        && !p.can(ProtOp::FormatColumns)
+                                    {
+                                        return Err(format!("工作表「{}」受保护，不能更改列分级显示", sh.name));
+                                    }
+                                    let pr_changed = before.summary_below != after.summary_below
+                                        || before.summary_right != after.summary_right
+                                        || before.symbols != after.symbols;
+                                    if pr_changed
+                                        && !p.can(ProtOp::FormatRows)
+                                        && !p.can(ProtOp::FormatColumns)
+                                    {
+                                        return Err(format!("工作表「{}」受保护，不能更改分级显示设置", sh.name));
+                                    }
+                                }
+                            }
+                            SheetMetaKind::Note { row, col, .. }
+                            | SheetMetaKind::ThreadChange { row, col, .. } => {
+                                check_locked_cell(si, *row, *col, "编辑锁定单元格的批注")?;
+                            }
+                            SheetMetaKind::IgnoredErrors(items) => {
+                                for &(r, c, _) in items {
+                                    check_locked_cell(si, r, c, "更改锁定单元格的错误忽略状态")?;
+                                }
+                            }
+                            SheetMetaKind::LegacyArrays { before, after } => {
+                                for &(_, rect) in before.iter().chain(after) {
+                                    check_locked_rect(si, rect, "修改锁定单元格的数组公式")?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TxDelta::Structure(history) => {
+                    if let Some((before, after)) = history.snapshots() {
+                        let (expected, desired) = if redo { (before, after) } else { (after, before) };
+                        if expected.names != desired.names {
+                            check_wb_structure_unlocked(wb, "修改定义名称")?;
+                        }
+                        let si = desired.sheet;
+                        if let Some(sh) = wb.sheets.get(si)
+                            && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                        {
+                            if let Some(mv) = expected.movement {
+                                match mv.axis {
+                                    crate::refs::Axis::Row => {
+                                        check_sheet_op(wb, si, ProtOp::InsertRows, "移动行")?;
+                                        check_sheet_op(wb, si, ProtOp::DeleteRows, "移动行")?;
+                                    }
+                                    crate::refs::Axis::Col => {
+                                        check_sheet_op(wb, si, ProtOp::InsertColumns, "移动列")?;
+                                        check_sheet_op(wb, si, ProtOp::DeleteColumns, "移动列")?;
+                                    }
+                                }
+                            } else if expected.shift.row_filter.is_some()
+                                || expected.shift.col_filter.is_some()
+                            {
+                                let (ur2, uc2) = sh
+                                    .used_bounds()
+                                    .map(|(_, _, r2, c2)| (r2, c2))
+                                    .unwrap_or((0, 0));
+                                let ray = if let Some((r1, r2)) = expected.shift.row_filter {
+                                    let c2 = uc2.max(expected.shift.at.saturating_add(expected.shift.n));
+                                    (r1, expected.shift.at, r2, c2.min(crate::sync::MAX_COLS - 1))
+                                } else {
+                                    let (c1, c2) = expected.shift.col_filter.unwrap();
+                                    let r2 = ur2.max(expected.shift.at.saturating_add(expected.shift.n));
+                                    (expected.shift.at, c1, r2.min(crate::sync::MAX_ROWS - 1), c2)
+                                };
+                                check_locked_rect(si, ray, "移动锁定单元格")?;
+                                if expected.target.merges != desired.target.merges
+                                    || expected.target.cf != desired.target.cf
+                                {
+                                    check_sheet_op(wb, si, ProtOp::FormatCells, "更改格式或合并")?;
+                                }
+                                if expected.target.dv != desired.target.dv
+                                    || expected.target.tables != desired.target.tables
+                                {
+                                    return Err(format!("工作表「{}」受保护，不能修改数据验证或表格", sh.name));
+                                }
+                                if expected.target.filter != desired.target.filter {
+                                    check_sheet_op(wb, si, ProtOp::AutoFilter, "更改筛选")?;
+                                }
+                                if !chart_refs_match(&expected.target.charts, &desired.target.charts, true)
+                                    || expected.target.pictures != desired.target.pictures
+                                    || expected.target.textboxes != desired.target.textboxes
+                                    || expected.target.sparklines != desired.target.sparklines
+                                {
+                                    check_sheet_op(wb, si, ProtOp::EditObjects, "编辑对象")?;
+                                }
+                            } else {
+                                match (expected.shift.axis, expected.shift.delete) {
+                                    (crate::refs::Axis::Row, false) => {
+                                        check_sheet_op(wb, si, ProtOp::InsertRows, "插入行")?;
+                                    }
+                                    (crate::refs::Axis::Row, true) => {
+                                        check_sheet_op(wb, si, ProtOp::DeleteRows, "删除行")?;
+                                    }
+                                    (crate::refs::Axis::Col, false) => {
+                                        check_sheet_op(wb, si, ProtOp::InsertColumns, "插入列")?;
+                                    }
+                                    (crate::refs::Axis::Col, true) => {
+                                        check_sheet_op(wb, si, ProtOp::DeleteColumns, "删除列")?;
+                                    }
+                                }
+                            }
+                        }
+                        if expected.pivots != desired.pivots {
+                            let mut piv_sheets = std::collections::BTreeSet::new();
+                            for p in expected.pivots.iter().chain(&desired.pivots) {
+                                let in_exp = expected.pivots.iter().any(|e| e == p);
+                                let in_des = desired.pivots.iter().any(|d| d == p);
+                                if in_exp != in_des {
+                                    piv_sheets.insert(p.target_sheet);
+                                }
+                            }
+                            for psi in piv_sheets {
+                                check_sheet_op(wb, psi, ProtOp::PivotTables, "修改数据透视表")?;
+                            }
+                        }
+                        for (extra_si, desired_extra) in &desired.extra_sheets {
+                            if let Some(live_extra) = wb.sheets.get(*extra_si)
+                                && live_extra.protection.as_ref().is_some_and(|p| p.sheet)
+                            {
+                                let changed = !target_matches(live_extra, desired_extra)
+                                    || !sheet_inputs_match(live_extra, desired_extra);
+                                if changed {
+                                    return Err(format!(
+                                        "工作表「{}」受保护，无法还原关联结构改动",
+                                        live_extra.name
+                                    ));
+                                }
+                            }
+                        }
+                        for scope in expected.foreign.iter().chain(&desired.foreign) {
+                            let Some(sh) = wb.sheets.get(scope.sheet) else {
+                                continue;
+                            };
+                            if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                                continue;
+                            }
+                            for (k, _, _) in &scope.cells {
+                                check_locked_cell(scope.sheet, k.row, k.col, "改写锁定公式单元格")?;
+                            }
+                            if scope.cf.is_some() {
+                                check_sheet_op(wb, scope.sheet, ProtOp::FormatCells, "更改条件格式")?;
+                            }
+                            if scope.dv.is_some() {
+                                return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
+                            }
+                            if scope.charts.is_some() || scope.sparklines.is_some() {
+                                check_sheet_op(wb, scope.sheet, ProtOp::EditObjects, "编辑图表或迷你图")?;
+                            }
+                            if scope.hyperlinks.is_some() {
+                                check_sheet_op(wb, scope.sheet, ProtOp::InsertHyperlinks, "编辑超链接")?;
+                            }
+                        }
+                    }
+                }
+                TxDelta::SheetTab { .. } => {
+                    check_wb_structure_unlocked(wb, "修改工作表结构")?;
+                }
+                TxDelta::Chart(edit) => {
+                    check_sheet_op(wb, edit.sheet, ProtOp::EditObjects, "编辑图表")?;
+                }
+                TxDelta::Canvas(edit) => {
+                    check_sheet_op(wb, edit.sheet, ProtOp::EditObjects, "编辑对象")?;
+                }
+                TxDelta::Pivot(edit) => {
+                    if !edit.inserted_sheets.is_empty() {
+                        check_wb_structure_unlocked(wb, "增删透视表工作表")?;
+                    }
+                    let inserted_set: HashSet<usize> =
+                        edit.inserted_sheets.iter().map(|(i, _)| *i).collect();
+                    let mut pivot_sheets = std::collections::BTreeSet::new();
+                    if edit.inserted_sheets.is_empty() {
+                        pivot_sheets.insert(edit.target_sheet);
+                    }
+                    for d in &edit.deltas {
+                        if !inserted_set.contains(&d.sheet) {
+                            pivot_sheets.insert(d.sheet);
+                        }
+                    }
+                    for p in edit.pivots_before.iter().chain(&edit.pivots_after) {
+                        let in_b = edit.pivots_before.iter().any(|x| x == p);
+                        let in_a = edit.pivots_after.iter().any(|x| x == p);
+                        if in_b != in_a && !inserted_set.contains(&p.target_sheet) {
+                            pivot_sheets.insert(p.target_sheet);
+                        }
+                    }
+                    for si in pivot_sheets {
+                        check_sheet_op(wb, si, ProtOp::PivotTables, "操作数据透视表")?;
+                    }
+                    for lc in &edit.linked_charts {
+                        if let Some(si) = wb.sheets.iter().position(|s| s.identity == lc.sheet_id) {
+                            check_sheet_op(wb, si, ProtOp::EditObjects, "编辑透视图")?;
+                        }
+                    }
+                    if let Some(reloc) = &edit.relocation {
+                        check_move_refs(&reloc.references, &[edit.target_sheet])?;
+                        check_notes_protection(wb, &reloc.annotations, &range_allowed)?;
+                    }
+                }
+                TxDelta::DefinedNames { .. } => {
+                    check_wb_structure_unlocked(wb, "修改定义名称")?;
+                }
+                TxDelta::Table { patch, .. } => {
+                    patch.check_protection_and_conflicts(wb, redo)?;
+                }
+                TxDelta::ImageBatch(edit) => {
+                    let si = wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.identity == edit.sheet_id)
+                        .unwrap_or(edit.sheet);
+                    if !edit.added_images.is_empty()
+                        || !edit.retired_images.is_empty()
+                        || edit.pictures.is_some()
+                    {
+                        check_sheet_op(wb, si, ProtOp::EditObjects, "编辑图片")?;
+                    }
+                    if !edit.row_heights.is_empty() {
+                        check_sheet_op(wb, si, ProtOp::FormatRows, "调整行高")?;
+                    }
+                    for d in &edit.cell_deltas {
+                        check_delta(d, false)?;
+                    }
+                }
+                TxDelta::WorkbookSlim(edit) => {
+                    if edit.names.is_some() {
+                        check_wb_structure_unlocked(wb, "修改定义名称")?;
+                    }
+                    for s in &edit.sheets {
+                        let Some(sh) = wb.sheets.get(s.sheet) else {
+                            continue;
+                        };
+                        if sh.identity != s.sheet_identity
+                            || !sh.protection.as_ref().is_some_and(|p| p.sheet)
+                        {
+                            continue;
+                        }
+                        if s.styles.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                        }
+                        if s.row_styles.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatRows, "设置行格式")?;
+                        }
+                        if s.col_styles.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatColumns, "设置列格式")?;
+                        }
+                        if s.rows.is_some() || s.auto_row_heights.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatRows, "设置行格式")?;
+                        }
+                        if s.cols.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::FormatColumns, "设置列格式")?;
+                        }
+                        if s.pictures.is_some() {
+                            check_sheet_op(wb, s.sheet, ProtOp::EditObjects, "编辑图片")?;
+                        }
+                    }
+                }
+                TxDelta::CascadeValidation(edit) => {
+                    if let Some(sh) = wb
+                        .sheets
+                        .get(edit.target_sheet)
+                        .filter(|s| s.identity == edit.target_sheet_id)
+                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                    {
+                        return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
+                    }
+                    if edit.names_before != edit.names_after {
+                        check_wb_structure_unlocked(wb, "修改定义名称")?;
+                    }
+                    match &edit.helper {
+                        crate::cascade_dv::CascadeHelperUndo::AppendedSheet { .. } => {
+                            check_wb_structure_unlocked(wb, "增删工作表")?;
+                        }
+                        crate::cascade_dv::CascadeHelperUndo::AreaCells { deltas, .. } => {
+                            for d in deltas.iter() {
+                                check_delta(d, false)?;
+                            }
+                        }
+                    }
+                }
+                TxDelta::DiagonalHeader(edit) => {
+                    if let Some(si) = wb.sheets.iter().position(|s| s.identity == edit.sheet_id)
+                        && let Some(sh) = wb.sheets.get(si)
+                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                    {
+                        let (r, c) = edit.anchor;
+                        if edit.cell_change.is_some() || edit.dynamic_change.is_some() {
+                            check_locked_cell(si, r, c, "编辑锁定单元格")?;
+                        }
+                        if edit.style_before != Some(edit.style_after)
+                            || edit.rich_before != edit.rich_after
+                        {
+                            check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
+                            let before_sid = edit.style_before.unwrap_or_else(|| {
+                                sh.row_styles
+                                    .get(&r)
+                                    .or_else(|| sh.col_styles.get(&c))
+                                    .copied()
+                                    .unwrap_or(0)
+                            });
+                            if wb.styles.get(before_sid).locked
+                                != wb.styles.get(edit.style_after).locked
+                            {
+                                return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
+                            }
+                        }
+                        if edit.col_width.is_some() {
+                            check_sheet_op(wb, si, ProtOp::FormatColumns, "调整列宽")?;
+                        }
+                        if edit.row_height.is_some() {
+                            check_sheet_op(wb, si, ProtOp::FormatRows, "调整行高")?;
+                        }
+                        if edit.textboxes.is_some() {
+                            check_sheet_op(wb, si, ProtOp::EditObjects, "编辑对象")?;
+                        }
+                    }
+                }
+                TxDelta::RoomPatch { .. } | TxDelta::CowBatch(_) => {}
+            },
+        }
+        Ok(())
+    }
+
+    /// Read-only check for transient collaborative edit-lock conflicts on the top undo/redo
+    /// entry. Returns `Some((sheet, row, col))` WITHOUT popping or mutating the history stack
+    /// so callers can refuse transiently and keep the entry intact for retry once the peer
+    /// releases its lock.
+    pub fn next_transient_lock_conflict(
+        &self,
+        redo: bool,
+        mut cell_locked: impl FnMut(usize, u32, u32) -> bool,
+        mut rect_locked: impl FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>,
+    ) -> Option<(usize, u32, u32)> {
+        use crate::tx::TxDelta;
+        let entry = if redo { self.undone.last()? } else { self.done.last()? };
+        let check_notes = |notes: &NoteUndoEdit,
+                           cell_locked: &mut dyn FnMut(usize, u32, u32) -> bool,
+                           rect_locked: &mut dyn FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>|
+         -> Option<(usize, u32, u32)> {
+            for &(si, (r, c), ..) in &notes.notes {
+                if cell_locked(si, r, c) {
+                    return Some((si, r, c));
+                }
+            }
+            for &(si, (r, c), ..) in &notes.threads {
+                if cell_locked(si, r, c) {
+                    return Some((si, r, c));
+                }
+            }
+            for (si, (r, c), before, after) in &notes.links {
+                if cell_locked(*si, *r, *c) {
+                    return Some((*si, *r, *c));
+                }
+                for link in before.iter().chain(after) {
+                    if let Some((lr, lc)) = rect_locked(*si, link.rect((*r, *c))) {
+                        return Some((*si, lr, lc));
+                    }
+                }
+            }
+            for &(si, (r, c), ..) in &notes.rich {
+                if cell_locked(si, r, c) {
+                    return Some((si, r, c));
+                }
+            }
+            None
+        };
+        let check_merges = |m: &MergeEdit,
+                            rect_locked: &mut dyn FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>|
+         -> Option<(usize, u32, u32)> {
+            for diff in &m.sheets {
+                for &rect in diff.added.iter().chain(&diff.removed) {
+                    if let Some((r, c)) = rect_locked(diff.sheet, rect) {
+                        return Some((diff.sheet, r, c));
+                    }
+                }
+            }
+            None
+        };
+        let check_arrays = |arr: &ArrayEdit,
+                            rect_locked: &mut dyn FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>|
+         -> Option<(usize, u32, u32)> {
+            if crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                == crate::peer_meta::canonical_legacy_arrays(&arr.after)
+            {
+                return None;
+            }
+            for &(_, rect) in arr.before.iter().chain(&arr.after) {
+                if let Some((r, c)) = rect_locked(arr.sheet, rect) {
+                    return Some((arr.sheet, r, c));
+                }
+            }
+            None
+        };
+
+        match entry {
+            Entry::Cells(_, c) => {
+                for d in &c.action.deltas {
+                    if cell_locked(d.sheet, d.row, d.col) {
+                        return Some((d.sheet, d.row, d.col));
+                    }
+                }
+                if let Some(m) = &c.action.merges
+                    && let Some(hit) = check_merges(m, &mut rect_locked)
+                {
+                    return Some(hit);
+                }
+                if let Some((region, _, _)) = c.permutation
+                    && let Some((r, col)) = rect_locked(c.action.focus.0, region)
+                {
+                    return Some((c.action.focus.0, r, col));
+                }
+                for arr in &c.arrays {
+                    if let Some(hit) = check_arrays(arr, &mut rect_locked) {
+                        return Some(hit);
+                    }
+                }
+                if let Some(notes) = &c.notes
+                    && let Some(hit) = check_notes(notes, &mut cell_locked, &mut rect_locked)
+                {
+                    return Some(hit);
+                }
+                if let Some(snap) = if redo { &c.action.snap_after } else { &c.action.snap_before }
+                    && let Some((r, col)) = rect_locked(
+                        snap.sheet,
+                        (0, 0, crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1),
+                    )
+                {
+                    return Some((snap.sheet, r, col));
+                }
+                None
+            }
+            Entry::CowBatch(_, action) => {
+                for part in action.iter_sheets() {
+                    let si = part.sheet;
+                    if let Some(bbox) = journal_bbox(&part.all_mask)
+                        && let Some((lr, lc)) = rect_locked(si, bbox)
+                    {
+                        let k = CellRef::new(lr, lc);
+                        if part.all_mask.contains(&k) && !part.excluded.contains(&k) {
+                            return Some((si, lr, lc));
+                        }
+                        for cell in part.all_mask.iter() {
+                            if !part.excluded.contains(&cell) && cell_locked(si, cell.row, cell.col)
+                            {
+                                return Some((si, cell.row, cell.col));
+                            }
+                        }
+                    }
+                    for rd in &part.cell_rich {
+                        if cell_locked(rd.sheet, rd.row, rd.col) {
+                            return Some((rd.sheet, rd.row, rd.col));
+                        }
+                    }
+                    if let Some(m) = &part.merges
+                        && let Some(hit) = check_merges(m, &mut rect_locked)
+                    {
+                        return Some(hit);
+                    }
+                    if let Some(arr) = &part.arrays
+                        && let Some(hit) = check_arrays(arr, &mut rect_locked)
+                    {
+                        return Some(hit);
+                    }
+                    for &(r, _, _) in &part.row_style_deltas {
+                        if let Some((lr, lc)) = rect_locked(si, (r, 0, r, crate::sync::MAX_COLS - 1))
+                        {
+                            return Some((si, lr, lc));
+                        }
+                    }
+                    for &(c, _, _) in &part.col_style_deltas {
+                        if let Some((lr, lc)) = rect_locked(si, (0, c, crate::sync::MAX_ROWS - 1, c))
+                        {
+                            return Some((si, lr, lc));
+                        }
+                    }
+                    if let Some((region, _, _)) = part.permutation
+                        && let Some((lr, lc)) = rect_locked(si, region)
+                    {
+                        return Some((si, lr, lc));
+                    }
+                    if let Some(notes) = &part.notes
+                        && let Some(hit) = check_notes(notes, &mut cell_locked, &mut rect_locked)
+                    {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            Entry::NumericSort(_, action) => {
+                let si = action.sort.sheet();
+                if let Some((lr, lc)) = rect_locked(si, action.sort.region()) {
+                    if !action.excluded.contains(&(lr, lc)) {
+                        return Some((si, lr, lc));
+                    }
+                    for d in action.sort.deltas() {
+                        if !action.excluded.contains(&(d.row, d.col))
+                            && cell_locked(si, d.row, d.col)
+                        {
+                            return Some((si, d.row, d.col));
+                        }
+                    }
+                }
+                if let Some(notes) = &action.notes {
+                    return check_notes(notes, &mut cell_locked, &mut rect_locked);
+                }
+                None
+            }
+            Entry::CompactPivot(_, cp) => {
+                match &cp.deltas {
+                    CompactPivotDeltas::Compact(c) => {
+                        if let Some(bbox) = journal_bbox(&c.coords)
+                            && let Some((lr, lc)) = rect_locked(c.sheet, bbox)
+                        {
+                            let k = CellRef::new(lr, lc);
+                            if c.coords.contains(&k) {
+                                return Some((c.sheet, lr, lc));
+                            }
+                            for cell in c.coords.iter() {
+                                if cell_locked(c.sheet, cell.row, cell.col) {
+                                    return Some((c.sheet, cell.row, cell.col));
+                                }
+                            }
+                        }
+                    }
+                    CompactPivotDeltas::Raw(raw) => {
+                        for d in raw {
+                            if cell_locked(d.sheet, d.row, d.col) {
+                                return Some((d.sheet, d.row, d.col));
+                            }
+                        }
+                    }
+                }
+                if let Some(reloc) = &cp.relocation {
+                    return check_notes(&reloc.annotations, &mut cell_locked, &mut rect_locked);
+                }
+                None
+            }
+            Entry::Tx(_, tx) => match &tx.delta {
+                TxDelta::CellBatch {
+                    deltas,
+                    rich,
+                    arrays,
+                    ..
+                } => {
+                    for d in deltas.iter() {
+                        if cell_locked(d.sheet, d.row, d.col) {
+                            return Some((d.sheet, d.row, d.col));
+                        }
+                    }
+                    for rd in rich {
+                        if cell_locked(rd.sheet, rd.row, rd.col) {
+                            return Some((rd.sheet, rd.row, rd.col));
+                        }
+                    }
+                    for arr in arrays {
+                        if let Some(hit) = check_arrays(arr, &mut rect_locked) {
+                            return Some(hit);
+                        }
+                    }
+                    None
+                }
+                TxDelta::SparseShift { deltas, .. } => deltas
+                    .iter()
+                    .find(|d| cell_locked(d.sheet, d.row, d.col))
+                    .map(|d| (d.sheet, d.row, d.col)),
+                TxDelta::DataTable {
+                    deltas,
+                    rich,
+                    arrays,
+                    ..
+                } => {
+                    for d in deltas.iter() {
+                        if cell_locked(d.sheet, d.row, d.col) {
+                            return Some((d.sheet, d.row, d.col));
+                        }
+                    }
+                    for rd in rich {
+                        if cell_locked(rd.sheet, rd.row, rd.col) {
+                            return Some((rd.sheet, rd.row, rd.col));
+                        }
+                    }
+                    check_arrays(arrays, &mut rect_locked)
+                }
+                TxDelta::Meta(edit) => {
+                    let si = edit.sheet;
+                    for &((r, c), ..) in &edit.notes {
+                        if cell_locked(si, r, c) {
+                            return Some((si, r, c));
+                        }
+                    }
+                    for &((r, c), ..) in &edit.threads {
+                        if cell_locked(si, r, c) {
+                            return Some((si, r, c));
+                        }
+                    }
+                    for &((r, c), ..) in &edit.rich {
+                        if cell_locked(si, r, c) {
+                            return Some((si, r, c));
+                        }
+                    }
+                    for ((r, c), before, after) in &edit.hyperlinks {
+                        if cell_locked(si, *r, *c) {
+                            return Some((si, *r, *c));
+                        }
+                        for link in before.iter().chain(after) {
+                            if let Some((lr, lc)) = rect_locked(si, link.rect((*r, *c))) {
+                                return Some((si, lr, lc));
+                            }
+                        }
+                    }
+                    for &((r, c), ..) in &edit.ignored_errors {
+                        if cell_locked(si, r, c) {
+                            return Some((si, r, c));
+                        }
+                    }
+                    None
+                }
+                TxDelta::Table { patch, .. } => {
+                    for c in patch.cells() {
+                        if cell_locked(c.sheet, c.row, c.col) {
+                            return Some((c.sheet, c.row, c.col));
+                        }
+                    }
+                    for r in &patch.rich {
+                        if cell_locked(r.sheet, r.row, r.col) {
+                            return Some((r.sheet, r.row, r.col));
+                        }
+                    }
+                    None
+                }
+                TxDelta::ImageBatch(edit) => edit
+                    .cell_deltas
+                    .iter()
+                    .find(|d| cell_locked(d.sheet, d.row, d.col))
+                    .map(|d| (d.sheet, d.row, d.col)),
+                TxDelta::DiagonalHeader(edit) => {
+                    let (r, c) = edit.anchor;
+                    cell_locked(edit.sheet, r, c).then_some((edit.sheet, r, c))
+                }
+                TxDelta::CascadeValidation(edit) => match &edit.helper {
+                    crate::cascade_dv::CascadeHelperUndo::AreaCells { deltas, .. } => deltas
+                        .iter()
+                        .find(|d| cell_locked(d.sheet, d.row, d.col))
+                        .map(|d| (d.sheet, d.row, d.col)),
+                    crate::cascade_dv::CascadeHelperUndo::AppendedSheet { .. } => None,
+                },
+                TxDelta::Pivot(edit) => {
+                    for d in &edit.deltas {
+                        if cell_locked(d.sheet, d.row, d.col) {
+                            return Some((d.sheet, d.row, d.col));
+                        }
+                    }
+                    if let Some(reloc) = &edit.relocation {
+                        return check_notes(
+                            &reloc.annotations,
+                            &mut cell_locked,
+                            &mut rect_locked,
+                        );
+                    }
+                    None
+                }
+                TxDelta::Structure(_)
+                | TxDelta::SheetTab { .. }
+                | TxDelta::Chart(_)
+                | TxDelta::Canvas(_)
+                | TxDelta::DefinedNames { .. }
+                | TxDelta::WorkbookSlim(_)
+                | TxDelta::RoomPatch { .. }
+                | TxDelta::CowBatch(_) => None,
+            },
+            Entry::ShapeDiff(_, _) | Entry::ChartDiff(_, _) => None,
+        }
+    }
+
+    pub fn undo_workbook(
+        &mut self,
+        wb: &mut Workbook,
+        guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<Applied> {
+        self.undo_workbook_inner(wb, true, |_, pr| !pr.has_password(), guard)
+    }
+
+    pub fn undo_workbook_with_access(
+        &mut self,
+        wb: &mut Workbook,
+        range_allowed: impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+        guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<Applied> {
+        self.undo_workbook_inner(wb, true, range_allowed, guard)
+    }
+
+    /// Protocol-level rollback for an unconfirmed local `TxCommit` rejected before
+    /// host confirmation: skips user-facing sheet/workbook protection checks so
+    /// already-validated local writes revert cleanly with zero residue.
+    pub(crate) fn undo_workbook_unchecked(&mut self, wb: &mut Workbook) -> Option<Applied> {
+        self.undo_workbook_inner(wb, false, |_, _| true, |_, _, _, _| true)
+    }
+
+    fn undo_workbook_inner(
+        &mut self,
+        wb: &mut Workbook,
+        check_protection: bool,
+        range_allowed: impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+        mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<Applied> {
         self.settle_before_replay(BudgetAnchor::DoneTop);
         self.last_meta_sync.clear();
         self.last_needs_recalc = false;
+        self.last_filter_adv_explicit = false;
+        self.last_atomic_refused = false;
+        if check_protection && self.check_next_protection(wb, false, &range_allowed).is_err() {
+            return None;
+        }
         if matches!(
             self.done.last(),
             Some(Entry::Tx(_, tx))
@@ -12399,6 +14266,7 @@ impl UndoStack {
             return Some(applied);
         }
         if !self.undo_is_structure() {
+            let mut pending_names_restore = None;
             if let Some(Entry::Tx(_, action)) = self.done.last()
                 && let crate::tx::TxDelta::Meta(edit) = &action.delta
             {
@@ -12415,9 +14283,7 @@ impl UndoStack {
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((before_names, _)) = &edit.names {
-                        wb.names = before_names.clone();
-                        wb.names_dirty = true;
-                        self.last_needs_recalc = true;
+                        pending_names_restore = Some(before_names.clone());
                     }
                 }
             }
@@ -12427,6 +14293,11 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, false, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.undo(&mut wb.sheets, guard)?;
+            if let Some(before_names) = pending_names_restore {
+                wb.names = before_names;
+                wb.names_dirty = true;
+                self.last_needs_recalc = true;
+            }
             self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
@@ -12481,10 +14352,28 @@ impl UndoStack {
         None
     }
 
-    pub fn redo_workbook(&mut self, wb: &mut Workbook, mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool) -> Option<Applied> {
+    pub fn redo_workbook(
+        &mut self,
+        wb: &mut Workbook,
+        guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<Applied> {
+        self.redo_workbook_with_access(wb, |_, pr| !pr.has_password(), guard)
+    }
+
+    pub fn redo_workbook_with_access(
+        &mut self,
+        wb: &mut Workbook,
+        range_allowed: impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+        mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<Applied> {
         self.settle_before_replay(BudgetAnchor::UndoneTop);
         self.last_meta_sync.clear();
         self.last_needs_recalc = false;
+        self.last_filter_adv_explicit = false;
+        self.last_atomic_refused = false;
+        if self.check_next_protection(wb, true, &range_allowed).is_err() {
+            return None;
+        }
         if matches!(
             self.undone.last(),
             Some(Entry::Tx(_, tx))
@@ -12517,6 +14406,7 @@ impl UndoStack {
             return Some(applied);
         }
         if !self.redo_is_structure() {
+            let mut pending_names_restore = None;
             if let Some(Entry::Tx(_, action)) = self.undone.last()
                 && let crate::tx::TxDelta::Meta(edit) = &action.delta
             {
@@ -12533,9 +14423,7 @@ impl UndoStack {
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((_, after_names)) = &edit.names {
-                        wb.names = after_names.clone();
-                        wb.names_dirty = true;
-                        self.last_needs_recalc = true;
+                        pending_names_restore = Some(after_names.clone());
                     }
                 }
             }
@@ -12545,6 +14433,11 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, true, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.redo(&mut wb.sheets, guard)?;
+            if let Some(after_names) = pending_names_restore {
+                wb.names = after_names;
+                wb.names_dirty = true;
+                self.last_needs_recalc = true;
+            }
             self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
@@ -12630,7 +14523,7 @@ impl UndoStack {
             return None;
         }
         let site = self.site;
-        if let Some(Entry::Tx(_, action)) = self.done.last() {
+        if let Some(Entry::Tx(_, action)) = self.done.last_mut() {
             match &action.delta {
                 crate::tx::TxDelta::SparseShift { .. } => {
                     let applied = action.apply_sparse_shift(sheets, false, guard)?;
@@ -12641,27 +14534,36 @@ impl UndoStack {
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CellBatch { .. } => {
-                    let mut entry = self.pop_done()?;
-                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let has_overwritten_spills = matches!(
                         &action.delta,
                         crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
                             if !overwritten_spills.is_empty()
                     );
-                    let (applied, keep, touched_spilled) =
+                    let (applied, keep, touched_spilled, meta_sync, atomic_refused) =
                         action.apply_cell_batch(sheets, false, &mut guard)?;
+                    if atomic_refused {
+                        self.last_atomic_refused = true;
+                        return Some(applied);
+                    }
+                    if !meta_sync.is_empty() {
+                        self.last_meta_sync.extend(meta_sync);
+                        self.last_needs_recalc = true;
+                    }
                     if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
+                    let entry = self.pop_done()?;
                     self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CowBatch(_) => return None,
                 crate::tx::TxDelta::DataTable { .. } => {
-                    let mut entry = self.pop_done()?;
-                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
-                    let (applied, keep, array_sync) =
+                    let (applied, keep, array_sync, atomic_refused) =
                         action.apply_data_table(sheets, false, &mut guard)?;
+                    if atomic_refused {
+                        self.last_atomic_refused = true;
+                        return Some(applied);
+                    }
                     let changed_arrays = array_sync.is_some();
                     if let Some(sync) = array_sync {
                         self.last_meta_sync.push(sync);
@@ -12669,6 +14571,7 @@ impl UndoStack {
                     if !applied.touched.is_empty() || changed_arrays {
                         self.last_needs_recalc = true;
                     }
+                    let entry = self.pop_done()?;
                     self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
@@ -12676,10 +14579,12 @@ impl UndoStack {
                     // A peer may have changed this table since our action. Leave the
                     // history in place if its precondition no longer holds.
                     if !edit.filter_matches(sheets, false) { return None; }
+                    let adv_explicit = edit.filter_adv_flags.is_some();
                     let mut entry = self.pop_done()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =
                         action.apply_meta(sheets, false, &mut guard)?;
+                    self.last_filter_adv_explicit = adv_explicit;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
                     self.commit_undo_entry(keep.then_some(entry));
@@ -12725,7 +14630,7 @@ impl UndoStack {
             && action.deltas.is_empty()
             && action.merges.is_none()
             && action.snap_before.is_none()
-            && arrays.is_none()
+            && arrays.is_empty()
             && notes.is_none()
         {
             if let Some(p) = action.pictures.clone() {
@@ -12798,6 +14703,68 @@ impl UndoStack {
             self.commit_undo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
+        let changed_arrays: Vec<usize> = arrays
+            .iter()
+            .enumerate()
+            .filter_map(|(ai, arr)| {
+                (crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                    != crate::peer_meta::canonical_legacy_arrays(&arr.after))
+                .then_some(ai)
+            })
+            .collect();
+        if !changed_arrays.is_empty() {
+            let mut arr_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
+            let mut arr_conflict = false;
+            for &ai in &changed_arrays {
+                let arr = &arrays[ai];
+                arr_sheets.insert(arr.sheet);
+                let expected = crate::peer_meta::canonical_legacy_arrays(&arr.after);
+                if sheets
+                    .get(arr.sheet)
+                    .is_none_or(|sh| crate::peer_meta::canonical_legacy_arrays(&sh.arrays) != expected)
+                {
+                    arr_conflict = true;
+                    break;
+                }
+            }
+            if !arr_conflict {
+                for d in action.deltas.iter().rev() {
+                    if !arr_sheets.contains(&d.sheet) {
+                        continue;
+                    }
+                    if sheets
+                        .get(d.sheet)
+                        .is_none_or(|sh| action.merges.is_none() && !d.can_replay(sh, false, &mut guard))
+                    {
+                        arr_conflict = true;
+                        break;
+                    }
+                }
+            }
+            if arr_conflict {
+                let label = action.label.clone();
+                let focus = action.focus;
+                let skipped_cnt = action.deltas.len().max(1);
+                self.push_done(Entry::Cells(id, cell_entry));
+                self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
+                self.last_atomic_refused = true;
+                return Some(Applied {
+                    touched: Vec::new(),
+                    label,
+                    focus,
+                    skipped: skipped_cnt,
+                    structural: false,
+                    coord_changed: false,
+                    refresh_sizes: None,
+                    style_changes: Vec::new(),
+                    merge_changes: Vec::new(),
+                    merge_conflict: false,
+                    total_touched: 0,
+                    recalc_journal: None,
+                    style_only: false,
+                });
+            }
+        }
         let mut excluded = std::collections::HashSet::new();
         let mut touched_spilled = false;
         let mut any_input_changed = false;
@@ -12819,24 +14786,27 @@ impl UndoStack {
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        let array_sync = if let Some(arr) = &arrays {
+        let mut array_syncs = Vec::new();
+        for &ai in &changed_arrays {
+            let arr = &arrays[ai];
             let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, false, &mut touched);
-            before.and_then(|b| {
-                let after = sheets.get(arr.sheet)?.arrays.clone();
-                (crate::peer_meta::canonical_legacy_arrays(&b)
-                    != crate::peer_meta::canonical_legacy_arrays(&after))
-                .then_some((
-                    arr.sheet,
-                    crate::sync::SheetMetaKind::LegacyArrays {
-                        before: crate::peer_meta::canonical_legacy_arrays(&b),
-                        after: crate::peer_meta::canonical_legacy_arrays(&after),
-                    },
-                ))
-            })
-        } else {
-            None
-        };
+            if let Some(b) = before
+                && let Some(after) = sheets.get(arr.sheet).map(|s| s.arrays.clone())
+            {
+                let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                if cb != ca {
+                    array_syncs.push((
+                        arr.sheet,
+                        crate::sync::SheetMetaKind::LegacyArrays {
+                            before: cb,
+                            after: ca,
+                        },
+                    ));
+                }
+            }
+        }
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -12863,8 +14833,8 @@ impl UndoStack {
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
             }
         }
-        if let Some(sync) = array_sync {
-            self.last_meta_sync.push(sync);
+        if !array_syncs.is_empty() {
+            self.last_meta_sync.extend(array_syncs);
             self.last_needs_recalc = true;
         }
         if skipped != 0 {
@@ -12873,11 +14843,12 @@ impl UndoStack {
             *permutation = None;
         }
         let total_touched = touched.len();
+        let has_notes = notes.as_ref().is_some_and(|n| !n.is_empty());
         let style_only = !any_input_changed
             && !touched_spilled
             && action.merges.is_none()
-            && arrays.is_none()
-            && notes.is_none()
+            && changed_arrays.is_empty()
+            && !has_notes
             && action.pictures.is_none()
             && action.shapes.is_none()
             && action.refresh_sizes.is_none()
@@ -12898,8 +14869,8 @@ impl UndoStack {
             style_only,
         };
         let keep = !action.is_empty()
-            || arrays.is_some()
-            || notes.is_some()
+            || !changed_arrays.is_empty()
+            || has_notes
             || id.move_refs.is_some()
             || id.link_source.is_some();
         self.commit_undo_entry(keep.then_some(Entry::Cells(id, cell_entry)));
@@ -12936,7 +14907,7 @@ impl UndoStack {
             return None;
         }
         let site = self.site;
-        if let Some(Entry::Tx(_, action)) = self.undone.last() {
+        if let Some(Entry::Tx(_, action)) = self.undone.last_mut() {
             match &action.delta {
                 crate::tx::TxDelta::SparseShift { .. } => {
                     let applied = action.apply_sparse_shift(sheets, true, guard)?;
@@ -12947,27 +14918,36 @@ impl UndoStack {
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CellBatch { .. } => {
-                    let mut entry = self.pop_undone()?;
-                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let has_overwritten_spills = matches!(
                         &action.delta,
                         crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
                             if !overwritten_spills.is_empty()
                     );
-                    let (applied, keep, touched_spilled) =
+                    let (applied, keep, touched_spilled, meta_sync, atomic_refused) =
                         action.apply_cell_batch(sheets, true, &mut guard)?;
+                    if atomic_refused {
+                        self.last_atomic_refused = true;
+                        return Some(applied);
+                    }
+                    if !meta_sync.is_empty() {
+                        self.last_meta_sync.extend(meta_sync);
+                        self.last_needs_recalc = true;
+                    }
                     if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
+                    let entry = self.pop_undone()?;
                     self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CowBatch(_) => return None,
                 crate::tx::TxDelta::DataTable { .. } => {
-                    let mut entry = self.pop_undone()?;
-                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
-                    let (applied, keep, array_sync) =
+                    let (applied, keep, array_sync, atomic_refused) =
                         action.apply_data_table(sheets, true, &mut guard)?;
+                    if atomic_refused {
+                        self.last_atomic_refused = true;
+                        return Some(applied);
+                    }
                     let changed_arrays = array_sync.is_some();
                     if let Some(sync) = array_sync {
                         self.last_meta_sync.push(sync);
@@ -12975,6 +14955,7 @@ impl UndoStack {
                     if !applied.touched.is_empty() || changed_arrays {
                         self.last_needs_recalc = true;
                     }
+                    let entry = self.pop_undone()?;
                     self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
@@ -12982,10 +14963,12 @@ impl UndoStack {
                     // A peer may have changed this table since our action. Leave the
                     // history in place if its precondition no longer holds.
                     if !edit.filter_matches(sheets, true) { return None; }
+                    let adv_explicit = edit.filter_adv_flags.is_some();
                     let mut entry = self.pop_undone()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =
                         action.apply_meta(sheets, true, &mut guard)?;
+                    self.last_filter_adv_explicit = adv_explicit;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
                     self.commit_redo_entry(keep.then_some(entry));
@@ -13031,7 +15014,7 @@ impl UndoStack {
             && action.deltas.is_empty()
             && action.merges.is_none()
             && action.snap_after.is_none()
-            && arrays.is_none()
+            && arrays.is_empty()
             && notes.is_none()
         {
             if let Some(p) = action.pictures.clone() {
@@ -13104,45 +15087,150 @@ impl UndoStack {
             self.commit_redo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
+        let changed_arrays: Vec<usize> = arrays
+            .iter()
+            .enumerate()
+            .filter_map(|(ai, arr)| {
+                (crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                    != crate::peer_meta::canonical_legacy_arrays(&arr.after))
+                .then_some(ai)
+            })
+            .collect();
+        if !changed_arrays.is_empty() {
+            let mut arr_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
+            let mut arr_conflict = false;
+            for &ai in &changed_arrays {
+                let arr = &arrays[ai];
+                arr_sheets.insert(arr.sheet);
+                let expected = crate::peer_meta::canonical_legacy_arrays(&arr.before);
+                if sheets
+                    .get(arr.sheet)
+                    .is_none_or(|sh| crate::peer_meta::canonical_legacy_arrays(&sh.arrays) != expected)
+                {
+                    arr_conflict = true;
+                    break;
+                }
+            }
+            if !arr_conflict {
+                let blank_guard = Cell::default();
+                for d in action.deltas.iter() {
+                    if !arr_sheets.contains(&d.sheet) {
+                        continue;
+                    }
+                    let ok = sheets.get(d.sheet).is_some_and(|sh| {
+                        if action.merges.is_some() {
+                            return true;
+                        }
+                        let live_spill = sh.spilled.contains(&CellRef::new(d.row, d.col));
+                        let is_cse_tail = live_spill
+                            && changed_arrays.iter().any(|&ai| {
+                                arrays[ai].sheet == d.sheet
+                                    && is_cse_array_tail(&arrays[ai].before, d.row, d.col)
+                            });
+                        if is_cse_tail {
+                            !sh.rich.contains_key(&(d.row, d.col))
+                                && (d.before_style == d.after_style
+                                    || sh.style_of(d.row, d.col) == d.before_style)
+                                && guard(d.sheet, d.row, d.col, &blank_guard)
+                        } else {
+                            d.can_replay(sh, true, &mut guard)
+                        }
+                    });
+                    if !ok {
+                        arr_conflict = true;
+                        break;
+                    }
+                }
+            }
+            if arr_conflict {
+                let label = action.label.clone();
+                let focus = action.focus;
+                let skipped_cnt = action.deltas.len().max(1);
+                self.push_undone(Entry::Cells(id, cell_entry));
+                self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::UndoneTop);
+                self.last_atomic_refused = true;
+                return Some(Applied {
+                    touched: Vec::new(),
+                    label,
+                    focus,
+                    skipped: skipped_cnt,
+                    structural: false,
+                    coord_changed: false,
+                    refresh_sizes: None,
+                    style_changes: Vec::new(),
+                    merge_changes: Vec::new(),
+                    merge_conflict: false,
+                    total_touched: 0,
+                    recalc_journal: None,
+                    style_only: false,
+                });
+            }
+        }
         let mut excluded = std::collections::HashSet::new();
         let mut touched_spilled = false;
         let mut any_input_changed = false;
+        let blank_guard = Cell::default();
         for (i, d) in action.deltas.iter().enumerate() {
             let Some(sheet) = sheets.get_mut(d.sheet) else { excluded.insert(i); continue };
-            if action.merges.is_none() && !d.can_replay(sheet, true, &mut guard) {
+            let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
+            let is_cse_tail = live_spill
+                && changed_arrays.iter().any(|&ai| {
+                    arrays[ai].sheet == d.sheet
+                        && is_cse_array_tail(&arrays[ai].before, d.row, d.col)
+                });
+            let can_replay_cell = if action.merges.is_some() {
+                true
+            } else if is_cse_tail {
+                !sheet.rich.contains_key(&(d.row, d.col))
+                    && (d.before_style == d.after_style
+                        || sheet.style_of(d.row, d.col) == d.before_style)
+                    && guard(d.sheet, d.row, d.col, &blank_guard)
+            } else {
+                d.can_replay(sheet, true, &mut guard)
+            };
+            if !can_replay_cell {
                 excluded.insert(i);
                 continue;
             }
-            if sheet.input_state(d.row, d.col).is_spill_tail() || d.dynamic.is_some() {
+            if live_spill || d.dynamic.is_some() {
                 touched_spilled = true;
             }
             if crate::tx::delta_changes_input(d, false) {
                 any_input_changed = true;
             }
-            d.replay(sheet, true, &mut style_changes);
+            d.replay_with_spill(
+                sheet,
+                true,
+                is_cse_tail.then_some(false),
+                false,
+                &mut style_changes,
+            );
             touched.push((d.sheet,d.row,d.col));
         }
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        let array_sync = if let Some(arr) = &arrays {
+        let mut array_syncs = Vec::new();
+        for &ai in &changed_arrays {
+            let arr = &arrays[ai];
             let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, true, &mut touched);
-            before.and_then(|b| {
-                let after = sheets.get(arr.sheet)?.arrays.clone();
-                (crate::peer_meta::canonical_legacy_arrays(&b)
-                    != crate::peer_meta::canonical_legacy_arrays(&after))
-                .then_some((
-                    arr.sheet,
-                    crate::sync::SheetMetaKind::LegacyArrays {
-                        before: crate::peer_meta::canonical_legacy_arrays(&b),
-                        after: crate::peer_meta::canonical_legacy_arrays(&after),
-                    },
-                ))
-            })
-        } else {
-            None
-        };
+            if let Some(b) = before
+                && let Some(after) = sheets.get(arr.sheet).map(|s| s.arrays.clone())
+            {
+                let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                if cb != ca {
+                    array_syncs.push((
+                        arr.sheet,
+                        crate::sync::SheetMetaKind::LegacyArrays {
+                            before: cb,
+                            after: ca,
+                        },
+                    ));
+                }
+            }
+        }
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -13169,8 +15257,8 @@ impl UndoStack {
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);
             }
         }
-        if let Some(sync) = array_sync {
-            self.last_meta_sync.push(sync);
+        if !array_syncs.is_empty() {
+            self.last_meta_sync.extend(array_syncs);
             self.last_needs_recalc = true;
         }
         if skipped != 0 {
@@ -13179,11 +15267,12 @@ impl UndoStack {
             *permutation = None;
         }
         let total_touched = touched.len();
+        let has_notes = notes.as_ref().is_some_and(|n| !n.is_empty());
         let style_only = !any_input_changed
             && !touched_spilled
             && action.merges.is_none()
-            && arrays.is_none()
-            && notes.is_none()
+            && changed_arrays.is_empty()
+            && !has_notes
             && action.pictures.is_none()
             && action.shapes.is_none()
             && action.refresh_sizes.is_none()
@@ -13204,8 +15293,8 @@ impl UndoStack {
             style_only,
         };
         let keep = !action.is_empty()
-            || arrays.is_some()
-            || notes.is_some()
+            || !changed_arrays.is_empty()
+            || has_notes
             || id.move_refs.is_some()
             || id.link_source.is_some();
         self.commit_redo_entry(keep.then_some(Entry::Cells(id, cell_entry)));
@@ -13214,9 +15303,232 @@ impl UndoStack {
 
     pub fn clear(&mut self) {
         self.pending_compaction = false;
+        self.last_filter_adv_explicit = false;
+        self.last_atomic_refused = false;
         self.done.clear();
         self.undone.clear();
     }
+}
+
+#[inline]
+fn is_cse_array_tail(
+    arrays: &[(CellRef, (u32, u32, u32, u32))],
+    row: u32,
+    col: u32,
+) -> bool {
+    let k = CellRef::new(row, col);
+    arrays.iter().any(|&(anchor, (r1, c1, r2, c2))| {
+        anchor != k && row >= r1 && row <= r2 && col >= c1 && col <= c2
+    })
+}
+
+#[inline]
+fn prot_cell_locked(
+    wb: &Workbook,
+    sh: &Sheet,
+    r: u32,
+    c: u32,
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> bool {
+    if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
+        return false;
+    }
+    if !wb.styles.get(sh.style_of(r, c)).locked {
+        return false;
+    }
+    !sh.protected_ranges
+        .iter()
+        .any(|pr| pr.contains(r, c) && range_allowed(sh.identity, pr))
+}
+
+fn prot_rect_has_locked(
+    wb: &Workbook,
+    sh: &Sheet,
+    rect: (u32, u32, u32, u32),
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> bool {
+    if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
+        return false;
+    }
+    let (r1, c1, r2, c2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    if sh.protected_ranges.iter().any(|pr| {
+        range_allowed(sh.identity, pr)
+            && pr.sqref.iter().any(|&(a, b, d, e)| {
+                a.min(d) <= r1 && a.max(d) >= r2 && b.min(e) <= c1 && b.max(e) >= c2
+            })
+    }) {
+        return false;
+    }
+    if prot_cell_locked(wb, sh, r1, c1, range_allowed)
+        || prot_cell_locked(wb, sh, r2, c2, range_allowed)
+    {
+        return true;
+    }
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    if area <= 65_536 {
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if prot_cell_locked(wb, sh, r, c, range_allowed) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if sh.styles.iter_rect((r1, c1, r2, c2)).any(|(k, sid)| {
+        wb.styles.get(sid).locked && prot_cell_locked(wb, sh, k.row, k.col, range_allowed)
+    }) {
+        return true;
+    }
+    let default_locked = wb.styles.get(0).locked;
+    for r in r1..=r2 {
+        let row_locked = sh
+            .row_styles
+            .get(&r)
+            .map_or(default_locked, |&sid| wb.styles.get(sid).locked);
+        if row_locked {
+            if prot_cell_locked(wb, sh, r, c1, range_allowed)
+                || prot_cell_locked(wb, sh, r, c2, range_allowed)
+            {
+                return true;
+            }
+            for c in (c1 + 1)..c2 {
+                if prot_cell_locked(wb, sh, r, c, range_allowed) {
+                    return true;
+                }
+            }
+        } else if sh.row_styles.get(&r).is_none() {
+            for (&c, &csid) in sh.col_styles.iter() {
+                if c >= c1
+                    && c <= c2
+                    && wb.styles.get(csid).locked
+                    && prot_cell_locked(wb, sh, r, c, range_allowed)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_sheet_op(
+    wb: &Workbook,
+    si: usize,
+    op: crate::protection::ProtOp,
+    what: &str,
+) -> Result<(), String> {
+    let Some(sh) = wb.sheets.get(si) else {
+        return Ok(());
+    };
+    if let Some(p) = &sh.protection
+        && p.sheet
+        && !p.can(op)
+    {
+        return Err(format!("工作表「{}」受保护，不能{what}", sh.name));
+    }
+    Ok(())
+}
+
+fn check_wb_structure_unlocked(wb: &Workbook, what: &str) -> Result<(), String> {
+    if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+        return Err(format!("工作簿结构受保护，不能{what}"));
+    }
+    Ok(())
+}
+
+fn check_notes_protection(
+    wb: &Workbook,
+    notes: &NoteUndoEdit,
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> Result<(), String> {
+    for (si, (r, c), before, after) in &notes.notes {
+        if before == after {
+            continue;
+        }
+        if let Some(sh) = wb.sheets.get(*si)
+            && prot_cell_locked(wb, sh, *r, *c, range_allowed)
+        {
+            return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的批注", sh.name));
+        }
+    }
+    for (si, (r, c), before, after) in &notes.threads {
+        if before == after {
+            continue;
+        }
+        if let Some(sh) = wb.sheets.get(*si)
+            && prot_cell_locked(wb, sh, *r, *c, range_allowed)
+        {
+            return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的批注会话", sh.name));
+        }
+    }
+    for (si, (r, c), before, after) in &notes.links {
+        if before == after {
+            continue;
+        }
+        check_sheet_op(
+            wb,
+            *si,
+            crate::protection::ProtOp::InsertHyperlinks,
+            "编辑超链接",
+        )?;
+        if let Some(sh) = wb.sheets.get(*si) {
+            if prot_cell_locked(wb, sh, *r, *c, range_allowed) {
+                return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的超链接", sh.name));
+            }
+            for link in before.iter().chain(after) {
+                if prot_rect_has_locked(wb, sh, link.rect((*r, *c)), range_allowed) {
+                    return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的超链接", sh.name));
+                }
+            }
+        }
+    }
+    for (si, (r, c), before, after) in &notes.rich {
+        if before == after {
+            continue;
+        }
+        check_sheet_op(
+            wb,
+            *si,
+            crate::protection::ProtOp::FormatCells,
+            "更改富文本格式",
+        )?;
+        if let Some(sh) = wb.sheets.get(*si)
+            && prot_cell_locked(wb, sh, *r, *c, range_allowed)
+        {
+            return Err(format!("工作表「{}」受保护，不能编辑锁定单元格", sh.name));
+        }
+    }
+    Ok(())
+}
+
+fn journal_bbox(j: &crate::model::CellJournal) -> Option<(u32, u32, u32, u32)> {
+    let mut r1 = u32::MAX;
+    let mut c1 = u32::MAX;
+    let mut r2 = 0u32;
+    let mut c2 = 0u32;
+    let mut any = false;
+    for (&(pi, col), &bits) in j.page_masks() {
+        if bits == [0; 4] {
+            continue;
+        }
+        any = true;
+        let base = pi * crate::store::PAGE_ROWS;
+        let first_w = bits.iter().position(|&b| b != 0).unwrap();
+        let last_w = bits.iter().rposition(|&b| b != 0).unwrap();
+        let lo = base + (first_w as u32) * 64 + bits[first_w].trailing_zeros();
+        let hi = base + (last_w as u32) * 64 + (63 - bits[last_w].leading_zeros());
+        r1 = r1.min(lo);
+        r2 = r2.max(hi);
+        c1 = c1.min(col);
+        c2 = c2.max(col);
+    }
+    any.then_some((r1, c1, r2, c2))
 }
 
 /// 收集一组格子的当前真实作者输入状态，供构造 Action 用。
@@ -14765,6 +17077,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15106,6 +17419,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: vec![(0, inherited)],
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15223,6 +17537,7 @@ mod array_edit_tests {
                 rich,
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15321,6 +17636,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15387,6 +17703,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15473,6 +17790,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -15558,6 +17876,7 @@ mod array_edit_tests {
             &[],
             &[],
             &[],
+            &[],
             "rm".into(),
             (0, 0, 0),
             0,
@@ -15566,6 +17885,7 @@ mod array_edit_tests {
         let (cow_cm, bytes_cm) = CowBatchAction::from_tx_cell_batch(
             &col_major,
             &[(0, 42)],
+            &[],
             &[],
             &[],
             &[],
@@ -15912,6 +18232,7 @@ mod array_edit_tests {
             &[],
             &[],
             &[],
+            &[],
             "style".into(),
             (0, 0, 0),
             0,
@@ -15974,6 +18295,7 @@ mod array_edit_tests {
             rich: Vec::new(),
             overwritten_spills: Vec::new(),
             inherited_before: Vec::new(),
+            arrays: Vec::new(),
         });
         assert!(
             tx_batch_bytes < 512 * 1024,
@@ -16461,6 +18783,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -16572,6 +18895,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: vec![(0, inh_journal)],
                 rich: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -16672,6 +18996,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -16777,6 +19102,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -17239,6 +19565,7 @@ mod array_edit_tests {
                 overwritten_spills: vec![(0, 4, 0), (0, 5, 0)],
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
             0,
@@ -17346,7 +19673,8 @@ mod array_edit_tests {
             assert!(undone.touched.is_empty(), "zero cells should be mutated on array conflict");
             assert_eq!(wb.sheets[0].arrays, arrays_before_undo, "peer CSE array must survive intact");
             assert_eq!(wb.sheets[0].value(1, 1), Value::Number(999.0));
-            assert_eq!(undo.depth(), (0, 0), "conflicted entry must not be pushed to undone");
+            assert!(undo.take_atomic_refused(), "atomic refusal flag must be set");
+            assert_eq!(undo.depth(), (1, 0), "conflicted atomic entry must stay intact on done stack");
         }
 
         // 2) Total cell conflict with matching sheet.arrays: arrays must still NOT be reverted.
@@ -17374,10 +19702,11 @@ mod array_edit_tests {
             assert_eq!(undone.skipped, 1);
             assert!(undone.touched.is_empty());
             assert_eq!(wb.sheets[0].arrays, arrays_before_undo);
-            assert_eq!(undo.depth(), (0, 0));
+            assert!(undo.take_atomic_refused());
+            assert_eq!(undo.depth(), (1, 0));
         }
 
-        // 3) Sheet identity mismatch: returns Some(Applied { skipped }) and cleans stack cleanly.
+        // 3) Sheet identity mismatch: returns Some(Applied { skipped }) and preserves entry on stack.
         {
             let mut wb = Workbook::new_blank();
             let commit = crate::tx::WorkbookTx::execute(
@@ -17399,12 +19728,13 @@ mod array_edit_tests {
                 .expect("sheet mismatch must report Applied { skipped } rather than silently dropping with None");
             assert_eq!(undone.skipped, 1);
             assert!(undone.touched.is_empty());
-            assert_eq!(undo.depth(), (0, 0));
+            assert!(undo.take_atomic_refused());
+            assert_eq!(undo.depth(), (1, 0));
         }
 
         // 4) Partial cell conflict when sheet.arrays changed: peer edits ONLY (2,2); undo MUST
         //    refuse atomically so (1,1) is untouched, no zombie sheet.arrays entry is left, and
-        //    no poisoned redo entry is pushed.
+        //    the entry stays intact on done stack (no poisoned redo entry).
         {
             let mut wb = Workbook::new_blank();
             let commit = crate::tx::WorkbookTx::execute(
@@ -17434,7 +19764,8 @@ mod array_edit_tests {
             assert_eq!(wb.sheets[0].value(1, 1), Value::Number(10.0), "anchor cell must stay intact");
             assert_eq!(wb.sheets[0].value(2, 2), Value::Number(777.0), "peer cell must stay intact");
             assert_eq!(wb.sheets[0].arrays, arrays_before_undo, "sheet.arrays must stay intact");
-            assert_eq!(undo.depth(), (0, 0), "no poisoned redo entry may be pushed");
+            assert!(undo.take_atomic_refused());
+            assert_eq!(undo.depth(), (1, 0), "entry must remain on done stack, not discarded or moved to undone");
         }
 
         // 5) Canonical-equal sheet.arrays (only reordered by retain+push): partial cell conflict
@@ -17847,5 +20178,388 @@ mod array_edit_tests {
             }),
             "mixed MetaEdit redo must emit union RowHeightsAuto for both rows, got {syncs:?}"
         );
+    }
+
+    #[test]
+    fn c1_undo_redo_enforces_sheet_and_workbook_protection_atomically() {
+        use crate::model::Value;
+        use crate::protection::{ProtectedRange, SheetProtection, WorkbookProtection};
+
+        let protect_strict = || SheetProtection::default();
+
+        // 1) Entry::Cells locked cell + password-gated ProtectedRange override.
+        {
+            let mut wb = Workbook::new_blank();
+            let before = wb.sheets[0].get(0, 0).map(|c| c.into_owned()).unwrap_or_default();
+            let after = Cell { value: Value::Number(42.0), formula: None };
+            wb.sheets[0].set(0, 0, after.clone());
+            let mut undo = UndoStack::new();
+            undo.push(Action {
+                label: "编辑".into(),
+                deltas: vec![CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    before,
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                }],
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            });
+            wb.sheets[0].protection = Some(protect_strict());
+            wb.sheets[0].protected_ranges.push(ProtectedRange::new(
+                "r1",
+                vec![(0, 0, 0, 0)],
+                "secret",
+            ));
+            // Without password grant: denied, zero mutation, entry stays on done stack.
+            assert!(undo.check_next_protection(&wb, false, |_, pr| !pr.has_password()).is_err());
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Number(42.0));
+            assert_eq!(undo.depth(), (1, 0));
+
+            // With password grant: allowed cleanly on undo and redo.
+            assert!(
+                undo.undo_workbook_with_access(&mut wb, |_, _| true, |_, _, _, _| true)
+                    .is_some()
+            );
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Empty);
+            assert_eq!(undo.depth(), (0, 1));
+            // Redo without grant: denied cleanly, entry stays on undone stack.
+            assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Empty);
+            assert_eq!(undo.depth(), (0, 1));
+        }
+
+        // 2) SheetTab & DefinedNames blocked by wb.protection.lock_structure.
+        {
+            let mut wb = Workbook::new_blank();
+            let mut undo = UndoStack::new();
+            wb.sheets.push(Sheet::new("Sheet2"));
+            undo.record_appended_sheet(&wb, (0, 0, 0));
+            wb.protection = Some(WorkbookProtection {
+                lock_structure: true,
+                ..Default::default()
+            });
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert_eq!(wb.sheets.len(), 2);
+            assert_eq!(undo.depth(), (1, 0));
+
+            wb.protection = None;
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            assert_eq!(wb.sheets.len(), 1);
+            assert_eq!(undo.depth(), (0, 1));
+        }
+
+        // 3) TxDelta::Meta target sheet protection (checked against edit.sheet, not active tab).
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheets.push(Sheet::new("Sheet2"));
+            let mut undo = UndoStack::new();
+            wb.sheets[1].cols.set(0, 120.0);
+            undo.push_meta(
+                "列宽",
+                (1, 0, 0),
+                MetaEdit {
+                    sheet: 1,
+                    col_widths: vec![(0, None, Some(120.0))],
+                    ..Default::default()
+                },
+            );
+            wb.sheets[1].protection = Some(protect_strict());
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert!((wb.sheets[1].cols.size(0) - 120.0).abs() < 0.01);
+            assert_eq!(undo.depth(), (1, 0));
+
+            wb.sheets[1].protection.as_mut().unwrap().perms.format_columns = true;
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            assert_eq!(undo.depth(), (0, 1));
+        }
+
+        // 4) TxDelta::Pivot blocked by ProtOp::PivotTables & lock_structure offline.
+        {
+            let mut wb = Workbook::new_blank();
+            let mut undo = UndoStack::new();
+            undo.push_pivot_edit(
+                "更新透视表",
+                (0, 0, 0),
+                PivotUndoEdit {
+                    relocation: None,
+                    target_sheet: 0,
+                    inserted_sheets: Vec::new(),
+                    deltas: Vec::new(),
+                    col_widths: Vec::new(),
+                    linked_charts: Vec::new(),
+                    pivots_before: Vec::new(),
+                    pivots_after: Vec::new(),
+                    removed_before: Vec::new(),
+                    removed_after: Vec::new(),
+                },
+            );
+            wb.sheets[0].protection = Some(protect_strict());
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert_eq!(undo.depth(), (1, 0));
+            wb.sheets[0].protection.as_mut().unwrap().perms.pivot_tables = true;
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            assert_eq!(undo.depth(), (0, 1));
+        }
+
+        // 5) ChartDiff & ShapeDiff blocked when EditObjects is denied.
+        {
+            let mut wb = Workbook::new_blank();
+            let mut undo = UndoStack::new();
+            let tb = crate::textbox::TextBox {
+                name: "S1".into(),
+                text: "hi".into(),
+                ..Default::default()
+            };
+            wb.sheets[0].textboxes.push(tb.clone());
+            undo.push(Action {
+                label: "插入形状".into(),
+                deltas: Vec::new(),
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: Some(ShapeEdit {
+                    sheet: 0,
+                    before: Vec::new(),
+                    after: vec![tb],
+                }),
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            });
+            wb.sheets[0].protection = Some(protect_strict());
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert_eq!(wb.sheets[0].textboxes.len(), 1);
+            assert_eq!(undo.depth(), (1, 0));
+        }
+
+        // 6) Multi-sheet NoteUndoEdit checks notes across all sheets.
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheets.push(Sheet::new("Sheet2"));
+            let note = crate::notes::Note {
+                r: 1,
+                c: 1,
+                text: "n".into(),
+                author: "u".into(),
+            };
+            wb.sheets[1].notes.insert(CellRef::new(1, 1), note.clone());
+            let mut undo = UndoStack::new();
+            undo.push_with_notes(
+                Action {
+                    label: "替换批注".into(),
+                    deltas: Vec::new(),
+                    focus: (0, 0, 0),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    shapes: None,
+                    pictures: None,
+                    merges: None,
+                    refresh_sizes: None,
+                },
+                Some(NoteUndoEdit {
+                    notes: vec![(1, (1, 1), None, Some(note))],
+                    ..Default::default()
+                }),
+            );
+            wb.sheets[1].protection = Some(protect_strict());
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+            assert!(wb.sheets[1].notes.contains_key(&CellRef::new(1, 1)));
+            assert_eq!(undo.depth(), (1, 0));
+        }
+    }
+
+    #[test]
+    fn m1_transient_lock_conflict_preserves_entry_across_variants() {
+        use crate::model::Value;
+
+        let mut wb = Workbook::new_blank();
+        let after = Cell { value: Value::Number(7.0), formula: None };
+        wb.sheets[0].set(3, 4, after.clone());
+        let mut undo = UndoStack::new();
+        undo.push(Action {
+            label: "输入".into(),
+            deltas: vec![CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 3,
+                col: 4,
+                before: Cell::default(),
+                after,
+                before_style: 0,
+                after_style: 0,
+            }],
+            focus: (0, 3, 4),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        assert_eq!(
+            undo.next_transient_lock_conflict(
+                false,
+                |si, r, c| si == 0 && r == 3 && c == 4,
+                |_, _| None,
+            ),
+            Some((0, 3, 4))
+        );
+        // Entry was neither popped nor mutated.
+        assert_eq!(undo.depth(), (1, 0));
+        assert_eq!(wb.sheets[0].value(3, 4), Value::Number(7.0));
+        // Once transient lock releases, undo succeeds cleanly.
+        assert_eq!(
+            undo.next_transient_lock_conflict(false, |_, _, _| false, |_, _| None),
+            None
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(3, 4), Value::Empty);
+        assert_eq!(undo.depth(), (0, 1));
+    }
+
+    #[test]
+    fn m2_restore_structure_marks_rich_dirty_on_extra_sheets() {
+        use crate::model::Value;
+        use crate::richtext::RichRun;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Source"));
+        wb.sheets[1].set(0, 0, Cell { value: Value::Text("hello".into()), formula: None });
+        let mut bold_run = RichRun::plain("hello");
+        bold_run.bold = true;
+        wb.sheets[1].rich.insert((0, 0), vec![bold_run]);
+        wb.sheets[1].rich_dirty = false;
+
+        let op = crate::structural::Structural::InsertRows { at: 0, n: 1 };
+        let mut before = snapshot_structure(&wb, 0, &op);
+        before.include_extra_sheet(&wb, 1);
+
+        // Simulate clearing rich text on extra sheet during structural op, followed by save clearing dirty flags.
+        wb.sheets[1].rich.clear();
+        wb.sheets[1].rich_dirty = false;
+        let after = before.capture_after(&wb);
+        let mut undo = UndoStack::new();
+        undo.push_structure("跨表剪切插入行", before, after, (0, 0, 0));
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[1].rich.contains_key(&(0, 0)), "extra sheet rich runs must restore");
+        assert!(wb.sheets[1].rich_dirty, "extra sheet rich_dirty must be set on restore_structure");
+    }
+
+    #[test]
+    fn h10_pivot_undo_sheet_removal_decrements_biff8_row_ops_hidden_names_and_calc_pending() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("PivSheet"));
+        wb.sheets.push(Sheet::new("AfterSheet"));
+        let piv_sheet = wb.sheets[1].clone();
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows {
+            sheet_idx: 2,
+            at: 3,
+            count: 2,
+        });
+        wb.hidden_names.insert(("HN".into(), Some(2)));
+        wb.calc_pending_sheets.insert(2);
+
+        let mut undo = UndoStack::new();
+        undo.push_pivot_edit(
+            "创建透视表",
+            (0, 0, 0),
+            PivotUndoEdit {
+                relocation: None,
+                target_sheet: 1,
+                inserted_sheets: vec![(1, piv_sheet)],
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                linked_charts: Vec::new(),
+                pivots_before: Vec::new(),
+                pivots_after: Vec::new(),
+                removed_before: Vec::new(),
+                removed_after: Vec::new(),
+            },
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets.len(), 2);
+        assert_eq!(wb.biff8_row_ops.len(), 1);
+        assert_eq!(wb.biff8_row_ops[0].span().0, 1);
+        assert!(wb.hidden_names.contains(&("HN".into(), Some(1))));
+        assert!(!wb.hidden_names.contains(&("HN".into(), Some(2))));
+        assert!(wb.calc_pending_sheets.contains(&1));
+        assert!(!wb.calc_pending_sheets.contains(&2));
+    }
+
+    #[test]
+    fn c2_and_h11_meta_filter_adv_flags_and_recalc_filter_tag_roundtrip() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].hidden_rows.insert(1);
+        wb.sheets[0].in_place_advanced_filter = false;
+        let mut before_hidden = crate::layout::HiddenIndices::default();
+        before_hidden.insert(1);
+        let mut after_hidden = crate::layout::HiddenIndices::default();
+        after_hidden.insert(2);
+        wb.sheets[0].hidden_rows = after_hidden.clone();
+        wb.sheets[0].in_place_advanced_filter = true;
+
+        let mut undo = UndoStack::new();
+        undo.push_meta(
+            "高级筛选",
+            (0, 0, 0),
+            MetaEdit {
+                sheet: 0,
+                filter: Some((None, None, before_hidden, after_hidden)),
+                filter_hidden_explicit: true,
+                filter_adv_flags: Some((false, true)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(undo.next_filter_target_sheet(false), Some(0));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(undo.take_filter_adv_explicit());
+        assert!(!wb.sheets[0].in_place_advanced_filter, "explicit before_adv=false must be restored");
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(undo.take_filter_adv_explicit());
+        assert!(wb.sheets[0].in_place_advanced_filter, "explicit after_adv=true must be restored");
+
+        // H-11 tag_recalc_filter_on_undo
+        let mut undo2 = UndoStack::new();
+        undo2.push(Action {
+            label: "删除重复值".into(),
+            deltas: vec![CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(1.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            }],
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        assert!(!undo2.next_needs_filter_recalc(false));
+        undo2.tag_recalc_filter_on_undo();
+        assert!(undo2.next_needs_filter_recalc(false));
     }
 }

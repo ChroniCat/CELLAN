@@ -189,6 +189,289 @@ pub fn try_subtotal_workbook_opts(
 
 /// 活动筛选或筛选隐藏行与分类汇总区域冲突时的拒绝提示（与 Excel 一致）。
 pub const FILTER_CONFLICT: &str = "分类汇总区域包含活动筛选或筛选隐藏行，请先取消筛选后再执行";
+/// 分类汇总插入位置与全表数据透视表冲突时的拒绝提示。
+pub(crate) const PIVOT_CONFLICT: &str = "不能在数据透视表区域内插入分类汇总行";
+/// 分类汇总插入位置与全表数组公式冲突时的拒绝提示。
+pub(crate) const ARRAY_CONFLICT: &str = "不能在数组公式区域内插入分类汇总行";
+const LAST_ROW: u32 = 1_048_575;
+const OVERFLOW: &str = "分类汇总会将数据或格式移出工作表的最后一行";
+
+/// 校验升序（可重复）的分类汇总插行位置不会切开整张工作表上任意数据透视表
+/// （`wb.pivots` 含页字段筛选按钮、`wb.external_pivots`）或 CSE 数组公式区域（`sh.arrays`），
+/// 口径与 `row_col_clean::plan_insert_rows` 完全对齐。
+pub(crate) fn validate_subtotal_insert_positions(
+    wb: &Workbook,
+    sheet_idx: usize,
+    insert_positions: &[u32],
+) -> Result<(), &'static str> {
+    if insert_positions.is_empty() {
+        return Ok(());
+    }
+    let Some(sheet) = wb.sheets.get(sheet_idx) else {
+        return Ok(());
+    };
+    let positions: std::borrow::Cow<'_, [u32]> =
+        if insert_positions.windows(2).all(|w| w[0] <= w[1]) {
+            std::borrow::Cow::Borrowed(insert_positions)
+        } else {
+            let mut sorted = insert_positions.to_vec();
+            sorted.sort_unstable();
+            std::borrow::Cow::Owned(sorted)
+        };
+
+    // 校验 1：绝不切开整张表上任意数据透视表（含页字段筛选按钮所在行）。
+    for p in wb.pivots.iter().filter(|p| p.target_sheet == sheet_idx) {
+        let mut pr1 = p.rect.0.min(p.rect.2).min(p.anchor.0);
+        let mut pr2 = p.rect.0.max(p.rect.2).max(p.anchor.0);
+        for b in &p.last_meta.filter_buttons {
+            pr1 = pr1.min(b.row);
+            pr2 = pr2.max(b.row);
+        }
+        let idx = positions.partition_point(|&pos| pos <= pr1);
+        if positions.get(idx).is_some_and(|&pos| pos <= pr2) {
+            return Err(PIVOT_CONFLICT);
+        }
+    }
+    for p in wb
+        .external_pivots
+        .iter()
+        .filter(|p| p.sheet_id == sheet.identity)
+    {
+        let (pr1, pr2) = (p.rect.0.min(p.rect.2), p.rect.0.max(p.rect.2));
+        let idx = positions.partition_point(|&pos| pos <= pr1);
+        if positions.get(idx).is_some_and(|&pos| pos <= pr2) {
+            return Err(PIVOT_CONFLICT);
+        }
+    }
+
+    // 校验 2：绝不切开整张表上任意 CSE 数组公式区域。
+    for &(_, (ar1, _, ar2, _)) in &sheet.arrays {
+        let (r1, r2) = (ar1.min(ar2), ar1.max(ar2));
+        if r1 < r2 {
+            let idx = positions.partition_point(|&pos| pos <= r1);
+            if positions.get(idx).is_some_and(|&pos| pos <= r2) {
+                return Err(ARRAY_CONFLICT);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn cell_is_locked_on_sheet(wb: &Workbook, sh: &Sheet, r: u32, c: u32) -> bool {
+    if !wb.styles.get(sh.style_of(r, c)).locked {
+        return false;
+    }
+    !sh.protected_ranges
+        .iter()
+        .any(|pr| !pr.has_password() && pr.contains(r, c))
+}
+
+/// 在受保护工作表上删除整行区间 `intervals` 时，检查被删除的整行（覆盖全列 `0..MAX_COLS`，
+/// 不限于分类汇总 `region`）是否存在任意锁定单元格。
+pub(crate) fn row_intervals_have_any_locked_cell(
+    wb: &Workbook,
+    sh: &Sheet,
+    intervals: &[(u32, u32)],
+) -> bool {
+    if sh.protection.as_ref().is_none_or(|p| !p.sheet) || intervals.is_empty() {
+        return false;
+    }
+    let last_col = crate::sync::MAX_COLS - 1;
+    let default_locked = wb.styles.get(0).locked;
+    for &(lo, hi) in intervals {
+        let lo = lo.min(hi);
+        let hi = hi.max(lo);
+        for r in lo..=hi {
+            // 若存在无密码的 ProtectedRange 覆盖整行，则整行均已开放编辑。
+            let row_fully_open = sh.protected_ranges.iter().any(|pr| {
+                !pr.has_password()
+                    && pr
+                        .sqref
+                        .iter()
+                        .any(|&(a, b, d, e)| a <= r && d >= r && b == 0 && e >= last_col)
+            });
+            if row_fully_open {
+                continue;
+            }
+            if let Some(&rsid) = sh.row_styles.get(&r) {
+                if !wb.styles.get(rsid).locked {
+                    // 行默认未锁定：仅显式单元格样式可覆盖为锁定（style_of 中 row_styles 优先于 col_styles）。
+                    if sh.styles.iter_rect((r, 0, r, last_col)).any(|(k, sid)| {
+                        wb.styles.get(sid).locked && cell_is_locked_on_sheet(wb, sh, k.row, k.col)
+                    }) {
+                        return true;
+                    }
+                    continue;
+                }
+            } else if !default_locked {
+                // 工作表默认样式 0 未锁定：检查显式单元格样式和锁定列样式。
+                if sh.styles.iter_rect((r, 0, r, last_col)).any(|(k, sid)| {
+                    wb.styles.get(sid).locked && cell_is_locked_on_sheet(wb, sh, k.row, k.col)
+                }) {
+                    return true;
+                }
+                if sh.col_styles.iter().any(|(&col, &csid)| {
+                    wb.styles.get(csid).locked && cell_is_locked_on_sheet(wb, sh, r, col)
+                }) {
+                    return true;
+                }
+                continue;
+            }
+            // 默认行样式处于锁定态：先 O(1) 探查首尾列，再扫描确认整行是否全部被逐格/区间解锁。
+            if cell_is_locked_on_sheet(wb, sh, r, 0) || cell_is_locked_on_sheet(wb, sh, r, last_col)
+            {
+                return true;
+            }
+            for c in 1..last_col {
+                if cell_is_locked_on_sheet(wb, sh, r, c) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn compute_subtotal_groups_and_insertions(
+    sheet: &Sheet,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    key_col: u32,
+    replace_existing: bool,
+) -> Result<(Vec<(u32, u32)>, Vec<u32>, bool), &'static str> {
+    let has_existing_levels = !replace_existing
+        && !sheet.row_levels.is_empty()
+        && sheet.row_levels.keys().any(|&r| r > r1 && r <= r2);
+
+    // 扫描分组（原始坐标）；嵌套模式下跳过已有 SUBTOTAL 汇总行
+    let mut groups: Vec<(u32, u32)> = Vec::new();
+    let existing_subtotals: std::collections::HashSet<u32> = if has_existing_levels {
+        find_subtotal_summary_rows(sheet, r1 + 1, r2, c1, c2)
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut cur_start: Option<u32> = None;
+    let mut cur_val = String::new();
+    let mut last_detail = r1;
+    for r in (r1 + 1)..=r2 {
+        if has_existing_levels && existing_subtotals.contains(&r) {
+            if let Some(st) = cur_start.take() {
+                groups.push((st, last_detail));
+            }
+            continue;
+        }
+        let val_ref = sheet.value_ref(r, key_col);
+        val_ref.with_display_str(|v| match cur_start {
+            None => {
+                cur_start = Some(r);
+                cur_val.clear();
+                cur_val.push_str(v);
+                last_detail = r;
+            }
+            Some(st) => {
+                if v != cur_val.as_str() {
+                    groups.push((st, last_detail));
+                    cur_start = Some(r);
+                    cur_val.clear();
+                    cur_val.push_str(v);
+                }
+                last_detail = r;
+            }
+        });
+    }
+    if let Some(st) = cur_start {
+        groups.push((st, last_detail));
+    }
+    if groups.is_empty() {
+        return Ok((groups, Vec::new(), has_existing_levels));
+    }
+    let mut insertions: Vec<u32> = groups.iter().map(|&(_, end)| end + 1).collect();
+    if !has_existing_levels {
+        insertions.push(r2 + 1);
+    }
+    let Some(total_at) = r2.checked_add(insertions.len() as u32) else {
+        return Err(OVERFLOW);
+    };
+    if total_at > LAST_ROW {
+        return Err(OVERFLOW);
+    }
+    Ok((groups, insertions, has_existing_levels))
+}
+
+/// 在不修改 `wb` 的前提下，预演计算分类汇总 `Apply` 的插行位置并校验全表透视表/CSE 数组与越界冲突。
+pub(crate) fn preflight_subtotal_apply_insertions(
+    wb: &Workbook,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    key_col: u32,
+    opts: SubtotalOpts,
+) -> Result<(), &'static str> {
+    let Some(sh) = wb.sheets.get(sheet_idx) else {
+        return Ok(());
+    };
+    let (r1, c1, mut r2, c2) = region;
+    if r2 <= r1 || key_col < c1 || key_col > c2 {
+        return Ok(());
+    }
+    if r2 > LAST_ROW || (!opts.replace_existing && r2 >= LAST_ROW) {
+        return Err(OVERFLOW);
+    }
+    let old_rows = if opts.replace_existing {
+        find_subtotal_summary_rows(sh, r1 + 1, r2, c1, c2)
+    } else {
+        Vec::new()
+    };
+    let mut staged_opt: Option<Workbook> = None;
+    if !old_rows.is_empty() {
+        let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(old_rows.len());
+        for &rr in &old_rows {
+            if let Some(last) = intervals.last_mut()
+                && rr == last.1 + 1
+            {
+                last.1 = rr;
+            } else {
+                intervals.push((rr, rr));
+            }
+        }
+        let mut staged = wb.clone();
+        crate::structural::delete_row_intervals_wb(&mut staged, sheet_idx, &intervals);
+        r2 = r2.saturating_sub(old_rows.len() as u32);
+        if r2 <= r1 {
+            return Ok(());
+        }
+        staged_opt = Some(staged);
+    }
+    let check_wb = staged_opt.as_ref().unwrap_or(wb);
+    let (groups, insertions, _) = compute_subtotal_groups_and_insertions(
+        &check_wb.sheets[sheet_idx],
+        r1,
+        c1,
+        r2,
+        c2,
+        key_col,
+        opts.replace_existing,
+    )?;
+    if groups.is_empty() {
+        return Ok(());
+    }
+    validate_subtotal_insert_positions(check_wb, sheet_idx, &insertions)?;
+    if crate::transform::CoordTransform::from_multi_insert(
+        sheet_idx,
+        crate::refs::Axis::Row,
+        insertions,
+    )
+    .preflight(check_wb)
+    .is_err()
+    {
+        return Err(OVERFLOW);
+    }
+    Ok(())
+}
 
 /// 判断分类汇总目标区域是否与工作表活动筛选条件或筛选/分级隐藏行相交。
 pub fn region_intersects_active_filter(sh: &Sheet, region: (u32, u32, u32, u32)) -> bool {
@@ -226,8 +509,6 @@ pub(crate) fn try_subtotal_workbook_opts_plan(
     if region_intersects_active_filter(&wb.sheets[sheet_idx], region) {
         return Err(FILTER_CONFLICT);
     }
-    const LAST_ROW: u32 = 1_048_575;
-    const OVERFLOW: &str = "分类汇总会将数据或格式移出工作表的最后一行";
     if r2 > LAST_ROW || (!opts.replace_existing && r2 >= LAST_ROW) {
         return Err(OVERFLOW);
     }
@@ -266,71 +547,21 @@ pub(crate) fn try_subtotal_workbook_opts_plan(
         }
     }
 
-    let has_existing_levels = !opts.replace_existing
-        && !staged.sheets[sheet_idx].row_levels.is_empty()
-        && staged.sheets[sheet_idx]
-            .row_levels
-            .keys()
-            .any(|&r| r > r1 && r <= r2);
-
-    // 扫描分组（原始坐标）；嵌套模式下跳过已有 SUBTOTAL 汇总行
-    let mut groups: Vec<(u32, u32)> = Vec::new();
-    {
-        let sheet = &staged.sheets[sheet_idx];
-        let existing_subtotals: std::collections::HashSet<u32> = if has_existing_levels {
-            find_subtotal_summary_rows(sheet, r1 + 1, r2, c1, c2)
-                .into_iter()
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-        let mut cur_start: Option<u32> = None;
-        let mut cur_val = String::new();
-        let mut last_detail = r1;
-        for r in (r1 + 1)..=r2 {
-            if has_existing_levels && existing_subtotals.contains(&r) {
-                if let Some(st) = cur_start.take() {
-                    groups.push((st, last_detail));
-                }
-                continue;
-            }
-            let val_ref = sheet.value_ref(r, key_col);
-            val_ref.with_display_str(|v| match cur_start {
-                None => {
-                    cur_start = Some(r);
-                    cur_val.clear();
-                    cur_val.push_str(v);
-                    last_detail = r;
-                }
-                Some(st) => {
-                    if v != cur_val.as_str() {
-                        groups.push((st, last_detail));
-                        cur_start = Some(r);
-                        cur_val.clear();
-                        cur_val.push_str(v);
-                    }
-                    last_detail = r;
-                }
-            });
-        }
-        if let Some(st) = cur_start {
-            groups.push((st, last_detail));
-        }
-    }
+    let (groups, insertions, has_existing_levels) = compute_subtotal_groups_and_insertions(
+        &staged.sheets[sheet_idx],
+        r1,
+        c1,
+        r2,
+        c2,
+        key_col,
+        opts.replace_existing,
+    )?;
     if groups.is_empty() {
         return Ok(SubtotalPlan::default());
     }
     let n = groups.len();
-    let mut insertions: Vec<_> = groups.iter().map(|&(_, end)| end + 1).collect();
-    if !has_existing_levels {
-        insertions.push(r2 + 1);
-    }
-    let Some(total_at) = r2.checked_add(insertions.len() as u32) else {
-        return Err(OVERFLOW);
-    };
-    if total_at > LAST_ROW {
-        return Err(OVERFLOW);
-    }
+    let total_at = r2 + insertions.len() as u32;
+    validate_subtotal_insert_positions(&staged, sheet_idx, &insertions)?;
     if crate::transform::CoordTransform::from_multi_insert(
         sheet_idx,
         crate::refs::Axis::Row,
@@ -974,5 +1205,135 @@ mod tests {
             .expect("inactive filter and non-overlapping hidden_rows must allow subtotal");
         assert_eq!(rep.groups, 2);
         assert_eq!(rep.rows, 3);
+    }
+
+    #[test]
+    fn subtotal_rejects_sheet_wide_pivot_and_cse_array_splits_outside_region() {
+        use crate::model::CellRef;
+        use crate::pivot_parse::external::ExternalPivot;
+        use crate::room_tx::SubtotalIntent;
+        use crate::tx::{TxError, TxIntent, WorkbookTx};
+
+        // Region is A1:B4 (rows 0..=3, cols 0..=1); groups are A(rows 1..=2) and B(row 3),
+        // so subtotal inserts at rows 3 and 4.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sheet_with(&[("甲", 10.0), ("甲", 20.0), ("乙", 30.0)]);
+        let sid = wb.sheets[0].identity;
+
+        // 1) External pivot in cols F:G spanning rows 2..=5 (outside region A:B, but split by insert at row 3!)
+        wb.external_pivots.push(ExternalPivot::stub_for_test(
+            sid,
+            "SidePivot".into(),
+            "xl/pivotTables/pivotTable1.xml".into(),
+            (2, 5, 5, 6),
+        ));
+        let intent = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 3, 1),
+            key_col: 0,
+            value_cols: vec![1],
+            func: SubFn::Sum,
+            opts: SubtotalOpts::default(),
+        };
+        assert_eq!(
+            try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap_err(),
+            PIVOT_CONFLICT
+        );
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(intent.clone())),
+            Err(TxError::Conflict(crate::structural::CellShiftConflict::Pivot))
+        );
+        wb.external_pivots.clear();
+
+        // 2) CSE array in col H spanning rows 2..=4 (outside region A:B, split by insert at row 3!)
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(2, 7), (2, 7, 4, 7)));
+        assert_eq!(
+            try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap_err(),
+            ARRAY_CONFLICT
+        );
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(intent.clone())),
+            Err(TxError::Conflict(crate::structural::CellShiftConflict::ArrayOrSpill))
+        );
+        // CSE array strictly below all insertions (rows 5..=6) is shifted cleanly and allowed.
+        wb.sheets[0].arrays.clear();
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(5, 7), (5, 7, 6, 7)));
+        assert!(WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(intent)).is_ok());
+    }
+
+    #[test]
+    fn subtotal_delete_rows_checks_whole_row_locks_and_outside_pivots_arrays() {
+        use crate::model::CellRef;
+        use crate::protection::{ProtectedRange, SheetProtection};
+        use crate::room_tx::SubtotalIntent;
+        use crate::tx::{TxError, TxIntent, WorkbookTx};
+
+        // Build a sheet that already has a subtotal summary row at row 3 (rows 0..=4).
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sheet_with(&[("甲", 10.0), ("甲", 20.0), ("乙", 30.0)]);
+        let rep = try_subtotal_workbook(&mut wb, 0, (0, 0, 3, 1), 0, &[1], SubFn::Sum).unwrap();
+        assert_eq!(rep.rows, 3); // summary rows at rows 3, 5, 6
+
+        // 1) Offline preflight must run validate_delete_row_intervals_on_workbook when deleting old summary rows:
+        //    a CSE array spanning rows 2..=4 in col H would be partially sliced when row 3 is deleted!
+        wb.sheets[0]
+            .arrays
+            .push((CellRef::new(2, 7), (2, 7, 4, 7)));
+        let remove = SubtotalIntent::Remove {
+            sheet: 0,
+            region: (0, 0, 6, 1),
+        };
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(remove.clone())),
+            Err(TxError::Conflict(crate::structural::CellShiftConflict::ArrayOrSpill))
+        );
+        let replace = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 6, 1),
+            key_col: 0,
+            value_cols: vec![1],
+            func: SubFn::Sum,
+            opts: SubtotalOpts {
+                replace_existing: true,
+                ..SubtotalOpts::default()
+            },
+        };
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(replace.clone())),
+            Err(TxError::Conflict(crate::structural::CellShiftConflict::ArrayOrSpill))
+        );
+        wb.sheets[0].arrays.clear();
+
+        // 2) Protected sheet with InsertRows + DeleteRows enabled, and ProtectedRange unlocking ONLY A1:B7:
+        //    deleting whole rows 3, 5, 6 must STILL be rejected because columns C:XFD on those rows are locked!
+        let mut prot = SheetProtection::default();
+        prot.sheet = true;
+        prot.perms.insert_rows = true;
+        prot.perms.delete_rows = true;
+        wb.sheets[0].protection = Some(prot);
+        wb.sheets[0]
+            .protected_ranges
+            .push(ProtectedRange::new("RegionOnly", vec![(0, 0, 6, 1)], ""));
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(remove.clone())),
+            Err(TxError::WriteBlocked)
+        );
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(replace.clone())),
+            Err(TxError::WriteBlocked)
+        );
+
+        // Unlocking the entire deleted rows (0..=6, 0..=MAX_COLS-1) via ProtectedRange allows removal/replace.
+        wb.sheets[0].protected_ranges.push(ProtectedRange::new(
+            "WholeRows",
+            vec![(3, 0, 6, crate::sync::MAX_COLS - 1)],
+            "",
+        ));
+        assert!(WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(remove)).is_ok());
+        assert!(WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(replace)).is_ok());
     }
 }

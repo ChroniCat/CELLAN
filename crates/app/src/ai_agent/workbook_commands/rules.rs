@@ -317,6 +317,9 @@ impl RulePlan {
         match self {
             Self::Filter(next) => {
                 let si = app.sheet_idx;
+                if app.rect_overlaps_any_pivot(si, rect) {
+                    return Err("不能在数据透视表区域设置筛选".into());
+                }
                 let old = app.wb.sheet(si).filter_for_range(rect).cloned();
                 if old == next {
                     return Ok(());
@@ -330,11 +333,13 @@ impl RulePlan {
                 else {
                     return Err("无法应用筛选范围".into());
                 };
-                if !app.record_filter_undo_for_range(
+                if !crate::structural_ops::record_filter_undo_for_range_with_adv(
+                    app,
                     "AI 筛选",
                     before_filter,
                     hidden,
                     before_filter_dirty,
+                    was_adv,
                     was_adv,
                     rect,
                 ) {
@@ -379,4 +384,55 @@ fn table_filter_ai_targets_one_range_and_keeps_ordinary_filter_and_other_table()
     assert_eq!(sh.filter.as_ref(), Some(&ordinary));
     assert!(!sh.filter_at(1,0).unwrap().has_any_active());
     assert!(sh.filter_at(1,2).unwrap().allows[&2].contains("east"));
+}
+
+#[cfg(test)]
+mod m10_tests {
+    use super::*;
+
+    #[test]
+    fn m10_ai_set_filter_rejects_pivot_overlap() {
+        let _env = crate::test_env::TestEnv::new("m10-ai-set-filter-pivot");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, sheetcore::Cell { value: sheetcore::Value::Text("Cat".into()), formula: None });
+            sh.set(1, 0, sheetcore::Cell { value: sheetcore::Value::Text("A".into()), formula: None });
+            sh.set(2, 0, sheetcore::Cell { value: sheetcore::Value::Text("B".into()), formula: None });
+        }
+        let mut blocker = sheetcore::pivot_engine::PivotTableModel::new(
+            "Pivot1".into(),
+            "Sheet1".into(),
+            Some(app.wb.sheets[0].identity),
+            0,
+            (0, 0),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (10, 0, 12, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: Default::default(),
+            },
+        );
+        blocker.rect = (0, 0, 3, 1);
+        app.wb.pivots.push(blocker);
+        let sheet_name = app.wb.sheet(0).name.clone();
+        let args = json!({
+            "sheet": sheet_name,
+            "range": "A1:B3",
+            "operation": "values",
+            "column": "A",
+            "values": ["A"]
+        });
+        let (_msg, res) = app.ai_workbook_command("set_filter", &args);
+        assert_eq!(res["ok"], false, "Plan::build must reject set_filter overlapping a PivotTable");
+        assert!(app.wb.sheet(0).filter.is_none());
+
+        // Direct `RulePlan::Filter::apply` also rejects pivot overlap cleanly.
+        let direct_plan = filter_plan(app.wb.sheet(0), (0, 0, 2, 1), &args).unwrap();
+        let err = direct_plan.apply(&mut app, (0, 0, 2, 1)).unwrap_err();
+        assert!(err.contains("透视表"), "unexpected error: {err}");
+        assert!(app.wb.sheet(0).filter.is_none());
+    }
 }

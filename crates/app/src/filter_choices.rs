@@ -2526,15 +2526,6 @@ impl Drop for FilterPopup {
 // ===== 零堆分配 + 多核加速筛选隐藏行求值器（替代百万行逐格 `Value::display()`） =====
 
 #[inline]
-fn canonical_f64_bits(n: f64) -> u64 {
-    if n == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        n.to_bits()
-    }
-}
-
-#[inline]
 fn format_int_stack(n: i64, buf: &mut [u8; 24]) -> &str {
     if n == 0 {
         return "0";
@@ -2560,7 +2551,6 @@ pub(crate) struct CompiledAllows<'a> {
     allows_empty: bool,
     allows_true: bool,
     allows_false: bool,
-    num_bits: Option<HashSet<u64>>,
     merges: ColMergeIndex,
 }
 
@@ -2570,24 +2560,12 @@ impl<'a> CompiledAllows<'a> {
         let allows_empty = matcher.allows_empty();
         let allows_true = matcher.allows_true();
         let allows_false = matcher.allows_false();
-        let num_bits = (set.len() <= 131_072).then(|| {
-            let mut bits = HashSet::new();
-            for s in set {
-                if let Ok(n) = s.parse::<f64>() {
-                    if sheetcore::Value::Number(n).display().eq_ignore_ascii_case(s) {
-                        bits.insert(canonical_f64_bits(n));
-                    }
-                }
-            }
-            bits
-        });
         Self {
             col,
             matcher,
             allows_empty,
             allows_true,
             allows_false,
-            num_bits,
             merges,
         }
     }
@@ -2608,17 +2586,7 @@ impl<'a> CompiledAllows<'a> {
                 }
             }
             sheetcore::Value::Error(e) => self.matcher.matches_str(e.text()),
-            sheetcore::Value::Number(n) => {
-                if let Some(bits) = &self.num_bits {
-                    return bits.contains(&canonical_f64_bits(*n));
-                }
-                if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
-                    let mut buf = [0u8; 24];
-                    let s = format_int_stack(*n as i64, &mut buf);
-                    return self.matcher.matches_str(s);
-                }
-                sheetcore::Value::Number(*n).with_display_str(|s| self.matcher.matches_str(s))
-            }
+            sheetcore::Value::Number(n) => self.matcher.matches_f64(*n),
         }
     }
 
@@ -2664,8 +2632,8 @@ impl<'a> CompiledCriterion<'a> {
     #[inline]
     fn compare_num(&self, a: f64, b: f64) -> bool {
         match self.raw.op {
-            CmpOp::Eq => a == b,
-            CmpOp::Ne => a != b,
+            CmpOp::Eq => (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())),
+            CmpOp::Ne => (a - b).abs() > 1e-12 * (1.0 + a.abs().max(b.abs())),
             CmpOp::Gt => a > b,
             CmpOp::Ge => a >= b,
             CmpOp::Lt => a < b,
@@ -2775,7 +2743,7 @@ impl<'a> CompiledCriterion<'a> {
         match v {
             sheetcore::Value::Empty => self.empty_passes,
             sheetcore::Value::Number(a) => {
-                if !self.raw.op.is_text() {
+                if !self.raw.op.is_text() && a.is_finite() {
                     if let Some(b) = self.v1_num {
                         return self.compare_num(*a, b);
                     }
@@ -5729,5 +5697,50 @@ mod tests {
             vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))],
             "clicking 确定 without touching checkboxes must keep the picked color filter"
         );
+    }
+
+    #[test]
+    fn h13_compute_filter_hidden_fast_matches_core_for_float_rounding_non_finite_and_tolerance() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Val".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(0.1_f64 + 0.2_f64), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(0.3_f64), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(1.0 + 1e-13), formula: None });
+            sh.set(4, 0, Cell { value: Value::Number(1.0 + 1e-10), formula: None });
+            sh.set(5, 0, Cell { value: Value::Number(f64::NAN), formula: None });
+            sh.set(6, 0, Cell { value: Value::Number(f64::INFINITY), formula: None });
+            sh.set(7, 0, Cell { value: Value::Number(5.0), formula: None });
+        }
+
+        // 1. AllowsMatcher: "0.3" must match BOTH 0.3 and 0.1 + 0.2 (15-digit rounding fallback).
+        let mut f_round = Filter::new(0, 0, 7, 0);
+        f_round.allows.insert(0, ["0.3".to_string()].into_iter().collect());
+        let fast = compute_filter_hidden_fast(wb.sheet(0), &f_round);
+        let core = f_round.hidden_row_intervals_in_workbook(&wb, 0);
+        assert_eq!(fast, core, "0.1+0.2 allows parity");
+        assert!(!fast.contains(&1) && !fast.contains(&2));
+
+        // 2. AllowsMatcher: "#NUM!" must match NaN and Inf just like core.
+        let mut f_nan = Filter::new(0, 0, 7, 0);
+        f_nan.allows.insert(0, ["#NUM!".to_string()].into_iter().collect());
+        let fast_nan = compute_filter_hidden_fast(wb.sheet(0), &f_nan);
+        let core_nan = f_nan.hidden_row_intervals_in_workbook(&wb, 0);
+        assert_eq!(fast_nan, core_nan, "NaN/Inf #NUM! allows parity");
+        assert!(!fast_nan.contains(&5) && !fast_nan.contains(&6));
+
+        // 3. Criterion Eq / Ne tolerance (`1e-12 * (1 + max(|a|,|b|))`) and non-finite fallback.
+        for crit in [
+            Criterion::new(CmpOp::Eq, "1"),
+            Criterion::new(CmpOp::Ne, "1"),
+            Criterion::new(CmpOp::Lt, "5"),
+        ] {
+            let mut f_c = Filter::new(0, 0, 7, 0);
+            f_c.criteria.insert(0, crit);
+            let fast_c = compute_filter_hidden_fast(wb.sheet(0), &f_c);
+            let core_c = f_c.hidden_row_intervals_in_workbook(&wb, 0);
+            assert_eq!(fast_c, core_c, "criterion float tolerance/NaN parity");
+        }
     }
 }

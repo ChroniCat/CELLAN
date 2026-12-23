@@ -26,6 +26,11 @@ pub(super) enum MultiPasteBuildError {
     PartialMerge,
     /// Incoming pasted merges conflict with surviving or peer merges.
     MergeConflict,
+    /// Paste would write non-blank content/formula/operation into a non-anchor slave cell
+    /// of an intact destination merge.
+    MergeSlaveWrite,
+    /// Redirected comment/thread merge anchor lies on a filter-hidden row.
+    HiddenMergeAnchor,
 }
 
 impl MultiPasteBuildError {
@@ -33,6 +38,8 @@ impl MultiPasteBuildError {
         match self {
             Self::PartialMerge => "所选区域包含部分合并单元格，请选择完整区域",
             Self::MergeConflict => "粘贴区域中的合并单元格相互冲突",
+            Self::MergeSlaveWrite => "所选区域包含合并单元格，无法向非首格粘贴内容",
+            Self::HiddenMergeAnchor => "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注",
         }
     }
 }
@@ -423,6 +430,60 @@ pub(super) fn build_multi_paste(
             plan_multi_merges(sh, &cuts, target, source.compact_merges, (base_h, base_w))?
         }
     } else {
+        if !policy.is_metadata_only() && !sh.merges.is_empty() {
+            let active_cuts = if source.skip_blanks {
+                let mut non_skipped: Vec<(u32, u32)> = Vec::new();
+                target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
+                    let is_blank = source
+                        .matrix
+                        .get(src_i as usize)
+                        .and_then(|row| row.get(src_j as usize))
+                        .map_or(true, |(c, _)| c.is_blank());
+                    if !is_blank {
+                        non_skipped.push((rr, cc));
+                    }
+                });
+                non_skipped.sort_unstable();
+                non_skipped.dedup();
+                std::borrow::Cow::Owned(coords_to_row_bands(&non_skipped))
+            } else {
+                std::borrow::Cow::Borrowed(cuts.as_slice())
+            };
+            super::validate_intact_destination_merges(
+                sh,
+                &active_cuts,
+                policy.writes_cells(),
+                || {
+                    let mut hit_slave = false;
+                    target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
+                        if hit_slave {
+                            return;
+                        }
+                        let src_cell = source
+                            .matrix
+                            .get(src_i as usize)
+                            .and_then(|row| row.get(src_j as usize))
+                            .map_or(&blank_cell, |(c, _)| c);
+                        if src_cell.is_blank() {
+                            return;
+                        }
+                        if let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                            && (rr, cc) != (mr1, mc1)
+                        {
+                            hit_slave = true;
+                        }
+                    });
+                    hit_slave
+                },
+            )
+            .map_err(|msg| {
+                if msg.contains("部分合并") {
+                    MultiPasteBuildError::PartialMerge
+                } else {
+                    MultiPasteBuildError::MergeSlaveWrite
+                }
+            })?;
+        }
         (None, sh.merges.to_vec())
     };
     let merges_changed = merge_change.is_some();
@@ -487,6 +548,8 @@ pub(super) fn build_multi_paste(
     let mut any_style_changed = false;
     let mut any_rich_changed = false;
     let mut any_cell_written = false;
+    let mut hidden_comment_anchor_hit = false;
+    let mut redirected_comment_anchors: Vec<(u32, u32)> = Vec::new();
 
     let sheet_protected = sh.protection.is_some();
 
@@ -514,6 +577,13 @@ pub(super) fn build_multi_paste(
                 .and_then(Option::as_ref);
             if src_note.is_some() || src_thread.is_some() {
                 let (ar, ac) = merge_anchor_in(&final_merges, rr, cc);
+                if sh.hidden_rows.contains(&ar) {
+                    hidden_comment_anchor_hit = true;
+                    return;
+                }
+                if (ar, ac) != (rr, cc) {
+                    redirected_comment_anchors.push((ar, ac));
+                }
                 if let Some(n) = src_note {
                     let mut cloned = n.clone();
                     cloned.r = ar;
@@ -538,6 +608,13 @@ pub(super) fn build_multi_paste(
         if carry_all_comments {
             if let Some(n) = clip_notes_map.get(&(src_i, src_j)) {
                 let (ar, ac) = merge_anchor_in(&final_merges, rr, cc);
+                if sh.hidden_rows.contains(&ar) {
+                    hidden_comment_anchor_hit = true;
+                    return;
+                }
+                if (ar, ac) != (rr, cc) {
+                    redirected_comment_anchors.push((ar, ac));
+                }
                 let mut cloned = (*n).clone();
                 cloned.r = ar;
                 cloned.c = ac;
@@ -545,6 +622,13 @@ pub(super) fn build_multi_paste(
             }
             if let Some(tc) = clip_threads_map.get(&(src_i, src_j)) {
                 let (ar, ac) = merge_anchor_in(&final_merges, rr, cc);
+                if sh.hidden_rows.contains(&ar) {
+                    hidden_comment_anchor_hit = true;
+                    return;
+                }
+                if (ar, ac) != (rr, cc) {
+                    redirected_comment_anchors.push((ar, ac));
+                }
                 let mut cloned = (*tc).clone();
                 cloned.r = ar;
                 cloned.c = ac;
@@ -883,8 +967,16 @@ pub(super) fn build_multi_paste(
     let touched_col_runs = cols_to_runs(&touched_cols);
 
     // 7. Build exact `AccessRequirements` (content vs format permissions independent).
+    if hidden_comment_anchor_hit {
+        return Err(MultiPasteBuildError::HiddenMergeAnchor);
+    }
     if merges_changed && !active_merge_coords.is_empty() {
         target_coords.extend(active_merge_coords);
+    }
+    if !redirected_comment_anchors.is_empty() {
+        target_coords.extend(redirected_comment_anchors);
+    }
+    if !target_coords.is_empty() {
         target_coords.sort_unstable();
         target_coords.dedup();
     }

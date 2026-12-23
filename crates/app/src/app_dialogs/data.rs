@@ -1241,6 +1241,7 @@ impl SheetApp {
         };
         let si = self.sheet_idx;
         if let Some((dr, dc)) = copy_to {
+            let label = tr("高级筛选", "Advanced Filter");
             // Evaluate matches read-only FIRST so preflight & undo cover ONLY the actual
             // `(matched_rows.len() + 1) × w` output rect instead of the full input range.
             let plan = sheetcore::sort_filter::plan_advanced_filter_copy(
@@ -1268,66 +1269,89 @@ impl SheetApp {
                 )
                 .into());
             }
-            let use_cow = !in_room && out_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
-            let (cow_before, small_txn) = if use_cow {
-                if !self.check_sparse_rect_preflight(
-                    si,
-                    plan.output_rect,
-                    &[],
-                    tr("高级筛选", "Advanced Filter"),
-                ) {
-                    return Err(self.status.clone());
-                }
-                (Some(self.wb.sheet(si).clone()), None)
-            } else {
-                let keys = sheetcore::undo::rect_keys(cr1, cc1, cr2, cc2);
-                if !self.write_preflight(&keys, tr("高级筛选", "Advanced Filter")) {
-                    return Err(self.status.clone());
-                }
-                (None, Some(self.txn_begin(&keys)))
-            };
-            let rep = self.wb.apply_advanced_filter_copy(si, &plan);
-            if let Some(before_sheet) = cow_before {
-                self.commit_cow_batch_tx(
-                    tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
-                    si,
-                    &before_sheet,
-                    (si, dr, dc),
-                    sheetcore::tx::RecalcScope::Full,
-                    false,
-                );
-                crate::recalc_sched::dispose_large_value(before_sheet);
-            } else if let Some(txn) = small_txn {
-                self.txn_end(
-                    tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
-                    txn,
-                );
-                if let Some((or1, oc1, or2, oc2)) = rep.copied_range {
-                    let copied_keys: Vec<(usize, u32, u32)> =
-                        sheetcore::undo::rect_keys(or1, oc1, or2, oc2)
-                            .into_iter()
-                            .map(|(r, c)| (si, r, c))
-                            .collect();
-                    self.fast_recalc_cells(&copied_keys);
-                }
+            if self.rect_overlaps_any_pivot(si, plan.output_rect) {
+                self.status = format!("不能修改数据透视表结果，不能{label}");
+                return Err(self.status.clone());
             }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            Ok(if en {
-                format!(
-                    "Advanced Filter: matched {} / {} records, copied to {}",
-                    rep.matched,
-                    rep.total,
-                    cell_name(dr, dc)
+            if !self
+                .wb
+                .sheet(si)
+                .merges
+                .overlapping_rect(cr1, cc1, cr2, cc2)
+                .is_empty()
+            {
+                self.status = tr(
+                    "高级筛选复制目标区域包含合并单元格，请选择其他目标位置",
+                    "Advanced Filter destination overlaps merged cells; choose another location",
                 )
-            } else {
-                format!(
-                    "高级筛选完成：匹配 {} / {} 条记录，已复制到 {}",
-                    rep.matched,
-                    rep.total,
-                    cell_name(dr, dc)
+                .into();
+                return Err(self.status.clone());
+            }
+            if self.wb.sheet(si).hidden_rows.intersects_range(cr1, cr2) {
+                self.status = tr(
+                    "高级筛选复制目标区域包含筛选隐藏行，请先清除筛选或选择其他目标位置",
+                    "Advanced Filter destination overlaps filter-hidden rows; clear filter or choose another location",
                 )
-            })
+                .into();
+                return Err(self.status.clone());
+            }
+            let (intent, any_style_change, clears_rich) =
+                sheetcore::sort_filter::build_advanced_filter_copy_intent(
+                    self.wb.sheet(si),
+                    si,
+                    &plan,
+                );
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si)
+                .with_content_rect(plan.output_rect);
+            if any_style_change {
+                req = req.with_format_rect(plan.output_rect);
+            }
+            if clears_rich {
+                req = req.with_format_cells();
+            }
+            let tx_label = tr(
+                "高级筛选（复制到新位置）",
+                "Advanced Filter (Copy to Location)",
+            );
+            match self.execute_sheet_paste_edit(intent, &req, tx_label, (si, dr, dc)) {
+                Ok(
+                    crate::tx_exec::ValuesBatchOutcome::Committed(_)
+                    | crate::tx_exec::ValuesBatchOutcome::NoOp,
+                ) => Ok(if en {
+                    format!(
+                        "Advanced Filter: matched {} / {} records, copied to {}",
+                        plan.matched_rows.len(),
+                        plan.total,
+                        cell_name(dr, dc)
+                    )
+                } else {
+                    format!(
+                        "高级筛选完成：匹配 {} / {} 条记录，已复制到 {}",
+                        plan.matched_rows.len(),
+                        plan.total,
+                        cell_name(dr, dc)
+                    )
+                }),
+                Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => Ok(if en {
+                    format!(
+                        "Advanced Filter: matched {} / {} records, submitted copy to {}",
+                        plan.matched_rows.len(),
+                        plan.total,
+                        cell_name(dr, dc)
+                    )
+                } else {
+                    format!(
+                        "高级筛选完成：匹配 {} / {} 条记录，已提交复制到 {}",
+                        plan.matched_rows.len(),
+                        plan.total,
+                        cell_name(dr, dc)
+                    )
+                }),
+                Err(
+                    sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected,
+                ) => Err(self.status.clone()),
+                Err(e) => Err(e.message().to_owned()),
+            }
         } else {
             if self.prot_denied(
                 sheetcore::protection::ProtOp::AutoFilter,
@@ -1342,18 +1366,21 @@ impl SheetApp {
             let before_filter = self.wb.sheet(si).ordinary_filter().cloned();
             let before_hidden = self.wb.sheet(si).hidden_rows.clone();
             let before_filter_dirty = self.wb.sheet(si).filter_dirty;
+            let before_adv = self.wb.sheet(si).in_place_advanced_filter;
             let (rep, vis_changed) = self.wb.run_in_place_advanced_filter(
                 si,
                 list_rect,
                 crit_rect,
                 d.unique_only,
             )?;
-            if !self.record_sheet_filter_undo(
+            if !crate::structural_ops::record_sheet_filter_undo_with_adv(
+                self,
                 tr("高级筛选", "Advanced Filter"),
                 before_filter,
                 before_hidden,
                 before_filter_dirty,
                 true,
+                before_adv,
             ) {
                 return Err(self.status.clone());
             }
@@ -4163,5 +4190,176 @@ mod selection_edit_ui_tests {
             assert!(!sh.hidden_rows.contains(&4), "2026-06-15 row 4 must stay visible");
             assert!(sh.hidden_rows.contains(&5), "blank row 5 must be hidden even when add_search_to_selection was true");
         }
+    }
+
+    #[test]
+    fn c3_copy_to_adv_filter_preflight_rich_undo_noop_and_collab_broadcast() {
+        use sheetcore::protection::{ProtPerms, SheetProtection};
+        use sheetcore::richtext::RichRun;
+        use sheetcore::style::CellStyle;
+
+        let env = crate::test_env::TestEnv::new("c3-adv-filter-copy-to");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bold_id = app.wb.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let unlocked_id = app.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Score".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("Alice".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(90.0), formula: None });
+            sh.set_style(1, 0, bold_id);
+            sh.set(2, 0, Cell { value: Value::Text("Bob".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(40.0), formula: None });
+            // Criteria D1:D2 -> Score > 50 (matches header + Alice => 2x2 output)
+            sh.set(0, 3, Cell { value: Value::Text("Score".into()), formula: None });
+            sh.set(1, 3, Cell { value: Value::Text(">50".into()), formula: None });
+        }
+        app.wb.dirty = false;
+        let clean_gen = app.doc_gen;
+
+        // 1. Reject overlap with PivotTable (zero side effects).
+        let mut pv = sheetcore::pivot_engine::PivotTableModel::new(
+            "P1".into(),
+            "Sheet1".into(),
+            Some(app.wb.sheets[0].identity),
+            0,
+            (0, 5),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, 2, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: Default::default(),
+            },
+        );
+        pv.rect = (0, 5, 2, 6);
+        app.wb.pivots.push(pv);
+        let dlg_f1 = AdvFilterDlg {
+            list_range: "A1:B3".into(),
+            criteria_range: "D1:D2".into(),
+            copy_to: "F1".into(),
+            in_place: false,
+            unique_only: false,
+            msg: String::new(),
+        };
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_err());
+        assert!(!app.wb.dirty && app.doc_gen == clean_gen);
+        app.wb.pivots.clear();
+
+        // 2. Reject overlap with `sheet.merges` (zero side effects).
+        app.wb.sheet_mut(0).merges.push((1, 5, 1, 6));
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_err());
+        assert!(!app.wb.dirty && app.doc_gen == clean_gen);
+        app.wb.sheet_mut(0).merges.clear();
+
+        // 3. Reject overlap with `sheet.hidden_rows` (zero side effects).
+        app.wb.sheet_mut(0).hidden_rows.insert(1);
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_err());
+        assert!(!app.wb.dirty && app.doc_gen == clean_gen);
+        app.wb.sheet_mut(0).hidden_rows.clear();
+
+        // 4. Reject partial CSE array overlap (zero side effects).
+        app.wb.sheet_mut(0).arrays.push((sheetcore::CellRef::new(0, 5), (0, 5, 3, 6)));
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_err());
+        assert!(!app.wb.dirty && app.doc_gen == clean_gen);
+        app.wb.sheet_mut(0).arrays.clear();
+
+        // 5. Enforce `ProtOp::FormatCells` on protected sheet when styles change.
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..=1u32 {
+                for c in 5..=6u32 {
+                    sh.set_style(r, c, unlocked_id);
+                }
+            }
+            sh.protection = Some(SheetProtection {
+                sheet: true,
+                perms: ProtPerms {
+                    format_cells: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_err());
+        assert!(!app.wb.dirty && app.doc_gen == clean_gen);
+        app.wb.sheet_mut(0).protection = None;
+        for r in 0..=1u32 {
+            for c in 5..=6u32 {
+                app.wb.sheet_mut(0).set_style(r, c, 0);
+            }
+        }
+
+        // 6. Destination `sheet.rich` is cleared on Copy-To and restored cleanly on Undo;
+        //    re-running identical Copy-To is a clean No-Op (wb.dirty stays false, doc_gen unchanged).
+        let orig_runs = vec![
+            RichRun::plain("Al"),
+            RichRun {
+                bold: true,
+                ..RichRun::plain("ice")
+            },
+        ];
+        app.wb.sheet_mut(0).set(1, 5, Cell { value: Value::Text("Alice".into()), formula: None });
+        app.wb.sheet_mut(0).rich.insert((1, 5), orig_runs.clone());
+        app.wb.dirty = false;
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_ok());
+        assert_eq!(app.wb.sheet(0).value(0, 5), Value::Text("Name".into()));
+        assert_eq!(app.wb.sheet(0).value(1, 5), Value::Text("Alice".into()));
+        assert_eq!(app.wb.sheet(0).style_of(1, 5), bold_id);
+        assert!(!app.wb.sheet(0).rich.contains_key(&(1, 5)), "Copy-To must clear target rich runs");
+
+        // No-Op rerun must NOT dirty workbook or bump doc_gen.
+        app.wb.dirty = false;
+        let gen_before_noop = app.doc_gen;
+        assert!(app.apply_adv_filter_dlg(&dlg_f1).is_ok());
+        assert!(!app.wb.dirty, "No-Op Copy-To must leave wb.dirty == false");
+        assert_eq!(app.doc_gen, gen_before_noop, "No-Op Copy-To must not bump doc_gen");
+
+        // Undo restores target `sheet.rich` cleanly!
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).rich.get(&(1, 5)), Some(&orig_runs));
+
+        // 7. Collab room broadcasts both cells AND styles to remote peer.
+        let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+            let b = wb.styles.intern(CellStyle {
+                bold: true,
+                ..Default::default()
+            });
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 3, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(0, 4, Cell { value: Value::Text("Score".into()), formula: None });
+            sh.set(1, 3, Cell { value: Value::Text("Alice".into()), formula: None });
+            sh.set(1, 4, Cell { value: Value::Number(90.0), formula: None });
+            sh.set_style(1, 3, b);
+            sh.set(2, 3, Cell { value: Value::Text("Bob".into()), formula: None });
+            sh.set(2, 4, Cell { value: Value::Number(40.0), formula: None });
+            sh.set(0, 6, Cell { value: Value::Text("Score".into()), formula: None });
+            sh.set(1, 6, Cell { value: Value::Text(">50".into()), formula: None });
+        });
+        host.apply_adv_filter_dlg(&AdvFilterDlg {
+            list_range: "D1:E3".into(),
+            criteria_range: "G1:G2".into(),
+            copy_to: "I1".into(),
+            in_place: false,
+            unique_only: false,
+            msg: String::new(),
+        })
+        .expect("collab host Copy-To must succeed");
+        crate::data_reorder::until(&mut host, &mut guest, |_, g| {
+            let sh = g.wb.sheet(0);
+            sh.value(0, 8) == Value::Text("Name".into())
+                && sh.value(1, 8) == Value::Text("Alice".into())
+                && sh.value(1, 9) == Value::Number(90.0)
+                && g.wb.styles.get(sh.style_of(1, 8)).bold
+        });
     }
 }

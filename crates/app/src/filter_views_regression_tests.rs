@@ -306,10 +306,15 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
         }
         sh.set(0, 6, txt("Score"));
         sh.set(1, 6, txt(">20"));
-        // Separate sortable / dedupable block I1:I5
+        // Separate sortable / dedupable block I1:I5 (overlaps filtered rows 1..=4)
         sh.set(0, 8, txt("Tag"));
         for (r, t) in [(1, "z"), (2, "a"), (3, "a"), (4, "m")] {
             sh.set(r, 8, txt(t));
+        }
+        // Non-overlapping sortable block I7:I10 (rows 6..=9, below filtered rows 1 & 3)
+        sh.set(6, 8, txt("Other"));
+        for (r, v) in [(7, 30.0), (8, 10.0), (9, 20.0)] {
+            sh.set(r, 8, num(v));
         }
     }
 
@@ -324,7 +329,8 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
     app.recalc_filter_hidden();
     assert_eq!(app.wb.sheet(0).hidden_rows, adv_hidden);
 
-    // 2. Sort on another range preserves active in-place advanced filter
+    // 2a. Vertical sort overlapping active in-place advanced filter rows is rejected with zero side effects
+    let gen_before_reject = app.doc_gen;
     app.run_reorder(
         (0, 8, 4, 8),
         Operation::Rows {
@@ -333,7 +339,30 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
             detect_header: true,
         },
     );
+    assert_eq!(app.doc_gen, gen_before_reject, "overlapping sort must not mutate workbook");
+    assert_eq!(app.wb.sheet(0).value(1, 8), Value::Text("z".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 8), Value::Text("a".into()));
     assert_eq!(app.wb.sheet(0).hidden_rows, adv_hidden);
+    assert!(app.wb.sheet(0).in_place_advanced_filter);
+
+    // 2b. Vertical sort on non-overlapping rows (I7:I10) succeeds, preserves active in-place advanced filter, and undoes cleanly
+    app.run_reorder(
+        (6, 8, 9, 8),
+        Operation::Rows {
+            col: 8,
+            asc: true,
+            detect_header: true,
+        },
+    );
+    assert_eq!(app.wb.sheet(0).value(7, 8), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(0).value(8, 8), Value::Number(20.0));
+    assert_eq!(app.wb.sheet(0).value(9, 8), Value::Number(30.0));
+    assert_eq!(app.wb.sheet(0).hidden_rows, adv_hidden);
+    assert!(app.wb.sheet(0).in_place_advanced_filter);
+    assert!(app.apply_undo(false), "undo non-overlapping sort");
+    assert_eq!(app.wb.sheet(0).value(7, 8), Value::Number(30.0));
+    assert_eq!(app.wb.sheet(0).hidden_rows, adv_hidden);
+    assert!(app.wb.sheet(0).in_place_advanced_filter);
 
     // 3. Remove Duplicates preserves active in-place advanced filter
     app.run_reorder(
@@ -411,10 +440,15 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
         }
         sh.set(0, 4, txt("Area"));
         sh.set(1, 4, txt("East"));
-        // Separate sortable/dedupable block G1:G5
+        // Separate sortable/dedupable block G1:G5 (overlaps filtered rows 1..=3)
         sh.set(0, 6, txt("Note"));
         for (r, v) in [(1, "z"), (2, "a"), (3, "a"), (4, "m")] {
             sh.set(r, 6, txt(v));
+        }
+        // Non-overlapping sortable block G7:G10 (rows 6..=9, below filtered rows 1..=3)
+        sh.set(6, 6, txt("Tail"));
+        for (r, v) in [(7, 30.0), (8, 10.0), (9, 20.0)] {
+            sh.set(r, 6, num(v));
         }
     }
     app3.recalc_filter_hidden();
@@ -433,9 +467,10 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
     assert!(app3.wb.sheet(0).in_place_advanced_filter);
     assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
 
-    // Direct recalc, Sort, and Dedup must preserve the overlapping in-place Advanced Filter.
+    // Direct recalc preserves the overlapping in-place Advanced Filter; overlapping sort G1:G5 is rejected cleanly.
     app3.recalc_filter_hidden();
     assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+    let app3_gen_before_reject = app3.doc_gen;
     app3.run_reorder(
         (0, 6, 4, 6),
         Operation::Rows {
@@ -444,8 +479,25 @@ fn item17_in_place_advanced_filter_preserved_across_sort_dedup_table_growth_and_
             detect_header: true,
         },
     );
+    assert_eq!(app3.doc_gen, app3_gen_before_reject, "overlapping vertical sort must reject cleanly");
+    assert_eq!(app3.wb.sheet(0).value(1, 6), Value::Text("z".into()));
+    assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
+    assert!(app3.wb.sheet(0).in_place_advanced_filter);
+
+    // Non-overlapping vertical sort (G7:G10) succeeds, preserves hidden_rows & flag, and undoes before AdvFilter.
+    app3.run_reorder(
+        (6, 6, 9, 6),
+        Operation::Rows {
+            col: 6,
+            asc: true,
+            detect_header: true,
+        },
+    );
+    assert_eq!(app3.wb.sheet(0).value(7, 6), Value::Number(10.0));
+    assert_eq!(app3.wb.sheet(0).value(9, 6), Value::Number(30.0));
     assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
     assert!(app3.apply_undo(false), "undo sort");
+    assert_eq!(app3.wb.sheet(0).value(7, 6), Value::Number(30.0));
     assert_eq!(app3.wb.sheet(0).hidden_rows.intervals(), &[(1, 3)]);
 
     // Undo the in-place Advanced Filter itself -> flag clears and normal table refreshes resume!
@@ -1385,4 +1437,78 @@ fn item36_page_setup_refedit_sheet_switch_preserves_new_sheet_sel_and_pagination
         app.dialogs.page_setup.pagination_recompute_count, 1,
         "unchanged draft must hit pagination cache across all redraws"
     );
+}
+
+#[test]
+fn c2_m9_stale_table_filter_reapply_undo_and_ribbon_filter_clear_for_adv_filter() {
+    let _env = TestEnv::new("c2-m9-stale-table-and-ribbon-clear");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, txt("Status"));
+        sh.set(1, 0, txt("keep"));
+        sh.set(2, 0, txt("drop"));
+        sh.set(3, 0, txt("keep"));
+        let mut tf = Filter::new(0, 0, 3, 0);
+        tf.allows.insert(0, ["keep".to_string()].into_iter().collect());
+        sh.tables.push(Table {
+            name: "Tbl1".into(),
+            display: "Tbl1".into(),
+            range: (0, 0, 3, 0),
+            header_row: true,
+            columns: vec!["Status".into()],
+            filter: Some(Box::new(tf)),
+            ..Default::default()
+        });
+        // Separate data + criteria for in-place Advanced Filter test
+        sh.set(0, 3, txt("Score"));
+        sh.set(1, 3, num(10.0));
+        sh.set(2, 3, num(30.0));
+        sh.set(0, 5, txt("Score"));
+        sh.set(1, 5, txt(">20"));
+    }
+    app.recalc_filter_hidden();
+    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2)]);
+    assert!(!app.wb.sheet(0).in_place_advanced_filter);
+
+    // 1. Edit A3 ("drop" -> "keep") to create a stale Table filter without Reapply.
+    app.wb.sheet_mut(0).set(2, 0, txt("keep"));
+    assert!(!app.wb.has_in_place_advanced_filter(0));
+    assert!(!app.wb.sheet(0).in_place_advanced_filter);
+
+    // 2. Reapply -> Undo must NEVER latch `in_place_advanced_filter = true`.
+    assert!(app.reapply_filter());
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    assert!(app.apply_undo(false), "undo reapply");
+    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2)]);
+    assert!(
+        !app.wb.sheet(0).in_place_advanced_filter,
+        "Reapply -> Undo on stale Table filter must never latch in_place_advanced_filter"
+    );
+    assert!(!app.wb.has_in_place_advanced_filter(0));
+
+    // Normal refresh and Clear Filter still work on the stale Table filter.
+    app.recalc_filter_hidden();
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+
+    // 3. M-9: Ribbon `FilterClear` / `SortFilterClear` enabled for active in-place Advanced Filter
+    //    even when cursor is outside any ordinary/table filter (`selected_filter() == None`),
+    //    while `FilterReapply` stays disabled.
+    app.apply_adv_filter_dlg(&crate::AdvFilterDlg {
+        list_range: "D1:D3".into(),
+        criteria_range: "F1:F2".into(),
+        copy_to: String::new(),
+        in_place: true,
+        unique_only: false,
+        msg: String::new(),
+    })
+    .unwrap();
+    app.sel = (1, 3);
+    app.sel_end = (1, 3);
+    assert!(app.selected_filter().is_none());
+    assert!(app.ctl_state("FilterClear").enabled);
+    assert!(app.ctl_state("SortFilterClear").enabled);
+    assert!(!app.ctl_state("FilterReapply").enabled);
+    assert!(!app.ctl_state("SortFilterReapply").enabled);
 }

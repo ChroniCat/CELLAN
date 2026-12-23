@@ -2235,6 +2235,7 @@ fn restore_hidden_rows_in_workbook(
         .and_then(|m| m.get(&wb.sheets[sheet_idx].name))
         .cloned()
         .unwrap_or_default();
+    let mut restored_saved_adv = false;
     let has_active = wb.sheets[sheet_idx].filters().any(|f| f.has_any_active());
     if has_active {
         let fast_plain = manual.is_some()
@@ -2263,7 +2264,11 @@ fn restore_hidden_rows_in_workbook(
                 if !residual.is_empty() {
                     let mut ivs = filtered.intervals().to_vec();
                     ivs.extend(residual);
-                    filtered = HiddenIndices::from_intervals(ivs);
+                    let merged = HiddenIndices::from_intervals(ivs);
+                    if sheet.ordinary_filter().is_none() && merged != filtered {
+                        restored_saved_adv = true;
+                    }
+                    filtered = merged;
                 }
             }
             sheet.hidden_rows = filtered;
@@ -2289,6 +2294,9 @@ fn restore_hidden_rows_in_workbook(
         wb.sheets[sheet_idx].hidden_rows_user = HiddenIndices::from_intervals(saved);
     }
     wb.sync_in_place_advanced_filter_flag(sheet_idx);
+    if restored_saved_adv {
+        wb.sheets[sheet_idx].in_place_advanced_filter = true;
+    }
 }
 
 fn clip_intervals(a: &[(u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {
@@ -11666,6 +11674,61 @@ mod tests {
         assert!(!cleared.has_in_place_advanced_filter(0));
         assert!(cleared.sheets[0].hidden_rows.is_empty());
         assert!(cleared.sheets[0].hidden_rows_user.is_empty());
+    }
+
+    #[test]
+    fn in_place_advanced_filter_coexisting_with_table_survives_xlsx_roundtrip() {
+        let dir = std::env::temp_dir().join("sheets_native_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("adv_filter_table_coexist_rt_{}.xlsx", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            // Data B1:B5 + criteria D1:D2 -> Area = "East" (hides rows 2, 3)
+            sh.set(0, 1, Cell { value: Value::Text("Area".into()), formula: None });
+            for (r, area) in [(1, "East"), (2, "West"), (3, "West"), (4, "East")] {
+                sh.set(r, 1, Cell { value: Value::Text(area.into()), formula: None });
+            }
+            sh.set(0, 3, Cell { value: Value::Text("Area".into()), formula: None });
+            sh.set(1, 3, Cell { value: Value::Text("East".into()), formula: None });
+            // Coexisting Table in F1:F5 hiding rows 1 & 3 (all adv rows lie inside 1..=4!)
+            for (r, tag) in [(0, "Tag"), (1, "skip"), (2, "keep"), (3, "skip"), (4, "keep")] {
+                sh.set(r, 5, Cell { value: Value::Text(tag.into()), formula: None });
+            }
+            let mut tf = crate::sort_filter::Filter::new(0, 5, 4, 5);
+            tf.allows.insert(5, ["keep".to_string()].into_iter().collect());
+            sh.tables.push(crate::table::Table {
+                name: "SideTable".into(),
+                display: "SideTable".into(),
+                range: tf.range,
+                columns: vec!["Tag".into()],
+                column_ids: vec![1],
+                header_row: true,
+                filter: Some(Box::new(tf)),
+                ..Default::default()
+            });
+            sh.hidden_rows_user.insert(7);
+        }
+        wb.refresh_table_filter_rows(0);
+        wb.run_in_place_advanced_filter(0, (0, 1, 4, 1), Some((0, 3, 1, 3)), false)
+            .expect("in-place advanced filter");
+        assert!(wb.sheets[0].in_place_advanced_filter);
+        save(&path, &wb).expect("save coexisting adv filter + table");
+
+        let mut back = load(&path).expect("reload coexisting adv filter + table");
+        assert!(back.sheets[0].in_place_advanced_filter);
+        assert!(back.has_in_place_advanced_filter(0));
+        assert_eq!(back.sheets[0].hidden_rows.intervals(), &[(1, 3)]);
+        assert!(back.sheets[0].hidden_rows_user.contains(&7));
+
+        assert_eq!(back.clear_in_place_advanced_filter(0), Some(true));
+        save(&path, &back).expect("delta save after clear");
+        let cleared = load(&path).expect("reload after clear");
+        assert!(!cleared.sheets[0].in_place_advanced_filter);
+        assert!(!cleared.has_in_place_advanced_filter(0));
+        assert_eq!(cleared.sheets[0].hidden_rows.intervals(), &[(1, 1), (3, 3)]);
+        assert!(cleared.sheets[0].hidden_rows_user.contains(&7));
     }
 
     #[test]

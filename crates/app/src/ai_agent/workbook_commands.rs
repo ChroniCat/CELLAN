@@ -240,6 +240,9 @@ impl Plan {
                 if name == "set_validation" && sh.protection.as_ref().is_some_and(|p| p.sheet) {
                     return Err("受保护工作表无法更改数据验证".into());
                 }
+                if name == "set_filter" && app.rect_overlaps_any_pivot(sheet, rect) {
+                    return Err("不能在数据透视表区域设置筛选".into());
+                }
                 let perm = if name == "set_filter" {
                     ProtOp::AutoFilter
                 } else {

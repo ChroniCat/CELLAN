@@ -4210,9 +4210,15 @@ fn check_unbound_single_cell_shift(insert: bool) {
         app.wb.sheet_mut(0).set(1 + index as u32, 1, number(value));
     }
     let mut report = sheetcore::Sheet::new("Report");
+    let unlocked_sid = {
+        let mut st = app.wb.styles.get(0).clone();
+        st.locked = false;
+        app.wb.styles.intern(st)
+    };
     report.protection = Some(sheetcore::protection::SheetProtection::default());
     report.set(2, 1, number(88.0));
     report.set(0, 0, formula("=Sheet1!B3+B3"));
+    report.set_style(0, 0, unlocked_sid);
     app.wb.sheets.push(report);
     sheetcore::formula::recalc_all(&mut app.wb);
     let check = |app: &SheetApp, row: u32, reference: &str| {
@@ -14120,7 +14126,7 @@ fn run_sort_by_row_reorders_columns() {
     a.run_sort(&DataDlg {
         tab: 0,
         keys: vec![(0, true, true)],
-        header: false,
+        header: true,
         delim: ",".into(),
         sort_mode: 0,
         custom: String::new(),
@@ -14141,6 +14147,118 @@ fn run_sort_by_row_reorders_columns() {
         .map(|c| a.wb.sheets[0].value(0, c).display())
         .collect();
     assert_eq!(row0, vec!["一月", "30", "10", "20"], "整列跟着移动");
+}
+
+#[test]
+fn run_sort_by_row_honors_header_false() {
+    let _env = crate::test_env::TestEnv::new("run-sort-by-row-header-false");
+    let mut a = app();
+    a.wb.sheets[0].set(0, 0, Cell { value: Value::Text("标签".into()), formula: None });
+    a.wb.sheets[0].set(0, 1, Cell { value: Value::Number(30.0), formula: None });
+    a.wb.sheets[0].set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+    a.wb.sheets[0].set(0, 3, Cell { value: Value::Number(20.0), formula: None });
+    a.sel = (0, 0);
+    a.sel_end = (0, 3);
+    a.run_sort(&DataDlg {
+        tab: 0,
+        keys: vec![(0, true, true)],
+        header: false,
+        delim: ",".into(),
+        sort_mode: 0,
+        custom: String::new(),
+        merge_consecutive: false,
+        quote: false,
+        detect_types: false,
+        sort_by_row: true,
+        split_fixed: false,
+        widths: String::new(),
+        col_modes: String::new(),
+        ..Default::default()
+    });
+    let row0: Vec<String> = (0..4)
+        .map(|c| a.wb.sheets[0].value(0, c).display())
+        .collect();
+    assert_eq!(
+        row0,
+        vec!["10", "20", "30", "标签"],
+        "header: false must sort leftmost column instead of forcing has_header_col; status={}",
+        a.status
+    );
+}
+
+#[test]
+fn run_split_rejects_merges_arrays_and_oob_with_zero_side_effects() {
+    let _env = crate::test_env::TestEnv::new("run-split-rejects-guards");
+    let mut a = app();
+    a.wb.sheets[0].set(0, 0, Cell { value: Value::Text("x,y,z".into()), formula: None });
+    a.wb.sheets[0].set(0, 1, Cell { value: Value::Text("keep".into()), formula: None });
+    a.wb.sheets[0].merges.push((0, 2, 0, 3)); // C1:D1 intersects shifted span
+    a.wb.dirty = false;
+    a.sel = (0, 0);
+    a.sel_end = (0, 0);
+
+    let dlg = DataDlg {
+        tab: 1,
+        delim: ",".into(),
+        ..Default::default()
+    };
+    a.run_split(&dlg);
+    assert!(a.status.contains("合并单元格"), "{}", a.status);
+    assert_eq!(a.wb.sheets[0].value(0, 0), Value::Text("x,y,z".into()));
+    assert_eq!(a.wb.sheets[0].value(0, 1), Value::Text("keep".into()));
+    assert!(!a.wb.dirty);
+
+    // Clear merge, test pre-clamp column OOB via explicit destination XFC1 (col 16382)
+    a.wb.sheets[0].merges.clear();
+    let oob_dlg = DataDlg {
+        tab: 1,
+        delim: ",".into(),
+        destination: "XFC1".into(),
+        ..Default::default()
+    };
+    a.run_split(&oob_dlg);
+    assert!(a.status.contains("超出"), "{}", a.status);
+    assert!(a.wb.sheets[0].get(0, 16_382).is_none(), "no truncated output written");
+    assert!(!a.wb.dirty);
+}
+
+#[test]
+fn commit_consolidate_plan_rejects_merges_hidden_rows_and_cse_arrays() {
+    let _env = crate::test_env::TestEnv::new("commit-consolidate-guards");
+    let mut a = app();
+    let plan = sheetcore::consolidate::ConsPlan {
+        report: sheetcore::consolidate::ConsReport { rows: 1, cols: 1 },
+        writes: vec![
+            ((0, 0), Cell { value: Value::Text("汇总".into()), formula: None }),
+            ((0, 1), Cell { value: Value::Text("值".into()), formula: None }),
+            ((1, 0), Cell { value: Value::Text("甲".into()), formula: None }),
+            ((1, 1), Cell { value: Value::Number(42.0), formula: None }),
+        ],
+    };
+
+    // 1) Merge conflict
+    a.wb.sheets[0].merges.push((1, 1, 2, 1));
+    a.wb.dirty = false;
+    let err = a.commit_consolidate_plan(0, (0, 0), sheetcore::consolidate::ConsFn::Sum, plan.clone()).unwrap_err();
+    assert!(err.contains("合并单元格"), "{err}");
+    assert!(a.wb.sheets[0].used_bounds().is_none());
+    assert!(!a.wb.dirty);
+    a.wb.sheets[0].merges.clear();
+
+    // 2) Hidden row conflict
+    a.wb.sheets[0].hidden_rows.insert(1);
+    let err = a.commit_consolidate_plan(0, (0, 0), sheetcore::consolidate::ConsFn::Sum, plan.clone()).unwrap_err();
+    assert!(err.contains("筛选隐藏行"), "{err}");
+    assert!(a.wb.sheets[0].used_bounds().is_none());
+    assert!(!a.wb.dirty);
+    a.wb.sheets[0].hidden_rows.clear();
+
+    // 3) CSE array conflict
+    a.wb.sheets[0].arrays.push((sheetcore::CellRef::new(0, 1), (0, 1, 1, 1)));
+    let err = a.commit_consolidate_plan(0, (0, 0), sheetcore::consolidate::ConsFn::Sum, plan).unwrap_err();
+    assert!(err.contains("数组公式"), "{err}");
+    assert!(a.wb.sheets[0].used_bounds().is_none());
+    assert!(!a.wb.dirty);
 }
 
 #[test]

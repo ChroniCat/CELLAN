@@ -780,7 +780,7 @@ impl SheetApp {
 
     /// WPS：按所选单元格的值筛选
     pub(crate) fn filter_by_cell_value(&mut self) {
-        if self.edit_blocked() {
+        if self.edit_blocked_non_lock() {
             return;
         }
         if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
@@ -849,7 +849,7 @@ impl SheetApp {
     }
 
     fn filter_by_cell_color(&mut self, by_font: bool) {
-        if self.edit_blocked() {
+        if self.edit_blocked_non_lock() {
             return;
         }
         if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
@@ -1041,7 +1041,7 @@ impl SheetApp {
 
     /// WPS：合并相同单元格（按列纵向下扫连续相同非空值并合并）
     pub(crate) fn merge_same_cells(&mut self) {
-        if self.edit_blocked() {
+        if self.edit_blocked_non_lock() {
             return;
         }
         let (r1, c1, r2, c2) = self.sel_rect();
@@ -1128,18 +1128,42 @@ impl SheetApp {
                 to_merge.get(i).is_some_and(|m| m.1 == col && m.0 <= bottom)
             })
         }).collect();
+        // Reject any overlap with CSE arrays (including full coverage) and pivots before preflight.
+        {
+            let sh = self.wb.sheet(si);
+            for &rect in to_merge.iter().chain(&removed) {
+                if sh.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                    ar1 <= rect.2 && ar2 >= rect.0 && ac1 <= rect.3 && ac2 >= rect.1
+                }) {
+                    self.status = "包含数组公式的区域不能合并单元格".into();
+                    return;
+                }
+            }
+        }
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
         for &rect in to_merge.iter().chain(&removed) {
-            if !self.check_sparse_rect_preflight(si, rect, &[], "合并相同单元格") { return; }
+            req = req.with_content_rect(rect);
+        }
+        if self.preflight_access(&req, "合并相同单元格").is_err() {
+            return;
         }
         let txn = self.txn_begin(&keys);
         let merges = sheetcore::undo::MergeEdit::between(si, &removed, &to_merge);
         let removed_set: std::collections::HashSet<_> = removed.iter().copied().collect();
+        let mut rich_edits = Vec::new();
         let sh = self.wb.sheet_mut(si);
         sh.merges.retain(|rect| !removed_set.contains(rect));
         sh.merges.extend_from_slice(&to_merge);
         sh.merges_dirty = true;
         for &(rr, cc) in &keys {
+            if let Some(before_runs) = sh.rich.remove(&(rr, cc)) {
+                sh.rich_dirty = true;
+                rich_edits.push((si, (rr, cc), Some(before_runs), None));
+            }
             sh.remove(rr, cc);
+        }
+        if !rich_edits.is_empty() {
+            sh.bump_display_style_revision();
         }
         let deltas = sheetcore::undo::finish(txn, sh);
         if self.net.is_some() || self.doc.collab.room_lost {
@@ -1152,7 +1176,33 @@ impl SheetApp {
             }
         }
         let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
-        self.record_deltas_and_merges("合并相同单元格", deltas, merges);
+        if !rich_edits.is_empty() {
+            self.commit_fill_notes_tx(
+                sheetcore::undo::Action {
+                    label: "合并相同单元格".into(),
+                    merges,
+                    deltas,
+                    focus: (self.sheet_idx, self.sel.0, self.sel.1),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                Some(sheetcore::undo::NoteUndoEdit {
+                    rich: rich_edits,
+                    ..Default::default()
+                }),
+                true,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                &[],
+                false,
+            );
+        } else {
+            self.record_deltas_and_merges("合并相同单元格", deltas, merges);
+        }
         let touched: Vec<_> = keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
         self.recalc_and_broadcast(&touched);
         self.status = format!("已合并 {} 组相同单元格", to_merge.len());
@@ -1650,6 +1700,17 @@ impl SheetApp {
                     self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
                     return;
                 }
+                {
+                    let sh = self.wb.sheet(si);
+                    if sh.merges.iter().any(|&(mr1, _, mr2, _)| mr1 < target_r && mr2 >= target_r) {
+                        self.status = "目标位置跨越合并单元格，无法在此插入汇总行".into();
+                        return;
+                    }
+                    if sh.arrays.iter().any(|&(_, (ar1, _, ar2, _))| ar1 < target_r && ar2 >= target_r) {
+                        self.status = "目标位置跨越数组公式，无法在此插入汇总行".into();
+                        return;
+                    }
+                }
                 let label = format!("插入汇总行（{}）", func.zh_label());
                 let mut writes = Vec::with_capacity(col_styles.len() + 1);
                 let first_num_col = *col_styles.keys().next().unwrap();
@@ -1783,14 +1844,49 @@ impl SheetApp {
                     self.status = "待生成汇总公式过多（上限 50,000 行），请缩小选区".into();
                     return;
                 }
-                let Some(target_c) = max_used_col.and_then(|c| c.checked_add(1)).filter(|&v| v < MAX_COLS) else {
+                let Some(mut target_c) = max_used_col.and_then(|c| c.checked_add(1)).filter(|&v| v < MAX_COLS) else {
                     self.status = "已到达工作表右侧边界，无法在右侧添加行汇总".into();
                     return;
                 };
-                let styles_before = self.wb.styles.clone();
-                let mut writes = Vec::with_capacity(row_spans.len() + 1);
                 let first_r = *row_spans.keys().next().unwrap();
                 let last_r = *row_spans.keys().next_back().unwrap();
+                let header_row = header_row.filter(|hr| !self.wb.sheet(si).hidden_rows.contains(hr));
+                let write_r_lo = header_row.map_or(first_r, |hr| hr.min(first_r));
+                {
+                    let sh = self.wb.sheet(si);
+                    loop {
+                        let hit_merge_right = sh
+                            .merges
+                            .overlapping_rect(write_r_lo, target_c, last_r, target_c)
+                            .into_iter()
+                            .filter(|&(mr1, _, mr2, _)| {
+                                header_row.is_some_and(|hr| hr >= mr1 && hr <= mr2)
+                                    || row_spans.range(mr1..=mr2).next().is_some()
+                            })
+                            .map(|(_, _, _, mc2)| mc2)
+                            .max();
+                        if let Some(mc2) = hit_merge_right {
+                            let Some(next_c) = mc2.checked_add(1).filter(|&v| v < MAX_COLS) else {
+                                self.status = "已到达工作表右侧边界，无法在右侧添加行汇总".into();
+                                return;
+                            };
+                            target_c = next_c;
+                        } else {
+                            break;
+                        }
+                    }
+                    if sh.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                        ac1 <= target_c
+                            && ac2 >= target_c
+                            && (header_row.is_some_and(|hr| hr >= ar1 && hr <= ar2)
+                                || row_spans.range(ar1..=ar2).next().is_some())
+                    }) {
+                        self.status = "目标位置包含数组公式，无法在右侧添加行汇总".into();
+                        return;
+                    }
+                }
+                let styles_before = self.wb.styles.clone();
+                let mut writes = Vec::with_capacity(row_spans.len() + 1);
                 let mut sel_r1 = first_r;
                 if let Some(hr) = header_row
                     && self.wb.sheet(si).get(hr, target_c).is_none_or(|c| c.is_blank())
@@ -1907,6 +2003,17 @@ impl SheetApp {
                     self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
                     return;
                 }
+                {
+                    let sh = self.wb.sheet(si);
+                    if sh.merges.iter().any(|&(_, mc1, _, mc2)| mc1 < target_c && mc2 >= target_c) {
+                        self.status = "目标位置跨越合并单元格，无法在此插入汇总列".into();
+                        return;
+                    }
+                    if sh.arrays.iter().any(|&(_, (_, ac1, _, ac2))| ac1 < target_c && ac2 >= target_c) {
+                        self.status = "目标位置跨越数组公式，无法在此插入汇总列".into();
+                        return;
+                    }
+                }
                 let label = format!("插入汇总列（{}）", func.zh_label());
                 let mut writes = Vec::with_capacity(row_styles.len() + 1);
                 let first_r = *row_styles.keys().next().unwrap();
@@ -2017,14 +2124,62 @@ impl SheetApp {
                     self.status = "所选列中没有可统计的数值单元格".into();
                     return;
                 }
-                let Some(target_r) = max_used_row.and_then(|r| r.checked_add(1)).filter(|&v| v < MAX_ROWS) else {
+                let Some(mut target_r) = max_used_row.and_then(|r| r.checked_add(1)).filter(|&v| v < MAX_ROWS) else {
                     self.status = "已到达工作表底部边界，无法在底部添加列汇总".into();
                     return;
                 };
-                let styles_before = self.wb.styles.clone();
-                let mut writes = Vec::with_capacity(col_spans.len() + 1);
                 let first_c = *col_spans.keys().next().unwrap();
                 let last_c = *col_spans.keys().next_back().unwrap();
+                let write_c_lo = if has_left_label_col { first_c - 1 } else { first_c };
+                {
+                    let sh = self.wb.sheet(si);
+                    loop {
+                        if sh.hidden_rows.contains(&target_r) {
+                            let next_vis = sh
+                                .hidden_rows
+                                .complement_in(target_r, MAX_ROWS - 1)
+                                .into_iter()
+                                .next()
+                                .map(|(lo, _)| lo);
+                            let Some(next_r) = next_vis else {
+                                self.status = "已到达工作表底部边界，无法在底部添加列汇总".into();
+                                return;
+                            };
+                            target_r = next_r;
+                            continue;
+                        }
+                        let hit_merge_bottom = sh
+                            .merges
+                            .overlapping_rect(target_r, write_c_lo, target_r, last_c)
+                            .into_iter()
+                            .filter(|&(_, mc1, _, mc2)| {
+                                (has_left_label_col && first_c - 1 >= mc1 && first_c - 1 <= mc2)
+                                    || col_spans.range(mc1..=mc2).next().is_some()
+                            })
+                            .map(|(_, _, mr2, _)| mr2)
+                            .max();
+                        if let Some(mr2) = hit_merge_bottom {
+                            let Some(next_r) = mr2.checked_add(1).filter(|&v| v < MAX_ROWS) else {
+                                self.status = "已到达工作表底部边界，无法在底部添加列汇总".into();
+                                return;
+                            };
+                            target_r = next_r;
+                            continue;
+                        }
+                        break;
+                    }
+                    if sh.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                        ar1 <= target_r
+                            && ar2 >= target_r
+                            && ((has_left_label_col && first_c - 1 >= ac1 && first_c - 1 <= ac2)
+                                || col_spans.range(ac1..=ac2).next().is_some())
+                    }) {
+                        self.status = "目标位置包含数组公式，无法在底部添加列汇总".into();
+                        return;
+                    }
+                }
+                let styles_before = self.wb.styles.clone();
+                let mut writes = Vec::with_capacity(col_spans.len() + 1);
                 let mut sel_c1 = first_c;
                 if has_left_label_col
                     && self
@@ -2853,6 +3008,28 @@ impl SheetApp {
             self.status = "粘贴区域的筛选已改变，请重新粘贴".into();
             return;
         }
+        // 防止「粘贴选项」（尤其是转置 mode == 4）覆盖目标合并单元格或其从格。
+        let sh_merges = &self.wb.sheet(si).merges;
+        if !sh_merges.is_empty() {
+            let hits_merge = if mode == 4 {
+                keys.iter().any(|&(rr, cc)| sh_merges.at(rr, cc).is_some())
+            } else {
+                keys.iter().any(|&(rr, cc)| {
+                    sh_merges
+                        .at(rr, cc)
+                        .is_some_and(|(mr1, mc1, _, _)| (mr1, mc1) != (rr, cc))
+                })
+            };
+            if hits_merge {
+                self.status = if mode == 4 {
+                    "转置目标区域包含合并单元格，无法执行".into()
+                } else {
+                    "粘贴目标区域包含合并单元格，无法更改粘贴方式".into()
+                };
+                self.editor.last_paste = Some(lp);
+                return;
+            }
+        }
         let mut affected = keys.clone();
         affected.extend(lp.before.iter().map(|&(r, c, _, _)| (r, c)));
         affected.sort_unstable();
@@ -2908,27 +3085,30 @@ impl SheetApp {
                 (rr, cc, sh.authored_input(rr, cc).map(|c| c.into_owned()), sh.style_of(rr, cc))
             })
             .collect();
+        let target_sheet_name = self.wb.sheet(si).name.clone();
         for i in 0..h {
             for j in 0..w {
-                let (cell, sid) = if mode == 4 {
-                    lp.cells
-                        .get(j)
-                        .and_then(|r| r.get(i))
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    lp.cells
-                        .get(i)
-                        .and_then(|r| r.get(j))
-                        .cloned()
-                        .unwrap_or_default()
-                };
+                let (src_i, src_j) = if mode == 4 { (j, i) } else { (i, j) };
+                let (cell, sid) = lp
+                    .cells
+                    .get(src_i)
+                    .and_then(|r| r.get(src_j))
+                    .cloned()
+                    .unwrap_or_default();
                 let rr = dst_rows.at(i as u32);
                 let cc = c0 + j as u32;
                 if !matches!(mode, 3 | 9) {
                     let mut input = cell;
                     if matches!(mode, 1 | 5 | 6) {
                         input.formula = None;
+                    } else {
+                        input.formula = lp.formula_for_target(
+                            src_i,
+                            src_j,
+                            rr,
+                            cc,
+                            &target_sheet_name,
+                        );
                     }
                     if matches!(mode, 1 | 2 | 5) {
                         input.value = input.value.without_character_formatting();
@@ -3128,5 +3308,239 @@ impl LocalDateTime {
         } else {
             format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
         }
+    }
+}
+
+#[cfg(test)]
+mod wps_tools_defect_tests {
+    use super::*;
+    use sheetcore::model::{Cell, CellRef, Value};
+    use sheetcore::protection::SheetProtection;
+
+    fn text_cell(s: &str) -> Cell {
+        Cell { value: Value::Text(s.into()), formula: None }
+    }
+
+    fn num_cell(n: f64) -> Cell {
+        Cell { value: Value::Number(n), formula: None }
+    }
+
+    #[test]
+    fn filter_by_cell_value_and_color_allow_autofilter_on_protected_sheet() {
+        let _env = crate::test_env::TestEnv::new("wps-filter-by-cell-prot");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let red_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some([255, 200, 200]);
+            app.wb.styles.intern(st)
+        };
+        app.wb.sheet_mut(0).set(0, 0, text_cell("部门"));
+        app.wb.sheet_mut(0).set(1, 0, text_cell("财务"));
+        app.wb.sheet_mut(0).set_style(1, 0, red_sid);
+        app.wb.sheet_mut(0).set(2, 0, text_cell("研发"));
+
+        // Protected sheet with allow_auto_filter = true (cells remain locked!).
+        let mut prot = SheetProtection::default();
+        prot.perms.auto_filter = true;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+
+        app.filter_by_cell_value();
+        assert!(
+            app.wb.sheet(0).hidden_rows.contains(&2),
+            "filter_by_cell_value must succeed on protected sheet when auto_filter is allowed; status={}",
+            app.status
+        );
+
+        app.wb.sheet_mut(0).filter = None;
+        app.wb.sheet_mut(0).hidden_rows.clear();
+        app.filter_by_cell_fill_color();
+        assert!(
+            app.wb.sheet(0).hidden_rows.contains(&2),
+            "filter_by_cell_color must succeed on protected sheet when auto_filter is allowed; status={}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn merge_same_cells_enforces_format_cells_pivot_full_cse_and_preserves_rich_undo() {
+        let _env = crate::test_env::TestEnv::new("wps-merge-same-cells-guards");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.locked = false;
+            app.wb.styles.intern(st)
+        };
+        app.wb.sheet_mut(0).set(0, 0, text_cell("相同"));
+        app.wb.sheet_mut(0).set(1, 0, text_cell("相同"));
+        app.wb.sheet_mut(0).set_style(0, 0, unlocked_sid);
+        app.wb.sheet_mut(0).set_style(1, 0, unlocked_sid);
+        let mut bold_run = sheetcore::richtext::RichRun::plain("相同");
+        bold_run.bold = true;
+        let rich_runs = vec![bold_run];
+        app.wb.sheet_mut(0).rich.insert((1, 0), rich_runs.clone());
+
+        // 1) Protected sheet with unlocked cells but format_cells = false -> MUST reject
+        let mut prot = SheetProtection::default();
+        prot.perms.format_cells = false;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        app.merge_same_cells();
+        assert!(app.wb.sheet(0).merges.is_empty(), "must enforce ProtOp::FormatCells");
+        app.wb.sheet_mut(0).protection = None;
+
+        // 2) Full-coverage CSE array A1:A2 -> MUST reject (not just partial CSE!)
+        app.wb.sheet_mut(0).arrays.push((CellRef::new(0, 0), (0, 0, 1, 0)));
+        app.merge_same_cells();
+        assert!(app.wb.sheet(0).merges.is_empty(), "must reject full-coverage CSE array");
+        assert!(app.status.contains("数组公式"), "{}", app.status);
+        app.wb.sheet_mut(0).arrays.clear();
+
+        // 3) Pivot overlap -> MUST reject
+        let sid = app.wb.sheet(0).identity;
+        app.wb.external_pivots.push(
+            sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+                sid,
+                "PT1".into(),
+                "xl/pivotTables/pt1.xml".into(),
+                (0, 0, 2, 1),
+            ),
+        );
+        app.merge_same_cells();
+        assert!(app.wb.sheet(0).merges.is_empty(), "must reject pivot overlap");
+        app.wb.external_pivots.clear();
+
+        // 4) Unprotected clean merge -> removes A2 rich text and Undo restores A2 rich text
+        app.merge_same_cells();
+        assert_eq!(app.wb.sheet(0).merges.iter().copied().collect::<Vec<_>>(), vec![(0, 0, 1, 0)]);
+        assert!(!app.wb.sheet(0).rich.contains_key(&(1, 0)), "slave rich cleared on merge");
+
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).merges.is_empty());
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("相同".into()));
+        assert_eq!(
+            app.wb.sheet(0).rich.get(&(1, 0)),
+            Some(&rich_runs),
+            "Undo of merge_same_cells must restore slave cell rich text"
+        );
+    }
+
+    #[test]
+    fn head_stat_advances_past_merges_and_hidden_rows_and_blocks_spanning_inserts() {
+        let _env = crate::test_env::TestEnv::new("wps-head-stat-guards");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+
+        // Setup: row 0 header, rows 1..=2 numeric data in cols 1..=2, merge C2:E2 (1,2,1,4)
+        app.wb.sheet_mut(0).set(0, 1, text_cell("一月"));
+        app.wb.sheet_mut(0).set(0, 2, text_cell("二月"));
+        app.wb.sheet_mut(0).set(1, 1, num_cell(10.0));
+        app.wb.sheet_mut(0).set(1, 2, num_cell(20.0));
+        app.wb.sheet_mut(0).set(2, 1, num_cell(30.0));
+        app.wb.sheet_mut(0).set(2, 2, num_cell(40.0));
+        app.wb.sheet_mut(0).merges.push((1, 2, 1, 4)); // C2:E2
+
+        // 1) AppendRowSummaryRight on rows 1..=2 must advance target_c past C2:E2 -> col 5 (F)
+        app.sel = (1, 0);
+        app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+        app.apply_head_stat_formula(
+            crate::ctx_menu_ops::HeadStatTarget::AppendRowSummaryRight,
+            crate::ctx_menu_ops::HeadStatFunc::Sum,
+        );
+        assert_eq!(app.wb.sheet(0).formula_of(1, 5), Some("=SUM(B2:C2)"), "status={}", app.status);
+        assert!(app.wb.sheet(0).get(1, 3).is_none(), "must NOT write into merge slave D2");
+
+        // 2) AppendColSummaryBelow on cols 1..=2 with hidden row 3 and merge B5:B6 -> advances to row 6 (row 7)
+        app.wb.sheet_mut(0).hidden_rows.insert(3);
+        app.wb.sheet_mut(0).merges.push((4, 1, 5, 1)); // B5:B6
+        app.sel = (0, 1);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+        app.apply_head_stat_formula(
+            crate::ctx_menu_ops::HeadStatTarget::AppendColSummaryBelow,
+            crate::ctx_menu_ops::HeadStatFunc::Sum,
+        );
+        assert_eq!(
+            app.wb.sheet(0).formula_of(6, 1),
+            Some("=SUM(B2:B3)"),
+            "must skip filter-hidden row 3 and merge B5:B6; status={}",
+            app.status
+        );
+        assert!(app.wb.sheet(0).get(3, 1).is_none(), "must not write onto filter-hidden row 3");
+        assert!(app.wb.sheet(0).get(4, 1).is_none(), "must not write onto merge B5:B6");
+
+        // 3) InsertSummaryRowBelow spanning a vertical merge (rows 1..=3 at col 0) -> rejected cleanly
+        app.wb.sheet_mut(0).merges.push((1, 0, 3, 0));
+        app.sel = (1, 0);
+        app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+        let before_undo = app.undo.depth();
+        app.apply_head_stat_formula(
+            crate::ctx_menu_ops::HeadStatTarget::InsertSummaryRowBelow,
+            crate::ctx_menu_ops::HeadStatFunc::Sum,
+        );
+        assert!(app.status.contains("合并单元格"), "{}", app.status);
+        assert_eq!(app.undo.depth(), before_undo);
+
+        // 4) InsertSummaryColRight spanning a CSE array (cols 1..=3 at row 0) -> rejected cleanly
+        app.wb.sheet_mut(0).merges.clear();
+        app.wb.sheet_mut(0).arrays.push((CellRef::new(0, 1), (0, 1, 0, 3)));
+        app.sel = (0, 1);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+        app.apply_head_stat_formula(
+            crate::ctx_menu_ops::HeadStatTarget::InsertSummaryColRight,
+            crate::ctx_menu_ops::HeadStatFunc::Sum,
+        );
+        assert!(app.status.contains("数组公式"), "{}", app.status);
+        assert_eq!(app.undo.depth(), before_undo);
+    }
+
+    #[test]
+    fn reapply_last_paste_transpose_guards_merges_and_retranslates_formulas() {
+        let _env = crate::test_env::TestEnv::new("wps-reapply-last-paste-transpose");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        // Source A1:B1 with relative formulas referencing C1 (=C1) and C2 (=C2)
+        app.wb.sheet_mut(0).set(0, 2, num_cell(10.0));
+        app.wb.sheet_mut(0).set(1, 2, num_cell(20.0));
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: Some("=C1".into()) });
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(20.0), formula: Some("=C2".into()) });
+        // Pre-existing merge D2:E2 overlaps the transposed target (D1:D2) but NOT the initial paste (D1:E1).
+        app.wb.sheet_mut(0).merges.push((1, 3, 1, 4));
+
+        // 1) Copy A1:B1 and paste at D1 (0, 3) -> D1:E1 succeeds; switching to Transpose (mode == 4) MUST reject cleanly
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        app.clip_copy(false, &ctx);
+        app.clipboard.clip_stamp = None;
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 3), Some("=F1"));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 4), Some("=F2"));
+        assert!(app.editor.last_paste.is_some());
+
+        app.reapply_last_paste(4);
+        assert!(app.status.contains("合并单元格"), "{}", app.status);
+        assert!(app.wb.sheet(0).get(1, 3).is_none(), "must not write into merge at D2");
+        assert_eq!(app.wb.sheet(0).formula_of(0, 4), Some("=F2"), "initial paste E1 preserved on reject");
+        assert!(app.editor.last_paste.is_some(), "badge preserved after rejected transpose");
+
+        // 2) Paste at clean destination G1 (0, 6) -> mode == 4 transposes to G1:G2 with exact re-translated formulas:
+        //    src (0, 0) "=C1" -> dst (0, 6) => dr=0, dc=+6 => "=I1"
+        //    src (0, 1) "=C2" -> dst (1, 6) => dr=+1, dc=+5 => "=H3"
+        app.sel = (0, 6);
+        app.sel_end = (0, 6);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 6), Some("=I1"));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 7), Some("=I2"));
+
+        app.reapply_last_paste(4);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 6), Some("=I1"));
+        assert_eq!(
+            app.wb.sheet(0).formula_of(1, 6),
+            Some("=H3"),
+            "transposed formula must re-translate from untranslated source coords (0,1)->(1,6)"
+        );
+        assert!(app.wb.sheet(0).get(0, 7).is_none(), "old non-transposed H1 restored");
     }
 }

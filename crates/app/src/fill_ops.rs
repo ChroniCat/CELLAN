@@ -778,7 +778,9 @@ fn cell_ref_hits_clear_index(
         return true;
     }
     sh.merge_at(k.row, k.col).is_some_and(|(mr1, mc1, mr2, mc2)| {
-        (k.row, k.col) == (mr1, mc1) && idx.overlaps_rect(mr1, mc1, mr2, mc2)
+        (k.row, k.col) == (mr1, mc1)
+            && !sh.hidden_rows.contains(&mr1)
+            && idx.overlaps_rect(mr1, mc1, mr2, mc2)
     })
 }
 
@@ -1115,6 +1117,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     if (down && r2 == r1) || (!down && c2 == c1) {
         if down {
             if r1 == 0 {
+                return;
+            }
+            if host.ctx_mut().wb.sheet(si).hidden_rows.contains(&r1) {
+                *host.ctx_mut().status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
                 return;
             }
             let src_row = {
@@ -3161,12 +3167,43 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             *host.ctx_mut().status = "不能清除成组工作表中的数据透视表区域".into();
             return;
         }
-        if policy.writes_comments() && !host.thread_rects_allowed(*si, ranges) {
-            return;
+        let mut extra_comment_anchors: Vec<(u32, u32)> = Vec::new();
+        if policy.writes_comments() {
+            {
+                let ctx = host.ctx_mut();
+                let sh = ctx.wb.sheet(*si);
+                if !sh.merges.is_empty() && (!sh.notes.is_empty() || !sh.threads.is_empty()) {
+                    for &k in sh.notes.keys().chain(sh.threads.keys()) {
+                        if !idx_ref.contains_point(k.row, k.col)
+                            && cell_ref_hits_clear_index(sh, idx_ref, &k)
+                        {
+                            extra_comment_anchors.push((k.row, k.col));
+                        }
+                    }
+                    extra_comment_anchors.sort_unstable();
+                    extra_comment_anchors.dedup();
+                }
+            }
+            let thread_ok = if extra_comment_anchors.is_empty() {
+                host.thread_rects_allowed(*si, ranges)
+            } else {
+                let mut check_rects = Vec::with_capacity(ranges.len() + extra_comment_anchors.len());
+                check_rects.extend_from_slice(ranges);
+                for &(ar, ac) in &extra_comment_anchors {
+                    check_rects.push((ar, ac, ar, ac));
+                }
+                host.thread_rects_allowed(*si, &check_rects)
+            };
+            if !thread_ok {
+                return;
+            }
         }
         let mut req = AccessRequirements::for_sheet(*si);
         if policy.writes_cells() {
             req.content_rects.clone_from(ranges);
+        }
+        if !extra_comment_anchors.is_empty() {
+            req.content_cells.extend(extra_comment_anchors);
         }
         if policy.writes_cells() || policy.writes_styles() {
             let ctx = host.ctx_mut();
@@ -6972,5 +7009,84 @@ mod tests {
         // Undo restores full-sheet col_styles exactly.
         app.do_undo(false);
         assert_eq!(app.wb.sheet(0).style_of(500_000, 500), fill_sid);
+    }
+
+    #[test]
+    fn h21_clear_all_respects_hidden_merge_anchor_and_preflights_visible_redirected_anchor() {
+        use crate::SheetApp;
+        use eframe::egui;
+        use sheetcore::model::CellRef;
+        use sheetcore::notes::Note;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+
+        let _env = crate::test_env::TestEnv::new("h21-clear-all-merge-anchor");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // (a) Hidden merge anchor (0,0) of merge (0,0,2,0): clearing visible slave (2,0)
+        //     must NOT delete the note on hidden row 0.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.push((0, 0, 2, 0));
+            sh.hidden_rows.insert(0);
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note { r: 0, c: 0, author: "a".into(), text: "hidden-anchor-note".into() },
+            );
+        }
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        clear_rects(&mut *app, ClearPart::All);
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("hidden-anchor-note"),
+            "hidden merge anchor note must never be deleted by ClearAll on slave row"
+        );
+
+        // (b) Visible merge anchor (0,0) is LOCKED on a protected sheet while slave (2,0)
+        //     is UNLOCKED: ClearAll on (2,0) must preflight redirected anchor (0,0) and reject!
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.hidden_rows.clear();
+            sh.set_style(0, 0, 0); // locked
+            sh.set_style(2, 0, unlocked);
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = true;
+            sh.protection = Some(prot);
+        }
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        clear_rects(&mut *app, ClearPart::All);
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("hidden-anchor-note"),
+            "locked visible merge anchor must block ClearAll via preflight"
+        );
+    }
+
+    #[test]
+    fn h26_single_row_ctrl_d_rejects_filter_hidden_row() {
+        use crate::SheetApp;
+        use eframe::egui;
+        use sheetcore::model::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("h26-single-row-ctrl-d-hidden");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+            sh.hidden_rows.insert(1);
+        }
+        app.wb.dirty = false;
+        let undo_before = app.undo.depth();
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        fill_cmd(&mut *app, true);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty, "hidden row must stay empty");
+        assert!(!app.wb.dirty, "rejected Ctrl+D must not dirty workbook");
+        assert_eq!(app.undo.depth(), undo_before, "rejected Ctrl+D must not push undo");
     }
 }

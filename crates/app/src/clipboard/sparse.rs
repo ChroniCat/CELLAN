@@ -188,6 +188,15 @@ impl PasteRows {
     ) {
         req.content_rects.extend(self.rects(left, right));
     }
+
+    pub(super) fn append_format_rects(
+        &self,
+        req: &mut crate::tx_exec::AccessRequirements,
+        left: u32,
+        right: u32,
+    ) {
+        req.format_cell_rects.extend(self.rects(left, right));
+    }
 }
 
 impl SheetApp {
@@ -455,16 +464,32 @@ impl SheetApp {
                         dest, styles, range.book(), clip_rect, &plan, streaming_cow,
                     )
                 }));
+        let preserve_protection_flags =
+            policy.op == TransferOpKind::PasteFormats && self.wb.sheet(si).protection.is_some();
         // Stream into a local CoW batch or a draft for the room transaction:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
         if streaming_cow {
+            let full_column_styles =
+                plan.replaces_full_column_styles() && !preserve_protection_flags;
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
             if policy.writes_cells() {
                 dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            } else if policy.writes_styles() {
+                dest_rows.append_format_rects(&mut req, c, target_rect.3);
             }
             if target_format_needed {
                 req = req.with_format_cells();
+            }
+            if full_column_styles {
+                req = req.with_format_cols();
+            } else if policy.writes_styles()
+                && !preserve_protection_flags
+                && c == 0
+                && w == sheetcore::sync::MAX_COLS
+                && !range.book().sheet(0).row_styles.is_empty()
+            {
+                req = req.with_format_rows();
             }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
@@ -488,6 +513,51 @@ impl SheetApp {
                     .collect()
             };
             let merge_edit = if !policy.writes_merges() {
+                if !self.wb.sheet(si).merges.is_empty() {
+                    let cuts: Vec<(u32, u32, u32, u32)> = dest_rows.rects(c, target_rect.3).collect();
+                    let dst_sh = self.wb.sheet(si);
+                    let src_sh = range.book().sheet(0);
+                    let vis_map_check: Option<HashMap<u32, u32>> = range.visible_rows().map(|rows| {
+                        rows.iter()
+                            .enumerate()
+                            .map(|(idx, &row)| (row, idx as u32))
+                            .collect()
+                    });
+                    let unfiltered_check = !dest_rows.filtered && vis_map_check.is_none();
+                    if let Err(msg) = super::validate_intact_destination_merges(
+                        dst_sh,
+                        &cuts,
+                        policy.writes_cells(),
+                        || {
+                            for (k, view) in src_sh.iter_rect_views(clip_rect) {
+                                if view.is_blank() {
+                                    continue;
+                                }
+                                let rr = if unfiltered_check {
+                                    r + (k.row - sr1)
+                                } else {
+                                    let Some(rel_r) = vis_map_check
+                                        .as_ref()
+                                        .map_or(Some(k.row - sr1), |m| m.get(&k.row).copied())
+                                    else {
+                                        continue;
+                                    };
+                                    dest_rows.at(rel_r)
+                                };
+                                let cc = c + (k.col - sc1);
+                                if let Some((mr1, mc1, _, _)) = dst_sh.merge_at(rr, cc)
+                                    && (rr, cc) != (mr1, mc1)
+                                {
+                                    return true;
+                                }
+                            }
+                            false
+                        },
+                    ) {
+                        self.status = msg.into();
+                        return;
+                    }
+                }
                 None
             } else {
                 let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) else {
@@ -511,7 +581,6 @@ impl SheetApp {
             }
             // Clear and write through the same streaming transaction. Full-column
             // replacements supply their own defaults and sparse overrides below.
-            let full_column_styles = plan.replaces_full_column_styles();
             let target_sheet_name = self.wb.sheet(si).name.clone();
             let src_sh = range.book().sheet(0);
             let vis_map: Option<HashMap<u32, u32>> = range.visible_rows().map(|rows| {
@@ -544,7 +613,7 @@ impl SheetApp {
                     if policy.writes_cells() {
                         dst_sh.clear_cells_rect(r, c, target_rect.2, target_rect.3);
                     }
-                } else {
+                } else if !preserve_protection_flags {
                     dest_rows.clear(dst_sh, c, target_rect.3, &policy);
                 }
                 for (k, view) in policy
@@ -612,6 +681,20 @@ impl SheetApp {
             }
             if full_column_styles {
                 self.wb.copy_full_column_styles_from(si, c, src_sh, &range.book().styles, sc1, sc2);
+            } else if policy.writes_styles() && preserve_protection_flags {
+                self.wb.paste_protected_deferred_format_runs(
+                    si,
+                    &before_sheet,
+                    src_sh,
+                    &range.book().styles,
+                    clip_rect,
+                    r,
+                    c,
+                    dest_rows.as_mapped(),
+                    unfiltered_contiguous,
+                    range.visible_rows(),
+                    &map_row,
+                );
             } else if policy.writes_styles() {
                 let src_styles = &range.book().styles;
                 let mut style_map: Vec<u16> = vec![u16::MAX; src_styles.len()];
@@ -767,6 +850,8 @@ impl SheetApp {
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
             if policy.writes_cells() {
                 dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            } else if policy.writes_styles() {
+                dest_rows.append_format_rects(&mut req, c, target_rect.3);
             }
             if target_format_needed {
                 req = req.with_format_cells();
@@ -793,6 +878,29 @@ impl SheetApp {
                     .collect()
             };
             let merge_edit = if !policy.writes_merges() {
+                if !self.wb.sheet(si).merges.is_empty() {
+                    let cuts: Vec<(u32, u32, u32, u32)> = dest_rows.rects(c, target_rect.3).collect();
+                    let dst_sh = self.wb.sheet(si);
+                    if let Err(msg) = super::validate_intact_destination_merges(
+                        dst_sh,
+                        &cuts,
+                        policy.writes_cells(),
+                        || {
+                            sparse_entries.iter().any(|(rel_r, rel_c, _, cell_opt, _)| {
+                                cell_opt.as_ref().is_some_and(|cell| !cell.is_blank()) && {
+                                    let rr = dest_rows.at(*rel_r);
+                                    let cc = c + *rel_c;
+                                    dst_sh
+                                        .merge_at(rr, cc)
+                                        .is_some_and(|(mr1, mc1, _, _)| (rr, cc) != (mr1, mc1))
+                                }
+                            })
+                        },
+                    ) {
+                        self.status = msg.into();
+                        return;
+                    }
+                }
                 None
             } else {
                 let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) else {
@@ -808,6 +916,16 @@ impl SheetApp {
                 }
             }
             dest_rows.clear(self.wb.sheet_mut(si), c, target_rect.3, &policy);
+            let mut prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
+            if preserve_protection_flags {
+                self.wb.apply_protected_format_reset_rows(
+                    si,
+                    &before_sheet,
+                    c,
+                    target_rect.3,
+                    dest_rows.as_mapped(),
+                );
+            }
             let target_sheet_name = self.wb.sheet(si).name.clone();
             let mut style_map: HashMap<u16, u16> = HashMap::new();
             let before_links = self.wb.capture_external_links();
@@ -856,6 +974,12 @@ impl SheetApp {
                             .styles
                             .intern_with_quote(src_styles.get(src_sid).clone(), src_styles.quote_of(src_sid))
                     });
+                    let mapped_sid = if preserve_protection_flags {
+                        let old_sid = before_sheet.style_of(rr, cc);
+                        self.wb.protected_format_id(old_sid, mapped_sid, &mut prot_cache)
+                    } else {
+                        mapped_sid
+                    };
                     self.wb.sheet_mut(si).set_style(rr, cc, mapped_sid);
                 }
             }
@@ -973,6 +1097,9 @@ impl SheetApp {
         if policy.writes_cells() {
             req.content_cells = target_keys.clone();
             dest_rows.append_content_rects(&mut req, c, target_rect.3);
+        } else if policy.writes_styles() {
+            req.format_cell_coords = target_keys.clone();
+            dest_rows.append_format_rects(&mut req, c, target_rect.3);
         }
         let cut_rich_dst = cut_rich
             .iter()
@@ -1026,6 +1153,29 @@ impl SheetApp {
                 .collect()
         };
         let merge_edit = if !policy.writes_merges() {
+            if !self.wb.sheet(si).merges.is_empty() {
+                let cuts: Vec<(u32, u32, u32, u32)> = dest_rows.rects(c, target_rect.3).collect();
+                let dst_sh = self.wb.sheet(si);
+                if let Err(msg) = super::validate_intact_destination_merges(
+                    dst_sh,
+                    &cuts,
+                    policy.writes_cells(),
+                    || {
+                        sparse_entries.iter().any(|(rel_r, rel_c, _, cell_opt, _)| {
+                            cell_opt.as_ref().is_some_and(|cell| !cell.is_blank()) && {
+                                let rr = dest_rows.at(*rel_r);
+                                let cc = c + *rel_c;
+                                dst_sh
+                                    .merge_at(rr, cc)
+                                    .is_some_and(|(mr1, mc1, _, _)| (rr, cc) != (mr1, mc1))
+                            }
+                        })
+                    },
+                ) {
+                    self.status = msg.into();
+                    return;
+                }
+            }
             None
         } else {
             let cut_meta = cut_keys
@@ -1073,6 +1223,15 @@ impl SheetApp {
                 self.wb.sheet_mut(src_si).set_style(rr, cc, 0);
             }
         }
+        let old_styles_for_prot: HashMap<(u32, u32), u16> = if preserve_protection_flags {
+            let dst_sh = self.wb.sheet(si);
+            target_coord_set
+                .iter()
+                .map(|&(rr, cc)| ((rr, cc), dst_sh.style_of(rr, cc)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // 先清空目标矩形中原本存在而本次可能被空单元格覆盖的稀疏旧值与显式样式
         self.wb.clear_paste_targets(
             si,
@@ -1080,6 +1239,9 @@ impl SheetApp {
             policy.writes_cells(),
             policy.writes_styles(),
         );
+        if preserve_protection_flags {
+            self.wb.apply_protected_format_reset_cells(si, &old_styles_for_prot);
+        }
 
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
@@ -1130,6 +1292,15 @@ impl SheetApp {
                         .styles
                         .intern_with_quote(src_styles.get(src_sid).clone(), src_styles.quote_of(src_sid))
                 });
+                let mapped_sid = if preserve_protection_flags {
+                    let old_sid = old_styles_for_prot
+                        .get(&(rr, cc))
+                        .copied()
+                        .unwrap_or_else(|| self.wb.sheet(si).style_of(rr, cc));
+                    self.paste_only_format_id_on(si, old_sid, mapped_sid)
+                } else {
+                    mapped_sid
+                };
                 self.wb.sheet_mut(si).set_style(rr, cc, mapped_sid);
             }
         }
@@ -2323,5 +2494,147 @@ mod tests {
             Some("=SUM(A1:A3")
         );
         assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
+    }
+
+    #[test]
+    fn h23_deferred_sparse_paste_formats_enforces_locks_and_preserves_protection_flags() {
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::MAX_ROWS;
+
+        let _env = TestEnv::new("h23-deferred-sparse-paste-formats");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        let src_unlocked_green = app.wb.styles.intern(CellStyle {
+            locked: false,
+            hidden: false,
+            fill: Some([0, 200, 0]),
+            ..Default::default()
+        });
+        let dst_unlocked_red = app.wb.styles.intern(CellStyle {
+            locked: false,
+            hidden: false,
+            fill: Some([200, 0, 0]),
+            ..Default::default()
+        });
+        let dst_locked_hidden_blue = app.wb.styles.intern(CellStyle {
+            locked: true,
+            hidden: true,
+            fill: Some([0, 0, 200]),
+            ..Default::default()
+        });
+
+        // 1) Full-column deferred clip (streaming CoW path): source col B is unlocked+green.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set_col_style(1, src_unlocked_green);
+            sh.set_style(4, 3, dst_unlocked_red); // D5 unlocked
+            sh.set_style(9, 3, dst_locked_hidden_blue); // D10 locked+hidden
+            // D1 (0,3) inherits default style 0 (locked=true, hidden=false).
+        }
+        app.sel = (0, 1);
+        app.sel_end = (MAX_ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        assert!(app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
+
+        // (a) Protected sheet with format_cells=false rejects PasteFormats!
+        {
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = false;
+            app.wb.sheet_mut(0).protection = Some(prot);
+        }
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteFormats);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheet(0).style_of(0, 3)).fill,
+            None,
+            "PasteFormats must reject when format_cells=false"
+        );
+
+        // (b) Collab peer lock on D8 (7,3) blocks PasteFormats even when format_cells=true!
+        {
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = true;
+            app.wb.sheet_mut(0).protection = Some(prot);
+        }
+        let now = app.lock_now();
+        app.doc.collab.locks.request(0, 7, 3, 99, "Peer", now);
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteFormats);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheet(0).style_of(0, 3)).fill,
+            None,
+            "PasteFormats must enforce collab locks on target rect"
+        );
+        app.doc.collab.locks.release(0, 7, 3, 99);
+
+        // (c) Protected sheet with format_cells=true applies visual fill while strictly preserving
+        //     each destination cell's (locked, hidden) flags (zero privilege escalation)!
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteFormats);
+        let st_d1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 3));
+        assert_eq!(st_d1.fill, Some([0, 200, 0]));
+        assert!(st_d1.locked && !st_d1.hidden, "D1 must stay locked=true, hidden=false");
+        let st_d5 = app.wb.styles.get(app.wb.sheet(0).style_of(4, 3));
+        assert_eq!(st_d5.fill, Some([0, 200, 0]));
+        assert!(!st_d5.locked && !st_d5.hidden, "D5 must stay unlocked");
+        let st_d10 = app.wb.styles.get(app.wb.sheet(0).style_of(9, 3));
+        assert_eq!(st_d10.fill, Some([0, 200, 0]));
+        assert!(st_d10.locked && st_d10.hidden, "D10 must stay locked=true, hidden=true");
+
+        // 2) Dense-sparse deferred clip (100x50 = 5000 cells, > 4096 deferred threshold, <= 16384):
+        //    verifies Branch 3 also enforces collab locks and preserves (locked, hidden).
+        app.wb.sheet_mut(0).protection = None;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set_style(0, 5, src_unlocked_green);
+            sh.set_style(0, 60, dst_locked_hidden_blue);
+        }
+        app.sel = (0, 5);
+        app.sel_end = (99, 54);
+        app.clip_copy(false, &ctx);
+        assert!(app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
+        {
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = true;
+            app.wb.sheet_mut(0).protection = Some(prot);
+        }
+        let now2 = app.lock_now();
+        app.doc.collab.locks.request(0, 2, 62, 99, "Peer", now2);
+        app.sel = (0, 60);
+        app.sel_end = (0, 60);
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteFormats);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheet(0).style_of(0, 60)).fill,
+            Some([0, 0, 200]),
+            "dense-sparse PasteFormats must enforce collab locks"
+        );
+        app.doc.collab.locks.release(0, 2, 62, 99);
+
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteFormats);
+        let st_60 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 60));
+        assert_eq!(st_60.fill, Some([0, 200, 0]));
+        assert!(st_60.locked && st_60.hidden, "dense-sparse must preserve locked+hidden");
+
+        // 3) H-22: deferred sparse PasteValues rejects non-blank write into intact destination merge slave.
+        app.wb.sheet_mut(0).protection = None;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 5, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(0, 6, Cell { value: Value::Number(2.0), formula: None });
+            sh.merges.push((0, 60, 0, 61));
+        }
+        app.sel = (0, 5);
+        app.sel_end = (99, 54);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 60);
+        app.sel_end = (0, 60);
+        app.paste_deferred_sparse_for_op(TransferOpKind::PasteValues);
+        assert_eq!(app.wb.sheet(0).value(0, 61), Value::Empty, "deferred PasteValues must not write merge slave");
+        assert!(app.status.contains("合并"), "{}", app.status);
     }
 }

@@ -1949,28 +1949,8 @@ impl PivotSyncPatch {
         // 3. Remove sheets in descending order (mirrors `PivotUndoEdit::apply`).
         for &idx in self.removed_sheets.iter().rev() {
             wb.sheets.remove(idx);
-            for (_, local, _) in &mut wb.names {
-                if let Some(i) = local.as_mut() {
-                    if *i > idx {
-                        *i -= 1;
-                        wb.names_dirty = true;
-                        result.names_changed = true;
-                    }
-                }
-            }
-            for entry in &mut wb.pivot_calc_fields {
-                if entry.0 > idx {
-                    entry.0 -= 1;
-                }
-            }
-            // Shift pending-recalc sheet indices.
-            let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
-            for s in old_pending {
-                if s < idx {
-                    wb.calc_pending_sheets.insert(s);
-                } else if s > idx {
-                    wb.calc_pending_sheets.insert(s - 1);
-                }
+            if crate::sheet_ops::shift_removed_sheet_indices(wb, idx) {
+                result.names_changed = true;
             }
             wb.bump_coord_epoch();
         }
@@ -3324,6 +3304,40 @@ mod tests {
             w_early.count,
             exact_len
         );
+    }
+
+    #[test]
+    fn pivot_sync_sheet_removal_decrements_biff8_row_ops_hidden_names_and_calc_pending() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("PivotOut"));
+        wb.sheets.push(Sheet::new("Trailing"));
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows { sheet_idx: 2, at: 1, count: 2 });
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows { sheet_idx: 1, at: 0, count: 1 });
+        wb.names.push(("TrailName".into(), Some(2), "=1".into()));
+        wb.hidden_names.insert(("TrailHidden".into(), Some(2)));
+        wb.hidden_names.insert(("PivotHidden".into(), Some(1)));
+        wb.pivot_calc_fields.push((2, "CF".into(), "=1+1".into()));
+        wb.calc_pending_sheets.insert(1);
+        wb.calc_pending_sheets.insert(2);
+
+        let patch = PivotSyncPatch {
+            label: "撤销透视表".into(),
+            removed_sheets: vec![1],
+            ..Default::default()
+        };
+        let res = patch
+            .apply_to_workbook(&mut wb)
+            .expect("apply pivot sheet removal");
+        assert!(res.names_changed);
+        assert_eq!(wb.sheets.len(), 2);
+        assert_eq!(wb.biff8_row_ops.len(), 1);
+        assert_eq!(wb.biff8_row_ops[0].span().0, 1);
+        assert_eq!(wb.names, vec![("TrailName".into(), Some(1), "=1".into())]);
+        assert!(wb.hidden_names.contains(&("TrailHidden".into(), Some(1))));
+        assert!(!wb.hidden_names.iter().any(|(n, _)| n == "PivotHidden"));
+        assert_eq!(wb.pivot_calc_fields, vec![(1, "CF".into(), "=1+1".into())]);
+        assert!(wb.calc_pending_sheets.contains(&1));
+        assert!(!wb.calc_pending_sheets.contains(&2));
     }
 }
 
