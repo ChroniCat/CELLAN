@@ -191,6 +191,8 @@ mod flash_result_tests;
 #[cfg(test)]
 mod audit_fix_tests;
 #[cfg(test)]
+mod audit_history_tests;
+#[cfg(test)]
 mod hang_guard_tests;
 #[cfg(test)]
 mod arch_guard_tests;
@@ -5264,7 +5266,11 @@ impl SheetApp {
 
     fn reload_revisions(&mut self) {
         self.app.revision_writer.flush();
+        let state = &self.doc.audit.audit_state;
+        let pending = self.doc.audit.rev.len().saturating_sub(state.rev_count_at_last_save);
         self.read_revision_log();
+        self.doc.audit.audit_state.rev_count_at_last_save =
+            self.doc.audit.rev.len().saturating_sub(pending);
     }
 
     fn read_revision_log(&mut self) {
@@ -5291,6 +5297,7 @@ impl SheetApp {
         if self.doc.audit.rev.len() > 500 {
             let overflow = self.doc.audit.rev.len() - 500;
             self.doc.audit.rev.drain(0..overflow);
+            self.doc.audit.audit_state.note_rev_dropped(overflow);
         }
     }
 

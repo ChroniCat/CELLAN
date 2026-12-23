@@ -17,6 +17,7 @@
 //!    - Windows CNG（`bcrypt.dll`）原生 ECDSA P-256 非对称签名与验签（零外部依赖，支持离线构建），
 //!      支持多人协作提交的联署签名（`CoSignerAttestation`）与 Windows DPAPI 私钥保护。
 
+use crate::audit_ops::{CellLineage, KeptCellSelector, KeptCells, KIND_OVERFLOW, KIND_STRUCTURAL};
 use crate::model::{Cell, Sheet, Value, Workbook};
 use crate::store::{CellView, PAGE_ROWS};
 use anyhow::{Context, Result};
@@ -52,6 +53,8 @@ pub const MAX_SNAP_TEXT_LEN: usize = 512;
 /// 单元格最后修改溯源表（Blame）条数硬上限
 pub const MAX_BLAME_ENTRIES: usize = 100_000;
 /// 允许的局域网本机时钟误差（60 秒内不报时钟倒退）
+/// 本机归档持续写入失败时，内存中最多保留的待归档批次
+const MAX_UNARCHIVED: usize = 64;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
@@ -700,34 +703,38 @@ impl AuditSnap {
     }
 
     fn write_canonical(&self, h: &mut Sha256) {
+        self.write_canonical_to(|b| h.update(b));
+    }
+
+    fn write_canonical_to(&self, mut w: impl FnMut(&[u8])) {
         match self {
-            Self::Empty => h.update(b"E;"),
+            Self::Empty => w(b"E;"),
             Self::Num(n) => {
-                h.update(b"N:");
+                w(b"N:");
                 let bits = canonical_f64_bits(*n);
-                h.update(bits.to_le_bytes());
-                h.update(b";");
+                w(&bits.to_le_bytes());
+                w(b";");
             }
             Self::Text(s) => {
-                h.update(b"S:");
-                h.update((s.len() as u32).to_le_bytes());
-                h.update(s.as_bytes());
-                h.update(b";");
+                w(b"S:");
+                w(&(s.len() as u32).to_le_bytes());
+                w(s.as_bytes());
+                w(b";");
             }
             Self::Bool(b) => {
-                h.update(if *b { b"B:1;" } else { b"B:0;" });
+                w(if *b { b"B:1;" } else { b"B:0;" });
             }
             Self::Err(e) => {
-                h.update(b"X:");
-                h.update((e.len() as u32).to_le_bytes());
-                h.update(e.as_bytes());
-                h.update(b";");
+                w(b"X:");
+                w(&(e.len() as u32).to_le_bytes());
+                w(e.as_bytes());
+                w(b";");
             }
             Self::Formula(f) => {
-                h.update(b"F:");
-                h.update((f.len() as u32).to_le_bytes());
-                h.update(f.as_bytes());
-                h.update(b";");
+                w(b"F:");
+                w(&(f.len() as u32).to_le_bytes());
+                w(f.as_bytes());
+                w(b";");
             }
         }
     }
@@ -1015,6 +1022,8 @@ pub struct AuditLog {
     pub strict_tamper_alert: bool,
     /// 最近一次压缩落盘时刚被折叠掉的详细提交（供 UI 立即导出 `.cellan-audit` 冷归档，不重复写入 `.xlsx`）
     pub last_compacted: Option<Arc<AuditColdArchive>>,
+    /// 已从文件折叠、尚未写入本机归档目录的明细（不写入 `.xlsx`；写入失败时留待下次保存重试）
+    pub unarchived: Vec<Arc<AuditColdArchive>>,
     /// 紧凑编码字节缓存（按 128-bit 结构指纹自校验，避免 `compact_if_needed` / `verify_against_workbook` / 保存落盘重复执行 JSON + Varint + Level-6 DEFLATE）
     compact_cache: CompactBytesCache,
 }
@@ -1205,6 +1214,8 @@ pub struct PendingAuditDelta {
     pub sheet_bindings: Vec<SheetAuditBinding>,
     /// 本次保存前最终留存（未被撤销）的插删行列结构操作：`(sheet_name, author, Structural)`
     pub structural_ops: Vec<(String, AuditAuthor, crate::structural::Structural)>,
+    /// 与 `structural_ops` 一一对应的摘要补充（被删内容样本）；可短于前者
+    pub structural_notes: Vec<String>,
 }
 
 impl PendingAuditDelta {
@@ -1542,6 +1553,16 @@ fn push_cell_view_snap_canonical_buf(
         CellView::Cell(c) => push_snap_value_canonical_buf(&c.value, out, scratch),
         CellView::Shared { .. } => unreachable!("shared formula handled above"),
     }
+}
+
+/// 溢出摘要中一格的规范字节（与流式路径逐格写入的布局一致）。
+pub(crate) fn push_change_canonical_buf(c: &AuditCellChange, out: &mut Vec<u8>) {
+    out.extend_from_slice(&c.sheet_idx.to_le_bytes());
+    out.extend_from_slice(&c.row.to_le_bytes());
+    out.extend_from_slice(&c.col.to_le_bytes());
+    c.before.write_canonical_to(|b| out.extend_from_slice(b));
+    c.after.write_canonical_to(|b| out.extend_from_slice(b));
+    out.extend_from_slice(&c.author_idx.to_le_bytes());
 }
 
 #[inline]
@@ -3032,16 +3053,18 @@ pub fn compute_net_diff_full(
     extra_bulk_ops: &[(String, AuditAuthor, String, String)],
     structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
 ) -> PendingAuditDelta {
+    let aligned = crate::audit_ops::align_baseline(baseline, current, structural_ops);
     let mut delta = compute_net_diff_metadata(
-        baseline,
+        &aligned.workbook,
         current,
         default_author,
         merge_attributions,
         extra_bulk_ops,
         structural_ops,
     );
+    delta.structural_notes = aligned.notes;
     stream_net_diff_cells(
-        baseline,
+        &aligned.workbook,
         current,
         default_author,
         cell_attributions,
@@ -3178,6 +3201,7 @@ impl AuditLog {
             blame: Vec::new(),
             strict_tamper_alert,
             last_compacted: None,
+            unarchived: Vec::new(),
             compact_cache: CompactBytesCache::default(),
         };
         let committer_idx = log.intern_author(author);
@@ -3486,6 +3510,70 @@ impl AuditLog {
         (live_by_name, prev_live)
     }
 
+    /// 把结构操作、摘要事件与按人溢出汇总转成签名载荷，并登记非提交者作者。
+    fn assemble_bulk_ops(
+        &mut self,
+        delta: &PendingAuditDelta,
+        kept: &KeptCells,
+        committer_idx: u16,
+        resolve_slot: &dyn Fn(&mut AuditLog, &str) -> u16,
+        per_author_counts: &mut HashMap<u16, u32>,
+        per_author_has_bulk: &mut HashSet<u16>,
+    ) -> Vec<AuditBulkOp> {
+        let mut note_author = |au: u16| {
+            if au != committer_idx {
+                per_author_counts.entry(au).or_insert(0);
+                per_author_has_bulk.insert(au);
+            }
+        };
+        let mut bulk_ops = Vec::with_capacity(
+            delta.bulk_ops.len() + delta.structural_ops.len() + kept.omitted.len(),
+        );
+        for (i, (sheet_name, author, op)) in delta.structural_ops.iter().enumerate() {
+            let sheet_idx = resolve_slot(self, sheet_name);
+            let author_idx = self.intern_author_ref(author);
+            note_author(author_idx);
+            let mut summary = op.label();
+            if let Some(note) = delta.structural_notes.get(i) {
+                summary.push_str(note);
+            }
+            bulk_ops.push(AuditBulkOp {
+                author_idx,
+                sheet_idx,
+                kind: KIND_STRUCTURAL.into(),
+                summary,
+                range_digest: String::new(),
+            });
+        }
+        for (sheet_name, author, kind, summary, range_digest) in &delta.bulk_ops {
+            let sheet_idx = resolve_slot(self, sheet_name);
+            let author_idx = self.intern_author_ref(author);
+            note_author(author_idx);
+            bulk_ops.push(AuditBulkOp {
+                author_idx,
+                sheet_idx,
+                kind: kind.clone(),
+                summary: summary.clone(),
+                range_digest: range_digest.clone(),
+            });
+        }
+        for o in &kept.omitted {
+            bulk_ops.push(AuditBulkOp {
+                author_idx: o.author_idx,
+                sheet_idx: o.sheet_idx,
+                kind: KIND_OVERFLOW.into(),
+                summary: format!(
+                    "本次共变更 {} 格（已精确记录 {} 格，其余 {} 格已以 SHA-256 锚定防篡改）",
+                    o.total,
+                    o.kept,
+                    o.total - o.kept
+                ),
+                range_digest: kept.overflow_digest.clone(),
+            });
+        }
+        bulk_ops
+    }
+
     /// 追加一条经 ECDSA P-256 签名的防篡改提交，并自动维护 Blame 与滚动压缩上限。
     #[allow(clippy::too_many_arguments)]
     pub fn append_commit(
@@ -3551,12 +3639,7 @@ impl AuditLog {
         }
 
         let total_cell_changes = delta.cells.len() as u32;
-        let mut kept_cells = Vec::with_capacity(delta.cells.len().min(MAX_COMMIT_CELLS));
-        let mut overflow_hasher = (delta.cells.len() > MAX_COMMIT_CELLS).then(|| {
-            let mut h = Sha256::new();
-            h.update(b"CELLAN-AUDIT-OVERFLOW-V1\n");
-            h
-        });
+        let mut selector = KeptCellSelector::default();
 
         // 统计每位非提交者作者的单元格数与批量事件
         let mut per_author_counts: HashMap<u16, u32> = HashMap::new();
@@ -3591,75 +3674,31 @@ impl AuditLog {
                 },
                 idx,
             );
-            if idx < MAX_COMMIT_CELLS {
-                kept_cells.push(AuditCellChange {
-                    sheet_idx: si,
-                    row: *row,
-                    col: *col,
-                    before: before.clone(),
-                    after: after.clone(),
-                    author_idx: au,
-                });
-            } else if let Some(h) = overflow_hasher.as_mut() {
-                h.update(si.to_le_bytes());
-                h.update(row.to_le_bytes());
-                h.update(col.to_le_bytes());
-                before.write_canonical(h);
-                after.write_canonical(h);
-                h.update(au.to_le_bytes());
-            }
-        }
-
-        let overflow_digest = overflow_hasher
-            .map(|h| hex_encode(&h.finalize()))
-            .unwrap_or_default();
-
-        let mut bulk_ops = Vec::with_capacity(delta.bulk_ops.len() + delta.structural_ops.len() + 1);
-        for (sheet_name, author, op) in &delta.structural_ops {
-            let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author_ref(author);
-            if au != committer_idx {
-                per_author_counts.entry(au).or_insert(0);
-                per_author_has_bulk.insert(au);
-            }
-            bulk_ops.push(AuditBulkOp {
+            let change = AuditCellChange {
+                sheet_idx: si,
+                row: *row,
+                col: *col,
+                before: before.clone(),
+                after: after.clone(),
                 author_idx: au,
-                sheet_idx: si,
-                kind: "结构变更".into(),
-                summary: op.label(),
-                range_digest: String::new(),
-            });
-        }
-        for (sheet_name, author, kind, summary, range_digest) in &delta.bulk_ops {
-            let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author_ref(author);
-            if au != committer_idx {
-                per_author_counts.entry(au).or_insert(0);
-                per_author_has_bulk.insert(au);
+            };
+            if selector.admit(au) {
+                selector.keep(change);
+            } else {
+                push_change_canonical_buf(&change, selector.overflow_buf());
+                selector.overflow_written();
             }
-            bulk_ops.push(AuditBulkOp {
-                author_idx: au,
-                sheet_idx: si,
-                kind: kind.clone(),
-                summary: summary.clone(),
-                range_digest: range_digest.clone(),
-            });
         }
-        if delta.cells.len() > MAX_COMMIT_CELLS {
-            let si = kept_cells.first().map(|c| c.sheet_idx).unwrap_or(0);
-            bulk_ops.push(AuditBulkOp {
-                author_idx: committer_idx,
-                sheet_idx: si,
-                kind: "批量截断摘要".into(),
-                summary: format!(
-                    "本次共变更 {} 格（已精确记录前 {} 格，其余 {} 格已以 SHA-256 锚定防篡改）",
-                    delta.cells.len(),
-                    MAX_COMMIT_CELLS,
-                    delta.cells.len() - MAX_COMMIT_CELLS
-                ),
-                range_digest: overflow_digest.clone(),
-            });
-        }
+        let kept = selector.finish();
+
+        let bulk_ops = self.assemble_bulk_ops(
+            delta,
+            &kept,
+            committer_idx,
+            &resolve_slot,
+            &mut per_author_counts,
+            &mut per_author_has_bulk,
+        );
 
         // 3. 严格核对并组装协作联署记录：
         // 仅当远端联署摘要与该作者最终落盘的单元格集合完全一致且 ECDSA 验签通过时，才标记 `attested_by_peer = true`；
@@ -3726,9 +3765,9 @@ impl AuditLog {
             external_gap_hash,
             committer_idx,
             action: action.to_string(),
-            cells: kept_cells,
+            cells: kept.cells,
             total_cell_changes,
-            overflow_digest,
+            overflow_digest: kept.overflow_digest,
             bulk_ops,
             co_signers,
             strict_alert,
@@ -3775,7 +3814,9 @@ impl AuditLog {
         let prev_hash = self.head_hash().to_string();
         let seq = self.head_seq().saturating_add(1);
         let committer_ref = &committer;
-        let meta = compute_net_diff_metadata(
+        let aligned = crate::audit_ops::align_baseline(baseline, current, structural_ops);
+        let baseline: &Workbook = &aligned.workbook;
+        let mut meta = compute_net_diff_metadata(
             baseline,
             current,
             committer_ref,
@@ -3783,6 +3824,7 @@ impl AuditLog {
             extra_bulk_ops,
             structural_ops,
         );
+        meta.structural_notes = aligned.notes;
 
         let mut initialized = false;
         let mut committer_idx = 0u16;
@@ -3790,10 +3832,7 @@ impl AuditLog {
         let mut prev_live: HashMap<String, u16> = HashMap::new();
         let mut last_sheet_slot: Option<(u64, u16)> = None;
 
-        let mut total_cell_changes: usize = 0;
-        let mut kept_cells: Vec<AuditCellChange> = Vec::with_capacity(MAX_COMMIT_CELLS);
-        let mut overflow_hasher: Option<Sha256> = None;
-        let mut overflow_buf: Vec<u8> = Vec::new();
+        let mut selector = KeptCellSelector::default();
         let mut canon_scratch: Vec<u8> = Vec::new();
 
         let mut per_author_counts: HashMap<u16, u32> = HashMap::new();
@@ -3876,8 +3915,8 @@ impl AuditLog {
                 } else {
                     self.intern_author_ref(author)
                 };
-                let idx = total_cell_changes;
-                total_cell_changes += 1;
+                let idx = selector.total();
+                let admitted = selector.admit(au);
 
                 if au != committer_idx {
                     *per_author_counts.entry(au).or_insert(0) += 1;
@@ -3913,8 +3952,8 @@ impl AuditLog {
                     },
                     idx,
                 );
-                if idx < MAX_COMMIT_CELLS {
-                    kept_cells.push(AuditCellChange {
+                if admitted {
+                    selector.keep(AuditCellChange {
                         sheet_idx: si,
                         row,
                         col,
@@ -3923,22 +3962,14 @@ impl AuditLog {
                         author_idx: au,
                     });
                 } else {
-                    let h = overflow_hasher.get_or_insert_with(|| {
-                        overflow_buf.reserve(16 * 1024);
-                        let mut hasher = Sha256::new();
-                        hasher.update(b"CELLAN-AUDIT-OVERFLOW-V1\n");
-                        hasher
-                    });
-                    overflow_buf.extend_from_slice(&si.to_le_bytes());
-                    overflow_buf.extend_from_slice(&row.to_le_bytes());
-                    overflow_buf.extend_from_slice(&col.to_le_bytes());
-                    push_cell_view_snap_canonical_buf(vb, &mut overflow_buf, &mut canon_scratch);
-                    push_cell_view_snap_canonical_buf(vc, &mut overflow_buf, &mut canon_scratch);
-                    overflow_buf.extend_from_slice(&au.to_le_bytes());
-                    if overflow_buf.len() >= 16 * 1024 {
-                        h.update(&overflow_buf);
-                        overflow_buf.clear();
-                    }
+                    let buf = selector.overflow_buf();
+                    buf.extend_from_slice(&si.to_le_bytes());
+                    buf.extend_from_slice(&row.to_le_bytes());
+                    buf.extend_from_slice(&col.to_le_bytes());
+                    push_cell_view_snap_canonical_buf(vb, buf, &mut canon_scratch);
+                    push_cell_view_snap_canonical_buf(vc, buf, &mut canon_scratch);
+                    buf.extend_from_slice(&au.to_le_bytes());
+                    selector.overflow_written();
                 }
             },
         );
@@ -3946,15 +3977,8 @@ impl AuditLog {
         if !initialized {
             return Ok(None);
         }
-        let overflow_digest = match overflow_hasher {
-            Some(mut h) => {
-                if !overflow_buf.is_empty() {
-                    h.update(&overflow_buf);
-                }
-                hex_encode(&h.finalize())
-            }
-            None => String::new(),
-        };
+        let total_cell_changes = selector.total();
+        let kept = selector.finish();
 
         let resolve_slot = |log: &mut AuditLog, name: &str| -> u16 {
             if let Some(&si) = live_by_name.get(name) {
@@ -3966,52 +3990,14 @@ impl AuditLog {
             log.intern_sheet(name)
         };
 
-        let mut bulk_ops = Vec::with_capacity(meta.bulk_ops.len() + meta.structural_ops.len() + 1);
-        for (sheet_name, author, op) in &meta.structural_ops {
-            let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author_ref(author);
-            if au != committer_idx {
-                per_author_counts.entry(au).or_insert(0);
-                per_author_has_bulk.insert(au);
-            }
-            bulk_ops.push(AuditBulkOp {
-                author_idx: au,
-                sheet_idx: si,
-                kind: "结构变更".into(),
-                summary: op.label(),
-                range_digest: String::new(),
-            });
-        }
-        for (sheet_name, author, kind, summary, range_digest) in &meta.bulk_ops {
-            let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author_ref(author);
-            if au != committer_idx {
-                per_author_counts.entry(au).or_insert(0);
-                per_author_has_bulk.insert(au);
-            }
-            bulk_ops.push(AuditBulkOp {
-                author_idx: au,
-                sheet_idx: si,
-                kind: kind.clone(),
-                summary: summary.clone(),
-                range_digest: range_digest.clone(),
-            });
-        }
-        if total_cell_changes > MAX_COMMIT_CELLS {
-            let si = kept_cells.first().map(|c| c.sheet_idx).unwrap_or(0);
-            bulk_ops.push(AuditBulkOp {
-                author_idx: committer_idx,
-                sheet_idx: si,
-                kind: "批量截断摘要".into(),
-                summary: format!(
-                    "本次共变更 {} 格（已精确记录前 {} 格，其余 {} 格已以 SHA-256 锚定防篡改）",
-                    total_cell_changes,
-                    MAX_COMMIT_CELLS,
-                    total_cell_changes - MAX_COMMIT_CELLS
-                ),
-                range_digest: overflow_digest.clone(),
-            });
-        }
+        let bulk_ops = self.assemble_bulk_ops(
+            &meta,
+            &kept,
+            committer_idx,
+            &resolve_slot,
+            &mut per_author_counts,
+            &mut per_author_has_bulk,
+        );
 
         let mut attest_by_pubkey: HashMap<String, &PeerAttestationInput> = HashMap::new();
         for inp in co_signers_in {
@@ -4079,9 +4065,9 @@ impl AuditLog {
             external_gap_hash,
             committer_idx,
             action: action.to_string(),
-            cells: kept_cells,
+            cells: kept.cells,
             total_cell_changes: total_cell_changes as u32,
-            overflow_digest,
+            overflow_digest: kept.overflow_digest,
             bulk_ops,
             co_signers,
             strict_alert,
@@ -4194,14 +4180,19 @@ impl AuditLog {
             rollup.rollup_hash = hex_encode(&digest);
             rollup.sig_hex = keypair.sign_digest(&digest)?;
 
-            self.last_compacted = Some(Arc::new(AuditColdArchive {
+            let archive = Arc::new(AuditColdArchive {
                 version: AUDIT_FORMAT_VERSION,
                 doc_id: self.doc_id.clone(),
                 author_dict: self.author_dict.clone(),
                 sheet_dict: self.sheet_dict.clone(),
                 rollup: rollup.clone(),
                 commits: folded,
-            }));
+            });
+            if self.unarchived.len() >= MAX_UNARCHIVED {
+                self.unarchived.remove(0);
+            }
+            self.unarchived.push(Arc::clone(&archive));
+            self.last_compacted = Some(archive);
             self.rollups.push(rollup);
             self.compact_cache.mark_mutated();
             compacted_any = true;
@@ -4227,18 +4218,18 @@ impl AuditLog {
             }
         }
         // 回退补查近期详细提交窗口（防止超过 10 万格 Blame 上限时近期修改查不到作者）
+        let mut lineage = CellLineage::new(si, row, col);
         for c in self.commits.iter().rev() {
-            for ch in &c.cells {
-                if ch.sheet_idx == si && ch.row == row && ch.col == col {
-                    if let Some(author) = self.author_of(ch.author_idx) {
-                        return Some(BlameView {
-                            author: author.clone(),
-                            seq: c.seq,
-                            ts_ms: c.ts_ms,
-                            is_baseline: c.seq == 1,
-                        });
-                    }
-                }
+            if let Some(author) = lineage.step_back(c).and_then(|ch| self.author_of(ch.author_idx)) {
+                return Some(BlameView {
+                    author: author.clone(),
+                    seq: c.seq,
+                    ts_ms: c.ts_ms,
+                    is_baseline: c.seq == 1,
+                });
+            }
+            if lineage.is_finished() {
+                break;
             }
         }
         None
@@ -4262,24 +4253,57 @@ impl AuditLog {
         self.lookup_blame_by_slot(si, row, col)
     }
 
-    /// 按持久槽位查询当前内嵌明细窗口中所有涉及 `(si, row, col)` 的修改历史（新在前）
+    /// 按持久槽位查询当前内嵌明细窗口中该格的修改历史（新在前）。
+    /// 途经插删行列时坐标随数据回退，因此历史始终跟着数据走，而不是停留在固定地址。
     pub fn cell_history_by_slot(&self, si: u16, row: u32, col: u32) -> Vec<CellHistoryHit> {
+        self.cell_history_with_archives(si, row, col, &[])
+    }
+
+    /// 同 [`Self::cell_history_by_slot`]，并继续追溯到本机归档的已折叠明细（`archives` 按序号升序）。
+    /// 归档不连续时停止追溯：缺失区间内可能有插删行列，继续按旧坐标查会张冠李戴。
+    pub fn cell_history_with_archives(
+        &self,
+        si: u16,
+        row: u32,
+        col: u32,
+        archives: &[Arc<AuditColdArchive>],
+    ) -> Vec<CellHistoryHit> {
         let mut out = Vec::new();
+        let mut lineage = CellLineage::new(si, row, col);
+        let mut visit = |c: &AuditCommit, authors: &[AuditAuthor]| {
+            if let Some(ch) = lineage.step_back(c)
+                && let Some(author) = authors.get(ch.author_idx as usize)
+            {
+                out.push(CellHistoryHit {
+                    seq: c.seq,
+                    ts_ms: c.ts_ms,
+                    action: c.action.clone(),
+                    author: author.clone(),
+                    before: ch.before.clone(),
+                    after: ch.after.clone(),
+                });
+            }
+            !lineage.is_finished()
+        };
         for c in self.commits.iter().rev() {
-            for ch in &c.cells {
-                if ch.sheet_idx == si && ch.row == row && ch.col == col {
-                    if let Some(author) = self.author_of(ch.author_idx) {
-                        out.push(CellHistoryHit {
-                            seq: c.seq,
-                            ts_ms: c.ts_ms,
-                            action: c.action.clone(),
-                            author: author.clone(),
-                            before: ch.before.clone(),
-                            after: ch.after.clone(),
-                        });
-                    }
+            if !visit(c, &self.author_dict) {
+                return out;
+            }
+        }
+        let mut next_seq = self.commits.first().map_or(0, |c| c.seq);
+        for a in archives.iter().rev() {
+            if a.rollup.to_seq >= next_seq {
+                continue;
+            }
+            if a.rollup.to_seq + 1 != next_seq {
+                break;
+            }
+            for c in a.commits.iter().rev() {
+                if !visit(c, &a.author_dict) {
+                    return out;
                 }
             }
+            next_seq = a.rollup.from_seq;
         }
         out
     }
@@ -4734,13 +4758,7 @@ impl AuditLog {
     /// 导出可读 CSV 审计报告（含 UTF-8 BOM，Excel 双击打开不乱码）
     pub fn export_csv(&self) -> String {
         let mut out = String::from("\u{FEFF}序号,时间(UTC),提交者,Windows账户,设备,公钥指纹,动作,工作表,位置/摘要,原值,新值,联署状态,提交哈希\r\n");
-        let csv_esc = |s: &str| {
-            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            } else {
-                s.to_string()
-            }
-        };
+        let csv_esc = crate::audit_ops::csv_field;
         for r in &self.rollups {
             let who = self.author_of(r.compacted_by_idx);
             let line = [
@@ -5120,6 +5138,7 @@ impl AuditLog {
             blame,
             strict_tamper_alert,
             last_compacted: None,
+            unarchived: Vec::new(),
             compact_cache: CompactBytesCache::default(),
         };
         // 对旧版未开启 serde_json/float_roundtrip 时因重开再保存写入磁盘的 ±1~2 ULP 浮点漂移，

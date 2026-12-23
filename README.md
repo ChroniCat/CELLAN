@@ -112,7 +112,7 @@ Download the latest portable **`CELLAN.exe`** from [**GitHub Releases**](https:/
 
 ### 1. Local-First Zero-Config LAN Collaboration & Tamper-Evident Audit
 - **One-Click LAN Share & Shared-Folder Auto-Discovery**: Share any open local workbook over LAN with a copyable invite link (teammates paste it on the Home page to join), or automatically discover collaborative sessions for workbooks opened from SMB/NAS shared directories. Real-time sync covers peer selection cursors, cell edits, cell-level edit leases, threaded comments, and structural changes.
-- **Decentralized Tamper-Evident Audit Log**: Hash-chained edit audit logging records author, timestamp, and before/after values inside the workbook, with member filtering and full traceability in the unified audit panel.
+- **Decentralized Tamper-Evident Audit Log**: Optional hash-chained edit audit logging (off by default, enabled per workbook) records author, timestamp, and before/after values inside the workbook, with member filtering and full traceability in the unified audit panel.
 - **Signed Intranet Self-Update & P2P Seeding**: ECDSA P-256 signature verification and self-contained `CLNUPD01` trailer packaging enable silent LAN updates and peer-to-peer relay seeding between collaborating clients.
 - **Crash Recovery & Local Version History**: Automatic background recovery drafts for both untitled and saved workbooks, plus local version history under **File → Info** with copy export.
 

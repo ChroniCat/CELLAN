@@ -2053,11 +2053,13 @@ impl SheetApp {
         }
         let focus = (sheet, self.sel.0, self.sel.1);
         self.execute_local_tx(
-            TxIntent::from_delete_row_intervals(sheet, intervals),
+            TxIntent::from_delete_row_intervals(sheet, intervals.clone()),
             Some(label),
             focus,
         )
         .map_err(|e| e.message().to_string())?;
+        let undo_id = self.undo.top_undo_id();
+        self.audit_note_deleted_row_bands(None, sheet, &intervals, undo_id);
         Ok(true)
     }
 
@@ -4021,6 +4023,7 @@ impl SheetApp {
                     self.resync_room_cell_shift();
                     return false;
                 }
+                self.audit_note_deleted_row_bands((!local).then_some(site), dr.sheet(), dr.intervals(), None);
                 let cancelled_edit = self.on_live_delete_row_intervals_committed(
                     dr,
                     &names_before,

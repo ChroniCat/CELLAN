@@ -194,7 +194,7 @@ pub(crate) struct AuditSaveContext {
     pub committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
     pub committed_attest_seqs: std::collections::HashMap<u32, u64>,
     pub had_external_gap: bool,
-    /// 本次保存启动时的 `rev.len()` 游标，用于在统一面板中精准区分“已签名落盘”与“飞行期间新增待保存”
+    /// 本次保存启动时的编辑记录绝对序号（含已从内存裁掉的旧记录），用于在统一面板中精准区分“已签名落盘”与“飞行期间新增待保存”
     pub committed_rev_len: usize,
 }
 
@@ -598,6 +598,8 @@ pub(crate) struct DocumentTasks {
     pub multiselect_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 下一次保存时自动附加防篡改审计提交所需的基线与署名上下文（由 `start_save_checked` 消费）
     pub next_audit_ctx: Option<AuditSaveContext>,
+    /// 最近一次发起保存时的本机编辑记录绝对序号（无审计链时也据此区分已保存与待保存）
+    pub audit_rev_mark: usize,
     /// 后台保存线程回传的新审计基线与消费游标通道（不改动 `PendingSave` 签名，兼容既有单测）
     audit_baseline_rx: Option<Receiver<AuditSaveReceipt>>,
     /// 最近一次审计保存完成后的回执快照（供 `main.rs` 精准推进基线、清理已提交事件并广播 `AuditSync`）
@@ -2531,6 +2533,7 @@ impl DocumentTasks {
                         ) {
                             Ok(Some(_)) => {
                                 next_log.bind_workbook_sheets(&mut snapshot);
+                                crate::audit_store::archive_folded(&mut next_log);
                                 snapshot.audit.log = Some(next_log.into_shared());
                                 snapshot.audit.stripped_marker = None;
                                 snapshot.audit.parse_error = None;
@@ -2593,6 +2596,7 @@ impl DocumentTasks {
                             ) {
                                 Ok(_) => {
                                     next_log.bind_workbook_sheets(&mut snapshot);
+                                    crate::audit_store::archive_folded(&mut next_log);
                                     snapshot.audit.log = Some(next_log.into_shared());
                                     snapshot.audit.stripped_marker = None;
                                     snapshot.audit.parse_error = None;

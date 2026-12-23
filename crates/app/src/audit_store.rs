@@ -1241,6 +1241,90 @@ pub fn verify_after_clean_save(
     verification
 }
 
+// ---------------------------------------------------------------------------
+// 已折叠审计明细的本机归档
+// ---------------------------------------------------------------------------
+
+const ARCHIVE_DIR: &str = "audit-archive";
+const ARCHIVE_EXT: &str = "clnarc";
+const ARCHIVE_ENTROPY: &[u8] = b"CELLAN-AUDIT-ARCHIVE-V1";
+/// 面板一次最多载入的归档明细行数，超出的更早批次仍可导出查看。
+const MAX_LOADED_ARCHIVE_ROWS: usize = 60_000;
+
+/// 文档标识来自文件内容，不可直接拼进路径，这里取哈希作目录名。
+fn archive_dir(doc_id: &str) -> PathBuf {
+    let digest = Sha256::digest(doc_id.as_bytes());
+    audit_path(ARCHIVE_DIR).join(sheetcore::audit::hex_encode(&digest[..16]))
+}
+
+/// 把刚从文件折叠掉的明细写入本机归档（DPAPI 加密，仅当前 Windows 用户可读）。
+/// 写入失败的批次留在 `log.unarchived`，下次保存时重试，不阻断保存。
+pub fn archive_folded(log: &mut AuditLog) {
+    if log.unarchived.is_empty() {
+        return;
+    }
+    let dir = archive_dir(&log.doc_id);
+    log.unarchived.retain(|a| {
+        let name = format!(
+            "{:010}-{:010}-{}.{ARCHIVE_EXT}",
+            a.rollup.from_seq,
+            a.rollup.to_seq,
+            a.rollup.anchor_hash.get(..16).unwrap_or("0")
+        );
+        let written = sheetcore::audit_ops::pack_archive(a)
+            .and_then(|raw| sheetcore::audit::dpapi_protect(&raw, ARCHIVE_ENTROPY))
+            .and_then(|enc| write_atomic(&dir.join(name), &enc));
+        written.is_err()
+    });
+}
+
+#[derive(Clone, Default)]
+pub struct LoadedArchives {
+    /// 已通过 Merkle 与签名核验的归档，按序号升序且彼此连续、紧接文件内明细
+    pub archives: Vec<std::sync::Arc<sheetcore::audit::AuditColdArchive>>,
+    /// 因数量上限未载入的更早批次
+    pub skipped: usize,
+}
+
+/// 由新到旧读取与 `log` 折叠锚点匹配的本机归档。遇到缺失或核验不过的批次即停止：
+/// 中间断档时无法确定更早记录的坐标，不能当作连续历史展示。`limited` 为假时不设行数上限。
+pub fn load_archives(log: &AuditLog, limited: bool) -> LoadedArchives {
+    let mut by_range: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(archive_dir(&log.doc_id)) {
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().is_none_or(|e| e != ARCHIVE_EXT) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let mut parts = stem.split('-').map(str::parse::<u64>);
+            if let (Some(Ok(from)), Some(Ok(to))) = (parts.next(), parts.next()) {
+                by_range.entry((from, to)).or_default().push(path);
+            }
+        }
+    }
+    let mut out = LoadedArchives::default();
+    let mut rows = 0usize;
+    for (i, r) in log.rollups.iter().enumerate().rev() {
+        if limited && rows >= MAX_LOADED_ARCHIVE_ROWS {
+            out.skipped = i + 1;
+            break;
+        }
+        let found = by_range.get(&(r.from_seq, r.to_seq)).and_then(|paths| {
+            paths.iter().find_map(|p| {
+                let enc = std::fs::read(p).ok()?;
+                let raw = sheetcore::audit::dpapi_unprotect(&enc, ARCHIVE_ENTROPY).ok()?;
+                let a = sheetcore::audit_ops::unpack_archive(&raw).ok()?;
+                log.verify_cold_archive(&a).valid.then_some(a)
+            })
+        });
+        let Some(a) = found else { break };
+        rows += a.commits.iter().map(|c| c.cells.len() + c.bulk_ops.len()).sum::<usize>();
+        out.archives.push(std::sync::Arc::new(a));
+    }
+    out.archives.reverse();
+    out
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
