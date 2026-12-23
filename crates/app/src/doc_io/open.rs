@@ -1179,8 +1179,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     let (c, _) = host.io_mut();
                     if c.tasks.pending_host {
                         c.tasks.pending_host = false;
+                        c.doc.collab.awaiting_initial_discovery = false;
                         0u8
                     } else if let Some(addr) = c.tasks.pending_join.take() {
+                        c.doc.collab.awaiting_initial_discovery = false;
                         drop(c);
                         host.set_join_addr(addr);
                         1u8
@@ -1192,8 +1194,14 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     {
                         // UNC 网络共享路径推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
                         c.doc.collab.auto_tick = None;
+                        c.doc.collab.awaiting_initial_discovery =
+                            c.net.is_none() && c.doc.collab.auto_share && !c.wb.dirty;
                         2u8
                     } else {
+                        c.doc.collab.awaiting_initial_discovery = c.wb.path.is_some()
+                            && c.net.is_none()
+                            && c.doc.collab.auto_share
+                            && !c.wb.dirty;
                         3u8
                     }
                 };
@@ -1770,6 +1778,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     };
     let mut recent_updates: Vec<Vec<PathBuf>> = Vec::new();
     let mut duplicates = Vec::new();
+    let mut parked_auto_join: Vec<u64> = Vec::new();
     {
         let (c, a) = host.io_mut();
         for tab in &mut c.workspace.tabs {
@@ -1926,6 +1935,18 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             build_load_incomplete_notice(&doc.core.wb, d, doc.core.doc_uid)
                         }) {
                             doc.state.load.notice = Some(banner);
+                        }
+                        if doc.core.wb.path.is_some()
+                            && doc.core.net.is_none()
+                            && doc.state.collab.auto_share
+                            && !doc.core.wb.dirty
+                            && !doc.core.tasks.pending_host
+                            && doc.core.tasks.pending_join.is_none()
+                        {
+                            doc.state.collab.awaiting_initial_discovery = true;
+                            parked_auto_join.push(doc.core.doc_uid);
+                        } else {
+                            doc.state.collab.awaiting_initial_discovery = false;
                         }
                     }
                     OpenMsg::DepsReady(deps, links) => {
@@ -2144,6 +2165,9 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     }
     for uid in duplicates {
         finish_duplicate_open(host, uid);
+    }
+    for uid in parked_auto_join {
+        host.try_auto_join_parked(uid);
     }
     for paths in recent_updates {
         host.tree_set_recent(paths);

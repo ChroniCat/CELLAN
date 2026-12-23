@@ -557,6 +557,59 @@ impl SheetApp {
             hb.stop();
         }
         self.doc.collab.office_editor = None;
+        self.clear_notice_tag("collab_lock_publish_err");
+    }
+
+    fn set_collab_join_blocked_dirty_notice(&mut self, info: &session_lock::LockInfo) {
+        let who = if info.user.is_empty() {
+            info.machine.as_str()
+        } else {
+            info.user.as_str()
+        };
+        self.doc.collab.remote_editor = Some(who.to_string());
+        self.dialogs.collab_chart_app.join_addr = info.host.clone();
+        self.set_notice(NoticeBanner {
+            level: NoticeLevel::Warn,
+            title: format!("{who} 正在主持此共享文件，因本机已有未保存改动未能自动加入"),
+            detail: format!(
+                "检测到 {who}（{}）正在实时编辑此文件。为保护您的本地修改，软件未自动覆盖当前内容；直接覆盖原文件将被阻止，请先「另存为」保留副本，或重新打开原文件以加入实时协作。",
+                info.host
+            ),
+            actions: vec![
+                ("另存为".into(), NoticeAction::SaveAs),
+                ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+            ],
+            tag: Some("collab_join_blocked_dirty"),
+            target_doc_uid: Some(self.doc_uid),
+        });
+    }
+
+    fn set_collab_fw_blocked_notice(&mut self, who: &str, disp: &str) {
+        let title = if who.is_empty() {
+            "无法连接共享主持人，当前处于离线单机状态".into()
+        } else {
+            format!("无法连接共享主持人（{who}），当前处于离线单机状态")
+        };
+        let detail = if who.is_empty() {
+            format!(
+                "检测到其他用户（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。在此期间的本地编辑无法直接覆盖原文件，请等待对方放行后重试或「另存为」保留副本。"
+            )
+        } else {
+            format!(
+                "检测到 {who}（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。在此期间的本地编辑无法直接覆盖原文件，请等待对方放行后重试或「另存为」保留副本。"
+            )
+        };
+        self.set_notice(NoticeBanner {
+            level: NoticeLevel::Warn,
+            title,
+            detail,
+            actions: vec![
+                ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                ("另存为".into(), NoticeAction::SaveAs),
+            ],
+            tag: Some("collab_fw_blocked"),
+            target_doc_uid: Some(self.doc_uid),
+        });
     }
 
     // Immediate delivery belongs only to the committing document. Do not give
@@ -1592,7 +1645,7 @@ impl SheetApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_host_start_outcome(
+    pub(crate) fn apply_host_start_outcome(
         &mut self,
         req_doc_uid: u64,
         req_wb_epoch: u64,
@@ -1609,6 +1662,7 @@ impl SheetApp {
         {
             return;
         }
+        self.doc.collab.awaiting_initial_discovery = false;
         match &kind {
             HostStartKind::AutoHost => {
                 if self.net.is_some() || !self.doc.collab.auto_share {
@@ -1616,7 +1670,15 @@ impl SheetApp {
                 }
             }
             HostStartKind::AutoJoin => {
-                if self.net.is_some() || !self.doc.collab.auto_share || self.wb.dirty {
+                if self.net.is_some() || !self.doc.collab.auto_share {
+                    return;
+                }
+                if self.wb.dirty {
+                    if let HostStartPreflightOutcome::DeferToHost { info, .. }
+                    | HostStartPreflightOutcome::FirewalledHost { info, .. } = &outcome
+                    {
+                        self.set_collab_join_blocked_dirty_notice(info);
+                    }
                     return;
                 }
             }
@@ -1683,15 +1745,17 @@ impl SheetApp {
                 }
                 if write_hint_sent {
                     let spec = info.join_spec();
-                    let disp = spec.split(',').next().unwrap_or(&spec);
+                    let disp = spec.split(',').next().unwrap_or(&spec).to_string();
                     self.status = format!(
                         "检测到 {who}（{disp}）正在打开此文件，但无法连接（已在对方顶部提示一键放行防火墙）"
                     );
+                    self.set_collab_fw_blocked_notice(who, &disp);
                 } else {
                     self.status = format!(
                         "检测到 {who}（{}）正在打开此文件（对方防火墙可能未放行协作端口）",
                         info.host
                     );
+                    self.set_collab_fw_blocked_notice(who, &info.host);
                 }
                 if mark_auto_join_tried {
                     self.doc.collab.auto_join_tried = req_path;
@@ -1849,6 +1913,15 @@ impl SheetApp {
     }
 
     pub(crate) fn finish_guest_promotion(&mut self) {
+        if self.is_shared_client_source()
+            && let Some((_, pending)) = self.doc.collab.pending_ooxml.take()
+            && self
+                .wb
+                .rebase_shared_ooxml_disk_base(pending.saved, Some(pending.previous))
+        {
+            self.doc.collab.wb_base_hash = hex::encode(pending.saved);
+        }
+        self.doc.collab.pending_ooxml = None;
         self.stop_host_heartbeat();
         self.clear_doc_rejoin_outboxes();
         self.reset_room_tracking();
@@ -2116,6 +2189,10 @@ impl SheetApp {
                 }
                 if self.net.is_some() || self.doc.collab.room_lost {
                     self.finish_guest_promotion();
+                    n.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
+                    if !self.wb.dirty && !self.doc.collab.wb_base_hash.is_empty() {
+                        n.set_base_hash(self.doc.collab.wb_base_hash.clone());
+                    }
                 }
                 n.lock_secret = lock_secret.clone();
                 n.share_secret = share_secret_for_net;
@@ -2125,9 +2202,12 @@ impl SheetApp {
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
+                self.doc.collab.awaiting_initial_discovery = false;
                 self.doc.collab.media.clear();
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.collab_ui_cache = None;
+                self.clear_notice_tag("collab_fw_blocked");
+                self.clear_notice_tag("collab_join_blocked_dirty");
                 if let Some(p) = self.wb.path.as_deref() {
                     session_lock::invalidate_read_cache(p);
                 }
@@ -2435,11 +2515,19 @@ impl SheetApp {
 
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
+        self.doc.collab.awaiting_initial_discovery = false;
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
         // 上次接管失败的访客留有核对基线，可以再试；替换前仍会逐项核对接任者的完整快照。
-        if (self.net.is_none() && self.wb.dirty
-            && !(self.can_retry_guest_rejoin(info) && self.guest_rejoin_due(info)))
-            || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some()
+        if self.net.is_none()
+            && self.wb.dirty
+            && !(self.can_retry_guest_rejoin(info) && self.guest_rejoin_due(info))
+        {
+            self.set_collab_join_blocked_dirty_notice(info);
+            return;
+        }
+        if self.editing.is_some()
+            || self.doc.collab.pending_edit.is_some()
+            || self.editor.dv_alert.is_some()
         {
             return;
         }
@@ -2512,6 +2600,8 @@ impl SheetApp {
                     n.set_wake_ctx(&ctx);
                 }
                 self.net = Some(n);
+                self.clear_notice_tag("collab_fw_blocked");
+                self.clear_notice_tag("collab_join_blocked_dirty");
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协作…", who);
                 eprintln!("[net] {}", self.status);
@@ -2533,12 +2623,16 @@ impl SheetApp {
     }
 
     pub(crate) fn try_auto_join(&mut self) {
-        let Some(path) = self.wb.path.clone() else { return };
+        let Some(path) = self.wb.path.clone() else {
+            self.doc.collab.awaiting_initial_discovery = false;
+            return;
+        };
         if self.net.is_some()
             || !self.doc.collab.auto_share
             || self.wb.dirty
             || self.doc.collab.auto_join_tried.as_ref() == Some(&path)
         {
+            self.doc.collab.awaiting_initial_discovery = false;
             return;
         }
         self.launch_or_run_host_start(HostStartKind::AutoJoin, None, true, None);
@@ -2662,6 +2756,23 @@ impl SheetApp {
                 if let Some(editor) = status.office_editor_update {
                     self.doc.collab.office_editor = editor;
                 }
+                if let Some(err_opt) = status.lock_publish_error_update {
+                    match err_opt {
+                        Some(err) => {
+                            self.set_notice(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "共享盘协作状态卡更新失败".into(),
+                                detail: format!(
+                                    "无法更新共享目录中的协作会话卡（{err}），其他同事打开此文件时可能无法发现当前主持会话；请检查共享盘连接与目录写入权限。"
+                                ),
+                                actions: Vec::new(),
+                                tag: Some("collab_lock_publish_err"),
+                                target_doc_uid: Some(self.doc_uid),
+                            });
+                        }
+                        None => self.clear_notice_tag("collab_lock_publish_err"),
+                    }
+                }
                 if let Some(winner) = status.conflict_winner {
                     self.demote_conflicting_host(&winner);
                 }
@@ -2720,6 +2831,33 @@ impl SheetApp {
                     let status = hb.take_status();
                     if let Some(editor) = status.office_editor_update {
                         doc.state.collab.office_editor = editor;
+                    }
+                    if let Some(err_opt) = status.lock_publish_error_update {
+                        match err_opt {
+                            Some(err) => {
+                                doc.state.load.notice = Some(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "共享盘协作状态卡更新失败".into(),
+                                    detail: format!(
+                                        "无法更新共享目录中的协作会话卡（{err}），其他同事打开此文件时可能无法发现当前主持会话；请检查共享盘连接与目录写入权限。"
+                                    ),
+                                    actions: Vec::new(),
+                                    tag: Some("collab_lock_publish_err"),
+                                    target_doc_uid: Some(doc.core.doc_uid),
+                                });
+                            }
+                            None => {
+                                if doc
+                                    .state
+                                    .load
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|n| n.tag == Some("collab_lock_publish_err"))
+                                {
+                                    doc.state.load.notice = None;
+                                }
+                            }
+                        }
                     }
                     status.conflict_winner
                 } else {
@@ -3005,18 +3143,22 @@ impl SheetApp {
                     }
                 }
                 SessionMonitorEvent::JoinDiscovered(info) => {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     if self.net.is_none() && self.doc.collab.auto_share {
                         self.join_lock(&info);
                     }
                 }
                 SessionMonitorEvent::ProbeFailed { disp } => {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     if self.net.is_none() {
                         self.status = format!(
                             "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
                         );
+                        self.set_collab_fw_blocked_notice("", &disp);
                     }
                 }
                 SessionMonitorEvent::AutoHost { prev_expired } => {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     if self.net.is_none() && self.doc.collab.auto_share {
                         self.start_host_with_options_and_ctx(
                             prev_expired.as_deref(),
@@ -3025,6 +3167,9 @@ impl SheetApp {
                             Some(ctx.clone()),
                         );
                     }
+                }
+                SessionMonitorEvent::InitialDiscoveryDone => {
+                    self.doc.collab.awaiting_initial_discovery = false;
                 }
             }
         }
@@ -3062,6 +3207,32 @@ impl SheetApp {
                             app.join_lock(&info);
                         }
                     }
+                }
+                SessionMonitorEvent::JoinDiscovered(info) => {
+                    app.doc.collab.awaiting_initial_discovery = false;
+                    if app.net.is_none() && app.doc.collab.auto_share {
+                        app.join_lock(&info);
+                    }
+                }
+                SessionMonitorEvent::ProbeFailed { disp } => {
+                    app.doc.collab.awaiting_initial_discovery = false;
+                    if app.net.is_none() {
+                        app.set_collab_fw_blocked_notice("", &disp);
+                    }
+                }
+                SessionMonitorEvent::AutoHost { prev_expired } => {
+                    app.doc.collab.awaiting_initial_discovery = false;
+                    if app.net.is_none() && app.doc.collab.auto_share {
+                        app.start_host_with_options_and_ctx(
+                            prev_expired.as_deref(),
+                            true,
+                            HostStartKind::AutoHost,
+                            Some(ctx.clone()),
+                        );
+                    }
+                }
+                SessionMonitorEvent::InitialDiscoveryDone => {
+                    app.doc.collab.awaiting_initial_discovery = false;
                 }
                 _ => {}
             });

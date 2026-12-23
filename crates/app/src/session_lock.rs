@@ -709,11 +709,12 @@ pub(crate) fn publish_session_card(
         return Err(busy());
     }
     ensure_sidecar_dir(file)?;
-    // 另一个工作簿可能在本次建目录和创建守卫之间退出并删掉了空目录。
-    let _guard = match discovery_guard(file) {
+    // 另一个工作簿可能在本次建目录和创建守卫之间退出并删掉了空目录；
+    // 使用有界重试守卫避免对端瞬时持锁导致本次心跳漏写 `.lock`。
+    let _guard = match discovery_guard_retry(file) {
         Err(_) if !has_sidecar_dir(file)? => {
             ensure_sidecar_dir(file)?;
-            discovery_guard(file)?
+            discovery_guard_retry(file)?
         }
         result => result?,
     };
@@ -1790,15 +1791,26 @@ fn dead_claim_path(file: &Path, dead_session: &str) -> Option<PathBuf> {
 
 struct ReclaimGuard {
     #[cfg(windows)]
-    _file: std::fs::File,
+    _file: Option<std::fs::File>,
+    #[cfg(windows)]
+    unlink_on_drop: Option<PathBuf>,
     #[cfg(not(windows))]
     path: PathBuf,
 }
 
-#[cfg(not(windows))]
 impl Drop for ReclaimGuard {
     fn drop(&mut self) {
-        let _ = remove_file_retry(&self.path);
+        #[cfg(windows)]
+        {
+            self._file = None;
+            if let Some(path) = self.unlink_on_drop.take() {
+                let _ = remove_file_retry(&path);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = remove_file_retry(&self.path);
+        }
     }
 }
 
@@ -1816,7 +1828,7 @@ fn discovery_guard(file: &Path) -> std::io::Result<ReclaimGuard> {
     claim_marker(path).ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
 }
 
-/// 退出撤卡专用有界重试守卫（上限 ~48ms），避免对端瞬时持锁导致退出漏删 `.lock`。
+/// 退出撤卡与心跳续卡共用有界重试守卫（上限 ~48ms），避免对端瞬时持锁导致漏删或漏写 `.lock`。
 fn discovery_guard_retry(file: &Path) -> std::io::Result<ReclaimGuard> {
     const DELAYS_MS: [u64; 3] = [8, 16, 24];
     for attempt in 0..=DELAYS_MS.len() {
@@ -1838,9 +1850,38 @@ fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
             use std::os::windows::fs::OpenOptionsExt;
             // Hold the server's exclusive handle throughout the handoff.
             // DELETE_ON_CLOSE removes our own claim even after a process exit.
-            std::fs::OpenOptions::new().write(true).create_new(true)
-                .attributes(0x02).share_mode(0).custom_flags(0x0400_0000)
-                .open(&claim).ok().map(|file| ReclaimGuard { _file: file })
+            // Some NAS/Samba shares reject FILE_FLAG_DELETE_ON_CLOSE or hidden
+            // exclusive opens with PermissionDenied/InvalidInput/Unsupported;
+            // fall back to atomic `create_new` + explicit unlink on drop while
+            // strictly preserving `AlreadyExists` mutual exclusion.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(0x02)
+                .share_mode(0)
+                .custom_flags(0x0400_0000)
+                .open(&claim)
+            {
+                Ok(file) => Some(ReclaimGuard {
+                    _file: Some(file),
+                    unlink_on_drop: None,
+                }),
+                Err(e)
+                    if e.kind() != std::io::ErrorKind::AlreadyExists
+                        && !matches!(e.raw_os_error(), Some(32 | 33 | 80 | 183)) =>
+                {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&claim)
+                        .ok()
+                        .map(|file| ReclaimGuard {
+                            _file: Some(file),
+                            unlink_on_drop: Some(claim.clone()),
+                        })
+                }
+                Err(_) => None,
+            }
         }
         #[cfg(not(windows))]
         {

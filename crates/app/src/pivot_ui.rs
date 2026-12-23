@@ -3289,6 +3289,15 @@ impl SheetApp {
             if !self.doc.calc.manual_calc && !self.wb.calc_manual && self.tasks.recalc_pending() {
                 return;
             }
+            // Wait for initial shared-file collaboration discovery/join to settle before
+            // running `refresh_on_load` pivots; otherwise mutating the workbook during the
+            // async SMB probe marks `wb.dirty = true` and blocks automatic joining.
+            if self.net.is_none()
+                && (self.doc.collab.pending_host_start.is_some()
+                    || self.doc.collab.awaiting_initial_discovery)
+            {
+                return;
+            }
             let ids = std::mem::take(&mut self.tasks.refresh_pivots_on_open);
             if !self.doc.collab.joined_doc && !self.doc.collab.in_snapshot {
                 for id in ids {

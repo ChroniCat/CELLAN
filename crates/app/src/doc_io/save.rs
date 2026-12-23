@@ -737,7 +737,37 @@ pub(crate) fn save_committed<H: DocIoHost>(
     if ask_guest_copy_password(host, force_dialog, &mut chosen) {
         return;
     }
+    if !force_dialog && chosen.is_none() {
+        for _ in 0..2 {
+            let pending = host
+                .io_ref()
+                .0
+                .net
+                .as_ref()
+                .is_some_and(|n| n.hosting && n.has_pending_host_writes());
+            if !pending {
+                break;
+            }
+            host.poll_pending_host_writes();
+        }
+    }
     let save_host_info = save_host(host);
+    if !force_dialog
+        && chosen.is_none()
+        && certificate.is_none()
+        && save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none())
+    {
+        let (c, _) = host.io_mut();
+        if c.wb.path.is_some() {
+            c.tasks.manual_save_queued = true;
+            *c.status = crate::i18n::pick(
+                "正在同步协作成员编辑，完成后将自动保存…",
+                "Syncing collaborator edits; saving right after…",
+            )
+            .into();
+            return;
+        }
+    }
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
@@ -1521,6 +1551,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut clear_save_converge_err = false;
     let mut clear_biff8_struct_ceiling = false;
     let mut clear_xls_bounds_limit = false;
+    let mut clear_collab_join_notices = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
@@ -1585,6 +1616,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // A room hosts a particular file. Future saves of this
                         // copy must never acknowledge a write to the old path.
                         leave_source = previous_host_path;
+                        clear_collab_join_notices = true;
                         *a.recent_cache = None;
                         let uid = *c.doc_uid;
                         a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
@@ -2029,6 +2061,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     if clear_xls_bounds_limit {
         host.clear_notice_tag("xls_bounds_limit");
     }
+    if clear_collab_join_notices {
+        host.clear_notice_tag("collab_fw_blocked");
+        host.clear_notice_tag("collab_join_blocked_dirty");
+    }
     for notice in notices_to_set {
         host.set_notice(notice);
     }
@@ -2400,6 +2436,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
     let mut ready = Vec::new();
     let mut large_running = false;
     let mut other_saving = false;
+    let mut host_writes_pending = false;
     for index in 0..tab_count {
         let active = {
             let (c, a) = host.io_mut();
@@ -2415,14 +2452,31 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     let enabled = a.autosave || c.tasks.manual_save_queued;
                     let allowed = match &*c.net {
                         Some(n) if n.hosting => {
-                            c.tasks.manual_save_queued
-                                || c.tasks.shared_autosave.unwrap_or(a.autosave)
+                            if n.has_pending_host_writes() {
+                                host_writes_pending = true;
+                                false
+                            } else {
+                                c.tasks.manual_save_queued
+                                    || c.tasks.shared_autosave.unwrap_or(a.autosave)
+                            }
                         }
                         Some(_) => enabled && c.wb.dirty && guest_copy_ok,
-                        None => c.tasks.autosave_after_detach.unwrap_or(
-                            c.tasks.manual_save_queued
-                                || c.tasks.shared_autosave.unwrap_or(a.autosave),
-                        ),
+                        None => {
+                            if crate::collab_session::doc_shared_source_requires_host(
+                                *c.doc_uid,
+                                c.wb.path.as_ref(),
+                                c.net.as_ref(),
+                                c.tasks,
+                                &c.doc.collab,
+                            ) {
+                                false
+                            } else {
+                                c.tasks.autosave_after_detach.unwrap_or(
+                                    c.tasks.manual_save_queued
+                                        || c.tasks.shared_autosave.unwrap_or(a.autosave),
+                                )
+                            }
+                        }
                     };
                     (*c.doc_uid, allowed)
                 }
@@ -2430,8 +2484,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     if doc.state.calc.parked_pivot.is_some() { continue; }
                     let allowed = match &doc.core.net {
                         Some(n) if n.hosting => {
-                            doc.core.tasks.manual_save_queued
-                                || doc.core.tasks.shared_autosave.unwrap_or(a.autosave)
+                            if n.has_pending_host_writes() {
+                                host_writes_pending = true;
+                                false
+                            } else {
+                                doc.core.tasks.manual_save_queued
+                                    || doc.core.tasks.shared_autosave.unwrap_or(a.autosave)
+                            }
                         }
                         // A parked guest may finish its own requested save of a local copy.
                         // A shared original still belongs to the host, including on reconnect.
@@ -2446,10 +2505,22 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 &doc.core.tasks,
                                 &doc.state.collab,
                             ),
-                        None => doc.core.tasks.autosave_after_detach.unwrap_or(
-                            doc.core.tasks.manual_save_queued
-                                || doc.core.tasks.shared_autosave.unwrap_or(a.autosave),
-                        ),
+                        None => {
+                            if crate::collab_session::doc_shared_source_requires_host(
+                                doc.core.doc_uid,
+                                doc.core.wb.path.as_ref(),
+                                doc.core.net.as_ref(),
+                                &doc.core.tasks,
+                                &doc.state.collab,
+                            ) {
+                                false
+                            } else {
+                                doc.core.tasks.autosave_after_detach.unwrap_or(
+                                    doc.core.tasks.manual_save_queued
+                                        || doc.core.tasks.shared_autosave.unwrap_or(a.autosave),
+                                )
+                            }
+                        }
                     };
                     (doc.core.doc_uid, allowed)
                 }
@@ -2548,9 +2619,19 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         c.workspace.autosave_pace.waiting_since = None;
     }
 
+    if host_writes_pending && let Some(ctx) = ctx {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
     for (index, active) in ready {
         let other_paths = other_document_paths(host, index);
         let save_host_info = save_host_for_tab(host, index);
+        if save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none()) {
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            continue;
+        }
         let active_deps_for_save = if active {
             host.fresh_deps_for_worker()
         } else {
@@ -3284,6 +3365,11 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         paths.extend(original);
     }
     let save_host_info = save_host_for_tab(host, idx);
+    if !choose_path
+        && save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none())
+    {
+        return;
+    }
     let active_deps_for_save = if matches!(host.io_mut().0.workspace.tabs[idx], TabSlot::Active) {
         host.fresh_deps_for_worker()
     } else {

@@ -5524,6 +5524,12 @@ pub(crate) struct DelegatedPackage {
     pub digest: [u8; 32],
     pub sheets: std::collections::HashMap<u64, (String, crate::store::CellVersion)>,
     pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    /// True when the expected disk digest advanced without an exact covering cell/sheet
+    /// receipt for the live workbook (for example, late-join snapshot `ooxml_source` or
+    /// failover promotion carrying un-covered `pending_ooxml`). The next save verifies
+    /// `digest` on disk, preserves unmodeled OOXML parts from `digest`, and rewrites all
+    /// live sheets/metadata so no newer edits can ever be skipped.
+    pub full_rewrite: bool,
 }
 
 fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -6111,6 +6117,20 @@ impl Workbook {
         }
     }
 
+    /// Non-blocking expected digest for the current path (safe on the UI thread).
+    pub fn try_package_digest_for_current_path(&self) -> Option<[u8; 32]> {
+        let source = self.package_revision.snapshot(None)?;
+        if self.path.as_ref() == Some(&source.path) {
+            source
+                .delegated
+                .as_ref()
+                .map(|d| d.digest)
+                .or_else(|| source.try_digest())
+        } else {
+            None
+        }
+    }
+
     /// Called only for a fully acknowledged save of the same shared original.
     /// The writer will verify and retain the new bytes before using this base.
     pub fn accept_shared_ooxml_revision(&mut self, revision: crate::sync::OoxmlSaveRevision) -> bool {
@@ -6119,7 +6139,7 @@ impl Workbook {
         if self.path.as_ref() != Some(&source.path)
             || !source.ooxml_template
             || self.document_signature_source.is_some()
-            || self.decrypted.is_some() || self.encryption.is_some() || self.office_source.is_some()
+            || self.decrypted.is_some() || self.office_source.is_some()
             || self.load_incomplete || source.expected_digest() != Some(revision.previous)
         {
             return false;
@@ -6132,8 +6152,95 @@ impl Workbook {
                 (s.identity, (s.name.clone(), s.cell_version().clone()))
             }).collect(),
             pivot_shifts: self.pivot_shifts.clone(),
+            full_rewrite: false,
         }));
         true
+    }
+
+    /// Rebase a shared-file OOXML workbook's expected disk digest when the room's
+    /// authoritative on-disk version advanced beyond the bytes originally loaded
+    /// (for example, a late-joining guest receiving `CellShiftOverlay::ooxml_source`,
+    /// or a guest promoting to host while holding a contiguous `pending_ooxml`).
+    ///
+    /// - When `expected_previous` is `Some(prev)`, requires the current expected
+    ///   digest to match `prev` (rejecting non-contiguous/stale chains).
+    /// - Returns `false` if `digest` already equals the current expected digest or
+    ///   if the workbook is not a complete, unsigned OOXML package on `self.path`.
+    /// - Sets `full_rewrite = true` so the next in-place save verifies `digest`
+    ///   against disk, preserves unmodeled OOXML parts from `digest`, and rewrites
+    ///   every live sheet/metadata without dropping concurrent edits.
+    pub fn rebase_shared_ooxml_disk_base(
+        &mut self,
+        digest: [u8; 32],
+        expected_previous: Option<[u8; 32]>,
+    ) -> bool {
+        let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = guard.as_mut() else { return false };
+        if self.path.as_ref() != Some(&source.path)
+            || !source.ooxml_template
+            || self.document_signature_source.is_some()
+            || self.decrypted.is_some()
+            || self.office_source.is_some()
+            || self.load_incomplete
+        {
+            return false;
+        }
+        let current = source.expected_digest();
+        if current == Some(digest) {
+            return false;
+        }
+        if let Some(prev) = expected_previous
+            && current != Some(prev)
+        {
+            return false;
+        }
+        source.delegated = Some(std::sync::Arc::new(DelegatedPackage {
+            digest,
+            sheets: std::collections::HashMap::new(),
+            pivot_shifts: Vec::new(),
+            full_rewrite: true,
+        }));
+        true
+    }
+
+    /// Clear workbook and per-sheet dirty flags after installing a clean host snapshot
+    /// whose on-disk digest matches `self`'s bound package revision.
+    pub fn clear_clean_snapshot_dirty_flags(&mut self) {
+        self.dirty = false;
+        self.names_dirty = false;
+        self.protection_dirty = false;
+        self.cell_images_dirty = false;
+        for dst in &mut self.sheets {
+            dst.edited = false;
+            dst.styles_dirty = false;
+            dst.row_styles_dirty = false;
+            dst.col_styles_dirty = false;
+            dst.merges_dirty = false;
+            dst.cf_dirty = false;
+            dst.dv_dirty = false;
+            dst.notes_dirty = false;
+            dst.threads_dirty = false;
+            dst.freeze_dirty = false;
+            dst.layout_dirty = false;
+            dst.scenarios_dirty = false;
+            dst.ignored_errors_dirty = false;
+            dst.outline_pr_dirty = false;
+            dst.filter_dirty = false;
+            dst.page_dirty = false;
+            dst.charts_dirty = false;
+            dst.tab_color_dirty = false;
+            dst.tables_dirty = false;
+            dst.protect_dirty = false;
+            dst.protected_ranges_dirty = false;
+            dst.rich_dirty = false;
+            dst.hyperlinks_dirty = false;
+            dst.sparklines_dirty = false;
+            dst.textboxes_dirty = false;
+            dst.foreign_anchors_dirty = false;
+            dst.pictures_dirty = false;
+            dst.hidden_dirty = false;
+            dst.view_dirty = false;
+        }
     }
 
     pub fn new_blank() -> Self {
