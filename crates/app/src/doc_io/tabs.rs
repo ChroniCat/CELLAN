@@ -611,11 +611,59 @@ pub(crate) fn save_restart_session(host: &impl DocIoHost) -> bool {
     false
 }
 
+/// 保存指定标签页的上次打开位置（加载中或未落盘的空白文档自动跳过）。
+pub(crate) fn save_tab_position(host: &mut impl DocIoHost, idx: usize) {
+    let pos = {
+        let (c, _) = host.io_mut();
+        if !c.workspace.has_open_workbook {
+            return;
+        }
+        match c.workspace.tabs.get(idx) {
+            Some(TabSlot::Active) => crate::open_positions::capture_from_doc(
+                c.wb,
+                *c.sheet_idx,
+                *c.sel,
+                c.doc.view.scroll,
+                &c.doc.view.sheet_views,
+                c.tasks.open_rx.is_some() || c.tasks.open_path.is_some(),
+            ),
+            Some(TabSlot::Parked(doc)) => crate::open_positions::capture_from_doc(
+                &doc.core.wb,
+                doc.core.sheet_idx,
+                doc.core.sel,
+                doc.state.view.scroll,
+                &doc.state.view.sheet_views,
+                doc.core.tasks.open_rx.is_some() || doc.core.tasks.open_path.is_some(),
+            ),
+            None => None,
+        }
+    };
+    if let Some(pos) = pos {
+        crate::open_positions::save_position(pos);
+    }
+}
+
+/// 批量保存所有已打开标签页的上次打开位置（用于退出窗口、更新重启等生命周期边界）。
+pub(crate) fn save_all_open_tab_positions(host: &mut impl DocIoHost) {
+    let (c, _) = host.io_mut();
+    crate::open_positions::save_workspace_tabs(
+        c.workspace.has_open_workbook,
+        &c.workspace.tabs,
+        c.wb,
+        *c.sheet_idx,
+        *c.sel,
+        c.doc.view.scroll,
+        &c.doc.view.sheet_views,
+        c.tasks.open_rx.is_some() || c.tasks.open_path.is_some(),
+    );
+}
+
 pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     if !can_manual_restart_after_update(host) {
         *host.io_mut().0.status = "请先保存未保存的工作簿后再重启更新".into();
         return;
     }
+    save_all_open_tab_positions(host);
     // 若成功写出会话清单，重启进程时不额外再传单文件命令行参数，避免只打开当前文件并遗留未消费的会话文件。
     let saved_session = save_restart_session(host);
     let reopen_path = if saved_session {
@@ -975,6 +1023,21 @@ pub(crate) fn open_detached_workbook_in_new_tab(
     }
     install_blank_doc_state(host, loaded);
     host.reset_editor_state();
+    let reveal_sel = {
+        let (c, a) = host.io_mut();
+        let resolved =
+            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
+        *c.sheet_idx = resolved.sheet_idx;
+        *c.sel = resolved.sel;
+        *c.sel_end = resolved.sel;
+        c.doc.view.scroll = resolved.scroll;
+        c.doc.view.zoom = resolved.zoom;
+        c.doc.view.show_gridlines = resolved.show_gridlines;
+        c.doc.view.show_headings = resolved.show_headings;
+        c.doc.view.sheet_views = resolved.sheet_views;
+        resolved.reveal_sel
+    };
+    host.set_reveal_probe_selection(reveal_sel);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let (uid, need_recalc) = {
@@ -1017,6 +1080,21 @@ pub(crate) fn replace_active_workbook_with_restored(
     host.cancel_bg_recalc_on_switch();
     install_blank_doc_state(host, loaded);
     host.reset_editor_state();
+    let reveal_sel = {
+        let (c, a) = host.io_mut();
+        let resolved =
+            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
+        *c.sheet_idx = resolved.sheet_idx;
+        *c.sel = resolved.sel;
+        *c.sel_end = resolved.sel;
+        c.doc.view.scroll = resolved.scroll;
+        c.doc.view.zoom = resolved.zoom;
+        c.doc.view.show_gridlines = resolved.show_gridlines;
+        c.doc.view.show_headings = resolved.show_headings;
+        c.doc.view.sheet_views = resolved.sheet_views;
+        resolved.reveal_sel
+    };
+    host.set_reveal_probe_selection(reveal_sel);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let uid = {
@@ -1852,6 +1930,7 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
             }
         }
         recent::rename(&old_path, &new_path);
+        crate::open_positions::rename_path(&old_path, &new_path);
         *a.recent_cache = None;
         a.recovery_saved_gen.remove(&uid);
         *a.xlink_last_check = None;
@@ -2225,6 +2304,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
         *host.io_mut().0.status = unsaved.into();
         return false;
     }
+    save_tab_position(host, host.io_ref().0.workspace.active_tab);
     open::open_path(host, path);
     true
 }
@@ -2540,6 +2620,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     let Some(closing_uid) = tab_uid(host, idx) else {
         return;
     };
+    save_tab_position(host, idx);
     {
         let (c, _) = host.io_mut();
         if c.workspace

@@ -711,11 +711,17 @@ fn build_fresh_package_xmls(
     } else {
         String::new()
     };
+    let active_tab = wb.effective_active_sheet();
+    let active_tab_attr = if active_tab > 0 {
+        format!(" activeTab=\"{active_tab}\"")
+    } else {
+        String::new()
+    };
     let mut wb_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
 {sharing_xml}<workbookPr{date_attr}/>{wb_prot_xml}\
-<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"24000\" windowHeight=\"12000\"/></bookViews>\
+<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"24000\" windowHeight=\"12000\"{active_tab_attr}/></bookViews>\
 <sheets>"
     );
     let any_visible_sheet = wb.sheets.iter().any(|s| !s.is_hidden());
@@ -936,10 +942,11 @@ pub(super) fn write_fresh_skeleton(path: &Path, wb: &Workbook) -> Result<()> {
     out.write_all(wb_rels.as_bytes())?;
     out.start_file(STYLES_PART, opts)?;
     out.write_all(minimal_styles_xml().as_bytes())?;
+    let active_tab = wb.effective_active_sheet();
     for (idx, sheet) in sheets.iter().enumerate() {
         let part = format!("xl/worksheets/sheet{}.xml", idx + 1);
         out.start_file(part, opts)?;
-        out.write_all(minimal_sheet_shell_xml(sheet, idx == 0).as_bytes())?;
+        out.write_all(minimal_sheet_shell_xml(sheet, idx == active_tab).as_bytes())?;
     }
     out.finish()?.flush()?;
     Ok(())
@@ -6527,9 +6534,10 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     // while multiple smaller sheets run in parallel across sheets!
     let formula_names = crate::collect_formula_names(wb);
     let formula_names_ref = &formula_names;
+    let active_tab = wb.effective_active_sheet();
     let mut shells: Vec<String> = Vec::with_capacity(ordered_sheets.len());
     for (idx, &(_, sheet)) in ordered_sheets.iter().enumerate() {
-        shells.push(direct_sheet_shell_xml(sheet, idx == 0, formula_names_ref)?);
+        shells.push(direct_sheet_shell_xml(sheet, idx == active_tab, formula_names_ref)?);
     }
 
     let mut parallel_precomp: HashMap<String, PrecompressedEntry> = HashMap::new();

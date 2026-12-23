@@ -2583,6 +2583,8 @@ fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_gua
     open_path_until_ready(&mut app_guard, xls_path.clone());
     assert!(app_guard.wb.biff8_source.is_some());
     assert!(app_guard.wb.has_vba);
+    // real_excel.xls records WINDOW1.itabCur = 1 ("第二"); switch explicitly to sheet 0 for this test.
+    assert!(crate::structural_ops::switch_sheet_view(&mut *app_guard, 0));
     app_guard.wb.load_incomplete = true;
     assert!(
         doc_io::xls_bounds_guard::enforces_xls_grid_bounds(&app_guard.wb),
@@ -2639,6 +2641,7 @@ fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_gua
     open_path_until_ready(&mut app, xls_path.clone());
     assert!(app.wb.biff8_source.is_some());
     assert!(app.wb.has_vba);
+    assert!(crate::structural_ops::switch_sheet_view(&mut *app, 0));
 
     for (r, (dept, label)) in [
         ("Dept", "Link"),

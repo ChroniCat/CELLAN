@@ -27,6 +27,7 @@ use app_state::{
 };
 use doc_session::{DocSession, DocState, TabSlot};
 mod open_formulas;
+mod open_positions;
 mod column_clip;
 mod clipboard;
 mod rich_edit;
@@ -16656,6 +16657,16 @@ fn local_ip_hint() -> String {
 
 impl Drop for SheetApp {
     fn drop(&mut self) {
+        open_positions::save_workspace_tabs(
+            self.workspace.has_open_workbook,
+            &self.workspace.tabs,
+            &self.wb,
+            self.sheet_idx,
+            self.sel,
+            self.doc.view.scroll,
+            &self.doc.view.sheet_views,
+            self.tasks.open_rx.is_some() || self.tasks.open_path.is_some(),
+        );
         if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }

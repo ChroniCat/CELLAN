@@ -1871,6 +1871,10 @@ pub struct Sheet {
     pub show_headings: bool,
     /// 视图设置（缩放/网格线/标题）被改过
     pub view_dirty: bool,
+    /// 文件记录的初始活动单元格 `(row, col)`（0-based，来自 `<selection activeCell="..."/>` / BIFF8 `SELECTION` / BIFF12 `BrtSel`）。
+    pub open_active_cell: Option<(u32, u32)>,
+    /// 文件记录的初始左上角可见滚动位置 `(row, col)`（0-based，来自 `<sheetView topLeftCell="..."/>` / `<pane topLeftCell="..."/>` / BIFF8 `WINDOW2`/`PANE` / BIFF12 `BrtWsView`/`BrtPane`）。
+    pub open_top_left: Option<(u32, u32)>,
 }
 
 /// 工作表可见性状态（对齐 OOXML `<sheet state="..."/>`）
@@ -2065,6 +2069,8 @@ impl Sheet {
             show_gridlines: true,
             show_headings: true,
             view_dirty: false,
+            open_active_cell: None,
+            open_top_left: None,
         }
     }
 
@@ -6036,6 +6042,12 @@ pub struct Workbook {
     pub chart_edits: Vec<String>,
     /// 内嵌防篡改审计日志状态（`Arc` 克隆零开销）
     pub audit: crate::audit::WorkbookAudit,
+    /// 工作簿打开时的默认活动工作表索引（0-based，来自 OOXML `workbookView/@activeTab`、
+    /// BIFF8 `WINDOW1.itabCur` 或 BIFF12 `BrtBookView.iTabCur`）。
+    pub active_sheet: Option<usize>,
+    /// 活动工作表相对原文件已变更，下次保存 OOXML 时同步写回 `workbookView/@activeTab` 与 `tabSelected`。
+    /// 该标记本身不触发未保存提示（`dirty`）。
+    pub active_sheet_dirty: bool,
     /// Monotonic workbook coordinate/sheet-layout epoch incremented whenever any
     /// coordinate transform, sheet-tab change, patch/overlay install, or
     /// coordinate-changing undo/redo executes.
@@ -6053,6 +6065,25 @@ impl Workbook {
         self.has_open_password() || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
     }
 
+    /// 返回有效的打开活动工作表索引：优先 `active_sheet`（需未越界且可见），否则首张可见表，兜底 `0`。
+    pub fn effective_active_sheet(&self) -> usize {
+        if let Some(idx) = self.active_sheet
+            && self.sheets.get(idx).is_some_and(|s| !s.hidden)
+        {
+            return idx;
+        }
+        self.sheets.iter().position(|s| !s.hidden).unwrap_or(0)
+    }
+
+    /// 保存前同步活动工作表索引（仅当目标表可见且与当前活动表不同时标记 `active_sheet_dirty`）。
+    pub fn sync_active_sheet_for_save(&mut self, sheet_idx: usize) {
+        if self.sheets.get(sheet_idx).is_some_and(|s| !s.hidden)
+            && self.effective_active_sheet() != sheet_idx
+        {
+            self.active_sheet = Some(sheet_idx);
+            self.active_sheet_dirty = true;
+        }
+    }
     /// Only after a shared save acknowledgement covers this exact workbook.
     /// A digest alone does not confirm the current tab order.
     pub fn confirm_biff8_saved_tabs(&mut self, digest: [u8; 32]) {
@@ -6209,6 +6240,7 @@ impl Workbook {
         self.dirty = false;
         self.names_dirty = false;
         self.protection_dirty = false;
+        self.active_sheet_dirty = false;
         self.cell_images_dirty = false;
         for dst in &mut self.sheets {
             dst.edited = false;
@@ -6298,6 +6330,8 @@ impl Workbook {
             dirty: false,
             chart_edits: Vec::new(),
             audit: crate::audit::WorkbookAudit::default(),
+            active_sheet: None,
+            active_sheet_dirty: false,
             coord_epoch: 0,
             styles: crate::style::StyleTable::new(),
         }

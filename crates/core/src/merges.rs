@@ -65,6 +65,12 @@ pub struct SheetLayout {
     pub show_gridlines: Option<bool>,
     /// 是否显示行列标题（`<sheetView showRowColHeaders="0/1"/>`）
     pub show_headings: Option<bool>,
+    /// 主视图是否标记 `tabSelected="1"`（`<workbookView activeTab>` 缺失时的兜底依据）
+    pub tab_selected: bool,
+    /// 主视图初始左上角可见滚动位置 `(row, col)`（0-based；冻结表优先取 `<pane topLeftCell>`）
+    pub top_left_cell: Option<(u32, u32)>,
+    /// 主视图初始活动单元格 `(row, col)`（0-based，来自 `<selection activeCell / sqref>`）
+    pub active_cell: Option<(u32, u32)>,
 }
 
 /// 返回 表名 → 版式
@@ -303,6 +309,12 @@ pub(crate) fn parse_layout_with_palettes(
     let mut freeze_y = 0u32;
     let mut freeze_x = 0u32;
     let mut saw_pane = false;
+    let mut sheet_views_seen = 0usize;
+    let mut in_primary_sheet_view = false;
+    let mut pane_frozen_top_left: Option<(u32, u32)> = None;
+    let mut active_pane_name: Option<String> = None;
+    let mut matched_active_cell: Option<(u32, u32)> = None;
+    let mut fallback_active_cell: Option<(u32, u32)> = None;
     let mut default_row_ht = 15.0f32;
     let mut ext_depth = 0usize;
     let mut r = Reader::from_str(xml);
@@ -411,7 +423,11 @@ pub(crate) fn parse_layout_with_palettes(
                         out.protected_ranges.push(pr);
                     }
                 } else if name == "sheetView" || name.ends_with(":sheetView") {
-                    if out.zoom_scale.is_none() && out.show_gridlines.is_none() && out.show_headings.is_none() {
+                    sheet_views_seen += 1;
+                    if sheet_views_seen == 1 {
+                        if is_start {
+                            in_primary_sheet_view = true;
+                        }
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
@@ -423,7 +439,51 @@ pub(crate) fn parse_layout_with_palettes(
                                 out.show_gridlines = Some(v != "0" && !v.eq_ignore_ascii_case("false"));
                             } else if k == "showRowColHeaders" {
                                 out.show_headings = Some(v != "0" && !v.eq_ignore_ascii_case("false"));
+                            } else if k == "tabSelected" {
+                                out.tab_selected = v == "1" || v.eq_ignore_ascii_case("true");
+                            } else if k == "topLeftCell" {
+                                if let Some(rc) = parse_cell(&v) {
+                                    out.top_left_cell = Some(rc);
+                                }
                             }
+                        }
+                    }
+                } else if in_primary_sheet_view && (name == "selection" || name.ends_with(":selection")) {
+                    let mut pane_attr: Option<String> = None;
+                    let mut active_cell_attr: Option<(u32, u32)> = None;
+                    let mut sqref_first: Option<(u32, u32)> = None;
+                    for a in e.attributes().flatten() {
+                        let k = a.key.as_ref();
+                        let v = crate::model::xml_unescape(&a.value.to_string());
+                        match k {
+                            "pane" => {
+                                if !v.is_empty() {
+                                    pane_attr = Some(v);
+                                }
+                            }
+                            "activeCell" => {
+                                active_cell_attr = parse_cell(&v);
+                            }
+                            "sqref" => {
+                                if let Some(first_tok) = v.split_whitespace().next() {
+                                    sqref_first = parse_cell(first_tok)
+                                        .or_else(|| parse_range(first_tok).map(|(r1, c1, _, _)| (r1, c1)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(cell) = active_cell_attr.or(sqref_first) {
+                        if fallback_active_cell.is_none() {
+                            fallback_active_cell = Some(cell);
+                        }
+                        let pane_matches = match (active_pane_name.as_deref(), pane_attr.as_deref()) {
+                            (Some(want), Some(got)) => want == got,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if pane_matches {
+                            matched_active_cell = Some(cell);
                         }
                     }
                 } else if name == "tabColor" || name.ends_with(":tabColor") {
@@ -827,10 +887,12 @@ pub(crate) fn parse_layout_with_palettes(
                             af_multi_colors.insert(key, colors);
                         }
                     }
-                } else if name.ends_with("pane") {
+                } else if (in_primary_sheet_view || sheet_views_seen <= 1) && (name == "pane" || name.ends_with(":pane")) {
                     let mut x = 0u32;
                     let mut y = 0u32;
                     let mut state = String::new();
+                    let mut pane_tl: Option<(u32, u32)> = None;
+                    let mut pane_act: Option<String> = None;
                     for a in e.attributes().flatten() {
                         let k = a.key.as_ref();
                         let v = crate::model::xml_unescape(&a.value.to_string());
@@ -838,6 +900,8 @@ pub(crate) fn parse_layout_with_palettes(
                             "xSplit" => x = v.parse::<f32>().unwrap_or(0.0) as u32,
                             "ySplit" => y = v.parse::<f32>().unwrap_or(0.0) as u32,
                             "state" => state = v,
+                            "topLeftCell" => pane_tl = parse_cell(&v),
+                            "activePane" if !v.is_empty() => pane_act = Some(v),
                             _ => {}
                         }
                     }
@@ -845,12 +909,24 @@ pub(crate) fn parse_layout_with_palettes(
                         saw_pane = true;
                         freeze_x = x;
                         freeze_y = y;
+                        if pane_tl.is_some() {
+                            pane_frozen_top_left = pane_tl;
+                        }
+                        active_pane_name = pane_act;
+                    } else if active_pane_name.is_none() && pane_act.is_some() {
+                        active_pane_name = pane_act;
                     }
                 }
             }
-            Ok(Event::End(_)) => {
+            Ok(Event::End(e)) => {
                 if ext_depth > 0 {
                     ext_depth -= 1;
+                } else if in_primary_sheet_view {
+                    let nm = e.name();
+                    let name = nm.as_ref();
+                    if name == "sheetView" || name.ends_with(":sheetView") {
+                        in_primary_sheet_view = false;
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -864,6 +940,10 @@ pub(crate) fn parse_layout_with_palettes(
     if saw_pane && (freeze_x > 0 || freeze_y > 0) {
         out.freeze = Some((freeze_y, freeze_x));
     }
+    if let Some(tl) = pane_frozen_top_left {
+        out.top_left_cell = Some(tl);
+    }
+    out.active_cell = matched_active_cell.or(fallback_active_cell);
     if let Some(range) = af_range {
         let mut f = crate::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
         // An empty list selects no values. Date-only lists use their own predicate.
@@ -2047,5 +2127,64 @@ impl MergeIndex {
 
     pub fn overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> Vec<MergeRect> {
         self.active_meta().overlapping_rect(r1, c1, r2, c2)
+    }
+}
+
+#[cfg(test)]
+mod open_view_tests {
+    use super::*;
+
+    #[test]
+    fn parse_layout_reads_tab_selected_top_left_frozen_pane_and_active_selection() {
+        // 1) Normal sheet with secondary sheetView that must be ignored.
+        let xml_normal = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView tabSelected="1" topLeftCell="B12" workbookViewId="0">
+      <selection activeCell="D15" sqref="D15:E20"/>
+    </sheetView>
+    <sheetView topLeftCell="Z99" workbookViewId="1">
+      <selection activeCell="Z99" sqref="Z99"/>
+    </sheetView>
+  </sheetViews>
+  <sheetData/>
+</worksheet>"#;
+        let lay = parse_layout(xml_normal);
+        assert!(lay.tab_selected);
+        assert_eq!(lay.top_left_cell, Some((11, 1)));
+        assert_eq!(lay.active_cell, Some((14, 3)));
+
+        // 2) Frozen-pane sheet: <pane topLeftCell> overrides <sheetView topLeftCell="A1">
+        //    and <selection pane="bottomRight"> matches activePane="bottomRight".
+        let xml_frozen = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView topLeftCell="A1" workbookViewId="0">
+      <pane xSplit="1" ySplit="2" topLeftCell="B50" activePane="bottomRight" state="frozen"/>
+      <selection pane="topLeft" activeCell="A1" sqref="A1"/>
+      <selection pane="bottomRight" activeCell="E55" sqref="E55:F60"/>
+    </sheetView>
+  </sheetViews>
+  <sheetData/>
+</worksheet>"#;
+        let lay_frozen = parse_layout(xml_frozen);
+        assert!(!lay_frozen.tab_selected);
+        assert_eq!(lay_frozen.freeze, Some((2, 1)));
+        assert_eq!(lay_frozen.top_left_cell, Some((49, 1)));
+        assert_eq!(lay_frozen.active_cell, Some((54, 4)));
+
+        // 3) Fallback to sqref when activeCell is omitted.
+        let xml_sqref_only = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView workbookViewId="0">
+      <selection sqref="C8:D10"/>
+    </sheetView>
+  </sheetViews>
+  <sheetData/>
+</worksheet>"#;
+        let lay_sqref = parse_layout(xml_sqref_only);
+        assert_eq!(lay_sqref.top_left_cell, None);
+        assert_eq!(lay_sqref.active_cell, Some((7, 2)));
     }
 }
