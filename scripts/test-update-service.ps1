@@ -1,4 +1,4 @@
-﻿# Replaces a stand-in update service in a temporary folder on a free port. The real service is never touched.
+﻿# Checks the choice of the intranet address, then replaces a stand-in update service in a temporary folder on a free port. The real service is never touched.
 #requires -Version 5.1
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -7,6 +7,40 @@ $ErrorActionPreference = 'Stop'
 function Assert-ServiceTest($Condition, [string]$Message) {
     if (!$Condition) { throw "Update service test failed: $Message" }
 }
+
+function New-TestAddress([int]$Index, [string]$Alias, [string]$Address, [string]$State = 'Preferred') {
+    return [pscustomobject]@{ InterfaceIndex = $Index; InterfaceAlias = $Alias; IPAddress = $Address; AddressState = $State }
+}
+function Get-LanChoice([object[]]$Addresses, [int[]]$Routed, [string]$Previous) {
+    $routes = @($Routed | ForEach-Object { [pscustomobject]@{ InterfaceIndex = $_ } })
+    try { return Select-CellanLanAddress $Addresses $routes $Previous 3>$null } catch { return "refused: $($_.Exception.Message)" }
+}
+
+# The adapters of the release machine during the first v2.15 build: the VPN owned the best default route
+# and the LAN sat on a virtual switch.
+$lan = New-TestAddress 27 'vEthernet (LAN-External)' '192.168.3.232'
+$fakeVpn = New-TestAddress 73 'iKuuuVPN' '198.18.0.1'
+$machine = @($fakeVpn, (New-TestAddress 25 'vEthernet (GitLab-Internal)' '172.30.241.1'), $lan,
+    (New-TestAddress 67 'vEthernet (WSL)' '172.25.224.1'), (New-TestAddress 17 'WLAN' '169.254.136.57' 'Tentative'))
+$privateVpn = New-TestAddress 80 'Office VPN' '10.8.0.6'
+$last = 'http://192.168.3.232:48768'
+foreach ($case in @(
+    @('VPN outside the private ranges', $machine, @(73, 27), '', '192.168.3.232'),
+    @('previous address kept', $machine, @(73, 27), $last, '192.168.3.232'),
+    @('previous address kept without a default route', $machine, @(73), $last, '192.168.3.232'),
+    @('previous address kept next to a private VPN', ($machine + $privateVpn), @(80, 27), $last, '192.168.3.232'),
+    @('private VPN is ambiguous', ($machine + $privateVpn), @(80, 27), '', 'refused: *10.8.0.6 (Office VPN)*-UpdateUrl*'),
+    @('a published VPN address is not repeated', $machine, @(73, 27), 'http://198.18.0.1:48768', '192.168.3.232'),
+    @('LAN address changed', @($fakeVpn, (New-TestAddress 27 'LAN' '192.168.3.77')), @(73, 27), $last, '192.168.3.77'),
+    @('an address still being assigned is not used', @((New-TestAddress 27 'LAN' '192.168.3.232' 'Tentative')), @(27), $last, 'refused: *none*'),
+    @('only a VPN', @($fakeVpn), @(73), '', 'refused: *none*'),
+    @('offline', @(), @(), '', 'refused: *none*')
+)) {
+    $choice = Get-LanChoice $case[1] $case[2] $case[3]
+    Assert-ServiceTest ($choice -like $case[4]) "$($case[0]): $choice"
+}
+foreach ($address in '10.0.0.1', '172.16.0.1', '172.31.255.1', '192.168.0.1') { Assert-ServiceTest (Test-CellanPrivateIPv4 $address) $address }
+foreach ($address in '172.15.0.1', '172.32.0.1', '198.18.0.1', '169.254.1.1', '127.0.0.1', '100.64.0.1', '8.8.8.8') { Assert-ServiceTest (!(Test-CellanPrivateIPv4 $address)) $address }
 
 $source = @'
 using System; using System.IO; using System.Net; using System.Net.Sockets; using System.Text;

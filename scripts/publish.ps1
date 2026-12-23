@@ -90,26 +90,6 @@ function Normalize-Notes([string]$Raw) {
     return $sb.ToString().Trim()
 }
 
-function Get-PrimaryLanIPv4 {
-    $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
-        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } |
-        Select-Object -First 1
-    if ($route) {
-        $ip = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notlike "169.254.*" -and $_.IPAddress -ne "127.0.0.1" } |
-            Select-Object -First 1 -ExpandProperty IPAddress
-        if ($ip) { return $ip }
-    }
-    $fallback = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.IPAddress -ne "127.0.0.1" -and
-            $_.IPAddress -notlike "169.254.*" -and
-            $_.InterfaceAlias -notmatch "WSL|vEthernet|Loopback|VMware|VirtualBox|Docker"
-        } |
-        Select-Object -First 1 -ExpandProperty IPAddress
-    return $fallback
-}
-
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
@@ -196,12 +176,13 @@ if ($pinnedPubHex -and $pinnedPubHex -ne $pubHex) {
     throw "The local signing key does not match the official public key recorded in this checkout."
 }
 
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+. (Join-Path $PSScriptRoot 'update-service.ps1')
+
 # 2. Resolve intranet HTTP update URL automatically from current machine IP
 if (-not ($PrepareOnly -or $NoServe) -and [string]::IsNullOrWhiteSpace($UpdateUrl)) {
-    $lanIp = Get-PrimaryLanIPv4
-    if ([string]::IsNullOrWhiteSpace($lanIp)) {
-        throw "Could not detect primary LAN IPv4 automatically; pass -UpdateUrl http://<ip>:$Port"
-    }
+    $lastVersionFile = Join-Path (Get-CellanPerformanceRoot $repoRoot) "dist\CELLAN\$([char]0x7248)$([char]0x672C).txt"
+    $lanIp = Get-CellanLanAddress $lastVersionFile
     $UpdateUrl = "http://${lanIp}:${Port}"
 }
 $UpdateUrl = $UpdateUrl.Trim().TrimEnd('/')
@@ -283,8 +264,6 @@ if ($unsyncedFiles.Count -gt 0) {
     throw ("Release version/public key files are not synchronized in HEAD (" + ($unsyncedFiles -join ", ") + "). Run with -PrepareOnly, review, and commit before building.")
 }
 
-. (Join-Path $PSScriptRoot 'performance-report.ps1')
-. (Join-Path $PSScriptRoot 'update-service.ps1')
 Ensure-CellanCargoPath
 
 # Separate verification cache (debug + lto=off release/bench) from the official fat-LTO release binary cache

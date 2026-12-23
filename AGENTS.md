@@ -145,7 +145,7 @@ powershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Byp
    - **严禁删除、覆盖、重置或提交 `%USERPROFILE%\.cellan-release\signing-key.blob`！** 一旦更换密钥，已分发给同事的旧客户端将因公钥不匹配而拒绝自动升级。
    - 脚本会自动核对并确保 `crates/app/src/update.rs` 中的 `DEFAULT_PUBKEY_HEX` 与本机私钥对应。
 3. **自动探测本机内网 IP 并编译静态单文件版**：
-   - 自动获取当前机器默认路由网卡的局域网 IPv4（默认端口 `48768`），通过环境变量 `CELLAN_DEFAULT_UPDATE_URL=http://<LAN_IP>:48768` 编译进 `CELLAN.exe`（不把机器私有 IP 写死进源码）。
+   - 优先沿用上一版 `版本.txt` 里的内网地址（只要本机仍有该地址）。否则取唯一一个带默认路由的私有 IPv4（默认端口 `48768`）。开着 VPN 等原因导致无法确定是哪一个时，脚本在编译前中止，核对后用 `-UpdateUrl http://<内网IP>:48768` 指定。地址通过环境变量 `CELLAN_DEFAULT_UPDATE_URL` 编译进 `CELLAN.exe`（不把机器私有 IP 写死进源码）。发布后核对 `版本.txt` 的 `UpdateURL` 是同事能访问的内网地址。
    - 启用 `+crt-static` 与 `--features wgpu,glow` 编译免 VC++ 运行库的单文件 `CELLAN.exe`。
 4. **数字签名与自包含尾部封装（`CLNUPD01`）**：
    - 计算原始二进制的字节大小与 SHA-256，使用本机 ECDSA P-256 私钥签名生成 `manifest.txt`，并将 `manifest + 长度 + CLNUPD01` 追加到 `dist/CELLAN/CELLAN.exe` 末尾。

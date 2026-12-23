@@ -1,5 +1,42 @@
 ﻿#requires -Version 5.1
-# Replaces and starts the silent intranet update service. Dot-sourcing only defines functions.
+# Chooses the intranet address of the update service, and replaces and starts the service.
+# Dot-sourcing only defines functions.
+
+function Test-CellanPrivateIPv4([string]$Address) {
+    return $Address -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
+}
+
+# The address is compiled into CELLAN.exe, so a wrong one cuts colleagues off from later updates. A VPN
+# usually owns the best default route and the real LAN can sit on a virtual switch, so neither the route
+# metric nor the adapter type tells them apart. Keep the address of the previous release while this
+# machine still has it. Otherwise accept only an unambiguous private address with a default route.
+function Select-CellanLanAddress([object[]]$Addresses, [object[]]$Routes, [string]$PreviousUrl) {
+    $private = @($Addresses | Where-Object { "$($_.AddressState)" -eq 'Preferred' -and (Test-CellanPrivateIPv4 $_.IPAddress) })
+    $previous = if ($PreviousUrl -match '^http://([0-9.]+)(:|/|$)') { $Matches[1] } else { '' }
+    if ($previous -and @($private | Where-Object { $_.IPAddress -eq $previous }).Count) { return $previous }
+
+    $routed = @($Routes | ForEach-Object { $_.InterfaceIndex })
+    $candidates = @($private | Where-Object { $routed -contains $_.InterfaceIndex })
+    if ($candidates.Count -ne 1) {
+        $found = if ($candidates.Count) { ($candidates | ForEach-Object { "$($_.IPAddress) ($($_.InterfaceAlias))" }) -join ', ' } else { 'none' }
+        throw "Cannot tell which intranet address colleagues use. Candidates: $found. Pass -UpdateUrl http://<ip>:<port>"
+    }
+    if ($previous) {
+        Write-Warning "[publish] The previous release used $previous, which this machine no longer has. Colleagues must be able to reach $($candidates[0].IPAddress)."
+    }
+    return $candidates[0].IPAddress
+}
+
+function Get-CellanLanAddress([string]$PreviousVersionFile) {
+    $previousUrl = ''
+    if (Test-Path -LiteralPath $PreviousVersionFile -PathType Leaf) {
+        $text = [IO.File]::ReadAllText($PreviousVersionFile, [Text.Encoding]::UTF8)
+        if ($text -match '(?m)^UpdateURL:[ \t]*(\S+)') { $previousUrl = $Matches[1] }
+    }
+    $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    return Select-CellanLanAddress $addresses $routes $previousUrl
+}
 
 function Get-CellanUpdateHealth([int]$Port) {
     try {
