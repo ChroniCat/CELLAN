@@ -130,7 +130,7 @@ pub fn parse_a1_range(raw: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 /// Columns written without rows, such as `A:E`.
-fn parse_whole_columns(raw: &str) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn parse_whole_columns(raw: &str) -> Option<(u32, u32, u32, u32)> {
     let clean = raw.trim().replace('$', "");
     let (a, b) = clean.split_once(':')?;
     let ((_, c1), (_, c2)) = (parse_cell_a1(&format!("{a}1"))?, parse_cell_a1(&format!("{b}1"))?);

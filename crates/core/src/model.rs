@@ -5529,7 +5529,6 @@ pub(crate) struct PackageSource {
 pub(crate) struct DelegatedPackage {
     pub digest: [u8; 32],
     pub sheets: std::collections::HashMap<u64, (String, crate::store::CellVersion)>,
-    pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     /// True when the expected disk digest advanced without an exact covering cell/sheet
     /// receipt for the live workbook (for example, late-join snapshot `ooxml_source` or
     /// failover promotion carrying un-covered `pending_ooxml`). The next save verifies
@@ -6182,7 +6181,6 @@ impl Workbook {
             sheets: self.sheets.iter().map(|s| {
                 (s.identity, (s.name.clone(), s.cell_version().clone()))
             }).collect(),
-            pivot_shifts: self.pivot_shifts.clone(),
             full_rewrite: false,
         }));
         true
@@ -6228,7 +6226,6 @@ impl Workbook {
         source.delegated = Some(std::sync::Arc::new(DelegatedPackage {
             digest,
             sheets: std::collections::HashMap::new(),
-            pivot_shifts: Vec::new(),
             full_rewrite: true,
         }));
         true

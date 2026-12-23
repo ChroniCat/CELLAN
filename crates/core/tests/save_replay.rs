@@ -223,6 +223,8 @@ fn pivot_shifts_replay_from_imported_base_across_save_save_as_and_undo() {
     // Undo uses the complete logical journal, even after an earlier save.
     wb.sheets[0] = before.sheets[0].clone();
     wb.pivot_shifts = before.pivot_shifts.clone();
+    // A real undo restores the report together with its journal.
+    wb.pivots = before.pivots.clone();
     save(&copy, &mut wb);
     assert!(pivot_source(&copy).contains("ref=\"A1:B4\""));
     assert!(pivot_source(&copy).contains("sheet=\"Sheet1\""));
@@ -396,4 +398,87 @@ fn large_multi_sheet_quote_prefix_and_shrink_save_is_fast() {
     let re_sid = reopened.sheets[0].style_of(100, 2);
     assert!(reopened.styles.quote_of(re_sid), "quotePrefix 必须完整保真");
     assert!(reopened.styles.get(re_sid).shrink_to_fit, "shrinkToFit 必须完整保真");
+}
+
+/// Host inserts a row above the pivot source and saves D0 -> D1.
+fn host_shifts_pivot_source(path: &Path) -> (Workbook, Workbook, sheetcore::sync::OoxmlSaveRevision) {
+    let mut host = pivot_book(path);
+    let mut guest = xlsx::load(path).unwrap();
+    let previous = host.package_digest_for_current_path().unwrap();
+    for wb in [&mut host, &mut guest] {
+        apply_structural_wb(wb, 0, &Structural::InsertRows { at: 0, n: 1 });
+    }
+    save(path, &mut host);
+    assert!(pivot_source(path).contains("ref=\"A2:B5\""));
+    let saved = host.package_digest_for_current_path().unwrap();
+    (host, guest, sheetcore::sync::OoxmlSaveRevision { previous, saved })
+}
+
+#[test]
+fn shared_guest_takeover_saves_keep_pivot_source_after_host_row_insert() {
+    for full_rewrite in [false, true] {
+        let f = Fixture::new();
+        let path = f.file("takeover-pivot.xlsx");
+        let (_, mut guest, revision) = host_shifts_pivot_source(&path);
+        assert!(if full_rewrite {
+            guest.rebase_shared_ooxml_disk_base(revision.saved, Some(revision.previous))
+        } else {
+            guest.accept_shared_ooxml_revision(revision)
+        });
+        for n in 0..3 {
+            guest.sheets[0].set(20 + n, 5, number(1.));
+            save(&path, &mut guest);
+            assert!(pivot_source(&path).contains("ref=\"A2:B5\""), "full_rewrite={full_rewrite} save={n}");
+        }
+        apply_structural_wb(&mut guest, 0, &Structural::InsertRows { at: 0, n: 2 });
+        save(&path, &mut guest);
+        assert!(pivot_source(&path).contains("ref=\"A4:B7\""), "full_rewrite={full_rewrite}");
+        assert_eq!(xlsx::load(&path).unwrap().pivots[0].spec.source, (3, 0, 6, 1));
+    }
+}
+
+#[test]
+fn shared_guest_opening_saved_copy_does_not_replay_host_pivot_shifts() {
+    let f = Fixture::new();
+    let path = f.file("late-pivot.xlsx");
+    let (host, ..) = host_shifts_pivot_source(&path);
+    // The guest opens the host's saved bytes, then the snapshot installs the room journal.
+    let mut guest = xlsx::load(&path).unwrap();
+    guest.pivot_shifts.clone_from(&host.pivot_shifts);
+    for n in 0..2 {
+        guest.sheets[0].set(20 + n, 5, number(1.));
+        save(&path, &mut guest);
+        assert!(pivot_source(&path).contains("ref=\"A2:B5\""), "save={n}");
+    }
+    apply_structural_wb(&mut guest, 0, &Structural::DeleteRows { at: 0, n: 1 });
+    save(&path, &mut guest);
+    assert!(pivot_source(&path).contains("ref=\"A1:B4\""));
+}
+
+#[test]
+fn whole_column_pivot_source_follows_columns_and_keeps_its_spelling() {
+    for (text, inserted_rows, inserted_col) in [
+        ("A:B", "A:B", "B:C"),
+        ("$A$1:$B$1048576", "$A$1:$B$1048576", "B1:C1048576"),
+    ] {
+        let f = Fixture::new();
+        let path = f.file("whole-columns.xlsx");
+        pivot_book(&path);
+        sheetcore::patch::rewrite_zip(&path, |name, bytes| {
+            if !name.contains("pivotCacheDefinition") || !name.ends_with(".xml") { return bytes; }
+            String::from_utf8(bytes).unwrap().replace("ref=\"A1:B4\"", &format!("ref=\"{text}\"")).into_bytes()
+        }).unwrap();
+        for (op, want) in [
+            (Structural::InsertRows { at: 0, n: 1 }, inserted_rows),
+            (Structural::InsertCols { at: 0, n: 1 }, inserted_col),
+        ] {
+            let mut wb = xlsx::load(&path).unwrap();
+            assert!(wb.pivots[0].options.source_whole_columns);
+            apply_structural_wb(&mut wb, 0, &op);
+            let out = f.file("whole-columns-out.xlsx");
+            save(&out, &mut wb);
+            let got = pivot_source(&out);
+            assert!(got.contains(&format!("ref=\"{want}\"")), "{text}: {got}");
+        }
+    }
 }

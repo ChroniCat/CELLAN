@@ -127,3 +127,6 @@ core-lib cell_shift_patch::overlay::pivot_overlay_tests::overlay_propagates_ooxm
 core-lib xlsx::tests::xlsx_open_position_and_active_sheet_roundtrip_and_zero_touch_guard
 core-lib xls_layout::tests::biff8_window1_window2_pane_and_selection_extract_open_position
 core-lib xlsx::binary::format::tests::xlsb_book_view_ws_view2_pane_and_sel_extract_open_position
+core-test:core_io save_replay::shared_guest_takeover_saves_keep_pivot_source_after_host_row_insert
+core-test:core_io save_replay::shared_guest_opening_saved_copy_does_not_replay_host_pivot_shifts
+core-test:core_io save_replay::whole_column_pivot_source_follows_columns_and_keeps_its_spelling

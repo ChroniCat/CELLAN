@@ -910,7 +910,7 @@ impl DocAuditRuntime {
     }
 }
 
-/// 单文档加载诊断与绑定横幅状态（4 字段）。
+/// 单文档加载诊断与绑定横幅状态（5 字段）。
 pub(crate) struct DocLoadState {
     /// C14：本次打开的结构化诊断。带致命问题时禁止覆盖保存，只允许另存抢救副本。
     pub(crate) load_diag: Option<sheetcore::xlsx::LoadDiag>,
@@ -920,6 +920,8 @@ pub(crate) struct DocLoadState {
     pub(crate) notice: Option<NoticeBanner>,
     /// 同文档或全局待展示的低优先级/排队消息（高优先级 Error > Warn > Info 始终置顶，不被 Info 冲掉）
     pub(crate) notice_queue: Vec<NoticeBanner>,
+    /// 后台轮询类通知的 (tag, 触发对象)：同一对象只提示一次，用户关闭后不再弹出
+    announced: Vec<(&'static str, String)>,
 }
 
 impl Default for DocLoadState {
@@ -929,11 +931,22 @@ impl Default for DocLoadState {
             show_load_diag: false,
             notice: None,
             notice_queue: Vec::new(),
+            announced: Vec::new(),
         }
     }
 }
 
 impl DocLoadState {
+    /// 登记一次后台轮询通知。首次遇到该对象返回 `true`；`clear_notice_tag` 会重置登记。
+    pub(crate) fn announce_once(&mut self, tag: &'static str, subject: String) -> bool {
+        if self.announced.iter().any(|(t, s)| *t == tag && *s == subject) {
+            return false;
+        }
+        self.announced.retain(|(t, _)| *t != tag);
+        self.announced.push((tag, subject));
+        true
+    }
+
     fn notice_rank(level: crate::NoticeLevel) -> u8 {
         match level {
             crate::NoticeLevel::Error => 3,
@@ -979,6 +992,7 @@ impl DocLoadState {
 
     /// 按 tag 清理当前与排队中的通知；若清除了当前通知则补位下一条。
     pub(crate) fn clear_notice_tag(&mut self, tag: &str) {
+        self.announced.retain(|(t, _)| *t != tag);
         self.notice_queue.retain(|n| n.tag != Some(tag));
         if self.notice.as_ref().is_some_and(|n| n.tag == Some(tag)) {
             self.notice = self.pop_highest_queued();
