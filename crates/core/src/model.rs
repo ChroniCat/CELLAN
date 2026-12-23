@@ -5916,6 +5916,10 @@ pub struct Workbook {
     pub cell_image_catalog: std::collections::BTreeSet<String>,
     /// Remove these undone local insertions when saving over a previously saved package.
     pub retired_cell_images: std::collections::BTreeSet<String>,
+    /// Force rebuilding `xl/cellimages.xml` + `.rels` on save (e.g. after Workbook Slimmer compresses/dedups cell images).
+    pub cell_images_dirty: bool,
+    /// Reversible save-time `.xlsx` compaction flags set by Workbook Slimmer and cleared when save receipt applies.
+    pub save_compaction: crate::workbook_slim::SaveCompactionFlags,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -6109,6 +6113,8 @@ impl Workbook {
             cell_images: Default::default(),
             cell_image_catalog: Default::default(),
             retired_cell_images: Default::default(),
+            cell_images_dirty: false,
+            save_compaction: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
@@ -9161,6 +9167,9 @@ mod store_edit_perf_regression_tests {
                 allow_blank: true,
                 show_dropdown: true,
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
                 error_style: crate::dv::DvStyle::Stop,
                 show_error: true,
                 show_prompt: false,

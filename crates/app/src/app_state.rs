@@ -1339,6 +1339,9 @@ pub(crate) struct DataDialogsState {
     pub(crate) cs_dlg: Option<ConsDlg>,
     pub(crate) fc_dlg: Option<ForecastDlg>,
     pub(crate) wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
+    pub(crate) batch_image_tools: Option<Box<crate::cell_images::batch_ui::BatchImageToolsDialog>>,
+    pub(crate) wb_slimmer_dlg: Option<Box<crate::wb_slimmer::WbSlimmerDialog>>,
+    pub(crate) cascade_dv_wizard: Option<Box<crate::cascade_dv_ui::CascadeWizardState>>,
     pub(crate) csv_dlg: Option<CsvDlg>,
     pub(crate) csv_export_dlg: Option<CsvExportDlg>,
     pub(crate) dv_edit: Option<sheetcore::dv::DataValidation>,
@@ -1518,6 +1521,9 @@ impl DialogsState {
         self.data.cs_dlg = None;
         self.data.fc_dlg = None;
         self.data.wps_data_dialog = None;
+        self.data.batch_image_tools = None;
+        self.data.wb_slimmer_dlg = None;
+        self.data.cascade_dv_wizard = None;
         self.data.csv_export_dlg = None;
 
         self.what_if.goal_preview = None;

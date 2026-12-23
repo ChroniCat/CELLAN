@@ -913,12 +913,23 @@ impl SheetApp {
             "FileSaveAs" => self.save(true),
             "OpenBackupCenter" => self.open_backup_center(None),
             "BackupNow" => self.trigger_manual_backup_now(String::new()),
+            "WorkbookSlimmer" => self.open_wb_slimmer_dialog(),
             "PrintPreview" => {
                 self.dialogs.page_setup.preview_page = 0;
                 self.dialogs.page_setup.print_preview = true;
             }
             "ExportPdf" => self.export_pdf_dialog(),
             "ExportWorkbookPdf" => self.export_workbook_pdf_dialog(),
+            "ExportSheetLongImage" => self.open_image_export_dialog(Some(
+                crate::image_export::ImageExportMode::SheetLongImage,
+            )),
+            "ExportSelectionImage" => self.open_image_export_dialog(Some(
+                crate::image_export::ImageExportMode::SelectionImage,
+            )),
+            "CopySelectionAsImage" => self.copy_selection_as_image_quick(),
+            "ExportAllPagesImages" => self.open_image_export_dialog(Some(
+                crate::image_export::ImageExportMode::BatchPages,
+            )),
             "ExportCsv" => self.dialogs.data.csv_export_dlg = Some(crate::CsvExportDlg::default()),
             "Undo" => self.do_undo(false),
             "Redo" => self.do_undo(true),
@@ -1557,6 +1568,7 @@ impl SheetApp {
             "DvQuick" => self.dialogs.data.dv_quick = true,
             "CfQuick" => self.dialogs.cell_sheet.cf_quick = true,
             "DataValidation" => self.open_dv_dialog(),
+            "CascadeDropdownWizard" => self.open_cascade_dv_wizard(),
             "FilterClear" => {
                 self.clear_filter_criteria();
             }
@@ -2436,6 +2448,15 @@ impl SheetApp {
                 self.set_spotlight_mode(crate::spotlight::SpotlightMode::Cols);
             }
             "InsertCellImage" => self.choose_cell_image(),
+            "BatchInsertCellImages" => self.open_batch_image_tools(
+                crate::cell_images::batch_ui::BatchImageTab::MatchInsert,
+            ),
+            "ConvertSheetImages" => self.open_batch_image_tools(
+                crate::cell_images::batch_ui::BatchImageTab::Convert,
+            ),
+            "ExportSheetImages" => self.open_batch_image_tools(
+                crate::cell_images::batch_ui::BatchImageTab::Export,
+            ),
             "LoadImageLinks" => self.enable_image_links(),
             "MergeTables" | "SplitTable" | "LookupFill" | "ReconcileTables" | "TextBatch" => self.open_data_tool(action),
             "SheetDirectory" | "ManageWorksheets" => self.open_data_tool(action),

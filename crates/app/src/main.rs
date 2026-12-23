@@ -152,6 +152,10 @@ mod page_setup;
 mod workbook_views;
 mod layout_drag;
 mod print_studio;
+mod image_export;
+mod wb_slimmer;
+mod option_pills;
+mod cascade_dv_ui;
 mod audit_store;
 mod audit_ui;
 mod home_page;
@@ -206,6 +210,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod perf_stateful_workflow_tests;
 #[cfg(test)] mod perf_vlookup_e2e_tests;
 #[cfg(test)] mod ux_grid_regression_tests;
+#[cfg(test)] mod cascade_dv_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -3090,6 +3095,9 @@ impl SheetApp {
                     cs_dlg: None,
                     fc_dlg: None,
                     wps_data_dialog: None,
+                    batch_image_tools: None,
+                    wb_slimmer_dlg: None,
+                    cascade_dv_wizard: None,
                     csv_dlg: None,
                     csv_export_dlg: None,
                     dv_edit: None,
@@ -5695,7 +5703,10 @@ impl SheetApp {
         if query.is_empty() {
             self.caches.dv_filtered = None;
         } else if !self.caches.dv_filtered.as_ref().is_some_and(|(old, _)| old == query) {
-            self.caches.dv_filtered = Some((query.to_owned(), dv_matching_indices(&self.caches.dv_cache, query)));
+            self.caches.dv_filtered = Some((
+                query.to_owned(),
+                crate::validation::dv_fuzzy_matching_indices(&self.caches.dv_cache, query),
+            ));
         }
     }
 
@@ -5767,7 +5778,10 @@ impl SheetApp {
         }
         self.refresh_dv_source(r, c);
         if self.caches.dv_cache.is_empty() {
-            self.status = "当前单元格没有可用的序列来源".into();
+            self.status = self
+                .dv_open_blank_parent_hint(r, c)
+                .unwrap_or("当前单元格没有可用的序列来源")
+                .into();
             return;
         }
         let cur = self.wb.sheet(self.sheet_idx).value(r, c).display();
@@ -5813,6 +5827,35 @@ impl SheetApp {
             value,
             formula: None,
         };
+        if !sheetcore::cascade_dv::find_stale_cascade_children(
+            &self.wb,
+            self.sheet_idx,
+            &[(dr, dc, cell.value.clone())],
+        )
+        .is_empty()
+        {
+            return match self.commit_single_cell_with_cascade_clear(
+                dr,
+                dc,
+                cell,
+                style_update.map(|(sid, _)| sid),
+                "选择验证下拉值",
+            ) {
+                Ok((cleared, skipped)) => {
+                    self.status = if skipped > 0 {
+                        format!(
+                            "已选择 {v}，已自动清空 {cleared} 个失效下级（另有 {skipped} 个下级受保护或被他人锁定未清空）"
+                        )
+                    } else if cleared > 0 {
+                        format!("已选择 {v}，已自动清空 {cleared} 个失效下级")
+                    } else {
+                        format!("已选择 {v}")
+                    };
+                    true
+                }
+                Err(()) => false,
+            };
+        }
         let key = (self.sheet_idx, dr, dc);
         let delegated_eligible = self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
@@ -7297,13 +7340,22 @@ impl SheetApp {
 
     fn do_undo(&mut self, redo: bool) {
         self.settle_pivot_refresh_before_undo();
+        let before = self.undo.depth();
+        let touches_media = self.undo.next_touches_media(redo);
         structural_ops::do_undo(self, redo);
+        if touches_media && self.undo.depth() != before {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
     }
 
     /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
     fn apply_undo_steps(&mut self, redo: bool, count: usize) -> usize {
         self.settle_pivot_refresh_before_undo();
-        structural_ops::apply_undo_steps(self, redo, count)
+        let applied = structural_ops::apply_undo_steps(self, redo, count);
+        if applied > 0 {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
+        applied
     }
 
     /// True when the complete entry was applied without a conflict.
@@ -8983,7 +9035,10 @@ impl SheetApp {
             let count = self.dv_item_count();
             if self.caches.dv_cache.is_empty() {
                 self.interaction.dv_open = None;
-            } else {
+            } else if !ui_kit::text_edit_ime_busy(ctx, grid::dv_search_id())
+                && !ui_kit::ime_event_in_frame(ctx)
+                && !ui_kit::text_edit_context_menu_open(ctx, grid::dv_search_id())
+            {
                 match key_dispatch::classify_dv_dropdown_key(&snap, count) {
                     DvKeyIntent::Close => {
                         self.sync_alt_chord_on_bypass(&snap);
@@ -10116,6 +10171,34 @@ impl SheetApp {
     /// 只清内容，保留格式/批注（Excel「清除内容」）
     fn clear_values(&mut self) {
         let before_id = self.undo.top_undo_id();
+        let rects = self.sel_rects();
+        let total_cells: u64 = rects
+            .iter()
+            .map(|&(r1, c1, r2, c2)| {
+                (u64::from(r2.saturating_sub(r1)) + 1)
+                    .saturating_mul(u64::from(c2.saturating_sub(c1)) + 1)
+            })
+            .sum();
+        if total_cells > 0 && total_cells <= 256 {
+            let mut coords = Vec::with_capacity(total_cells as usize);
+            let sh = self.wb.sheet(self.sheet_idx);
+            for &(r1, c1, r2, c2) in &rects {
+                for r in r1..=r2 {
+                    if sh.hidden_rows.contains(&r) {
+                        continue;
+                    }
+                    for c in c1..=c2 {
+                        coords.push((r, c));
+                    }
+                }
+            }
+            coords.sort_unstable();
+            coords.dedup();
+            if !coords.is_empty() && self.clear_cells_with_cascade_clear(&coords) {
+                self.after_clear_wrap_shrink(before_id);
+                return;
+            }
+        }
         fill_ops::clear_values(self);
         self.after_clear_wrap_shrink(before_id);
     }
@@ -13049,6 +13132,14 @@ impl SheetApp {
                 }
                 backstage_ui::BackstageAction::SaveAs => self.save(true),
                 backstage_ui::BackstageAction::ExportPdf => self.export_pdf_dialog(),
+                backstage_ui::BackstageAction::ExportImage => {
+                    self.open_image_export_dialog(None);
+                    close = true;
+                }
+                backstage_ui::BackstageAction::WorkbookSlimmer => {
+                    self.open_wb_slimmer_dialog();
+                    close = true;
+                }
                 backstage_ui::BackstageAction::ExportCleanCopy => self.export_clean_copy_dialog(),
                 backstage_ui::BackstageAction::ProtectSheet => self.open_protect_sheet_dialog(),
                 backstage_ui::BackstageAction::CheckUpdate => self.check_update(),
@@ -13115,6 +13206,133 @@ impl SheetApp {
         if close {
             self.app.backstage = false;
             self.chrome.ribbon_tab = 1;
+        }
+    }
+
+    pub(crate) fn open_wb_slimmer_dialog(&mut self) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        self.dialogs.data.wb_slimmer_dlg = Some(Box::new(
+            wb_slimmer::WbSlimmerDialog::new_pending_scan(self.doc_uid, self.workspace.wb_epoch),
+        ));
+    }
+
+    fn draw_wb_slimmer_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.data.wb_slimmer_dlg.take() else {
+            return;
+        };
+        if dlg.doc_uid != self.doc_uid {
+            self.app.backup_center.clear_pre_slim_backup(dlg.doc_uid);
+            return;
+        }
+        if dlg.is_backing_up() {
+            if let Some(outcome) = self
+                .app
+                .backup_center
+                .take_pre_slim_backup_outcome(self.doc_uid)
+            {
+                let snap = outcome.is_ok().then(|| self.wb.clone());
+                dlg.on_pre_slim_backup_outcome(
+                    outcome,
+                    self.doc_uid,
+                    self.workspace.wb_epoch,
+                    snap,
+                    ctx,
+                );
+            } else {
+                ctx.request_repaint_after(wb_slimmer::POLL_INTERVAL);
+            }
+        }
+        let view = wb_slimmer::WbSlimmerView {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            coord_epoch: self.wb.coord_epoch(),
+            title: self.tab_title(self.workspace.active_tab),
+            is_collab: self.net.is_some() || self.doc.collab.room_lost,
+            load_incomplete: self.wb.load_incomplete,
+        };
+        let events = dlg.poll_and_draw(ctx, &view);
+        let mut keep_open = true;
+        for ev in events {
+            match ev {
+                wb_slimmer::WbSlimmerEvent::StartScan => {
+                    let snap = self.wb.clone();
+                    dlg.begin_scan(self.doc_uid, self.workspace.wb_epoch, snap, ctx);
+                }
+                wb_slimmer::WbSlimmerEvent::StartApply { analysis, opts } => {
+                    let snap = self.wb.clone();
+                    dlg.begin_apply(
+                        self.doc_uid,
+                        self.workspace.wb_epoch,
+                        snap,
+                        *analysis,
+                        opts,
+                        None,
+                        ctx,
+                    );
+                }
+                wb_slimmer::WbSlimmerEvent::RequestPreSlimBackup => {
+                    let title = self.tab_title(self.workspace.active_tab);
+                    let _ = self.app.backup_center.trigger_pre_slim_backup(
+                        Some(ctx),
+                        self.doc_uid,
+                        title,
+                        &self.wb,
+                        &self.app.prefs,
+                    );
+                    ctx.request_repaint_after(wb_slimmer::POLL_INTERVAL);
+                }
+                wb_slimmer::WbSlimmerEvent::CancelPreSlimBackup => {
+                    self.app.backup_center.clear_pre_slim_backup(self.doc_uid);
+                }
+                wb_slimmer::WbSlimmerEvent::CommitSlim {
+                    intent,
+                    expected_doc_uid,
+                    expected_wb_epoch,
+                    before_bytes_ref,
+                    before_is_exact_disk,
+                    images_skipped_not_smaller,
+                    backup_receipt,
+                } => match self.execute_workbook_slim_tx(
+                    *intent,
+                    expected_doc_uid,
+                    expected_wb_epoch,
+                ) {
+                    Ok(summary) => {
+                        if summary.is_noop() {
+                            self.status = "未发现需要清理的冗余内容".into();
+                        } else {
+                            self.status =
+                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）".into();
+                        }
+                        dlg.on_commit_succeeded(wb_slimmer::SlimCompletionReport {
+                            summary,
+                            before_bytes_ref,
+                            before_is_exact_disk,
+                            images_skipped_not_smaller,
+                            backup_receipt,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.message().to_owned();
+                        self.status = msg.clone();
+                        dlg.on_commit_failed(msg);
+                    }
+                },
+                wb_slimmer::WbSlimmerEvent::OpenBackupCenter => {
+                    self.open_backup_center(Some(
+                        backup_center::types::BackupCenterTab::CurrentDoc,
+                    ));
+                }
+                wb_slimmer::WbSlimmerEvent::Close => {
+                    self.app.backup_center.clear_pre_slim_backup(self.doc_uid);
+                    keep_open = false;
+                }
+            }
+        }
+        if keep_open {
+            self.dialogs.data.wb_slimmer_dlg = Some(dlg);
         }
     }
 
@@ -16375,6 +16593,10 @@ impl SheetApp {
             || self.dialogs.security.resign_dialog.is_some()
             || self.dialogs.security.native_edit_dialog.is_some()
             || self.dialogs.data.wps_data_dialog.is_some()
+            || self.dialogs.data.batch_image_tools.is_some()
+            || self.dialogs.data.wb_slimmer_dlg.is_some()
+            || self.dialogs.data.cascade_dv_wizard.is_some()
+            || self.print_studio.has_open_image_export_dialog()
             || self.dialogs.data.csv_dlg.is_some()
             || self.dialogs.data.csv_export_dlg.is_some()
             || self.dialogs.collab_chart_app.pic_crop_dlg.is_some()
@@ -16528,6 +16750,11 @@ impl SheetApp {
             | ((self.workspace.doc_tab_menu.is_some() as u64) << 62)
             | ((self.chart_studio.template_save_modal.is_some() as u64) << 63);
         mix(bits2);
+        let bits3: u64 = (self.print_studio.has_open_image_export_dialog() as u64)
+            | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
+            | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
+            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3);
+        mix(bits3);
         mix(self
             .app
             .non_ai_sidebar()
@@ -16857,6 +17084,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.cf_manager(ctx);
         self.cf_quick_window(ctx);
         self.dv_quick_window(ctx);
+        self.draw_batch_image_tools_dialog(ctx);
+        self.draw_wb_slimmer_dialog(ctx);
+        self.draw_cascade_dv_wizard(ctx);
     }
     fn run_phase2_post_preview_dialogs_and_pivot_polls(&mut self, ctx: &egui::Context) {
         self.print_preview_window(ctx);
@@ -17716,6 +17946,9 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     }
     fn clear_dv_in_sel(&mut self) {
         SheetApp::clear_dv_in_sel(self);
+    }
+    fn open_cascade_dv_wizard(&mut self) {
+        SheetApp::open_cascade_dv_wizard(self);
     }
     fn replace_validation_rules(
         &mut self,

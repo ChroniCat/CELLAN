@@ -2154,6 +2154,9 @@ fn xls_vba_crash_recovery_wal_and_unmodeled_save_as_notice_roundtrip() {
         error_msg: String::new(),
         prompt_title: String::new(),
         prompt_msg: String::new(),
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     });
     wb_vba.sheets[0].dv_dirty = true;
     wb_vba.sheets[0].set(

@@ -21,6 +21,7 @@ mod cells;
 mod accessibility;
 mod comments;
 mod editor;
+pub(crate) use editor::dv_search_id;
 mod overlays;
 mod canvas;
 use geometry::{hit_ref_quad_border, GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
@@ -4553,6 +4554,9 @@ mod tests {
             error_msg: "请输入 1 到 100 的整数".into(),
             prompt_title: "输入提示".into(),
             prompt_msg: "仅允许 1-100".into(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         });
         app.sel = (0, 0);
         app.sel_end = (0, 0);
