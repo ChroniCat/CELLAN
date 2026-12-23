@@ -337,7 +337,11 @@ impl SheetApp {
                     st.tip = Some("筛选已启用：再点一次取消".into());
                 }
             }
-            "FilterClear" | "SortFilterClear" | "FilterReapply" | "SortFilterReapply" => {
+            "FilterClear" | "SortFilterClear" => {
+                st.enabled = self.selected_filter().is_some_and(|f| f.has_any_active())
+                    || self.has_in_place_advanced_filter_cached();
+            }
+            "FilterReapply" | "SortFilterReapply" => {
                 st.enabled = self.selected_filter().is_some_and(|f| f.has_any_active());
             }
             "FreezeTopRow" => st.checked = self.wb.sheet(self.sheet_idx).freeze == Some((1, 0)),

@@ -402,6 +402,32 @@ impl SheetApp {
                 }
                 return;
             }
+            if self.doc.view.extra_sel.is_empty()
+                && self.dialogs.cell_sheet.ps_kind == 0
+                && plain_streaming_ok
+                && !clip.cut
+                && clip_h > 0
+                && clip_w > 0
+            {
+                if matches!(
+                    resolve_tiling(
+                        self.wb.sheet(self.sheet_idx),
+                        clip_h as u32,
+                        clip_w as u32,
+                        self.sel_rect(),
+                        self.sel,
+                        true,
+                        sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                    ),
+                    TilingOutcome::OversizedTiled { .. }
+                ) {
+                    self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
+                    return;
+                }
+                let paste_text = self.internal_clip_stamp_for_paste();
+                self.clip_paste(false, paste_text);
+                return;
+            }
         }
         let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
         let src_rows_axis = internal.map(|clip| {
@@ -791,6 +817,19 @@ impl SheetApp {
                 && self.clipboard.clip_metadata_captured
                 && policy.writes_data_validation())
             .then(|| self.clipboard.clip_dv.clone());
+            let handle_special_all_merges = self.dialogs.cell_sheet.ps_kind == 0
+                && policy.writes_merges()
+                && ps_op == 0
+                && !ps_transpose
+                && !ps_skip_blanks;
+            let compact_merges: Vec<(u32, u32, u32, u32)> = if handle_special_all_merges
+                && use_internal
+                && let Some(clip) = self.clipboard.clip.as_ref()
+            {
+                Self::compact_clip_merges(clip)
+            } else {
+                Vec::new()
+            };
             let source = super::multi_paste::MultiPasteSource {
                 sheet: self.sheet_idx,
                 policy,
@@ -803,8 +842,8 @@ impl SheetApp {
                 ps_op,
                 transpose: ps_transpose,
                 skip_blanks: ps_skip_blanks,
-                handle_merges: false,
-                compact_merges: &[],
+                handle_merges: handle_special_all_merges,
+                compact_merges: &compact_merges,
                 clear_added_merge_interiors: false,
                 dynamic_anchors: clip_dynamic.as_ref(),
                 copied_runs: clip_runs.as_ref(),
@@ -1077,47 +1116,6 @@ impl SheetApp {
         );
         let carry_cf = source_cf && self.clipboard.clip_cf.touches_plan(&self.wb.sheet(si_cur).cf, &plan);
         let carry_dv = source_dv && self.clipboard.clip_dv.touches_plan(self.wb.sheet(si_cur), &plan);
-        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
-        let preflight_label = if policy.op == TransferOpKind::PasteFormats {
-            req.format_cell_coords = keys.clone();
-            "粘贴单元格格式"
-        } else {
-            req.content_cells = keys.clone();
-            let style_changes = policy.style.writes_destination()
-                && self.needs_format_cells_permission(si_cur, |sheet, _| {
-                    super::format_access::matrix_changes(
-                        sheet,
-                        &paste_styles,
-                        &matrix,
-                        &plan.dst_rows,
-                        c0,
-                        policy.style,
-                        skip_blanks,
-                    )
-                });
-            let run_changes = carry_runs && self.needs_copied_runs_permission(&plan);
-            if style_changes || run_changes {
-                req = req.with_format_cells();
-            }
-            "选择性粘贴"
-        };
-        if !self.preflight_paste_access(&req, preflight_label) {
-            return;
-        }
-        if !self.can_paste_rules(carry_cf)
-            || !self.can_paste_validations_for_paste(
-                carry_dv || policy.op == TransferOpKind::PasteValidation,
-            )
-        {
-            return;
-        }
-        if policy.op == TransferOpKind::PasteValidation && !carry_dv {
-            self.editor.last_paste = None;
-            self.status = "所选来源和目标均不包含数据验证".into();
-            return;
-        }
-        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
-        let before_rules = (carry_cf || carry_dv || room_original.is_some()).then(|| self.wb.sheet(si_cur).clone());
         let comments_only = policy.op == TransferOpKind::PasteComments;
         let carry_all_comments = use_internal
             && policy.writes_comments()
@@ -1134,19 +1132,9 @@ impl SheetApp {
         } else {
             (Vec::new(), Vec::new())
         };
-        if carry_all_comments && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            let target_rows = dst_rows.as_deref();
-            let affects_threads = !all_clip_threads.is_empty()
-                || self.wb.sheet(si_cur).threads.keys().any(|k| {
-                    (r0..=target_last_row).contains(&k.row)
-                        && (c0..=c0 + cols - 1).contains(&k.col)
-                        && target_rows.is_none_or(|vr| vr.binary_search(&k.row).is_ok())
-                });
-            if !self.thread_change_allowed(affects_threads) {
-                return;
-            }
-        }
-        // Snapshot comments before writing in case source and destination overlap.
+        // Snapshot comments & resolve redirected merge anchors BEFORE preflight so
+        // hidden-anchor rejections, protection, collab locks, and thread sync checks
+        // cover every redirected `(ar, ac)` atomically.
         let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
             if comments_only {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
@@ -1197,18 +1185,196 @@ impl SheetApp {
             } else {
                 None
             };
-        if comments_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+        let mut extra_comment_anchors: Vec<(u32, u32)> = Vec::new();
+        let mut comments_only_touches_thread = false;
+        let mut carry_all_hits_redirected_thread = false;
+        if comments_only {
             let sh = self.wb.sheet(si_cur);
-            let touches_thread = matrix.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, (cell, _))| {
-                if self.dialogs.cell_sheet.ps_skip_blanks && cell.is_blank() { return false; }
-                if src_threads_snap.as_ref().is_some_and(|g| g.get(i).and_then(|row| row.get(j)).is_some_and(Option::is_some)) { return true; }
-                let r = dst_rows.as_ref().map_or(r0 + i as u32, |vr| vr[i]);
-                let c = c0 + j as u32;
-                let (ar, ac) = sh.merge_at(r, c).map(|m| (m.0, m.1)).unwrap_or((r, c));
-                src_notes_snap.as_ref().is_some_and(|g| g.get(i).and_then(|row| row.get(j)).is_some_and(Option::is_some)) && sh.threads.contains_key(&sheetcore::model::CellRef::new(ar, ac))
-            }));
-            if !self.thread_change_allowed(touches_thread) { return; }
+            for (i, row) in matrix.iter().enumerate() {
+                let r = dst_rows
+                    .as_ref()
+                    .and_then(|vr| vr.get(i).copied())
+                    .unwrap_or_else(|| r0 + i as u32);
+                for (j, (cell, _)) in row.iter().enumerate() {
+                    if skip_blanks && cell.is_blank() {
+                        continue;
+                    }
+                    let has_note = src_notes_snap
+                        .as_ref()
+                        .and_then(|g| g.get(i))
+                        .and_then(|rn| rn.get(j))
+                        .is_some_and(Option::is_some);
+                    let has_thread = src_threads_snap
+                        .as_ref()
+                        .and_then(|g| g.get(i))
+                        .and_then(|rt| rt.get(j))
+                        .is_some_and(Option::is_some);
+                    if !has_note && !has_thread {
+                        continue;
+                    }
+                    let c = c0 + j as u32;
+                    let (ar, ac) = sh
+                        .merge_at(r, c)
+                        .map(|(mr1, mc1, _, _)| (mr1, mc1))
+                        .unwrap_or((r, c));
+                    if sh.hidden_rows.contains(&ar) {
+                        self.status = "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注".into();
+                        return;
+                    }
+                    if (ar, ac) != (r, c) {
+                        extra_comment_anchors.push((ar, ac));
+                    }
+                    if has_thread
+                        || (has_note && sh.threads.contains_key(&sheetcore::model::CellRef::new(ar, ac)))
+                    {
+                        comments_only_touches_thread = true;
+                    }
+                }
+            }
+        } else if carry_all_comments {
+            match self.plan_pasted_note_anchors(
+                si_cur,
+                (r0, c0),
+                dst_rows.as_deref().map(super::notes::NoteRows::Explicit),
+                rows,
+                cols,
+                base_rows,
+                base_cols,
+                &all_clip_notes,
+                &all_clip_threads,
+                false,
+            ) {
+                Ok((anchors, hits_thread)) => {
+                    extra_comment_anchors.extend(anchors);
+                    carry_all_hits_redirected_thread = hits_thread;
+                }
+                Err(()) => {
+                    self.status = "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注".into();
+                    return;
+                }
+            }
         }
+        if !extra_comment_anchors.is_empty() {
+            extra_comment_anchors.sort_unstable();
+            extra_comment_anchors.dedup();
+        }
+        if comments_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+            if !self.thread_change_allowed(comments_only_touches_thread) {
+                return;
+            }
+        }
+        if carry_all_comments && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+            let target_rows = dst_rows.as_deref();
+            let affects_threads = carry_all_hits_redirected_thread
+                || !all_clip_threads.is_empty()
+                || self.wb.sheet(si_cur).threads.keys().any(|k| {
+                    (r0..=target_last_row).contains(&k.row)
+                        && (c0..=c0 + cols - 1).contains(&k.col)
+                        && target_rows.is_none_or(|vr| vr.binary_search(&k.row).is_ok())
+                });
+            if !self.thread_change_allowed(affects_threads) {
+                return;
+            }
+        }
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
+        let preflight_label = if policy.op == TransferOpKind::PasteFormats {
+            req.format_cell_coords = keys.clone();
+            "粘贴单元格格式"
+        } else {
+            req.content_cells = keys.clone();
+            if !extra_comment_anchors.is_empty() {
+                req.content_cells.extend(extra_comment_anchors);
+                req.content_cells.sort_unstable();
+                req.content_cells.dedup();
+            }
+            let style_changes = policy.style.writes_destination()
+                && self.needs_format_cells_permission(si_cur, |sheet, _| {
+                    super::format_access::matrix_changes(
+                        sheet,
+                        &paste_styles,
+                        &matrix,
+                        &plan.dst_rows,
+                        c0,
+                        policy.style,
+                        skip_blanks,
+                    )
+                });
+            let run_changes = carry_runs && self.needs_copied_runs_permission(&plan);
+            if style_changes || run_changes {
+                req = req.with_format_cells();
+            }
+            "选择性粘贴"
+        };
+        if !self.preflight_paste_access(&req, preflight_label) {
+            return;
+        }
+        if !self.can_paste_rules(carry_cf)
+            || !self.can_paste_validations_for_paste(
+                carry_dv || policy.op == TransferOpKind::PasteValidation,
+            )
+        {
+            return;
+        }
+        if policy.op == TransferOpKind::PasteValidation && !carry_dv {
+            self.editor.last_paste = None;
+            self.status = "所选来源和目标均不包含数据验证".into();
+            return;
+        }
+        // Destination merge integrity check (H-22):
+        // Single-selection internal non-cut Paste Special -> All already delegated to
+        // `clip_paste` above. Remaining Paste Special modes preserve intact destination
+        // merges and reject partial merge overlaps or non-blank writes/ops into slave cells.
+        if !policy.is_metadata_only() && !self.wb.sheet(si_cur).merges.is_empty() {
+            let merge_cuts: Vec<(u32, u32, u32, u32)> = if skip_blanks {
+                let mut ranges = Vec::new();
+                for (i, row) in matrix.iter().enumerate() {
+                    let rr = plan.dst_rows.at(i as u32);
+                    let mut j = 0;
+                    while j < row.len() {
+                        if row[j].0.is_blank() {
+                            j += 1;
+                            continue;
+                        }
+                        let start = j;
+                        while j < row.len() && !row[j].0.is_blank() {
+                            j += 1;
+                        }
+                        ranges.push((rr, c0 + start as u32, rr, c0 + j as u32 - 1));
+                    }
+                }
+                ranges
+            } else {
+                plan.target_rects()
+            };
+            let sh = self.wb.sheet(si_cur);
+            if let Err(msg) = super::validate_intact_destination_merges(
+                sh,
+                &merge_cuts,
+                policy.writes_cells(),
+                || {
+                    for (i, row) in matrix.iter().enumerate() {
+                        let rr = plan.dst_rows.at(i as u32);
+                        for (j, (src, _)) in row.iter().enumerate() {
+                            if src.is_blank() {
+                                continue;
+                            }
+                            let cc = c0 + j as u32;
+                            if let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                                && (rr, cc) != (mr1, mc1)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                },
+            ) {
+                self.status = msg.into();
+                return;
+            }
+        }
+        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
+        let before_rules = (carry_cf || carry_dv || room_original.is_some()).then(|| self.wb.sheet(si_cur).clone());
         if policy.writes_styles() {
             self.wb.styles = paste_styles;
         }
@@ -1258,6 +1424,9 @@ impl SheetApp {
                     if src_note.is_some() || src_thread.is_some() {
                         let sh = self.wb.sheet_mut(si_cur);
                         let (ar, ac) = sh.merge_at(r, c).map(|(mr1, mc1, _, _)| (mr1, mc1)).unwrap_or((r, c));
+                        if sh.hidden_rows.contains(&ar) {
+                            continue;
+                        }
                         let cref = sheetcore::model::CellRef::new(ar, ac);
                         if let Some(mut n) = src_note {
                             let before_n = sh.notes.get(&cref).cloned();
@@ -1762,5 +1931,308 @@ mod tests {
         app.clipboard.bg_paste = Some(super::super::BackgroundPaste::force_external(&app));
         app.paste_special_apply_impl(&ctx, Some("外部新值".into()), None, false);
         assert_eq!(app.wb.sheet(0).value(3, 0), sheetcore::Value::Text("外部新值".into()));
+    }
+
+    #[test]
+    fn h21_paste_comments_guards_hidden_merge_anchor_and_locked_redirected_anchor() {
+        use sheetcore::model::CellRef;
+        use sheetcore::notes::Note;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+
+        let _env = crate::test_env::TestEnv::new("h21-paste-comments-merge-anchor");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.notes.insert(
+                CellRef::new(3, 4),
+                Note { r: 3, c: 4, author: "src".into(), text: "from-e4".into() },
+            );
+            sh.merges.push((0, 0, 2, 0)); // A1:A3
+            sh.hidden_rows.insert(0); // anchor row 0 hidden
+        }
+        app.sel = (3, 4);
+        app.sel_end = (3, 4);
+        app.clip_copy(false, &ctx);
+        let stamp = app.clipboard.clip_stamp.clone();
+
+        // Single-selection Paste Comments onto visible slave A3 (2,0) with hidden anchor A1 (0,0) -> rejected!
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.dialogs.cell_sheet.ps_kind = 8; // Comments
+        app.dialogs.cell_sheet.ps_op = 0;
+        app.dialogs.cell_sheet.ps_transpose = false;
+        app.dialogs.cell_sheet.ps_skip_blanks = false;
+        app.paste_special_apply_text(&ctx, stamp.clone());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).is_none());
+        assert!(app.status.contains("隐藏行"), "single hidden anchor: {}", app.status);
+
+        // Multi-selection Paste Comments onto slave A3 (2,0) + B3 (2,1) -> atomic rejection!
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.doc.view.extra_sel = vec![(2, 1, 2, 1)];
+        app.doc.view.bump_extra_sel_rev();
+        app.paste_special_apply_text(&ctx, stamp.clone());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).is_none());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(2, 1)).is_none());
+        assert!(app.status.contains("隐藏行"), "multi hidden anchor: {}", app.status);
+
+        // Visible anchor A1 (0,0) LOCKED on protected sheet, slave A3 (2,0) UNLOCKED -> rejected!
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.hidden_rows.clear();
+            sh.set_style(0, 0, 0); // locked
+            sh.set_style(2, 0, unlocked);
+            sh.set_style(2, 1, unlocked);
+            sh.protection = Some(SheetProtection::new_with_password("pw"));
+        }
+        app.doc.view.extra_sel.clear();
+        app.doc.view.bump_extra_sel_rev();
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.paste_special_apply_text(&ctx, stamp.clone());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).is_none(), "locked anchor blocked");
+
+        // Multi-selection onto unlocked slave (2,0) + unlocked (2,1) -> locked anchor (0,0) blocks whole batch!
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.doc.view.extra_sel = vec![(2, 1, 2, 1)];
+        app.doc.view.bump_extra_sel_rev();
+        app.paste_special_apply_text(&ctx, stamp);
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).is_none());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(2, 1)).is_none());
+    }
+
+    #[test]
+    fn h22_paste_special_all_handles_merges_and_values_reject_partial_or_slave_merge_writes() {
+        use sheetcore::model::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("h22-paste-special-and-values-merges");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // Source A1:B1 merged with value 10.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.merges.push((0, 0, 0, 1));
+            // Source A3:B3 unmerged [100, 200].
+            sh.set(2, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+            // Destination D1:E1 merged with value 7.
+            sh.set(0, 3, Cell { value: Value::Number(7.0), formula: None });
+            sh.merges.push((0, 3, 0, 4));
+        }
+
+        // 1) Paste Special -> All copies source merge (A1:B1 -> D3:E3) in single and multi-select, with Undo/Redo!
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        app.clip_copy(false, &ctx);
+        let merged_stamp = app.clipboard.clip_stamp.clone();
+
+        app.sel = (2, 3);
+        app.sel_end = (2, 3);
+        app.dialogs.cell_sheet.ps_kind = 0; // All
+        app.dialogs.cell_sheet.ps_op = 0;
+        app.dialogs.cell_sheet.ps_transpose = false;
+        app.dialogs.cell_sheet.ps_skip_blanks = false;
+        app.paste_special_apply_text(&ctx, merged_stamp.clone());
+        assert!(app.wb.sheet(0).merges.contains(&(2, 3, 2, 4)), "Paste Special All must copy merge");
+        assert!(app.apply_undo(false));
+        assert!(!app.wb.sheet(0).merges.contains(&(2, 3, 2, 4)), "Undo removes pasted merge");
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).merges.contains(&(2, 3, 2, 4)), "Redo restores pasted merge");
+
+        // Multi-select Paste Special -> All copies merge to both blocks!
+        app.sel = (4, 3);
+        app.sel_end = (4, 4);
+        app.doc.view.extra_sel = vec![(6, 3, 6, 4)];
+        app.doc.view.bump_extra_sel_rev();
+        app.paste_special_apply_text(&ctx, merged_stamp.clone());
+        assert!(app.wb.sheet(0).merges.contains(&(4, 3, 4, 4)));
+        assert!(app.wb.sheet(0).merges.contains(&(6, 3, 6, 4)));
+        app.doc.view.extra_sel.clear();
+        app.doc.view.bump_extra_sel_rev();
+
+        // 2) Copying merged A1:B1 (anchor=10, slave=Empty) and PasteValues onto merged D1:E1 SUCCEEDS!
+        app.sel = (0, 3);
+        app.sel_end = (0, 4);
+        app.clip_paste(true, merged_stamp);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
+        assert!(app.wb.sheet(0).merges.contains(&(0, 3, 0, 4)));
+
+        // 3) Copying unmerged A3:B3 ([100, 200]) and pasting values/ops onto intact merge D1:E1 REJECTS!
+        app.sel = (2, 0);
+        app.sel_end = (2, 1);
+        app.clip_copy(false, &ctx);
+        let unmerged_stamp = app.clipboard.clip_stamp.clone();
+
+        // (a) Ctrl+Shift+V (PasteValues) onto D1:E1 -> rejected (non-blank 200 into slave E1)
+        app.sel = (0, 3);
+        app.sel_end = (0, 4);
+        app.clip_paste(true, unmerged_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0), "D1 untouched");
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty, "slave E1 must stay empty");
+        assert!(app.status.contains("合并"), "{}", app.status);
+
+        // (b) Paste Special -> Values onto D1:E1 -> rejected
+        app.dialogs.cell_sheet.ps_kind = 1;
+        app.dialogs.cell_sheet.ps_op = 0;
+        app.paste_special_apply_text(&ctx, unmerged_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
+        assert!(app.status.contains("合并"), "{}", app.status);
+
+        // (c) Paste Special -> Add (ps_op=1) onto D1:E1 -> rejected
+        app.dialogs.cell_sheet.ps_kind = 0;
+        app.dialogs.cell_sheet.ps_op = 1;
+        app.paste_special_apply_text(&ctx, unmerged_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
+        assert!(app.status.contains("合并"), "{}", app.status);
+
+        // (d) paste_values_visible onto D1:E1 -> rejected
+        app.paste_values_visible_ext(unmerged_stamp.clone(), None);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
+        assert!(app.status.contains("合并"), "{}", app.status);
+
+        // (e) Partial overlap: 1x1 PasteValues onto D1 (0,3) only -> rejected
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.clip_copy(false, &ctx);
+        let scalar_stamp = app.clipboard.clip_stamp.clone();
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.clip_paste(true, scalar_stamp);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0));
+        assert!(app.status.contains("部分合并"), "{}", app.status);
+    }
+
+    #[test]
+    fn h24_h25_h27_single_pass_formula_translate_last_paste_merge_and_insert_copied_axis_merges() {
+        use sheetcore::model::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("h24-h25-h27-paste-fixes");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // [H-24] Single-pass formula translation:
+        // Copy B2 (`=A2`), select backwards C2..=B2 (sel=(1,2), sel_end=(1,1)) or tile over A2:C2
+        // where `self.sel = (1, 0)` would have prematurely turned `=A2` into `=#REF!`.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(1, 0, Cell { value: Value::Number(5.0), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(5.0), formula: Some("=A2".into()) });
+        }
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        app.clip_copy(false, &ctx);
+        let stamp_f = app.clipboard.clip_stamp.clone();
+
+        // Select A2:C2 with sel=(1,0) -> A2 gets #REF!, B2 gets =A2 (NOT #REF!), C2 gets =B2 (NOT #REF!).
+        app.sel = (1, 0);
+        app.sel_end = (1, 2);
+        app.clip_paste(false, stamp_f.clone());
+        assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=A2"), "B2 must not double-translate into #REF!");
+        assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=B2"), "C2 must not double-translate into #REF!");
+
+        // Filtered anchor shift: copy A5 (`=A2`), filter rows 0..=3 hidden, paste at anchor B1 -> lands on B5 (`=B2`)!
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(4, 0, Cell { value: Value::Empty, formula: Some("=A2".into()) });
+        }
+        app.sel = (4, 0);
+        app.sel_end = (4, 0);
+        app.clip_copy(false, &ctx);
+        let stamp_row5 = app.clipboard.clip_stamp.clone();
+        for hr in 0..=3u32 {
+            app.wb.sheet_mut(0).hidden_rows.insert(hr);
+        }
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.clip_paste(false, stamp_row5);
+        assert_eq!(
+            app.wb.sheet(0).formula_of(4, 1),
+            Some("=B2"),
+            "filtered anchor must translate in one pass without premature #REF!"
+        );
+        app.wb.sheet_mut(0).hidden_rows.clear();
+
+        // [H-25] LastPasteState:
+        // (a) Paste with merge_edit.is_some() must NOT install LastPasteState.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.push((8, 0, 8, 1));
+            sh.set(8, 0, Cell { value: Value::Text("M".into()), formula: None });
+        }
+        app.sel = (8, 0);
+        app.sel_end = (8, 1);
+        app.clip_copy(false, &ctx);
+        let stamp_m = app.clipboard.clip_stamp.clone();
+        app.sel = (10, 0);
+        app.sel_end = (10, 0);
+        app.clip_paste(false, stamp_m);
+        assert!(
+            app.editor.last_paste.is_none(),
+            "LastPasteState must not be installed when paste modified merges"
+        );
+
+        // (b) Paste without merges installs LastPasteState with untranslated source formulas for Transpose!
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(12, 1, Cell { value: Value::Number(10.0), formula: None }); // B13
+            sh.set(12, 2, Cell { value: Value::Number(20.0), formula: Some("=B13*2".into()) }); // C13
+        }
+        app.sel = (12, 1);
+        app.sel_end = (12, 2);
+        app.clip_copy(false, &ctx);
+        let stamp_tr = app.clipboard.clip_stamp.clone();
+        app.sel = (13, 1); // B14:C14
+        app.sel_end = (13, 1);
+        app.clip_paste(false, stamp_tr);
+        let lp = app.editor.last_paste.as_ref().expect("non-merge paste installs LastPasteState");
+        // Transposed position of C13 (src_i=0, src_j=1) placed at B15 (row 14, col 1):
+        // dr = 14 - 12 = +2, dc = 1 - 2 = -1 -> `=A15*2`!
+        let sheet_name = app.wb.sheet(0).name.clone();
+        assert_eq!(
+            lp.formula_for_target(0, 1, 14, 1, &sheet_name).as_deref(),
+            Some("=A15*2")
+        );
+
+        // [H-27] insert_copied_axis with compacted clip.merges on non-deferred small clip
+        // (source_rows=[0, 5, 6], compacted merge (1, 0, 2, 1) -> physical rows 5..=6 -> target 11..=12):
+        let mut app2 = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app2.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("R0".into()), formula: None });
+            sh.set(5, 0, Cell { value: Value::Text("M56".into()), formula: None });
+            sh.merges.push((5, 0, 6, 1));
+        }
+        app2.clipboard.clip = Some(super::super::Clip {
+            deferred: None,
+            sheet: 0,
+            rect: (0, 0, 6, sheetcore::sync::MAX_COLS - 1),
+            cells: vec![
+                vec![(Cell { value: Value::Text("R0".into()), formula: None }, 0)],
+                vec![(Cell { value: Value::Text("M56".into()), formula: None }, 0)],
+                vec![(Cell::default(), 0)],
+            ],
+            source_rows: Some(vec![0, 5, 6]),
+            source_cols: None,
+            merges: vec![(1, 0, 2, 1)], // compacted rows 1..=2 representing physical 5..=6
+            cut: false,
+        });
+        app2.sel = (10, 0);
+        app2.sel_end = (10, sheetcore::sync::MAX_COLS - 1);
+        app2.insert_copied_axis(false);
+        assert!(
+            app2.wb.sheet(0).merges.contains(&(11, 0, 12, 1)),
+            "insert_copied_axis must resolve compacted clip.merges via source_rows, got {:?}",
+            app2.wb.sheet(0).merges
+        );
     }
 }

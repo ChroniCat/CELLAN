@@ -97,26 +97,45 @@ pub fn scan_xml(xml: &str) -> Vec<ArrayFml> {
     let mut i = 0usize;
     while let Some(pos) = xml[i..].find("<c ") {
         let start = i + pos;
-        let Some(end_rel) = xml[start..].find("</c>").or_else(|| xml[start..].find("/>")) else {
+        let Some(open_end_rel) = xml[start..].find('>') else {
             break;
         };
-        let end = start + end_rel + 3;
-        let chunk = &xml[start..end.min(bytes.len())];
-        if let Some(fpos) = chunk.find("<f") {
-            let f = &chunk[fpos..];
+        let open_end = start + open_end_rel + 1;
+        // 自闭合空单元格 `<c r="A1" s="1"/>` 不含子元素 `<f>`，必须直接跳过，
+        // 避免向后误扫到下一个 `<c r="B1"><f t="array" ...>...</c>` 并记录错误锚点。
+        if bytes[start + open_end_rel - 1] == b'/' {
+            i = open_end;
+            continue;
+        }
+        let Some(close_rel) = xml[open_end..].find("</c>") else {
+            break;
+        };
+        let end = open_end + close_rel + 4;
+        let open_tag = &xml[start..open_end];
+        let body = &xml[open_end..open_end + close_rel];
+        let mut scan_from = 0usize;
+        while let Some(fpos) = body[scan_from..].find("<f") {
+            let f_start = scan_from + fpos;
+            let f = &body[f_start..];
+            let next_b = f.as_bytes().get(2).copied().unwrap_or(0);
+            if !matches!(next_b, b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n') {
+                scan_from = f_start + 2;
+                continue;
+            }
             let fend = f.find('>').map(|p| &f[..=p]).unwrap_or(f);
             if fend.contains("t=\"array\"") {
                 if let Some(rp) = fend.find("ref=\"") {
                     let rest = &fend[rp + 5..];
                     if let Some(q) = rest.find('"') {
                         if let Some(range) = parse_a1_range(&rest[..q]) {
-                            if let Some(anchor) = cell_ref_of(chunk) {
+                            if let Some(anchor) = cell_ref_of(open_tag) {
                                 out.push(ArrayFml { range, anchor });
                             }
                         }
                     }
                 }
             }
+            break;
         }
         i = end;
     }
@@ -271,5 +290,33 @@ mod tests {
             }],
         );
         assert_eq!(out.matches("t=\"array\"").count(), 1);
+    }
+
+    #[test]
+    fn scan_xml_skips_self_closing_empty_cells_before_array_formula() {
+        let xml = concat!(
+            r#"<worksheet><sheetData><row r="1">"#,
+            r#"<c r="A1" s="1"/>"#,
+            r#"<c r="B1" s="2"><f t="array" ref="B1:B3">A2:A4*2</f><v>10</v></c>"#,
+            r#"<c r="C1" s="3"/>"#,
+            r#"<c r="D1"><v>99</v></c>"#,
+            r#"<c r="E1" s="4"/>"#,
+            r#"<c r="F1"><f t="array" ref="F1:G2">1+1</f><v>2</v></c>"#,
+            r#"</row></sheetData></worksheet>"#,
+        );
+        let list = scan_xml(xml);
+        assert_eq!(
+            list,
+            vec![
+                ArrayFml {
+                    range: (0, 1, 2, 1),
+                    anchor: (0, 1),
+                },
+                ArrayFml {
+                    range: (0, 5, 1, 6),
+                    anchor: (0, 5),
+                },
+            ]
+        );
     }
 }

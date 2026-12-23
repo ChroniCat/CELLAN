@@ -3165,6 +3165,23 @@ pub fn physical_runs_with(first: u32, last: u32, at: &impl Fn(u32) -> u32) -> Ve
     runs
 }
 
+/// Return true when `cuts` are strictly ordered, pairwise-disjoint horizontal row bands
+/// where every rectangle in the same row band shares `(r1, r2)` with strictly increasing columns,
+/// and successive bands have strictly non-overlapping `r2 < next.r1`.
+fn cuts_are_ordered_row_bands(cuts: &[Rect]) -> bool {
+    if cuts.iter().any(|&(r1, c1, r2, c2)| r1 > r2 || c1 > c2) {
+        return false;
+    }
+    cuts.windows(2).all(|w| {
+        let (a, b) = (w[0], w[1]);
+        if a.0 == b.0 && a.2 == b.2 {
+            a.3 < b.1
+        } else {
+            a.2 < b.0
+        }
+    })
+}
+
 /// Map compact source rectangles into destination physical rectangles using a callback row mapper.
 pub fn mapped_ranges_with(
     source: &[Rect],
@@ -3175,6 +3192,7 @@ pub fn mapped_ranges_with(
     transpose: bool,
     mask: Option<&[Rect]>,
 ) -> Vec<Rect> {
+    let mask_ordered = mask.is_some_and(cuts_are_ordered_row_bands);
     let mut ranges = Vec::new();
     for &(mut a, mut b, mut c, mut d) in source {
         if transpose {
@@ -3187,9 +3205,14 @@ pub fn mapped_ranges_with(
                 for &(left, right) in &columns {
                     let rect = (r1, col + left, r2, col + right);
                     if let Some(mask) = mask {
-                        let lo = mask.partition_point(|p| p.2 < r1);
-                        let hi = mask.partition_point(|p| p.0 <= r2);
-                        for &(mr, mc, ms, md) in &mask[lo..hi] {
+                        let slice = if mask_ordered {
+                            let lo = mask.partition_point(|p| p.2 < r1);
+                            let hi = mask.partition_point(|p| p.0 <= r2);
+                            &mask[lo..hi]
+                        } else {
+                            mask
+                        };
+                        for &(mr, mc, ms, md) in slice {
                             let part = (r1.max(mr), rect.1.max(mc), r2.min(ms), rect.3.min(md));
                             if part.0 <= part.2 && part.1 <= part.3 {
                                 ranges.push(part);
@@ -3217,6 +3240,7 @@ pub fn mapped_ranges_with_rows(
     transpose: bool,
     mask: Option<&[Rect]>,
 ) -> Vec<Rect> {
+    let mask_ordered = mask.is_some_and(cuts_are_ordered_row_bands);
     let mut ranges = Vec::new();
     for &(mut a, mut b, mut c, mut d) in source {
         if transpose {
@@ -3229,9 +3253,14 @@ pub fn mapped_ranges_with_rows(
                 for &(left, right) in &columns {
                     let rect = (r1, col + left, r2, col + right);
                     if let Some(mask) = mask {
-                        let lo = mask.partition_point(|p| p.2 < r1);
-                        let hi = mask.partition_point(|p| p.0 <= r2);
-                        for &(mr, mc, ms, md) in &mask[lo..hi] {
+                        let slice = if mask_ordered {
+                            let lo = mask.partition_point(|p| p.2 < r1);
+                            let hi = mask.partition_point(|p| p.0 <= r2);
+                            &mask[lo..hi]
+                        } else {
+                            mask
+                        };
+                        for &(mr, mc, ms, md) in slice {
                             let part = (r1.max(mr), rect.1.max(mc), r2.min(ms), rect.3.min(md));
                             if part.0 <= part.2 && part.1 <= part.3 {
                                 ranges.push(part);
@@ -3260,15 +3289,34 @@ pub fn target_ranges_with(col: u32, size: (u32, u32), at: &impl Fn(u32) -> u32) 
         .collect()
 }
 
-/// Test whether `rect` intersects any rectangle in sorted row-band `cuts`.
+/// Test whether `rect` intersects any rectangle in `cuts`.
+///
+/// Works for arbitrary (including non-row-band, non-monotonic-`r2`, or unsorted) cut slices.
 pub fn touches_cuts((r, c, s, d): Rect, cuts: &[Rect]) -> bool {
-    let lo = cuts.partition_point(|p| p.2 < r);
-    let hi = cuts.partition_point(|p| p.0 <= s);
-    cuts[lo..hi].iter().any(|p| p.1 <= d && c <= p.3)
+    cuts.iter()
+        .any(|&(cr1, cc1, cr2, cc2)| cr1 <= s && cr2 >= r && cc1 <= d && cc2 >= c)
 }
 
-/// Subtract ordered, non-overlapping row-band `cuts` from `ranges` in one linear pass.
+/// Subtract `cuts` from each rectangle in `ranges`, preserving exact 2D set difference.
+///
+/// Uses an `O(log N + K)` band-sweep fast path when `cuts` are strictly ordered disjoint
+/// horizontal row bands, and falls back to exact 2D rectangle subtraction (`subtract_rects_as_bands`)
+/// for arbitrary non-band / non-monotonic-`r2` cut sets (such as `MultiPasteTarget::disjoint_physical_rects()`).
 pub fn remaining_ranges(ranges: &[Rect], cuts: &[Rect]) -> Vec<Rect> {
+    if cuts.is_empty() {
+        return ranges.to_vec();
+    }
+    if !cuts_are_ordered_row_bands(cuts) {
+        let mut out = Vec::new();
+        for &rect in ranges {
+            if !touches_cuts(rect, cuts) {
+                out.push(rect);
+            } else {
+                out.extend(subtract_rects_as_bands(&[rect], cuts));
+            }
+        }
+        return out;
+    }
     let mut out = Vec::new();
     for &(top, left, bottom, right) in ranges {
         let first = cuts.partition_point(|cut| cut.2 < top);
@@ -3458,6 +3506,329 @@ pub fn fill_missing_dv_row_mask(sh: &Sheet, row: u32, left: u32, right: u32) -> 
         return Vec::new();
     }
     fill_missing_dv_mask(sh, &[(row, left, row, right)])
+}
+
+/// Intern `imported_source` while preserving the destination cell's original `(locked, hidden)`
+/// protection flags (used by `PasteFormats` on protected sheets).
+fn intern_protected_format_id(
+    styles: &mut crate::style::StyleTable,
+    dst_locked: bool,
+    dst_hidden: bool,
+    imported_source: u16,
+    cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+) -> u16 {
+    *cache
+        .entry((dst_locked, dst_hidden, imported_source))
+        .or_insert_with(|| {
+            let src_st = styles.get(imported_source);
+            if src_st.locked == dst_locked && src_st.hidden == dst_hidden {
+                return imported_source;
+            }
+            let mut derived = src_st.clone();
+            derived.locked = dst_locked;
+            derived.hidden = dst_hidden;
+            styles.intern_derived(imported_source, derived)
+        })
+}
+
+/// Plan `(cc, seg_lo, seg_hi, final_sid)` style runs for applying `imported_source` over
+/// `(r_lo..=r_hi, cc)` on a protected sheet while preserving every destination cell's
+/// original `(locked, hidden)` flags from `before_sheet`. Runs in O(1) when the column
+/// span has no row/explicit overrides.
+#[allow(clippy::too_many_arguments)]
+fn plan_protected_paste_format_runs(
+    styles: &mut crate::style::StyleTable,
+    before_sheet: &Sheet,
+    r_lo: u32,
+    r_hi: u32,
+    cc: u32,
+    imported_source: u16,
+    cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    out: &mut Vec<(u32, u32, u32, u16)>,
+) {
+    if r_lo > r_hi {
+        return;
+    }
+    let col_sid = before_sheet.col_styles.get(&cc).copied().unwrap_or(0);
+    let mut overrides: Vec<(u32, u32)> = Vec::new();
+    before_sheet
+        .styles
+        .visit_rect_style_runs((r_lo, cc, r_hi, cc), |_, a, b, _| {
+            overrides.push((a, b));
+            std::ops::ControlFlow::Continue(())
+        });
+    let row_spans: Vec<_> = before_sheet
+        .row_styles
+        .spans_in_range(r_lo, r_hi)
+        .collect();
+    if overrides.is_empty() && row_spans.is_empty() {
+        let (locked, hidden) = {
+            let st = styles.get(col_sid);
+            (st.locked, st.hidden)
+        };
+        let sid = intern_protected_format_id(styles, locked, hidden, imported_source, cache);
+        out.push((cc, r_lo, r_hi, sid));
+        return;
+    }
+    let mut pts: Vec<u32> = Vec::with_capacity(2 + (overrides.len() + row_spans.len()) * 2);
+    pts.push(r_lo);
+    for &(a, b) in &overrides {
+        pts.push(a);
+        if b < r_hi {
+            pts.push(b + 1);
+        }
+    }
+    for sp in &row_spans {
+        let a = sp.start.max(r_lo);
+        let b = sp.end.min(r_hi);
+        pts.push(a);
+        if b < r_hi {
+            pts.push(b + 1);
+        }
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    for idx in 0..pts.len() {
+        let seg_lo = pts[idx];
+        let seg_hi = if idx + 1 < pts.len() {
+            pts[idx + 1] - 1
+        } else {
+            r_hi
+        };
+        if seg_lo > seg_hi {
+            continue;
+        }
+        let old_sid = before_sheet.style_of(seg_lo, cc);
+        let (locked, hidden) = {
+            let old_st = styles.get(old_sid);
+            (old_st.locked, old_st.hidden)
+        };
+        let final_sid = intern_protected_format_id(styles, locked, hidden, imported_source, cache);
+        out.push((cc, seg_lo, seg_hi, final_sid));
+    }
+}
+
+impl crate::Workbook {
+    /// Intern `imported_source` while preserving `(old_locked, old_hidden)` from `old_sid`.
+    pub fn protected_format_id(
+        &mut self,
+        old_sid: u16,
+        imported_source: u16,
+        cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) -> u16 {
+        let (locked, hidden) = {
+            let old_st = self.styles.get(old_sid);
+            (old_st.locked, old_st.hidden)
+        };
+        intern_protected_format_id(&mut self.styles, locked, hidden, imported_source, cache)
+    }
+
+    /// Apply a streaming deferred `PasteFormats` transfer onto a protected sheet while
+    /// preserving every destination cell's original `(locked, hidden)` flags from `before_sheet`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_protected_deferred_format_runs<F>(
+        &mut self,
+        dst_si: usize,
+        before_sheet: &Sheet,
+        src_sh: &Sheet,
+        src_styles: &crate::style::StyleTable,
+        src_rect: Rect,
+        dst_r: u32,
+        dst_c: u32,
+        dst_rows: &MappedRows,
+        unfiltered_contiguous: bool,
+        vis_rows: Option<&[u32]>,
+        mut map_rel_row: F,
+    ) where
+        F: FnMut(u32) -> Option<u32>,
+    {
+        if dst_si >= self.sheets.len() {
+            return;
+        }
+        let (sr1, sc1, _, sc2) = src_rect;
+        let w = sc2.saturating_sub(sc1).saturating_add(1);
+        let mut style_map: Vec<u16> = vec![u16::MAX; src_styles.len()];
+        let mut map_sid = |wb_styles: &mut crate::style::StyleTable, src_sid: u16| -> u16 {
+            let idx = src_sid as usize;
+            if idx < style_map.len() {
+                let cached = style_map[idx];
+                if cached != u16::MAX {
+                    return cached;
+                }
+                let mapped = wb_styles.import_sparse_style(src_styles, src_sid);
+                style_map[idx] = mapped;
+                mapped
+            } else {
+                wb_styles.import_sparse_style(src_styles, src_sid)
+            }
+        };
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
+        let mut planned: Vec<(u32, u32, u32, u16)> = Vec::new();
+        // Precedence order: col_styles (including default 0) -> row_styles -> explicit runs.
+        for src_c in sc1..=sc2 {
+            let csid = src_sh.col_styles.get(&src_c).copied().unwrap_or(0);
+            let imported = map_sid(&mut self.styles, csid);
+            let cc = dst_c + (src_c - sc1);
+            for run in dst_rows.runs() {
+                plan_protected_paste_format_runs(
+                    &mut self.styles,
+                    before_sheet,
+                    run.phys_start,
+                    run.phys_end,
+                    cc,
+                    imported,
+                    &mut prot_cache,
+                    &mut planned,
+                );
+            }
+        }
+        for (&src_r, &rsid) in &src_sh.row_styles {
+            if rsid == 0 {
+                continue;
+            }
+            let Some(rel_r) = map_rel_row(src_r) else {
+                continue;
+            };
+            let imported = map_sid(&mut self.styles, rsid);
+            let rr = dst_rows.at(rel_r);
+            for rel_c in 0..w {
+                plan_protected_paste_format_runs(
+                    &mut self.styles,
+                    before_sheet,
+                    rr,
+                    rr,
+                    dst_c + rel_c,
+                    imported,
+                    &mut prot_cache,
+                    &mut planned,
+                );
+            }
+        }
+        let mut explicit_src: Vec<(u32, u32, u32, u16)> = Vec::new();
+        src_sh
+            .styles
+            .visit_rect_style_runs(src_rect, |src_c, sr_lo, sr_hi, src_sid| {
+                explicit_src.push((src_c, sr_lo, sr_hi, src_sid));
+                std::ops::ControlFlow::Continue(())
+            });
+        for (src_c, sr_lo, sr_hi, src_sid) in explicit_src {
+            let imported = map_sid(&mut self.styles, src_sid);
+            let cc = dst_c + (src_c - sc1);
+            if unfiltered_contiguous {
+                plan_protected_paste_format_runs(
+                    &mut self.styles,
+                    before_sheet,
+                    dst_r + (sr_lo - sr1),
+                    dst_r + (sr_hi - sr1),
+                    cc,
+                    imported,
+                    &mut prot_cache,
+                    &mut planned,
+                );
+            } else if let Some(vis) = vis_rows {
+                let start = vis.partition_point(|&vr| vr < sr_lo);
+                let end = vis.partition_point(|&vr| vr <= sr_hi);
+                for rel_idx in start..end {
+                    let rr = dst_rows.at(rel_idx as u32);
+                    plan_protected_paste_format_runs(
+                        &mut self.styles,
+                        before_sheet,
+                        rr,
+                        rr,
+                        cc,
+                        imported,
+                        &mut prot_cache,
+                        &mut planned,
+                    );
+                }
+            } else {
+                for src_r in sr_lo..=sr_hi {
+                    if let Some(rel_r) = map_rel_row(src_r) {
+                        let rr = dst_rows.at(rel_r);
+                        plan_protected_paste_format_runs(
+                            &mut self.styles,
+                            before_sheet,
+                            rr,
+                            rr,
+                            cc,
+                            imported,
+                            &mut prot_cache,
+                            &mut planned,
+                        );
+                    }
+                }
+            }
+        }
+        let dst_sh = &mut self.sheets[dst_si];
+        for (cc, seg_lo, seg_hi, final_sid) in planned {
+            dst_sh.set_style_rect(seg_lo, cc, seg_hi, cc, final_sid);
+        }
+    }
+
+    /// Reset `(dst_rows, c1..=c2)` to source default style `0` on a protected sheet while
+    /// preserving every destination cell's original `(locked, hidden)` flags from `before_sheet`.
+    pub fn apply_protected_format_reset_rows(
+        &mut self,
+        dst_si: usize,
+        before_sheet: &Sheet,
+        c1: u32,
+        c2: u32,
+        dst_rows: &MappedRows,
+    ) {
+        if dst_si >= self.sheets.len() || c1 > c2 {
+            return;
+        }
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
+        let mut reset_runs: Vec<(u32, u32, u32, u16)> = Vec::new();
+        for cc in c1..=c2 {
+            for run in dst_rows.runs() {
+                plan_protected_paste_format_runs(
+                    &mut self.styles,
+                    before_sheet,
+                    run.phys_start,
+                    run.phys_end,
+                    cc,
+                    0,
+                    &mut prot_cache,
+                    &mut reset_runs,
+                );
+            }
+        }
+        let dst_sh = &mut self.sheets[dst_si];
+        for (cc, seg_lo, seg_hi, final_sid) in reset_runs {
+            dst_sh.set_style_rect(seg_lo, cc, seg_hi, cc, final_sid);
+        }
+    }
+
+    /// Reset explicit sparse target coordinates to source default style `0` on a protected
+    /// sheet while preserving each cell's original `(locked, hidden)` flags from `old_styles`.
+    pub fn apply_protected_format_reset_cells(
+        &mut self,
+        dst_si: usize,
+        old_styles: &std::collections::HashMap<(u32, u32), u16>,
+    ) {
+        if dst_si >= self.sheets.len() || old_styles.is_empty() {
+            return;
+        }
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
+        let mut updates: Vec<(u32, u32, u16)> = Vec::with_capacity(old_styles.len());
+        for (&(rr, cc), &old_sid) in old_styles {
+            let (locked, hidden) = {
+                let st = self.styles.get(old_sid);
+                (st.locked, st.hidden)
+            };
+            let final_sid =
+                intern_protected_format_id(&mut self.styles, locked, hidden, 0, &mut prot_cache);
+            updates.push((rr, cc, final_sid));
+        }
+        let dst_sh = &mut self.sheets[dst_si];
+        for (rr, cc, final_sid) in updates {
+            dst_sh.set_style(rr, cc, final_sid);
+        }
+    }
 }
 
 // ============================================================================
@@ -4142,5 +4513,75 @@ mod tests {
             ),
             MultiPasteOutcome::Oversized { .. }
         ));
+    }
+
+    #[test]
+    fn h1_touches_cuts_and_remaining_ranges_handle_non_monotonic_non_band_rects() {
+        use std::collections::BTreeSet;
+
+        // 1) Non-monotonic r2: tall rect first, short rect second (valid disjoint_physical_rects output).
+        let non_mono = vec![(0, 0, 10, 0), (1, 5, 2, 5)];
+        assert!(
+            touches_cuts((5, 0, 5, 0), &non_mono),
+            "touches_cuts must detect overlap with tall earlier rect when later rect has smaller r2"
+        );
+        assert!(touches_cuts((2, 5, 2, 5), &non_mono));
+        assert!(!touches_cuts((5, 2, 5, 4), &non_mono));
+
+        // 2) Exact 2D subtraction for non-band disjoint_physical_rects (MultiPasteTarget::Blocks).
+        let plain = Sheet::new("Plain");
+        let MultiPasteOutcome::Target(target) = resolve_multi_selection_paste(
+            &plain,
+            2,
+            2,
+            &[(0, 0, 5, 1), (2, 3, 3, 4)],
+            RowFilterMode::FilterAndUserWhenFiltered,
+            1_000,
+        ) else {
+            panic!("expected multi-paste target");
+        };
+        let cuts = target.disjoint_physical_rects();
+        assert_eq!(cuts, vec![(0, 0, 5, 1), (2, 3, 3, 4)]);
+        let base = (0, 0, 5, 5);
+        assert!(touches_cuts((4, 1, 4, 1), &cuts));
+        let rem = remaining_ranges(&[base], &cuts);
+        assert!(
+            rects_are_pairwise_disjoint(&rem),
+            "remaining_ranges must return pairwise-disjoint rects: {rem:?}"
+        );
+        let mut actual_cells: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for &(r1, c1, r2, c2) in &rem {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    assert!(
+                        actual_cells.insert((r, c)),
+                        "duplicate cell ({r},{c}) in {rem:?}"
+                    );
+                }
+            }
+        }
+        let mut expected_cells: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for r in 0..=5 {
+            for c in 0..=5 {
+                let in_cut = (c <= 1) || ((2..=3).contains(&r) && (3..=4).contains(&c));
+                if !in_cut {
+                    expected_cells.insert((r, c));
+                }
+            }
+        }
+        assert_eq!(actual_cells, expected_cells);
+
+        // 3) mapped_ranges_with_rows handles non-monotonic masks without dropping overlaps.
+        let rows = MappedRows::contiguous(0, 11).unwrap();
+        let mapped = mapped_ranges_with_rows(
+            &[(5, 0, 5, 0)],
+            0,
+            (11, 1),
+            (11, 1),
+            &rows,
+            false,
+            Some(&non_mono),
+        );
+        assert_eq!(mapped, vec![(5, 0, 5, 0)]);
     }
 }

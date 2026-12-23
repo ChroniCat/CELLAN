@@ -328,8 +328,8 @@ pub fn parse_tag(tag: &str) -> Option<SheetProtection> {
     let allowed = |name: &str| -> bool {
         matches!(attr(name).as_deref(), Some("0") | Some("false"))
     };
-    let objects = attr("objects").map(|v| v == "1").unwrap_or(true);
-    let scenarios = attr("scenarios").map(|v| v == "1").unwrap_or(true);
+    let objects = attr("objects").map(|v| v == "1" || v == "true").unwrap_or(true);
+    let scenarios = attr("scenarios").map(|v| v == "1" || v == "true").unwrap_or(true);
     let perms = ProtPerms {
         // 选择默认允许：只有显式 1 才是禁止
         select_locked: !matches!(attr("selectLockedCells").as_deref(), Some("1") | Some("true")),
@@ -693,5 +693,28 @@ mod tests {
         // 同一口令两次结果一致，且长度异或参与
         assert_eq!(legacy_hash("abc"), legacy_hash("abc"));
         assert_ne!(legacy_hash("abc"), legacy_hash("abd"));
+    }
+
+    #[test]
+    fn parse_tag_accepts_true_boolean_for_objects_and_scenarios() {
+        let protected = parse_tag(
+            r#"<sheetProtection sheet="true" objects="true" scenarios="true"/>"#,
+        )
+        .expect("should parse true booleans");
+        assert!(protected.sheet);
+        assert!(protected.objects);
+        assert!(protected.scenarios);
+        assert!(!protected.perms.edit_objects);
+        assert!(!protected.perms.edit_scenarios);
+
+        let allowed = parse_tag(
+            r#"<sheetProtection sheet="1" objects="false" scenarios="0"/>"#,
+        )
+        .expect("should parse false/0 booleans");
+        assert!(allowed.sheet);
+        assert!(!allowed.objects);
+        assert!(!allowed.scenarios);
+        assert!(allowed.perms.edit_objects);
+        assert!(allowed.perms.edit_scenarios);
     }
 }

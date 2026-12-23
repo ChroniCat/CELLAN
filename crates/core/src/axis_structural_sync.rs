@@ -615,6 +615,156 @@ fn valid_axis_size_diffs(diffs: &[(u32, u32, Option<f32>)], limit: u32) -> bool 
     true
 }
 
+/// Deterministic post-operation metadata digests captured on `after` so undo
+/// CAS refuses cleanly (preserving history) if a peer modified any of these
+/// metadata collections since commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostOpMetaDigests {
+    pub merges: u64,
+    pub filter: u64,
+    pub hidden_rows: u64,
+    pub pivots: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cf: Vec<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dv: Vec<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparklines: Vec<(usize, u64)>,
+    pub notes: u64,
+    pub threads: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<(usize, u64)>,
+}
+
+struct MetaDigestWriter(u64);
+
+impl MetaDigestWriter {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+impl std::io::Write for MetaDigestWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn digest_json<T: Serialize + ?Sized>(value: &T) -> u64 {
+    let mut w = MetaDigestWriter::new();
+    let _ = serde_json::to_writer(&mut w, value);
+    w.finish()
+}
+
+fn digest_sheet_notes(sh: &Sheet) -> u64 {
+    let mut items: Vec<(u32, u32, &str, &str)> = sh
+        .notes
+        .iter()
+        .map(|(k, n)| (k.row, k.col, n.author.as_str(), n.text.as_str()))
+        .collect();
+    items.sort_unstable();
+    digest_json(&items)
+}
+
+fn digest_sheet_threads(sh: &Sheet) -> u64 {
+    let mut items: Vec<(u32, u32, bool, &Vec<crate::notes::ThreadEntry>)> = sh
+        .threads
+        .iter()
+        .map(|(k, t)| (k.row, k.col, t.resolved, &t.entries))
+        .collect();
+    items.sort_unstable_by_key(|&(r, c, ..)| (r, c));
+    digest_json(&items)
+}
+
+fn digest_sheet_hyperlinks(sh: &Sheet) -> u64 {
+    let mut items: Vec<((u32, u32), &Hyperlink)> =
+        sh.hyperlinks.iter().map(|(&pos, l)| (pos, l)).collect();
+    items.sort_unstable_by_key(|&(pos, _)| pos);
+    digest_json(&items)
+}
+
+impl PostOpMetaDigests {
+    pub(crate) fn capture(wb: &Workbook, sheet: usize) -> Option<Self> {
+        let sh = wb.sheets.get(sheet)?;
+        let merges = digest_json(&sh.merges[..]);
+        let filter = digest_json(&sh.filter.as_ref().map(OverlayFilter::capture));
+        let hidden_rows = digest_json(&sh.hidden_rows.intervals());
+        let pivots = {
+            let mut w = MetaDigestWriter::new();
+            w.write_bytes(&crate::pivot_sync::pivots_digest(wb));
+            let _ = serde_json::to_writer(&mut w, &wb.pivots_removed_parts);
+            let _ = serde_json::to_writer(&mut w, &wb.pivot_shifts);
+            w.finish()
+        };
+        let cf = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(si, s)| (si, digest_json(&s.cf)))
+            .collect();
+        let dv = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(si, s)| (si, digest_json(&s.dv)))
+            .collect();
+        let sparklines = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(si, s)| (si, digest_json(&crate::peer_meta::canonical_sparklines(&s.sparklines))))
+            .collect();
+        let notes = digest_sheet_notes(sh);
+        let threads = digest_sheet_threads(sh);
+        let hyperlinks = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(si, s)| (si, digest_sheet_hyperlinks(s)))
+            .collect();
+        Some(Self {
+            merges,
+            filter,
+            hidden_rows,
+            pivots,
+            cf,
+            dv,
+            sparklines,
+            notes,
+            threads,
+            hyperlinks,
+        })
+    }
+
+    pub(crate) fn valid(&self, sheet_count: usize) -> bool {
+        let ok = |v: &[(usize, u64)]| {
+            v.len() <= sheet_count
+                && v.iter().all(|&(si, _)| si < sheet_count)
+                && v.windows(2).all(|w| w[0].0 < w[1].0)
+        };
+        ok(&self.cf) && ok(&self.dv) && ok(&self.sparklines) && ok(&self.hyperlinks)
+    }
+
+    pub(crate) fn matches(&self, wb: &Workbook, sheet: usize) -> bool {
+        Self::capture(wb, sheet).as_ref() == Some(self)
+    }
+}
+
 /// Sparse portable delta that turns `inverse_shift(after_wb)` into bit-for-bit semantic
 /// equality with `before_wb` across all 16 `CoordParticipant`s + `biff8_row_ops`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -706,6 +856,10 @@ pub struct PortableStructuralUndoDelta {
     /// Column operations of the same journal with their place in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub biff8_col_ops: Vec<(u32, BiffRowOp)>,
+    /// Optional post-operation metadata digests for undo CAS verification
+    /// (`DeleteBandRowsPatch` verifies merges/filter/hidden_rows/pivots/cf/dv/sparklines/notes/threads/hyperlinks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_op_meta_digests: Option<Box<PostOpMetaDigests>>,
 }
 
 impl PortableStructuralUndoDelta {
@@ -1342,7 +1496,22 @@ impl PortableStructuralUndoDelta {
         {
             return false;
         }
+        if let Some(digests) = &self.post_op_meta_digests
+            && !digests.valid(sheet_count)
+        {
+            return false;
+        }
         true
+    }
+
+    pub(crate) fn capture_post_op_meta_digests(&mut self, sheet: usize, after: &Workbook) {
+        self.post_op_meta_digests = PostOpMetaDigests::capture(after, sheet).map(Box::new);
+    }
+
+    pub(crate) fn post_op_meta_matches(&self, wb: &Workbook, sheet: usize) -> bool {
+        self.post_op_meta_digests
+            .as_deref()
+            .is_none_or(|digests| digests.matches(wb, sheet))
     }
 
     pub(crate) fn apply(
@@ -4208,6 +4377,9 @@ impl SubtotalPatch {
             SubtotalIntent::Remove { .. } => !old_rows.is_empty(),
             SubtotalIntent::Apply { opts, .. } => opts.replace_existing && !old_rows.is_empty(),
         };
+        let old_intervals = will_delete_old
+            .then(|| coalesce_sorted_rows(&old_rows))
+            .unwrap_or_default();
         if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
             if matches!(intent, SubtotalIntent::Apply { .. }) && !prot.can(ProtOp::InsertRows) {
                 return Err("工作表已受保护，不允许插入行以执行分类汇总".into());
@@ -4218,9 +4390,13 @@ impl SubtotalPatch {
             if rect_has_any_locked_cell(wb, sh, region) {
                 return Err("分类汇总区域包含锁定单元格，无法执行".into());
             }
+            if will_delete_old
+                && crate::subtotal::row_intervals_have_any_locked_cell(wb, sh, &old_intervals)
+            {
+                return Err("待删除的原有分类汇总行包含锁定单元格，无法执行".into());
+            }
         }
         if will_delete_old {
-            let old_intervals = coalesce_sorted_rows(&old_rows);
             crate::room_tx::validate_delete_row_intervals_on_workbook(wb, sheet, &old_intervals)?;
         }
 
@@ -4645,6 +4821,15 @@ impl SubtotalPatch {
                 if rect_has_any_locked_cell(wb, sh, region) {
                     return Err("分类汇总区域包含锁定单元格，无法执行".into());
                 }
+                if !self.delete_intervals.is_empty()
+                    && crate::subtotal::row_intervals_have_any_locked_cell(
+                        wb,
+                        sh,
+                        &self.delete_intervals,
+                    )
+                {
+                    return Err("待删除的原有分类汇总行包含锁定单元格，无法执行".into());
+                }
             }
             if !self.delete_intervals.is_empty() {
                 crate::room_tx::validate_delete_row_intervals_on_workbook(
@@ -4660,6 +4845,12 @@ impl SubtotalPatch {
                     self.insert_positions.clone(),
                 );
                 if self.delete_intervals.is_empty() {
+                    crate::subtotal::validate_subtotal_insert_positions(
+                        wb,
+                        self.sheet,
+                        &self.insert_positions,
+                    )
+                    .map_err(|e| e.to_string())?;
                     tx.preflight(wb).map_err(|e| e.message().to_string())?;
                 } else {
                     let mut check_wb = wb.clone();
@@ -4668,6 +4859,12 @@ impl SubtotalPatch {
                         self.sheet,
                         &self.delete_intervals,
                     );
+                    crate::subtotal::validate_subtotal_insert_positions(
+                        &check_wb,
+                        self.sheet,
+                        &self.insert_positions,
+                    )
+                    .map_err(|e| e.to_string())?;
                     tx.preflight(&check_wb).map_err(|e| e.message().to_string())?;
                 }
             }
@@ -4681,6 +4878,11 @@ impl SubtotalPatch {
                 if !reinserts.is_empty() && !prot.can(ProtOp::InsertRows) {
                     return Err("工作表已受保护，不允许恢复被删除的分类汇总行".into());
                 }
+                if !undo_dels.is_empty()
+                    && crate::subtotal::row_intervals_have_any_locked_cell(wb, sh, &undo_dels)
+                {
+                    return Err("待撤销的分类汇总行包含锁定单元格，无法撤销".into());
+                }
             }
             if !undo_dels.is_empty() {
                 crate::room_tx::validate_delete_row_intervals_on_workbook(
@@ -4690,8 +4892,14 @@ impl SubtotalPatch {
                 )?;
             }
             if !reinserts.is_empty() {
-                let tx = CoordTransform::from_multi_insert(self.sheet, Axis::Row, reinserts);
+                let tx = CoordTransform::from_multi_insert(self.sheet, Axis::Row, reinserts.clone());
                 if undo_dels.is_empty() {
+                    crate::subtotal::validate_subtotal_insert_positions(
+                        wb,
+                        self.sheet,
+                        &reinserts,
+                    )
+                    .map_err(|e| e.to_string())?;
                     tx.preflight(wb).map_err(|e| e.message().to_string())?;
                 } else {
                     let mut check_wb = wb.clone();
@@ -4700,6 +4908,12 @@ impl SubtotalPatch {
                         self.sheet,
                         &undo_dels,
                     );
+                    crate::subtotal::validate_subtotal_insert_positions(
+                        &check_wb,
+                        self.sheet,
+                        &reinserts,
+                    )
+                    .map_err(|e| e.to_string())?;
                     tx.preflight(&check_wb).map_err(|e| e.message().to_string())?;
                 }
             }
@@ -6572,5 +6786,41 @@ mod tests {
         assert!(patch.apply(&mut replica, true));
         assert!(patch.apply(&mut replica, false));
         assert_eq!(replica.sheets[0].row_styles, wb.sheets[0].row_styles);
+    }
+
+    #[test]
+    fn subtotal_patch_rejects_locked_cells_outside_region_on_deleted_summary_rows() {
+        let mut wb = Workbook::new_blank();
+        let unlocked = wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("组".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("额".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            // Existing subtotal summary row at row 2 inside region A1:B3.
+            sh.set(2, 0, Cell { value: Value::Text("A 汇总".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(10.0), formula: Some("=SUBTOTAL(9,B2:B2)".into()) });
+            // Unlock every cell inside region A1:B3, while column D (outside region!) stays locked by default.
+            for r in 0..=2u32 {
+                for c in 0..=1u32 {
+                    sh.set_style(r, c, unlocked);
+                }
+            }
+            sh.set(2, 3, Cell { value: Value::Text("受保护侧栏".into()), formula: None });
+            let mut perms = crate::protection::ProtPerms::select_only();
+            perms.insert_rows = true;
+            perms.delete_rows = true;
+            sh.protection = Some(crate::protection::SheetProtection {
+                perms,
+                ..Default::default()
+            });
+        }
+        let intent = SubtotalIntent::Remove {
+            sheet: 0,
+            region: (0, 0, 2, 1),
+        };
+        let err = SubtotalPatch::prepare(&wb, &intent).unwrap_err();
+        assert!(err.contains("锁定"), "expected locked-row error, got: {err}");
     }
 }

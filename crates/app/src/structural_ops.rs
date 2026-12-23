@@ -414,6 +414,13 @@ pub(crate) trait StructuralOpsHost {
     fn edit_blocked(&mut self) -> bool;
     fn waiting_for_shared_snapshot(&mut self) -> bool;
     fn prot_denied(&mut self, op: ProtOp, what: &str) -> bool;
+    fn range_edit_allowed(
+        &self,
+        _sheet_id: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool {
+        !pr.has_password()
+    }
     fn sel_blocked_at(&self, r: u32, c: u32) -> bool;
     fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool;
     fn extend_selection_to(&mut self, target: (u32, u32)) -> bool;
@@ -4311,26 +4318,28 @@ pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
             return false;
         }
         let anchor = capture_filter_viewport_anchor(host, None);
-        let (before_filter, before_hidden, before_filter_dirty) = {
+        let (before_filter, before_hidden, before_filter_dirty, before_adv) = {
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(si);
             let before = (
                 sh.ordinary_filter().cloned(),
                 sh.hidden_rows.clone(),
                 sh.filter_dirty,
+                sh.in_place_advanced_filter,
             );
             if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
                 return false;
             }
             before
         };
-        if !record_sheet_filter_undo(
+        if !record_sheet_filter_undo_with_adv(
             host,
             "清除高级筛选",
             before_filter,
             before_hidden,
             before_filter_dirty,
             true,
+            before_adv,
         ) {
             return false;
         }
@@ -4343,19 +4352,24 @@ pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
         return false;
     }
     let anchor = capture_filter_viewport_anchor(host, Some(range));
-    let before_filter_dirty = host.ctx_mut().wb.sheet(si).filter_dirty;
+    let (before_filter_dirty, before_adv) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        (sh.filter_dirty, sh.in_place_advanced_filter)
+    };
     let Some((before_filter, before_hidden, _)) =
         host.ctx_mut().wb.clear_filter_criteria_for_range(si, range)
     else {
         return false;
     };
-    if !record_filter_undo_for_range(
+    if !record_filter_undo_for_range_with_adv(
         host,
         "清除筛选条件",
         Some(before_filter),
         before_hidden,
         before_filter_dirty,
         false,
+        before_adv,
         range,
     ) {
         return false;
@@ -4372,6 +4386,50 @@ pub(crate) fn record_filter_undo_for_range(
     before_hidden: HiddenIndices,
     before_filter_dirty: bool,
     explicit_hidden: bool,
+    range: grid::CellRect,
+) -> bool {
+    record_filter_undo_for_range_inner(
+        host,
+        label,
+        before,
+        before_hidden,
+        before_filter_dirty,
+        explicit_hidden,
+        None,
+        range,
+    )
+}
+
+pub(crate) fn record_filter_undo_for_range_with_adv(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before: Option<Filter>,
+    before_hidden: HiddenIndices,
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
+    before_adv: bool,
+    range: grid::CellRect,
+) -> bool {
+    record_filter_undo_for_range_inner(
+        host,
+        label,
+        before,
+        before_hidden,
+        before_filter_dirty,
+        explicit_hidden,
+        Some(before_adv),
+        range,
+    )
+}
+
+fn record_filter_undo_for_range_inner(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before: Option<Filter>,
+    before_hidden: HiddenIndices,
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
+    before_adv: Option<bool>,
     range: grid::CellRect,
 ) -> bool {
     let table_info = {
@@ -4391,13 +4449,14 @@ pub(crate) fn record_filter_undo_for_range(
             })
     };
     let Some((si, name, after, after_hidden)) = table_info else {
-        return record_sheet_filter_undo(
+        return record_sheet_filter_undo_inner(
             host,
             label,
             before,
             before_hidden,
             before_filter_dirty,
             explicit_hidden,
+            before_adv,
         );
     };
     if before == after {
@@ -4470,7 +4529,49 @@ pub(crate) fn record_sheet_filter_undo(
     before_filter_dirty: bool,
     explicit_hidden: bool,
 ) -> bool {
-    let (si, sel, after_filter, after_hidden) = {
+    record_sheet_filter_undo_inner(
+        host,
+        label,
+        before_filter,
+        before_hidden,
+        before_filter_dirty,
+        explicit_hidden,
+        None,
+    )
+}
+
+/// 带显式 `before_adv`（原地高级筛选标记）的工作表筛选撤销记录入口，
+/// 避免撤回普通筛选/重新应用筛选时把过期表格筛选误判为原地高级筛选。
+pub(crate) fn record_sheet_filter_undo_with_adv(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before_filter: Option<Filter>,
+    before_hidden: HiddenIndices,
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
+    before_adv: bool,
+) -> bool {
+    record_sheet_filter_undo_inner(
+        host,
+        label,
+        before_filter,
+        before_hidden,
+        before_filter_dirty,
+        explicit_hidden,
+        Some(before_adv),
+    )
+}
+
+fn record_sheet_filter_undo_inner(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before_filter: Option<Filter>,
+    before_hidden: HiddenIndices,
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
+    before_adv: Option<bool>,
+) -> bool {
+    let (si, sel, after_filter, after_hidden, after_adv) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
@@ -4479,10 +4580,12 @@ pub(crate) fn record_sheet_filter_undo(
             *ctx.sel,
             sh.ordinary_filter().cloned(),
             sh.hidden_rows.clone(),
+            sh.in_place_advanced_filter,
         )
     };
     let vis_changed = before_hidden != after_hidden;
-    if before_filter == after_filter && !vis_changed {
+    let adv_changed = before_adv.is_some_and(|b| b != after_adv);
+    if before_filter == after_filter && !vis_changed && !adv_changed {
         return true;
     }
     let shared = host.only_shared_cell_edits();
@@ -4501,12 +4604,22 @@ pub(crate) fn record_sheet_filter_undo(
                 SheetMetaKind::sheet_filter(before_filter.as_ref(), after_filter.as_ref())
             };
             if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
-                ctx.wb.restore_sheet_filter(
-                    si,
-                    before_filter.clone(),
-                    before_hidden.clone(),
-                    before_filter_dirty,
-                );
+                if let Some(b_adv) = before_adv {
+                    ctx.wb.restore_sheet_filter_with_adv(
+                        si,
+                        before_filter.clone(),
+                        before_hidden.clone(),
+                        before_filter_dirty,
+                        b_adv,
+                    );
+                } else {
+                    ctx.wb.restore_sheet_filter(
+                        si,
+                        before_filter.clone(),
+                        before_hidden.clone(),
+                        before_filter_dirty,
+                    );
+                }
                 true
             } else {
                 false
@@ -4531,6 +4644,7 @@ pub(crate) fn record_sheet_filter_undo(
             sheet: si,
             filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
             filter_hidden_explicit: explicit_hidden,
+            filter_adv_flags: before_adv.map(|b| (b, after_adv)),
             ..Default::default()
         },
         recalc,
@@ -4636,26 +4750,28 @@ pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
             return false;
         }
         let anchor = capture_filter_viewport_anchor(host, None);
-        let (before_filter, before_hidden, before_filter_dirty) = {
+        let (before_filter, before_hidden, before_filter_dirty, before_adv) = {
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(si);
             let before = (
                 sh.ordinary_filter().cloned(),
                 sh.hidden_rows.clone(),
                 sh.filter_dirty,
+                sh.in_place_advanced_filter,
             );
             if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
                 return false;
             }
             before
         };
-        if !record_sheet_filter_undo(
+        if !record_sheet_filter_undo_with_adv(
             host,
             "关闭高级筛选",
             before_filter,
             before_hidden,
             before_filter_dirty,
             true,
+            before_adv,
         ) {
             return false;
         }
@@ -4671,18 +4787,23 @@ fn disable_filter_range(host: &mut impl StructuralOpsHost, si: usize, range: gri
         return false;
     }
     let anchor = capture_filter_viewport_anchor(host, Some(range));
-    let before_filter_dirty = host.ctx_mut().wb.sheet(si).filter_dirty;
+    let (before_filter_dirty, before_adv) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        (sh.filter_dirty, sh.in_place_advanced_filter)
+    };
     let Some((before, before_hidden, _)) = host.ctx_mut().wb.disable_filter_for_range(si, range)
     else {
         return false;
     };
-    if !record_filter_undo_for_range(
+    if !record_filter_undo_for_range_with_adv(
         host,
         "关闭筛选",
         Some(before),
         before_hidden,
         before_filter_dirty,
         false,
+        before_adv,
         range,
     ) {
         return false;
@@ -4715,12 +4836,13 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
         return false;
     }
     let anchor = capture_filter_viewport_anchor(host, target_range);
-    let (before_filter, before_hidden, before_filter_dirty, n, changed, after_range) = {
+    let (before_filter, before_hidden, before_filter_dirty, before_adv, n, changed, after_range) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let before_filter = sh.ordinary_filter().cloned();
         let before_hidden = sh.hidden_rows.clone();
         let before_filter_dirty = sh.filter_dirty;
+        let before_adv = sh.in_place_advanced_filter;
         let Some((n, changed)) = ctx.wb.reapply_sheet_filters(si) else {
             return false;
         };
@@ -4737,19 +4859,21 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
             before_filter,
             before_hidden,
             before_filter_dirty,
+            before_adv,
             n,
             changed,
             after_range,
         )
     };
     if changed {
-        if !record_sheet_filter_undo(
+        if !record_sheet_filter_undo_with_adv(
             host,
             "重新应用筛选",
             before_filter,
             before_hidden,
             before_filter_dirty,
             true,
+            before_adv,
         ) {
             return false;
         }
@@ -4833,22 +4957,24 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             if block_unsynced_filter_edit(host, range, "启用表格筛选") {
                 return;
             }
-            let (before_filter_dirty, before_hidden) = {
+            let (before_filter_dirty, before_adv, before_hidden) = {
                 let ctx = host.ctx_mut();
                 let si = *ctx.sheet_idx;
                 let dirty = ctx.wb.sheet(si).filter_dirty;
+                let adv = ctx.wb.sheet(si).in_place_advanced_filter;
                 let Some(bh) = ctx.wb.start_table_filter(si, &name, range) else {
                     return;
                 };
-                (dirty, bh)
+                (dirty, adv, bh)
             };
-            if !record_filter_undo_for_range(
+            if !record_filter_undo_for_range_with_adv(
                 host,
                 "启用表格筛选",
                 None,
                 before_hidden,
                 before_filter_dirty,
                 false,
+                before_adv,
                 range,
             ) {
                 return;
@@ -4880,28 +5006,30 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
                 return;
             }
             let anchor = capture_filter_viewport_anchor(host, Some((r1, c1, r2, c2)));
-            let (before_filter, before_hidden, before_filter_dirty, was_adv) = {
+            let (before_filter, before_hidden, before_filter_dirty, was_adv, before_adv) = {
                 let ctx = host.ctx_mut();
                 if ctx.wb.sheet(si).overlaps_any_table((r1, c1, r2, c2)) {
                     *ctx.status = "普通筛选区域不能与已有表格重叠".into();
                     return;
                 }
                 let before_filter_dirty = ctx.wb.sheet(si).filter_dirty;
+                let before_adv = ctx.wb.sheet(si).in_place_advanced_filter;
                 let was_adv = ctx.wb.has_in_place_advanced_filter(si);
                 let Some((before_filter, before_hidden, _)) =
                     ctx.wb.start_ordinary_filter(si, (r1, c1, r2, c2))
                 else {
                     return;
                 };
-                (before_filter, before_hidden, before_filter_dirty, was_adv)
+                (before_filter, before_hidden, before_filter_dirty, was_adv, before_adv)
             };
-            if !record_sheet_filter_undo(
+            if !record_sheet_filter_undo_with_adv(
                 host,
                 "启用自动筛选",
                 before_filter,
                 before_hidden,
                 before_filter_dirty,
                 was_adv,
+                before_adv,
             ) {
                 return;
             }
@@ -5603,7 +5731,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     if !host.flush_before_ordered_change() {
         return false;
     }
-    let next_is_sort = host.ctx_mut().undo.next_is_sort(redo);
+    let next_needs_filter_recalc = host.ctx_mut().undo.next_needs_filter_recalc(redo);
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
     if next_changes_table_filter && table_filter_sync_unavailable(host) {
         return false;
@@ -5613,9 +5741,21 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         return false;
     }
     if (next_changes_table_filter || next_changes_sheet_filter)
-        && host.prot_denied(ProtOp::AutoFilter, "使用自动筛选")
+        && let Some(target_si) = host.ctx_mut().undo.next_filter_target_sheet(redo)
     {
-        return false;
+        let denied = {
+            let ctx = host.ctx_mut();
+            ctx.wb.sheets.get(target_si).and_then(|sh| {
+                sh.protection
+                    .as_ref()
+                    .filter(|p| p.sheet && !p.can(ProtOp::AutoFilter))
+                    .map(|_| sh.name.clone())
+            })
+        };
+        if let Some(sheet_name) = denied {
+            *host.ctx_mut().status = format!("工作表「{sheet_name}」受保护，不能使用自动筛选");
+            return false;
+        }
     }
     if redo {
         let in_collab_or_lost = {
@@ -5684,6 +5824,30 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     let filter_undo_anchor = is_filter_meta.then(|| capture_filter_viewport_anchor(host, None));
     let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
+    let password_ranges: Vec<(u64, sheetcore::protection::ProtectedRange)> = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheets
+            .iter()
+            .filter(|sh| sh.protection.as_ref().is_some_and(|p| p.sheet))
+            .flat_map(|sh| {
+                sh.protected_ranges
+                    .iter()
+                    .filter(|pr| pr.has_password())
+                    .map(move |pr| (sh.identity, pr.clone()))
+            })
+            .collect()
+    };
+    let granted_ranges: Vec<(u64, sheetcore::protection::ProtectedRange)> = password_ranges
+        .into_iter()
+        .filter(|(sid, pr)| host.range_edit_allowed(*sid, pr))
+        .collect();
+    let range_allowed = |sid: u64, pr: &sheetcore::protection::ProtectedRange| -> bool {
+        !pr.has_password()
+            || granted_ranges
+                .iter()
+                .any(|(g_sid, g_pr)| *g_sid == sid && g_pr == pr)
+    };
 
     let (
         applied,
@@ -5743,6 +5907,12 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 crate::app_state::StatusLevel::Warn,
                 "协作期间不能撤销或重做整表结构，请先断开协作".into(),
             );
+            return false;
+        }
+        // Atomic sheet/workbook protection check BEFORE mutating or popping ANY history entry
+        // (covers offline & collab across all variants, including PivotUndoEdit, Meta, Structure, SheetTab).
+        if let Err(msg) = ctx.undo.check_next_protection(ctx.wb, redo, &range_allowed) {
+            *ctx.status = msg;
             return false;
         }
         let pivot_undo_snapshot = (is_pivot && (ctx.net.is_some() || ctx.collab.room_lost))
@@ -5837,30 +6007,67 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 return false;
             }
         }
-        // 协作时：只回退仍然是我改成的样子的格子
+        // Transient collaborative edit-lock pre-check BEFORE popping or stripping any history entry:
+        // if another peer temporarily holds an edit lock on an affected cell, refuse cleanly and
+        // leave the entry intact on its original stack so the user can retry once the lock clears.
         let site = ctx.net.map(|n| n.site);
+        let my_site = site.unwrap_or(0);
+        if let Some(net_ref) = ctx.net {
+            let locks = &ctx.collab.locks;
+            let lock_hit = ctx.undo.next_transient_lock_conflict(
+                redo,
+                |sheet, row, col| {
+                    locks.is_locked_by_other(sheet, row, col, my_site)
+                        || net_ref.host_lock_conflict_cells(sheet, &[(row, col)]).is_some()
+                },
+                |sheet, rect| {
+                    if let Some((_, _, r, c)) = net_ref.host_lock_conflict_rect(sheet, rect) {
+                        return Some((r, c));
+                    }
+                    locks.iter().find_map(|((si, r, c), _)| {
+                        (si == sheet
+                            && (rect.0..=rect.2).contains(&r)
+                            && (rect.1..=rect.3).contains(&c)
+                            && locks.is_locked_by_other(si, r, c, my_site))
+                        .then_some((r, c))
+                    })
+                },
+            );
+            if let Some((si, r, c)) = lock_hit {
+                let verb = if redo { "重做" } else { "撤销" };
+                *ctx.status = if let Some((holder_site, holder_name, lr, lc)) =
+                    net_ref.host_lock_conflict_cells(si, &[(r, c)])
+                {
+                    if holder_site == 0 {
+                        format!("{holder_name}，无法{verb}，已保留历史记录")
+                    } else {
+                        format!(
+                            "{holder_name} 正在编辑 {}，无法{verb}，已保留历史记录",
+                            sheetcore::cell_name(lr, lc)
+                        )
+                    }
+                } else {
+                    format!(
+                        "其他成员正在编辑 {}，无法{verb}，已保留历史记录",
+                        sheetcore::cell_name(r, c)
+                    )
+                };
+                return false;
+            }
+        }
+        // 协作时：只回退仍然是我改成的样子的格子（永久 LWW 归属冲突；临时编辑锁已在上方原子拦截）
         let owner = ctx.collab.peer.as_ref();
         let permutation = site.and_then(|_| ctx.undo.next_sort_permutation(redo));
         // CellDelta still checks expected style and sheet identity. A style-only
         // replay must respect leases but neither claim nor rebroadcast the value.
         let style_only = site.map(|_| ctx.undo.next_style_only_cells(redo)).unwrap_or_default();
-        let my_site = site.unwrap_or(0);
-        let locks = &ctx.collab.locks;
-        let net_ref = ctx.net;
         let guard = |sheet: usize, row: u32, col: u32, _cur: &Cell| {
-            if locks.is_locked_by_other(sheet, row, col, my_site) {
-                return false;
-            }
-            if let Some(n) = net_ref {
-                if n.host_lock_conflict_cells(sheet, &[(row, col)]).is_some() {
-                    return false;
-                }
-            }
             site.is_none()
                 || owner.is_some_and(|p| {
-                    style_only.contains(&(sheet, row, col)) || p.cells
-                        .get(&(sheet, row, col))
-                        .is_none_or(|op| op.site == my_site)
+                    style_only.contains(&(sheet, row, col))
+                        || p.cells
+                            .get(&(sheet, row, col))
+                            .is_none_or(|op| op.site == my_site)
                 })
         };
         let undo_entry_id = if redo {
@@ -5901,9 +6108,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             .collect();
         let prev_sheet_id = ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity);
         let applied = if redo {
-            ctx.undo.redo_workbook(ctx.wb, guard)
+            ctx.undo.redo_workbook_with_access(ctx.wb, &range_allowed, guard)
         } else {
-            ctx.undo.undo_workbook(ctx.wb, guard)
+            ctx.undo.undo_workbook_with_access(ctx.wb, &range_allowed, guard)
         };
         let Some(applied) = applied else {
             *ctx.status = if changes_dv {
@@ -5933,8 +6140,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             );
             return false;
         }
-        if applied.skipped > 0 && applied.touched_count() == 0 && applied.refresh_sizes.is_none() {
-            *ctx.status = if cell_shift {
+        let atomic_refused = ctx.undo.take_atomic_refused();
+        if applied.skipped > 0
+            && applied.touched_count() == 0
+            && applied.refresh_sizes.is_none()
+            && !ctx.undo.has_pending_meta_sync()
+        {
+            *ctx.status = if cell_shift || atomic_refused {
                 format!(
                     "关联单元格已更改或被锁定，无法整体{}，已保留历史记录",
                     if redo { "重做" } else { "撤销" }
@@ -5953,15 +6165,18 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 }
             }
         }
+        let filter_adv_explicit = ctx.undo.take_filter_adv_explicit();
         let meta_sync = ctx.undo.take_meta_sync();
-        for (si, kind) in &meta_sync {
-            if matches!(
-                kind,
-                SheetMetaKind::SheetFilter { .. }
-                    | SheetMetaKind::TableFilter { .. }
-                    | SheetMetaKind::AutoFilter { .. }
-            ) {
-                ctx.wb.sync_in_place_advanced_filter_flag(*si);
+        if !filter_adv_explicit {
+            for (si, kind) in &meta_sync {
+                if matches!(
+                    kind,
+                    SheetMetaKind::SheetFilter { .. }
+                        | SheetMetaKind::TableFilter { .. }
+                        | SheetMetaKind::AutoFilter { .. }
+                ) {
+                    ctx.wb.sync_in_place_advanced_filter_flag(*si);
+                }
             }
         }
         let meta_recalc = ctx.undo.take_needs_recalc();
@@ -6080,7 +6295,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let need = applied.touched_count() > 0
             && !had_adv_before
             && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
-                (next_is_sort || !sh.tables.is_empty()) && sh.filters().any(|f| f.has_any_active())
+                (next_needs_filter_recalc || !sh.tables.is_empty())
+                    && sh.filters().any(|f| f.has_any_active())
                     // 结构快照已恢复高级筛选与表格筛选的并集，单独重算表格会丢失前者。
                     && !(applied.structural && applied.coord_changed && ctx.wb.has_in_place_advanced_filter(sheet))
             });
@@ -8760,5 +8976,121 @@ mod tests {
         host.sel_end = (1_048_575, 16_383);
         ungroup_rows(&mut host);
         assert!(host.wb.sheet(0).row_levels.is_empty());
+    }
+
+    #[test]
+    fn c1_apply_undo_checks_autofilter_on_entry_target_sheet_and_enforces_offline_pivot_protection() {
+        use sheetcore::protection::{SheetProtection, WorkbookProtection};
+        use sheetcore::sort_filter::Filter;
+
+        // 1) Filter undo targets Sheet1 (protected, AutoFilter denied) while active tab is Sheet0 (unprotected).
+        let mut host = MockStructuralHost::new();
+        host.wb.sheets.push(Sheet::new("Sheet2"));
+        host.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Text("H".into()), formula: None });
+        host.wb.sheet_mut(1).set(1, 0, Cell { value: Value::Number(1.0), formula: None });
+        let f_after = Filter::new(0, 0, 1, 0);
+        host.wb.sheet_mut(1).filter = Some(f_after.clone());
+        host.undo.push_meta(
+            "启用自动筛选",
+            (1, 0, 0),
+            MetaEdit {
+                sheet: 1,
+                filter: Some((None, Some(f_after), HiddenIndices::default(), HiddenIndices::default())),
+                ..Default::default()
+            },
+        );
+        host.wb.sheet_mut(1).protection = Some(SheetProtection::default());
+        host.sheet_idx = 0; // Unprotected active tab!
+        assert!(!apply_undo(&mut host, false), "must deny AutoFilter undo targeting protected Sheet2");
+        assert!(host.wb.sheet(1).filter.is_some(), "Sheet2 filter must remain untouched");
+        assert_eq!(host.undo.depth(), (1, 0), "denied filter undo must remain on done stack");
+
+        // 2) Offline PivotUndoEdit denied by ProtOp::PivotTables and by wb.protection.lock_structure.
+        let mut host2 = MockStructuralHost::new();
+        let piv_idx = host2.wb.sheets.len();
+        host2.wb.sheets.push(Sheet::new("PivSheet"));
+        let expected_sheets = host2.wb.sheets.len();
+        let inserted = host2.wb.sheet(piv_idx).clone();
+        host2.undo.push_pivot_edit(
+            "新建透视表",
+            (0, 0, 0),
+            sheetcore::undo::PivotUndoEdit {
+                relocation: None,
+                target_sheet: piv_idx,
+                inserted_sheets: vec![(piv_idx, inserted)],
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                linked_charts: Vec::new(),
+                pivots_before: Vec::new(),
+                pivots_after: Vec::new(),
+                removed_before: Vec::new(),
+                removed_after: Vec::new(),
+            },
+        );
+        host2.wb.protection = Some(WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(!apply_undo(&mut host2, false), "offline PivotUndoEdit inserting sheet must respect lock_structure");
+        assert_eq!(host2.wb.sheets.len(), expected_sheets);
+        assert_eq!(host2.undo.depth(), (1, 0));
+
+        host2.wb.protection = None;
+        host2.undo.clear();
+        host2.undo.push_pivot_edit(
+            "刷新透视表",
+            (0, 0, 0),
+            sheetcore::undo::PivotUndoEdit {
+                relocation: None,
+                target_sheet: 0,
+                inserted_sheets: Vec::new(),
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                linked_charts: Vec::new(),
+                pivots_before: Vec::new(),
+                pivots_after: Vec::new(),
+                removed_before: Vec::new(),
+                removed_after: Vec::new(),
+            },
+        );
+        host2.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+        assert!(!apply_undo(&mut host2, false), "offline PivotUndoEdit must respect ProtOp::PivotTables");
+        assert_eq!(host2.undo.depth(), (1, 0));
+    }
+
+    #[test]
+    fn c2_reapply_filter_undo_restores_explicit_adv_flag_without_misclassifying_stale_table_filter() {
+        let mut host = MockStructuralHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("B".into()), formula: None });
+            let mut tf = sheetcore::sort_filter::Filter::new(0, 0, 2, 0);
+            tf.allows.insert(0, ["A".to_string()].into_iter().collect());
+            let tbl = sheetcore::table::Table {
+                name: "Table1".into(),
+                display: "Table1".into(),
+                range: (0, 0, 2, 0),
+                columns: vec!["Name".into()],
+                column_ids: vec![1],
+                filter: Some(Box::new(tf)),
+                ..Default::default()
+            };
+            sh.tables.push(tbl);
+            // Stale hidden row 2 (before edit row 2 was "B", now edited to "A" so reapply unhides row 2).
+            sh.hidden_rows.insert(2);
+            sh.set(2, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.in_place_advanced_filter = false;
+        }
+        assert!(reapply_filter(&mut host));
+        assert!(host.wb.sheet(0).hidden_rows.is_empty());
+        assert!(!host.wb.sheet(0).in_place_advanced_filter);
+        assert!(apply_undo(&mut host, false), "undo reapply_filter must succeed");
+        assert!(host.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(
+            !host.wb.sheet(0).in_place_advanced_filter,
+            "undoing reapply_filter on stale table filter must keep in_place_advanced_filter = false"
+        );
     }
 }

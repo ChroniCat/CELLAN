@@ -742,6 +742,8 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) has_filter: bool,
     pub(crate) filter_has_criteria: bool,
     pub(crate) blocked: bool,
+    pub(crate) can_filter: bool,
+    pub(crate) can_sort: bool,
     pub(crate) paste_ok: bool,
     pub(crate) merge_ok: bool,
     pub(crate) unmerge_ok: bool,
@@ -832,7 +834,15 @@ pub(crate) fn build_cell_ctx_menu_rows(
             CtxAct::OpenHyperlink => input.open_link_ok,
             CtxAct::ClearHyperlinks => input.del_link_ok,
             CtxAct::DeletePicturesAndTextBoxes => input.del_obj_ok,
-            CtxAct::ClearFilter | CtxAct::ReapplyFilter => input.filter_has_criteria && !input.blocked,
+            CtxAct::SortAsc | CtxAct::SortDesc | CtxAct::SortCustom => input.can_sort,
+            CtxAct::ToggleFilter
+            | CtxAct::DisableFilter
+            | CtxAct::FilterByCellValue
+            | CtxAct::FilterByCellFillColor
+            | CtxAct::FilterByCellFontColor => input.can_filter,
+            CtxAct::ClearFilter | CtxAct::ReapplyFilter => {
+                input.filter_has_criteria && input.can_filter
+            }
             _ => !input.blocked,
         }
     };
@@ -1064,6 +1074,8 @@ pub(crate) struct HeadCtxMenuInput {
     pub(crate) is_col: bool,
     pub(crate) clicked_idx: u32,
     pub(crate) blocked: bool,
+    pub(crate) can_filter: bool,
+    pub(crate) can_sort: bool,
     pub(crate) paste_ok: bool,
     pub(crate) del_note_ok: bool,
     pub(crate) del_dv_ok: bool,
@@ -1087,6 +1099,8 @@ impl HeadCtxMenuInput {
             is_col,
             clicked_idx: 0,
             blocked: false,
+            can_filter: true,
+            can_sort: true,
             paste_ok: true,
             del_note_ok: false,
             del_dv_ok: false,
@@ -1632,8 +1646,10 @@ pub(crate) fn build_head_ctx_menu_rows(input: &HeadCtxMenuInput) -> Vec<CtxRow> 
             CtxAct::ClearValidation => input.del_dv_ok,
             CtxAct::ClearHyperlinks => input.del_link_ok,
             CtxAct::DeletePicturesAndTextBoxes => input.del_obj_ok,
+            CtxAct::HeadSortAsc | CtxAct::HeadSortDesc | CtxAct::SortCustom => input.can_sort,
+            CtxAct::ToggleFilter | CtxAct::DisableFilter => input.can_filter,
             CtxAct::ClearFilter | CtxAct::ReapplyFilter => {
-                input.filter_has_criteria && !input.blocked
+                input.filter_has_criteria && input.can_filter
             }
             _ => !input.blocked,
         }
@@ -2685,6 +2701,8 @@ mod tests {
             has_filter: false,
             filter_has_criteria: false,
             blocked: false,
+            can_filter: true,
+            can_sort: true,
             paste_ok: true,
             merge_ok: true,
             unmerge_ok: false,
@@ -3050,5 +3068,68 @@ mod tests {
             host.ops.last(),
             Some(&CtxHostOp::InsertInterleavedAxis { is_col: false })
         );
+    }
+
+    #[test]
+    fn h12_protected_sheet_ctx_menu_allows_filter_and_sort_via_explicit_caps() {
+        // Cell menu on locked cells (`blocked = true`) with AutoFilter + Sort permitted.
+        let mut cell_in = default_cell_input();
+        cell_in.blocked = true;
+        cell_in.has_filter = true;
+        cell_in.filter_has_criteria = true;
+        cell_in.can_filter = true;
+        cell_in.can_sort = true;
+        cell_in.paste_ok = false;
+        cell_in.merge_ok = false;
+        let cell_rows = build_cell_ctx_menu_rows(&cell_in, None);
+        assert!(!find_row(&cell_rows, CtxAct::Cut).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::SortAsc).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::SortDesc).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::SortCustom).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::FilterByCellValue).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::FilterByCellFillColor).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::FilterByCellFontColor).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::ClearFilter).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::ReapplyFilter).unwrap().enabled);
+        assert!(find_row(&cell_rows, CtxAct::DisableFilter).unwrap().enabled);
+
+        // When `can_filter = false` / `can_sort = false`, those entries are disabled even if unlocked.
+        let mut denied_cell = default_cell_input();
+        denied_cell.blocked = false;
+        denied_cell.has_filter = true;
+        denied_cell.filter_has_criteria = true;
+        denied_cell.can_filter = false;
+        denied_cell.can_sort = false;
+        let denied_cell_rows = build_cell_ctx_menu_rows(&denied_cell, None);
+        assert!(!find_row(&denied_cell_rows, CtxAct::SortAsc).unwrap().enabled);
+        assert!(!find_row(&denied_cell_rows, CtxAct::SortCustom).unwrap().enabled);
+        assert!(!find_row(&denied_cell_rows, CtxAct::FilterByCellValue).unwrap().enabled);
+        assert!(!find_row(&denied_cell_rows, CtxAct::ClearFilter).unwrap().enabled);
+        assert!(!find_row(&denied_cell_rows, CtxAct::DisableFilter).unwrap().enabled);
+
+        // Column header menu on locked cells (`blocked = true`) with AutoFilter + Sort permitted.
+        let mut head_in = HeadCtxMenuInput::default_for(true);
+        head_in.blocked = true;
+        head_in.paste_ok = false;
+        head_in.can_hide = false;
+        head_in.has_filter = true;
+        head_in.filter_has_criteria = true;
+        head_in.can_filter = true;
+        head_in.can_sort = true;
+        let head_rows = build_head_ctx_menu_rows(&head_in);
+        assert!(!find_row(&head_rows, CtxAct::Cut).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::HeadSortAsc).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::HeadSortDesc).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::SortCustom).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::ClearFilter).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::ReapplyFilter).unwrap().enabled);
+        assert!(find_row(&head_rows, CtxAct::DisableFilter).unwrap().enabled);
+
+        head_in.can_filter = false;
+        head_in.can_sort = false;
+        let denied_head_rows = build_head_ctx_menu_rows(&head_in);
+        assert!(!find_row(&denied_head_rows, CtxAct::HeadSortAsc).unwrap().enabled);
+        assert!(!find_row(&denied_head_rows, CtxAct::ClearFilter).unwrap().enabled);
+        assert!(!find_row(&denied_head_rows, CtxAct::DisableFilter).unwrap().enabled);
     }
 }

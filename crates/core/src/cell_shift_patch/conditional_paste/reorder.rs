@@ -200,7 +200,72 @@ fn baseline(wb: &Workbook, si: usize, rect: Rect) -> ([u8; 32], bool) {
             inputs.update(b"dynamic");
         }
     }
+    // Include in-range manually hidden rows only when present so ordinary Gen 6
+    // digests remain unchanged when no manual hidden rows intersect `rect`.
+    if sheet.hidden_rows_user.intersects_range(r1, r2) {
+        inputs.update(b"hidden_rows_user");
+        for &(lo, hi) in sheet.hidden_rows_user.intervals() {
+            if hi < r1 {
+                continue;
+            }
+            if lo > r2 {
+                break;
+            }
+            inputs.update(lo.max(r1).to_le_bytes());
+            inputs.update(hi.min(r2).to_le_bytes());
+        }
+    }
     (inputs.finalize().into(), declared)
+}
+
+fn diff_hidden_rows_user_in_range(
+    before: &crate::layout::HiddenIndices,
+    after: &crate::layout::HiddenIndices,
+    r1: u32,
+    r2: u32,
+) -> Vec<(u32, bool, bool)> {
+    if before == after {
+        return Vec::new();
+    }
+    let collect = |set: &crate::layout::HiddenIndices| -> Vec<u32> {
+        let mut rows = Vec::new();
+        for &(lo, hi) in set.intervals() {
+            if hi < r1 {
+                continue;
+            }
+            if lo > r2 {
+                break;
+            }
+            rows.extend(lo.max(r1)..=hi.min(r2));
+        }
+        rows
+    };
+    let a = collect(before);
+    let b = collect(after);
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x == y => {
+                i += 1;
+                j += 1;
+            }
+            (Some(&x), Some(&y)) if x < y => {
+                out.push((x, true, false));
+                i += 1;
+            }
+            (Some(&x), None) => {
+                out.push((x, true, false));
+                i += 1;
+            }
+            (_, Some(&y)) => {
+                out.push((y, false, true));
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 impl ReorderGuard {
@@ -219,6 +284,20 @@ impl ConditionalPastePatch {
     ) -> Option<Self> {
         let mut patch = Self::between(before, after, si, false, false)?;
         patch.carry_manual_formula_values(before, after);
+        let hidden_diff = diff_hidden_rows_user_in_range(
+            &before.sheet(si).hidden_rows_user,
+            &after.sheet(si).hidden_rows_user,
+            rect.0,
+            rect.2,
+        );
+        if hidden_diff.len() > MAX_ENTRIES {
+            return None;
+        }
+        if !hidden_diff.is_empty()
+            && let Some(ps) = patch.sheets.iter_mut().find(|s| s.sheet == si)
+        {
+            ps.hidden_rows_user = hidden_diff;
+        }
         let (prior, old_declared) = baseline(before, si, rect);
         let (next, new_declared) = baseline(after, si, rect);
         if old_declared || new_declared {
@@ -359,4 +438,56 @@ fn room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests()
     assert!(wide.reorder_formula_values_match(&wb));
     wb.sheet_mut(0).cf.blocks[0].ranges.push((0, 1, 1, 1));
     assert!(!wide.reorder_formula_values_match(&wb));
+}
+
+#[test]
+fn h11_reorder_patch_tracks_hidden_rows_user_roundtrip_and_cas() {
+    let mut before = Workbook::new_blank();
+    {
+        let sh = before.sheet_mut(0);
+        sh.set(0, 0, Cell { value: crate::Value::Text("A".into()), formula: None });
+        sh.set(1, 0, Cell { value: crate::Value::Text("A".into()), formula: None });
+        sh.set(2, 0, Cell { value: crate::Value::Text("B".into()), formula: None });
+        sh.hidden_rows_user.insert(1);
+        sh.hidden_rows_user.insert(2);
+    }
+    let mut after = before.clone();
+    {
+        let sh = after.sheet_mut(0);
+        sh.set(1, 0, Cell { value: crate::Value::Text("B".into()), formula: None });
+        sh.set(2, 0, Cell::default());
+        sh.hidden_rows_user.remove(&2);
+        // Row 1 now holds surviving "B" (hidden); row 2 cleared & unhidden.
+    }
+    let rect = (0, 0, 2, 0);
+    let patch = ConditionalPastePatch::between_reorder(&before, &after, 0, rect, true)
+        .expect("dedup reorder patch");
+    assert!(!patch.is_empty());
+    assert_eq!(patch.sheets[0].hidden_rows_user, vec![(2, true, false)]);
+
+    // Wire serde roundtrip preserves `hidden_rows_user` and replays Forward / Undo / Redo.
+    let wire = serde_json::to_vec(&patch).unwrap();
+    let decoded: ConditionalPastePatch = serde_json::from_slice(&wire).unwrap();
+    let mut replica = before.clone();
+    assert!(decoded.apply(&mut replica, true));
+    assert!(replica.sheet(0).hidden_rows_user.contains(&1));
+    assert!(!replica.sheet(0).hidden_rows_user.contains(&2));
+    assert!(decoded.apply(&mut replica, false));
+    assert!(replica.sheet(0).hidden_rows_user.contains(&1));
+    assert!(replica.sheet(0).hidden_rows_user.contains(&2));
+    assert!(decoded.apply(&mut replica, true));
+    assert!(!replica.sheet(0).hidden_rows_user.contains(&2));
+
+    // Concurrent peer toggling a manual hidden row in `rect` fails CAS.
+    let mut stale = before.clone();
+    stale.sheet_mut(0).hidden_rows_user.remove(&1);
+    assert!(!decoded.matches(&stale, true));
+
+    // Hidden-rows-user-only reorder is NOT treated as empty.
+    let mut hidden_only_after = before.clone();
+    hidden_only_after.sheet_mut(0).hidden_rows_user.remove(&2);
+    let hidden_only = ConditionalPastePatch::between_reorder(&before, &hidden_only_after, 0, rect, true)
+        .expect("hidden-only reorder patch");
+    assert!(!hidden_only.is_empty());
+    assert_eq!(hidden_only.sheets[0].hidden_rows_user, vec![(2, true, false)]);
 }

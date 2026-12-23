@@ -284,8 +284,20 @@ pub fn plan_lookup(
         found.push(resolve(src, rows, req));
     }
 
-    // 新增列放在录入表所有内容的右边，不会压到旁边的数据。
-    let used_right = dst.used_bounds().map_or(0, |b| b.3).max(req.target.cols.1);
+    // 新增列放在录入表所有内容的右边，不会压到旁边的数据（同时计入覆盖表行的合并区域右边界）。
+    let table_r1 = req.target.header.map_or(req.target.rows.0, |h| h.min(req.target.rows.0));
+    let table_r2 = req.target.header.map_or(req.target.rows.1, |h| h.max(req.target.rows.1));
+    let merge_right = dst
+        .merges
+        .iter()
+        .filter(|&&(mr1, _, mr2, _)| mr1 <= table_r2 && mr2 >= table_r1)
+        .map(|&(_, _, _, mc2)| mc2)
+        .max();
+    let used_right = dst
+        .used_bounds()
+        .map_or(0, |b| b.3)
+        .max(req.target.cols.1)
+        .max(merge_right.unwrap_or(0));
     let mut next_col = used_right + 1;
     let columns: Vec<(u32, u32, bool)> = req
         .columns
@@ -338,6 +350,9 @@ pub fn plan_lookup(
             }
             let from_style = src.style_of(sr, sc);
             if fresh {
+                if anchor(dst, row, col) != (row, col) {
+                    continue;
+                }
                 let base = dst.style_of(row, look);
                 plan.filled += 1;
                 plan.writes.push(LookupWrite {
@@ -395,6 +410,9 @@ pub fn plan_lookup(
     if let Some(header) = req.target.header {
         let base = dst.style_of(header, look);
         for &(from, col, _) in columns.iter().filter(|c| c.2) {
+            if anchor(dst, header, col) != (header, col) {
+                continue;
+            }
             let title = req.source.header.map_or_else(String::new, |h| {
                 let (r, c) = anchor(src, h, from);
                 format_cell_display(src, &book.styles, book.date_system, r, c)
@@ -454,7 +472,7 @@ fn extend_look(dst: &Sheet, req: &LookupRequest, plan: &mut LookupPlan) {
             continue;
         }
         for &(col, _) in &plan.new_columns {
-            if !written.contains(&(row, col)) {
+            if !written.contains(&(row, col)) && anchor(dst, row, col) == (row, col) {
                 plan.writes.push(LookupWrite { row, col, value: None, style: Some((base, base)) });
             }
         }
@@ -787,5 +805,34 @@ mod tests {
         let plan = run(&wb, &request(&wb, &[(0, 0)], &[(1, Some(1))]));
         assert_eq!(plan.filled, 60_000);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn lookup_fresh_column_skips_overlapping_merges_and_never_writes_merge_slaves() {
+        let mut target = sheet("名单", 0, &[&["编号", "姓名"], &["1", "甲"], &["2", "乙"]]);
+        // Empty merge B1:E3 extends past used_bounds().3 (col 1) across table rows 0..=2.
+        target.merges.push((0, 1, 2, 4));
+        let source = sheet("档案", 0, &[&["编号", "部门"], &["1", "财务"], &["2", "研发"]]);
+        let wb = book(target, source);
+
+        let req = request(&wb, &[(0, 0)], &[(1, None)]);
+        let plan = run(&wb, &req);
+        assert_eq!(plan.new_columns.len(), 1);
+        assert_eq!(
+            plan.new_columns[0].0, 5,
+            "fresh column must be placed past rightmost overlapping merge col 4"
+        );
+        assert_eq!(at(&plan, 0, 5), Some(Value::text("部门")));
+        assert_eq!(at(&plan, 1, 5), Some(Value::text("财务")));
+        assert_eq!(at(&plan, 2, 5), Some(Value::text("研发")));
+        for w in &plan.writes {
+            assert_eq!(
+                anchor(&wb.sheets[0], w.row, w.col),
+                (w.row, w.col),
+                "lookup must never write into a merge slave cell ({}, {})",
+                w.row,
+                w.col
+            );
+        }
     }
 }

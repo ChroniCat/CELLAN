@@ -178,7 +178,7 @@ pub(super) fn rects_have_any_locked_with_ranges(
 }
 
 /// Fast early-exit check: returns true if ANY cell in `rect` outside authorized edit ranges is locked.
-pub(super) fn rect_has_any_locked_with_ranges(
+pub(crate) fn rect_has_any_locked_with_ranges(
     wb: &Workbook,
     sheet: &Sheet,
     rect: (u32, u32, u32, u32),
@@ -208,7 +208,7 @@ pub(super) fn rect_has_any_locked_with_ranges(
 
 /// Fast early-exit check: returns true if ANY cell in `rect` is unlocked (either by style or by an
 /// authorized edit range).
-pub(super) fn rect_has_any_unlocked_with_ranges(
+pub(crate) fn rect_has_any_unlocked_with_ranges(
     wb: &Workbook,
     sheet: &Sheet,
     rect: (u32, u32, u32, u32),

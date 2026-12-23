@@ -1503,6 +1503,7 @@ impl SheetApp {
             filter,
             filter_table,
             filter_hidden_explicit: _,
+            filter_adv_flags: _,
             tables,
             outline,
             rich,
@@ -1903,8 +1904,9 @@ impl SheetApp {
     }
 
     /// Atomically commit pre-evaluated Data Table cells and legacy array registration as one
-    /// single undoable `TxIntent::DataTable` transaction, preflighting both cell write access
-    /// and collaborative `LegacyArrays` metadata admission before mutating any state.
+    /// single undoable `TxIntent::DataTable` transaction, preflighting target-sheet access
+    /// (`AccessRequirements` + `preflight_access`), pivots, merges, filter-hidden rows, CSE
+    /// array indivisibility, and collaborative `LegacyArrays` admission before mutating any state.
     pub(crate) fn execute_data_table_tx(
         &mut self,
         sheet: usize,
@@ -1913,9 +1915,59 @@ impl SheetApp {
         label: &str,
     ) -> Result<bool, String> {
         let (or1, oc1, or2, oc2) = out_rect;
-        let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
-        if !self.write_preflight(&out_keys, label) {
+        if sheet >= self.wb.sheets.len() {
+            let msg = "目标工作表不存在".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if or1 > or2
+            || oc1 > oc2
+            || or2 >= sheetcore::sync::MAX_ROWS
+            || oc2 >= sheetcore::sync::MAX_COLS
+            || cells.iter().any(|&((r, c), _)| {
+                r >= sheetcore::sync::MAX_ROWS || c >= sheetcore::sync::MAX_COLS
+            })
+        {
+            let msg = "模拟运算表输出区域坐标无效".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        let mut req = AccessRequirements::for_sheet(sheet).with_content_rect(out_rect);
+        for &(pos, _) in &cells {
+            if pos.0 < or1 || pos.0 > or2 || pos.1 < oc1 || pos.1 > oc2 {
+                req.content_cells.push(pos);
+            }
+        }
+        if self.preflight_access(&req, label).is_err() {
             return Err(self.status.clone());
+        }
+        if self.rect_overlaps_any_pivot(sheet, out_rect)
+            || cells
+                .iter()
+                .any(|&((r, c), _)| self.rect_overlaps_any_pivot(sheet, (r, c, r, c)))
+        {
+            let msg = format!("不能修改数据透视表结果，不能{label}");
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        {
+            let sh = self.wb.sheet(sheet);
+            if !sh.merges.overlapping_rect(or1, oc1, or2, oc2).is_empty()
+                || cells
+                    .iter()
+                    .any(|&((r, c), _)| sh.merges.at(r, c).is_some())
+            {
+                let msg = format!("不能在合并单元格区域内{label}");
+                self.status = msg.clone();
+                return Err(msg);
+            }
+            if sh.hidden_rows.intersects_range(or1, or2)
+                || cells.iter().any(|&((r, _), _)| sh.hidden_rows.contains(&r))
+            {
+                let msg = format!("目标区域包含筛选隐藏行，不能{label}");
+                self.status = msg.clone();
+                return Err(msg);
+            }
         }
         let before_arrays = self
             .wb
@@ -1923,7 +1975,14 @@ impl SheetApp {
             .ok_or_else(|| "目标工作表不存在".to_string())?;
         let mut after_arrays = before_arrays.clone();
         let anchor = sheetcore::model::CellRef::new(or1, oc1);
-        after_arrays.retain(|(a, _)| *a != anchor);
+        after_arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
+            if a == anchor {
+                return false;
+            }
+            let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
+            let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
+            !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
+        });
         after_arrays.push((anchor, out_rect));
         after_arrays.sort_unstable_by_key(|&(a, rect)| (a.row, a.col, rect));
         if before_arrays != after_arrays {
@@ -2840,6 +2899,82 @@ impl SheetApp {
         Ok(())
     }
 
+    /// Check Gen 6 `LegacyArrays` collaborative admission when a local content edit on
+    /// `sheet` will remove one or more fully-covered legacy CSE array entries.
+    fn preflight_clear_covered_arrays_in_room(
+        &mut self,
+        sheet: usize,
+        content_coords: &[(u32, u32)],
+        label: &str,
+    ) -> Result<(), TxError> {
+        if sheet >= self.wb.sheets.len()
+            || self.wb.sheet(sheet).arrays.is_empty()
+            || content_coords.is_empty()
+        {
+            return Ok(());
+        }
+        let mut sorted = content_coords.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut after_arrays = self.wb.sheet(sheet).arrays.clone();
+        if !sheetcore::tx::remove_fully_covered_arrays(&mut after_arrays, &sorted) {
+            return Ok(());
+        }
+        if self.net.is_none() && !self.doc.collab.room_lost {
+            return Ok(());
+        }
+        let before = sheetcore::tx::canonical_legacy_arrays(&self.wb.sheet(sheet).arrays);
+        let after = sheetcore::tx::canonical_legacy_arrays(&after_arrays);
+        if before == after {
+            return Ok(());
+        }
+        let kind = SheetMetaKind::LegacyArrays { before, after };
+        let Some(net) = self.net.as_ref() else {
+            let msg = format!("协作连接已中断，暂无法同步清除数组公式，不能{label}");
+            self.set_status_warn(msg);
+            return Err(TxError::CollabRejected);
+        };
+        if self.doc.collab.room_lost
+            || !net.is_live()
+            || (!net.hosting && !self.doc.collab.joined_doc)
+        {
+            let msg = format!("协作连接尚未就绪或已中断，暂无法同步清除数组公式，不能{label}");
+            self.set_status_warn(msg);
+            return Err(TxError::CollabRejected);
+        }
+        if !net.supports_peer_eq_meta() {
+            let msg = format!(
+                "当前协作房间存在旧版客户端，暂不支持实时同步清除数组公式，不能{label}"
+            );
+            self.set_status_warn(msg);
+            return Err(TxError::CollabRejected);
+        }
+        if !net.can_send_peer_eq_meta(sheet, &kind) {
+            let msg = format!("数组公式同步超出单帧限制或连接不可用，不能{label}");
+            self.set_status_warn(msg);
+            return Err(TxError::CollabRejected);
+        }
+        if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
+            self.set_status_warn(err);
+            return Err(TxError::WriteBlocked);
+        }
+        Ok(())
+    }
+
+    fn content_coords_clear_any_array(&self, sheet: usize, content_coords: &[(u32, u32)]) -> bool {
+        if sheet >= self.wb.sheets.len()
+            || self.wb.sheet(sheet).arrays.is_empty()
+            || content_coords.is_empty()
+        {
+            return false;
+        }
+        let mut sorted = content_coords.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut after_arrays = self.wb.sheet(sheet).arrays.clone();
+        sheetcore::tx::remove_fully_covered_arrays(&mut after_arrays, &sorted)
+    }
+
     /// Check the two permissions independently. A style-only target can be locked for
     /// content, and a target that receives both kinds of edits must pass both checks.
     pub(crate) fn preflight_cell_write_access(
@@ -2924,6 +3059,7 @@ impl SheetApp {
                 req = req.with_format_cells();
             }
             self.preflight_access(&req, label)?;
+            self.preflight_clear_covered_arrays_in_room(sheet, &req.content_cells, label)?;
         }
         Ok(PreparedEdit {
             guard,
@@ -3158,6 +3294,19 @@ impl SheetApp {
         let prepared = self.prepare_cell_batch_tx_with_options(intent, label, None, true)?;
         if clears_target_rich && (self.net.is_some() || self.doc.collab.room_lost) {
             prepared.guard.verify(self)?;
+            let content_coords: Vec<(u32, u32)> = prepared
+                .intent
+                .writes
+                .iter()
+                .filter(|w| w.cell.is_some())
+                .map(|w| (w.row, w.col))
+                .collect();
+            if self.content_coords_clear_any_array(sheet, &content_coords) {
+                self.status = format!(
+                    "协作房间内暂不支持在覆盖数组公式的同时清除富文本，请先清除数组公式后再{label}"
+                );
+                return Err(TxError::CollabRejected);
+            }
             let mut draft = self.wb.clone();
             let commit = WorkbookTx::execute_with_label(
                 &mut draft,
@@ -3231,9 +3380,28 @@ impl SheetApp {
                 Ok(ValuesBatchOutcome::Committed(outcome))
             };
         }
+        let sheet = intent.sheet;
+        let clears_cse_array = in_room
+            && sheet < self.wb.sheets.len()
+            && !self.wb.sheet(sheet).arrays.is_empty()
+            && {
+                let coords: Vec<(u32, u32)> = intent
+                    .writes
+                    .iter()
+                    .filter(|w| w.cell.is_some())
+                    .map(|w| (w.row, w.col))
+                    .collect();
+                self.content_coords_clear_any_array(sheet, &coords)
+            };
         let tx = TxIntent::SheetPaste(Box::new(intent));
         WorkbookTx::preflight(&self.wb, &tx)?;
         if in_room {
+            if clears_cse_array {
+                self.status = format!(
+                    "协作房间内暂不支持通过复合粘贴覆盖数组公式，请先清除数组公式后再{label}"
+                );
+                return Err(TxError::CollabRejected);
+            }
             let mut draft = self.wb.clone();
             let commit =
                 WorkbookTx::execute_with_label(&mut draft, tx, Some(label.into()), focus)?;
@@ -3561,12 +3729,55 @@ impl SheetApp {
         } else {
             "设置斜线表头"
         };
+        if sheet >= self.wb.sheets.len() {
+            let msg = "目标工作表不存在".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.rect_overlaps_any_pivot(sheet, plan.rect) {
+            let msg = format!("不能修改数据透视表结果，不能{label}");
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if plan.cell_text.is_some() {
+            let sh = self.wb.sheet(sheet);
+            let (r, c) = plan.anchor;
+            if sh.input_state(r, c).is_spill_tail() {
+                let msg = format!("目标单元格位于动态数组溢出区域，不能{label}");
+                self.status = msg.clone();
+                return Err(msg);
+            }
+            if sh.arrays.iter().any(|&(_, (ar1, ac1, ar2, ac2))| {
+                let (r1, r2) = (ar1.min(ar2), ar1.max(ar2));
+                let (c1, c2) = (ac1.min(ac2), ac1.max(ac2));
+                r >= r1 && r <= r2 && c >= c1 && c <= c2
+            }) {
+                let msg = format!("不能修改数组公式区域，不能{label}");
+                self.status = msg.clone();
+                return Err(msg);
+            }
+        }
+        let mut req = AccessRequirements::for_sheet(sheet);
+        if plan.cell_text.is_some() {
+            req.content_cells.push(plan.anchor);
+        }
+        req.format_cell_coords.push(plan.anchor);
+        req.format_cells = true;
+        req.format_cols = plan.col_width.is_some();
+        req.format_rows = plan.row_height.is_some();
+        req.edit_objects = plan.next_textboxes.is_some();
+
         if self.net.is_some() || self.doc.collab.room_lost {
             if plan.next_textboxes.is_some() {
                 return Err(
                     "双斜线表头包含矢量斜线对象，暂不支持在实时协作房间内一步应用，请退出协作或使用单斜线模式"
                         .into(),
                 );
+            }
+            if self.doc.collab.room_lost {
+                let msg = format!("协作连接已中断，无法{label}");
+                self.status = msg.clone();
+                return Err(msg);
             }
             let mut paste = sheetcore::tx::SheetPasteIntent::new(sheet);
             let cell = plan.cell_text.as_ref().map(|t| {
@@ -3597,25 +3808,69 @@ impl SheetApp {
             if let Some((col_idx, w)) = plan.col_width {
                 paste.col_widths.push((col_idx, w));
             }
-            let mut req = AccessRequirements::for_sheet(sheet);
-            if plan.cell_text.is_some() {
-                req.content_cells.push(plan.anchor);
+            let outcome = self
+                .execute_sheet_paste_edit(
+                    paste,
+                    &req,
+                    label,
+                    (sheet, plan.anchor.0, plan.anchor.1),
+                )
+                .map_err(|e| match e {
+                    TxError::WriteBlocked | TxError::CollabRejected => self.status.clone(),
+                    TxError::NoOp => "当前斜线表头配置未产生变化".into(),
+                    other => format!("{label}失败：{other:?}"),
+                })?;
+            let mut row_height_applied = false;
+            if let Some((row_idx, after_h)) = plan.row_height
+                && after_h.is_finite()
+                && after_h > 0.0
+                && row_idx < sheetcore::sync::MAX_ROWS
+            {
+                let def_h = self.wb.sheet(sheet).rows.default_size();
+                let changes = self
+                    .wb
+                    .apply_row_height_changes(sheet, &[(row_idx, after_h, false)]);
+                let mut row_heights = Vec::new();
+                let mut row_height_auto = Vec::new();
+                let mut wire_updates = Vec::new();
+                for ch in &changes {
+                    let prev_h = ch.before.unwrap_or(def_h);
+                    let next_h = ch.after.unwrap_or(def_h);
+                    if (next_h - prev_h).abs() > 0.01 {
+                        row_heights.push((ch.row, ch.before, ch.after));
+                    }
+                    if ch.before_auto != ch.after_auto {
+                        row_height_auto.push((ch.row, ch.before_auto, ch.after_auto));
+                    }
+                    if (next_h - prev_h).abs() > 0.01 || ch.before_auto != ch.after_auto {
+                        wire_updates.push((ch.row, next_h, ch.after_auto));
+                    }
+                }
+                if !wire_updates.is_empty() {
+                    let edit = MetaEdit {
+                        sheet,
+                        row_heights,
+                        row_height_auto,
+                        ..MetaEdit::default()
+                    };
+                    let _ = self.commit_meta_tx(
+                        label,
+                        (sheet, plan.anchor.0, plan.anchor.1),
+                        edit,
+                        RecalcScope::None,
+                        true,
+                        vec![(sheet, SheetMetaKind::RowHeightsAuto(wire_updates))],
+                    );
+                    row_height_applied = true;
+                }
             }
-            req.format_cell_coords.push(plan.anchor);
-            req.format_cells = true;
-            req.format_cols = !paste.col_widths.is_empty();
-            self.execute_sheet_paste_edit(
-                paste,
-                &req,
-                label,
-                (sheet, plan.anchor.0, plan.anchor.1),
-            )
-            .map_err(|e| match e {
-                TxError::WriteBlocked | TxError::CollabRejected => self.status.clone(),
-                TxError::NoOp => "当前斜线表头配置未产生变化".into(),
-                other => format!("{label}失败：{other:?}"),
-            })?;
+            if matches!(outcome, ValuesBatchOutcome::NoOp) && !row_height_applied {
+                return Err("当前斜线表头配置未产生变化".into());
+            }
             return Ok(());
+        }
+        if self.preflight_access(&req, label).is_err() {
+            return Err(self.status.clone());
         }
         let focus = (sheet, plan.anchor.0, plan.anchor.1);
         self.execute_local_tx(
@@ -3630,6 +3885,12 @@ impl SheetApp {
         .map_err(|e| match e {
             TxError::WriteBlocked => "工作表或目标单元格受保护，无法修改斜线表头".into(),
             TxError::NoOp => "当前斜线表头配置未产生变化".into(),
+            TxError::Conflict(sheetcore::structural::CellShiftConflict::Pivot) => {
+                format!("不能修改数据透视表结果，不能{label}")
+            }
+            TxError::Conflict(sheetcore::structural::CellShiftConflict::ArrayOrSpill) => {
+                format!("不能修改数组公式区域，不能{label}")
+            }
             other => format!("{label}失败：{other:?}"),
         })
     }
@@ -3890,6 +4151,13 @@ impl SheetApp {
                 ..LocalCommitOptions::local_only()
             },
         );
+        if broadcast_touched && self.net.is_some() {
+            for (si, kind) in &outcome.collab_sync.meta {
+                if matches!(kind, SheetMetaKind::LegacyArrays { .. }) {
+                    self.mark_peer_eq_meta_synced(*si, kind, true);
+                }
+            }
+        }
         // Cell ops require an observed Host ACK; style ops advance the guest's
         // local watermark in `net.broadcast_style`. Both must pass Host receipts.
         // Never cover unbroadcast rich-run additions or arbitrary sheet metadata.
@@ -3899,9 +4167,13 @@ impl SheetApp {
             || !sync.overwritten_spills.is_empty()
             || !sync.rich.is_empty();
         let has_supported_sync = has_sent_cell_ops || !sync.styles.is_empty();
+        let meta_is_legacy_arrays_only = sync
+            .meta
+            .iter()
+            .all(|(_, kind)| matches!(kind, SheetMetaKind::LegacyArrays { .. }));
         if let Some(seq) = prior_seq
             && has_supported_sync
-            && sync.meta.is_empty()
+            && meta_is_legacy_arrays_only
             && !has_rich_additions
             && (!has_sent_cell_ops || self.doc.collab.peer.is_some())
             && self.doc.collab.outbox.latest_commit_seq() > seq
@@ -4566,6 +4838,10 @@ impl SheetApp {
                 drop_on_err(large, before, sheets, history);
                 return Err(err);
             }
+            if let Err(err) = self.preflight_clear_covered_arrays_in_room(si, keys, "全部替换") {
+                drop_on_err(large, before, sheets, history);
+                return Err(err);
+            }
         }
 
         Ok(PreparedReplacement {
@@ -4627,11 +4903,17 @@ impl SheetApp {
         } else {
             Vec::new()
         };
+        let was_shared_only = self.only_shared_cell_edits();
         // Large offline plans use Full/None recalc. No coordinate copy is
         // needed unless the outbox will actually consume it.
         let collect_keys = !prepared.large || (self.net.is_some() && self.doc.collab.peer.is_some());
         let mut all_keys = Vec::with_capacity(if collect_keys { prepared.changes } else { 0 });
         let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
+        let mut array_edits: Vec<sheetcore::undo::ArrayEdit> = Vec::new();
+        let mut synced_array_sheets: Vec<(
+            usize,
+            Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        )> = Vec::new();
         for (&si, (staged, keys)) in &mut prepared.sheets {
             let sh = &mut self.wb.sheets[si];
             let before_rich = crate::fill_ops::capture_rich_before_coords(sh, keys);
@@ -4674,6 +4956,22 @@ impl SheetApp {
                     sh.set(r, c, next);
                 }
             }
+            if !sh.arrays.is_empty() && !keys.is_empty() {
+                let mut sorted_keys = keys.clone();
+                sorted_keys.sort_unstable();
+                sorted_keys.dedup();
+                let before_arrays = sh.arrays.clone();
+                if sheetcore::tx::remove_fully_covered_arrays(&mut sh.arrays, &sorted_keys) {
+                    let before_canonical =
+                        sheetcore::tx::canonical_legacy_arrays(&before_arrays);
+                    array_edits.push(sheetcore::undo::ArrayEdit {
+                        sheet: si,
+                        before: before_arrays,
+                        after: sh.arrays.clone(),
+                    });
+                    synced_array_sheets.push((si, before_canonical));
+                }
+            }
             if let Some(sheet_rich) = crate::fill_ops::finish_rich_note_edit(si, sh, before_rich) {
                 sh.rich_dirty = true;
                 sh.bump_display_style_revision();
@@ -4691,7 +4989,11 @@ impl SheetApp {
 
         let status = prepared.status.clone();
         let changes = prepared.changes;
-        if let Some(history) = prepared.history.take() {
+        let cleared_any_arrays = !array_edits.is_empty();
+        if let Some(mut history) = prepared.history.take() {
+            if !array_edits.is_empty() {
+                history.set_arrays(array_edits);
+            }
             let rich_notes_for_cov = (!rich_notes.is_empty()).then(|| rich_notes.clone());
             self.record_revision_sample("全部替换", &prepared.sample, prepared.changes);
             self.undo.push_prepared_replacement_with_notes(
@@ -4699,7 +5001,9 @@ impl SheetApp {
                 &prepared.before,
                 (!rich_notes.is_empty()).then_some(rich_notes),
             );
-            let recalc = if prepared.large {
+            let recalc = if cleared_any_arrays {
+                RecalcScope::Full
+            } else if prepared.large {
                 let needs_full = prepared.formula_edit
                     || !self.doc.calc.deps_built
                     || !self.doc.calc.deps.is_empty()
@@ -4714,9 +5018,14 @@ impl SheetApp {
             } else {
                 RecalcScope::Cells(all_keys.clone())
             };
-            self.finish_post_mutation_effects(&recalc, false, true, false, None);
+            self.finish_post_mutation_effects(&recalc, cleared_any_arrays, true, false, None);
             if !all_keys.is_empty() {
                 self.enqueue_collab_cell_ops(&all_keys);
+            }
+            if (self.net.is_some() || self.doc.collab.room_lost) && !synced_array_sheets.is_empty() {
+                for (si, before_canonical) in synced_array_sheets {
+                    let _ = self.sync_legacy_arrays_meta(si, before_canonical, was_shared_only);
+                }
             }
             if let Some(sid) = prepared.replace_style {
                 let style = self.wb.styles.get(sid).clone();
@@ -7145,5 +7454,345 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(101.0));
         assert_eq!(app.wb.sheet(0).value(2, 2), sheetcore::Value::Number(102.0));
         assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::Value::Number(100.0));
+    }
+
+    #[test]
+    fn execute_data_table_tx_checks_target_sheet_protection_pivots_merges_hidden_and_rich() {
+        use sheetcore::model::{Cell, CellRef, Sheet, Value};
+        use sheetcore::pivot_parse::external::ExternalPivot;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::richtext::RichRun;
+
+        let _env = crate::test_env::TestEnv::new("h2-data-table-tx");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.sheet_idx = 0; // Active sheet is 0 (unprotected); target is sheet 1!
+
+        // Seed real 1-variable column data table inputs on sheet 1:
+        // A1 = col input (2), A2:A3 = input values (10, 20), B1 = "=A1*3", out_rect = B2:B3 (1,1,2,1).
+        {
+            let sh = app.wb.sheet_mut(1);
+            sh.set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        let dt_cells = sheetcore::formula::compute_data_table_snapshot(
+            &app.wb,
+            1,
+            (1, 1, 2, 1),
+            "=TABLE(,A1)",
+        );
+
+        // 1) Locked target sheet 1 must reject even though active sheet 0 is unprotected!
+        let mut prot = SheetProtection::default();
+        prot.sheet = true;
+        app.wb.sheet_mut(1).protection = Some(prot);
+        assert!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .is_err()
+        );
+        assert!(app.wb.sheet(1).arrays.is_empty());
+        app.wb.sheet_mut(1).protection = None;
+
+        // 2) Pivot overlap on sheet 1 rejected cleanly.
+        let sid1 = app.wb.sheet(1).identity;
+        app.wb.external_pivots.push(ExternalPivot::stub_for_test(
+            sid1,
+            "P1".into(),
+            "xl/pivotTables/p1.xml".into(),
+            (1, 1, 3, 2),
+        ));
+        assert!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .is_err()
+        );
+        app.wb.external_pivots.clear();
+
+        // 3) Partial CSE array overlap on sheet 1 rejected cleanly.
+        app.wb.sheet_mut(1).arrays.push((CellRef::new(1, 1), (1, 1, 2, 2)));
+        assert!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .is_err()
+        );
+        app.wb.sheet_mut(1).arrays.clear();
+
+        // 4) Merge & hidden row overlap on sheet 1 rejected cleanly.
+        app.wb.sheet_mut(1).merges.push((2, 1, 2, 2));
+        assert!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .is_err()
+        );
+        app.wb.sheet_mut(1).merges.clear();
+        app.wb.sheet_mut(1).hidden_rows.insert(1);
+        assert!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .is_err()
+        );
+        app.wb.sheet_mut(1).hidden_rows.clear();
+
+        // 5) Commit captures sh.rich and restores it on Undo; NoOp keeps sh.edited == false.
+        let runs = vec![RichRun {
+            bold: true,
+            ..RichRun::plain("rich")
+        }];
+        app.wb.sheet_mut(1).set(1, 1, Cell { value: Value::Text("rich".into()), formula: None });
+        app.wb.sheet_mut(1).rich.insert((1, 1), runs.clone());
+        assert_eq!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells.clone(), "模拟运算表")
+                .unwrap(),
+            true
+        );
+        assert!(app.wb.sheet(1).rich.is_empty());
+        assert_eq!(app.wb.sheet(1).arrays.len(), 1);
+
+        app.wb.sheet_mut(1).edited = false;
+        assert_eq!(
+            app.execute_data_table_tx(1, (1, 1, 2, 1), dt_cells, "模拟运算表")
+                .unwrap(),
+            false
+        );
+        assert!(!app.wb.sheet(1).edited);
+
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(1).rich.get(&(1, 1)), Some(&runs));
+        assert!(app.wb.sheet(1).arrays.is_empty());
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(1).rich.is_empty());
+        assert_eq!(app.wb.sheet(1).arrays.len(), 1);
+    }
+
+    #[test]
+    fn execute_diagonal_header_tx_enforces_offline_guards_and_online_row_height_and_spill_guard() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::diagonal_header::DiagonalHeaderPlan;
+        use sheetcore::model::{CellRef, Value};
+        use sheetcore::pivot_parse::external::ExternalPivot;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+
+        let env = crate::test_env::TestEnv::new("h3-diag-header-tx");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+
+        let make_plan = |row_height: Option<(u32, f32)>| DiagonalHeaderPlan {
+            rect: (0, 0, 0, 0),
+            anchor: (0, 0),
+            is_clear: false,
+            cell_text: Some("项目 / 金额".into()),
+            anchor_style: CellStyle::default(),
+            col_width: Some((0, 140.0)),
+            row_height,
+            next_textboxes: None,
+            effective_size_px: (140.0, 52.0),
+        };
+
+        // 1) Offline deps_pending -> rejected cleanly.
+        app.doc.calc.deps_pending = true;
+        assert!(app.execute_diagonal_header_tx(0, make_plan(Some((0, 52.0)))).is_err());
+        app.doc.calc.deps_pending = false;
+
+        // 2) Offline pivot overlap -> rejected cleanly.
+        let sid = app.wb.sheet(0).identity;
+        app.wb.external_pivots.push(ExternalPivot::stub_for_test(
+            sid,
+            "P".into(),
+            "xl/pivotTables/p.xml".into(),
+            (0, 0, 2, 2),
+        ));
+        assert!(app.execute_diagonal_header_tx(0, make_plan(Some((0, 52.0)))).is_err());
+        app.wb.external_pivots.clear();
+
+        // 3) Offline CSE array overlap -> rejected cleanly.
+        app.wb.sheet_mut(0).arrays.push((CellRef::new(0, 0), (0, 0, 1, 0)));
+        assert!(app.execute_diagonal_header_tx(0, make_plan(Some((0, 52.0)))).is_err());
+        app.wb.sheet_mut(0).arrays.clear();
+
+        // 4) Online collab path: guards spill tails, enforces FormatRows, and preserves row_height!
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        host.wb.sheet_mut(0).spilled.insert(CellRef::new(0, 0));
+        assert!(
+            host.execute_diagonal_header_tx(0, make_plan(Some((0, 52.0))))
+                .is_err(),
+            "online diagonal header must guard spill tail"
+        );
+        host.wb.sheet_mut(0).spilled.clear();
+
+        // Protected sheet with unlocked A1 + format_cells + format_columns, but format_rows=false:
+        let unlocked = host.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        host.wb.sheet_mut(0).set_style(0, 0, unlocked);
+        let mut prot = SheetProtection::default();
+        prot.sheet = true;
+        prot.perms.format_cells = true;
+        prot.perms.format_columns = true;
+        prot.perms.format_rows = false;
+        host.wb.sheet_mut(0).protection = Some(prot.clone());
+        assert!(
+            host.execute_diagonal_header_tx(0, make_plan(Some((0, 52.0))))
+                .is_err(),
+            "online diagonal header with row_height must require ProtOp::FormatRows"
+        );
+        host.wb.sheet_mut(0).protection = None;
+
+        // Applying online with row_height must apply and sync row_height to guest too!
+        host.execute_diagonal_header_tx(0, make_plan(Some((0, 58.0))))
+            .expect("online diagonal header with row_height");
+        assert!(
+            (host.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05,
+            "online host must apply plan.row_height"
+        );
+        until(&mut host, &mut guest, |_, g| {
+            (g.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05
+                && g.wb.sheet(0).value(0, 0) == Value::Text("项目 / 金额".into())
+        });
+    }
+
+    #[test]
+    fn full_coverage_cse_array_cleared_with_undo_redo_across_batch_paste_and_replace_all() {
+        use sheetcore::model::{Cell, CellRef, Value};
+        use sheetcore::tx::{CellBatchIntent, CellWrite, PasteCellWrite, PasteRichWrite, SheetPasteIntent};
+
+        let _env = crate::test_env::TestEnv::new("h15-full-cse-clear");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+
+        // 1) execute_cell_batch_edit covering entire CSE array A1:A2 clears sh.arrays + undo/redo.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(1, 2, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(0, 0, Cell { value: Value::Empty, formula: Some("=C1:C2".into()) });
+            sh.arrays.push((CellRef::new(0, 0), (0, 0, 1, 0)));
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
+        app.execute_cell_batch_edit(
+            CellBatchIntent::new(
+                0,
+                vec![
+                    CellWrite::cell(0, 0, Cell { value: Value::Number(1.0), formula: None }),
+                    CellWrite::cell(1, 0, Cell { value: Value::Number(2.0), formula: None }),
+                ],
+            ),
+            "覆盖数组",
+            (0, 0, 0),
+        )
+        .expect("full-coverage cell batch");
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).arrays, vec![(CellRef::new(0, 0), (0, 0, 1, 0))]);
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).arrays.is_empty());
+
+        // 2) execute_sheet_paste_edit (compound) covering entire CSE array B1:B2 clears sh.arrays + undo/redo.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 3, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(1, 3, Cell { value: Value::Number(40.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=D1:D2".into()) });
+            sh.arrays.push((CellRef::new(0, 1), (0, 1, 1, 1)));
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        let mut paste = SheetPasteIntent::new(0);
+        paste.writes.push(PasteCellWrite {
+            row: 0,
+            col: 1,
+            cell: Some(Cell { value: Value::Text("p1".into()), formula: None }),
+            dynamic: None,
+            style: None,
+            rich: PasteRichWrite::Clear,
+        });
+        paste.writes.push(PasteCellWrite {
+            row: 1,
+            col: 1,
+            cell: Some(Cell { value: Value::Text("p2".into()), formula: None }),
+            dynamic: None,
+            style: None,
+            rich: PasteRichWrite::Clear,
+        });
+        paste.col_widths.push((1, 130.0));
+        let req = super::AccessRequirements::for_sheet(0)
+            .with_content_rect((0, 1, 1, 1))
+            .with_format_cols();
+        app.execute_sheet_paste_edit(paste, &req, "复合粘贴", (0, 0, 1))
+            .expect("full-coverage compound paste");
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).arrays, vec![(CellRef::new(0, 1), (0, 1, 1, 1))]);
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).arrays.is_empty());
+
+        // 3) commit_prepared_replacement_tx covering entire 2x1 Data Table CSE array F2:F3 clears sh.arrays + undo/redo.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 6, Cell { value: Value::Number(2.0), formula: None }); // G1 col input
+            sh.set(1, 4, Cell { value: Value::Number(10.0), formula: None }); // E2 input
+            sh.set(2, 4, Cell { value: Value::Number(20.0), formula: None }); // E3 input
+            sh.set(0, 5, Cell { value: Value::Empty, formula: Some("=G1*2".into()) }); // F1 formula
+            sh.set(1, 5, Cell { value: Value::Empty, formula: Some("=TABLE(,G1)".into()) });
+            sh.set(2, 5, Cell { value: Value::Empty, formula: Some("=TABLE(,G1)".into()) });
+            sh.arrays.push((CellRef::new(1, 5), (1, 5, 2, 5)));
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        let guard = app.capture_replacement_guard(Some(0));
+        let before_wb = std::sync::Arc::new(app.wb.clone());
+        let mut staged = app.wb.sheet(0).clone();
+        let keys = vec![(1, 5), (2, 5)];
+        let mut deltas = Vec::new();
+        for &(r, c) in &keys {
+            let before_c = staged.get(r, c).unwrap().into_owned();
+            let after_c = Cell { value: Value::Text("bar".into()), formula: None };
+            let sid = staged.style_of(r, c);
+            staged.set(r, c, after_c.clone());
+            deltas.push(sheetcore::undo::CellDelta {
+                sheet: 0,
+                row: r,
+                col: c,
+                dynamic: None,
+                before: before_c,
+                after: after_c,
+                before_style: sid,
+                after_style: sid,
+            });
+        }
+        let action = sheetcore::undo::Action {
+            label: "全部替换".into(),
+            merges: None,
+            deltas: deltas.clone(),
+            focus: (0, 1, 5),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        };
+        let history = action.prepare();
+        let mut sheets = std::collections::BTreeMap::new();
+        sheets.insert(0, (staged, keys));
+        let prepared = app
+            .prepare_replacement_tx(
+                &guard,
+                false,
+                before_wb,
+                sheets,
+                Some(history),
+                deltas,
+                2,
+                false,
+                None,
+                "已替换 2 处".into(),
+            )
+            .expect("prepare replacement over full CSE");
+        app.commit_prepared_replacement_tx(prepared)
+            .expect("commit replacement over full CSE");
+        assert!(app.wb.sheet(0).arrays.is_empty());
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).arrays, vec![(CellRef::new(1, 5), (1, 5, 2, 5))]);
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).arrays.is_empty());
     }
 }

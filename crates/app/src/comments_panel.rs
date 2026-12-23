@@ -1900,7 +1900,8 @@ impl SheetApp {
         Ok(true)
     }
 
-    /// 普通与通配符替换共用预检。所有替换结果通过大小检查后才发送并写入。
+    /// 普通与通配符替换共用预检。所有替换结果与各表写入权限全部通过检查后才广播并写入，
+    /// 并将跨工作表的批注/线程修改合并为单步原子撤销项。
     pub(super) fn replace_all_comments_with_opts(&mut self) -> usize {
         let needle = self.find.find.clone();
         if needle.is_empty() {
@@ -1912,8 +1913,12 @@ impl SheetApp {
         let mut scratch = sheetcore::search::ReplaceScratch::default();
         let mut replace_one = |src: &str| replacer.replace_with_scratch(src, &mut scratch);
         let mut by_sheet = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        let mut seen = std::collections::HashSet::<(usize, u32, u32)>::new();
         for hit in self.find_hits() {
             let (si, r, c) = (hit.sheet, hit.row, hit.col);
+            if !seen.insert((si, r, c)) {
+                continue;
+            }
             let key = CellRef::new(r, c);
             let sh = self.wb.sheet(si);
             let old_note = sh.notes.get(&key).cloned();
@@ -1954,19 +1959,37 @@ impl SheetApp {
             };
             by_sheet.entry(si).or_default().push(((r, c), old_note, new_note, old_thread, new_thread));
         }
+        if by_sheet.is_empty() {
+            self.status = format!("未在批注中找到可替换的「{needle}」");
+            return 0;
+        }
+        for changes in by_sheet.values_mut() {
+            changes.sort_unstable_by_key(|change| change.0);
+        }
+        // 原子预检：在修改任何工作表或发送任何广播之前，检查全部涉及工作表的写入权限与协作锁。
+        for (&si, changes) in &by_sheet {
+            let coords: Vec<_> = changes.iter().map(|change| change.0).collect();
+            if !self.write_preflight_on(si, &coords, "全部替换批注") {
+                return 0;
+            }
+        }
+        let sheet_indices: Vec<usize> = by_sheet.keys().copied().collect();
+        let was_delegated_eligible = self.net.is_some()
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
+        let note_cov_before = if was_delegated_eligible {
+            self.capture_record_meta_coverage(&sheet_indices)
+        } else {
+            Vec::new()
+        };
         let mut total = 0usize;
         let mut failed = 0usize;
         let mut reason = String::new();
-        for (si, mut changes) in by_sheet {
-            changes.sort_unstable_by_key(|change| change.0);
-            let coords: Vec<_> = changes.iter().map(|change| change.0).collect();
-            if !self.write_preflight_on(si, &coords, "全部替换批注") {
-                failed += changes.len();
-                reason = self.status.clone();
-                continue;
-            }
-            let mut edit = sheetcore::undo::MetaEdit { sheet: si, ..Default::default() };
-            let mut focus = None;
+        let mut note_edit = sheetcore::undo::NoteUndoEdit::default();
+        let mut first_focus: Option<(usize, u32, u32)> = None;
+        for (si, changes) in by_sheet {
+            let mut sheet_changed = false;
             for ((r, c), old_note, new_note, old_thread, new_thread) in changes {
                 // 协作按格发送。只提交成功入队的格子，失败的格子保留原值和撤销历史。
                 let synced = if let Some(tc) = new_thread.as_ref() {
@@ -1984,25 +2007,49 @@ impl SheetApp {
                 if old_note.as_ref() != Some(&new_note) {
                     sh.notes.insert(key, new_note.clone());
                     sh.notes_dirty = true;
-                    edit.notes.push(((r, c), old_note, Some(new_note)));
+                    note_edit.notes.push((si, (r, c), old_note, Some(new_note)));
                 }
                 if let Some(tc) = new_thread {
                     sh.threads.insert(key, tc.clone());
                     sh.threads_dirty = true;
-                    edit.threads.push(((r, c), old_thread, Some(tc)));
+                    note_edit.threads.push((si, (r, c), old_thread, Some(tc)));
                 }
-                focus.get_or_insert((si, r, c));
+                first_focus.get_or_insert((si, r, c));
+                sheet_changed = true;
                 total += 1;
             }
-            if let Some(focus) = focus {
+            if sheet_changed {
                 self.wb.sheet_mut(si).bump_display_style_revision();
-                let _delegated_scope = self
-                    .net
-                    .is_some()
-                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
-                self.commit_meta_tx(
-                    "全部替换批注", focus, edit, sheetcore::tx::RecalcScope::None, false, Vec::new(),
-                );
+            }
+        }
+        if let Some(focus) = first_focus
+            && !note_edit.is_empty()
+        {
+            let _delegated_scope = (self.net.is_some() && failed == 0)
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_cell_action);
+            let note_cov_edit = (was_delegated_eligible && failed == 0).then(|| note_edit.clone());
+            self.commit_fill_notes_tx(
+                sheetcore::undo::Action {
+                    label: "全部替换批注".into(),
+                    deltas: Vec::new(),
+                    focus,
+                    merges: None,
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                Some(note_edit),
+                false,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                &[],
+                false,
+            );
+            if let Some(note_cov_edit) = note_cov_edit {
+                self.mark_note_undo_edit_record_metadata_synced(&note_cov_edit, &note_cov_before);
             }
         }
         self.status = if failed > 0 {
@@ -3448,5 +3495,88 @@ mod ux_safety_onboarding_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replace_all_comments_preflights_all_sheets_atomically_with_zero_side_effects() {
+        let _env = crate::test_env::TestEnv::new("replace-all-comments-atomic-preflight");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        let key = CellRef::new(0, 0);
+        app.wb.sheet_mut(0).notes.insert(
+            key,
+            Note { r: 0, c: 0, text: "old-s1".into(), author: "张".into() },
+        );
+        app.wb.sheet_mut(1).notes.insert(
+            key,
+            Note { r: 0, c: 0, text: "old-s2".into(), author: "李".into() },
+        );
+        // Protect Sheet2 so cell A1 is locked while Sheet1 remains writable.
+        app.wb.sheet_mut(1).protection = Some(sheetcore::protection::SheetProtection::default());
+        app.wb.dirty = false;
+
+        app.find.in_comments = true;
+        app.find.scope = 1;
+        app.find.find = "old".into();
+        app.find.replace = "new".into();
+        assert_eq!(app.replace_all_comments_with_opts(), 0);
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&key).map(|n| n.text.as_str()),
+            Some("old-s1"),
+            "Sheet1 must not be mutated when Sheet2 fails preflight"
+        );
+        assert_eq!(
+            app.wb.sheet(1).notes.get(&key).map(|n| n.text.as_str()),
+            Some("old-s2")
+        );
+        assert_eq!(app.undo.depth(), (0, 0), "no undo entry on atomic rejection");
+        assert!(!app.wb.dirty, "workbook must remain clean on atomic rejection");
+    }
+
+    #[test]
+    fn replace_all_comments_commits_multi_sheet_as_single_atomic_undo_entry() {
+        let _env = crate::test_env::TestEnv::new("replace-all-comments-single-undo");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        let k0 = CellRef::new(0, 0);
+        let k1 = CellRef::new(1, 1);
+        app.wb.sheet_mut(0).notes.insert(
+            k0,
+            Note { r: 0, c: 0, text: "alpha-1".into(), author: "张".into() },
+        );
+        let tc = ThreadedComment {
+            r: 1,
+            c: 1,
+            resolved: false,
+            entries: vec![ThreadEntry {
+                id: "e1".into(),
+                author: "李".into(),
+                timestamp: "2026-08-10T09:00:00Z".into(),
+                text: "alpha-thread".into(),
+            }],
+        };
+        app.wb.sheet_mut(1).notes.insert(k1, tc.summary_note());
+        app.wb.sheet_mut(1).threads.insert(k1, tc);
+
+        app.find.in_comments = true;
+        app.find.scope = 1;
+        app.find.find = "alpha".into();
+        app.find.replace = "beta".into();
+        assert_eq!(app.replace_all_comments_with_opts(), 2);
+        assert_eq!(app.undo.depth(), (1, 0), "multi-sheet comment replace must push ONE atomic undo entry");
+        assert_eq!(app.wb.sheet(0).notes.get(&k0).unwrap().text, "beta-1");
+        assert_eq!(app.wb.sheet(1).threads.get(&k1).unwrap().entries[0].text, "beta-thread");
+
+        // Single Undo restores BOTH sheets
+        assert!(app.apply_undo(false));
+        assert_eq!(app.undo.depth(), (0, 1));
+        assert_eq!(app.wb.sheet(0).notes.get(&k0).unwrap().text, "alpha-1");
+        assert_eq!(app.wb.sheet(1).threads.get(&k1).unwrap().entries[0].text, "alpha-thread");
+
+        // Single Redo re-applies BOTH sheets
+        assert!(app.apply_undo(true));
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert_eq!(app.wb.sheet(0).notes.get(&k0).unwrap().text, "beta-1");
+        assert_eq!(app.wb.sheet(1).threads.get(&k1).unwrap().entries[0].text, "beta-thread");
     }
 }

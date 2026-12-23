@@ -71,6 +71,79 @@ fn shift_inserted_sheet_indices(wb: &mut Workbook, idx: usize, count: usize) {
     for p in &mut wb.pivots {
         if p.target_sheet >= idx { p.target_sheet += count; }
     }
+    if !wb.calc_pending_sheets.is_empty() {
+        let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
+        for s in old_pending {
+            wb.calc_pending_sheets
+                .insert(if s >= idx { s.saturating_add(count) } else { s });
+        }
+    }
+}
+
+/// Remove/decrement workbook-level sheet-indexed metadata after removing a sheet
+/// at `removed_idx` (exact inverse of [`shift_inserted_sheet_indices`] for
+/// pivot-sheet removal paths where `wb.pivots` is reinstalled separately).
+/// Returns `true` if any sheet-scoped defined name in `wb.names` was removed or shifted.
+pub(crate) fn shift_removed_sheet_indices(wb: &mut Workbook, removed_idx: usize) -> bool {
+    wb.biff8_row_ops.retain_mut(|op| {
+        let i = op.sheet_index_mut();
+        if *i == removed_idx {
+            false
+        } else {
+            if *i > removed_idx {
+                *i -= 1;
+            }
+            true
+        }
+    });
+    let mut names_changed = false;
+    wb.names.retain_mut(|(_, local, _)| {
+        if let Some(i) = local.as_mut() {
+            if *i == removed_idx {
+                names_changed = true;
+                return false;
+            }
+            if *i > removed_idx {
+                *i -= 1;
+                names_changed = true;
+            }
+        }
+        true
+    });
+    if names_changed {
+        wb.names_dirty = true;
+    }
+    if !wb.hidden_names.is_empty() {
+        wb.hidden_names = std::mem::take(&mut wb.hidden_names)
+            .into_iter()
+            .filter_map(|(n, local)| match local {
+                Some(i) if i == removed_idx => None,
+                Some(i) if i > removed_idx => Some((n, Some(i - 1))),
+                other => Some((n, other)),
+            })
+            .collect();
+    }
+    wb.pivot_calc_fields.retain_mut(|entry| {
+        if entry.0 == removed_idx {
+            false
+        } else {
+            if entry.0 > removed_idx {
+                entry.0 -= 1;
+            }
+            true
+        }
+    });
+    if !wb.calc_pending_sheets.is_empty() {
+        let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
+        for s in old_pending {
+            if s < removed_idx {
+                wb.calc_pending_sheets.insert(s);
+            } else if s > removed_idx {
+                wb.calc_pending_sheets.insert(s - 1);
+            }
+        }
+    }
+    names_changed
 }
 
 /// Rename an existing sheet. Invalid/duplicate names and unchanged names return
@@ -1381,5 +1454,53 @@ mod tests {
         ));
         assert_eq!(wb.sheets[1].tables[0].calculated_columns["Ref"], "'Raw Data'!A1*2");
         assert_eq!(wb.sheets[1].hyperlinks[&(5, 0)].location, "#'Raw Data'!B2:C3");
+    }
+
+    #[test]
+    fn shift_removed_sheet_indices_is_exact_inverse_of_insert_for_all_sheet_indexed_metadata() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Tail"));
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows { sheet_idx: 0, at: 1, count: 2 });
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows { sheet_idx: 1, at: 3, count: 1 });
+        wb.names.push(("Global".into(), None, "=1".into()));
+        wb.names.push(("TailLocal".into(), Some(1), "=2".into()));
+        wb.hidden_names.insert(("TailHidden".into(), Some(1)));
+        wb.hidden_names.insert(("GlobalHidden".into(), None));
+        wb.pivot_calc_fields.push((1, "Margin".into(), "=A-B".into()));
+        wb.calc_pending_sheets.insert(0);
+        wb.calc_pending_sheets.insert(1);
+
+        assert!(insert_sheet(&mut wb, 1, Sheet::new("PivotSheet")));
+        assert_eq!(wb.biff8_row_ops[1].span().0, 2);
+        assert_eq!(wb.names[1].1, Some(2));
+        assert!(wb.hidden_names.contains(&("TailHidden".into(), Some(2))));
+        assert_eq!(wb.pivot_calc_fields[0].0, 2);
+        assert!(wb.calc_pending_sheets.contains(&0));
+        assert!(wb.calc_pending_sheets.contains(&2));
+        assert!(!wb.calc_pending_sheets.contains(&1));
+
+        // Add metadata owned by the inserted sheet 1 itself; removal must drop it cleanly.
+        wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows { sheet_idx: 1, at: 0, count: 1 });
+        wb.names.push(("PivotLocal".into(), Some(1), "=3".into()));
+        wb.hidden_names.insert(("PivotHidden".into(), Some(1)));
+        wb.pivot_calc_fields.push((1, "Temp".into(), "=1".into()));
+        wb.calc_pending_sheets.insert(1);
+        wb.names_dirty = false;
+
+        wb.sheets.remove(1);
+        assert!(shift_removed_sheet_indices(&mut wb, 1));
+        assert!(wb.names_dirty);
+        assert_eq!(wb.biff8_row_ops.len(), 2);
+        assert_eq!(wb.biff8_row_ops[0].span().0, 0);
+        assert_eq!(wb.biff8_row_ops[1].span().0, 1);
+        assert_eq!(wb.names.len(), 2);
+        assert_eq!(wb.names[1], ("TailLocal".into(), Some(1), "=2".into()));
+        assert!(wb.hidden_names.contains(&("TailHidden".into(), Some(1))));
+        assert!(wb.hidden_names.contains(&("GlobalHidden".into(), None)));
+        assert!(!wb.hidden_names.iter().any(|(n, _)| n == "PivotHidden"));
+        assert_eq!(wb.pivot_calc_fields, vec![(1, "Margin".into(), "=A-B".into())]);
+        assert!(wb.calc_pending_sheets.contains(&0));
+        assert!(wb.calc_pending_sheets.contains(&1));
+        assert_eq!(wb.calc_pending_sheets.len(), 2);
     }
 }

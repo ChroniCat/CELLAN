@@ -1081,7 +1081,7 @@ impl Pending {
 
 enum PreparedChanges {
     Cells(data_tools::RowChanges),
-    Room { count: usize },
+    Room { count: usize, data_rect: Rect },
     CowSort {
         order_perm: Option<data_tools::LinePermutation>,
         moved_lines: usize,
@@ -1195,10 +1195,16 @@ impl SheetApp {
         );
         if changes == 0 && batch.styles.is_empty() { return; }
         let name = self.wb.sheet(sheet).name.clone();
-        if changes > 2_000 { self.recalc_all_and_deps_adaptive(); } else { self.fast_recalc_cells(&seeds); }
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
+        let recalc = if changes > 2_000 {
+            sheetcore::tx::RecalcScope::Full
+        } else {
+            sheetcore::tx::RecalcScope::Cells(seeds)
+        };
+        self.finish_post_mutation_effects(&recalc, false, false, false, None);
+        if self.wb.refresh_sheet_filter_rows(sheet) {
+            let vis_scope = self.visibility_scope_for_sheet(sheet);
+            self.finish_post_mutation_effects(&vis_scope, false, true, false, None);
+        }
         if cells_only { self.doc.collab.shared_cell_generation = Some((self.doc_uid,self.doc_gen)); }
         if let Some(path) = self.wb.path.clone() {
             let mut entry = sheetcore::revision::Entry::new(&self.peer_display_name(site),site,"远端排序",&name);
@@ -1256,7 +1262,33 @@ impl SheetApp {
 
     #[inline]
     fn rect_has_locked_cell(&self, sheet: usize, rect: Rect) -> bool {
-        crate::column_clip::rect_has_any_locked(&self.wb, self.wb.sheet(sheet), rect)
+        let sh = self.wb.sheet(sheet);
+        sh.protection.is_some() && self.local_has_any_locked(sh, rect)
+    }
+
+    fn dedup_protection_allows_changes(
+        &mut self,
+        sheet: usize,
+        operation: &Operation,
+        styles_changed: bool,
+        hidden_rows_changed: bool,
+    ) -> bool {
+        if !matches!(operation, Operation::Dedup { .. }) {
+            return true;
+        }
+        let Some(p) = self.wb.sheet(sheet).protection.as_ref() else {
+            return true;
+        };
+        let label = operation.label();
+        if styles_changed && !p.can(sheetcore::protection::ProtOp::FormatCells) {
+            self.status = format!("工作表受保护：没有设置单元格格式的权限，不能{label}");
+            return false;
+        }
+        if hidden_rows_changed && !p.can(sheetcore::protection::ProtOp::FormatRows) {
+            self.status = format!("工作表受保护：不允许隐藏或取消隐藏行，不能{label}");
+            return false;
+        }
+        true
     }
 
     pub(super) fn reorder_formula_results_pending(&self, sheet: usize, rect: Rect) -> bool {
@@ -1274,17 +1306,57 @@ impl SheetApp {
         }
         let (r1, c1, r2, c2) = rect;
         let label = operation.label();
-        let op = matches!(operation, Operation::Rows { .. })
-            .then_some(sheetcore::protection::ProtOp::Sort);
+        let op = matches!(
+            operation,
+            Operation::Rows { .. } | Operation::Columns { .. } | Operation::Multi { .. }
+        )
+        .then_some(sheetcore::protection::ProtOp::Sort);
         if !self.write_preflight_on_op(sheet, &[], label, op) {
             return false;
         }
         if op.is_none()
-            && self.wb.sheet(sheet).protection.is_some()
-            && self.rect_has_locked_cell(sheet, rect)
+            && let Some(p) = self.wb.sheet(sheet).protection.as_ref()
         {
-            self.status = format!("工作表受保护：目标区域含锁定单元格，不能{label}");
-            return false;
+            if self.rect_has_locked_cell(sheet, rect) {
+                self.status = format!("工作表受保护：目标区域含锁定单元格，不能{label}");
+                return false;
+            }
+            if !p.can(sheetcore::protection::ProtOp::FormatRows)
+                && self.wb.sheet(sheet).hidden_rows_user.intersects_range(r1, r2)
+            {
+                self.status = format!("工作表受保护：不允许隐藏或取消隐藏行，不能{label}");
+                return false;
+            }
+        }
+        let is_vertical_sort = matches!(
+            operation,
+            Operation::Rows { .. } | Operation::Multi { horizontal: false, .. }
+        );
+        if is_vertical_sort && self.wb.sheet(sheet).has_active_in_place_advanced_filter() {
+            let sh = self.wb.sheet(sheet);
+            let (data_r1, data_r2) = match operation {
+                Operation::Rows { .. } => {
+                    let dr = operation.row_data_rect(sh, rect, operation.declared_header(sh, rect));
+                    (dr.0, dr.2)
+                }
+                Operation::Multi { header, .. } => {
+                    let skip = if *header {
+                        sort_filter::sort_header_rows(sh, rect).max(1)
+                    } else {
+                        0
+                    };
+                    (rect.0.saturating_add(skip), rect.2)
+                }
+                _ => (rect.0, rect.2),
+            };
+            if data_r1 <= data_r2 && sh.hidden_rows.intersects_range(data_r1, data_r2) {
+                let msg = crate::i18n::pick(
+                    "当前区域包含就地高级筛选隐藏行，请先清除高级筛选后再排序",
+                    "Cannot sort rows overlapping an active in-place Advanced Filter; clear the filter first",
+                );
+                self.report_reorder_error(operation, msg.into());
+                return false;
+            }
         }
         let conflict = self
             .net
@@ -1359,10 +1431,22 @@ impl SheetApp {
                         return;
                     }
                 };
+                if !self.dedup_protection_allows_changes(
+                    self.sheet_idx,
+                    &operation,
+                    changes.deltas.iter().any(|d| d.before_style != d.after_style),
+                    !changes.hidden_rows_user.is_empty(),
+                ) {
+                    return;
+                }
                 self.clear_notice_tag("reorder_err");
+                let data_rect = changes.permutation.as_ref().map_or_else(
+                    || operation.row_data_rect(self.wb.sheet(self.sheet_idx), rect, false),
+                    |(r, _, _)| *r,
+                );
                 let mut draft = self.wb.clone();
                 changes.apply(draft.sheet_mut(self.sheet_idx));
-                self.submit_shared_reorder(self.sheet_idx, rect, &operation, draft, changes.count);
+                self.submit_shared_reorder(self.sheet_idx, data_rect, &operation, draft, changes.count);
             } else {
                 self.finish_reorder(&operation, changes, None, (self.sheet_idx,self.sel.0,self.sel.1));
             }
@@ -1429,6 +1513,7 @@ impl SheetApp {
                                 prepared,
                                 PreparedChanges::Room {
                                     count: rep.removed_rows,
+                                    data_rect: rect,
                                 },
                             ));
                         }
@@ -1467,8 +1552,9 @@ impl SheetApp {
                 };
                 if let Some(order) = sort {
                     if shared {
+                        let data_rect = order.permutation().0;
                         order.apply_to_sheet_with_sample(&mut prepared, 0);
-                        return Ok((snapshot, prepared, PreparedChanges::Room { count: order.moved_lines() }));
+                        return Ok((snapshot, prepared, PreparedChanges::Room { count: order.moved_lines(), data_rect }));
                     }
                     let (total, sample) = order.apply_to_sheet_with_sample(
                         &mut prepared,
@@ -1575,21 +1661,40 @@ impl SheetApp {
                 self.wb.sheet(pending.sheet).rebase_reorder_changes(&source, &mut prepared, pending.rect);
             }
             match changes {
-                PreparedChanges::Room { count } => {
+                PreparedChanges::Room { count, data_rect } => {
                     if count == 0 {
                         self.clear_notice_tag("reorder_err");
                         self.status = pending.operation.completed(0);
                         crate::recalc_sched::dispose_large_value((source, prepared));
                         return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
+                    if !self.dedup_protection_allows_changes(
+                        pending.sheet,
+                        &pending.operation,
+                        source.styles != prepared.styles,
+                        source.hidden_rows_user != prepared.hidden_rows_user,
+                    ) {
+                        crate::recalc_sched::dispose_large_value((source, prepared));
+                        return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+                    }
                     let mut draft = self.wb.clone();
                     draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count)
+                    self.submit_shared_reorder(pending.sheet, data_rect, &pending.operation, draft, count)
                 }
                 PreparedChanges::Cells(changes) if self.net.is_some() || self.doc.collab.room_lost => {
+                    if !self.dedup_protection_allows_changes(
+                        pending.sheet,
+                        &pending.operation,
+                        changes.deltas.iter().any(|d| d.before_style != d.after_style),
+                        !changes.hidden_rows_user.is_empty(),
+                    ) {
+                        crate::recalc_sched::dispose_large_value((source, prepared));
+                        return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+                    }
+                    let data_rect = changes.permutation.as_ref().map_or(pending.rect, |(r, _, _)| *r);
                     let mut draft = self.wb.clone();
                     draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count)
+                    self.submit_shared_reorder(pending.sheet, data_rect, &pending.operation, draft, changes.count)
                 }
                 PreparedChanges::Cells(changes) => {
                     let changed = !changes.deltas.is_empty()
@@ -1647,6 +1752,15 @@ impl SheetApp {
                         crate::recalc_sched::dispose_large_value((source, prepared));
                         return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
+                    if !self.dedup_protection_allows_changes(
+                        pending.sheet,
+                        operation,
+                        source.styles != prepared.styles,
+                        source.hidden_rows_user != prepared.hidden_rows_user,
+                    ) {
+                        crate::recalc_sched::dispose_large_value((source, prepared));
+                        return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+                    }
                     self.wb.take_reorder_changes(pending.sheet, &mut prepared);
                     let recalc = {
                         let after = self.wb.sheet(pending.sheet);
@@ -1687,6 +1801,8 @@ impl SheetApp {
                         self.undo.push_prepared_cow_batch(batch);
                         if let Some(order_perm) = order_perm {
                             self.undo.tag_sorted_cells(order_perm);
+                        } else if matches!(operation.as_ref(), Operation::Dedup { .. }) {
+                            self.undo.tag_recalc_filter_on_undo();
                         }
                     }
                     if source.hidden_rows_user != self.wb.sheet(pending.sheet).hidden_rows_user {
@@ -1814,6 +1930,14 @@ impl SheetApp {
         };
         self.clear_notice_tag("reorder_err");
         if !self.thread_change_allowed(!changes.notes.threads.is_empty()) { return; }
+        if !self.dedup_protection_allows_changes(
+            focus.0,
+            operation,
+            changes.deltas.iter().any(|d| d.before_style != d.after_style),
+            !changes.hidden_rows_user.is_empty(),
+        ) {
+            return;
+        }
         let message = operation.completed(changes.count);
         if !changes.deltas.is_empty() || !changes.notes.is_empty() {
             let was_shared_or_outbox = self.only_shared_or_pending_outbox_edits();
@@ -1937,7 +2061,11 @@ impl SheetApp {
                 let sent_cell_ops = ts.is_none() && peer_clock_after > peer_clock_before;
                 let _ = self.certify_delegated_edit(sent_cell_ops);
             }
-            if let Some(order) = changes.permutation.take() { self.undo.tag_sorted_cells(order); }
+            if let Some(order) = changes.permutation.take() {
+                self.undo.tag_sorted_cells(order);
+            } else if matches!(operation, Operation::Dedup { .. }) {
+                self.undo.tag_recalc_filter_on_undo();
+            }
             if let Some(ts) = ts { self.undo.track_sort(ts,None); }
             self.tasks.last_edit = Some(std::time::Instant::now());
         } else if !changes.hidden_rows_user.is_empty() {
@@ -2199,5 +2327,284 @@ mod track_d_sort_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn h11_dedup_undo_redo_recomputes_filter_hidden_rows() {
+        let _env = crate::test_env::TestEnv::new("h11-dedup-undo-filter");
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Kind".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+            for (r, (k, a)) in [
+                (1, ("keep", 1.0)),
+                (2, ("drop", 10.0)),
+                (3, ("keep", 1.0)),
+                (4, ("keep", 2.0)),
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(a), formula: None });
+            }
+            let mut f = sheetcore::sort_filter::Filter::new(0, 0, 4, 1);
+            f.allows.insert(0, ["keep".to_string()].into_iter().collect());
+            sh.filter = Some(f);
+        }
+        app.recalc_filter_hidden();
+        assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2)]);
+
+        // Dedup removes duplicate ("keep", 1.0) at row 3, shifting ("keep", 2.0) to row 3 and clearing row 4 -> hidden_rows becomes {2, 4}.
+        app.run_reorder(
+            (0, 0, 4, 1),
+            Operation::Dedup {
+                cols: vec![0, 1],
+                header: true,
+                total_data_rows: 4,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2), (4, 4)]);
+
+        // Undo must restore BOTH cells AND `hidden_rows = {2}` (unhiding row 4).
+        assert!(app.apply_undo(false), "undo dedup: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("keep".into()));
+        assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2)]);
+
+        // Redo must re-hide cleared row 4 (`hidden_rows = {2, 4}`).
+        assert!(app.apply_undo(true), "redo dedup: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(4, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2), (4, 4)]);
+    }
+
+    #[test]
+    fn h12_sort_dedup_protection_op_range_grant_and_format_guards() {
+        use sheetcore::data_tools::SortKey;
+        use sheetcore::protection::{ProtPerms, ProtectedRange, SheetProtection};
+
+        let _env = crate::test_env::TestEnv::new("h12-reorder-protection");
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::SheetApp::new_with_context(&ctx, None);
+        let unlocked = app.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        let unlocked_bold = app.wb.styles.intern(CellStyle {
+            locked: false,
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            // Horizontal sort range A1:C1 (unlocked)
+            sh.set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(0, 2, Cell { value: Value::Number(2.0), formula: None });
+            for c in 0..=2u32 {
+                sh.set_style(0, c, unlocked);
+            }
+            // Multi-sort range A3:A5 (unlocked)
+            sh.set(2, 0, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(4, 0, Cell { value: Value::Number(20.0), formula: None });
+            for r in 2..=4u32 {
+                sh.set_style(r, 0, unlocked);
+            }
+            // Protect sheet with `sort = false`
+            sh.protection = Some(SheetProtection {
+                sheet: true,
+                perms: ProtPerms {
+                    sort: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+
+        // 1. `Operation::Columns` and `Operation::Multi` MUST enforce `ProtOp::Sort` even on unlocked cells.
+        app.run_reorder((0, 0, 0, 2), Operation::Columns { row: 0, asc: true });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(3.0));
+        app.run_reorder(
+            (2, 0, 4, 0),
+            Operation::Multi {
+                keys: vec![SortKey::text(0, true)],
+                header: false,
+                horizontal: false,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(30.0));
+
+        // Enabling `sort = true` allows both `Columns` and `Multi`.
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.sort = true;
+        app.run_reorder((0, 0, 0, 2), Operation::Columns { row: 0, asc: true });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        app.run_reorder(
+            (2, 0, 4, 0),
+            Operation::Multi {
+                keys: vec![SortKey::text(0, true)],
+                header: false,
+                horizontal: false,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(10.0));
+
+        // 2. Password-granted `ProtectedRange` permits Dedup on locked cells inside the granted range.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 4, Cell { value: Value::Text("X".into()), formula: None });
+            sh.set(1, 4, Cell { value: Value::Text("X".into()), formula: None });
+            sh.set(2, 4, Cell { value: Value::Text("Y".into()), formula: None });
+            // Default style 0 (locked = true), protected by password range E1:E3.
+            sh.protected_ranges.push(ProtectedRange::new(
+                "GrantE",
+                vec![(0, 4, 2, 4)],
+                "pw123",
+            ));
+            sh.protection = Some(SheetProtection {
+                sheet: true,
+                perms: ProtPerms {
+                    format_cells: true,
+                    format_rows: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        // Before unlocking password range -> rejected.
+        app.run_reorder(
+            (0, 4, 2, 4),
+            Operation::Dedup {
+                cols: vec![4],
+                header: false,
+                total_data_rows: 3,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(2, 4), Value::Text("Y".into()));
+        // After unlocking password range -> succeeds!
+        app.request_protected_range_unlock(0, "GrantE", "pw123")
+            .expect("unlock range");
+        app.run_reorder(
+            (0, 4, 2, 4),
+            Operation::Dedup {
+                cols: vec![4],
+                header: false,
+                total_data_rows: 3,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(1, 4), Value::Text("Y".into()));
+        assert_eq!(app.wb.sheet(0).value(2, 4), Value::Empty);
+
+        // 3. Dedup enforces `ProtOp::FormatCells` when styles change across unlocked rows,
+        //    and `ProtOp::FormatRows` when `hidden_rows_user` intersects `rect`.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 6, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(1, 6, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(2, 6, Cell { value: Value::Text("B".into()), formula: None });
+            sh.set_style(0, 6, unlocked);
+            sh.set_style(1, 6, unlocked);
+            sh.set_style(2, 6, unlocked_bold);
+            sh.protection = Some(SheetProtection {
+                sheet: true,
+                perms: ProtPerms {
+                    format_cells: false,
+                    format_rows: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        app.run_reorder(
+            (0, 6, 2, 6),
+            Operation::Dedup {
+                cols: vec![6],
+                header: false,
+                total_data_rows: 3,
+            },
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(2, 6),
+            Value::Text("B".into()),
+            "Dedup changing cell styles must reject when FormatCells is denied"
+        );
+
+        // Now allow FormatCells, deny FormatRows, and manually hide row 1 inside G1:G3.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.protection.as_mut().unwrap().perms.format_cells = true;
+            sh.protection.as_mut().unwrap().perms.format_rows = false;
+            sh.hidden_rows_user.insert(1);
+        }
+        app.run_reorder(
+            (0, 6, 2, 6),
+            Operation::Dedup {
+                cols: vec![6],
+                header: false,
+                total_data_rows: 3,
+            },
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(2, 6),
+            Value::Text("B".into()),
+            "Dedup intersecting hidden_rows_user must reject when FormatRows is denied"
+        );
+    }
+
+    #[test]
+    fn m8_shared_sort_merged_header_and_remote_sort_recalcs_filter_hidden() {
+        let env = crate::test_env::TestEnv::new("m8-shared-sort-merged-header-and-filter");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sh = wb.sheet_mut(0);
+            // Table with 2-row merged group header (D1:E1 merged + D2:E2 leaf headers) and data rows D3:E5
+            sh.set(0, 3, Cell { value: Value::Text("GroupHeader".into()), formula: None });
+            sh.merges.push((0, 3, 0, 4));
+            sh.set(1, 3, Cell { value: Value::Text("Key".into()), formula: None });
+            sh.set(1, 4, Cell { value: Value::Text("Name".into()), formula: None });
+            for (r, (k, v)) in [(2, (30.0, "c")), (3, (10.0, "a")), (4, (20.0, "b"))] {
+                sh.set(r, 3, Cell { value: Value::Number(k), formula: None });
+                sh.set(r, 4, Cell { value: Value::Text(v.into()), formula: None });
+            }
+            // Filtered table at G1:H4 (col 6 allows "keep") + SUBTOTAL in H6
+            sh.set(0, 6, Cell { value: Value::Text("Tag".into()), formula: None });
+            sh.set(0, 7, Cell { value: Value::Text("Val".into()), formula: None });
+            for (r, (tag, v)) in [(1, ("keep", 10.0)), (2, ("drop", 20.0)), (3, ("keep", 30.0))] {
+                sh.set(r, 6, Cell { value: Value::Text(tag.into()), formula: None });
+                sh.set(r, 7, Cell { value: Value::Number(v), formula: None });
+            }
+            sh.set(5, 7, Cell { value: Value::Number(40.0), formula: Some("=SUBTOTAL(109,H2:H4)".into()) });
+            let mut f = sheetcore::sort_filter::Filter::new(0, 6, 3, 7);
+            f.allows.insert(6, ["keep".to_string()].into_iter().collect());
+            sh.filter = Some(f);
+            let hidden = wb.sheet(0).filtered_rows(&wb.styles, wb.date_system);
+            wb.sheet_mut(0).hidden_rows = hidden;
+        });
+
+        // 1. Guest shared sort on merged-header table D1:E5 passes post-header-skip rect (2,3,4,4)
+        //    so Host `validate_sort_region` accepts it cleanly without hitting merge (0,3,0,4).
+        guest.run_reorder(
+            (0, 3, 4, 4),
+            Operation::Rows {
+                col: 3,
+                asc: true,
+                detect_header: true,
+            },
+        );
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(2, 3) == Value::Number(10.0)
+                && g.wb.sheet(0).value(2, 3) == Value::Number(10.0)
+                && g.wb.sheet(0).value(4, 3) == Value::Number(30.0)
+        });
+
+        // 2. Host legacy sort (`apply_remote_sort` on Guest) on filtered G1:H4 recomputes Guest's `hidden_rows` & SUBTOTAL!
+        //    Sorting col 6 ascending puts ("drop", 20) at row 1, ("keep", 10) at row 2, ("keep", 30) at row 3 -> hidden_rows moves {2} -> {1}.
+        host.send_legacy_sort_for_test((0, 6, 3, 7), 6, true);
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(1, 6) == Value::Text("drop".into())
+                && g.wb.sheet(0).hidden_rows.intervals() == [(1, 1)]
+                && g.wb.sheet(0).value(5, 7) == Value::Number(40.0)
+        });
     }
 }

@@ -150,21 +150,60 @@ impl Clip {
 }
 
 #[derive(Clone)]
+struct PasteSourceFormulas {
+    source_rows: Vec<u32>,
+    source_cols: Vec<u32>,
+    formulas: Vec<Vec<Option<std::sync::Arc<str>>>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct PasteDeclarations {
     anchors: sheetcore::model::CellSet<(u32, u32)>,
     // A badge may outlive the clipboard. Some(empty) means a plain internal
     // source that must clear target runs even when the literal is unchanged.
     runs: Option<sheetcore::transfer::CopiedRuns>,
     tile: (u32, u32),
+    /// Original untranslated source formulas + `(source_row, source_col)` for same-workbook
+    /// internal copies, enabling single-pass re-translation on Transpose (`mode == 4`).
+    source_formulas: Option<PasteSourceFormulas>,
 }
 
 impl PasteDeclarations {
     pub(crate) fn new(app: &SheetApp, internal: bool, tile: (u32, u32)) -> Self {
+        let source_formulas = if internal && !app.is_cross_doc_clip() && tile.0 > 0 && tile.1 > 0 {
+            app.clipboard.clip.as_ref().and_then(|clip| {
+                let cells = clip.cells();
+                if cells.len() == tile.0 as usize
+                    && cells.iter().any(|row| row.iter().any(|(c, _)| c.formula.is_some()))
+                {
+                    let source_rows = (0..tile.0 as usize).map(|i| clip.source_row(i)).collect();
+                    let source_cols = (0..tile.1 as usize).map(|j| clip.source_col(j)).collect();
+                    let formulas = cells
+                        .iter()
+                        .map(|row| {
+                            (0..tile.1 as usize)
+                                .map(|j| row.get(j).and_then(|(c, _)| c.formula.clone()))
+                                .collect()
+                        })
+                        .collect();
+                    Some(PasteSourceFormulas {
+                        source_rows,
+                        source_cols,
+                        formulas,
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         Self {
             anchors: if internal { app.clipboard.clip_dynamic.clone() } else { Default::default() },
             runs: (internal && app.clipboard.clip_metadata_captured)
                 .then(|| app.clipboard.clip_runs.clone()),
             tile,
+            source_formulas,
         }
     }
 
@@ -255,6 +294,86 @@ impl LastPasteState {
         let w = self.cells.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
         h > 0 && w > 0 && dv.changes(sh, self.rect.1, (h, w), &self.original_rows, false, true)
     }
+
+    /// Resolve the formula for matrix slot `(src_i, src_j)` placed at physical destination
+    /// `(dst_r, dst_c)`. Uses captured untranslated source formulas + original `(source_row, source_col)`
+    /// when available so Transpose (`mode == 4`) performs a single accurate translation pass;
+    /// otherwise falls back to the stored formula in `self.cells[src_i][src_j]`.
+    pub(crate) fn formula_for_target(
+        &self,
+        src_i: usize,
+        src_j: usize,
+        dst_r: u32,
+        dst_c: u32,
+        target_sheet_name: &str,
+    ) -> Option<std::sync::Arc<str>> {
+        if let Some(src) = &self.declarations.source_formulas {
+            let ti = src_i % (self.declarations.tile.0.max(1) as usize);
+            let tj = src_j % (self.declarations.tile.1.max(1) as usize);
+            return src
+                .formulas
+                .get(ti)
+                .and_then(|row| row.get(tj))
+                .and_then(|f| f.as_deref())
+                .map(|f| {
+                    let dr = i64::from(dst_r) - i64::from(src.source_rows[ti]);
+                    let dc = i64::from(dst_c) - i64::from(src.source_cols[tj]);
+                    sheetcore::refs::translate(f, dr, dc, target_sheet_name).into()
+                });
+        }
+        self.cells
+            .get(src_i)
+            .and_then(|row| row.get(src_j))
+            .and_then(|(cell, _)| cell.formula.clone())
+    }
+}
+
+/// Validate destination merge integrity for pastes that preserve existing merges
+/// (`!policy.writes_merges()` or `!handle_merges`):
+/// 1. Reject partial overlap with any existing destination merge (`cuts` must cover either
+///    zero cells or every cell of each overlapping merge).
+/// 2. When `writes_cells` is true, reject writing any non-blank value/formula/operation into
+///    a non-anchor slave cell of an intact destination merge.
+pub(super) fn validate_intact_destination_merges<F>(
+    sh: &Sheet,
+    cuts: &[(u32, u32, u32, u32)],
+    writes_cells: bool,
+    mut has_non_blank_slave_write: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut() -> bool,
+{
+    if sh.merges.is_empty() || cuts.is_empty() {
+        return Ok(());
+    }
+    let mut min_r = u32::MAX;
+    let mut min_c = u32::MAX;
+    let mut max_r = 0u32;
+    let mut max_c = 0u32;
+    for &(r1, c1, r2, c2) in cuts {
+        min_r = min_r.min(r1);
+        min_c = min_c.min(c1);
+        max_r = max_r.max(r2);
+        max_c = max_c.max(c2);
+    }
+    let overlapping = sh.merges.overlapping_rect(min_r, min_c, max_r, max_c);
+    if overlapping.is_empty() {
+        return Ok(());
+    }
+    let mut any_touched = false;
+    for m in overlapping {
+        if !sheetcore::transfer::touches_cuts(m, cuts) {
+            continue;
+        }
+        any_touched = true;
+        if !sheetcore::transfer::remaining_ranges(&[m], cuts).is_empty() {
+            return Err("所选区域包含部分合并单元格，请选择完整区域");
+        }
+    }
+    if any_touched && writes_cells && has_non_blank_slave_write() {
+        return Err("所选区域包含合并单元格，无法向非首格粘贴内容");
+    }
+    Ok(())
 }
 
 fn copied_text_matches(copied: &str, current: &str) -> bool {
@@ -396,7 +515,16 @@ impl SheetApp {
     /// FormatCells lets users format a locked cell. It does not grant the
     /// right to unlock it or expose a hidden formula by copying another XF.
     pub(crate) fn paste_only_format_id(&mut self, current: u16, source: u16) -> u16 {
-        if self.wb.sheet(self.sheet_idx).protection.is_none() {
+        self.paste_only_format_id_on(self.sheet_idx, current, source)
+    }
+
+    pub(crate) fn paste_only_format_id_on(
+        &mut self,
+        sheet_idx: usize,
+        current: u16,
+        source: u16,
+    ) -> u16 {
+        if self.wb.sheet(sheet_idx).protection.is_none() {
             return source;
         }
         let old = self.wb.styles.get(current);
@@ -855,6 +983,35 @@ impl SheetApp {
             expect.push('\n');
         }
         expect == text
+    }
+
+    /// Return a matching text stamp for an already-verified internal clip so delegating
+    /// from Paste Special -> All into `clip_paste` always selects the internal clip
+    /// (even for unstamped synthetic clips in tests or non-empty system/test clipboards).
+    pub(super) fn internal_clip_stamp_for_paste(&self) -> Option<String> {
+        if let Some(stamp) = &self.clipboard.clip_stamp {
+            return Some(stamp.clone());
+        }
+        let clip = self.clipboard.clip.as_ref()?;
+        if clip.deferred.is_some() {
+            return None;
+        }
+        let mut expect = String::new();
+        for row in clip.cells().iter() {
+            for (j, (cell, st)) in row.iter().enumerate() {
+                if j > 0 {
+                    expect.push('\t');
+                }
+                let style = self.wb.styles.get(*st);
+                expect.push_str(&sheetcore::style::format_value_in(
+                    self.wb.date_system,
+                    &cell.value,
+                    &style.format,
+                ));
+            }
+            expect.push('\n');
+        }
+        (!expect.is_empty()).then_some(expect)
     }
 
     /// 系统剪贴板读取集中加锁：并行测试/多个 arboard 实例在 Windows 上会互相踩。

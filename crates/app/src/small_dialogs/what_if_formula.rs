@@ -1397,6 +1397,69 @@ fn data_table_mode_label(mode: &str) -> String {
     .to_string()
 }
 
+fn preflight_data_table_target<H: WhatIfFormulaHost>(
+    host: &mut H,
+    si: usize,
+    out_rect: (u32, u32, u32, u32),
+    out_keys: &[(u32, u32)],
+    label: &str,
+) -> Result<(), String> {
+    let tr = crate::i18n::pick;
+    if !host.write_preflight(out_keys, label) {
+        return Err(host.ctx_mut().status.clone());
+    }
+    let (or1, oc1, or2, oc2) = out_rect;
+    for r in or1..=or2 {
+        for c in oc1..=oc2 {
+            if host.cell_in_any_pivot(si, r, c) {
+                let msg = tr(
+                    "不能在数据透视表区域内创建模拟运算表",
+                    "Cannot create a Data Table overlapping a PivotTable",
+                )
+                .to_string();
+                *host.ctx_mut().status = msg.clone();
+                return Err(msg);
+            }
+        }
+    }
+    let ctx = host.ctx_mut();
+    let sh = ctx.wb.sheet(si);
+    if !sh.merges.overlapping_rect(or1, oc1, or2, oc2).is_empty() {
+        let msg = tr(
+            "模拟运算表输出区域不能包含合并单元格",
+            "Data Table output range cannot overlap merged cells",
+        )
+        .to_string();
+        *ctx.status = msg.clone();
+        return Err(msg);
+    }
+    if sh.hidden_rows.intersects_range(or1, or2) {
+        let msg = tr(
+            "模拟运算表输出区域包含筛选隐藏行，请先取消筛选后再试",
+            "Data Table output range includes filter-hidden rows; clear the filter first",
+        )
+        .to_string();
+        *ctx.status = msg.clone();
+        return Err(msg);
+    }
+    for &(_, (ar1, ac1, ar2, ac2)) in &sh.arrays {
+        let (r1, r2) = (ar1.min(ar2), ar1.max(ar2));
+        let (c1, c2) = (ac1.min(ac2), ac1.max(ac2));
+        let overlaps = r1 <= or2 && or1 <= r2 && c1 <= oc2 && oc1 <= c2;
+        let fully_covered = r1 >= or1 && r2 <= or2 && c1 >= oc1 && c2 <= oc2;
+        if overlaps && !fully_covered {
+            let msg = tr(
+                "不能只修改数组公式的一部分，不能创建模拟运算表",
+                "Cannot change part of an array formula when creating a Data Table",
+            )
+            .to_string();
+            *ctx.status = msg.clone();
+            return Err(msg);
+        }
+    }
+    Ok(())
+}
+
 /// 模拟运算表：列式单变量 / 行式单变量 / 双变量三种版式，按选区形状自动判断。
 /// 末尾经 `apply_tx_effects` 触发自适应异步重算与依赖图刷新，取消 UI 线程无条件同步 `Deps::build_after_recalc`。
 pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
@@ -1471,9 +1534,13 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
         (mode, out_rect, si, out_keys, table_formula)
     };
-    if !host.write_preflight(&out_keys, tr("创建模拟运算表", "Create Data Table")) {
-        return Err(host.ctx_mut().status.clone());
-    }
+    preflight_data_table_target(
+        host,
+        si,
+        out_rect,
+        &out_keys,
+        tr("创建模拟运算表", "Create Data Table"),
+    )?;
     let was_shared_only = host.only_shared_cell_edits();
     let (done, should_broadcast, before_arrays_canonical) = {
         let ctx = host.ctx_mut();
@@ -1499,7 +1566,14 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
                 }
             }
             let anchor = sheetcore::model::CellRef::new(or1, oc1);
-            sh.arrays.retain(|(a, _)| *a != anchor);
+            sh.arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
+                if a == anchor {
+                    return false;
+                }
+                let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
+                let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
+                !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
+            });
             sh.arrays.push((anchor, out_rect));
         }
         sheetcore::formula::eval_data_tables_in_workbook(ctx.wb, None);
@@ -1640,9 +1714,13 @@ pub(crate) fn data_table_run_with_ctx<H: WhatIfFormulaHost>(
         let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
         (mode, out_rect, si, out_keys, table_formula)
     };
-    if !host.write_preflight(&out_keys, tr("创建模拟运算表", "Create Data Table")) {
-        return Err(host.ctx_mut().status.clone());
-    }
+    preflight_data_table_target(
+        host,
+        si,
+        out_rect,
+        &out_keys,
+        tr("创建模拟运算表", "Create Data Table"),
+    )?;
     let ctx = host.ctx_mut();
     let doc_uid = ctx.doc_uid;
     let wb_epoch = ctx.wb_epoch;
@@ -1730,20 +1808,27 @@ pub(crate) fn poll_bg_data_table<H: WhatIfFormulaHost>(host: &mut H) {
         return;
     }
     let n = done.cells.len();
-    if let Err(e) = host.execute_data_table_tx(done.si, done.out_rect, done.cells, "模拟运算表") {
-        let ctx = host.ctx_mut();
-        ctx.what_if.dtable_msg = e.clone();
-        *ctx.status = e;
-        return;
-    }
+    let changed = match host.execute_data_table_tx(done.si, done.out_rect, done.cells, "模拟运算表") {
+        Ok(changed) => changed,
+        Err(e) => {
+            let ctx = host.ctx_mut();
+            ctx.what_if.dtable_msg = e.clone();
+            *ctx.status = e;
+            return;
+        }
+    };
     let label = data_table_mode_label(done.mode);
     let ctx = host.ctx_mut();
-    ctx.what_if.dtable_msg = if en {
+    ctx.what_if.dtable_msg = if !changed {
+        tr("模拟运算表结果未发生变化", "Data Table result is unchanged").into()
+    } else if en {
         format!("{label}: populated {n} cells")
     } else {
         format!("{label}：已填 {n} 个结果")
     };
-    *ctx.status = if en {
+    *ctx.status = if !changed {
+        tr("模拟运算表结果未发生变化", "Data Table result is unchanged").into()
+    } else if en {
         format!("Data Table ({label}): populated {n} cells")
     } else {
         format!("模拟运算表（{label}）：已填 {n} 个结果")
@@ -3886,5 +3971,46 @@ mod tests {
         assert_eq!(host.sheet_idx, 0, "sheet_idx unchanged when switch_sheet_view refuses");
         assert_eq!(host.sel, (4, 3), "sel must not be reset when switch_sheet_view returns false");
         assert_eq!(host.sel_end, (6, 5), "sel_end must not be reset when switch_sheet_view returns false");
+    }
+
+    #[test]
+    fn data_table_run_rejects_merges_hidden_rows_and_partial_cse_arrays() {
+        let mut host = MockWhatIfHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(2.0), formula: None }); // A1 col input
+            sh.set(2, 1, Cell { value: Value::Number(10.0), formula: None }); // B3:B4 inputs
+            sh.set(3, 1, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(1, 2, Cell { value: Value::Empty, formula: Some("=A1*3".into()) }); // C2 formula
+        }
+        host.sel = (2, 1);
+        host.sel_end = (3, 2); // out_rect = (2, 2, 3, 2)
+
+        // 1) Merge overlap -> rejected with zero mutation.
+        host.wb.sheet_mut(0).merges.push((2, 2, 2, 3));
+        assert!(data_table_run(&mut host, None, Some((0, 0))).is_err());
+        assert!(host.wb.sheet(0).arrays.is_empty());
+        host.wb.sheet_mut(0).merges.clear();
+
+        // 2) Filter-hidden row overlap -> rejected with zero mutation.
+        host.wb.sheet_mut(0).hidden_rows.insert(3);
+        assert!(data_table_run(&mut host, None, Some((0, 0))).is_err());
+        assert!(host.wb.sheet(0).arrays.is_empty());
+        host.wb.sheet_mut(0).hidden_rows.clear();
+
+        // 3) Partial CSE array overlap -> rejected with zero mutation.
+        host.wb
+            .sheet_mut(0)
+            .arrays
+            .push((sheetcore::model::CellRef::new(2, 2), (2, 2, 3, 3)));
+        assert!(data_table_run(&mut host, None, Some((0, 0))).is_err());
+        assert_eq!(host.wb.sheet(0).arrays.len(), 1);
+        assert_eq!(host.wb.sheet(0).formula_of(2, 2), None);
+        host.wb.sheet_mut(0).arrays.clear();
+
+        // 4) Clean target succeeds.
+        let (_, count) = data_table_run(&mut host, None, Some((0, 0))).expect("clean data table");
+        assert_eq!(count, 2);
+        assert_eq!(host.wb.sheet(0).arrays.len(), 1);
     }
 }

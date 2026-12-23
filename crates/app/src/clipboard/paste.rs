@@ -417,6 +417,7 @@ impl SheetApp {
         let mut src_sheet_opt: Option<usize> = None;
         let mut src_rows_axis: Option<SourceAxis> = None;
         let mut src_cols_axis: Option<SourceAxis> = None;
+        let mut internal_src_coords: Option<(Vec<u32>, Vec<u32>)> = None;
 
         // Borrow the previous block only when it will actually be pasted. External plain
         // text must not copy or reformat the last internal selection.
@@ -458,19 +459,26 @@ impl SheetApp {
                 let physical = mapped.filtered.then(|| (0..height).map(|i| mapped.at(i)).collect());
                 cut_move = Some(super::cut::CutRange::new(clip, &self.wb, si, (r,c), physical));
             }
-            let target_sheet_name = self.wb.sheet(si).name.clone();
             rows.reserve(clip.cells().len());
-            for (index, row) in clip.cells().iter().enumerate() {
-                let row_shift = r as i64 + index as i64 - clip.source_row(index) as i64;
+            if !clip.cut {
+                let clip_w = clip.cells().iter().map(Vec::len).max().unwrap_or(0);
+                internal_src_coords = Some((
+                    (0..clip.cells().len()).map(|i| clip.source_row(i)).collect(),
+                    (0..clip_w).map(|j| clip.source_col(j)).collect(),
+                ));
+            }
+            for row in clip.cells().iter() {
                 let mut out = Vec::with_capacity(row.len());
-                for (col_idx, (cell, st)) in row.iter().enumerate() {
-                    let col_shift = c as i64 + col_idx as i64 - clip.source_col(col_idx) as i64;
+                for (cell, st) in row.iter() {
                     let cell = init_policy
                         .transform_cell(cell, |f| {
                             if let Some(movement) = &cut_move {
                                 movement.moved_formula(f)
                             } else {
-                                sheetcore::refs::translate(f, row_shift, col_shift, &target_sheet_name)
+                                // Defer non-cut internal formula translation until after
+                                // `resolve_tiling` determines each cell's final `(r, c)` so we
+                                // never double-translate intermediate offsets into `#REF!` (H-24).
+                                f.to_string()
                             }
                         })
                         .unwrap_or_else(|| cell.clone());
@@ -632,6 +640,42 @@ impl SheetApp {
                 return;
             }
             let merge_edit = if !policy.writes_merges() {
+                if !self.wb.sheet(si).merges.is_empty() {
+                    let cuts: Vec<(u32, u32, u32, u32)> = vis_intervals
+                        .iter()
+                        .map(|&(a, b)| (a, sel_c1, b, sel_c2))
+                        .collect();
+                    let sh = self.wb.sheet(si);
+                    if let Err(msg) = super::validate_intact_destination_merges(
+                        sh,
+                        &cuts,
+                        policy.writes_cells(),
+                        || {
+                            if all_blank {
+                                return false;
+                            }
+                            let overlaps = sh.merges.overlapping_rect(sel_r1, sel_c1, sel_r2, sel_c2);
+                            for (mr1, mc1, mr2, mc2) in overlaps {
+                                if !sheetcore::transfer::touches_cuts((mr1, mc1, mr2, mc2), &cuts) {
+                                    continue;
+                                }
+                                for cc in mc1..=mc2 {
+                                    let src_j = ((cc - sel_c1) % clip_base_w) as usize;
+                                    let non_blank = rows[0]
+                                        .get(src_j)
+                                        .is_some_and(|(cell, _)| !cell.is_blank());
+                                    if non_blank && (cc != mc1 || mr2 > mr1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        },
+                    ) {
+                        self.status = msg.into();
+                        return;
+                    }
+                }
                 None
             } else {
                 let mapped_rows = (vis_intervals.len() != 1 || vis_intervals[0] != (sel_r1, sel_r2))
@@ -1105,23 +1149,6 @@ impl SheetApp {
                     .is_filtered()
                     .then(|| mapped.to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS))
                     .flatten();
-                if let Some(ref out) = dense
-                    && use_internal
-                    && policy.translates_formulas_relatively()
-                {
-                    let target_sheet_name = self.wb.sheet(si).name.clone();
-                    for (i, row) in rows.iter_mut().enumerate() {
-                        let extra_dr = out[i] as i64 - (r + i as u32) as i64;
-                        if extra_dr != 0 {
-                            for (cell, _) in row.iter_mut() {
-                                if let Some(f) = &cell.formula {
-                                    let nf = sheetcore::refs::translate(f, extra_dr, 0, &target_sheet_name);
-                                    cell.formula = Some(nf.into());
-                                }
-                            }
-                        }
-                    }
-                }
                 (r, c, mapped, dense)
             }
             TilingOutcome::OutOfBounds => {
@@ -1141,33 +1168,18 @@ impl SheetApp {
                     .is_filtered()
                     .then(|| vis_mapped.to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS))
                     .flatten();
-                let target_sheet_name = self.wb.sheet(si).name.clone();
-                let anchor_dr = sel_r1 as i64 - r as i64;
                 let anchor_dc = sel_c1 as i64 - c as i64;
                 let base_rows = std::mem::take(&mut rows);
                 rows.reserve(eff_h as usize);
-                for tr in 0..tile_r {
-                    for (bi, base_row) in base_rows.iter().enumerate() {
-                        let out_row_idx = (tr * clip_base_h) as usize + bi;
-                        let shift_r = if let Some(vrows) = vis_sel_rows.as_ref() {
-                            vrows[out_row_idx] as i64 - (r as i64 + bi as i64)
-                        } else {
-                            anchor_dr + i64::from(tr * clip_base_h)
-                        };
+                for _tr in 0..tile_r {
+                    for base_row in &base_rows {
                         let mut out_row = Vec::with_capacity(sel_w as usize);
-                        for tc in 0..tile_c {
-                            let shift_c = anchor_dc + i64::from(tc * clip_base_w);
+                        for _tc in 0..tile_c {
                             for col_idx in 0..(clip_base_w as usize) {
-                                let (mut cell, st) = base_row
+                                let (cell, st) = base_row
                                     .get(col_idx)
                                     .cloned()
                                     .unwrap_or_else(|| (sheetcore::model::Cell::default(), 0));
-                                if policy.translates_formulas_relatively() && (shift_r != 0 || shift_c != 0) {
-                                    if let Some(f) = &cell.formula {
-                                        let nf = sheetcore::refs::translate(f, shift_r, shift_c, &target_sheet_name);
-                                        cell.formula = Some(nf.into());
-                                    }
-                                }
                                 out_row.push((cell, st));
                             }
                         }
@@ -1199,25 +1211,11 @@ impl SheetApp {
                 dst_rows: vis_mapped,
                 dst_col: sel_c1,
             } => {
-                let target_sheet_name = self.wb.sheet(si).name.clone();
                 let extra_dc = sel_c1 as i64 - c as i64;
                 if vis_mapped.is_filtered() {
                     let vrows = vis_mapped
                         .to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS)
                         .unwrap_or_default();
-                    if use_internal && policy.translates_formulas_relatively() {
-                        for (i, row) in rows.iter_mut().enumerate() {
-                            let extra_dr = vrows[i] as i64 - (r + i as u32) as i64;
-                            if extra_dr != 0 || extra_dc != 0 {
-                                for (cell, _) in row.iter_mut() {
-                                    if let Some(f) = &cell.formula {
-                                        let nf = sheetcore::refs::translate(f, extra_dr, extra_dc, &target_sheet_name);
-                                        cell.formula = Some(nf.into());
-                                    }
-                                }
-                            }
-                        }
-                    }
                     for (top, left, bottom, right) in &mut pasted_merges {
                         let dr = i64::from(vrows[0]) - i64::from(r);
                         *top = (i64::from(*top) + dr) as u32;
@@ -1230,16 +1228,6 @@ impl SheetApp {
                     let start_r = vis_mapped.first_row().unwrap_or(sel_r1);
                     if start_r != r || sel_c1 != c {
                         let extra_dr = start_r as i64 - r as i64;
-                        if use_internal && policy.translates_formulas_relatively() {
-                            for row in rows.iter_mut() {
-                                for (cell, _) in row.iter_mut() {
-                                    if let Some(f) = &cell.formula {
-                                        let nf = sheetcore::refs::translate(f, extra_dr, extra_dc, &target_sheet_name);
-                                        cell.formula = Some(nf.into());
-                                    }
-                                }
-                            }
-                        }
                         if !pasted_merges.is_empty() {
                             for (a, b, c2, d) in &mut pasted_merges {
                                 *a = (*a as i64 + extra_dr).max(0) as u32;
@@ -1260,26 +1248,33 @@ impl SheetApp {
                     .is_filtered()
                     .then(|| mapped.to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS))
                     .flatten();
-                if let Some(ref out) = dense
-                    && use_internal
-                    && policy.translates_formulas_relatively()
-                {
-                    let target_sheet_name = self.wb.sheet(si).name.clone();
-                    for (i, row) in rows.iter_mut().enumerate() {
-                        let extra_dr = out[i] as i64 - (r + i as u32) as i64;
-                        if extra_dr != 0 {
-                            for (cell, _) in row.iter_mut() {
-                                if let Some(f) = &cell.formula {
-                                    let nf = sheetcore::refs::translate(f, extra_dr, 0, &target_sheet_name);
-                                    cell.formula = Some(nf.into());
-                                }
-                            }
-                        }
-                    }
-                }
                 (r, dst_col, mapped, dense)
             }
         };
+
+        // Single-pass formula translation for non-cut internal copies using each cell's final
+        // physical `(final_r, final_c)` and original `(source_row, source_col)` (H-24).
+        if let Some((ref src_rows, ref src_cols)) = internal_src_coords
+            && policy.translates_formulas_relatively()
+            && !src_rows.is_empty()
+            && !src_cols.is_empty()
+        {
+            let target_sheet_name = self.wb.sheet(si).name.clone();
+            for (i, row) in rows.iter_mut().enumerate() {
+                let final_r = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
+                let src_r = src_rows[i % src_rows.len()];
+                let dr = i64::from(final_r) - i64::from(src_r);
+                for (j, (cell, _)) in row.iter_mut().enumerate() {
+                    if let Some(f) = cell.formula.as_deref() {
+                        let src_c = src_cols[j % src_cols.len()];
+                        let final_c = c + j as u32;
+                        let dc = i64::from(final_c) - i64::from(src_c);
+                        let nf = sheetcore::refs::translate(f, dr, dc, &target_sheet_name);
+                        cell.formula = Some(nf.into());
+                    }
+                }
+            }
+        }
 
         // One transaction covers both sides of a cut, including overlapping cells.
         let h = rows.len() as u32;
@@ -1366,6 +1361,34 @@ impl SheetApp {
                 return;
             }
             let merge_edit = if !policy.writes_merges() {
+                if !self.wb.sheet(si).merges.is_empty() {
+                    let sh = self.wb.sheet(si);
+                    if let Err(msg) = super::validate_intact_destination_merges(
+                        sh,
+                        &[target_rect],
+                        policy.writes_cells(),
+                        || {
+                            for (i, row) in rows.iter().enumerate() {
+                                let rr = r + i as u32;
+                                for (j, (cell, _)) in row.iter().enumerate() {
+                                    if cell.is_blank() {
+                                        continue;
+                                    }
+                                    let cc = c + j as u32;
+                                    if let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                                        && (rr, cc) != (mr1, mc1)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        },
+                    ) {
+                        self.status = msg.into();
+                        return;
+                    }
+                }
                 None
             } else {
                 let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, None) else {
@@ -1509,6 +1532,33 @@ impl SheetApp {
             .filter(|(sheet, _, _)| *sheet == si)
             .map(|(_, rr, cc)| (*rr, *cc))
             .collect();
+        let mut redirected_note_anchors = Vec::new();
+        let mut redirected_hits_thread = false;
+        if policy.writes_comments()
+            && (!pasted_clip_notes.is_empty() || !pasted_clip_threads.is_empty())
+        {
+            match self.plan_pasted_note_anchors(
+                si,
+                (r, c),
+                dst_rows.as_deref().map(super::notes::NoteRows::Explicit),
+                h,
+                w,
+                clip_base_h,
+                clip_base_w,
+                &pasted_clip_notes,
+                &pasted_clip_threads,
+                policy.writes_merges(),
+            ) {
+                Ok((anchors, hits_thread)) => {
+                    redirected_note_anchors = anchors;
+                    redirected_hits_thread = hits_thread;
+                }
+                Err(()) => {
+                    self.status = "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注".into();
+                    return;
+                }
+            }
+        }
         if policy.writes_comments() && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
             let target_rows = dst_rows.as_deref();
             let contains = |sheet: usize, rect: (u32, u32, u32, u32), rows: Option<&[u32]>| {
@@ -1516,7 +1566,8 @@ impl SheetApp {
                     (rect.0..=rect.2).contains(&k.row) && (rect.1..=rect.3).contains(&k.col)
                         && rows.is_none_or(|rows| rows.binary_search(&k.row).is_ok()))
             };
-            let affects_threads = !pasted_clip_threads.is_empty()
+            let affects_threads = redirected_hits_thread
+                || !pasted_clip_threads.is_empty()
                 || contains(si, (r, c, target_last_row, c.saturating_add(w.saturating_sub(1))), target_rows)
                 || cut_note_src.as_ref().is_some_and(|(sheet, rect, rows)| contains(*sheet, *rect, rows.as_deref()));
             if !self.thread_change_allowed(affects_threads) { return; }
@@ -1525,6 +1576,11 @@ impl SheetApp {
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
         req.content_cells = target_keys.clone();
+        if !redirected_note_anchors.is_empty() {
+            req.content_cells.extend(redirected_note_anchors);
+            req.content_cells.sort_unstable();
+            req.content_cells.dedup();
+        }
         let cut_rich_dst = cut_rich
             .iter()
             .any(|e| e.sheet == si && e.before_runs != e.after_runs);
@@ -1564,6 +1620,35 @@ impl SheetApp {
             transactions.entry(sheet).or_insert_with(Vec::new).push((rr, cc));
         }
         let merge_edit = if !policy.writes_merges() {
+            if !self.wb.sheet(si).merges.is_empty() {
+                let cuts = plan.target_rects();
+                let sh = self.wb.sheet(si);
+                if let Err(msg) = super::validate_intact_destination_merges(
+                    sh,
+                    &cuts,
+                    policy.writes_cells(),
+                    || {
+                        for (i, row) in rows.iter().enumerate() {
+                            let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
+                            for (j, (cell, _)) in row.iter().enumerate() {
+                                if cell.is_blank() {
+                                    continue;
+                                }
+                                let cc = c + j as u32;
+                                if let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                                    && (rr, cc) != (mr1, mc1)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    self.status = msg.into();
+                    return;
+                }
+            }
             None
         } else {
             let source = cut_note_src
@@ -1654,7 +1739,7 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
-        let badge = if cut_src.is_none() && h > 0 && w > 0 {
+        let badge = if cut_src.is_none() && merge_edit.is_none() && h > 0 && w > 0 {
             if carry_cf && let Some(rules) = &mut last_rules {
                 rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
             }
@@ -2141,13 +2226,67 @@ impl SheetApp {
             }
         };
 
-        if target
-            .physical_rects()
-            .into_iter()
-            .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+        let target_phys_rects = target.physical_rects();
+        if target_phys_rects
+            .iter()
+            .any(|&rect| self.rect_overlaps_any_pivot(si, rect))
         {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
+        }
+        if !self.wb.sheet(si).merges.is_empty() {
+            let sh = self.wb.sheet(si);
+            if let Err(msg) = super::validate_intact_destination_merges(
+                sh,
+                &target_phys_rects,
+                true,
+                || match &target {
+                    VisiblePasteTarget::Grid { rows, cols, .. } => {
+                        for r_run in rows.runs() {
+                            for rr in r_run.phys_start..=r_run.phys_end {
+                                let li = r_run.logical_start + (rr - r_run.phys_start);
+                                let src_row = &values[(li % base_h) as usize];
+                                for c_run in cols.runs() {
+                                    for cc in c_run.phys_start..=c_run.phys_end {
+                                        let lj = c_run.logical_start + (cc - c_run.phys_start);
+                                        let non_blank = src_row
+                                            .get((lj % base_w) as usize)
+                                            .is_some_and(|v| !v.is_empty());
+                                        if non_blank
+                                            && let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                                            && (rr, cc) != (mr1, mc1)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                    VisiblePasteTarget::ScatteredScalar { rects, .. } => {
+                        let non_blank = values[0].first().is_some_and(|v| !v.is_empty());
+                        if !non_blank {
+                            return false;
+                        }
+                        rects.iter().any(|&(r1, c1, r2, c2)| {
+                            for rr in r1..=r2 {
+                                for cc in c1..=c2 {
+                                    if let Some((mr1, mc1, _, _)) = sh.merge_at(rr, cc)
+                                        && (rr, cc) != (mr1, mc1)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        })
+                    }
+                },
+            ) {
+                self.status = msg.into();
+                return;
+            }
         }
 
         let Some((first_pos, last_pos)) = target.bounds() else {
@@ -3408,19 +3547,43 @@ impl SheetApp {
                         });
                     }
                 }
+                let resolve_row = |v: u32| -> Option<u32> {
+                    match clip.source_rows.as_ref() {
+                        Some(rows) => v
+                            .checked_sub(clip_rect.0)
+                            .and_then(|off| rows.get(off as usize).copied()),
+                        None => Some(v),
+                    }
+                };
+                let resolve_col = |v: u32| -> Option<u32> {
+                    match clip.source_cols.as_ref() {
+                        Some(cols) => v
+                            .checked_sub(clip_rect.1)
+                            .and_then(|off| cols.get(off as usize).copied()),
+                        None => Some(v),
+                    }
+                };
                 for &(a, b, c, d) in &clip.merges {
+                    let (Some(pa), Some(pb), Some(pc), Some(pd)) = (
+                        resolve_row(a),
+                        resolve_col(b),
+                        resolve_row(c),
+                        resolve_col(d),
+                    ) else {
+                        continue;
+                    };
                     if is_col {
-                        if let (Some(&nb), Some(&nd)) = (idx_map.get(&b), idx_map.get(&d))
+                        if let (Some(&nb), Some(&nd)) = (idx_map.get(&pb), idx_map.get(&pd))
                             && nb <= nd
                             && (nd - nb) == (d - b)
                         {
-                            out_merges.push((a, nb, c, nd));
+                            out_merges.push((pa, nb, pc, nd));
                         }
-                    } else if let (Some(&na), Some(&nc)) = (idx_map.get(&a), idx_map.get(&c))
+                    } else if let (Some(&na), Some(&nc)) = (idx_map.get(&pa), idx_map.get(&pc))
                         && na <= nc
                         && (nc - na) == (c - a)
                     {
-                        out_merges.push((na, b, nc, d));
+                        out_merges.push((na, pb, nc, pd));
                     }
                 }
             }

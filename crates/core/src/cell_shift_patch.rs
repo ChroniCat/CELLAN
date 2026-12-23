@@ -1109,6 +1109,8 @@ pub struct CellShiftPatch {
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ignored_errors: Vec<ShiftPoint<bool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_dynamic: Vec<ShiftPoint<bool>>,
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,6 +1145,8 @@ struct CellShiftPatchWire {
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
     #[serde(default)]
     ignored_errors: Vec<ShiftPoint<bool>>,
+    #[serde(default)]
+    declared_dynamic: Vec<ShiftPoint<bool>>,
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
     #[serde(default)]
@@ -1177,6 +1181,7 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             rich: w.rich,
             links: w.links,
             ignored_errors: w.ignored_errors,
+            declared_dynamic: w.declared_dynamic,
             cf: w.cf,
             dv: w.dv,
             target_cf: w.target_cf,
@@ -1287,6 +1292,7 @@ impl CellShiftPatch {
                 })
                 .sum::<usize>()
             + self.ignored_errors.capacity() * size_of::<ShiftPoint<bool>>()
+            + self.declared_dynamic.capacity() * size_of::<ShiftPoint<bool>>()
             + self.cf.capacity() * size_of::<RuleChange<crate::cf::CfBlock>>()
             + self
                 .cf
@@ -1363,6 +1369,7 @@ impl CellShiftPatch {
             + self.rich.len()
             + self.links.len()
             + self.ignored_errors.len()
+            + self.declared_dynamic.len()
             + self.cf.len()
             + self.dv.len()
             + usize::from(self.target_cf.is_some())
@@ -1403,6 +1410,14 @@ impl CellShiftPatch {
                 .ignored_errors
                 .iter()
                 .all(|p| valid_point(p.row, p.col) && p.before != p.after)
+            && {
+                let mut seen = std::collections::HashSet::with_capacity(self.declared_dynamic.len());
+                self.declared_dynamic.iter().all(|p| {
+                    valid_point(p.row, p.col)
+                        && (p.before || p.after)
+                        && seen.insert((p.row, p.col))
+                })
+            }
             && self.cf.iter().all(|c| {
                 c.sheet < max_sheet
                     && c.before
@@ -1505,6 +1520,31 @@ impl CellShiftPatch {
             .iter()
             .map(|p| CellRef::new(p.row, p.col))
             .collect();
+        let fwd_tx = crate::transform::CoordTransform::from_cell_shift(sheet, &op);
+        let declared_dynamic = {
+            let a_dyn = &wb.sheets[sheet].declared_dynamic_formulas;
+            let b_dyn = &result.sheets[sheet].declared_dynamic_formulas;
+            if a_dyn.is_empty() && b_dyn.is_empty() {
+                Vec::new()
+            } else {
+                let mut keys: BTreeSet<CellRef> = BTreeSet::new();
+                keys.extend(a_dyn.iter().copied());
+                keys.extend(b_dyn.iter().copied());
+                keys.into_iter()
+                    .filter_map(|k| {
+                        let before = a_dyn.contains(&k);
+                        let after = b_dyn.contains(&k);
+                        (before != after || fwd_tx.map_cell(k.row, k.col) != Some((k.row, k.col)))
+                            .then_some(ShiftPoint {
+                                row: k.row,
+                                col: k.col,
+                                before,
+                                after,
+                            })
+                    })
+                    .collect()
+            }
+        };
         let mut patch = Self {
             sheet,
             sheet_names: Vec::new(),
@@ -1518,6 +1558,7 @@ impl CellShiftPatch {
             rich,
             links: Vec::new(),
             ignored_errors: Vec::new(),
+            declared_dynamic,
             merges: Vec::new(),
             cf: Vec::new(),
             dv: Vec::new(),
@@ -1563,10 +1604,24 @@ impl CellShiftPatch {
                         for &key in rich_keys {
                             touched.insert(key);
                         }
+                        for p in &self.declared_dynamic {
+                            if p.before != p.after {
+                                touched.insert(CellRef::new(p.row, p.col));
+                            }
+                        }
                     }
                     if touched.len() > MAX_ENTRIES {
                         return None;
                     }
+                    let dyn_changed_keys: BTreeSet<CellRef> = if idx == sheet {
+                        self.declared_dynamic
+                            .iter()
+                            .filter(|p| p.before != p.after)
+                            .map(|p| CellRef::new(p.row, p.col))
+                            .collect()
+                    } else {
+                        BTreeSet::new()
+                    };
                     let mut coords: Vec<_> = touched.iter().collect();
                     coords.sort_unstable();
                     for key in coords {
@@ -1577,7 +1632,8 @@ impl CellShiftPatch {
                             (a.explicit_style_of(row, col), b.explicit_style_of(row, col));
                         if before == after
                             && old_id == new_id
-                            && !(idx == sheet && rich_keys.contains(&key))
+                            && !(idx == sheet
+                                && (rich_keys.contains(&key) || dyn_changed_keys.contains(&key)))
                         {
                             continue;
                         }
@@ -1996,29 +2052,74 @@ impl CellShiftPatch {
         use crate::participant::CoordParticipant as P;
         let sheet = &wb.sheets[self.sheet];
         match participant {
-            P::CellsAndStyles => self.cells.iter().all(|c| {
-                let sh = &wb.sheets[c.sheet];
-                let id = sh.explicit_style_of(c.row, c.col);
-                let extras = id
-                    .map(|id| StyleExtras::read(wb, id))
-                    .filter(|e| *e != StyleExtras::default());
-                let new_rich = c.before != c.after
-                    && sh.rich.contains_key(&(c.row, c.col))
-                    && (c.sheet != self.sheet || !rich_changes.contains(&(c.row, c.col)));
-                let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
-                !new_rich
-                    && ShiftValue::read(sh, c.row, c.col) == *pick(&c.before, &c.after, !forward)
-                    && id.map(|i| wb.styles.get(i)) == exp_st
-                    && extras.as_ref() == exp_ex
-            }),
+            P::CellsAndStyles => {
+                let cells_ok = self.cells.iter().all(|c| {
+                    let sh = &wb.sheets[c.sheet];
+                    let id = sh.explicit_style_of(c.row, c.col);
+                    let extras = id
+                        .map(|id| StyleExtras::read(wb, id))
+                        .filter(|e| *e != StyleExtras::default());
+                    let new_rich = c.before != c.after
+                        && sh.rich.contains_key(&(c.row, c.col))
+                        && (c.sheet != self.sheet || !rich_changes.contains(&(c.row, c.col)));
+                    let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
+                    !new_rich
+                        && ShiftValue::read(sh, c.row, c.col) == *pick(&c.before, &c.after, !forward)
+                        && id.map(|i| wb.styles.get(i)) == exp_st
+                        && extras.as_ref() == exp_ex
+                });
+                if !cells_ok {
+                    return false;
+                }
+                if !self.declared_dynamic.iter().all(|p| {
+                    sheet
+                        .declared_dynamic_formulas
+                        .contains(&CellRef::new(p.row, p.col))
+                        == *pick(&p.before, &p.after, !forward)
+                }) {
+                    return false;
+                }
+                let listed_dyn: BTreeSet<_> = self
+                    .declared_dynamic
+                    .iter()
+                    .map(|p| (p.row, p.col))
+                    .collect();
+                !sheet.declared_dynamic_formulas.iter().any(|k| {
+                    !listed_dyn.contains(&(k.row, k.col))
+                        && eff_transform.map_cell(k.row, k.col) != Some((k.row, k.col))
+                })
+            }
             P::CellNotesAndThreads => {
-                map_matches(&sheet.notes, &self.notes, forward)
-                    && map_matches(&sheet.threads, &self.threads, forward)
+                if !map_matches(&sheet.notes, &self.notes, forward)
+                    || !map_matches(&sheet.threads, &self.threads, forward)
+                {
+                    return false;
+                }
+                let listed_notes: BTreeSet<_> =
+                    self.notes.iter().map(|p| (p.row, p.col)).collect();
+                if sheet.notes.keys().any(|k| {
+                    !listed_notes.contains(&(k.row, k.col))
+                        && eff_transform.map_cell(k.row, k.col) != Some((k.row, k.col))
+                }) {
+                    return false;
+                }
+                let listed_threads: BTreeSet<_> =
+                    self.threads.iter().map(|p| (p.row, p.col)).collect();
+                !sheet.threads.keys().any(|k| {
+                    !listed_threads.contains(&(k.row, k.col))
+                        && eff_transform.map_cell(k.row, k.col) != Some((k.row, k.col))
+                })
             }
             P::RichAndHyperlinks => {
                 if !map_matches(&sheet.rich, &self.rich, forward)
                     || !map_matches(&sheet.hyperlinks, &self.links, forward)
                 {
+                    return false;
+                }
+                if sheet.rich.keys().any(|&(r, c)| {
+                    !rich_changes.contains(&(r, c))
+                        && eff_transform.map_cell(r, c) != Some((r, c))
+                }) {
                     return false;
                 }
                 // Reject if a late-added target hyperlink outside `self.links` sits in the
@@ -2047,20 +2148,66 @@ impl CellShiftPatch {
                     && self.merges_complete(sheet, effective_op, forward)
             }
             P::ConditionalAndValidation => {
-                self.target_cf
+                if self
+                    .target_cf
                     .as_ref()
-                    .is_none_or(|(b, a)| sheet.cf == *pick(b, a, !forward))
-                    && self
+                    .is_some_and(|(b, a)| sheet.cf != *pick(b, a, !forward))
+                    || self
                         .target_dv
                         .as_ref()
-                        .is_none_or(|(b, a)| sheet.dv == *pick(b, a, !forward))
-                    && self.cf.iter().all(|c| {
-                        wb.sheets[c.sheet].cf.blocks[c.index]
-                            == *pick(&c.before, &c.after, !forward)
-                    })
-                    && self.dv.iter().all(|c| {
-                        wb.sheets[c.sheet].dv[c.index] == *pick(&c.before, &c.after, !forward)
-                    })
+                        .is_some_and(|(b, a)| sheet.dv != *pick(b, a, !forward))
+                {
+                    return false;
+                }
+                if !self.cf.iter().all(|c| {
+                    wb.sheets[c.sheet].cf.blocks[c.index] == *pick(&c.before, &c.after, !forward)
+                }) || !self.dv.iter().all(|c| {
+                    wb.sheets[c.sheet].dv[c.index] == *pick(&c.before, &c.after, !forward)
+                }) {
+                    return false;
+                }
+                let listed_cf: BTreeSet<_> = self.cf.iter().map(|c| (c.sheet, c.index)).collect();
+                let listed_dv: BTreeSet<_> = self.dv.iter().map(|c| (c.sheet, c.index)).collect();
+                let target_name = wb.sheets[self.sheet].name.as_str();
+                for (si, sh) in wb.sheets.iter().enumerate() {
+                    let own_name = sh.name.as_str();
+                    for (bi, blk) in sh.cf.blocks.iter().enumerate() {
+                        // A whole-list snapshot of the target sheet was compared above.
+                        if (si == self.sheet && self.target_cf.is_some())
+                            || listed_cf.contains(&(si, bi))
+                        {
+                            continue;
+                        }
+                        if blk.rules.iter().any(|rule| {
+                            let mut probe = rule.kind.clone();
+                            probe.rewrite_formulas(|f| {
+                                if eff_transform.formula_may_be_affected(f) {
+                                    eff_transform.rewrite_formula(f, target_name, own_name)
+                                } else {
+                                    f.to_owned()
+                                }
+                            })
+                        }) {
+                            return false;
+                        }
+                    }
+                    for (di, dv) in sh.dv.iter().enumerate() {
+                        if (si == self.sheet && self.target_dv.is_some())
+                            || listed_dv.contains(&(si, di))
+                        {
+                            continue;
+                        }
+                        let f_affected = |f: &str| {
+                            !f.is_empty()
+                                && eff_transform.formula_may_be_affected(f)
+                                && eff_transform.rewrite_formula(f, target_name, own_name) != f
+                        };
+                        if f_affected(&dv.f1) || f_affected(&dv.f2) {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
             P::Charts => self.charts_match(wb, forward, allow_missing_sources, eff_transform),
             P::Sparklines => self.sparklines_match(wb, forward, eff_transform),
@@ -2348,7 +2495,19 @@ impl CellShiftPatch {
         use crate::participant::CoordParticipant as P;
         match participant {
             // Cell values and styles are applied by `apply_committed` (or live LWW clocks on replicas).
-            P::CellsAndStyles => {}
+            // Reinstall `declared_dynamic_formulas` after cell writes (`Sheet::set` clears them).
+            P::CellsAndStyles => {
+                if !self.declared_dynamic.is_empty() {
+                    let sh = &mut wb.sheets[self.sheet];
+                    for p in self.declared_dynamic.iter().filter(|p| accepts_rich(p.row, p.col)) {
+                        sh.set_dynamic_formula_declaration(
+                            p.row,
+                            p.col,
+                            *pick(&p.before, &p.after, forward),
+                        );
+                    }
+                }
+            }
             P::CellNotesAndThreads => {
                 let sh = &mut wb.sheets[self.sheet];
                 if !self.notes.is_empty() {
@@ -2745,5 +2904,162 @@ mod palette_perf_tests {
             .insert("Val".into(), "Data!A2*2".into());
         assert!(decoded.apply(&mut wb, false));
         assert_eq!(wb.sheets[1].tables[0].calculated_columns["Val"], "Data!A1*2");
+    }
+
+    #[test]
+    fn cell_shift_patch_preserves_declared_dynamic_formulas_including_adjacent_and_cas() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(1)".into()) });
+            sh.set_dynamic_formula_declaration(0, 0, true);
+            sh.set(1, 0, Cell { value: Value::Empty, formula: Some("=UNIQUE(C1)".into()) });
+            sh.set_dynamic_formula_declaration(1, 0, true);
+            // Outside moving ray (col 3) — must stay untouched and unlisted.
+            sh.set(0, 3, Cell { value: Value::Empty, formula: Some("=SEQUENCE(1)".into()) });
+            sh.set_dynamic_formula_declaration(0, 3, true);
+        }
+        let op = CellShift::new((0, 0, 0, 0), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, op).expect("prepare");
+        assert!(patch.wire_valid());
+        assert_eq!(patch.declared_dynamic.len(), 3);
+        let json = serde_json::to_string(&patch).unwrap();
+        let decoded: CellShiftPatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, patch);
+        assert!(decoded.canonical_forward(&wb).is_some());
+
+        // Forward -> Undo -> Redo preserves all declarations including (1, 0) true->true!
+        let mut replica = wb.clone();
+        assert!(decoded.apply(&mut replica, true));
+        assert!(!replica.sheet(0).is_declared_dynamic_formula(0, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(1, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(2, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(0, 3));
+
+        // Concurrent peer clearing dynamic declaration at (2, 0) rejects Undo cleanly.
+        let mut diverged = replica.clone();
+        diverged.sheets[0].set_dynamic_formula_declaration(2, 0, false);
+        assert!(!decoded.matches(&diverged, false));
+
+        // Late-added unlisted dynamic formula in moving ray rejects Undo cleanly.
+        let mut late = replica.clone();
+        late.sheets[0].set(8, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(1)".into()) });
+        late.sheets[0].set_dynamic_formula_declaration(8, 0, true);
+        assert!(!decoded.matches(&late, false));
+
+        // Clean Undo -> Redo roundtrips identically.
+        assert!(decoded.apply(&mut replica, false));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(0, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(1, 0));
+        assert!(!replica.sheet(0).is_declared_dynamic_formula(2, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(0, 3));
+
+        assert!(decoded.apply(&mut replica, true));
+        assert!(!replica.sheet(0).is_declared_dynamic_formula(0, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(1, 0));
+        assert!(replica.sheet(0).is_declared_dynamic_formula(2, 0));
+    }
+
+    #[test]
+    fn cell_shift_patch_verify_rejects_unlisted_notes_threads_rich_cf_dv_in_moving_ray() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let op = CellShift::new((0, 0, 0, 0), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, op).expect("prepare");
+        let mut after = wb.clone();
+        assert!(patch.apply(&mut after, true));
+        assert!(patch.matches(&after, false));
+
+        // 1. Late unlisted note in moving ray -> rejected.
+        let mut with_note = after.clone();
+        with_note.sheets[0].notes.insert(
+            CellRef::new(5, 0),
+            Note { r: 5, c: 0, author: "peer".into(), text: "late".into() },
+        );
+        assert!(!patch.matches(&with_note, false));
+
+        // 2. Late unlisted thread in moving ray -> rejected.
+        let mut with_thread = after.clone();
+        with_thread.sheets[0].threads.insert(
+            CellRef::new(5, 0),
+            ThreadedComment { r: 5, c: 0, entries: Vec::new(), resolved: false },
+        );
+        assert!(!patch.matches(&with_thread, false));
+
+        // 3. Late unlisted rich text in moving ray -> rejected.
+        let mut with_rich = after.clone();
+        with_rich.sheets[0]
+            .rich
+            .insert((5, 0), vec![RichRun::plain("late")]);
+        assert!(!patch.matches(&with_rich, false));
+
+        // 4. Late unlisted CF block with formula referencing moving ray on foreign sheet -> rejected.
+        let mut with_cf = after.clone();
+        with_cf.sheets[1].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![crate::cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: crate::cf::CfKind::Expr {
+                    formula: "=Sheet1!A5>0".into(),
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        assert!(!patch.matches(&with_cf, false));
+
+        // 5. Late unlisted DV rule with formula referencing moving ray on foreign sheet -> rejected.
+        let mut with_dv = after.clone();
+        with_dv.sheets[1].dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: crate::dv::DvKind::Custom,
+            op: crate::dv::DvOp::Between,
+            f1: "=Sheet1!A5>0".into(),
+            f2: String::new(),
+            allow_blank: true,
+            show_dropdown: true,
+            multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
+            error_style: crate::dv::DvStyle::Stop,
+            show_error: true,
+            show_prompt: false,
+            error_title: String::new(),
+            error_msg: String::new(),
+            prompt_title: String::new(),
+            prompt_msg: String::new(),
+        });
+        assert!(!patch.matches(&with_dv, false));
+
+        // 6. Unrelated note/CF/DV outside the moving ray must still match!
+        let mut unrelated = after;
+        unrelated.sheets[0].notes.insert(
+            CellRef::new(5, 4),
+            Note { r: 5, c: 4, author: "peer".into(), text: "outside".into() },
+        );
+        unrelated.sheets[1].dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: crate::dv::DvKind::Custom,
+            op: crate::dv::DvOp::Between,
+            f1: "=Sheet1!E5>0".into(),
+            f2: String::new(),
+            allow_blank: true,
+            show_dropdown: true,
+            multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
+            error_style: crate::dv::DvStyle::Stop,
+            show_error: true,
+            show_prompt: false,
+            error_title: String::new(),
+            error_msg: String::new(),
+            prompt_title: String::new(),
+            prompt_msg: String::new(),
+        });
+        assert!(patch.matches(&unrelated, false));
     }
 }

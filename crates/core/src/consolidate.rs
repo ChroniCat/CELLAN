@@ -364,12 +364,17 @@ pub fn plan_consolidate_sheets(
     if (total_rows as u64) * (total_cols as u64) > 500_000 {
         return Err("合并计算结果矩阵超过 50 万单元格上限".into());
     }
+    let (ar, ac) = at;
+    if u64::from(ar) + total_rows as u64 >= u64::from(crate::sync::MAX_ROWS)
+        || u64::from(ac) + total_cols as u64 >= u64::from(crate::sync::MAX_COLS)
+    {
+        return Err("合并计算结果超出工作表边界".into());
+    }
 
     // 写结果：左上角标签 + 表头 + 数据
     // 参数语义（与 UI 复选框一致）：
     // - `row_labels`: 首行作为列标签
     // - `col_labels`: 最左列作为行标签
-    let (ar, ac) = at;
     let est_writes = total_rows * total_cols
         + if row_labels { 1 + total_cols } else { 0 }
         + if col_labels { total_rows } else { 0 };
@@ -426,6 +431,40 @@ pub fn plan_consolidate_sheets(
     })
 }
 
+/// 校验合并计算目标输出矩形不与合并单元格、筛选隐藏行或 CSE 数组公式冲突，也不越界。
+pub fn validate_target_sheet(sheet: &Sheet, plan: &ConsPlan) -> Result<(), String> {
+    if plan.writes.is_empty() {
+        return Ok(());
+    }
+    let mut r1 = u32::MAX;
+    let mut c1 = u32::MAX;
+    let mut r2 = 0u32;
+    let mut c2 = 0u32;
+    for &((r, c), _) in &plan.writes {
+        r1 = r1.min(r);
+        c1 = c1.min(c);
+        r2 = r2.max(r);
+        c2 = c2.max(c);
+    }
+    if r2 >= crate::sync::MAX_ROWS || c2 >= crate::sync::MAX_COLS {
+        return Err("合并计算结果超出工作表边界".into());
+    }
+    if !sheet.merges.overlapping_rect(r1, c1, r2, c2).is_empty() {
+        return Err("合并计算目标区域包含合并单元格，请取消合并或更换输出位置".into());
+    }
+    if sheet.hidden_rows.intersects_range(r1, r2) {
+        return Err("合并计算目标区域包含筛选隐藏行，请先取消筛选或更换输出位置".into());
+    }
+    if sheet
+        .arrays
+        .iter()
+        .any(|&(_, (ar1, ac1, ar2, ac2))| ar1 <= r2 && ar2 >= r1 && ac1 <= c2 && ac2 >= c1)
+    {
+        return Err("合并计算目标区域包含数组公式，请先清除数组公式或更换输出位置".into());
+    }
+    Ok(())
+}
+
 /// 将 [`ConsPlan`] 写入目标工作表并返回汇总报告。
 pub fn apply_plan(wb: &mut Workbook, target_sheet: usize, plan: ConsPlan) -> ConsReport {
     let out = wb.sheet_mut(target_sheet);
@@ -446,6 +485,10 @@ pub fn consolidate_sheets(
     col_labels: bool,
 ) -> Result<ConsReport, String> {
     let plan = plan_consolidate_sheets(at, sources, f, row_labels, col_labels)?;
+    let Some(target) = wb.sheets.get(target_sheet) else {
+        return Err("目标工作表不存在".into());
+    };
+    validate_target_sheet(target, &plan)?;
     Ok(apply_plan(wb, target_sheet, plan))
 }
 
@@ -471,6 +514,10 @@ pub fn consolidate(
         });
     }
     let plan = plan_consolidate_sheets(at, &sheet_sources, f, row_labels, col_labels)?;
+    let Some(target) = wb.sheets.get(target_sheet) else {
+        return Err("目标工作表不存在".into());
+    };
+    validate_target_sheet(target, &plan)?;
     Ok(apply_plan(wb, target_sheet, plan))
 }
 
@@ -659,5 +706,34 @@ mod tests {
         let last = plan.writes.iter().find(|(pos, _)| *pos == (500, 400)).unwrap();
         assert_eq!(first.1.value, Value::Number(40.0));
         assert_eq!(last.1.value, Value::Number(100.0));
+    }
+
+    #[test]
+    fn consolidate_rejects_target_merges_hidden_rows_and_cse_arrays() {
+        let src = vec![
+            Source { sheet: "一月".into(), rect: (0, 0, 2, 1) },
+            Source { sheet: "二月".into(), rect: (0, 0, 2, 1) },
+        ];
+
+        // 1) Merge conflict
+        let mut wb_merge = wb_two_sheets();
+        wb_merge.sheets[2].merges.push((1, 1, 2, 2));
+        let err = consolidate(&mut wb_merge, 2, (0, 0), &src, ConsFn::Sum, true, true).unwrap_err();
+        assert!(err.contains("合并单元格"), "{err}");
+        assert!(wb_merge.sheets[2].used_bounds().is_none(), "zero side effects on merge reject");
+
+        // 2) Filter-hidden row conflict
+        let mut wb_hidden = wb_two_sheets();
+        wb_hidden.sheets[2].hidden_rows.insert(2);
+        let err = consolidate(&mut wb_hidden, 2, (0, 0), &src, ConsFn::Sum, true, true).unwrap_err();
+        assert!(err.contains("筛选隐藏行"), "{err}");
+        assert!(wb_hidden.sheets[2].used_bounds().is_none(), "zero side effects on hidden row reject");
+
+        // 3) CSE array conflict
+        let mut wb_arr = wb_two_sheets();
+        wb_arr.sheets[2].arrays.push((crate::CellRef::new(0, 1), (0, 1, 1, 1)));
+        let err = consolidate(&mut wb_arr, 2, (0, 0), &src, ConsFn::Sum, true, true).unwrap_err();
+        assert!(err.contains("数组公式"), "{err}");
+        assert!(wb_arr.sheets[2].used_bounds().is_none(), "zero side effects on array reject");
     }
 }

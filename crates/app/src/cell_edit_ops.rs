@@ -58,6 +58,7 @@ pub(crate) trait CellStyleHost {
         what: &str,
         op: Option<sheetcore::protection::ProtOp>,
     ) -> bool;
+    fn preflight_access(&mut self, req: &crate::tx_exec::AccessRequirements, label: &str) -> bool;
     fn check_sparse_rect_preflight(
         &mut self,
         sheet_idx: usize,
@@ -125,6 +126,15 @@ pub(crate) trait CellStyleHost {
         record_revision: bool,
         recalc: sheetcore::tx::RecalcScope,
         invalidate_render_caches: bool,
+    ) -> Option<u64>;
+    fn commit_cell_action_with_notes_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_notes: bool,
     ) -> Option<u64>;
     fn commit_cell_action_with_refs_tx(
         &mut self,
@@ -2477,6 +2487,82 @@ fn merge_overlaps_pivot(
     true
 }
 
+fn rect_overlaps_any_cse_array(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+) -> bool {
+    sh.arrays.iter().any(|&(_, (a, b, c, d))| {
+        let (ar1, ar2) = (a.min(c), a.max(c));
+        let (ac1, ac2) = (b.min(d), b.max(d));
+        ar1 <= r2 && r1 <= ar2 && ac1 <= c2 && c1 <= ac2
+    })
+}
+
+/// Shared preflight for merge creation commands (`toggle_merge(true)`, `merge_across`, `merge_contents`):
+/// queries all existing merges overlapping any target rect BEFORE preflight, rejects if any overlapping
+/// merge spans filter-hidden rows or overlaps a pivot or CSE array, and validates the union of target
+/// rects + full overlapping merge bounds through `AccessRequirements` + `preflight_access`
+/// (with `ProtOp::FormatCells`).
+fn prepare_merge_preflight(
+    host: &mut impl CellStyleHost,
+    si: usize,
+    target_rects: &[(u32, u32, u32, u32)],
+    label: &str,
+) -> bool {
+    let (overlapping, crosses_hidden_merge, hits_cse_array) = {
+        let sh = host.ctx_mut().wb.sheet(si);
+        let mut overlapping: Vec<(u32, u32, u32, u32)> = Vec::new();
+        if !sh.merges.is_empty() {
+            for &(tr1, tc1, tr2, tc2) in target_rects {
+                overlapping.extend(sh.merges.overlapping_rect(tr1, tc1, tr2, tc2));
+            }
+            overlapping.sort_unstable();
+            overlapping.dedup();
+        }
+        let crosses_hidden = !sh.hidden_rows.is_empty()
+            && overlapping
+                .iter()
+                .any(|&(mr1, _, mr2, _)| sh.hidden_rows.intersects_range(mr1, mr2));
+        let hits_cse = !sh.arrays.is_empty()
+            && target_rects
+                .iter()
+                .chain(overlapping.iter())
+                .any(|&r| rect_overlaps_any_cse_array(sh, r));
+        (overlapping, crosses_hidden, hits_cse)
+    };
+    if crosses_hidden_merge {
+        let ctx = host.ctx_mut();
+        *ctx.merge_pending = None;
+        *ctx.status = format!("所选区域包含跨越筛选隐藏行的合并单元格，请先清除筛选后再{label}");
+        return false;
+    }
+    if hits_cse_array {
+        let ctx = host.ctx_mut();
+        *ctx.merge_pending = None;
+        *ctx.status = format!("不能对包含数组公式的区域执行{label}");
+        return false;
+    }
+    if target_rects
+        .iter()
+        .chain(overlapping.iter())
+        .any(|&r| merge_overlaps_pivot(host, si, r))
+    {
+        return false;
+    }
+    let mut req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
+    for &r in target_rects {
+        req = req.with_content_rect(r);
+    }
+    for &m in &overlapping {
+        req = req.with_content_rect(m);
+    }
+    if !host.preflight_access(&req, label) {
+        *host.ctx_mut().merge_pending = None;
+        return false;
+    }
+    true
+}
+
 pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
     if host.edit_blocked() {
         return;
@@ -2530,24 +2616,11 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             *ctx.status = "不能取消数据透视表内置的合并单元格".into();
             return;
         }
-        let total_merge_cells: u64 = matching_merges
-            .iter()
-            .map(|&(mr1, mc1, mr2, mc2)| (mr2 - mr1 + 1) as u64 * (mc2 - mc1 + 1) as u64)
-            .sum();
-        let mut gate_keys: Vec<(u32, u32)> = Vec::new();
-        if total_merge_cells <= 200_000 {
-            for &(mr1, mc1, mr2, mc2) in &matching_merges {
-                gate_keys.extend(sheetcore::undo::rect_keys(mr1, mc1, mr2, mc2));
-            }
-        } else {
-            for &(mr1, mc1, _, _) in &matching_merges {
-                gate_keys.push((mr1, mc1));
-            }
-            gate_keys.extend(host.locked_cells_in_rects(si, &matching_merges));
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
+        for &m in &matching_merges {
+            req = req.with_content_rect(m);
         }
-        gate_keys.sort_unstable();
-        gate_keys.dedup();
-        if !host.write_preflight_on_op(si, &gate_keys, "取消合并", None) {
+        if !host.preflight_access(&req, "取消合并") {
             return;
         }
         let (before_merges, after_merges, single_anchor_merge, focus) = {
@@ -2616,16 +2689,12 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
         *ctx.status = "不能跨越筛选隐藏行合并单元格，请先清除筛选或仅选择可见行".into();
         return;
     }
-    if merge_overlaps_pivot(host, si, (r1, c1, r2, c2)) {
-        return;
-    }
     let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
     if area > 200_000 {
         *host.ctx_mut().status = "合并范围过大（单次最多支持 20 万个单元格）".into();
         return;
     }
-    let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
-    if !host.write_preflight_on_op(si, &keys, "合并单元格", None) {
+    if !prepare_merge_preflight(host, si, &[(r1, c1, r2, c2)], "合并单元格") {
         return;
     }
     let merge_res = {
@@ -2647,13 +2716,16 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             let mut removed_cells: Vec<(u32, u32, sheetcore::model::Cell)> = Vec::new();
             {
                 let sheet = ctx.wb.sheet(si);
-                anchor = sheet.get(r1, c1).map(|c| c.into_owned()).unwrap_or_default();
+                anchor = sheet
+                    .authored_input(r1, c1)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
                 for r in r1..=r2 {
                     for c in c1..=c2 {
                         if r == r1 && c == c1 {
                             continue;
                         }
-                        if let Some(cell) = sheet.get(r, c) {
+                        if let Some(cell) = sheet.authored_input(r, c) {
                             if !cell.is_blank() {
                                 loss += 1;
                                 removed_cells.push((r, c, cell.into_owned()));
@@ -2701,6 +2773,8 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                 let delta_keys: Vec<(u32, u32)> =
                     removed_cells.iter().map(|(r, c, _)| (*r, *c)).collect();
                 let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &delta_keys);
+                let before_rich =
+                    crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &delta_keys);
                 {
                     let sheet = ctx.wb.sheet_mut(si);
                     for (r, c, _) in removed_cells.iter() {
@@ -2719,19 +2793,22 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                 }
                 let after_merges = ctx.wb.sheet(si).merges.clone();
                 let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+                let rich_notes =
+                    crate::fill_ops::finish_rich_note_edit(si, ctx.wb.sheet(si), before_rich);
                 let focus = (si, ctx.sel.0, ctx.sel.1);
-                Some((before_merges, after_merges, deltas, delta_keys, focus))
+                Some((before_merges, after_merges, deltas, rich_notes, delta_keys, focus))
             }
         }
     };
-    let Some((before_merges, after_merges, deltas, removed_coords, focus)) = merge_res else {
+    let Some((before_merges, after_merges, deltas, rich_notes, removed_coords, focus)) = merge_res
+    else {
         return;
     };
-    let changed = before_merges != after_merges || !deltas.is_empty();
+    let changed = before_merges != after_merges || !deltas.is_empty() || rich_notes.is_some();
     let _delegated_scope = (changed && host.has_net())
         .then(crate::collab_session::scoped_delegated_post_commit_sync);
     if changed {
-        host.commit_cell_action_tx(
+        host.commit_cell_action_with_notes_tx(
             sheetcore::undo::Action {
                 label: "合并单元格".into(),
                 merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
@@ -2744,9 +2821,11 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                 shapes: None,
                 refresh_sizes: None,
             },
+            rich_notes,
             false,
             sheetcore::tx::RecalcScope::None,
             false,
+            true,
         );
     }
     host.sync_local_cell_ops_live(si, &removed_coords);
@@ -2808,32 +2887,12 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
-    if vis_rects.iter().any(|&vr| merge_overlaps_pivot(host, si, vr)) {
-        return;
-    }
-    let crosses_hidden_merge = {
-        let sh = host.ctx_mut().wb.sheet(si);
-        !sh.merges.is_empty()
-            && !sh.hidden_rows.is_empty()
-            && vis_rects.iter().any(|&(vr1, vc1, vr2, vc2)| {
-                sh.merges
-                    .overlapping_rect(vr1, vc1, vr2, vc2)
-                    .into_iter()
-                    .any(|(mr1, _, mr2, _)| sh.hidden_rows.intersects_range(mr1, mr2))
-            })
-    };
-    if crosses_hidden_merge {
-        let ctx = host.ctx_mut();
-        *ctx.merge_pending = None;
-        *ctx.status = "所选区域包含跨越筛选隐藏行的合并单元格，请先清除筛选后再跨越合并".into();
+    if !prepare_merge_preflight(host, si, &vis_rects, "跨越合并") {
         return;
     }
     let mut keys: Vec<(u32, u32)> = Vec::with_capacity(area as usize);
     for &(vr1, vc1, vr2, vc2) in &vis_rects {
         keys.extend(sheetcore::undo::rect_keys(vr1, vc1, vr2, vc2));
-    }
-    if !host.write_preflight_on_op(si, &keys, "跨越合并", None) {
-        return;
     }
     let anchor_row = vis_rects[0].0;
     let res = {
@@ -2843,7 +2902,7 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         let anchor = ctx
             .wb
             .sheet(si)
-            .get(anchor_row, c1)
+            .authored_input(anchor_row, c1)
             .map(|x| x.into_owned())
             .unwrap_or_default();
         {
@@ -2851,7 +2910,7 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
             for &(vr1, _, vr2, _) in &vis_rects {
                 for r in vr1..=vr2 {
                     for c in (c1 + 1)..=c2 {
-                        if let Some(cell) = sh.get(r, c) {
+                        if let Some(cell) = sh.authored_input(r, c) {
                             if !cell.is_blank() {
                                 removed_cells.push((r, c, cell.into_owned()));
                             }
@@ -2898,22 +2957,26 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
             *ctx.merge_pending = None;
             let before_merges = ctx.wb.sheet(si).merges.clone();
             let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+            let before_rich =
+                crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &keys);
             let cleared_keys = ctx.wb.apply_merge_across_visible_rects(si, &vis_rects);
             let after_merges = ctx.wb.sheet(si).merges.clone();
             let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+            let rich_notes =
+                crate::fill_ops::finish_rich_note_edit(si, ctx.wb.sheet(si), before_rich);
             let focus = (si, ctx.sel.0, ctx.sel.1);
-            Some((before_merges, after_merges, deltas, cleared_keys, focus))
+            Some((before_merges, after_merges, deltas, rich_notes, cleared_keys, focus))
         }
     };
-    let Some((before_merges, after_merges, deltas, cleared_keys, focus)) = res else {
+    let Some((before_merges, after_merges, deltas, rich_notes, cleared_keys, focus)) = res else {
         return;
     };
-    let changed = before_merges != after_merges || !deltas.is_empty();
+    let changed = before_merges != after_merges || !deltas.is_empty() || rich_notes.is_some();
     if changed {
         let _delegated_scope = host
             .has_peer_and_net()
             .then(crate::collab_session::scoped_delegated_post_commit_sync);
-        host.commit_cell_action_tx(
+        host.commit_cell_action_with_notes_tx(
             sheetcore::undo::Action {
                 label: "跨越合并".into(),
                 merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
@@ -2926,9 +2989,11 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
                 shapes: None,
                 refresh_sizes: None,
             },
+            rich_notes,
             false,
             sheetcore::tx::RecalcScope::None,
             false,
+            true,
         );
         if host.has_peer_and_net() {
             host.sync_local_cell_ops_live(si, &cleared_keys);
@@ -2979,7 +3044,7 @@ pub(crate) fn merge_pending_is_live(host: &mut impl CellStyleHost) -> bool {
         r1
     };
     let anchor = sh
-        .get(anchor_row, c1)
+        .authored_input(anchor_row, c1)
         .map(|c| c.into_owned())
         .unwrap_or_default();
     if anchor != p.anchor {
@@ -2995,7 +3060,7 @@ pub(crate) fn merge_pending_is_live(host: &mut impl CellStyleHost) -> bool {
             if r == anchor_row && c == c1 {
                 continue;
             }
-            if let Some(cell) = sh.get(r, c)
+            if let Some(cell) = sh.authored_input(r, c)
                 && !cell.is_blank()
             {
                 live_removed.push((r, c, cell.into_owned()));
@@ -3094,21 +3159,18 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         *ctx.status = "不能跨越筛选隐藏行合并内容，请先清除筛选或仅选择可见行".into();
         return;
     }
-    if merge_overlaps_pivot(host, si, (r1, c1, r2, c2)) {
+    if !prepare_merge_preflight(host, si, &[(r1, c1, r2, c2)], "合并内容") {
         return;
     }
     let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
-    if !host.write_preflight_on_op(si, &keys, "合并内容", None) {
-        return;
-    }
-    let (before_merges, after_merges, deltas, changed_cells, focus) = {
+    let (before_merges, after_merges, deltas, rich_notes, changed_cells, focus) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let mut joined = String::new();
         let mut units = 0usize;
         let mut converts_inputs = false;
         for &(r, c) in &keys {
-            let Some(cell) = sh.get(r, c) else { continue };
+            let Some(cell) = sh.authored_input(r, c) else { continue };
             if cell.is_blank() {
                 continue;
             }
@@ -3134,7 +3196,7 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
             let removed = keys.iter().copied()
                 .filter(|&pos| pos != (r1, c1))
                 .filter_map(|(r, c)| {
-                    let cell = sh.get(r, c)?;
+                    let cell = sh.authored_input(r, c)?;
                     (!cell.is_blank()).then(|| (r, c, cell.into_owned()))
                 })
                 .collect();
@@ -3143,7 +3205,10 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
                 doc_gen: *ctx.doc_gen,
                 sheet: si,
                 rect: (r1, c1, r2, c2),
-                anchor: sh.get(r1, c1).map(|cell| cell.into_owned()).unwrap_or_default(),
+                anchor: sh
+                    .authored_input(r1, c1)
+                    .map(|cell| cell.into_owned())
+                    .unwrap_or_default(),
                 anchor_display: ctx.wb.display_cell(si, r1, c1),
                 removed,
                 kind: MergeKind::JoinText,
@@ -3154,6 +3219,7 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         }
         let before_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let before_rich = crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &keys);
         let mut changed_cells: Vec<(u32, u32)> = Vec::new();
         {
             let sheet = ctx.wb.sheet_mut(si);
@@ -3174,7 +3240,7 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
                     if r == r1 && c == c1 {
                         continue;
                     }
-                    if sheet.get(r, c).is_some_and(|cell| !cell.is_blank()) {
+                    if sheet.authored_input(r, c).is_some_and(|cell| !cell.is_blank()) {
                         sheet.set(
                             r,
                             c,
@@ -3191,14 +3257,15 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         }
         let after_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+        let rich_notes = crate::fill_ops::finish_rich_note_edit(si, ctx.wb.sheet(si), before_rich);
         let focus = (si, ctx.sel.0, ctx.sel.1);
-        (before_merges, after_merges, deltas, changed_cells, focus)
+        (before_merges, after_merges, deltas, rich_notes, changed_cells, focus)
     };
-    if before_merges != after_merges || !deltas.is_empty() {
+    if before_merges != after_merges || !deltas.is_empty() || rich_notes.is_some() {
         let _delegated_scope = host
             .has_peer_and_net()
             .then(crate::collab_session::scoped_delegated_post_commit_sync);
-        host.commit_cell_action_tx(
+        host.commit_cell_action_with_notes_tx(
             sheetcore::undo::Action {
                 label: "合并内容".into(),
                 merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
@@ -3211,9 +3278,11 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
                 shapes: None,
                 refresh_sizes: None,
             },
+            rich_notes,
             false,
             sheetcore::tx::RecalcScope::None,
             false,
+            true,
         );
         if host.has_peer_and_net() {
             host.broadcast_peer_cell_ops(si, &changed_cells);
@@ -3281,21 +3350,37 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         *host.ctx_mut().status = "拆分并填充范围过大（单次最多支持 20 万个单元格）".into();
         return;
     }
+    let hits_cse_array = {
+        let sh = host.ctx_mut().wb.sheet(si);
+        !sh.arrays.is_empty()
+            && matching_merges
+                .iter()
+                .any(|&m| rect_overlaps_any_cse_array(sh, m))
+    };
+    if hits_cse_array {
+        *host.ctx_mut().status = "不能对包含数组公式的区域执行拆分并填充内容".into();
+        return;
+    }
+    let mut req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
+    for &m in &matching_merges {
+        req = req.with_content_rect(m);
+    }
+    if !host.preflight_access(&req, "拆分并填充内容") {
+        return;
+    }
     let mut keys: Vec<(u32, u32)> = Vec::with_capacity(total_cells as usize);
     for &(mr1, mc1, mr2, mc2) in &matching_merges {
         keys.extend(sheetcore::undo::rect_keys(mr1, mc1, mr2, mc2));
     }
     keys.sort_unstable();
     keys.dedup();
-    if !host.write_preflight_on_op(si, &keys, "拆分并填充内容", None) {
-        return;
-    }
     let need_style_wire = host.has_peer_and_net();
-    let (before_merges, after_merges, deltas, filled_cells, style_wire, focus) = {
+    let (before_merges, after_merges, deltas, rich_notes, filled_cells, style_wire, focus) = {
         let ctx = host.ctx_mut();
         *ctx.merge_pending = None;
         let before_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let before_rich = crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &keys);
         let mut filled_cells: Vec<(u32, u32)> = Vec::new();
         let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
         let mut unmerged_bulk = false;
@@ -3303,7 +3388,9 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
             let (anchor_cell, anchor_sid) = {
                 let sh = ctx.wb.sheet(si);
                 (
-                    sh.get(mr1, mc1).map(|c| c.into_owned()).unwrap_or_default(),
+                    sh.authored_input(mr1, mc1)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default(),
                     sh.style_of(mr1, mc1),
                 )
             };
@@ -3340,14 +3427,15 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         }
         let after_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+        let rich_notes = crate::fill_ops::finish_rich_note_edit(si, ctx.wb.sheet(si), before_rich);
         let focus = (si, ctx.sel.0, ctx.sel.1);
-        (before_merges, after_merges, deltas, filled_cells, style_wire, focus)
+        (before_merges, after_merges, deltas, rich_notes, filled_cells, style_wire, focus)
     };
-    if before_merges != after_merges || !deltas.is_empty() {
+    if before_merges != after_merges || !deltas.is_empty() || rich_notes.is_some() {
         let _delegated_scope = host
             .has_peer_and_net()
             .then(crate::collab_session::scoped_delegated_post_commit_sync);
-        host.commit_cell_action_tx(
+        host.commit_cell_action_with_notes_tx(
             sheetcore::undo::Action {
                 label: "拆分并填充内容".into(),
                 merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
@@ -3360,9 +3448,11 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
                 shapes: None,
                 refresh_sizes: None,
             },
+            rich_notes,
             false,
             sheetcore::tx::RecalcScope::None,
             false,
+            true,
         );
         if host.has_peer_and_net() {
             for &m in &matching_merges {
@@ -3993,6 +4083,14 @@ mod tests {
             true
         }
 
+        fn preflight_access(
+            &mut self,
+            _req: &crate::tx_exec::AccessRequirements,
+            _label: &str,
+        ) -> bool {
+            true
+        }
+
         fn check_sparse_rect_preflight(
             &mut self,
             _sheet_idx: usize,
@@ -4163,6 +4261,29 @@ mod tests {
                 return None;
             }
             self.undo.push(action);
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.undo.top_undo_id()
+        }
+
+        fn commit_cell_action_with_notes_tx(
+            &mut self,
+            action: sheetcore::undo::Action,
+            notes: Option<sheetcore::undo::NoteUndoEdit>,
+            _record_revision: bool,
+            _recalc: sheetcore::tx::RecalcScope,
+            _invalidate_render_caches: bool,
+            _broadcast_notes: bool,
+        ) -> Option<u64> {
+            let notes = notes.filter(|n| !n.is_empty());
+            if action.is_empty() && notes.is_none() {
+                return None;
+            }
+            if notes.is_some() {
+                self.undo.push_with_notes(action, notes);
+            } else {
+                self.undo.push(action);
+            }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.undo.top_undo_id()
@@ -5127,5 +5248,196 @@ mod tests {
         assert_eq!(host3.wb.styles.get(host3.wb.sheet(0).style_of(100, 0)).border[2], pen);
         assert_eq!(host3.wb.sheet(0).style_of(25, 1), 0);
         assert_eq!(host3.wb.sheet(0).style_of(125, 1), 0);
+    }
+
+    #[test]
+    fn h19_h20_merge_commands_guard_overlapping_merges_protection_cse_large_unmerge_and_rich_undo() {
+        use sheetcore::model::{Cell, CellRef, Value};
+        use sheetcore::pivot_parse::external::ExternalPivot;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::richtext::RichRun;
+        use sheetcore::style::CellStyle;
+
+        let _env = crate::test_env::TestEnv::new("h19-h20-merge-guards-and-rich-undo");
+        let mut app = test_app();
+
+        // 1) Overlapping merge spanning hidden_rows must block toggle_merge(true), merge_contents, merge_across.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.push((1, 0, 3, 0)); // A2:A4
+            sh.hidden_rows.insert(3); // row 3 hidden inside A2:A4
+        }
+        app.sel = (1, 0);
+        app.sel_end = (2, 1); // overlaps A2:A4 on visible rows 1..=2
+        toggle_merge(&mut *app, true);
+        assert!(app.status.contains("隐藏行"), "toggle_merge hidden overlap: {}", app.status);
+        assert_eq!(app.wb.sheet(0).merges.to_vec(), vec![(1, 0, 3, 0)]);
+
+        merge_contents(&mut *app);
+        assert!(app.status.contains("隐藏行"), "merge_contents hidden overlap: {}", app.status);
+        assert_eq!(app.wb.sheet(0).merges.to_vec(), vec![(1, 0, 3, 0)]);
+
+        merge_across(&mut *app);
+        assert!(app.status.contains("隐藏行"), "merge_across hidden overlap: {}", app.status);
+        assert_eq!(app.wb.sheet(0).merges.to_vec(), vec![(1, 0, 3, 0)]);
+
+        // 2) Overlapping merge reaching into a PivotTable must block merge creation.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.hidden_rows.clear();
+            sh.merges.clear();
+            sh.merges.push((0, 0, 0, 3)); // A1:D1
+        }
+        let sid = app.wb.sheet(0).identity;
+        app.wb.external_pivots.push(ExternalPivot::stub_for_test(
+            sid,
+            "P1".into(),
+            "xl/pivotTables/pt1.xml".into(),
+            (0, 3, 4, 5), // touches D1 of A1:D1
+        ));
+        app.sel = (0, 0);
+        app.sel_end = (0, 1); // A1:B1 does not directly hit pivot, but overlaps A1:D1 which hits pivot!
+        toggle_merge(&mut *app, true);
+        assert!(app.status.contains("透视表"), "toggle_merge pivot via overlap: {}", app.status);
+        assert_eq!(app.wb.sheet(0).merges.to_vec(), vec![(0, 0, 0, 3)]);
+        merge_contents(&mut *app);
+        assert!(app.status.contains("透视表"), "merge_contents pivot via overlap: {}", app.status);
+        merge_across(&mut *app);
+        assert!(app.status.contains("透视表"), "merge_across pivot via overlap: {}", app.status);
+        app.wb.external_pivots.clear();
+
+        // 3) Protected sheet with allow_format_cells=false rejects ALL 5 merge/unmerge entry points
+        //    even when cells themselves are unlocked.
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.clear();
+            sh.set_style_rect(0, 0, 5, 5, unlocked);
+            sh.merges.push((3, 0, 3, 1)); // A4:B4
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = false;
+            sh.protection = Some(prot);
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        toggle_merge(&mut *app, true);
+        assert!(app.wb.sheet(0).merges.len() == 1, "toggle_merge(true) must obey FormatCells");
+        merge_across(&mut *app);
+        assert!(app.wb.sheet(0).merges.len() == 1, "merge_across must obey FormatCells");
+        merge_contents(&mut *app);
+        assert!(app.wb.sheet(0).merges.len() == 1, "merge_contents must obey FormatCells");
+        app.sel = (3, 0);
+        app.sel_end = (3, 1);
+        toggle_merge(&mut *app, false);
+        assert_eq!(app.wb.sheet(0).merges.len(), 1, "toggle_merge(false) must obey FormatCells");
+        unmerge_and_fill(&mut *app);
+        assert_eq!(app.wb.sheet(0).merges.len(), 1, "unmerge_and_fill must obey FormatCells");
+
+        // 4) >200,000-cell unmerge on protected sheet (allow_format_cells=true) with unlocked anchor
+        //    but locked interior cell must reject in O(1) via AccessRequirements::with_content_rect.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.clear();
+            sh.merges.push((0, 0, 200_005, 0));
+            sh.set_style(0, 0, unlocked);
+            sh.set_style(150_000, 0, 0); // default style is locked=true
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = true;
+            sh.protection = Some(prot);
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        toggle_merge(&mut *app, false);
+        assert_eq!(
+            app.wb.sheet(0).merges.to_vec(),
+            vec![(0, 0, 200_005, 0)],
+            "large >200k unmerge must not bypass protection on interior locked cell"
+        );
+
+        // 5) CSE array overlap rejects merge creation.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.protection = None;
+            sh.merges.clear();
+            sh.arrays.push((CellRef::new(0, 0), (0, 0, 1, 1)));
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 1);
+        toggle_merge(&mut *app, true);
+        assert!(app.wb.sheet(0).merges.is_empty(), "merge over CSE array must reject");
+        merge_across(&mut *app);
+        assert!(app.wb.sheet(0).merges.is_empty(), "merge_across over CSE array must reject");
+        merge_contents(&mut *app);
+        assert!(app.wb.sheet(0).merges.is_empty(), "merge_contents over CSE array must reject");
+
+        // 6) H-20: Rich text preserved across Do -> Undo -> Redo for toggle_merge(true), merge_across, merge_contents.
+        let runs_b = vec![RichRun { bold: true, ..RichRun::plain("RichB") }];
+        let runs_a = vec![RichRun { italic: true, ..RichRun::plain("RichA") }];
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.arrays.clear();
+            sh.merges.clear();
+            sh.set(0, 0, Cell { value: Value::Text("RichA".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("RichB".into()), formula: None });
+            sh.rich.insert((0, 0), runs_a.clone());
+            sh.rich.insert((0, 1), runs_b.clone());
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        toggle_merge(&mut *app, true);
+        assert!(app.editor.merge_pending.is_some());
+        assert!(resolve_merge_pending(
+            &mut *app,
+            crate::small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ));
+        assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none(), "discarded cell rich cleared");
+        assert!(app.apply_undo(false), "undo toggle_merge");
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs_b), "undo restores rich runs");
+        assert!(app.apply_undo(true), "redo toggle_merge");
+        assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none(), "redo clears rich runs again");
+        assert!(app.apply_undo(false), "reset for merge_contents");
+
+        // merge_contents clears anchor & non-anchor rich; Undo restores both!
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        merge_contents(&mut *app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("RichA RichB".into()));
+        assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+        assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+        assert!(app.apply_undo(false), "undo merge_contents");
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&runs_a));
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs_b));
+        assert!(app.apply_undo(true), "redo merge_contents");
+        assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+        assert!(app.apply_undo(false), "reset for merge_across");
+
+        // merge_across clears non-first-col rich; Undo restores it!
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        merge_across(&mut *app);
+        assert!(app.editor.merge_pending.is_some());
+        assert!(resolve_merge_pending(
+            &mut *app,
+            crate::small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ));
+        assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+        assert!(app.apply_undo(false), "undo merge_across");
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs_b));
+
+        // 7) Spill tails are NOT mistaken for user-authored cells in toggle_merge(true) / merge_contents.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.clear();
+            sh.set(5, 0, Cell { value: Value::Number(1.0), formula: Some("=SEQUENCE(2)".into()) });
+            sh.set(6, 0, Cell { value: Value::Number(2.0), formula: None });
+            sh.spilled.insert(CellRef::new(6, 0));
+        }
+        app.sel = (6, 0);
+        app.sel_end = (6, 1); // spill tail A7 + blank B7
+        merge_contents(&mut *app);
+        assert!(
+            app.wb.sheet(0).authored_input(6, 0).is_none(),
+            "merge_contents must not materialize spill tail as authored text"
+        );
     }
 }

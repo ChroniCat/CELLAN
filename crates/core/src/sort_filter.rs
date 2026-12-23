@@ -6830,12 +6830,20 @@ fn parse_adv_cell_criterion(expr: &str) -> Criterion {
     }
 }
 
-/// Zero-allocation hash of a row's display values across `lc1..=lc2`.
+/// Zero-allocation hash of a row's display values across `lc1..=lc2`, resolving
+/// data-region merged slave cells to their anchor consistently with AutoFilter.
 #[inline]
-fn hash_row_display_values(sheet: &Sheet, row: u32, lc1: u32, lc2: u32) -> u64 {
+fn hash_row_display_values(
+    sheet: &Sheet,
+    row: u32,
+    lc1: u32,
+    lc2: u32,
+    col_merges: &[ColMergeIndex],
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for c in lc1..=lc2 {
-        sheet.value_ref(row, c).with_display_str(|s| {
+        let (er, ec) = col_merges[(c - lc1) as usize].resolve(row, c);
+        sheet.value_ref(er, ec).with_display_str(|s| {
             h ^= (s.len() as u64).wrapping_add(1);
             h = h.wrapping_mul(0x0100_0000_01b3);
             for &b in s.as_bytes() {
@@ -6849,12 +6857,23 @@ fn hash_row_display_values(sheet: &Sheet, row: u32, lc1: u32, lc2: u32) -> u64 {
     h
 }
 
-/// Zero-allocation equality check of two rows' display values across `lc1..=lc2`.
+/// Zero-allocation equality check of two rows' display values across `lc1..=lc2`,
+/// resolving data-region merged slave cells to their anchor consistently with AutoFilter.
 #[inline]
-fn rows_display_values_equal(sheet: &Sheet, r_a: u32, r_b: u32, lc1: u32, lc2: u32) -> bool {
+fn rows_display_values_equal(
+    sheet: &Sheet,
+    r_a: u32,
+    r_b: u32,
+    lc1: u32,
+    lc2: u32,
+    col_merges: &[ColMergeIndex],
+) -> bool {
     for c in lc1..=lc2 {
-        let same = sheet.value_ref(r_a, c).with_display_str(|a| {
-            sheet.value_ref(r_b, c).with_display_str(|b| a == b)
+        let cm = &col_merges[(c - lc1) as usize];
+        let (ra, ca) = cm.resolve(r_a, c);
+        let (rb, cb) = cm.resolve(r_b, c);
+        let same = sheet.value_ref(ra, ca).with_display_str(|a| {
+            sheet.value_ref(rb, cb).with_display_str(|b| a == b)
         });
         if !same {
             return false;
@@ -6915,15 +6934,26 @@ fn eval_advanced_filter_matches(
         }
     }
 
-    // Clamp `lr2` to `sheet.used_bounds()` so whole-column list ranges (e.g. `A:J`)
-    // never scan 1,048,575 trailing blank rows.
-    let eff_lr2 = match sheet.used_bounds() {
+    // Clamp `lr2` to `sheet.used_bounds()` (and any data-region vertical merges extending past it)
+    // so whole-column list ranges (e.g. `A:J`) never scan 1,048,575 trailing blank rows.
+    let mut eff_lr2 = match sheet.used_bounds() {
         Some((_, _, ur2, _)) => lr2.min(ur2),
         None => lr1,
     };
+    if !sheet.merges.is_empty() {
+        for &(mr1, mc1, mr2, mc2) in sheet.merges.iter() {
+            if mr1 > lr1 && mr1 <= lr2 && mc1 <= lc2 && mc2 >= lc1 {
+                eff_lr2 = eff_lr2.max(mr2.min(lr2));
+            }
+        }
+    }
     if eff_lr2 <= lr1 {
         return Ok((Vec::new(), 0, eff_lr2));
     }
+
+    let col_merges: Vec<ColMergeIndex> = (lc1..=lc2)
+        .map(|c| ColMergeIndex::for_col(sheet, lr1, eff_lr2, c))
+        .collect();
 
     let mut matched_rows: Vec<u32> = Vec::new();
     let mut unique_buckets: HashMap<u64, Vec<u32>> = HashMap::new();
@@ -6934,7 +6964,8 @@ fn eval_advanced_filter_matches(
         } else {
             or_branches.iter().any(|branch| {
                 branch.iter().all(|(col, crit)| {
-                    crit.matches_value(sheet.value_ref(r, *col).as_ref())
+                    let (er, ec) = col_merges[(*col - lc1) as usize].resolve(r, *col);
+                    crit.matches_value(sheet.value_ref(er, ec).as_ref())
                 })
             })
         };
@@ -6942,11 +6973,11 @@ fn eval_advanced_filter_matches(
             continue;
         }
         if unique_only {
-            let h = hash_row_display_values(sheet, r, lc1, lc2);
+            let h = hash_row_display_values(sheet, r, lc1, lc2, &col_merges);
             let bucket = unique_buckets.entry(h).or_default();
             if bucket
                 .iter()
-                .any(|&prev_r| rows_display_values_equal(sheet, r, prev_r, lc1, lc2))
+                .any(|&prev_r| rows_display_values_equal(sheet, r, prev_r, lc1, lc2, &col_merges))
             {
                 continue;
             }
@@ -7003,6 +7034,56 @@ pub fn plan_advanced_filter_copy(
     })
 }
 
+/// Build a declarative [`crate::tx::SheetPasteIntent`] for an [`AdvancedFilterCopyPlan`],
+/// snapshotting all source header & matched rows read-only (safe even when `copy_to` overlaps
+/// `list_range`). Returns `(intent, any_style_change, clears_target_rich)`.
+pub fn build_advanced_filter_copy_intent(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    plan: &AdvancedFilterCopyPlan,
+) -> (crate::tx::SheetPasteIntent, bool, bool) {
+    let (lr1, lc1, _, lc2) = plan.list_range;
+    let (dr, dc) = plan.copy_to;
+    let width = lc2 - lc1 + 1;
+    let total_rows = plan.matched_rows.len() + 1;
+    let mut intent = crate::tx::SheetPasteIntent::new(sheet_idx);
+    intent.writes.reserve(total_rows.saturating_mul(width as usize));
+    let mut any_style_change = false;
+    let mut clears_rich = false;
+    let src_rows = std::iter::once(lr1).chain(plan.matched_rows.iter().copied());
+    for (row_off, src_r) in src_rows.enumerate() {
+        let dst_r = dr + row_off as u32;
+        for col_off in 0..width {
+            let src_c = lc1 + col_off;
+            let dst_c = dc + col_off;
+            let cell = sheet
+                .get(src_r, src_c)
+                .map(|c| c.into_owned())
+                .unwrap_or_default();
+            let src_sid = sheet.style_of(src_r, src_c);
+            let dst_sid = sheet.style_of(dst_r, dst_c);
+            let style_changed = src_sid != dst_sid;
+            if style_changed {
+                any_style_change = true;
+            }
+            if sheet.rich.contains_key(&(dst_r, dst_c))
+                || sheet.has_source_character_data(dst_r, dst_c)
+            {
+                clears_rich = true;
+            }
+            intent.writes.push(crate::tx::PasteCellWrite {
+                row: dst_r,
+                col: dst_c,
+                cell: Some(cell),
+                dynamic: None,
+                style: style_changed.then_some(crate::tx::PasteStyleWrite::Id(src_sid)),
+                rich: crate::tx::PasteRichWrite::Clear,
+            });
+        }
+    }
+    (intent, any_style_change, clears_rich)
+}
+
 /// Apply a previously computed [`AdvancedFilterCopyPlan`] to `sheet` without re-evaluating criteria.
 pub fn apply_advanced_filter_copy(
     sheet: &mut Sheet,
@@ -7037,8 +7118,12 @@ pub fn apply_advanced_filter_copy(
     for (row_off, row_cells) in snapshot.into_iter().enumerate() {
         let dst_r = dr + row_off as u32;
         for (col_off, (cell, sid)) in row_cells.into_iter().enumerate() {
-            sheet.set(dst_r, dc + col_off as u32, cell);
-            sheet.set_style(dst_r, dc + col_off as u32, sid);
+            let dst_c = dc + col_off as u32;
+            sheet.set(dst_r, dst_c, cell);
+            sheet.set_style(dst_r, dst_c, sid);
+            if !sheet.rich.is_empty() && sheet.rich.remove(&(dst_r, dst_c)).is_some() {
+                sheet.rich_dirty = true;
+            }
         }
     }
     sheet.edited = true;
@@ -10786,5 +10871,49 @@ mod tests {
         );
         let merged = merge_hidden_with_user_hidden(Some(other_h), &user_h, 3, 10).unwrap();
         assert_eq!(merged.intervals(), &[(3, 6), (10, 10)]);
+    }
+
+    #[test]
+    fn m9_c3_advanced_filter_resolves_vertical_merges_and_clears_target_rich() {
+        let mut sh = Sheet::new("AdvMerge");
+        // Header row 0: Region | Item
+        sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Item".into()), formula: None });
+        // Rows 1..=2 merged vertically on col 0 with anchor "East"
+        sh.set(1, 0, Cell { value: Value::Text("East".into()), formula: None });
+        sh.set(1, 1, Cell { value: Value::Text("Apple".into()), formula: None });
+        sh.set(2, 1, Cell { value: Value::Text("Apple".into()), formula: None }); // duplicate of row 1 once merge resolved!
+        sh.merges.push((1, 0, 2, 0));
+        // Rows 3..=4 merged vertically on col 0 with anchor "East"
+        sh.set(3, 0, Cell { value: Value::Text("East".into()), formula: None });
+        sh.set(3, 1, Cell { value: Value::Text("Banana".into()), formula: None });
+        sh.merges.push((3, 0, 4, 0));
+        // Row 5: "West" / "Apple"
+        sh.set(5, 0, Cell { value: Value::Text("West".into()), formula: None });
+        sh.set(5, 1, Cell { value: Value::Text("Apple".into()), formula: None });
+        // Criteria in D1:D2 -> Region = East
+        sh.set(0, 3, Cell { value: Value::Text("Region".into()), formula: None });
+        sh.set(1, 3, Cell { value: Value::Text("East".into()), formula: None });
+
+        // 1. Without unique_only: rows 1, 2 (slave of East!), 3, 4 (slave of East!) all match; row 5 does not.
+        let plan_all = plan_advanced_filter_copy(&sh, (0, 0, 5, 1), Some((0, 3, 1, 3)), (0, 6), false)
+            .expect("plan_all");
+        assert_eq!(plan_all.matched_rows, vec![1, 2, 3, 4]);
+
+        // 2. With unique_only: row 2 ("East", "Apple") duplicates row 1 and is dropped;
+        //    row 3 ("East", "Banana") and row 4 ("East", "") remain unique.
+        let plan_uniq = plan_advanced_filter_copy(&sh, (0, 0, 5, 1), Some((0, 3, 1, 3)), (0, 6), true)
+            .expect("plan_uniq");
+        assert_eq!(plan_uniq.matched_rows, vec![1, 3, 4]);
+
+        // 3. Target rich text is flagged in `build_advanced_filter_copy_intent` and cleared by `apply_advanced_filter_copy`.
+        sh.set(1, 6, Cell { value: Value::Text("Old".into()), formula: None });
+        sh.rich.insert((1, 6), vec![crate::richtext::RichRun::plain("Old")]);
+        let (intent, _any_style, clears_rich) = build_advanced_filter_copy_intent(&sh, 0, &plan_uniq);
+        assert!(clears_rich);
+        assert!(intent.writes.iter().all(|w| matches!(w.rich, crate::tx::PasteRichWrite::Clear)));
+        apply_advanced_filter_copy(&mut sh, &plan_uniq);
+        assert!(!sh.rich.contains_key(&(1, 6)), "apply_advanced_filter_copy must clear stale rich runs");
+        assert!(sh.rich_dirty);
     }
 }

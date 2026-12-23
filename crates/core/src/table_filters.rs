@@ -7,6 +7,49 @@ use crate::{
 
 type Rect = (u32, u32, u32, u32);
 
+/// Pure row-range heuristic for inferring an in-place Advanced Filter when no explicit flag
+/// is present (e.g. XLSX load or legacy wire frames).
+///
+/// Only returns `true` when `ordinary_filter().is_none()`, `hidden_rows` is non-empty, and
+/// either no active table filters exist or at least one hidden row lies outside the merged
+/// data-row union of all active table filters. When every hidden row lies inside active
+/// table filter ranges, a mismatch with `filtered_rows` reflects a stale (un-reapplied)
+/// Table filter rather than an in-place Advanced Filter.
+fn has_in_place_advanced_filter_by_rows_sheet(sh: &Sheet) -> bool {
+    if sh.ordinary_filter().is_some() || sh.hidden_rows.is_empty() {
+        return false;
+    }
+    let mut active_ranges: Vec<(u32, u32)> = Vec::new();
+    for f in sh.filters() {
+        if f.has_any_active() {
+            let data_start = f.range.0.saturating_add(1);
+            if data_start <= f.range.2 {
+                active_ranges.push((data_start, f.range.2));
+            }
+        }
+    }
+    if active_ranges.is_empty() {
+        return true;
+    }
+    active_ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(active_ranges.len());
+    for (a, b) in active_ranges {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    sh.hidden_rows.intervals().iter().any(|&(lo, hi)| {
+        let idx = merged.partition_point(|&(a, _)| a <= lo);
+        !idx.checked_sub(1)
+            .and_then(|i| merged.get(i))
+            .is_some_and(|&(a, b)| lo >= a && hi <= b)
+    })
+}
+
 impl Sheet {
     pub fn filters(&self) -> impl Iterator<Item = &Filter> {
         let primary = self.filter.as_ref().map(|f| f.range);
@@ -88,31 +131,8 @@ impl Sheet {
         self.has_in_place_advanced_filter_by_rows(styles, sys)
     }
 
-    fn has_in_place_advanced_filter_by_rows(&self, styles: &StyleTable, sys: DateSystem) -> bool {
-        if self.ordinary_filter().is_some() || self.hidden_rows.is_empty() {
-            return false;
-        }
-        // 快路径 1：无任何活跃表筛选时，`filtered_rows` 必为空，而非空 `hidden_rows` 必源于就地高级筛选。
-        let mut active_ranges: Vec<(u32, u32)> = Vec::new();
-        for f in self.filters() {
-            if f.has_any_active() {
-                let data_start = f.range.0.saturating_add(1);
-                if data_start <= f.range.2 {
-                    active_ranges.push((data_start, f.range.2));
-                }
-            }
-        }
-        if active_ranges.is_empty() {
-            return true;
-        }
-        // 快路径 2：若存在任何隐藏行落在全部活跃表筛选的数据行并集之外，则必然不等于 `filtered_rows`，无需重算百万行筛选。
-        if self.hidden_rows.intervals().iter().any(|&(lo, hi)| {
-            !active_ranges.iter().any(|&(a, b)| lo >= a && hi <= b)
-                && (lo..=hi).any(|r| !active_ranges.iter().any(|&(a, b)| r >= a && r <= b))
-        }) {
-            return true;
-        }
-        self.hidden_rows != self.filtered_rows(styles, sys)
+    fn has_in_place_advanced_filter_by_rows(&self, _styles: &StyleTable, _sys: DateSystem) -> bool {
+        has_in_place_advanced_filter_by_rows_sheet(self)
     }
 
     pub fn filter_for_range_mut(&mut self, range: Rect) -> Option<&mut Filter> {
@@ -334,6 +354,31 @@ impl crate::Workbook {
         false
     }
 
+    /// Recompute filter-hidden rows on `sheet` across both ordinary worksheet AutoFilter
+    /// and ListObject table filters while preserving any explicitly active in-place
+    /// Advanced Filter. Returns `true` if `hidden_rows` changed.
+    pub fn refresh_sheet_filter_rows(&mut self, sheet: usize) -> bool {
+        let Some(sh) = self.sheets.get(sheet) else {
+            return false;
+        };
+        if (sh.filters().next().is_none() && sh.hidden_rows.is_empty())
+            || sh.has_active_in_place_advanced_filter()
+        {
+            return false;
+        }
+        let hidden = self.filtered_rows_for_sheet(sheet);
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return false;
+        };
+        sh.in_place_advanced_filter = false;
+        if sh.hidden_rows != hidden {
+            sh.hidden_rows = hidden;
+            sh.filter_dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub fn has_in_place_advanced_filter(&self, sheet: usize) -> bool {
         if self
             .sheets
@@ -355,31 +400,9 @@ impl crate::Workbook {
     }
 
     fn has_in_place_advanced_filter_by_rows(&self, sheet: usize) -> bool {
-        let Some(sh) = self.sheets.get(sheet) else {
-            return false;
-        };
-        if sh.ordinary_filter().is_some() || sh.hidden_rows.is_empty() {
-            return false;
-        }
-        let mut active_ranges: Vec<(u32, u32)> = Vec::new();
-        for f in sh.filters() {
-            if f.has_any_active() {
-                let data_start = f.range.0.saturating_add(1);
-                if data_start <= f.range.2 {
-                    active_ranges.push((data_start, f.range.2));
-                }
-            }
-        }
-        if active_ranges.is_empty() {
-            return true;
-        }
-        if sh.hidden_rows.intervals().iter().any(|&(lo, hi)| {
-            !active_ranges.iter().any(|&(a, b)| lo >= a && hi <= b)
-                && (lo..=hi).any(|r| !active_ranges.iter().any(|&(a, b)| r >= a && r <= b))
-        }) {
-            return true;
-        }
-        sh.hidden_rows != self.filtered_rows_for_sheet(sheet)
+        self.sheets
+            .get(sheet)
+            .is_some_and(has_in_place_advanced_filter_by_rows_sheet)
     }
 
     /// Host-side CAS precondition check for incoming Gen 6 `SheetMetaKind::SheetFilter`.
@@ -563,6 +586,31 @@ impl crate::Workbook {
             vis_changed
         };
         self.sync_in_place_advanced_filter_flag(sheet);
+        vis_changed
+    }
+
+    /// Local rollback for a failed ordinary/advanced filter send before recording history,
+    /// explicitly restoring `before_adv` so overlapping in-place Advanced Filters and stale
+    /// Table filters round-trip without heuristic misclassification.
+    pub fn restore_sheet_filter_with_adv(
+        &mut self,
+        sheet: usize,
+        before: Option<Filter>,
+        before_hidden: HiddenIndices,
+        before_filter_dirty: bool,
+        before_adv: bool,
+    ) -> bool {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return false;
+        };
+        sh.separate_table_filter();
+        sh.filter = before;
+        let vis_changed = sh.hidden_rows != before_hidden;
+        sh.hidden_rows = before_hidden;
+        sh.filter_dirty = before_filter_dirty;
+        sh.in_place_advanced_filter =
+            before_adv && sh.ordinary_filter().is_none() && !sh.hidden_rows.is_empty();
+        sh.bump_display_style_revision();
         vis_changed
     }
 
@@ -1280,6 +1328,7 @@ mod tests {
                 sheet: 0,
                 filter: Some((None, Some(replacement), prev_adv_hidden.clone(), after_replace_hidden)),
                 filter_hidden_explicit: true,
+                filter_adv_flags: Some((true, false)),
                 ..Default::default()
             },
         );
@@ -1567,5 +1616,67 @@ mod tests {
             wb.sheets[0].hidden_rows.is_empty(),
             "dropping the last filtered column of a table must clear hidden_rows"
         );
+    }
+
+    #[test]
+    fn c2_stale_table_filter_not_misclassified_as_in_place_advanced_filter() {
+        let mut wb = sample_table_and_ordinary_wb();
+        // Table `TblLeft` at A1:A4 filters Tag == "Keep", hiding row 2 ("Drop").
+        assert_eq!(wb.sheets[0].hidden_rows.intervals(), &[(2, 2)]);
+        assert!(!wb.sheets[0].in_place_advanced_filter);
+        assert!(!wb.has_in_place_advanced_filter(0));
+
+        // Edit A3 (row 2) from "Drop" -> "Keep" WITHOUT reapplying the table filter.
+        // `sh.hidden_rows` ({2}) now differs from `filtered_rows_for_sheet` ({}),
+        // yet row 2 lies inside the active Table filter range 1..=3.
+        wb.sheets[0].set(2, 0, text("Keep"));
+        assert_ne!(wb.sheets[0].hidden_rows, wb.filtered_rows_for_sheet(0));
+
+        // 1. Must NOT be misclassified as an in-place Advanced Filter.
+        assert!(!wb.has_in_place_advanced_filter(0));
+        assert!(!wb.sheets[0].has_in_place_advanced_filter(&wb.styles, wb.date_system));
+
+        // 2. `sync_in_place_advanced_filter_flag` and `apply_sheet_filter_wire` (e.g. Reapply -> Undo)
+        //    must NEVER latch `in_place_advanced_filter = true`.
+        wb.sync_in_place_advanced_filter_flag(0);
+        assert!(!wb.sheets[0].in_place_advanced_filter);
+        assert_eq!(wb.apply_sheet_filter_wire(0, None, Some(&[(2, 2)])), Some(false));
+        assert!(!wb.sheets[0].in_place_advanced_filter);
+        assert!(!wb.has_in_place_advanced_filter(0));
+
+        // 3. Collab CAS for enabling an ordinary AutoFilter alongside the stale table filter succeeds.
+        let ord = OverlayFilter::capture(&Filter::new(0, 2, 3, 3));
+        assert!(wb.check_sheet_filter_cas(0, None, Some(&ord), None));
+
+        // 4. Reapply -> Undo via `MetaEdit` with explicit `filter_adv_flags: Some((false, false))`
+        //    keeps `in_place_advanced_filter == false` so subsequent table refreshes work cleanly.
+        let mut undo = UndoStack::new();
+        let before_h = wb.sheets[0].hidden_rows.clone();
+        assert_eq!(wb.reapply_sheet_filters(0), Some((0, true)));
+        let after_h = wb.sheets[0].hidden_rows.clone();
+        undo.push_meta(
+            "重新应用筛选",
+            (0, 0, 0),
+            MetaEdit {
+                sheet: 0,
+                filter: Some((None, None, before_h.clone(), after_h)),
+                filter_hidden_explicit: true,
+                filter_adv_flags: Some((false, false)),
+                ..Default::default()
+            },
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].hidden_rows, before_h);
+        assert!(!wb.sheets[0].in_place_advanced_filter);
+        assert!(!wb.has_in_place_advanced_filter(0));
+        // Ordinary table refresh still runs cleanly (not blocked by a latched adv flag).
+        wb.refresh_table_filter_rows(0);
+        assert!(wb.sheets[0].hidden_rows.is_empty());
+
+        // 5. Conversely, a hidden row OUTSIDE every active table filter range (row 6) IS detected.
+        wb.sheets[0].hidden_rows.insert(6);
+        assert!(wb.has_in_place_advanced_filter(0));
+        wb.sync_in_place_advanced_filter_flag(0);
+        assert!(wb.sheets[0].in_place_advanced_filter);
     }
 }
