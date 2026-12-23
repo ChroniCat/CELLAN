@@ -2,6 +2,7 @@ mod lookup;
 mod pair;
 mod reconcile;
 mod split;
+mod text_batch;
 
 use crate::SheetApp;
 use anyhow::{Result, ensure};
@@ -16,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
+use text_batch::{TextBatchEvent, TextBatchPanel};
 
 enum WpsBgOutput {
     Merge {
@@ -39,6 +41,7 @@ pub(super) struct ToolsDialog {
     split: Option<Box<SplitPanel>>,
     lookup: Option<Box<LookupPanel>>,
     reconcile: Option<Box<ReconcilePanel>>,
+    text: Option<Box<TextBatchPanel>>,
     prefix: String,
     management: u8,
     error: String,
@@ -143,6 +146,7 @@ impl SheetApp {
             split,
             lookup,
             reconcile,
+            text: (action == "TextBatch").then(Box::default),
             ..Default::default()
         });
     }
@@ -815,6 +819,52 @@ impl SheetApp {
         Ok(())
     }
 
+    fn show_text_batch_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.text.as_mut() else { return };
+        match panel.show(ctx, &self.split_view(), self.sheet_idx, &self.sel_rects()) {
+            TextBatchEvent::None => {}
+            TextBatchEvent::Close => return,
+            TextBatchEvent::Commit => match self.commit_text_batch(d.document, panel) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    /// 写入的就是预览里算好的内容，整批一次撤销。
+    fn commit_text_batch(&mut self, doc_uid: u64, panel: &mut TextBatchPanel) -> Result<()> {
+        use sheetcore::tx::{CellBatchIntent, TxError};
+        const LABEL: &str = "批量处理文本";
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        let (si, rects) = (self.sheet_idx, self.sel_rects());
+        // 刚提交的编辑可能改了数据，按最新状态确认预览仍然有效。
+        let done = panel
+            .ready(&self.split_view(), si, &rects)
+            .map(text_batch::done_message)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        let writes = panel.take_plan().map(|p| p.writes).unwrap_or_default();
+        // 局部文字格式变化不推进内容版本，单独确认，免得旧格式套到新文字上。
+        let rich = &self.wb.sheet(si).rich;
+        ensure!(
+            rich.is_empty() || !writes.iter().any(|w| rich.contains_key(&(w.row, w.col))),
+            "部分单元格的文字格式刚刚变了，请核对预览后再试"
+        );
+        let focus = writes.first().map_or(self.sel, |w| (w.row, w.col));
+        let intent = CellBatchIntent::new(si, writes);
+        match self.execute_cell_batch_edit(intent, LABEL, (si, focus.0, focus.1)) {
+            Ok(_) => {
+                self.status = done;
+                Ok(())
+            }
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                Err(anyhow::anyhow!("{}", self.status))
+            }
+            Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+        }
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
@@ -830,6 +880,9 @@ impl SheetApp {
         }
         if d.reconcile.is_some() {
             return self.show_reconcile_panel(ctx, d);
+        }
+        if d.text.is_some() {
+            return self.show_text_batch_panel(ctx, d);
         }
         if let Some(job) = d.bg_job.take() {
             match job.rx.try_recv() {
@@ -1009,6 +1062,8 @@ mod lookup_tests;
 mod reconcile_tests;
 #[cfg(test)]
 pub(crate) mod split_tests;
+#[cfg(test)]
+pub(crate) mod text_batch_tests;
 
 #[cfg(test)]
 mod tests {

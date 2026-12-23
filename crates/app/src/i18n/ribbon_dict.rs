@@ -641,6 +641,8 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色", "Pair rows of two sheets by ID or date, then list different, missing and duplicate records or highlight them in place"),
     ("生成超链接目录", "Create Sheet Index"),
     ("批量管理工作表…", "Manage Worksheets…"),
+    ("批量处理文本…", "Batch Edit Text…"),
+    ("给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理", "Add text before or after, keep or remove part of the text, filter by character type, and clean up spaces, with a preview"),
     ("去除首尾空格", "Trim Whitespace"),
     ("批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）", "Trim leading/trailing spaces from selected text cells"),
     ("文本转为大写", "Convert to UPPERCASE"),

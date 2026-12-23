@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-io-save.txt (138 required regressions)
+# Domain data-integrity manifest: app-io-save.txt (142 required regressions)
 app-bin xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again
 app-bin document_tests::closing_and_replacing_workbooks_retire_only_discarded_dependencies
 app-bin document_tests::parking_reclaims_empty_buffers_and_preserves_live_document_state
@@ -60,6 +60,10 @@ app-bin wps_data_tools::reconcile_tests::reconcile_after_fixing_the_data_clears_
 app-bin wps_data_tools::reconcile_tests::reconcile_rejects_protected_stale_and_foreign_targets_without_side_effects
 app-bin wps_data_tools::reconcile_tests::reconcile_picking_the_other_side_swaps_and_a_single_sheet_explains_itself
 app-bin wps_data_tools::reconcile_tests::reconcile_real_tcp_lock_commit_undo_and_redo
+app-bin wps_data_tools::text_batch_tests::text_batch_typing_and_clicks_preview_then_write_one_undo_step
+app-bin wps_data_tools::text_batch_tests::text_batch_every_mode_is_reachable_and_fits_the_window
+app-bin wps_data_tools::text_batch_tests::text_batch_never_writes_a_stale_preview
+app-bin wps_data_tools::text_batch_tests::text_batch_large_room_edit_converges_and_undoes
 app-bin wps_data_tools::split_tests::split_dialog_scans_the_sheet_once_and_runs_one_preview_at_a_time
 app-bin wps_data_tools::split_tests::split_in_a_room_explains_the_limit_before_anything_is_sent
 app-bin wps_data_tools::tests::wps_entry_points_merge_split_export_reconcile_and_transform_restore_source

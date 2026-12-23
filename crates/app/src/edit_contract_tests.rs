@@ -47,6 +47,13 @@ const CASES: &[EditContract] = &[
         format: None,
     },
     EditContract {
+        name: "text-batch",
+        run: crate::wps_data_tools::text_batch_tests::keep_chinese,
+        before: || Value::text("  aBc 账目  "),
+        after: || Value::text("账目"),
+        format: None,
+    },
+    EditContract {
         name: "multiply",
         run: |app| app.apply_selection_edit(SelectionEdit::Multiply(2.0)),
         before: || Value::Number(-12.5),
