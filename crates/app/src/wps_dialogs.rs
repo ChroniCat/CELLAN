@@ -1893,7 +1893,12 @@ impl SheetApp {
     }
 
     /// 浮动「粘贴选项」即时切换器
-    pub(crate) fn draw_paste_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
+    pub(crate) fn draw_paste_options_badge(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: egui::Pos2,
+        bounds: Rect,
+    ) -> [Option<Rect>; 2] {
         let sh = self.wb.sheet(self.sheet_idx);
         let Some((cur_mode, is_open, has_dv)) = self
             .editor.last_paste
@@ -1901,26 +1906,32 @@ impl SheetApp {
             .filter(|lp| lp.is_current(self))
             .map(|lp| (lp.mode, lp.popup_open, lp.can_paste_validation_only(sh)))
         else {
-            return;
+            self.dismiss_last_paste();
+            return [None, None];
         };
         let screen = ctx.screen_rect();
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let badge_w = if en { 96.0 } else { 72.0 };
+        let badge_h = 22.0;
+        let min_x = bounds.left() + 4.0;
+        let max_x = (bounds.right() - badge_w - 4.0).max(min_x);
+        let min_y = bounds.top() + 4.0;
+        let max_y = (bounds.bottom() - badge_h - 4.0).max(min_y);
         let btn_pos = egui::pos2(
-            (anchor.x + 4.0).clamp(screen.left() + 6.0, (screen.right() - 82.0).max(6.0)),
-            (anchor.y + 4.0).clamp(screen.top() + 40.0, (screen.bottom() - 62.0).max(40.0)),
+            (anchor.x + 4.0).clamp(min_x, max_x),
+            (anchor.y + 4.0).clamp(min_y, max_y),
         );
         let mut toggle_pop = false;
         let mut pick_mode: Option<u8> = None;
         let mut dismiss = false;
         let pal = crate::theme::palette();
 
-        let en = crate::i18n::is_en();
-        let tr = crate::i18n::pick;
-        let badge_w = if en { 96.0 } else { 72.0 };
         let badge_area = egui::Area::new(egui::Id::new("wps_paste_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(badge_w, 22.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(badge_w, badge_h), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -1955,6 +1966,7 @@ impl SheetApp {
                 }
             });
         let badge_rect = badge_area.response.rect;
+        let mut pop_rect = None;
         let ppop_id = egui::Id::new("wps_paste_badge_pop");
         let pass_id = ppop_id.with("pass");
 
@@ -2007,6 +2019,7 @@ impl SheetApp {
                             }
                         });
                 });
+            pop_rect = Some(pop_area.response.rect);
             ctx.data_mut(|d| d.insert_temp(ppop_id.with("h"), pop_area.response.rect.height().max(240.0)));
             if ui_kit::should_dismiss_popup(ctx, pass_id, &[badge_rect, pop_area.response.rect]) {
                 dismiss = true;
@@ -2018,17 +2031,21 @@ impl SheetApp {
         if let Some(m) = pick_mode {
             self.reapply_last_paste(m);
             ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+            ctx.request_repaint();
         } else if toggle_pop {
             if let Some(lp) = self.editor.last_paste.as_mut() {
                 lp.popup_open = !lp.popup_open;
             }
             ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+            ctx.request_repaint();
         } else if dismiss {
             if let Some(lp) = self.editor.last_paste.as_mut() {
                 lp.popup_open = false;
             }
             ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+            ctx.request_repaint();
         }
+        [Some(badge_rect), pop_rect]
     }
 
     /// 对标并超越 WPS 的 660px「设置单元格格式」(`Ctrl+1`)

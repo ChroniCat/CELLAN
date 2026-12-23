@@ -503,6 +503,9 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
+        if !self.workspace.polling_parked_collab {
+            self.dismiss_last_paste();
+        }
 
         let epoch_changed = self.sync_coord_epoch_side_effects();
         if !epoch_changed && invalidate_render_caches {
