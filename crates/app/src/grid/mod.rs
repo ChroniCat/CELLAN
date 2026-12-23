@@ -1598,6 +1598,15 @@ impl SheetApp {
                     fy, fx, (rows.revision(), frozen_rows.last().copied()),
                     (cols.revision(), frozen_cols.last().copied()),
                 );
+                // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
+                let extra_anchors: Vec<(u32, u32)> = vis_merges
+                    .iter()
+                    .map(|&(r, c, _, _)| (r, c))
+                    .filter(|(r, c)| {
+                        (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
+                            || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
+                    })
+                    .collect();
                 if cf_cell_only_dirty {
                     let sheet = self.wb.sheet(si);
                     let mut changed_coords: Vec<(u32, u32)> = Vec::new();
@@ -1625,10 +1634,18 @@ impl SheetApp {
                                 changed_coords.push((r, c));
                             }
                         }
+                        // Off-viewport anchors of visible merged ranges may not be present in
+                        // `grid.cells`; always re-evaluate them on `cf_cell_only_dirty` so
+                        // conditional formatting on partially scrolled merges stays current.
+                        for &anchor in &extra_anchors {
+                            if !changed_coords.contains(&anchor) {
+                                changed_coords.push(anchor);
+                            }
+                        }
                         self.caches.cf_inputs.record_split_cf_changed(&changed_coords);
                     }
                     if !split_changed_overflow
-                        && let Some((key, cached, _seen)) = self.caches.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key)
+                        && let Some((key, cached, seen)) = self.caches.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key)
                     {
                         let _ = key;
                         if !changed_coords.is_empty() {
@@ -1667,6 +1684,7 @@ impl SheetApp {
                                     },
                                     allow_dup_fallback,
                                 );
+                                seen.insert((r, c));
                                 if ov.is_empty() {
                                     map_mut.remove(&(r, c));
                                 } else {
@@ -1698,15 +1716,6 @@ impl SheetApp {
                         });
                     let resuming_partial = prev_reusable
                         && raw_prev.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
-                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
-                    let extra_anchors: Vec<(u32, u32)> = vis_merges
-                        .iter()
-                        .map(|&(r, c, _, _)| (r, c))
-                        .filter(|(r, c)| {
-                            (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
-                                || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
-                        })
-                        .collect();
                     let visible_cap = (frozen_rows.len() + body_rows.len())
                         .saturating_mul(frozen_cols.len() + body_cols.len())
                         .saturating_add(extra_anchors.len());
@@ -4830,6 +4839,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cf_cell_only_dirty_updates_off_viewport_merged_anchor_overlay() {
+        use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+
+        let _env = crate::test_env::TestEnv::new("cf-cell-only-dirty-merged-anchor");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].merges.push((0, 0, 12, 0)); // A1:A13 merged
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].cf.dxfs.push(Dxf {
+            fill: Some([220, 40, 40]),
+            ..Default::default()
+        });
+        app.wb.sheets[0].cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 12, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::CellIs {
+                    op: CfOp::Greater,
+                    a: "50".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        // Scroll down past row 0 so anchor (0, 0) is off-viewport while merge rows 4..12 remain visible.
+        app.doc.view.scroll.y = 80.0;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        // Frame 1: builds cf_cache with first_row > 0 and anchor (0, 0) as an extra_anchor (no fill yet).
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        let (key1, cached1, _) = app
+            .caches
+            .cf_cache
+            .as_ref()
+            .expect("cf_cache must be populated on frame 1");
+        assert!(key1.3 > 0, "first_row must be scrolled past anchor row 0, got {}", key1.3);
+        assert!(
+            cached1.get(&(0, 0)).is_none(),
+            "value 10 <= 50 must not have a CF overlay yet"
+        );
+        let gen_before = app.caches.cf_inputs.generation;
+
+        // Mutate off-viewport anchor A1 = 100 (triggers cf_cell_only_dirty without changing cf_key).
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(100.0),
+                formula: None,
+            },
+        );
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        assert_eq!(
+            app.caches.cf_inputs.generation, gen_before,
+            "single-cell CellIs update must stay on the cf_cell_only_dirty fast path"
+        );
+        let (_, cached2, _) = app
+            .caches
+            .cf_cache
+            .as_ref()
+            .expect("cf_cache must remain populated on frame 2");
+        assert_eq!(
+            cached2.get(&(0, 0)).and_then(|ov| ov.fill),
+            Some([220, 40, 40]),
+            "off-viewport merged anchor (0, 0) must receive updated CF overlay under cf_cell_only_dirty"
+        );
+
+        // Mutate A1 back to 5 -> overlay must be cleared under cf_cell_only_dirty.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(5.0),
+                formula: None,
+            },
+        );
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        let (_, cached3, _) = app
+            .caches
+            .cf_cache
+            .as_ref()
+            .expect("cf_cache must remain populated on frame 3");
+        assert!(
+            cached3.get(&(0, 0)).is_none(),
+            "off-viewport merged anchor (0, 0) overlay must clear when value drops back below threshold"
+        );
     }
 }
 

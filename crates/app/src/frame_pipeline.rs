@@ -5650,7 +5650,15 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             let has_alert_actions = {
                 let rd = host.ctx();
                 rd.doc.calc.manual_calc
-                    || !rd.caches.cycles.is_empty()
+                    || crate::diagnostic_cache::status_bar_cycle_target(
+                        rd.doc_uid,
+                        rd.wb,
+                        rd.sheet_idx,
+                        &rd.caches.cycles,
+                        rd.doc.calc.manual_calc,
+                        rd.tasks.has_pending_calculation(false),
+                    )
+                    .is_some()
                     || !rd.doc.collab.cancelled_offline_drafts.is_empty()
                     || rd.doc.collab.cancelled_offline_drafts_dropped > 0
             };
@@ -6465,20 +6473,36 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         // 循环引用：Excel 在状态栏用红字提示「循环引用: C3」，点一下可以跳过去
                         let cycle_info = {
                             let rd = host.ctx();
-                            (!rd.caches.cycles.is_empty())
-                                .then(|| (rd.caches.cycles[0], rd.caches.cycles.len()))
+                            crate::diagnostic_cache::status_bar_cycle_target(
+                                rd.doc_uid,
+                                rd.wb,
+                                rd.sheet_idx,
+                                &rd.caches.cycles,
+                                rd.doc.calc.manual_calc,
+                                rd.tasks.has_pending_calculation(false),
+                            )
+                            .map(|(target_si, c0, count)| {
+                                let other_sheet = (target_si != rd.sheet_idx)
+                                    .then(|| rd.wb.sheets.get(target_si).map(|s| s.name.clone()))
+                                    .flatten();
+                                (target_si, c0, count, other_sheet)
+                            })
                         };
-                        if let Some((c0, count)) = cycle_info {
+                        if let Some((target_si, c0, count, other_sheet)) = cycle_info {
+                            let loc = match other_sheet.as_deref() {
+                                Some(name) => format!("{name}!{}", cell_name(c0.0, c0.1)),
+                                None => cell_name(c0.0, c0.1),
+                            };
                             let txt = if crate::i18n::is_en() {
                                 if count > 1 {
-                                    format!("Circular Ref: {} (+{} more)", cell_name(c0.0, c0.1), count - 1)
+                                    format!("Circular Ref: {loc} (+{} more)", count - 1)
                                 } else {
-                                    format!("Circular Ref: {}", cell_name(c0.0, c0.1))
+                                    format!("Circular Ref: {loc}")
                                 }
                             } else if count > 1 {
-                                format!("循环引用: {} 等 {} 格", cell_name(c0.0, c0.1), count)
+                                format!("循环引用: {loc} 等 {count} 格")
                             } else {
-                                format!("循环引用: {}", cell_name(c0.0, c0.1))
+                                format!("循环引用: {loc}")
                             };
                             ui.add_space(10.0);
                             let cyc_clicked = egui::Frame::NONE
@@ -6520,12 +6544,18 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 ))
                                 .clicked();
                             if cyc_clicked {
-                                {
-                                    let st = host.ctx_mut();
-                                    *st.sel = c0;
-                                    *st.sel_end = c0;
+                                let cur_si = host.ctx().sheet_idx;
+                                if target_si != cur_si {
+                                    host.switch_sheet_for_ref(target_si);
                                 }
-                                host.ensure_visible();
+                                if host.ctx().sheet_idx == target_si {
+                                    {
+                                        let st = host.ctx_mut();
+                                        *st.sel = c0;
+                                        *st.sel_end = c0;
+                                    }
+                                    host.ensure_visible();
+                                }
                             }
                         }
                         // 后台粘贴进度提示始终独立可见（不依赖瞬态状态文本计时器）

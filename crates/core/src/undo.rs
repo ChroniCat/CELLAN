@@ -2362,6 +2362,37 @@ impl PivotUndoEdit {
         };
         let stripped = replay_removed_parts(&mut wb.pivots_removed_parts, expected, target);
         mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
+        if self.inserted_sheets.is_empty() {
+            // GETPIVOTDATA watches the pivot's previous output rect. Undo/Redo of a filter,
+            // refresh, or cross-sheet move may change items or footprint without modifying any
+            // cell inside the previously watched rect, so seed anchors of all changed pivots.
+            let mut push_anchor = |p: &crate::pivot_engine::PivotTableModel| {
+                if p.target_sheet < wb.sheets.len() {
+                    touched.push((p.target_sheet, p.anchor.0, p.anchor.1));
+                    if (p.rect.0, p.rect.1) != p.anchor {
+                        touched.push((p.target_sheet, p.rect.0, p.rect.1));
+                    }
+                }
+            };
+            for (old_rec, old_live) in recorded.iter().zip(old_reports.iter()) {
+                if !new_reports.iter().any(|q| q == old_rec) {
+                    push_anchor(old_rec);
+                    if old_live.target_sheet != old_rec.target_sheet
+                        || old_live.anchor != old_rec.anchor
+                        || old_live.rect != old_rec.rect
+                    {
+                        push_anchor(old_live);
+                    }
+                }
+            }
+            for new_p in new_reports {
+                if !recorded.iter().any(|old| old == new_p) {
+                    push_anchor(new_p);
+                }
+            }
+            touched.sort_unstable();
+            touched.dedup();
+        }
         wb.dirty = true;
         let total_touched = touched.len();
         let focus = if redo {
