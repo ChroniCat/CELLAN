@@ -7,7 +7,7 @@
     <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
   </p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v2.14-107C41?style=flat-square" alt="Version v2.14" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v2.15-107C41?style=flat-square" alt="Version v2.15" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
