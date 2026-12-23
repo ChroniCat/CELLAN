@@ -3465,6 +3465,19 @@ pub fn refs_of(wb: &crate::Workbook, si: usize, formula: &str) -> Vec<Rect> {
     dependencies(wb, (si, 0, 0), formula).rects
 }
 
+/// Resolve all static dependency rectangles of `formula` evaluated at `(si, row, col)`.
+/// Unlike [`refs_of`], preserves row/col context for structured table references (`[@Col]`)
+/// and relative defined names.
+pub fn refs_of_at(
+    wb: &crate::Workbook,
+    si: usize,
+    row: u32,
+    col: u32,
+    formula: &str,
+) -> Vec<Rect> {
+    dependencies(wb, (si, row, col), formula).rects
+}
+
 pub(super) fn parallel_inputs(wb: &crate::Workbook, key: CellKey, src: &str) -> Option<Vec<Rect>> {
     let info = dependencies(wb, key, src);
     (!info.runtime && !info.nondet_volatile && !info.volatile_ref).then_some(info.rects)
@@ -3733,6 +3746,71 @@ pub(super) fn any_formula_depends_on_sorted(
         }
     });
     hit.load(Ordering::Relaxed)
+}
+
+/// Returns `true` if any formula on `src_si` references `target_si` (or has dynamic/runtime refs
+/// that may resolve to `target_si`). Used by single-sheet recalculation in manual mode to keep
+/// downstream sheets pending after `target_si` mutates cells or spill tails.
+pub(super) fn sheet_depends_on_sheet(
+    wb: &crate::Workbook,
+    src_si: usize,
+    target_si: usize,
+) -> bool {
+    let Some(sh) = wb.sheets.get(src_si) else {
+        return false;
+    };
+    if !sh.has_formulas() {
+        return false;
+    }
+    let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+    let sheet_ix = super::SheetNameIndex::build_if_needed(wb);
+    let sheet_ix_ref = sheet_ix.as_ref();
+    let name_index = super::NameIndex::build_if_needed(wb);
+    for (cell_ref, view) in sh.formula_cells() {
+        let Some(f_ref) = view.formula_ref() else {
+            continue;
+        };
+        if !has_tables || !f_ref.has_bracket() {
+            let fast = super::compiled::with_ref_summary_ref(
+                f_ref,
+                cell_ref.row,
+                cell_ref.col,
+                |summary, _node, _dr, _dc| match summary {
+                    super::compiled::TemplateRefSummary::Simple { spans, .. } => {
+                        for span in spans.iter() {
+                            let resolved_si =
+                                sheet_index_with(wb, sheet_ix_ref, span.sheet.as_deref(), src_si);
+                            if resolved_si == target_si {
+                                return Some(true);
+                            }
+                        }
+                        Some(false)
+                    }
+                    super::compiled::TemplateRefSummary::Complex => None,
+                },
+            );
+            match fast {
+                Ok(Some(true)) => return true,
+                Ok(Some(false)) | Err(_) => continue,
+                Ok(None) => {}
+            }
+        }
+        let info = dependencies_ref_with(
+            wb,
+            sheet_ix_ref,
+            name_index.as_ref(),
+            has_tables,
+            (src_si, cell_ref.row, cell_ref.col),
+            f_ref,
+        );
+        if info.runtime
+            || info.volatile_ref
+            || info.rects.iter().any(|r| r.sheet == target_si)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn dependencies(wb: &crate::Workbook, key: CellKey, formula: &str) -> Dependencies {
@@ -6850,6 +6928,65 @@ impl Deps {
 
     pub fn edit_closure(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
         self.collect(seeds, true, usize::MAX, None, None, true).unwrap()
+    }
+
+    /// Collect all formula cells whose direct point reference, shared area subscription,
+    /// or dynamic watch may intersect `(si, r1..=r2, c1..=c2)`.
+    pub(super) fn rect_subscribers(
+        &self,
+        si: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        out: &mut Vec<CellKey>,
+    ) {
+        let Ok(sheet_u32) = u32::try_from(si) else {
+            return;
+        };
+        for col in c1..=c2 {
+            if let Some(points) = self.points_by_col.get(&(sheet_u32, col)) {
+                let lo = points.sorted.partition_point(|&(row, _)| row < r1);
+                for &(row, fid) in &points.sorted[lo..] {
+                    if row > r2 {
+                        break;
+                    }
+                    if let Some(k) = self.slots.get(fid) {
+                        out.push(k);
+                    }
+                }
+                for &(row, fid) in points.unsorted.iter() {
+                    if row >= r1
+                        && row <= r2
+                        && let Some(k) = self.slots.get(fid)
+                    {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        for i in 0..self.areas.len() {
+            let Some(area) = self.areas.get(i) else {
+                continue;
+            };
+            if area.is_empty() || area.rect.sheet != sheet_u32 {
+                continue;
+            }
+            if area.rect.r1 <= r2
+                && r1 <= area.rect.r2
+                && area.rect.c1 <= c2
+                && c1 <= area.rect.c2
+            {
+                for &fid in area.subscribers.iter().chain(area.extra_subscribers.iter()) {
+                    if let Some(k) = self.slots.get(fid) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        if !self.volatile_refs.is_empty() || !self.runtime_refs.is_empty() {
+            out.extend(self.dynamic_cells());
+        }
     }
 
     pub fn edit_closure_limited(

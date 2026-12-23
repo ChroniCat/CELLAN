@@ -347,6 +347,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         pivots_removed_parts,
         calc_pending,
         calc_pending_sheets,
+        runtime_cycle_cells,
+        runtime_cycle_cells_valid,
         recalc_cell_revs,
         protection_dirty,
         active_sheet_dirty,
@@ -411,6 +413,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending_sheets, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(runtime_cycle_cells, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(runtime_cycle_cells_valid, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(recalc_cell_revs, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(protection_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(active_sheet_dirty, FieldCoordPolicy::DerivedOrDirty);
