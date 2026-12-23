@@ -9369,6 +9369,7 @@ struct ForeignReferences {
     cells: Vec<(CellRef, Cell, bool)>,
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
+    tables: Option<Vec<crate::table::Table>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
     hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
@@ -9498,16 +9499,18 @@ impl StructureSnapshot {
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
             let hyperlinks_changed = old.hyperlinks != new.hyperlinks;
-            if cells.is_empty() && !charts_changed && !hyperlinks_changed { continue; }
+            let tables_changed = old.tables != new.tables;
+            if cells.is_empty() && !charts_changed && !hyperlinks_changed && !tables_changed { continue; }
             let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
                 &mut self.foreign[i]
             } else {
                 self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None, hyperlinks: None });
+                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, sparklines: None, hyperlinks: None });
                 self.foreign.last_mut().unwrap()
             };
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
+            if tables_changed { scope.tables = Some(old.tables.clone()); }
             if charts_changed { scope.charts = Some(old.charts.clone()); }
             if hyperlinks_changed { scope.hyperlinks = Some(old.hyperlinks.clone()); }
         }
@@ -9541,12 +9544,14 @@ impl StructureSnapshot {
     pub fn cell_shift_changed_metadata(&self, wb: &Workbook) -> bool {
         let mut foreign_cf_changed = false;
         let mut foreign_dv_changed = false;
+        let mut foreign_tables_changed = false;
         let mut foreign_charts_changed = false;
         let mut foreign_sparklines_changed = false;
         for scope in &self.foreign {
             let sheet = &wb.sheets[scope.sheet];
             foreign_cf_changed |= scope.cf.as_ref().is_some_and(|cf| *cf != sheet.cf);
             foreign_dv_changed |= scope.dv.as_ref().is_some_and(|dv| *dv != sheet.dv);
+            foreign_tables_changed |= scope.tables.as_ref().is_some_and(|tb| *tb != sheet.tables);
             foreign_charts_changed |= scope
                 .charts
                 .as_ref()
@@ -9564,6 +9569,7 @@ impl StructureSnapshot {
             wb_after: wb,
             foreign_cf_changed,
             foreign_dv_changed,
+            foreign_tables_changed,
             foreign_charts_changed,
             foreign_sparklines_changed,
         };
@@ -9619,6 +9625,7 @@ impl StructureSnapshot {
                     .collect(),
                 cf: scope.cf.as_ref().map(|_| sheet.cf.clone()),
                 dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
+                tables: scope.tables.as_ref().map(|_| sheet.tables.clone()),
                 charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
                 sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
                 hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
@@ -9790,6 +9797,7 @@ impl StructureSnapshot {
                     })
                     && expected.cf.as_ref().is_none_or(|cf| &sheet.cf == cf)
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
+                    && expected.tables.as_ref().is_none_or(|tb| &sheet.tables == tb)
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
                     && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
@@ -10262,6 +10270,7 @@ fn restore_structure(
         }
         if let Some(cf) = &foreign.cf { sheet.cf = cf.clone(); sheet.cf_dirty = true; }
         if let Some(dv) = &foreign.dv { sheet.dv = dv.clone(); sheet.dv_dirty = true; }
+        if let Some(tables) = &foreign.tables { sheet.tables = tables.clone(); sheet.tables_dirty = true; }
         if let Some(charts) = &foreign.charts {
             sheet.charts = restored_charts(&sheet.charts, charts, false);
             sheet.charts_dirty = true;

@@ -361,66 +361,383 @@ pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), s
         })
 }
 
-pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32) -> bool {
-    if insert_would_overflow(sheet, rect, shift, n) { return false; }
-    let Some((used_r2, used_c2)) = used(sheet) else {
-        return true;
+fn push_unique_rect(out: &mut Vec<(u32, u32, u32, u32)>, rect: (u32, u32, u32, u32)) {
+    if !out.contains(&rect) {
+        out.push(rect);
+    }
+}
+
+fn map_band_span(lo: u32, hi: u32, at: u32, n: u32, delete: bool, limit: u32) -> Option<(u32, u32)> {
+    if !delete {
+        let a = if lo >= at {
+            lo.checked_add(n).filter(|&v| v <= limit)?
+        } else {
+            lo
+        };
+        let b = if hi >= at {
+            hi.saturating_add(n).min(limit)
+        } else {
+            hi
+        };
+        return (a <= b).then_some((a, b));
+    }
+    let del_end = at.saturating_add(n);
+    let a = if lo < at {
+        lo
+    } else if lo < del_end {
+        at
+    } else {
+        lo - n
     };
-    let (r1, c1, r2, c2) = rect;
-    match shift {
-        Shift::Vertical => {
-            if c1 > used_c2 {
-                return true;
-            }
-            let c2_eff = c2.min(used_c2);
-            if used_r2 >= r1 {
-                sheet.shift_col_band_rows(c1, c2_eff, r1, n, false);
-                shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| {
-                    r.checked_add(n)
-                        .filter(|&nr| nr < crate::sync::MAX_ROWS)
-                        .map(|nr| (nr, c))
-                });
-            }
-            let mut merges_changed = false;
-            for m in sheet.merges.iter_mut() {
-                if m.0 >= r1 && m.1 >= c1 && m.3 <= c2 {
-                    m.0 += n;
-                    m.2 += n;
-                    merges_changed = true;
+    let b = if hi < at {
+        hi
+    } else if hi < del_end {
+        at.checked_sub(1)?
+    } else {
+        hi - n
+    };
+    (a <= b).then_some((a, b))
+}
+
+fn shift_band_rule_ranges(
+    ranges: &mut Vec<(u32, u32, u32, u32)>,
+    rect: (u32, u32, u32, u32),
+    shift: Shift,
+    n: u32,
+    delete: bool,
+) -> bool {
+    let (sr1, sc1, sr2, sc2) = rect;
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut changed = false;
+    for &(raw_r1, raw_c1, raw_r2, raw_c2) in ranges.iter() {
+        let (r1, c1, r2, c2) = (
+            raw_r1.min(raw_r2),
+            raw_c1.min(raw_c2),
+            raw_r1.max(raw_r2),
+            raw_c1.max(raw_c2),
+        );
+        match shift {
+            Shift::Vertical => {
+                let limit = crate::sync::MAX_ROWS - 1;
+                if c2 < sc1 || c1 > sc2 || (r1 == 0 && r2 == limit) {
+                    push_unique_rect(&mut out, (r1, c1, r2, c2));
+                    continue;
+                }
+                let mapped = map_band_span(r1, r2, sr1, n, delete, limit);
+                if mapped == Some((r1, r2)) {
+                    push_unique_rect(&mut out, (r1, c1, r2, c2));
+                    continue;
+                }
+                changed = true;
+                if c1 < sc1 {
+                    push_unique_rect(&mut out, (r1, c1, r2, sc1 - 1));
+                }
+                if let Some((nr1, nr2)) = mapped {
+                    push_unique_rect(&mut out, (nr1, c1.max(sc1), nr2, c2.min(sc2)));
+                }
+                if c2 > sc2 {
+                    push_unique_rect(&mut out, (r1, sc2 + 1, r2, c2));
                 }
             }
-            if merges_changed {
-                sheet.merges_dirty = true;
-            }
-            let _ = r2;
-        }
-        Shift::Horizontal => {
-            if r1 > used_r2 {
-                return true;
-            }
-            let r2_eff = r2.min(used_r2);
-            if used_c2 >= c1 {
-                shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| {
-                    c.checked_add(n)
-                        .filter(|&nc| nc < crate::sync::MAX_COLS)
-                        .map(|nc| (r, nc))
-                });
-            }
-            let mut merges_changed = false;
-            for m in sheet.merges.iter_mut() {
-                if m.0 >= r1 && m.2 <= r2 && m.1 >= c1 {
-                    m.1 += n;
-                    m.3 += n;
-                    merges_changed = true;
+            Shift::Horizontal => {
+                let limit = crate::sync::MAX_COLS - 1;
+                if r2 < sr1 || r1 > sr2 || (c1 == 0 && c2 == limit) {
+                    push_unique_rect(&mut out, (r1, c1, r2, c2));
+                    continue;
+                }
+                let mapped = map_band_span(c1, c2, sc1, n, delete, limit);
+                if mapped == Some((c1, c2)) {
+                    push_unique_rect(&mut out, (r1, c1, r2, c2));
+                    continue;
+                }
+                changed = true;
+                if r1 < sr1 {
+                    push_unique_rect(&mut out, (r1, c1, sr1 - 1, c2));
+                }
+                if let Some((nc1, nc2)) = mapped {
+                    push_unique_rect(&mut out, (r1.max(sr1), nc1, r2.min(sr2), nc2));
+                }
+                if r2 > sr2 {
+                    push_unique_rect(&mut out, (sr2 + 1, c1, r2, c2));
                 }
             }
-            if merges_changed {
-                sheet.merges_dirty = true;
-            }
-            let _ = c2;
         }
     }
-    sheet.edited = true;
+    if changed || out != *ranges {
+        *ranges = out;
+        true
+    } else {
+        false
+    }
+}
+
+fn inv_band_shift_cell(
+    rect: (u32, u32, u32, u32),
+    shift: Shift,
+    n: u32,
+    delete: bool,
+    row: u32,
+    col: u32,
+) -> Option<(u32, u32)> {
+    let (sr1, sc1, sr2, sc2) = rect;
+    match shift {
+        Shift::Vertical => {
+            if col < sc1 || col > sc2 {
+                return Some((row, col));
+            }
+            let nr = if delete {
+                if row < sr1 {
+                    row
+                } else {
+                    row.checked_add(n).filter(|&v| v < crate::sync::MAX_ROWS)?
+                }
+            } else if row < sr1 {
+                row
+            } else if row < sr1.saturating_add(n) {
+                return None;
+            } else {
+                row - n
+            };
+            Some((nr, col))
+        }
+        Shift::Horizontal => {
+            if row < sr1 || row > sr2 {
+                return Some((row, col));
+            }
+            let nc = if delete {
+                if col < sc1 {
+                    col
+                } else {
+                    col.checked_add(n).filter(|&v| v < crate::sync::MAX_COLS)?
+                }
+            } else if col < sc1 {
+                col
+            } else if col < sc1.saturating_add(n) {
+                return None;
+            } else {
+                col - n
+            };
+            Some((row, nc))
+        }
+    }
+}
+
+fn shift_band_cf_dv(
+    sheet: &mut Sheet,
+    rect: (u32, u32, u32, u32),
+    shift: Shift,
+    n: u32,
+    delete: bool,
+    rebase_pre: bool,
+) -> bool {
+    let own_name = sheet.name.clone();
+    let mut any_changed = false;
+    if !sheet.cf.blocks.is_empty() {
+        let mut cf_changed = false;
+        for block in &mut sheet.cf.blocks {
+            let old_anchor = crate::transform::ranges_anchor(&block.ranges);
+            cf_changed |= shift_band_rule_ranges(&mut block.ranges, rect, shift, n, delete);
+            if rebase_pre
+                && let (Some((or, oc)), Some((nr, nc))) =
+                    (old_anchor, crate::transform::ranges_anchor(&block.ranges))
+                && let Some((pr, pc)) = inv_band_shift_cell(rect, shift, n, delete, nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                cf_changed |= crate::transform::translate_cf_block_rules(block, dr, dc, &own_name);
+            }
+        }
+        let before = sheet.cf.blocks.len();
+        sheet.cf.blocks.retain(|b| !b.ranges.is_empty());
+        cf_changed |= sheet.cf.blocks.len() != before;
+        sheet.cf_dirty |= cf_changed;
+        any_changed |= cf_changed;
+    }
+    if !sheet.dv.is_empty() {
+        let mut dv_changed = false;
+        for rule in &mut sheet.dv {
+            let old_anchor = crate::transform::ranges_anchor(&rule.ranges);
+            dv_changed |= shift_band_rule_ranges(&mut rule.ranges, rect, shift, n, delete);
+            if rebase_pre
+                && let (Some((or, oc)), Some((nr, nc))) =
+                    (old_anchor, crate::transform::ranges_anchor(&rule.ranges))
+                && let Some((pr, pc)) = inv_band_shift_cell(rect, shift, n, delete, nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                dv_changed |= crate::transform::translate_dv_formulas(rule, dr, dc, &own_name);
+            }
+        }
+        let before = sheet.dv.len();
+        sheet.dv.retain(|r| !r.ranges.is_empty());
+        dv_changed |= sheet.dv.len() != before;
+        sheet.dv_dirty |= dv_changed;
+        any_changed |= dv_changed;
+    }
+    any_changed
+}
+
+fn shift_band_map_rule_ranges(
+    ranges: &mut Vec<(u32, u32, u32, u32)>,
+    map: &crate::band_delete::BandMap,
+) -> bool {
+    let (bc1, bc2) = map.cols();
+    let limit = crate::sync::MAX_ROWS - 1;
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut changed = false;
+    for &(raw_r1, raw_c1, raw_r2, raw_c2) in ranges.iter() {
+        let (r1, c1, r2, c2) = (
+            raw_r1.min(raw_r2),
+            raw_c1.min(raw_c2),
+            raw_r1.max(raw_r2),
+            raw_c1.max(raw_c2),
+        );
+        if c2 < bc1 || c1 > bc2 || (r1 == 0 && r2 == limit) {
+            push_unique_rect(&mut out, (r1, c1, r2, c2));
+            continue;
+        }
+        let mapped = if map.is_restore() {
+            map.map_row(r1)
+                .map(|a| (a, map.map_row(r2).unwrap_or(limit)))
+        } else {
+            map.map_rows(r1, r2)
+        };
+        if mapped == Some((r1, r2)) {
+            push_unique_rect(&mut out, (r1, c1, r2, c2));
+            continue;
+        }
+        changed = true;
+        if c1 < bc1 {
+            push_unique_rect(&mut out, (r1, c1, r2, bc1 - 1));
+        }
+        if let Some((nr1, nr2)) = mapped {
+            push_unique_rect(&mut out, (nr1, c1.max(bc1), nr2, c2.min(bc2)));
+        }
+        if c2 > bc2 {
+            push_unique_rect(&mut out, (r1, bc2 + 1, r2, c2));
+        }
+    }
+    if changed || out != *ranges {
+        *ranges = out;
+        true
+    } else {
+        false
+    }
+}
+
+fn shift_band_map_cf_dv(sheet: &mut Sheet, map: &crate::band_delete::BandMap) -> bool {
+    let own_name = sheet.name.clone();
+    let mut any_changed = false;
+    if !sheet.cf.blocks.is_empty() {
+        let mut cf_changed = false;
+        for block in &mut sheet.cf.blocks {
+            let old_anchor = crate::transform::ranges_anchor(&block.ranges);
+            cf_changed |= shift_band_map_rule_ranges(&mut block.ranges, map);
+            if let (Some((or, oc)), Some((nr, nc))) =
+                (old_anchor, crate::transform::ranges_anchor(&block.ranges))
+                && let Some((pr, pc)) = map.inv_coord(nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                cf_changed |= crate::transform::translate_cf_block_rules(block, dr, dc, &own_name);
+            }
+        }
+        let before = sheet.cf.blocks.len();
+        sheet.cf.blocks.retain(|b| !b.ranges.is_empty());
+        cf_changed |= sheet.cf.blocks.len() != before;
+        sheet.cf_dirty |= cf_changed;
+        any_changed |= cf_changed;
+    }
+    if !sheet.dv.is_empty() {
+        let mut dv_changed = false;
+        for rule in &mut sheet.dv {
+            let old_anchor = crate::transform::ranges_anchor(&rule.ranges);
+            dv_changed |= shift_band_map_rule_ranges(&mut rule.ranges, map);
+            if let (Some((or, oc)), Some((nr, nc))) =
+                (old_anchor, crate::transform::ranges_anchor(&rule.ranges))
+                && let Some((pr, pc)) = map.inv_coord(nr, nc)
+            {
+                let (dr, dc) = (i64::from(pr) - i64::from(or), i64::from(pc) - i64::from(oc));
+                dv_changed |= crate::transform::translate_dv_formulas(rule, dr, dc, &own_name);
+            }
+        }
+        let before = sheet.dv.len();
+        sheet.dv.retain(|r| !r.ranges.is_empty());
+        dv_changed |= sheet.dv.len() != before;
+        sheet.dv_dirty |= dv_changed;
+        any_changed |= dv_changed;
+    }
+    any_changed
+}
+
+pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32) -> bool {
+    try_insert_with_rebase(sheet, rect, shift, n, false)
+}
+
+pub(crate) fn try_insert_with_rebase(
+    sheet: &mut Sheet,
+    rect: (u32, u32, u32, u32),
+    shift: Shift,
+    n: u32,
+    rebase_pre: bool,
+) -> bool {
+    if insert_would_overflow(sheet, rect, shift, n) { return false; }
+    let (r1, c1, r2, c2) = rect;
+    let mut edited = false;
+    if let Some((used_r2, used_c2)) = used(sheet) {
+        match shift {
+            Shift::Vertical => {
+                if c1 <= used_c2 {
+                    let c2_eff = c2.min(used_c2);
+                    if used_r2 >= r1 {
+                        sheet.shift_col_band_rows(c1, c2_eff, r1, n, false);
+                        shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| {
+                            r.checked_add(n)
+                                .filter(|&nr| nr < crate::sync::MAX_ROWS)
+                                .map(|nr| (nr, c))
+                        });
+                    }
+                    let mut merges_changed = false;
+                    for m in sheet.merges.iter_mut() {
+                        if m.0 >= r1 && m.1 >= c1 && m.3 <= c2 {
+                            m.0 += n;
+                            m.2 += n;
+                            merges_changed = true;
+                        }
+                    }
+                    if merges_changed {
+                        sheet.merges_dirty = true;
+                    }
+                    edited = true;
+                }
+            }
+            Shift::Horizontal => {
+                if r1 <= used_r2 {
+                    let r2_eff = r2.min(used_r2);
+                    if used_c2 >= c1 {
+                        shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| {
+                            c.checked_add(n)
+                                .filter(|&nc| nc < crate::sync::MAX_COLS)
+                                .map(|nc| (r, nc))
+                        });
+                    }
+                    let mut merges_changed = false;
+                    for m in sheet.merges.iter_mut() {
+                        if m.0 >= r1 && m.2 <= r2 && m.1 >= c1 {
+                            m.1 += n;
+                            m.3 += n;
+                            merges_changed = true;
+                        }
+                    }
+                    if merges_changed {
+                        sheet.merges_dirty = true;
+                    }
+                    edited = true;
+                }
+            }
+        }
+    }
+    edited |= shift_band_cf_dv(sheet, rect, shift, n, false, rebase_pre);
+    if edited {
+        sheet.edited = true;
+    }
     true
 }
 
@@ -428,98 +745,113 @@ pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: S
 pub(crate) fn move_band_rows(sheet: &mut Sheet, map: &crate::band_delete::BandMap) {
     let (c1, c2) = map.cols();
     let top = map.min_row();
-    let Some((used_r2, used_c2)) = used(sheet) else {
-        return;
-    };
-    if c1 > used_c2 || top > used_r2 {
-        return;
+    let mut edited = false;
+    if let Some((used_r2, used_c2)) = used(sheet)
+        && c1 <= used_c2
+        && top <= used_r2
+    {
+        let c2_eff = c2.min(used_c2);
+        sheet.remap_col_band_rows(c1, c2_eff, top, |r| map.map_row(r));
+        shift_ray_metadata(sheet, (top, c1, used_r2, c2_eff), |r, c| map.map_coord(r, c));
+        let before_len = sheet.merges.len();
+        let mut merges_changed = false;
+        sheet.merges.retain_mut(|m| {
+            let Some(next) = map.map_merge(*m) else {
+                return false;
+            };
+            merges_changed |= next != *m;
+            *m = next;
+            true
+        });
+        sheet.merges_dirty |= merges_changed || sheet.merges.len() != before_len;
+        edited = true;
     }
-    let c2_eff = c2.min(used_c2);
-    sheet.remap_col_band_rows(c1, c2_eff, top, |r| map.map_row(r));
-    shift_ray_metadata(sheet, (top, c1, used_r2, c2_eff), |r, c| map.map_coord(r, c));
-    let before_len = sheet.merges.len();
-    let mut merges_changed = false;
-    sheet.merges.retain_mut(|m| {
-        let Some(next) = map.map_merge(*m) else {
-            return false;
-        };
-        merges_changed |= next != *m;
-        *m = next;
-        true
-    });
-    sheet.merges_dirty |= merges_changed || sheet.merges.len() != before_len;
-    sheet.edited = true;
+    edited |= shift_band_map_cf_dv(sheet, map);
+    if edited {
+        sheet.edited = true;
+    }
 }
 
 /// 删除 rect 里的 n 格：Vertical=下方上移，Horizontal=右侧左移
 pub fn delete(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32) {
+    delete_with_rebase(sheet, rect, shift, n, false);
+}
+
+pub(crate) fn delete_with_rebase(
+    sheet: &mut Sheet,
+    rect: (u32, u32, u32, u32),
+    shift: Shift,
+    n: u32,
+    rebase_pre: bool,
+) {
     if !in_grid(rect, shift, n) {
         return;
     }
-    let Some((used_r2, used_c2)) = used(sheet) else {
-        return;
-    };
     let (r1, c1, r2, c2) = rect;
-    match shift {
-        Shift::Vertical => {
-            if c1 > used_c2 || r1 > used_r2 {
-                return;
-            }
-            let c2_eff = c2.min(used_c2);
-            sheet.shift_col_band_rows(c1, c2_eff, r1, n, true);
-            shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| {
-                (r >= r1 + n).then(|| (r - n, c))
-            });
-            let before_len = sheet.merges.len();
-            let mut merges_changed = false;
-            sheet.merges.retain_mut(|m| {
-                if m.1 >= c1 && m.3 <= c2 {
-                    if m.0 >= r1 && m.2 < r1 + n {
-                        return false;
+    let mut edited = false;
+    if let Some((used_r2, used_c2)) = used(sheet) {
+        match shift {
+            Shift::Vertical => {
+                if c1 <= used_c2 && r1 <= used_r2 {
+                    let c2_eff = c2.min(used_c2);
+                    sheet.shift_col_band_rows(c1, c2_eff, r1, n, true);
+                    shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| {
+                        (r >= r1 + n).then(|| (r - n, c))
+                    });
+                    let before_len = sheet.merges.len();
+                    let mut merges_changed = false;
+                    sheet.merges.retain_mut(|m| {
+                        if m.1 >= c1 && m.3 <= c2 {
+                            if m.0 >= r1 && m.2 < r1 + n {
+                                return false;
+                            }
+                            if m.0 >= r1 + n {
+                                m.0 -= n;
+                                m.2 -= n;
+                                merges_changed = true;
+                            }
+                        }
+                        true
+                    });
+                    if merges_changed || sheet.merges.len() != before_len {
+                        sheet.merges_dirty = true;
                     }
-                    if m.0 >= r1 + n {
-                        m.0 -= n;
-                        m.2 -= n;
-                        merges_changed = true;
-                    }
+                    edited = true;
                 }
-                true
-            });
-            if merges_changed || sheet.merges.len() != before_len {
-                sheet.merges_dirty = true;
             }
-            let _ = r2;
-        }
-        Shift::Horizontal => {
-            if r1 > used_r2 || c1 > used_c2 {
-                return;
-            }
-            let r2_eff = r2.min(used_r2);
-            shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| {
-                (c >= c1 + n).then(|| (r, c - n))
-            });
-            let before_len = sheet.merges.len();
-            let mut merges_changed = false;
-            sheet.merges.retain_mut(|m| {
-                if m.0 >= r1 && m.2 <= r2 {
-                    if m.1 >= c1 && m.3 < c1 + n {
-                        return false;
+            Shift::Horizontal => {
+                if r1 <= used_r2 && c1 <= used_c2 {
+                    let r2_eff = r2.min(used_r2);
+                    shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| {
+                        (c >= c1 + n).then(|| (r, c - n))
+                    });
+                    let before_len = sheet.merges.len();
+                    let mut merges_changed = false;
+                    sheet.merges.retain_mut(|m| {
+                        if m.0 >= r1 && m.2 <= r2 {
+                            if m.1 >= c1 && m.3 < c1 + n {
+                                return false;
+                            }
+                            if m.1 >= c1 + n {
+                                m.1 -= n;
+                                m.3 -= n;
+                                merges_changed = true;
+                            }
+                        }
+                        true
+                    });
+                    if merges_changed || sheet.merges.len() != before_len {
+                        sheet.merges_dirty = true;
                     }
-                    if m.1 >= c1 + n {
-                        m.1 -= n;
-                        m.3 -= n;
-                        merges_changed = true;
-                    }
+                    edited = true;
                 }
-                true
-            });
-            if merges_changed || sheet.merges.len() != before_len {
-                sheet.merges_dirty = true;
             }
-            let _ = c2;
         }
     }
-    sheet.edited = true;
+    edited |= shift_band_cf_dv(sheet, rect, shift, n, true, rebase_pre);
+    if edited {
+        sheet.edited = true;
+    }
 }
 
 #[cfg(test)]

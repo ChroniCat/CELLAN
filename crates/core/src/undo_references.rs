@@ -15,6 +15,7 @@ enum Location {
     Name(Option<usize>, String),
     Validation(u64, usize, usize),
     Condition(u64, usize, usize, usize),
+    TableCalcCol(u64, usize, String),
     Chart(u64, usize, usize, usize),
     ChartSource(u64, usize),
     Hyperlink(u64, u32, u32),
@@ -88,6 +89,7 @@ impl Uses {
         text.len()
             + match loc {
                 Location::Name(_, name) => name.len(),
+                Location::TableCalcCol(_, _, col) => col.len(),
                 Location::PivotModel { field_cols, .. } => field_cols.len() * size_of::<u32>(),
                 _ => 0,
             }
@@ -625,6 +627,7 @@ fn scan_foreign_sheet_pages<'w>(
 struct ForeignMetaFlags {
     dv: bool,
     cf: bool,
+    tables: bool,
     charts: bool,
     hyperlinks: bool,
     sparklines: bool,
@@ -677,6 +680,17 @@ fn visit_foreign_sheet_metadata(
             });
             if aborted {
                 return None;
+            }
+        }
+    }
+    let mut tables_changed = false;
+    for (ti, table) in sheet.tables.iter().enumerate() {
+        for (col, formula) in &table.calculated_columns {
+            if changes(formula) {
+                if !emit(Location::TableCalcCol(id, ti, col.clone()), RefText::Str(formula)) {
+                    return None;
+                }
+                tables_changed = true;
             }
         }
     }
@@ -743,6 +757,7 @@ fn visit_foreign_sheet_metadata(
     Some(ForeignMetaFlags {
         dv: dv_changed,
         cf: cf_changed,
+        tables: tables_changed,
         charts: charts_changed,
         hyperlinks: hyperlinks_changed,
         sparklines: sparklines_ref_target,
@@ -932,12 +947,14 @@ fn visit<'w>(
         if let Some(out) = foreign_out.as_deref_mut() {
             let cf = meta.cf.then(|| sheet.cf.clone());
             let dv = meta.dv.then(|| sheet.dv.clone());
+            let tables = meta.tables.then(|| sheet.tables.clone());
             let charts = meta.charts.then(|| sheet.charts.clone());
             let sparklines = meta.sparklines.then(|| sheet.sparklines.clone());
             let hyperlinks = meta.hyperlinks.then(|| sheet.hyperlinks.clone());
             if !foreign_cells.is_empty()
                 || cf.is_some()
                 || dv.is_some()
+                || tables.is_some()
                 || charts.is_some()
                 || sparklines.is_some()
                 || hyperlinks.is_some()
@@ -948,6 +965,7 @@ fn visit<'w>(
                     cells: foreign_cells,
                     cf,
                     dv,
+                    tables,
                     charts,
                     sparklines,
                     hyperlinks,

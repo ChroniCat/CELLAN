@@ -302,16 +302,18 @@ pub(crate) fn restore_deleted_sheet(
     // Note: field sheet indices in `references` were recorded AFTER removing `idx`,
     // so any sheet index >= idx in `references` now points to `si + 1` in `wb`.
     let shift_field = |f: &ReferenceField| -> ReferenceField {
-        match *f {
-            ReferenceField::Formula(si, k) => ReferenceField::Formula(if si >= idx { si + 1 } else { si }, k),
-            ReferenceField::Conditional(si, bi, ri, n) => ReferenceField::Conditional(if si >= idx { si + 1 } else { si }, bi, ri, n),
-            ReferenceField::Validation(si, vi, fi) => ReferenceField::Validation(if si >= idx { si + 1 } else { si }, vi, fi),
-            ReferenceField::Chart(si, ci, s, fi) => ReferenceField::Chart(if si >= idx { si + 1 } else { si }, ci, s, fi),
-            ReferenceField::Name(i) => ReferenceField::Name(i),
-            ReferenceField::SourceInput(i) => ReferenceField::SourceInput(i),
-            ReferenceField::SourceTarget(i) => ReferenceField::SourceTarget(i),
-            ReferenceField::SparkSource(si, i) => ReferenceField::SparkSource(if si >= idx { si + 1 } else { si }, i),
-            ReferenceField::Pivot(i) => ReferenceField::Pivot(i),
+        match f {
+            &ReferenceField::Formula(si, k) => ReferenceField::Formula(if si >= idx { si + 1 } else { si }, k),
+            &ReferenceField::Conditional(si, bi, ri, n) => ReferenceField::Conditional(if si >= idx { si + 1 } else { si }, bi, ri, n),
+            &ReferenceField::Validation(si, vi, fi) => ReferenceField::Validation(if si >= idx { si + 1 } else { si }, vi, fi),
+            ReferenceField::TableCalcCol(si, ti, col) => ReferenceField::TableCalcCol(if *si >= idx { *si + 1 } else { *si }, *ti, col.clone()),
+            &ReferenceField::Hyperlink(si, r, c) => ReferenceField::Hyperlink(if si >= idx { si + 1 } else { si }, r, c),
+            &ReferenceField::Chart(si, ci, s, fi) => ReferenceField::Chart(if si >= idx { si + 1 } else { si }, ci, s, fi),
+            &ReferenceField::Name(i) => ReferenceField::Name(i),
+            &ReferenceField::SourceInput(i) => ReferenceField::SourceInput(i),
+            &ReferenceField::SourceTarget(i) => ReferenceField::SourceTarget(i),
+            &ReferenceField::SparkSource(si, i) => ReferenceField::SparkSource(if si >= idx { si + 1 } else { si }, i),
+            &ReferenceField::Pivot(i) => ReferenceField::Pivot(i),
         }
     };
     let remapped: std::collections::HashMap<ReferenceField, (String, String)> = references
@@ -583,6 +585,8 @@ enum ReferenceField {
     Formula(usize, crate::CellRef),
     Conditional(usize, usize, usize, usize),
     Validation(usize, usize, usize),
+    TableCalcCol(usize, usize, String),
+    Hyperlink(usize, u32, u32),
     Chart(usize, usize, usize, usize),
     Name(usize),
     SourceInput(usize),
@@ -605,7 +609,17 @@ impl std::fmt::Debug for RenameReferences {
 impl RenameReferences {
     pub(crate) fn payload_bytes(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<(ReferenceField, String, String)>()
-            + self.0.values().map(|(old, new)| old.capacity() + new.capacity()).sum::<usize>()
+            + self
+                .0
+                .iter()
+                .map(|(field, (old, new))| {
+                    let key_extra = match field {
+                        ReferenceField::TableCalcCol(_, _, col) => col.capacity(),
+                        _ => 0,
+                    };
+                    key_extra + old.capacity() + new.capacity()
+                })
+                .sum::<usize>()
     }
 
     pub(crate) fn restore(&self, wb: &mut Workbook, idx: usize, name: &str, redo: bool) -> bool {
@@ -639,9 +653,9 @@ impl RenameReferences {
 }
 
 fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<&'a str> {
-    match *field {
-        ReferenceField::Formula(si, key) => wb.sheets.get(si)?.formula_of(key.row, key.col),
-        ReferenceField::Conditional(si, bi, ri, num) => {
+    match field {
+        &ReferenceField::Formula(si, key) => wb.sheets.get(si)?.formula_of(key.row, key.col),
+        &ReferenceField::Conditional(si, bi, ri, num) => {
             let rule = wb.sheets.get(si)?.cf.blocks.get(bi)?.rules.get(ri)?;
             match &rule.kind {
                 crate::cf::CfKind::Expr { formula, .. } if num == 0 => Some(formula.as_str()),
@@ -668,7 +682,7 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
                 _ => None,
             }
         }
-        ReferenceField::Validation(si, vi, fi) => {
+        &ReferenceField::Validation(si, vi, fi) => {
             let dv = wb.sheets.get(si)?.dv.get(vi)?;
             match fi {
                 0 => Some(dv.f1.as_str()),
@@ -676,10 +690,24 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
                 _ => None,
             }
         }
-        ReferenceField::SparkSource(si, i) => {
+        ReferenceField::TableCalcCol(si, ti, col) => wb
+            .sheets
+            .get(*si)?
+            .tables
+            .get(*ti)?
+            .calculated_columns
+            .get(col)
+            .map(String::as_str),
+        &ReferenceField::Hyperlink(si, r, c) => wb
+            .sheets
+            .get(si)?
+            .hyperlinks
+            .get(&(r, c))
+            .map(|l| l.location.as_str()),
+        &ReferenceField::SparkSource(si, i) => {
             wb.sheets.get(si)?.sparklines.get(i)?.source_sheet.as_deref()
         }
-        ReferenceField::Chart(si, ci, series_idx, fi) => {
+        &ReferenceField::Chart(si, ci, series_idx, fi) => {
             let chart = wb.sheets.get(si)?.charts.get(ci)?;
             if series_idx == usize::MAX && fi == 0 {
                 return (!chart.source_range.is_empty()).then_some(chart.source_range.as_str());
@@ -696,24 +724,24 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
                 _ => None,
             }
         }
-        ReferenceField::Name(i) => wb.names.get(i).map(|(_, _, t)| t.as_str()),
-        ReferenceField::SourceInput(i) => match &wb.sources.get(i)?.kind {
+        &ReferenceField::Name(i) => wb.names.get(i).map(|(_, _, t)| t.as_str()),
+        &ReferenceField::SourceInput(i) => match &wb.sources.get(i)?.kind {
             crate::external::Kind::Internal { sheet, .. } => Some(sheet.as_str()),
             _ => None,
         },
-        ReferenceField::SourceTarget(i) => wb.sources.get(i)?.target_sheet.as_deref(),
-        ReferenceField::Pivot(i) => wb.pivot_shifts.get(i).map(|(s, ..)| s.as_str()),
+        &ReferenceField::SourceTarget(i) => wb.sources.get(i)?.target_sheet.as_deref(),
+        &ReferenceField::Pivot(i) => wb.pivot_shifts.get(i).map(|(s, ..)| s.as_str()),
     }
 }
 
 fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) {
-    match *field {
-        ReferenceField::Formula(si, key) => {
+    match field {
+        &ReferenceField::Formula(si, key) => {
             if let Some(sheet) = wb.sheets.get_mut(si) {
                 sheet.set_formula_in_place(key.row, key.col, next.into());
             }
         }
-        ReferenceField::Conditional(si, bi, ri, num) => {
+        &ReferenceField::Conditional(si, bi, ri, num) => {
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(block) = sheet.cf.blocks.get_mut(bi)
                 && let Some(rule) = block.rules.get_mut(ri)
@@ -748,7 +776,7 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 }
             }
         }
-        ReferenceField::Validation(si, vi, fi) => {
+        &ReferenceField::Validation(si, vi, fi) => {
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(dv) = sheet.dv.get_mut(vi)
             {
@@ -765,7 +793,24 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 }
             }
         }
-        ReferenceField::SparkSource(si, i) => {
+        ReferenceField::TableCalcCol(si, ti, col) => {
+            if let Some(sheet) = wb.sheets.get_mut(*si)
+                && let Some(table) = sheet.tables.get_mut(*ti)
+                && let Some(slot) = table.calculated_columns.get_mut(col)
+            {
+                *slot = next.to_owned();
+                sheet.tables_dirty = true;
+            }
+        }
+        &ReferenceField::Hyperlink(si, r, c) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(link) = sheet.hyperlinks.get_mut(&(r, c))
+            {
+                link.location = next.to_owned();
+                sheet.hyperlinks_dirty = true;
+            }
+        }
+        &ReferenceField::SparkSource(si, i) => {
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(spark) = sheet.sparklines.get_mut(i)
                 && let Some(source) = spark.source_sheet.as_mut()
@@ -774,7 +819,7 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 sheet.sparklines_dirty = true;
             }
         }
-        ReferenceField::Chart(si, ci, series_idx, fi) => {
+        &ReferenceField::Chart(si, ci, series_idx, fi) => {
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(chart) = sheet.charts.get_mut(ci)
             {
@@ -800,27 +845,27 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 }
             }
         }
-        ReferenceField::Name(i) => {
+        &ReferenceField::Name(i) => {
             if let Some((_, _, text)) = wb.names.get_mut(i) {
                 *text = next.to_owned();
                 wb.names_dirty = true;
             }
         }
-        ReferenceField::SourceInput(i) => {
+        &ReferenceField::SourceInput(i) => {
             if let Some(src) = wb.sources.get_mut(i)
                 && let crate::external::Kind::Internal { sheet, .. } = &mut src.kind
             {
                 *sheet = next.to_owned();
             }
         }
-        ReferenceField::SourceTarget(i) => {
+        &ReferenceField::SourceTarget(i) => {
             if let Some(src) = wb.sources.get_mut(i)
                 && let Some(target) = src.target_sheet.as_mut()
             {
                 *target = next.to_owned();
             }
         }
-        ReferenceField::Pivot(i) => {
+        &ReferenceField::Pivot(i) => {
             if let Some((sheet, ..)) = wb.pivot_shifts.get_mut(i) {
                 *sheet = next.to_owned();
             }
@@ -888,6 +933,24 @@ fn rewrite_qualifiers(
                     format!("{book}{new_name}!{pivot_name}")
                 }
             }
+            ReferenceField::Hyperlink(..) => {
+                if !text.contains('!') {
+                    return None;
+                }
+                let (hash_prefix, rest) = match text.strip_prefix('#') {
+                    Some(r) => ("#", r),
+                    None => ("", text),
+                };
+                let next = rewrite_sheet(rest, old, new);
+                if next == rest {
+                    return None;
+                }
+                if next.starts_with('#') {
+                    next
+                } else {
+                    format!("{hash_prefix}{next}")
+                }
+            }
             _ => {
                 if !text.contains('!') {
                     return None;
@@ -948,10 +1011,41 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
             }
         }
         for (vi, dv) in sheet.dv.iter_mut().enumerate() {
+            let inline_list = dv.kind == crate::dv::DvKind::List
+                && crate::dv::inline_list_literal(&dv.f1).is_some();
             for (fi, text) in [&mut dv.f1, &mut dv.f2].into_iter().enumerate() {
+                if fi == 0 && inline_list {
+                    continue;
+                }
                 if let Some(new) = update(ReferenceField::Validation(si, vi, fi), text) {
                     *text = new;
                     sheet.dv_dirty = true;
+                }
+            }
+        }
+        for (ti, table) in sheet.tables.iter_mut().enumerate() {
+            for (col, formula) in table.calculated_columns.iter_mut() {
+                if let Some(new) = update(ReferenceField::TableCalcCol(si, ti, col.clone()), formula)
+                {
+                    *formula = new;
+                    sheet.tables_dirty = true;
+                }
+            }
+        }
+        if !sheet.hyperlinks.is_empty() {
+            let mut updates: Vec<((u32, u32), String)> = Vec::new();
+            for (&(r, c), link) in sheet.hyperlinks.iter() {
+                if link.external || !link.target.is_empty() || link.location.is_empty() {
+                    continue;
+                }
+                if let Some(new) = update(ReferenceField::Hyperlink(si, r, c), &link.location) {
+                    updates.push(((r, c), new));
+                }
+            }
+            for (pos, new) in updates {
+                if let Some(link) = sheet.hyperlinks.get_mut(&pos) {
+                    link.location = new;
+                    sheet.hyperlinks_dirty = true;
                 }
             }
         }
@@ -1214,5 +1308,78 @@ mod tests {
         assert_eq!(quoted_ch.source_range, "'Q1''26 Copy'!$A$1:$C$5");
         assert_eq!(quoted_ch.series[0].size_ref, "'Q1''26 Copy'!$C$2:$C$5");
         assert_eq!(quoted_ch.series[0].val_ref, "'Q1''26 Copy'!$B$2:$B$5");
+    }
+
+    #[test]
+    fn ocr_h11_sheet_rename_and_delete_update_table_calc_cols_and_internal_hyperlinks() {
+        use crate::hyperlinks::Hyperlink;
+        use crate::table::Table;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        let mut s2 = Sheet::new("Report");
+        let mut calc = std::collections::BTreeMap::new();
+        calc.insert("Ref".into(), "Data!A1*2".into());
+        s2.tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 2, 0),
+            columns: vec!["Ref".into()],
+            column_ids: vec![1],
+            header_row: true,
+            calculated_columns: calc,
+            ..Default::default()
+        });
+        s2.hyperlinks.insert(
+            (5, 0),
+            Hyperlink {
+                target: String::new(),
+                location: "#Data!B2:C3".into(),
+                tooltip: String::new(),
+                external: false,
+                span: (0, 0),
+                ..Default::default()
+            },
+        );
+        s2.hyperlinks.insert(
+            (6, 0),
+            Hyperlink {
+                target: "https://example.com/Data!B2".into(),
+                location: String::new(),
+                tooltip: String::new(),
+                external: true,
+                span: (0, 0),
+                ..Default::default()
+            },
+        );
+        wb.sheets.push(s2);
+
+        let refs = rename_with_history(&mut wb, 0, "Raw Data").unwrap();
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Ref"], "'Raw Data'!A1*2");
+        assert_eq!(wb.sheets[1].hyperlinks[&(5, 0)].location, "#'Raw Data'!B2:C3");
+        assert_eq!(wb.sheets[1].hyperlinks[&(6, 0)].target, "https://example.com/Data!B2");
+
+        // Undo & redo sheet rename restore both calculated_columns and internal hyperlink.
+        assert!(refs.restore(&mut wb, 0, "Data", false));
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Ref"], "Data!A1*2");
+        assert_eq!(wb.sheets[1].hyperlinks[&(5, 0)].location, "#Data!B2:C3");
+        assert!(refs.restore(&mut wb, 0, "Raw Data", true));
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Ref"], "'Raw Data'!A1*2");
+        assert_eq!(wb.sheets[1].hyperlinks[&(5, 0)].location, "#'Raw Data'!B2:C3");
+
+        // Delete sheet rewrites both to #REF! and restore_deleted_sheet brings both back.
+        let rec = delete_with_history(&mut wb, 0).unwrap();
+        assert_eq!(wb.sheets[0].tables[0].calculated_columns["Ref"], "#REF!*2");
+        assert_eq!(wb.sheets[0].hyperlinks[&(5, 0)].location, "#REF!");
+        assert!(restore_deleted_sheet(
+            &mut wb,
+            0,
+            rec.sheet,
+            &rec.local_names,
+            &rec.references,
+            &rec.pivots,
+        ));
+        assert_eq!(wb.sheets[1].tables[0].calculated_columns["Ref"], "'Raw Data'!A1*2");
+        assert_eq!(wb.sheets[1].hyperlinks[&(5, 0)].location, "#'Raw Data'!B2:C3");
     }
 }

@@ -1,5 +1,7 @@
 //! Defined names and individual chart formulas touched by a cut.
-use super::super::{MAX_ENTRIES, valid_defined_name, valid_name_formula};
+use super::super::{
+    MAX_ENTRIES, TableCalcColChange, valid_defined_name, valid_excel_label, valid_name_formula,
+};
 use crate::{
     charts::{Chart, ChartFormula},
     model::Workbook,
@@ -48,6 +50,8 @@ impl ChartChange {
 pub(super) struct PasteReferences {
     names: Vec<NameChange>,
     charts: Vec<ChartChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    table_calc_cols: Vec<TableCalcColChange>,
 }
 
 impl PasteReferences {
@@ -88,6 +92,26 @@ impl PasteReferences {
                     }
                 }
             }
+            for (ta, tb) in a.tables.iter().zip(&b.tables) {
+                if ta.calculated_columns == tb.calculated_columns {
+                    continue;
+                }
+                for col in &ta.columns {
+                    if let (Some(x), Some(y)) = (
+                        ta.calculated_columns.get(col),
+                        tb.calculated_columns.get(col),
+                    ) && x != y
+                    {
+                        out.table_calc_cols.push(TableCalcColChange {
+                            sheet,
+                            table: ta.name.clone(),
+                            column: col.clone(),
+                            before: x.clone(),
+                            after: y.clone(),
+                        });
+                    }
+                }
+            }
         }
         out
     }
@@ -97,9 +121,10 @@ impl PasteReferences {
             .iter()
             .filter_map(|n| n.scope)
             .chain(self.charts.iter().map(|c| c.sheet))
+            .chain(self.table_calc_cols.iter().map(|t| t.sheet))
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.charts.is_empty()
+        self.names.is_empty() && self.charts.is_empty() && self.table_calc_cols.is_empty()
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -116,13 +141,22 @@ impl PasteReferences {
                 .iter()
                 .map(|c| c.part.len() + c.before.len() + c.after.len())
                 .sum::<usize>();
-        names_bytes.saturating_add(charts_bytes)
+        let table_bytes = self.table_calc_cols.capacity() * size_of::<TableCalcColChange>()
+            + self
+                .table_calc_cols
+                .iter()
+                .map(|t| t.table.len() + t.column.len() + t.before.len() + t.after.len())
+                .sum::<usize>();
+        names_bytes
+            .saturating_add(charts_bytes)
+            .saturating_add(table_bytes)
     }
 
     pub(super) fn valid(&self) -> bool {
         let mut names = HashSet::new();
         let mut charts = HashSet::new();
-        self.names.len() + self.charts.len() <= MAX_ENTRIES
+        let mut table_cols = HashSet::new();
+        self.names.len() + self.charts.len() + self.table_calc_cols.len() <= MAX_ENTRIES
             && self.names.iter().all(|n| {
                 valid_defined_name(&n.name, n.scope)
                     && n.before != n.after
@@ -140,12 +174,26 @@ impl PasteReferences {
                     && valid_name_formula(&c.after)
                     && charts.insert((c.sheet, c.index, c.field))
             })
+            && self.table_calc_cols.iter().all(|t| {
+                t.sheet < crate::sync::MAX_SHEET_INDEX
+                    && valid_excel_label(&t.table)
+                    && valid_excel_label(&t.column)
+                    && t.before != t.after
+                    && valid_name_formula(&t.before)
+                    && valid_name_formula(&t.after)
+                    && table_cols.insert((t.sheet, t.table.to_lowercase(), t.column.to_lowercase()))
+            })
     }
 
     pub(super) fn allowed(&self, wb: &Workbook) -> bool {
         (self.names.is_empty() || !wb.protection.as_ref().is_some_and(|p| p.lock_structure))
             && self.charts.iter().all(|c| wb.sheets.get(c.sheet).is_some_and(|sh|
                 sh.protection.as_ref().is_none_or(|p| p.can(crate::protection::ProtOp::EditObjects))))
+            && self.table_calc_cols.iter().all(|t| {
+                wb.sheets
+                    .get(t.sheet)
+                    .is_some_and(|sh| sh.protection.as_ref().is_none_or(|p| !p.sheet))
+            })
     }
 
     pub(super) fn can_install(&self, wb: &Workbook) -> bool {
@@ -157,6 +205,11 @@ impl PasteReferences {
                         .and_then(|i| c.field.get(&sh.charts[i]))
                 })
                 .is_some()
+        }) && self.table_calc_cols.iter().all(|t| {
+            wb.sheets
+                .get(t.sheet)
+                .and_then(|sh| sh.tables.iter().find(|tb| tb.name == t.table))
+                .is_some_and(|tb| tb.calculated_columns.contains_key(&t.column))
         })
     }
 
@@ -174,6 +227,12 @@ impl PasteReferences {
                 c.index_in(&sh.charts)
                     .and_then(|i| c.field.get(&sh.charts[i]))
             }) == Some(if forward { &c.before } else { &c.after })
+        }) && self.table_calc_cols.iter().all(|t| {
+            wb.sheets
+                .get(t.sheet)
+                .and_then(|sh| sh.tables.iter().find(|tb| tb.name == t.table))
+                .and_then(|tb| tb.calculated_columns.get(&t.column))
+                == Some(if forward { &t.before } else { &t.after })
         })
     }
 
@@ -203,6 +262,16 @@ impl PasteReferences {
                 if c.field.set(&mut sh.charts[i], value).is_some() {
                     sh.charts_dirty = true;
                 }
+            }
+        }
+        for t in &self.table_calc_cols {
+            if let Some(sh) = wb.sheets.get_mut(t.sheet)
+                && let Some(tb) = sh.tables.iter_mut().find(|tb| tb.name == t.table)
+                && let Some(slot) = tb.calculated_columns.get_mut(&t.column)
+            {
+                let value = if forward { &t.after } else { &t.before };
+                slot.clone_from(value);
+                sh.tables_dirty = true;
             }
         }
     }
@@ -242,4 +311,46 @@ fn reference_cas_checks_changed_fields_and_preserves_independent_edits() {
     peer.names[0].2 = after.names[0].2.clone();
     peer.sheet_mut(0).charts[1].series[0].val_ref = "other".into();
     assert!(!patch.matches(&peer, false));
+}
+
+#[test]
+fn ocr_m4_paste_references_tracks_table_calc_cols_with_legacy_serde_compat() {
+    use crate::table::Table;
+
+    let mut before = Workbook::new_blank();
+    let mut calc = std::collections::BTreeMap::new();
+    calc.insert("Sum".into(), "Sheet1!$A$1*2".into());
+    before.sheet_mut(0).tables.push(Table {
+        name: "T1".into(),
+        display: "T1".into(),
+        range: (5, 0, 7, 0),
+        columns: vec!["Sum".into()],
+        column_ids: vec![1],
+        header_row: true,
+        calculated_columns: calc,
+        ..Default::default()
+    });
+    let mut after = before.clone();
+    after.sheet_mut(0).tables[0]
+        .calculated_columns
+        .insert("Sum".into(), "Sheet1!$D$1*2".into());
+
+    let refs = PasteReferences::between(&before, &after);
+    assert!(!refs.is_empty());
+    assert!(refs.valid());
+    let json = serde_json::to_string(&refs).unwrap();
+    let decoded: PasteReferences = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, refs);
+
+    let mut live = before.clone();
+    assert!(decoded.matches(&live, true));
+    decoded.apply(&mut live, true);
+    assert_eq!(live.sheet(0).tables[0].calculated_columns["Sum"], "Sheet1!$D$1*2");
+    assert!(decoded.matches(&live, false));
+    decoded.apply(&mut live, false);
+    assert_eq!(live.sheet(0).tables[0].calculated_columns["Sum"], "Sheet1!$A$1*2");
+
+    // Legacy JSON without `table_calc_cols` deserializes cleanly.
+    let legacy: PasteReferences = serde_json::from_str(r#"{"names":[],"charts":[]}"#).unwrap();
+    assert!(legacy.is_empty());
 }
