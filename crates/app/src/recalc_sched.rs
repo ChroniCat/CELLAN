@@ -515,6 +515,7 @@ pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Wor
             std::mem::swap(live, result);
         }
     }
+    wb.adopt_runtime_cycles(&calculated);
     let old_sheets: Vec<_> = wb.sheets.drain(..).collect();
     wb.sheets = calculated.sheets;
     // The open worker also refreshes external link caches before evaluation.
@@ -5018,5 +5019,96 @@ mod tests {
             host.calc.deps.edit_closure(&[(0, 3, 4)]).contains(&(0, 0, 4)),
             "refreshed spill watch for E1 must watch E4=(0,3,4)"
         );
+    }
+
+    #[test]
+    fn ocr_e2e_h2_core_and_app_spill_unblock_small_and_large_workbooks() {
+        let _env = crate::test_env::TestEnv::new("ocr-e2e-h2-spill-unblock");
+
+        // 1. Small workbook: author blocked B3 via fast_recalc_cells, then shrink C1 via A1=2 ->
+        //    H2-core Guard 2 unblocks B3:D3=[1,2,3] and H2-app refreshes B3's spill watch.
+        let mut small = MockRecalcHost::new();
+        small.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        small.wb.sheet_mut(0).set(
+            0,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(A1)".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut small);
+        small.wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(1,3)".into()),
+            },
+        );
+        fast_recalc_cells(&mut small, &[(0, 2, 1)]);
+        assert_eq!(small.wb.sheet(0).value(2, 1), Value::Error(sheetcore::formula::ErrKind::Spill));
+        assert!(small.calc.deps.tracks_spill((0, 2, 1)));
+
+        small.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        fast_recalc_cells(&mut small, &[(0, 0, 0)]);
+        assert_eq!(small.wb.sheet(0).value(0, 2), Value::Number(1.0));
+        assert_eq!(small.wb.sheet(0).value(1, 2), Value::Number(2.0));
+        assert_eq!(small.wb.sheet(0).value(2, 1), Value::Number(1.0));
+        assert_eq!(small.wb.sheet(0).value(2, 2), Value::Number(2.0));
+        assert_eq!(small.wb.sheet(0).value(2, 3), Value::Number(3.0));
+        assert!(
+            small.calc.deps.edit_closure(&[(0, 2, 3)]).contains(&(0, 2, 1)),
+            "unblocked B3 watch must cover full materialized D3=(0,2,3)"
+        );
+
+        // 2. Large (>1,200 cells) workbook: shrinking C1 escalates interactive plan to BackgroundFull;
+        //    spawning and polling the full worker unblocks B3:D3=[1,2,3] cleanly.
+        let mut large = MockRecalcHost::new();
+        for r in 50..1350u32 {
+            large.wb.sheet_mut(0).set(r, 10, Cell { value: Value::Number(1.0), formula: None });
+        }
+        large.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        large.wb.sheet_mut(0).set(
+            0,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(A1)".into()),
+            },
+        );
+        sheetcore::formula::recalc_all_force(&mut large.wb);
+        large.calc.deps = Arc::new(Deps::build_after_recalc(&large.wb));
+        large.calc.deps_built = true;
+
+        large.wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(1,3)".into()),
+            },
+        );
+        fast_recalc_cells(&mut large, &[(0, 2, 1)]);
+        assert_eq!(large.wb.sheet(0).value(2, 1), Value::Error(sheetcore::formula::ErrKind::Spill));
+        assert!(large.calc.deps.tracks_spill((0, 2, 1)));
+
+        large.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        fast_recalc_cells(&mut large, &[(0, 0, 0)]);
+        assert!(
+            large.tasks.needs_full,
+            "shrinking spill on large sheet with (0,0) blocked anchor must escalate to BackgroundFull"
+        );
+        spawn_silent_recalc_worker(&mut large, None);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while large.calc.bg_recalc_rx.is_some() {
+            assert!(Instant::now() < deadline, "full bg recalc timed out");
+            poll_silent_recalc(&mut large);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!large.tasks.needs_full);
+        assert_eq!(large.wb.sheet(0).value(2, 1), Value::Number(1.0));
+        assert_eq!(large.wb.sheet(0).value(2, 2), Value::Number(2.0));
+        assert_eq!(large.wb.sheet(0).value(2, 3), Value::Number(3.0));
     }
 }

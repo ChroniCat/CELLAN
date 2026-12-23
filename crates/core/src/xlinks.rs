@@ -8404,4 +8404,83 @@ mod tests {
         assert_eq!(wb.sheet(0).value(2, 2), Value::Number(102.0));
         assert_eq!(wb.sheet(0).value(0, 3), Value::Number(100.0));
     }
+
+    #[test]
+    fn ocr_e2e_h14_external_defined_name_union_intersect_dynrange_filter_save_and_eval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h14_e2e_ext_names.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        // Local Sheet1 decoy values: reading local sheet would produce wrong totals!
+        for r in 0..3u32 {
+            for c in 0..4u32 {
+                wb.sheet_mut(0).set(r, c, crate::Cell { value: Value::Number(1.0), formula: None });
+            }
+        }
+        let mut ext_cache = ExternalCache::default();
+        // A1:A3 = 10,20,30; C1:C3 = 40,50,60; B1:B3 = 100,777,200; D1:D3 = 1,2,3; Z100 unreferenced
+        ext_cache.insert((0, 0, 0), Value::Number(10.0));
+        ext_cache.insert((0, 1, 0), Value::Number(20.0));
+        ext_cache.insert((0, 2, 0), Value::Number(30.0));
+        ext_cache.insert((0, 0, 1), Value::Number(100.0));
+        ext_cache.insert((0, 1, 1), Value::Number(777.0));
+        ext_cache.insert((0, 2, 1), Value::Number(200.0));
+        ext_cache.insert((0, 0, 2), Value::Number(40.0));
+        ext_cache.insert((0, 1, 2), Value::Number(50.0));
+        ext_cache.insert((0, 2, 2), Value::Number(60.0));
+        ext_cache.insert((0, 0, 3), Value::Number(1.0));
+        ext_cache.insert((0, 1, 3), Value::Number(2.0));
+        ext_cache.insert((0, 2, 3), Value::Number(3.0));
+        ext_cache.insert((0, 99, 25), Value::Number(9999.0));
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "ext_h14_e2e.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            defined_names: vec![
+                ("Multi".into(), None, "(Sheet1!$A$1:$A$3, Sheet1!$C$1:$C$3)".into()),
+                ("Cross".into(), None, "Sheet1!$A$2:$C$2 Sheet1!$B$1:$B$3".into()),
+                ("Dyn".into(), None, "Sheet1!$A$1:INDEX(Sheet1!$A$1:$A$3,3)".into()),
+            ],
+            cache: ext_cache,
+            refreshed: true,
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(5, 0, crate::Cell { value: Value::Empty, formula: Some("=SUM([1]!Multi)".into()) });
+            sh.set(5, 1, crate::Cell { value: Value::Empty, formula: Some("=SUM([1]!Cross)".into()) });
+            sh.set(5, 2, crate::Cell { value: Value::Empty, formula: Some("=SUM([1]!Dyn)".into()) });
+            sh.set(
+                5,
+                3,
+                crate::Cell {
+                    value: Value::Empty,
+                    formula: Some("=SUM([1]Sheet1!A1:C3 [1]Sheet1!B1:D3)".into()),
+                },
+            );
+        }
+
+        // Verify filter preserves all referenced external cells across defined-name Union/Intersect/DynRange.
+        let filters = build_book_filters(&wb);
+        let res = filters[0].resolve(&wb.links[0].sheets, &wb.links[0].defined_names);
+        assert!(res.includes_cell(0, 0, 0));
+        assert!(res.includes_cell(0, 2, 2));
+        assert!(res.includes_cell(0, 1, 1));
+
+        // Save -> reload -> offline recalc_all_force: proves H14-xlinks + H14-formula work end-to-end!
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(5, 0), Value::Number(210.0));
+        assert_eq!(wb.sheet(0).value(5, 1), Value::Number(777.0));
+        assert_eq!(wb.sheet(0).value(5, 2), Value::Number(60.0));
+        // B1:C3 = 100+777+200 + 40+50+60 = 1227
+        assert_eq!(wb.sheet(0).value(5, 3), Value::Number(1227.0));
+
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        crate::formula::recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheet(0).value(5, 0), Value::Number(210.0));
+        assert_eq!(loaded.sheet(0).value(5, 1), Value::Number(777.0));
+        assert_eq!(loaded.sheet(0).value(5, 2), Value::Number(60.0));
+        assert_eq!(loaded.sheet(0).value(5, 3), Value::Number(1227.0));
+    }
 }

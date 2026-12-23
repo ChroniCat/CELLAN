@@ -2677,13 +2677,13 @@ mod tests {
         let decoded: TablePatch = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, rename);
         assert!(decoded.apply(&mut wb, true));
-        assert_eq!(wb.names[0].2, "=SUM(Table1[[Unit Price]])");
+        assert_eq!(wb.names[0].2, "=SUM(Table1[Unit Price])");
         assert_eq!(
             wb.sheets[0].cf.blocks[0].rules[0].kind,
             CfKind::Expr { formula: "=[@[Unit Price]]>15".into(), dxf: 0 }
         );
-        assert_eq!(wb.sheets[1].dv[0].f1, "=SUM(Table1[[Unit Price]])>0");
-        assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[[Unit Price]]");
+        assert_eq!(wb.sheets[1].dv[0].f1, "=SUM(Table1[Unit Price])>0");
+        assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[Unit Price]");
 
         // ConvertToRange also captures & roundtrips names, CF, DV, and charts!
         let conv = TablePatch::prepare(
@@ -2700,7 +2700,7 @@ mod tests {
         assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "'Sales'!B2:B3");
         // Undo ConvertToRange then undo RenameColumn restores original state.
         assert!(conv.apply(&mut wb, false));
-        assert_eq!(wb.names[0].2, "=SUM(Table1[[Unit Price]])");
+        assert_eq!(wb.names[0].2, "=SUM(Table1[Unit Price])");
         assert!(decoded.apply(&mut wb, false));
         assert_eq!(wb.names[0].2, "=SUM(Table1[Price])");
         assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[Price]");

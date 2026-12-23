@@ -858,11 +858,16 @@ fn needs_structured_brackets(col: &str) -> bool {
         })
 }
 
+fn needs_outer_column_brackets(col: &str) -> bool {
+    col.contains(',') || col.contains(':')
+}
+
 fn replace_col_token(
     text: &str,
     old: &str,
     new: &str,
     bracket_if_needed: bool,
+    outer_single: bool,
 ) -> Option<String> {
     if text.trim().is_empty() {
         return None;
@@ -875,7 +880,13 @@ fn replace_col_token(
         return None;
     }
     let escaped = escape_ident(new);
-    let formatted = if bracket_if_needed && needs_structured_brackets(new) {
+    let wrap = bracket_if_needed
+        && if outer_single {
+            needs_outer_column_brackets(new)
+        } else {
+            needs_structured_brackets(new)
+        };
+    let formatted = if wrap {
         format!("[{escaped}]")
     } else {
         escaped
@@ -891,7 +902,7 @@ fn replace_col_token(
 /// 改写一个方括号组内部的列名；只替换完整列名，不碰 #Data/#This Row。
 /// `already_bracketed` 为真时说明当前切片本身已被一层 `[...]` 包裹，无需再补外层方括号。
 fn rename_specs(inner: &str, old: &str, new: &str, already_bracketed: bool) -> String {
-    if let Some(v) = replace_col_token(inner, old, new, !already_bracketed) {
+    if let Some(v) = replace_col_token(inner, old, new, !already_bracketed, true) {
         return v;
     }
     let bytes = inner.as_bytes();
@@ -928,7 +939,7 @@ fn rename_specs(inner: &str, old: &str, new: &str, already_bracketed: bool) -> S
                 .unwrap_or(rest.len());
             let token = &rest[..end];
             out.push('@');
-            match replace_col_token(token, old, new, true) {
+            match replace_col_token(token, old, new, true, false) {
                 Some(v) => out.push_str(&v),
                 None => out.push_str(token),
             }
@@ -3145,7 +3156,7 @@ fn ocr_h10_rename_and_convert_bare_refs_special_chars_and_all_metadata() {
 
     // Rename "Amount" -> "Unit Price" (whitespace) -> then "A,B" (comma) -> then "Price [USD]" (brackets).
     for (old, new, expected_row, expected_sub, expected_named) in [
-        ("Amount", "Unit Price", "=[@[Unit Price]]*2", "=SUBTOTAL(109,[[Unit Price]])", "=SUM(Table1[[Unit Price]])"),
+        ("Amount", "Unit Price", "=[@[Unit Price]]*2", "=SUBTOTAL(109,[Unit Price])", "=SUM(Table1[Unit Price])"),
         ("Unit Price", "A,B", "=[@[A,B]]*2", "=SUBTOTAL(109,[[A,B]])", "=SUM(Table1[[A,B]])"),
         ("A,B", "Price [USD]", "=[@[Price '[USD']]]*2", "=SUBTOTAL(109,[[Price '[USD']]])", "=SUM(Table1[[Price '[USD']]])"),
     ] {

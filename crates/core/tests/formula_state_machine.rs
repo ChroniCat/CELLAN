@@ -452,7 +452,10 @@ fn same_value_spill_overwrite_undo_redo_and_immediate_save_preserve_ownership() 
             history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped,
             0
         );
-        assert!(wb.sheets[0].spilled.contains(&tail));
+        // While anchor A1 is still `#SPILL!` (before recalc), Undo restores A2 to blank
+        // rather than resurrecting an orphaned spilled value (M7).
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Empty);
+        assert!(!wb.sheets[0].spilled.contains(&tail));
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
         assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
