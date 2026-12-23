@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-io-save.txt (147 required regressions)
+# Domain data-integrity manifest: app-io-save.txt (150 required regressions)
 app-bin xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again
 app-bin document_tests::closing_and_replacing_workbooks_retire_only_discarded_dependencies
 app-bin document_tests::parking_reclaims_empty_buffers_and_preserves_live_document_state
@@ -146,3 +146,6 @@ app-bin wps_data_tools::split_tests::split_panel_invalidates_source_and_plan_key
 app-bin doc_io::tests::save_as_different_directory_rebases_live_and_saved_xlinks_and_clears_cache
 app-bin document_tests::close_tab_and_window_with_nan_chart_converge_in_single_save
 app-bin document_tests::close_save_non_convergence_circuit_breaker_halts_active_and_parked_loops
+app-bin open_positions::tests::e2e_reopen_restores_last_sheet_cell_scroll_without_saving_and_syncs_active_tab_on_save
+app-bin open_positions::tests::e2e_window_drop_and_parked_tab_restore_last_open_positions
+app-bin open_positions::tests::store_persistence_lru_cap_rename_and_corrupt_recovery

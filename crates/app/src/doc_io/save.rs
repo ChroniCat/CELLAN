@@ -749,6 +749,9 @@ pub(crate) fn save_committed<H: DocIoHost>(
     );
     c.tasks.revision_barrier = revision_barrier;
     c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
+    if c.net.is_none() && !c.doc.collab.joined_doc {
+        c.wb.sync_active_sheet_for_save(*c.sheet_idx);
+    }
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -801,6 +804,9 @@ pub(crate) fn resume_deferred_media_save<H: DocIoHost>(
     );
     c.tasks.revision_barrier = revision_barrier;
     c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
+    if c.net.is_none() && !c.doc.collab.joined_doc {
+        c.wb.sync_active_sheet_for_save(*c.sheet_idx);
+    }
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -1516,6 +1522,16 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 Ok((path, applied)) => {
                     let receipt_check = c.tasks.take_last_save_receipt_check();
                     backup_saved.push((uid_for_backup, prev_path_for_backup, path.clone()));
+                    if let Some(pos) = crate::open_positions::capture_from_doc(
+                        c.wb,
+                        *c.sheet_idx,
+                        *c.sel,
+                        c.doc.view.scroll,
+                        &c.doc.view.sheet_views,
+                        c.tasks.open_rx.is_some() || c.tasks.open_path.is_some(),
+                    ) {
+                        crate::open_positions::save_position(pos);
+                    }
                     let partial = !applied
                         && c.tasks.last_save_adoption == SaveCalcAdoption::PartialAdopted;
                     if applied || partial {
@@ -1740,6 +1756,16 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     Ok((path, applied)) => {
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
                         backup_saved.push((parked_uid, parked_prev_path, path.clone()));
+                        if let Some(pos) = crate::open_positions::capture_from_doc(
+                            &doc.core.wb,
+                            doc.core.sheet_idx,
+                            doc.core.sel,
+                            doc.state.view.scroll,
+                            &doc.state.view.sheet_views,
+                            doc.core.tasks.open_rx.is_some() || doc.core.tasks.open_path.is_some(),
+                        ) {
+                            crate::open_positions::save_position(pos);
+                        }
                         if new_path {
                             if let Some(source) = previous_host_path.as_deref() {
                                 H::stop_parked_doc_session_at(doc, Some(source));
@@ -2521,6 +2547,9 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     &mut kp_cache,
                     c.doc.audit.rev.len(),
                 );
+                if c.net.is_none() && !c.doc.collab.joined_doc {
+                    c.wb.sync_active_sheet_for_save(*c.sheet_idx);
+                }
                 (
                     &mut *c.wb,
                     &mut *c.tasks,
@@ -2539,6 +2568,9 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     &mut kp_cache,
                     doc.state.audit.rev.len(),
                 );
+                if doc.core.net.is_none() && !doc.state.collab.joined_doc {
+                    doc.core.wb.sync_active_sheet_for_save(doc.core.sheet_idx);
+                }
                 let parked_deps = fresh_parked_deps(doc);
                 (
                     &mut doc.core.wb,
@@ -2602,6 +2634,7 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
             a.prefs.save();
         }
     }
+    tabs::save_all_open_tab_positions(host);
     if !host.finish_pending_edit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         return;
@@ -3229,6 +3262,9 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     &mut kp_cache,
                     c.doc.audit.rev.len(),
                 );
+                if c.net.is_none() && !c.doc.collab.joined_doc {
+                    c.wb.sync_active_sheet_for_save(*c.sheet_idx);
+                }
                 c.tasks.revision_barrier = revision_barrier;
                 c.tasks.save_backup_prefs =
                     Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
@@ -3253,6 +3289,9 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     &mut kp_cache,
                     doc.state.audit.rev.len(),
                 );
+                if doc.core.net.is_none() && !doc.state.collab.joined_doc {
+                    doc.core.wb.sync_active_sheet_for_save(doc.core.sheet_idx);
+                }
                 let parked_deps = fresh_parked_deps(doc);
                 doc.core.tasks.revision_barrier = revision_barrier;
                 doc.core.tasks.save_backup_prefs =

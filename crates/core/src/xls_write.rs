@@ -2531,7 +2531,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let mut cache: Vec<u16> = vec![u16::MAX; 64];
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let first_visible_sheet = wb.sheets.iter().position(|s| !s.is_hidden()).unwrap_or(0);
+    let active_sheet = wb.effective_active_sheet();
     let mut externs = crate::xls_formula::Externs::default();
 
     // 外部簿的表清单：跨簿引用要靠它写 SUPBOOK 和表号
@@ -2650,7 +2650,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let res = sheet_stream_with_xf(
                 sh,
                 si,
-                si == first_visible_sheet,
+                si == active_sheet,
                 sheet_names_ref,
                 None,
                 books_ref,
@@ -2688,7 +2688,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let stream = sheet_stream(
                 s,
                 i,
-                i == first_visible_sheet,
+                i == active_sheet,
                 &sheet_names,
                 &mut externs,
                 &mut names,
@@ -2717,7 +2717,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             let stream = sheet_stream(
                 s,
                 i,
-                i == first_visible_sheet,
+                i == active_sheet,
                 &sheet_names,
                 &mut externs,
                 &mut names,
@@ -2756,8 +2756,8 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         if typ == 0x000e && len == 2 {
             prefix[globals+4..globals+6].copy_from_slice(&w16(u16::from(!wb.precision_as_displayed)));
         }
-        if typ == 0x003d && len >= 16 && first_visible_sheet != 0 {
-            let tab = first_visible_sheet as u16;
+        if typ == 0x003d && len >= 16 && active_sheet != 0 {
+            let tab = active_sheet as u16;
             prefix[globals + 4 + 10..globals + 4 + 12].copy_from_slice(&w16(tab));
             prefix[globals + 4 + 12..globals + 4 + 14].copy_from_slice(&w16(tab));
         }

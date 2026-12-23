@@ -91,6 +91,7 @@ pub(super) fn load_xlsb_from_bytes(
     wb.has_vba = has_vba;
     wb.precision_as_displayed = meta.precision_as_displayed;
     wb.compatibility_version = meta.compatibility_version;
+    wb.active_sheet = meta.active_sheet;
     wb.sheets.clear();
 
     let theme_palette = format::theme_palette_with_part(&mut zip, meta.theme_part.as_deref());

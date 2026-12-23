@@ -68,6 +68,12 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         if let Some(h) = sz.show_headings {
             sheet.show_headings = h;
         }
+        if sz.open_active_cell.is_some() {
+            sheet.open_active_cell = sz.open_active_cell;
+        }
+        if sz.open_top_left.is_some() {
+            sheet.open_top_left = sz.open_top_left;
+        }
         if sz.tab_color.is_some() {
             sheet.tab_color = sz.tab_color;
         }
@@ -79,6 +85,14 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         }
         sheet.hidden = sz.visibility != crate::model::SheetVisibility::Visible;
         sheet.very_hidden = sz.visibility == crate::model::SheetVisibility::VeryHidden;
+    }
+    if let Some(active_name) = sizes.active_sheet_name.as_deref()
+        && let Some(idx) = wb
+            .sheets
+            .iter()
+            .position(|s| s.name == active_name && !s.hidden)
+    {
+        wb.active_sheet = Some(idx);
     }
     crate::xls_style::apply_stream_to_workbook(stream, wb);
 }
@@ -1439,6 +1453,8 @@ fn load_rust_inner_opts<'a>(
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
         audit: crate::audit::WorkbookAudit::default(),
+        active_sheet: None,
+        active_sheet_dirty: false,
         coord_epoch: 0,
     };
 
@@ -1559,6 +1575,7 @@ fn load_rust_inner_opts<'a>(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
     let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
     // The fallback reader does not expose per-formula calculation flags.
@@ -1930,6 +1947,12 @@ fn load_rust_inner_opts<'a>(
                 if let Some(h) = lay.show_headings {
                     sheet.show_headings = h;
                 }
+                if lay.active_cell.is_some() {
+                    sheet.open_active_cell = lay.active_cell;
+                }
+                if lay.top_left_cell.is_some() {
+                    sheet.open_top_left = lay.top_left_cell;
+                }
                 sheet.cf.blocks = lay.cf.clone();
                 sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
@@ -2053,6 +2076,18 @@ fn load_rust_inner_opts<'a>(
                 }
             }
         }
+        wb.active_sheet = workbook_active_tab
+            .filter(|&idx| wb.sheets.get(idx).is_some_and(|s| !s.hidden))
+            .or_else(|| {
+                if workbook_active_tab.is_none() {
+                    wb.sheets.iter().enumerate().find_map(|(idx, s)| {
+                        (!s.hidden && layouts.get(&s.name).is_some_and(|l| l.tab_selected))
+                            .then_some(idx)
+                    })
+                } else {
+                    None
+                }
+            });
         // 图表与透视表/嵌入图片/审计均只读工作簿与内存 mmap ZIP，并发重叠以缩短打开延迟
         let (charts_res, defs, zip_extras) = std::thread::scope(|s| {
             let charts_handle = may_have_charts.then(|| {
@@ -2702,6 +2737,7 @@ pub struct SaveReceipt {
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
     ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
+    ooxml_committed_active_sheet: Option<Option<usize>>,
     ooxml_committed_pivots: Vec<SavedPivot>,
     ooxml_committed_removed_pivots: Vec<String>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
@@ -3390,6 +3426,13 @@ impl SaveReceipt {
             {
                 wb.protection_dirty = false;
             }
+            if let Some(saved_active) = self.ooxml_committed_active_sheet
+                && wb.active_sheet == saved_active
+            {
+                wb.active_sheet_dirty = false;
+            }
+        } else {
+            wb.active_sheet_dirty = false;
         }
         let style_check = self.ooxml_committed_style_table.as_ref().map(|saved_table| {
             let prefix = saved_table.unchanged_prefix_len(&wb.styles);
@@ -3932,6 +3975,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
         ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
+        ooxml_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         ooxml_committed_pivots: write.committed_pivots,
         ooxml_committed_removed_pivots: write.committed_removed_pivots,
         source_encryption: wb.encryption.clone(),
@@ -6675,6 +6719,7 @@ fn try_save_encrypted_delta_in_memory(
         || !wb.pivot_shifts.is_empty()
         || wb.names_dirty
         || wb.protection_dirty
+        || wb.active_sheet_dirty
         || wb.audit.log.is_some()
         || wb.audit.strip_on_save
         || wb.audit.has_anomaly()
@@ -7241,6 +7286,8 @@ fn try_load_ooxml_from_memory(
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
         audit: crate::audit::WorkbookAudit::default(),
+        active_sheet: None,
+        active_sheet_dirty: false,
         coord_epoch: 0,
     };
 
@@ -7254,6 +7301,7 @@ fn try_load_ooxml_from_memory(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
     let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
     diag.open_formula_cache.declared_current = declaration == CacheDeclaration::Current;
@@ -7433,6 +7481,12 @@ fn try_load_ooxml_from_memory(
                 if let Some(h) = lay.show_headings {
                     sheet.show_headings = h;
                 }
+                if lay.active_cell.is_some() {
+                    sheet.open_active_cell = lay.active_cell;
+                }
+                if lay.top_left_cell.is_some() {
+                    sheet.open_top_left = lay.top_left_cell;
+                }
                 sheet.cf.blocks = lay.cf.clone();
                 sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
@@ -7494,6 +7548,18 @@ fn try_load_ooxml_from_memory(
             }
         }
     }
+    wb.active_sheet = workbook_active_tab
+        .filter(|&idx| wb.sheets.get(idx).is_some_and(|s| !s.hidden))
+        .or_else(|| {
+            if workbook_active_tab.is_none() {
+                wb.sheets.iter().enumerate().find_map(|(idx, s)| {
+                    (!s.hidden && layouts.get(&s.name).is_some_and(|l| l.tab_selected))
+                        .then_some(idx)
+                })
+            } else {
+                None
+            }
+        });
     if zip_has_charts || zip_has_drawing {
         let chart_theme = crate::style_theme::ThemeBook {
             palette: header.parsed_styles.theme_palette.clone(),
@@ -9175,6 +9241,7 @@ fn save_plain_at(
 
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
+    must_save!("active-tab", crate::patch::apply_workbook_active_tab(path, wb));
     if wb.protection_dirty || (fresh_base && wb.protection.is_some()) {
         let mut wb_prot_tmp;
         let wb_ref = if wb.protection_dirty {
@@ -15509,6 +15576,86 @@ mod tests {
         assert!(!xls_wb.sheets[0].pictures_dirty);
         assert!(!xls_wb.sheets[0].textboxes_dirty);
         assert!(!xls_wb.sheets[0].rich_dirty);
+    }
+
+    #[test]
+    fn xlsx_open_position_and_active_sheet_roundtrip_and_zero_touch_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.xlsx");
+
+        // 1) Fresh save with active_sheet = Some(1) writes activeTab="1" and tabSelected="1" on sheet 2 only.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "2025年".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("旧年".into()), formula: None });
+        wb.sheets.push(Sheet::new("2026年"));
+        wb.sheets[1].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets[2].set(0, 0, Cell { value: Value::Text("汇总".into()), formula: None });
+        wb.active_sheet = Some(1);
+        save_atomic(&path, &wb).unwrap();
+
+        let wb_xml_1 = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap();
+        assert_eq!(crate::patch::workbook_active_tab_xml(&wb_xml_1), Some(1));
+        let sh1_xml_1 = String::from_utf8(read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let sh2_xml_1 = String::from_utf8(read_part(&path, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        assert!(!sh1_xml_1.contains("tabSelected=\"1\""), "sheet1 must not keep tabSelected");
+        assert!(sh2_xml_1.contains("tabSelected=\"1\""), "sheet2 must have tabSelected=1");
+
+        let mut loaded = load(&path).unwrap();
+        assert_eq!(loaded.active_sheet, Some(1));
+        assert_eq!(loaded.effective_active_sheet(), 1);
+        assert!(!loaded.active_sheet_dirty);
+
+        // 2) Pure value edit with active_sheet_dirty = false MUST NOT touch xl/workbook.xml.
+        let orig_wb_xml_bytes = read_part(&path, "xl/workbook.xml").unwrap();
+        loaded.sheets[1].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        loaded.dirty = true;
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &path, true);
+        let after_val_wb_xml_bytes = read_part(&path, "xl/workbook.xml").unwrap();
+        assert_eq!(
+            orig_wb_xml_bytes, after_val_wb_xml_bytes,
+            "pure value save without active_sheet_dirty must leave xl/workbook.xml byte-identical"
+        );
+
+        // 3) Switching active_sheet + active_sheet_dirty = true patches activeTab and flips tabSelected.
+        loaded.active_sheet = Some(2);
+        loaded.active_sheet_dirty = true;
+        loaded.sheets[2].set(1, 0, Cell { value: Value::Number(300.0), formula: None });
+        loaded.dirty = true;
+        let receipt2 = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt2.adopt_document(&mut loaded, &path, true);
+        assert!(!loaded.active_sheet_dirty, "adopt_document must clear active_sheet_dirty");
+
+        let wb_xml_2 = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap();
+        assert_eq!(crate::patch::workbook_active_tab_xml(&wb_xml_2), Some(2));
+        let sh2_xml_2 = String::from_utf8(read_part(&path, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        let sh3_xml_2 = String::from_utf8(read_part(&path, "xl/worksheets/sheet3.xml").unwrap()).unwrap();
+        assert!(!sh2_xml_2.contains("tabSelected=\"1\""), "old active sheet must clear tabSelected");
+        assert!(sh3_xml_2.contains("tabSelected=\"1\""), "new active sheet must gain tabSelected");
+
+        // 4) Inject Excel-style frozen pane topLeftCell & activeCell into sheet3.xml and verify load.
+        let patched_sh3 = sh3_xml_2.replace(
+            "<sheetView workbookViewId=\"0\" tabSelected=\"1\"/>",
+            "<sheetView workbookViewId=\"0\" tabSelected=\"1\" topLeftCell=\"A1\">\
+             <pane ySplit=\"2\" topLeftCell=\"A50\" activePane=\"bottomLeft\" state=\"frozen\"/>\
+             <selection pane=\"topLeft\" activeCell=\"A1\" sqref=\"A1\"/>\
+             <selection pane=\"bottomLeft\" activeCell=\"C55\" sqref=\"C55\"/>\
+             </sheetView>",
+        );
+        assert_ne!(patched_sh3, sh3_xml_2, "expected sheetView tag in fresh sheet3.xml");
+        crate::patch::append_entry(&path, "xl/worksheets/sheet3.xml", patched_sh3.as_bytes()).unwrap();
+
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.active_sheet, Some(2));
+        assert_eq!(reopened.sheets[2].freeze, Some((2, 0)));
+        assert_eq!(reopened.sheets[2].open_top_left, Some((49, 0)));
+        assert_eq!(reopened.sheets[2].open_active_cell, Some((54, 2)));
+
+        // 5) Hidden active_sheet falls back to first visible sheet.
+        let mut hidden_check = reopened;
+        hidden_check.sheets[2].hidden = true;
+        assert_eq!(hidden_check.effective_active_sheet(), 0);
     }
 }
 

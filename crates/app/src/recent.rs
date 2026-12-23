@@ -748,7 +748,7 @@ fn is_network_path(p: &Path) -> bool {
 /// - 剥除 Windows 扩展长度前缀 `\\?\` 与 `\\?\UNC\`；
 /// - 折叠多余分隔符并词法消解 `.` / `..` 段；
 /// - Windows 下统一小写归一化。
-fn normalize_path_for_compare(p: &Path) -> String {
+pub(crate) fn normalize_path_for_compare(p: &Path) -> String {
     #[cfg(windows)]
     {
         let raw_lossy = p.to_string_lossy();

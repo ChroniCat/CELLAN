@@ -8,7 +8,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::canvas_objects;
 use crate::debug_flags;
-use crate::doc_session::{TabSlot, default_auto_share, opening_zoom};
+use crate::doc_session::{TabSlot, default_auto_share};
 use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks};
 use crate::open_formulas;
 use crate::recent;
@@ -439,6 +439,22 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
 }
 
 fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
+    {
+        let (c, _) = host.io_mut();
+        if c.workspace.has_open_workbook {
+            let loading = c.tasks.open_rx.is_some() || c.tasks.open_path.is_some();
+            if let Some(pos) = crate::open_positions::capture_from_doc(
+                c.wb,
+                *c.sheet_idx,
+                *c.sel,
+                c.doc.view.scroll,
+                &c.doc.view.sheet_views,
+                loading,
+            ) {
+                crate::open_positions::save_position(pos);
+            }
+        }
+    }
     host.detach_session_for_navigation();
     {
         let (c, a) = host.io_mut();
@@ -1010,7 +1026,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 }
                 // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
                 let (new_uid, reveal_probe, wb_path, aux_pending) = {
-                    let (c, _) = host.io_mut();
+                    let (c, a) = host.io_mut();
                     c.tasks.busy = false;
                     c.tasks.open_label = None;
                     c.tasks.clear_open_ctrl();
@@ -1031,7 +1047,6 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.tasks.open_tracked_revs = c.tasks.open_recalc_revs.clone();
                     c.tasks.open_baseline_fp =
                         Some(document_tasks::OpenBaselineFingerprint::capture(c.wb));
-                    c.doc.view.sheet_views.clear();
                     c.doc.calc.manual_calc = c.wb.calc_manual;
                     // A save or an AI read must treat first-paint caches as pending until
                     // the open worker certifies them or publishes its calculation.
@@ -1052,18 +1067,29 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.doc.calc.pending_dep_updates.clear();
                     c.doc.calc.open_edited_keys.clear();
                     c.doc.calc.open_edited_keys_overflow = false;
-                    *c.sheet_idx = c.wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
-                    c.doc.view.zoom = opening_zoom(c.wb.sheet(*c.sheet_idx).zoom_scale);
+                    let local_pos = c.wb.path.as_deref().and_then(crate::open_positions::lookup);
+                    let resolved = crate::open_positions::resolve_open_view(
+                        c.wb,
+                        a.prefs.grid_density,
+                        local_pos.as_ref(),
+                    );
+                    *c.sheet_idx = resolved.sheet_idx;
+                    c.doc.view.sheet_views = resolved.sheet_views;
+                    c.doc.view.zoom = resolved.zoom;
+                    c.doc.view.show_gridlines = resolved.show_gridlines;
+                    c.doc.view.show_headings = resolved.show_headings;
                     // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
                     let reveal_probe = if std::env::var("SC_SEL").is_err()
                         && std::env::var("SC_SEL_STEP").is_err()
                     {
-                        *c.sel = (0, 0);
-                        None
+                        *c.sel = resolved.sel;
+                        *c.sel_end = resolved.sel;
+                        c.doc.view.scroll = resolved.scroll;
+                        Some(resolved.reveal_sel)
                     } else {
+                        c.doc.view.scroll = Vec2::ZERO;
                         Some(std::env::var("SC_SCROLL_Y").is_err())
                     };
-                    c.doc.view.scroll = Vec2::ZERO;
                     *c.doc_gen = 0;
                     c.doc.audit.rev.clear();
                     c.doc.analysis.views.clear();
@@ -1826,15 +1852,25 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
-                        doc.core.sheet_idx = doc
+                        let local_pos = doc
                             .core
                             .wb
-                            .sheets
-                            .iter()
-                            .position(|s| !s.hidden)
-                            .unwrap_or(0);
-                        doc.state.view.zoom =
-                            opening_zoom(doc.core.wb.sheet(doc.core.sheet_idx).zoom_scale);
+                            .path
+                            .as_deref()
+                            .and_then(crate::open_positions::lookup);
+                        let resolved = crate::open_positions::resolve_open_view(
+                            &doc.core.wb,
+                            a.prefs.grid_density,
+                            local_pos.as_ref(),
+                        );
+                        doc.core.sheet_idx = resolved.sheet_idx;
+                        doc.core.sel = resolved.sel;
+                        doc.core.sel_end = resolved.sel;
+                        doc.state.view.scroll = resolved.scroll;
+                        doc.state.view.zoom = resolved.zoom;
+                        doc.state.view.show_gridlines = resolved.show_gridlines;
+                        doc.state.view.show_headings = resolved.show_headings;
+                        doc.state.view.sheet_views = resolved.sheet_views;
                         doc.state.calc.deps_built = false;
                         doc.core.tasks.checking_open_formulas = checking_formulas;
                         doc.core.tasks.refresh_pivots_on_open = doc

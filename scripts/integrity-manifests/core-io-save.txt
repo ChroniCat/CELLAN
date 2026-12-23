@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-io-save.txt (69 required regressions)
+# Domain data-integrity manifest: core-io-save.txt (72 required regressions)
 core-lib csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields
 core-lib csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures
 core-lib csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input
@@ -68,3 +68,6 @@ core-test:core_io crypto_agile_and_standard_parallel_hmac_kdf_and_async_retain_r
 core-test:core_io sort_order_specialized_paths_and_prefix_tiebreak_parity
 core-test:core_io undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip
 core-lib xlsx::tests::nan_chart_and_float_metadata_save_receipt_converges_cleanly
+core-lib xlsx::tests::xlsx_open_position_and_active_sheet_roundtrip_and_zero_touch_guard
+core-lib xls_layout::tests::biff8_window1_window2_pane_and_selection_extract_open_position
+core-lib xlsx::binary::format::tests::xlsb_book_view_ws_view2_pane_and_sel_extract_open_position

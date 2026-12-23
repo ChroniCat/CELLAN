@@ -5314,6 +5314,262 @@ pub(crate) fn sheet_states_xml(xml: &str) -> std::collections::HashMap<String, b
         .collect()
 }
 
+pub(crate) fn workbook_active_tab_xml(xml: &str) -> Option<usize> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let views = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "bookViews" && n.tag_name().namespace() == ns)?;
+    let view = views
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "workbookView" && n.tag_name().namespace() == ns)?;
+    view.attribute("activeTab")?.trim().parse::<usize>().ok()
+}
+
+/// 更新 `xl/workbook.xml` 主 `<workbookView>` 的 `activeTab` 属性（保留其余属性和元素）。
+pub fn set_workbook_active_tab_xml(xml: &str, active_tab: usize) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return xml.to_string();
+    };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let pfx = prefix_of_qname(qname_at(xml, root.range().start));
+    let mut out = xml.to_string();
+    if let Some(views) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "bookViews" && n.tag_name().namespace() == ns)
+    {
+        if let Some(view) = views
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "workbookView" && n.tag_name().namespace() == ns)
+        {
+            if let Some(attr) = view.attribute_node("activeTab") {
+                if active_tab == 0 {
+                    let mut r = attr.range();
+                    while r.start > view.range().start
+                        && xml.as_bytes()[r.start - 1].is_ascii_whitespace()
+                    {
+                        r.start -= 1;
+                    }
+                    out.replace_range(r, "");
+                } else {
+                    let val = active_tab.to_string();
+                    if attr.value() != val {
+                        out.replace_range(attr.range_value(), &val);
+                    }
+                }
+            } else if active_tab > 0 {
+                let Some(gt) = open_tag_end(xml, view.range().start) else {
+                    return xml.to_string();
+                };
+                let insert_at = if xml.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+                    gt - 1
+                } else {
+                    gt
+                };
+                out.insert_str(insert_at, &format!(" activeTab=\"{active_tab}\""));
+            }
+            return out;
+        }
+        if active_tab > 0 {
+            let Some(gt) = open_tag_end(xml, views.range().start) else {
+                return xml.to_string();
+            };
+            let self_closing = gt + 1 == views.range().end
+                && xml[views.range().start..gt].trim_end().ends_with('/');
+            if self_closing {
+                out.replace_range(
+                    views.range(),
+                    &format!(
+                        "<{pfx}bookViews><{pfx}workbookView activeTab=\"{active_tab}\"/></{pfx}bookViews>"
+                    ),
+                );
+            } else {
+                out.insert_str(
+                    gt + 1,
+                    &format!("<{pfx}workbookView activeTab=\"{active_tab}\"/>"),
+                );
+            }
+        }
+        return out;
+    }
+    if active_tab > 0
+        && let Some(sheets) = root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "sheets" && n.tag_name().namespace() == ns)
+    {
+        out.insert_str(
+            sheets.range().start,
+            &format!("<{pfx}bookViews><{pfx}workbookView activeTab=\"{active_tab}\"/></{pfx}bookViews>"),
+        );
+    }
+    out
+}
+
+/// 更新工作表主 `<sheetView>` 的 `tabSelected` 属性（避免切换活动表后 Excel 误进多表组合态）。
+pub fn set_sheet_tab_selected_xml(xml: &str, selected: bool) -> String {
+    let Some((header, tail, root_qname)) = split_worksheet_header(xml) else {
+        return xml.to_string();
+    };
+    let head_doc = if tail.is_empty() {
+        std::borrow::Cow::Borrowed(header)
+    } else {
+        std::borrow::Cow::Owned(format!("{header}</{root_qname}>"))
+    };
+    let Ok(doc) = roxmltree::Document::parse(&head_doc) else {
+        return xml.to_string();
+    };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let pfx = prefix_of_qname(&root_qname);
+    let is_ws = |n: roxmltree::Node<'_, '_>, local: &str| {
+        n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == ns
+    };
+    let Some(svs) = root.children().find(|n| is_ws(*n, "sheetViews")) else {
+        if !selected {
+            return xml.to_string();
+        }
+        let anchor = root
+            .children()
+            .find(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == ns
+                    && !matches!(n.tag_name().name(), "sheetPr" | "dimension")
+            })
+            .map(|n| n.range().start)
+            .or_else(|| (!tail.is_empty()).then_some(header.len()));
+        let Some(at) = anchor else {
+            return xml.to_string();
+        };
+        let mut out = header.to_string();
+        out.insert_str(
+            at,
+            &format!("<{pfx}sheetViews><{pfx}sheetView tabSelected=\"1\" workbookViewId=\"0\"/></{pfx}sheetViews>"),
+        );
+        out.push_str(tail);
+        return out;
+    };
+    let Some(sv) = svs.children().find(|n| is_ws(*n, "sheetView")) else {
+        return xml.to_string();
+    };
+    let mut out = header.to_string();
+    if let Some(attr) = sv.attribute_node("tabSelected") {
+        let cur = attr.value() == "1" || attr.value().eq_ignore_ascii_case("true");
+        if selected {
+            if !cur {
+                out.replace_range(attr.range_value(), "1");
+            } else {
+                return xml.to_string();
+            }
+        } else {
+            let mut r = attr.range();
+            while r.start > sv.range().start
+                && header.as_bytes()[r.start - 1].is_ascii_whitespace()
+            {
+                r.start -= 1;
+            }
+            out.replace_range(r, "");
+        }
+    } else if selected {
+        let Some(gt) = open_tag_end(header, sv.range().start) else {
+            return xml.to_string();
+        };
+        let insert_at = if header.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+            gt - 1
+        } else {
+            gt
+        };
+        out.insert_str(insert_at, " tabSelected=\"1\"");
+    } else {
+        return xml.to_string();
+    }
+    out.push_str(tail);
+    out
+}
+
+fn sheet_header_tab_selected_prefix(prefix_xml: &str) -> Option<bool> {
+    let mut reader = quick_xml::Reader::from_str(prefix_xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
+                let nm = e.name();
+                let name = nm.as_ref();
+                if name == "sheetView" || name.ends_with(":sheetView") {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "tabSelected" {
+                            let v = crate::model::xml_unescape(&a.value.to_string());
+                            return Some(v == "1" || v.eq_ignore_ascii_case("true"));
+                        }
+                    }
+                    return Some(false);
+                }
+                if name == "sheetData" || name.ends_with(":sheetData") {
+                    return Some(false);
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+/// 保存收尾：活动表相对原文件变更时写回 `workbookView/@activeTab` 并对齐受影响表的 `tabSelected`。
+pub fn apply_workbook_active_tab(
+    path: &std::path::Path,
+    wb: &crate::model::Workbook,
+) -> anyhow::Result<()> {
+    if !wb.active_sheet_dirty || wb.sheets.is_empty() {
+        return Ok(());
+    }
+    let target = wb.effective_active_sheet();
+    let part = "xl/workbook.xml";
+    let bytes = stage_read_part(path, part).context("缺少工作簿部件")?;
+    let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
+    let next_xml = set_workbook_active_tab_xml(&xml, target);
+    if next_xml != xml {
+        crate::patch::append_entry(path, part, next_xml.as_bytes())?;
+    }
+
+    let rels_bytes = stage_read_part(path, "xl/_rels/workbook.xml.rels");
+    let rels_xml = rels_bytes
+        .as_deref()
+        .and_then(|b| crate::xlsx::patch_xml_text(b, "xl/_rels/workbook.xml.rels").ok());
+    let targets = sheet_targets_xml(Some(&next_xml), rels_xml.as_deref());
+    let mut want_updates: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut zip = std::fs::File::open(path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok());
+    for (idx, sh) in wb.sheets.iter().enumerate() {
+        let Some(sheet_part) = targets.get(&sh.name) else {
+            continue;
+        };
+        let want_selected = idx == target;
+        // 仅读取工作表前 16 KiB 头部判断 `tabSelected`，避免解压未改动的大表。
+        let needs_rewrite = if let Some(z) = zip.as_mut()
+            && let Ok(entry) = z.by_name(sheet_part)
+        {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(4096);
+            let _ = entry.take(16 * 1024).read_to_end(&mut buf);
+            let head = String::from_utf8_lossy(&buf);
+            sheet_header_tab_selected_prefix(&head) != Some(want_selected)
+        } else {
+            want_selected
+        };
+        if needs_rewrite {
+            want_updates.insert(sheet_part.clone(), want_selected);
+        }
+    }
+    drop(zip);
+    if !want_updates.is_empty() {
+        rewrite_sheet_metadata(path, &want_updates, |xml, &sel| {
+            Ok(set_sheet_tab_selected_xml(xml, sel))
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn sheet_visibility_xml(
     xml: &str,
 ) -> std::collections::HashMap<String, crate::model::SheetVisibility> {
@@ -5998,5 +6254,47 @@ mod scmh2_tests {
         drop(e_jpg);
         let e_xml = dst_zip.by_name("xl/drawings/drawing1.xml").unwrap();
         assert_eq!(e_xml.compression(), zip::CompressionMethod::Deflated);
+    }
+
+    #[test]
+    fn workbook_active_tab_and_sheet_tab_selected_xml_roundtrip() {
+        let wb_default = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <bookViews><workbookView xWindow="0" yWindow="0"/></bookViews>
+  <sheets><sheet name="A" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets>
+</workbook>"#;
+        assert_eq!(workbook_active_tab_xml(wb_default), None);
+        let wb_tab2 = set_workbook_active_tab_xml(wb_default, 2);
+        assert_eq!(workbook_active_tab_xml(&wb_tab2), Some(2));
+        let wb_tab1 = set_workbook_active_tab_xml(&wb_tab2, 1);
+        assert_eq!(workbook_active_tab_xml(&wb_tab1), Some(1));
+        let wb_tab0 = set_workbook_active_tab_xml(&wb_tab1, 0);
+        assert_eq!(workbook_active_tab_xml(&wb_tab0), None);
+        assert!(!wb_tab0.contains("activeTab"));
+
+        // Workbook without <bookViews> gets one inserted cleanly before <sheets>.
+        let wb_no_views = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheets><sheet name="A" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets>
+</workbook>"#;
+        let wb_added = set_workbook_active_tab_xml(wb_no_views, 3);
+        assert_eq!(workbook_active_tab_xml(&wb_added), Some(3));
+        assert!(wb_added.find("<bookViews>").unwrap() < wb_added.find("<sheets>").unwrap());
+
+        // Sheet tabSelected add / update / clear without corrupting sibling attrs or sheetData.
+        let ws_plain = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews><sheetView workbookViewId="0"><selection activeCell="B3" sqref="B3"/></sheetView></sheetViews>
+  <sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>
+</worksheet>"#;
+        assert_eq!(sheet_header_tab_selected_prefix(ws_plain), Some(false));
+        let ws_sel = set_sheet_tab_selected_xml(ws_plain, true);
+        assert_eq!(sheet_header_tab_selected_prefix(&ws_sel), Some(true));
+        assert!(ws_sel.contains("<v>42</v>"));
+        let ws_cleared = set_sheet_tab_selected_xml(&ws_sel, false);
+        assert_eq!(sheet_header_tab_selected_prefix(&ws_cleared), Some(false));
+        assert!(!ws_cleared.contains("tabSelected"));
+        assert!(ws_cleared.contains("workbookViewId=\"0\""));
+        assert!(ws_cleared.contains("<v>42</v>"));
     }
 }

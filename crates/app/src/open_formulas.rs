@@ -460,6 +460,10 @@ pub(super) fn finish_open_with_aux_xlinks(
         && (is_non_ooxml_audit_unsupported(aux_path)
             || !crate::audit_store::has_path_watermark(aux_path));
 
+    // Pre-warm local workbook open-position cache off the UI thread so `OpenMsg::Loaded`
+    // restores the last sheet/cell/scroll on first paint with zero UI-thread disk I/O.
+    crate::open_positions::warm_cache();
+
     // Pure-data non-audit workbooks (0 formulas, no links, no audit log or prior path watermark):
     // build the empty Deps immediately and move `wb` directly to the UI thread with zero
     // `Workbook::clone()` and zero extra thread spawn.
