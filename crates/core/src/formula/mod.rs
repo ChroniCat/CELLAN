@@ -27028,6 +27028,22 @@ fn recalc_selected(
         }
         let mut oscillation_break = false;
         if !wb.calc_iterate && _pass >= 1 {
+            // Unchanged spill shapes, zero changed spill tails, and identical array outputs
+            // indicate a converged fixed point (e.g. a stably blocked `#SPILL!` anchor), not
+            // an oscillating cycle.
+            if before_shapes == after_shapes
+                && changed_spills.is_empty()
+                && previous_arrays == arrays
+            {
+                if !pass_hit_cycle {
+                    shared_caches.commit_vertical_lookups(
+                        wb,
+                        selected,
+                        Some(&pre_wb_spilled_cols),
+                    );
+                }
+                break;
+            }
             let state_fp = spill_pass_fingerprint(&after_shapes, &arrays);
             if !seen_spill_states.insert(state_fp) {
                 oscillation_break = true;
@@ -27040,14 +27056,18 @@ fn recalc_selected(
             let changing_arrays: HashSet<deps::CellKey> = previous_arrays.keys().chain(arrays.keys())
                 .filter(|key| previous_arrays.get(key) != arrays.get(key)).copied().collect();
             unstable.extend(changing_arrays.iter().copied());
-            if oscillation_break && unstable.is_empty() {
-                for &akey in arrays.keys() {
-                    if wb.sheets[akey.0]
-                        .spill_shapes
-                        .get(&CellRef::new(akey.1, akey.2))
-                        == Some(&(0, 0))
-                    {
-                        unstable.insert(akey);
+            if oscillation_break && before_shapes != after_shapes {
+                let before_map: FxHashMap<deps::CellKey, (u32, u32)> = before_shapes
+                    .iter()
+                    .map(|&(si, cr, sh)| ((si, cr.row, cr.col), sh))
+                    .collect();
+                let after_map: FxHashMap<deps::CellKey, (u32, u32)> = after_shapes
+                    .iter()
+                    .map(|&(si, cr, sh)| ((si, cr.row, cr.col), sh))
+                    .collect();
+                for &k in before_map.keys().chain(after_map.keys()) {
+                    if before_map.get(&k) != after_map.get(&k) {
+                        unstable.insert(k);
                     }
                 }
             }
@@ -30657,6 +30677,48 @@ mod calc_sheet_tests {
         // Independent formulas remain exact!
         assert_eq!(wb.sheet(0).value(0, 4), Value::Number(2.0));
         assert_eq!(wb.sheet(0).value(1049, 4), Value::Number(2100.0));
+    }
+
+    #[test]
+    fn ocr_h16_stably_blocked_spill_converges_without_false_circular_error() {
+        // 1. Statically blocked dynamic array with a dependent formula (2 formulas total ->
+        //    Pass-0 local convergence is skipped; Pass 1 is a fixed point and must NOT be
+        //    misclassified as an oscillation).
+        let mut wb = Workbook::new_blank();
+        wb.calc_iterate = false;
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(3)".into()) }); // A1
+            sh.set(1, 0, Cell { value: Value::Number(99.0), formula: None }); // A2 blocks A1
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=A1".into()) }); // B1
+        }
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Error(ErrKind::Spill));
+        assert!(
+            wb.runtime_cycle_cells.is_empty(),
+            "stably blocked #SPILL! must not record circular reference: {:?}",
+            wb.runtime_cycle_cells
+        );
+        assert!(wb.runtime_cycle_cells_valid);
+
+        // 2. Dynamic array stably blocked by an earlier dynamic array's spill tail + dependent
+        let mut wb2 = Workbook::new_blank();
+        wb2.calc_iterate = false;
+        {
+            let sh = &mut wb2.sheets[0];
+            sh.set(0, 2, Cell { value: Value::Empty, formula: Some("=SEQUENCE(5)".into()) }); // C1:C5
+            sh.set(2, 1, Cell { value: Value::Empty, formula: Some("=SEQUENCE(1,3)".into()) }); // B3 blocked by C3
+            sh.set(3, 1, Cell { value: Value::Empty, formula: Some("=B3".into()) }); // B4 depends on B3
+        }
+        recalc_all_force(&mut wb2);
+        for r in 0..5u32 {
+            assert_eq!(wb2.sheet(0).value(r, 2), Value::Number((r + 1) as f64));
+        }
+        assert_eq!(wb2.sheet(0).value(2, 1), Value::Error(ErrKind::Spill));
+        assert_eq!(wb2.sheet(0).value(3, 1), Value::Error(ErrKind::Spill));
+        assert!(wb2.runtime_cycle_cells.is_empty());
+        assert!(wb2.runtime_cycle_cells_valid);
     }
 
     #[test]
