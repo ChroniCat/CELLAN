@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-io-save.txt (69 required regressions)
+# Domain data-integrity manifest: core-io-save.txt (74 required regressions)
 core-lib csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields
 core-lib csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures
 core-lib csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input
@@ -65,6 +65,11 @@ core-test:core_io cat2_xlsx_imported_pivot_structural_location_sync_and_page_fie
 core-test:core_io ooxml_large_multisheet_delta_and_rebuild_roundtrip_fidelity
 core-test:core_io biff8_multisheet_inplace_patch_filtered_roundtrip_and_parallel_xls_write
 core-test:core_io crypto_agile_and_standard_parallel_hmac_kdf_and_async_retain_roundtrip
+core-test:core_io password_files::office_default_password_opens_without_asking_and_survives_saves
+core-test:core_io password_files::only_a_wrong_password_is_reported_as_a_wrong_password
+core-test:core_io password_files::rights_managed_files_explain_themselves_and_never_ask_for_a_password
+core-test:core_io password_files::readers_of_other_files_ask_until_the_password_is_right_or_refused
+core-test:core_io password_files::merging_several_protected_files_asks_for_each_and_names_the_failed_one
 core-test:core_io sort_order_specialized_paths_and_prefix_tiebreak_parity
 core-test:core_io undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip
 core-lib xlsx::tests::nan_chart_and_float_metadata_save_receipt_converges_cleanly

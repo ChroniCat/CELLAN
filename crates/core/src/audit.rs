@@ -2765,8 +2765,8 @@ fn compute_net_diff_metadata(
             String::new(),
         ));
     }
-    if baseline.encryption.is_some() != current.encryption.is_some() {
-        let msg = if current.encryption.is_some() {
+    if baseline.has_open_password() != current.has_open_password() {
+        let msg = if current.has_open_password() {
             "设置工作簿打开密码"
         } else {
             "取消工作簿打开密码"

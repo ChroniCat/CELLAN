@@ -2798,6 +2798,7 @@ mod tests {
                     resign_dialog: None,
                     native_edit_dialog: None,
                     enc_dlg: None,
+                    file_passwords: Default::default(),
                 },
                 ec: ErrorCheckOptions::default(),
                 prefs: ui_prefs::UiPrefs::default(),

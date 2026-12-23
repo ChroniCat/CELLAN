@@ -374,6 +374,45 @@ impl EncryptionSettings {
     pub fn new(password: impl Into<String>) -> Self {
         Self { password: password.into(), spin: SPIN }
     }
+
+    /// 用的是 Office 内置的默认密码。这种文件谁都能直接打开，不算设了打开密码。
+    pub fn is_default(&self) -> bool {
+        self.password == biff::DEFAULT_PASSWORD
+    }
+}
+
+/// 文件没能打开，而且和密码或权限有关。其余失败（损坏、算法不支持）不归到这里，
+/// 界面靠它决定要不要让用户再输一次密码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenDenied {
+    PasswordRequired,
+    /// 问过用户，用户没有给
+    NoPassword,
+    WrongPassword,
+    /// 企业权限管理（IRM）或敏感度标签，密码解不开
+    RightsManaged,
+}
+
+impl std::fmt::Display for OpenDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PasswordRequired => "这个工作簿设置了打开密码（Office 加密），请提供打开密码",
+            Self::NoPassword => "没有输入打开密码，未读取这个文件",
+            Self::WrongPassword => "打开密码不正确",
+            Self::RightsManaged => {
+                "这个文件受企业权限管理（IRM）保护，CELLAN 打不开，也不是输入密码能解决的。\
+                 请用有权限的账号在 Excel 里打开，另存为不受保护的副本"
+            }
+        })
+    }
+}
+
+impl std::error::Error for OpenDenied {}
+
+impl OpenDenied {
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref::<Self>().copied()
+    }
 }
 
 /// 只读取文件头前 `magic.len()` 字节做魔数判断，避免将上百 MB 的工作簿整包读入内存。
@@ -393,24 +432,93 @@ pub fn has_magic(path: &Path, magic: &[u8]) -> bool {
     f.read_exact(&mut buf).is_ok() && buf.as_slice() == magic
 }
 
-/// 是否是 CFB 容器里的 Office 加密文件（按需读 CFB 头与目录扇区，不整包扫描）
+type CfbFile = cfb::CompoundFile<std::io::BufReader<std::fs::File>>;
+
+fn open_cfb(path: &Path) -> Option<CfbFile> {
+    if !has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    cfb::CompoundFile::open(std::io::BufReader::with_capacity(64 * 1024, file)).ok()
+}
+
+/// 打开时要不要用户输入密码。只读 CFB 头、目录和加密参数，不整包扫描。
+/// 用 Office 默认密码加密的文件能直接打开，返回 `false`。
 pub fn needs_password(path: &Path) -> bool {
-    if !has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) { return false; }
-    let Ok(file) = std::fs::File::open(path) else { return false; };
-    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    cfb::CompoundFile::open(reader).is_ok_and(|mut cf| is_cfb_encrypted(&mut cf))
+    open_cfb(path).is_some_and(|mut cf| {
+        biff::encrypted(&mut cf) || (is_ooxml_encrypted(&cf) && !opens_with_default(&mut cf))
+    })
+}
+
+/// 磁盘上是不是密文，不管用户要不要输入密码。读写原文件字节前用它判断。
+pub fn is_encrypted(path: &Path) -> bool {
+    open_cfb(path).is_some_and(|mut cf| is_cfb_encrypted(&mut cf))
 }
 
 pub(crate) fn is_cfb_encrypted<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
-    cf.is_stream("EncryptedPackage") || biff::encrypted(cf)
+    is_ooxml_encrypted(cf) || biff::encrypted(cf)
 }
 
-pub fn needs_password_bytes(bytes: &[u8]) -> bool {
+fn is_ooxml_encrypted<R: Read + Seek>(cf: &cfb::CompoundFile<R>) -> bool {
+    cf.is_stream("EncryptedPackage") && cf.is_stream("EncryptionInfo")
+}
+
+/// 加了打开密码的 OOXML 带 `EncryptionInfo`；受权限管理的没有，密钥在企业服务器上。
+/// 受权限管理的 `.xls` 正文另存在 `\tDRMContent`，`Workbook` 流里只有一页说明。
+fn is_rights_managed<R: Read + Seek>(cf: &cfb::CompoundFile<R>) -> bool {
+    cf.is_stream("\u{9}DRMContent")
+        || (cf.is_stream("EncryptedPackage") && !cf.is_stream("EncryptionInfo"))
+}
+
+/// 能不能用 Office 默认密码打开。结果按加密参数记住，同一个文件只推导一次密钥。
+fn opens_with_default<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
+    const MAX_INFO: u64 = 1024 * 1024;
+    const MAX_KNOWN: usize = 64;
+    static KNOWN: std::sync::Mutex<Vec<([u8; 32], bool)>> = std::sync::Mutex::new(Vec::new());
+
+    let mut info = Vec::new();
+    let read = cf.open_stream("EncryptionInfo").and_then(|s| s.take(MAX_INFO).read_to_end(&mut info));
+    if read.is_err() {
+        return false;
+    }
+    let key: [u8; 32] = Sha256::digest(&info).into();
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, opens)) = known().iter().find(|(k, _)| *k == key) {
+        return opens;
+    }
+    let password = biff::DEFAULT_PASSWORD;
+    let opens = if is_standard_encryption_info(&info) {
+        verify_and_extract_standard_key(&info, password, None).is_ok()
+    } else {
+        // Office 自己写的迭代次数不超过 10 万。更大的不试，免得白等几秒。
+        parse_info(&info).is_ok_and(|xml| xml.spin_count <= SPIN)
+            && verify_and_extract_key(&info, password, None).is_ok()
+    };
+    let mut known = known();
+    if known.len() >= MAX_KNOWN {
+        known.remove(0);
+    }
+    known.push((key, opens));
+    opens
+}
+
+/// 普通打开流程先问一次：能直接打开时返回默认密码，被权限挡住时返回错误。
+pub(crate) fn default_password_for(path: &Path) -> Result<Option<&'static str>> {
+    let Some(mut cf) = open_cfb(path) else { return Ok(None) };
+    if is_rights_managed(&cf) {
+        return Err(OpenDenied::RightsManaged.into());
+    }
+    let opens = is_ooxml_encrypted(&cf) && opens_with_default(&mut cf);
+    Ok(opens.then_some(biff::DEFAULT_PASSWORD))
+}
+
+/// 字节是不是密文，含义同 [`is_encrypted`]。
+pub fn is_encrypted_bytes(bytes: &[u8]) -> bool {
     if !bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
         return false;
     }
     if let Ok(mut cf) = cfb::CompoundFile::open(std::io::Cursor::new(bytes)) {
-        return cf.exists("EncryptedPackage") || biff::encrypted(&mut cf);
+        return is_cfb_encrypted(&mut cf);
     }
     false
 }
@@ -1407,7 +1515,7 @@ fn verify_and_extract_standard_key(
     let dec_hash = ZeroizingVec::new(aes_ecb_decrypt_any(key.as_slice(), enc_verifier_hash)?);
     let got_hash = sha1_slices(&[verifier.as_slice()]);
     if !ct_eq(&got_hash[..], &dec_hash.as_slice()[..20]) {
-        bail!("打开密码不正确");
+        return Err(OpenDenied::WrongPassword.into());
     }
     if !from_cache
         && let Some(c) = cache
@@ -1639,7 +1747,7 @@ fn verify_and_extract_key(
     let got = key_alg.hash_slices(&[verifier.as_slice()]);
     let hlen = key_alg.digest_len();
     if want_hash.as_slice().len() < hlen || !ct_eq(&got[..hlen], &want_hash.as_slice()[..hlen]) {
-        bail!("打开密码不正确");
+        return Err(OpenDenied::WrongPassword.into());
     }
     if !from_cache
         && let Some(c) = cache
@@ -1920,6 +2028,9 @@ fn decrypt_bytes_inner(
 
     let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("不是有效的 CFB 容器：{e}"))?;
+    if is_rights_managed(&cf) {
+        return Err(OpenDenied::RightsManaged.into());
+    }
     if !cf.is_stream("EncryptionInfo") {
         if compute_file_meta {
             let meta_claimed = AtomicBool::new(false);

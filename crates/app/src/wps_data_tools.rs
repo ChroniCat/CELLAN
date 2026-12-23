@@ -477,6 +477,7 @@ impl SheetApp {
                 let needs_recalc = !wb_snap.calc_manual
                     && (wb_snap.calc_pending || self.tasks.has_pending_calculation(false));
                 let (tx, rx) = mpsc::channel();
+                let asker = self.data_tool_asker();
                 crate::bg_gate::spawn_named("cellan-wps-data-tools", move || {
                     let res = wps_data::merge_workbooks_with_external_files(
                         wb_snap,
@@ -484,13 +485,14 @@ impl SheetApp {
                         &selected_ids,
                         &files,
                         needs_recalc,
+                        &|path, wrong| asker.ask(path, wrong),
                     )
                     .map(|(sheet, styles, assets)| WpsBgOutput::Merge {
                         sheet,
                         styles,
                         assets,
                     })
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(res);
                 });
                 Ok(WpsBgJob {
@@ -618,6 +620,14 @@ impl SheetApp {
         Ok(())
     }
 
+    fn data_tool_asker(&self) -> crate::file_password::Asker {
+        self.dialogs.security.file_passwords.asker(
+            self.doc_uid,
+            crate::file_password::Reader::DataTool,
+            self.caches.ui_ctx.clone(),
+        )
+    }
+
     /// 让用户选另一个文件。取消选择时返回 `None`。
     fn other_file(&self, request: FileRequest) -> Option<Result<OtherSource, String>> {
         let path = match request {
@@ -670,7 +680,7 @@ impl SheetApp {
             LookupEvent::Close => return,
             LookupEvent::File(request) => {
                 if let Some(source) = self.other_file(request) {
-                    panel.pair.load(source);
+                    panel.pair.load(source, self.data_tool_asker());
                     ctx.request_repaint();
                 }
             }
@@ -778,7 +788,7 @@ impl SheetApp {
             ReconcileEvent::Close => return,
             ReconcileEvent::File(request) => {
                 if let Some(source) = self.other_file(request) {
-                    panel.pair.load(source);
+                    panel.pair.load(source, self.data_tool_asker());
                     ctx.request_repaint();
                 }
             }

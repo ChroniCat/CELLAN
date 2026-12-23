@@ -594,8 +594,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                                     worker: None,
                                     path: wb_path,
                                     my_pubkey: cached_pubkey.clone(),
-                                    protected: wb.encryption.is_some()
-                                        || wb.source_encryption.is_some(),
+                                    protected: wb.password_protected(),
                                     views_key,
                                     legacy_rev: false,
                                 }
@@ -650,7 +649,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                             worker: aux_worker,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -755,7 +754,7 @@ pub(crate) fn open_path_with_password_inner(
                             worker: None,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -771,7 +770,10 @@ pub(crate) fn open_path_with_password_inner(
                     );
                 }
                 Err(e) => {
-                    if reprompt_on_err {
+                    // 只有密码不对才值得再输一次。文件损坏、受权限保护时照实说明。
+                    let wrong = sheetcore::crypto::OpenDenied::of(&e)
+                        == Some(sheetcore::crypto::OpenDenied::WrongPassword);
+                    if reprompt_on_err && wrong {
                         let _ = tx.send(OpenMsg::PasswordFailed(path, format!("{e:#}")));
                     } else {
                         let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -1585,7 +1587,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 let rebuild_deps = {
                     let (c, _) = host.io_mut();
                     c.doc.calc.deps_pending = false;
-                    *c.status = format!("密码验证失败：{err}");
+                    *c.status = err.clone();
                     wait_for_open_password(c.tasks, &path, err);
                     if !c.doc.calc.deps_built {
                         c.doc.calc.deps_built = true;

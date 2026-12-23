@@ -1,6 +1,7 @@
 //! 「查找录入」和「两表核对」共用：选两张表、认表头、配匹配列。第二张表可以来自另一个文件。
 
 use super::split::{SplitJob, SplitView, column_caption, header_spin};
+use crate::file_password::Asker;
 use crate::i18n::pick;
 use crate::ui_kit;
 use eframe::egui;
@@ -51,10 +52,14 @@ impl OtherSource {
         }
     }
 
-    fn load(self, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<OtherFile> {
+    fn load(
+        self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        asker: &Asker,
+    ) -> anyhow::Result<OtherFile> {
         let (path, book) = match self {
             Self::Disk(path) => {
-                let book = other_book::load(&path, cancelled)?;
+                let book = other_book::load(&path, cancelled, &|path, wrong| asker.ask(path, wrong))?;
                 (path, book)
             }
             Self::Open { path, book, recalc } => (path, other_book::from_open(*book, recalc)),
@@ -157,12 +162,12 @@ impl SheetPair {
     }
 
     /// 开始读另一个文件。正在读的那个作废。
-    pub(super) fn load(&mut self, source: Result<OtherSource, String>) {
+    pub(super) fn load(&mut self, source: Result<OtherSource, String>, asker: Asker) {
         self.file_error.clear();
         match source {
             Ok(source) => {
                 let name = file_name(source.path());
-                let job = SplitJob::spawn(move |ctl| source.load(&|| ctl.is_cancelled()));
+                let job = SplitJob::spawn(move |ctl| source.load(&|| ctl.is_cancelled(), &asker));
                 self.loading = Some((name, job));
             }
             Err(e) => self.file_error = e,

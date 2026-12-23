@@ -5979,6 +5979,9 @@ pub struct Workbook {
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
+    /// 受邀加入的共享工作簿，主持人那份设了打开密码。密码不随协作发送，
+    /// 本机另存前据此提醒用户给副本设密码。
+    pub host_has_open_password: bool,
     pub(crate) package_revision: PackageRevision,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
@@ -6015,6 +6018,16 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    /// 用户设了打开密码。Office 默认密码不算，那种文件谁都能直接打开。
+    pub fn has_open_password(&self) -> bool {
+        self.encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
+    /// 内容受打开密码保护：已经设了密码，或磁盘上的原文件还带着密码。
+    pub fn password_protected(&self) -> bool {
+        self.has_open_password() || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
     /// Only after a shared save acknowledgement covers this exact workbook.
     /// A digest alone does not confirm the current tab order.
     pub fn confirm_biff8_saved_tabs(&mut self, digest: [u8; 32]) {
@@ -6131,6 +6144,7 @@ impl Workbook {
             decrypted: None,
             encryption: None,
             source_encryption: None,
+            host_has_open_password: false,
             xlsb_source: None,
             xlsb_baseline: None,
             package_revision: Default::default(),

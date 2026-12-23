@@ -1699,7 +1699,13 @@ mod tests {
 
         let ctx = egui::Context::default();
         // 1. Background external workbook probe resolves first sheet + used_bounds off UI thread
-        let probe_rx = SheetApp::spawn_consolidate_ext_probe(ext_path.clone(), false, ctx.clone());
+        let asker = crate::file_password::FilePasswords::default().asker(
+            0,
+            crate::file_password::Reader::Consolidate,
+            None,
+        );
+        let probe_rx =
+            SheetApp::spawn_consolidate_ext_probe(ext_path.clone(), false, asker, ctx.clone());
         let probed_ref = probe_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("ext probe reply")

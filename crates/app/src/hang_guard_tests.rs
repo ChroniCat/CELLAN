@@ -109,6 +109,9 @@ fn compare_file_loads_in_background_and_last_choice_wins() {
             &mut app.doc.compare,
             &mut app.status,
             path.to_owned(),
+            app.dialogs.security.file_passwords.asker(
+                app.doc_uid, crate::file_password::Reader::Compare, None,
+            ),
             None,
         );
     };

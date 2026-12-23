@@ -1,8 +1,10 @@
 //! 「两表核对」「查找录入」从另一个文件取数：只读，不改那个文件。
 
+use crate::crypto::OpenDenied;
 use crate::formula::{date_to_serial_in, serial_to_date_in};
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 use crate::style::is_calendar_format;
+use crate::xlsx::LoadDiag;
 use anyhow::{Result, anyhow, bail, ensure};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -14,8 +16,33 @@ pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "xlsb", "csv", "tsv"];
 /// 文本文件的体积上限。
 const MAX_TEXT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// 向用户要某个文件的打开密码。第二个参数为真时，上次给的不对。用户不给就返回 `None`。
+/// 会一直等到有答复，只能在后台线程里调用。
+pub type AskPassword<'a> = &'a dyn Fn(&Path, bool) -> Option<String>;
+
+/// 读取另一个工作簿，有打开密码就问用户，答错了接着问。
+pub fn load_workbook(path: &Path, ask: AskPassword<'_>) -> Result<(Workbook, LoadDiag)> {
+    if !crate::crypto::needs_password(path) {
+        return crate::xlsx::load_diag(path);
+    }
+    let mut wrong = false;
+    loop {
+        let Some(password) = ask(path, wrong) else {
+            return Err(OpenDenied::NoPassword.into());
+        };
+        match crate::xlsx::load_with_password_diag(path, &password) {
+            Err(e) if OpenDenied::of(&e) == Some(OpenDenied::WrongPassword) => wrong = true,
+            result => return result,
+        }
+    }
+}
+
 /// 读取一个文件。没算完的公式先算好，取到的才是最新结果。
-pub fn load(path: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Workbook> {
+pub fn load(
+    path: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    ask: AskPassword<'_>,
+) -> Result<Workbook> {
     if let Err(e) = std::fs::File::open(path) {
         match e.kind() {
             ErrorKind::NotFound => bail!("找不到这个文件，可能已经移动、改名或删除"),
@@ -26,12 +53,10 @@ pub fn load(path: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Workbo
     let mut book = if matches!(ext.as_str(), "csv" | "tsv") {
         load_text(path, ext == "tsv", cancelled)?
     } else {
-        ensure!(
-            !crate::crypto::needs_password(path),
-            "文件有打开密码。请先在 CELLAN 里打开它，再回来选择"
-        );
-        let (book, diag) = crate::xlsx::load_diag(path)
-            .map_err(|e| anyhow!("文件已损坏，或不是表格文件（{}）", e.root_cause()))?;
+        let (book, diag) = load_workbook(path, ask).map_err(|e| match OpenDenied::of(&e) {
+            Some(denied) => denied.into(),
+            None => anyhow!("文件已损坏，或不是表格文件（{}）", e.root_cause()),
+        })?;
         ensure!(!diag.has_fatal(), "没有完整读出这个文件：{}", diag.summary());
         book
     };
@@ -274,7 +299,7 @@ mod tests {
         let (gbk, _, _) = encoding_rs::GB18030.encode(body);
         for bytes in [body.as_bytes(), &gbk] {
             std::fs::write(&path, bytes).unwrap();
-            let book = load(&path, &|| false).unwrap();
+            let book = load(&path, &|| false, &|_, _| None).unwrap();
             let sh = &book.sheets[0];
             assert_eq!(sh.value(1, 0), Value::text("001"));
             assert_eq!(sh.value(2, 0), Value::text("020"));
@@ -282,7 +307,7 @@ mod tests {
             assert_eq!(sh.value(2, 1).display(), "他说\"好\"");
             assert_eq!(sh.value(1, 2), Value::Number(12.5));
         }
-        assert!(load(&path, &|| true).is_err(), "取消后不再返回内容");
-        assert!(load(&dir.path().join("没有.xlsx"), &|| false).is_err());
+        assert!(load(&path, &|| true, &|_, _| None).is_err(), "取消后不再返回内容");
+        assert!(load(&dir.path().join("没有.xlsx"), &|| false, &|_, _| None).is_err());
     }
 }

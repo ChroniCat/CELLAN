@@ -734,6 +734,9 @@ pub(crate) fn save_committed<H: DocIoHost>(
         *host.io_mut().0.status = msg;
         return;
     }
+    if ask_guest_copy_password(host, force_dialog, &mut chosen) {
+        return;
+    }
     let save_host_info = save_host(host);
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
@@ -771,8 +774,55 @@ pub(crate) fn save_committed<H: DocIoHost>(
     *c.status = started.unwrap_or_else(|message| message);
 }
 
+/// 主持人的原文件有打开密码，而密码不会发给受邀者。另存到本机前先问副本要不要加密，
+/// 位置保留在对话框里，答完接着存。返回真表示已经在问。
+fn ask_guest_copy_password(
+    host: &mut impl DocIoHost,
+    force_dialog: bool,
+    chosen: &mut Option<sheetcore::xlsx::SaveTarget>,
+) -> bool {
+    let (c, _) = host.io_ref();
+    if !c.wb.host_has_open_password || c.wb.has_open_password() {
+        return false;
+    }
+    let uid = c.doc_uid;
+    let Some(target) = chosen.take() else { return false };
+    let dialog = super::dialogs::EncryptDialog::guest_copy(uid, force_dialog, target);
+    *host.security_dialogs_mut().2 = Some(dialog);
+    true
+}
+
+/// 用户答完副本要不要加密，按选好的位置保存。没存成就不留下密码。
+pub(crate) fn save_guest_copy(
+    host: &mut impl DocIoHost,
+    force_dialog: bool,
+    target: sheetcore::xlsx::SaveTarget,
+    password: Option<String>,
+) {
+    let before = host.io_ref().0.wb.encryption.clone();
+    if let Some(password) = password {
+        host.io_mut().0.wb.encryption =
+            Some(sheetcore::crypto::EncryptionSettings::new(password));
+    }
+    save_after_media(host, force_dialog, Some(target));
+    let (c, _) = host.io_mut();
+    if c.tasks.saving.is_none() {
+        c.wb.encryption = before;
+    }
+}
+
 /// Resume a local Save-As that was deferred until remote media backfill finished.
 pub(crate) fn resume_deferred_media_save<H: DocIoHost>(
+    host: &mut H,
+    force_dialog: bool,
+    mut chosen: Option<sheetcore::xlsx::SaveTarget>,
+) {
+    if !ask_guest_copy_password(host, force_dialog, &mut chosen) {
+        save_after_media(host, force_dialog, chosen);
+    }
+}
+
+fn save_after_media<H: DocIoHost>(
     host: &mut H,
     force_dialog: bool,
     chosen: Option<sheetcore::xlsx::SaveTarget>,
@@ -3202,6 +3252,32 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             (uid, original)
         }
     };
+    let needs_guest_password = {
+        let (c, _) = host.io_ref();
+        let wb = match &c.workspace.tabs[idx] {
+            TabSlot::Active => c.wb,
+            TabSlot::Parked(doc) => &doc.core.wb,
+        };
+        (choose_path || wb.path.is_none()) && wb.host_has_open_password && !wb.has_open_password()
+    };
+    if needs_guest_password {
+        // 要先问副本加不加密，走普通的另存为。关闭先停下，存好后再关。
+        if idx != host.io_ref().0.workspace.active_tab {
+            tabs::switch_tab(host, idx);
+        }
+        save(host, true);
+        if host.security_dialogs_mut().2.is_some() {
+            let workspace = host.io_mut().0.workspace;
+            workspace.save_all_before_exit = false;
+            workspace.resume_exit_after_close_choice = false;
+            workspace.pending_tab_closes.retain(|&pending| pending != uid);
+            workspace.tab_close_confirm = None;
+        } else if host.io_ref().0.tasks.saving.is_none() {
+            let status = host.io_mut().0.status.clone();
+            pause_close(host, uid, Some(status));
+        }
+        return;
+    }
     let mut paths = other_document_paths(host, idx);
     // Choosing a rescue copy must never grant permission to overwrite the source.
     if choose_path {

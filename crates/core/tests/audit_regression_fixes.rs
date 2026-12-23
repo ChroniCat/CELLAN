@@ -202,7 +202,7 @@ fn crypto_and_patch_reject_malformed_inputs_without_panicking() {
     for u in "EncryptionInfo".encode_utf16() {
         fake.extend_from_slice(&u.to_le_bytes());
     }
-    assert!(!sheetcore::crypto::needs_password_bytes(&fake));
+    assert!(!sheetcore::crypto::is_encrypted_bytes(&fake));
 
     // patch::has_entry on corrupt file must return false, not panic
     let dir = std::env::temp_dir().join(format!("sc_audit_patch_{}", std::process::id()));

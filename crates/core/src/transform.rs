@@ -318,6 +318,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         calc_max_change,
         encryption,
         source_encryption,
+        host_has_open_password,
         package_revision,
         xlsb_source,
         xlsb_baseline,
@@ -377,6 +378,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(calc_max_change, FieldCoordPolicy::CoordFree);
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
+    assert_field_policy(host_has_open_password, FieldCoordPolicy::CoordFree);
     assert_field_policy(package_revision, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_baseline, FieldCoordPolicy::CoordFree);
