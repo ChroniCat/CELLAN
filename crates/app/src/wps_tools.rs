@@ -2813,6 +2813,7 @@ impl SheetApp {
         if !lp.is_current(self) || lp.cells.is_empty() {
             return;
         }
+        lp.popup_open = false;
         let si = lp.target.sheet;
         if mode == 9 && !lp.can_paste_validation_only(self.wb.sheet(si)) {
             self.status = "所选来源和目标均不包含数据验证".into();
@@ -3011,19 +3012,21 @@ impl SheetApp {
             self.sel = (r0, c0);
             self.sel_end = (new_rect.2, new_rect.3);
         }
-        self.editor.last_paste = Some(LastPasteState {
+        self.install_last_paste(Some(LastPasteState {
             before_runs, declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,
             dv: lp.dv,
             target: lp.target,
+            generation: self.doc_gen,
+            selection: self.paste_selection_stamp(),
             rect: new_rect,
             original_rows: lp.original_rows,
             cells: lp.cells,
             mode,
             before: new_before,
             popup_open: false,
-        });
+        }));
     }
 }
 

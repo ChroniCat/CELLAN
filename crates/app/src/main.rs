@@ -3522,9 +3522,15 @@ impl SheetApp {
     fn receive_host_save(&mut self, clock: u64) { doc_io::save::receive_host_save(self, clock); }
     fn receive_host_save_with_watermark(&mut self, clock: u64, watermark_seq: Option<u64>) { doc_io::save::receive_host_save_with_watermark(self, clock, watermark_seq); }
     fn format_save_error_detail(wb: &Workbook, error: String) -> String { doc_io::save::format_save_error_detail(wb, error) }
-    fn save(&mut self, force_dialog: bool) { doc_io::save::save(self, force_dialog); }
+    fn save(&mut self, force_dialog: bool) {
+        self.dismiss_last_paste();
+        doc_io::save::save(self, force_dialog);
+    }
     pub(crate) fn request_host_save(&mut self) -> bool { doc_io::save::request_host_save(self) }
-    fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) { doc_io::save::save_with_certificate(self, force_dialog, certificate); }
+    fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) {
+        self.dismiss_last_paste();
+        doc_io::save::save_with_certificate(self, force_dialog, certificate);
+    }
     fn save_host(&self) -> Option<(String, u64, Option<(u64, usize)>)> { doc_io::save::save_host(self) }
     fn check_save_host(path: &std::path::Path, my_session: Option<&str>) -> Option<String> { doc_io::save::check_save_host(path, my_session) }
     fn other_document_paths(&self, owner: usize) -> Vec<PathBuf> { doc_io::save::other_document_paths(self, owner) }
@@ -8679,6 +8685,31 @@ impl SheetApp {
         self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
+        // 粘贴选项下拉菜单展开时，首次按 Esc 仅收起菜单，不误清剪贴板蚂蚁线。
+        if !dispatch_ctx.editing
+            && !dispatch_ctx.dialog_modal
+            && !dispatch_ctx.ctx_menu_open
+            && !dispatch_ctx.palette_open
+            && !dispatch_ctx.filter_popup_open
+            && !dispatch_ctx.pivot_grid_filter_open
+            && !self.chrome.file_menu_open
+            && !dispatch_ctx.has_active_drag
+            && snap.key_pressed(Key::Escape)
+            && self
+                .editor
+                .last_paste
+                .as_ref()
+                .is_some_and(|lp| lp.popup_open && lp.is_current(self))
+        {
+            self.sync_alt_chord_on_bypass(&snap);
+            if let Some(lp) = self.editor.last_paste.as_mut() {
+                lp.popup_open = false;
+            }
+            ui_kit::clear_popup_dismiss_pass(ctx, egui::Id::new("wps_paste_badge_pop").with("pass"));
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            return;
+        }
+
         // 阶段 0：模态门禁前的全局高频键与焦点协调
         let pre = key_dispatch::classify_pre_modal(&dispatch_ctx, &snap);
         if pre.toggle_ribbon_collapsed {
@@ -8816,6 +8847,7 @@ impl SheetApp {
                 self.sync_alt_chord_on_bypass(&snap);
                 let had_clip = self.clipboard.clip.is_some();
                 let had_extra = !self.doc.view.extra_sel.is_empty();
+                self.dismiss_last_paste();
                 if had_clip {
                     self.clear_internal_clip();
                     self.clipboard.clip_copied_at = None;
@@ -9305,6 +9337,16 @@ impl SheetApp {
             }
             if self.interaction.canvas_focus().objects().is_some() {
                 self.clear_canvas_focus();
+                return;
+            }
+            if self.editor.last_paste.is_some()
+                && !self.chrome.palette_open
+                && !self.chrome.file_menu_open
+                && self.dialogs.data.filter_popup.is_none()
+                && self.pivot_ui.grid_filter.is_none()
+            {
+                self.dismiss_last_paste();
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                 return;
             }
         }
@@ -13452,6 +13494,7 @@ impl SheetApp {
         self.clear_flash_ghost();
         self.editor.flash_pending = None;
         self.editor.flash_job = None;
+        self.dismiss_last_paste();
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         self.chart_studio.inline_title_modal = None;

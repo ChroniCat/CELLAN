@@ -139,6 +139,7 @@ impl SheetApp {
             return;
         }
         self.clear_formula_pick_state();
+        self.dismiss_last_paste();
         self.editor.edit_doc_uid = Some(self.doc_uid);
         self.editor.edit_sheet = Some(self.sheet_idx);
         self.editor.edit_sel = Some((r, c));
