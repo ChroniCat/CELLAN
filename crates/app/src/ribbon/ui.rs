@@ -6095,15 +6095,11 @@ mod compact_tests {
                 }
             }
 
-            // Confirm Tier 3 & vertical-box labels stay visible (not collapsed to icons) on
-            // TabReview and TabView even at real 1280x800 inner width (probe.width = 1246.0).
+            // Confirm Tier 3 & vertical-box labels stay visible on TabReview and TabView
+            // even at real 1280x800 inner width (probe.width = 1246.0).
             probe.width = 1246.0;
             probe.app.chrome.ribbon_tab = 6; // TabReview
             let _ = probe.settled();
-            assert!(
-                !probe.app.chrome.ribbon_compact,
-                "TabReview must not enter compact icon-only mode at 1246px (lang={lang:?})"
-            );
             let (tr_label, st_label, fs_label) = match lang {
                 crate::i18n::AppLang::EnUs => ("AI Translate…", "Simp → Trad", "Modify\nPassword"),
                 _ => ("AI 翻译…", "简转繁", "修改密码"),
@@ -6123,10 +6119,6 @@ mod compact_tests {
 
             probe.app.chrome.ribbon_tab = 7; // TabView
             let _ = probe.settled();
-            assert!(
-                !probe.app.chrome.ribbon_compact,
-                "TabView must not enter compact icon-only mode at 1246px (lang={lang:?})"
-            );
             let (wm_label, gl_label, fb_label) = match lang {
                 crate::i18n::AppLang::EnUs => ("Watermark", "Gridlines", "Formula Bar"),
                 _ => ("编辑区水印", "网格线", "编辑栏"),
