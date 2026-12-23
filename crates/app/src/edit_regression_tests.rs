@@ -13531,6 +13531,23 @@ fn loading_overlay_draws_scrim_card_and_half_progress() {
         .expect("没有进度填充");
     let ratio = fill.0.width() / track.0.width();
     assert!((ratio - 0.5).abs() < 0.05, "进度条比例 {ratio} 不是 0.5");
+
+    // 取消按钮要画在卡片之上，否则能点却看不见
+    let mut painted = Vec::new();
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        painted = ctx.run(raw, |ctx| {
+            crate::ui_kit::loading_overlay_cancellable(ctx, "正在打开", "a.xlsx", Some(0.5), true);
+        }).shapes;
+    }
+    let card = painted.iter().rposition(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.fill == pal.dialog_bg && r.rect.width() > 300.0)).expect("没有卡片");
+    let cancel = painted.iter().position(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text().contains("Esc"))).expect("没有取消按钮");
+    assert!(cancel > card, "取消按钮被卡片盖住：{cancel} < {card}");
 }
 
 #[test]

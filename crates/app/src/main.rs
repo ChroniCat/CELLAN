@@ -2479,7 +2479,14 @@ enum OpenMsg {
 }
 
 fn open_load_stage_label(ctrl: &sheetcore::xlsx::LoadControl) -> Option<&'static str> {
-    ctrl.stage_label()
+    let zh = ctrl.stage_label()?;
+    Some(crate::i18n::pick(zh, match ctrl.stage() {
+        sheetcore::xlsx::LOAD_STAGE_READING => "Reading workbook structure",
+        sheetcore::xlsx::LOAD_STAGE_OFFICE_CONVERT => "Converting with local Office",
+        sheetcore::xlsx::LOAD_STAGE_PARSING => "Parsing worksheet data",
+        sheetcore::xlsx::LOAD_STAGE_VERIFYING => "Verifying workbook integrity",
+        _ => "Preparing to display",
+    }))
 }
 
 fn open_display_name(label: &str) -> String {
@@ -2503,9 +2510,12 @@ fn format_open_overlay<'a>(
     prog: Option<f32>,
     secs: f32,
 ) -> (&'a str, String) {
-    let title = stage.unwrap_or("正在打开");
+    let en = crate::i18n::is_en();
+    let title = stage.unwrap_or(crate::i18n::pick("正在打开", "Opening"));
     let short_name = open_display_name(label);
     let detail = match prog {
+        Some(p) if en => format!("{short_name} ({:.0}%, {secs:.1}s elapsed)", p * 100.0),
+        None if en => format!("{short_name} ({secs:.1}s elapsed)"),
         Some(p) => format!("{short_name}（{:.0}%，已等待 {secs:.1}s）", p * 100.0),
         None => format!("{short_name}（已等待 {secs:.1}s）"),
     };
@@ -2923,7 +2933,6 @@ impl SheetApp {
                 ribbon_sub: None,
                 ribbon_collapsed: debug_flags::is_set("SC_RIB_COLLAPSE"),
                 ribbon_group_w: std::collections::HashMap::new(),
-                ribbon_compact: false,
                 keytips: debug_flags::is_set("SC_KEYTIPS"),
                 keytip_tab: None,
                 keytip_prefix: String::new(),

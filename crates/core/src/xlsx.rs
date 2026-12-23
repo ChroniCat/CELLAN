@@ -419,6 +419,8 @@ pub const LOAD_STAGE_READING: u8 = 1;
 pub const LOAD_STAGE_OFFICE_CONVERT: u8 = 2;
 pub const LOAD_STAGE_PARSING: u8 = 3;
 pub const LOAD_STAGE_VERIFYING: u8 = 4;
+/// 工作表字节已读完，正在合并样式、对象并交给界面。此后没有可量化的进度。
+pub const LOAD_STAGE_FINISHING: u8 = 5;
 
 /// 异步打开工作簿时的字节级进度、阶段提示与取消控制柄。
 #[derive(Debug, Default)]
@@ -447,7 +449,16 @@ impl LoadControl {
     }
 
     pub fn stage(&self) -> u8 {
-        self.stage.load(std::sync::atomic::Ordering::Relaxed)
+        let stage = self.stage.load(std::sync::atomic::Ordering::Relaxed);
+        if matches!(stage, LOAD_STAGE_NONE | LOAD_STAGE_PARSING) && self.bytes_finished() {
+            return LOAD_STAGE_FINISHING;
+        }
+        stage
+    }
+
+    fn bytes_finished(&self) -> bool {
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        total > 0 && self.done.load(std::sync::atomic::Ordering::Relaxed) >= total
     }
 
     pub fn stage_label(&self) -> Option<&'static str> {
@@ -456,13 +467,15 @@ impl LoadControl {
             LOAD_STAGE_OFFICE_CONVERT => Some("正在调用本机 Office 转换原生格式"),
             LOAD_STAGE_PARSING => Some("正在解析工作表数据"),
             LOAD_STAGE_VERIFYING => Some("正在核验工作簿完整性"),
+            LOAD_STAGE_FINISHING => Some("正在准备显示"),
             _ => None,
         }
     }
 
+    /// 工作表字节的读取比例。读完后返回 `None`：后续步骤无法量化，不能让界面停在 100%。
     pub fn progress(&self) -> Option<f32> {
         let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
-        if total == 0 {
+        if total == 0 || self.bytes_finished() || self.stage() == LOAD_STAGE_FINISHING {
             return None;
         }
         let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
@@ -1635,6 +1648,9 @@ fn load_rust_inner_opts<'a>(
                     zip_has_drawing || zip_has_sheet_rels,
                     ctrl.as_deref(),
                 );
+                if let Some(c) = ctrl.as_deref() {
+                    c.set_stage(LOAD_STAGE_FINISHING);
+                }
                 let (styles_back, ids_back, canon_back) = style_lookup.into_inner();
                 wb.styles = styles_back;
                 style_ids = ids_back;
@@ -7429,6 +7445,9 @@ fn try_load_ooxml_from_memory(
         zip_has_drawing || zip_has_sheet_rels,
         ctrl,
     );
+    if let Some(c) = ctrl {
+        c.set_stage(LOAD_STAGE_FINISHING);
+    }
     let (styles_back, mut style_ids, canonical_style_xfs) = style_lookup.into_inner();
     wb.styles = styles_back;
     let loaded = match loaded_res {

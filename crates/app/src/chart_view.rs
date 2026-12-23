@@ -6159,6 +6159,8 @@ fn paint_chart_quick_bar(
     egui::Area::new(egui::Id::new(("chart_quick_bar", chart.uid.raw())))
         .order(egui::Order::Middle)
         .fixed_pos(bar_pos)
+        // 不给尺寸时，首帧会按默认的大块区域占位，挡住图表边缘的拖动手柄
+        .default_size(Vec2::new(bar_width, bar_h))
         .interactable(true)
         .show(painter.ctx(), |ui| {
             let (bar_r, bg_resp) =
@@ -6419,6 +6421,7 @@ fn paint_chart_side_buttons(
     egui::Area::new(egui::Id::new(("chart_side_buttons", chart.uid.raw())))
         .order(egui::Order::Foreground)
         .fixed_pos(strip_pos)
+        .default_size(strip_rect.size())
         .interactable(true)
         .show(painter.ctx(), |ui| {
             let (area_r, bg_resp) =

@@ -25,7 +25,7 @@
 
 1. 在 [selection_edit.rs](../crates/app/src/selection_edit.rs) 定义命令、标签和参数。大写命令只需要将 `str::to_uppercase` 传给 `host.transform_plain_text`。新增类似命令时无需复制遍历、锁检查和提交逻辑。
 2. [tx_exec.rs](../crates/app/src/tx_exec.rs) 是宿主适配器。它稀疏扫描已存储单元格，按坐标去重，跳过自动筛选隐藏行，包含手动隐藏行。内容变换只改直接输入的常量。格式变换可改数值公式与数值溢出结果的显示，保留实际输入。多选区作为一次操作提交。
-3. 在 [功能区资源](../crates/app/assets/ribbon/customUI.xml) 和 [动作分发](../crates/app/src/ribbon/actions.rs) 注册同一个命令名。需要参数时，参考[参数窗口](../crates/app/src/app_dialogs/data.rs)捕获工作表和选区，确认时重新校验。取消、切表、插行或目标失效不能写入旧坐标。
+3. 在 [功能区资源](../crates/app/assets/ribbon/customUI.xml) 和 [动作分发](../crates/app/src/ribbon/actions.rs) 注册同一个命令名。需要参数时，参考[参数窗口](../crates/app/src/app_dialogs/data.rs)捕获工作表和选区，确认时重新校验。取消、切表、插行或目标失效不能写入旧坐标。新增带文字的小按钮时，同时看窄窗效果：最短标签登记在 [`narrow_label`](../crates/app/src/ribbon/ui.rs)，放不下的组整组收起，不能只剩图标（`narrow_ribbon_keeps_text_on_every_visible_labelled_button`）。
 4. 在 [行为契约](../crates/app/src/edit_contract_tests.rs) 的 `CASES` 登记真实调用、输入、预期值和目标格式。预期值独立给出。至少加入一条从功能区触发的测试，并为新类型补充特殊边界。把必跑测试逐项登记到[数据完整性脚本](../scripts/test-data-integrity.ps1)，名称缺失或只匹配到零项都应失败。
 
 ## 产品验收

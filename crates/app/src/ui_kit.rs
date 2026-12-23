@@ -4315,10 +4315,12 @@ pub fn loading_overlay_cancellable(
         (false, false) => 116.0,
     };
     let card = egui::Rect::from_center_size(body.center(), Vec2::new(card_w, card_h));
-    // 直接绘入高优先级 Tooltip 层，确保首帧即刻可见不闪空；随后由同层透明 Area 承接遮罩拦截与取消按钮
+    // 直接绘入高优先级 Tooltip 层，确保首帧即刻可见不闪空。必须与下面承接遮罩拦截和取消按钮的
+    // Area 用同一个图层：另开图层会排到 Area 之后绘制，把取消按钮盖住。
+    let layer = egui::Id::new("loading_overlay_block");
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("loading_overlay"),
+        layer,
     ));
     p.rect_filled(body, 0.0, pal.dialog_scrim);
     let card_shape = egui::Frame::NONE
@@ -4383,7 +4385,7 @@ pub fn loading_overlay_cancellable(
         let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * pct, bar.height()));
         p.rect_filled(fill, 2.5, pal.accent);
     }
-    let _ = egui::Area::new(egui::Id::new("loading_overlay_block"))
+    let _ = egui::Area::new(layer)
         .order(egui::Order::Tooltip)
         .fixed_pos(body.min)
         .default_size(body.size())
@@ -4398,9 +4400,9 @@ pub fn loading_overlay_cancellable(
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(btn_row)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
                 );
-                child.horizontal_centered(|ui| {
+                child.vertical_centered(|ui| {
                     if secondary_button(ui, crate::i18n::pick("取消 (Esc)", "Cancel (Esc)"))
                         .clicked()
                     {

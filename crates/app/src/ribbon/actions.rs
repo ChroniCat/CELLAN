@@ -500,7 +500,9 @@ impl SheetApp {
             "InsertWorkbookLinks" | "DataWorkbookLinks" => {
                 let n = self.wb.links.len();
                 if n > 0 {
-                    st.label = Some(format!("链接 {n}"));
+                    // 插入页与“超链接”相邻，须写明是外部链接
+                    let name = if id == "InsertWorkbookLinks" { "外部链接" } else { "链接" };
+                    st.label = Some(format!("{name} {n}"));
                 }
             }
             "AreaLabel" => {

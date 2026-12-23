@@ -306,6 +306,9 @@ pub fn tr_dynamic_label(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("在线 ") {
         return format!("Online {rest}");
     }
+    if let Some(rest) = raw.strip_prefix("外部链接 ") {
+        return format!("Workbook Links {rest}");
+    }
     if let Some(rest) = raw.strip_prefix("链接 ") {
         return format!("Links {rest}");
     }
