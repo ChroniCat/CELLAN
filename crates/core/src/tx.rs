@@ -40,10 +40,16 @@ pub enum SheetTabIntent {
     /// Append prepared worksheets after the last tab as one atomic, single-undo change.
     AppendMany { sheets: Vec<Sheet> },
     Insert { index: usize, sheet: Box<Sheet> },
+    /// Replace an existing worksheet in place at `index` as one reversible step (e.g. Directory refresh).
+    Replace { index: usize, sheet: Box<Sheet> },
     Delete { index: usize },
+    /// Delete multiple worksheets atomically as one single-undo change (must leave >= 1 visible sheet).
+    DeleteMany { indices: Vec<usize> },
     Move { from: usize, to: usize },
     Rename { index: usize, name: String },
     Duplicate { from: usize, to: usize, name: String },
+    /// Duplicate multiple worksheets (appending at the end) as one single-undo change.
+    DuplicateMany { items: Vec<(usize, String)> },
     Visibility {
         index: usize,
         visibility: crate::model::SheetVisibility,
@@ -681,10 +687,15 @@ impl TxIntent {
                     "新建工作表".into()
                 }
                 SheetTabIntent::Insert { .. } => "插入工作表".into(),
-                SheetTabIntent::Delete { .. } => "删除工作表".into(),
+                SheetTabIntent::Replace { .. } => "更新工作表".into(),
+                SheetTabIntent::Delete { .. } | SheetTabIntent::DeleteMany { .. } => {
+                    "删除工作表".into()
+                }
                 SheetTabIntent::Move { .. } => "移动工作表".into(),
                 SheetTabIntent::Rename { .. } => "重命名工作表".into(),
-                SheetTabIntent::Duplicate { .. } => "复制工作表".into(),
+                SheetTabIntent::Duplicate { .. } | SheetTabIntent::DuplicateMany { .. } => {
+                    "复制工作表".into()
+                }
                 SheetTabIntent::Visibility { visibility, .. } => match visibility {
                     crate::model::SheetVisibility::Visible => "取消隐藏工作表".into(),
                     crate::model::SheetVisibility::Hidden
@@ -1080,6 +1091,24 @@ impl fmt::Debug for StructureHistory {
 
 /// Reversible sheet-tab mutation payload stored inside `TxDelta::SheetTab`.
 #[derive(Debug)]
+pub struct DeletedTabStep {
+    pub index: usize,
+    pub identity: u64,
+    pub sheet: Option<Box<Sheet>>,
+    pub local_names: Vec<(String, Option<usize>, String)>,
+    pub references: RenameReferences,
+    pub pivots: DeletedSheetPivots,
+}
+
+#[derive(Debug)]
+pub struct InsertedTabStep {
+    pub index: usize,
+    pub identity: u64,
+    pub removed: Option<Box<Sheet>>,
+    pub pivots: DeletedSheetPivots,
+}
+
+#[derive(Debug)]
 pub enum SheetTabChange {
     Append {
         removed: Option<Box<Sheet>>,
@@ -1094,11 +1123,23 @@ pub enum SheetTabChange {
         /// Pivot tables that left with the sheet when a duplicated sheet was undone.
         pivots: DeletedSheetPivots,
     },
+    Replace {
+        other: Box<Sheet>,
+        other_identity: u64,
+    },
     Delete {
         sheet: Option<Box<Sheet>>,
         local_names: Vec<(String, Option<usize>, String)>,
         references: RenameReferences,
         pivots: DeletedSheetPivots,
+    },
+    /// Batch deletion steps recorded in execution order (strictly descending index).
+    DeleteMany {
+        steps: Vec<DeletedTabStep>,
+    },
+    /// Batch duplication steps appended at the end in execution order (ascending index).
+    DuplicateMany {
+        steps: Vec<InsertedTabStep>,
     },
     Move {
         from: usize,
@@ -3154,11 +3195,56 @@ impl WorkbookTx {
                     }
                     Ok(())
                 }
+                SheetTabIntent::Replace { index, sheet } => {
+                    if *index >= wb.sheets.len() {
+                        return Err(TxError::InvalidSheet);
+                    }
+                    if !crate::sheet_ops::valid_name(wb, Some(*index), &sheet.name) {
+                        return Err(TxError::InvalidSheetName);
+                    }
+                    let target_id = wb.sheets[*index].identity;
+                    if wb.pivots.iter().any(|p| p.target_sheet == *index)
+                        || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
+                    {
+                        return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                    }
+                    if sheet.is_hidden()
+                        && !wb
+                            .sheets
+                            .iter()
+                            .enumerate()
+                            .any(|(i, s)| i != *index && !s.is_hidden())
+                    {
+                        return Err(TxError::CannotDeleteLastSheet);
+                    }
+                    Ok(())
+                }
                 SheetTabIntent::Delete { index } => {
                     if *index >= wb.sheets.len() {
                         return Err(TxError::InvalidSheet);
                     }
                     if wb.sheets.len() <= 1 {
+                        return Err(TxError::CannotDeleteLastSheet);
+                    }
+                    Ok(())
+                }
+                SheetTabIntent::DeleteMany { indices } => {
+                    if indices.is_empty() {
+                        return Err(TxError::NoOp);
+                    }
+                    let mut seen = std::collections::HashSet::with_capacity(indices.len());
+                    for &idx in indices {
+                        if idx >= wb.sheets.len() || !seen.insert(idx) {
+                            return Err(TxError::InvalidSheet);
+                        }
+                    }
+                    if wb.sheets.len() <= seen.len()
+                        || !wb
+                            .sheets
+                            .iter()
+                            .enumerate()
+                            .any(|(i, s)| !seen.contains(&i) && !s.is_hidden())
+                    {
                         return Err(TxError::CannotDeleteLastSheet);
                     }
                     Ok(())
@@ -3192,6 +3278,27 @@ impl WorkbookTx {
                     let trimmed = name.trim();
                     if !crate::sheet_ops::valid_name(wb, None, trimmed) {
                         return Err(TxError::InvalidSheetName);
+                    }
+                    Ok(())
+                }
+                SheetTabIntent::DuplicateMany { items } => {
+                    if items.is_empty() {
+                        return Err(TxError::NoOp);
+                    }
+                    if wb.sheets.len().saturating_add(items.len()) > crate::sync::MAX_SHEET_INDEX {
+                        return Err(TxError::InvalidSheetName);
+                    }
+                    let mut planned = std::collections::HashSet::with_capacity(items.len());
+                    for (from, name) in items {
+                        if *from >= wb.sheets.len() {
+                            return Err(TxError::InvalidSheet);
+                        }
+                        let trimmed = name.trim();
+                        if !crate::sheet_ops::valid_name(wb, None, trimmed)
+                            || !planned.insert(trimmed.to_ascii_lowercase())
+                        {
+                            return Err(TxError::InvalidSheetName);
+                        }
                     }
                     Ok(())
                 }
@@ -5386,6 +5493,64 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
+            SheetTabIntent::Replace { index, sheet } => {
+                if index >= wb.sheets.len() {
+                    return Err(TxError::InvalidSheet);
+                }
+                if !crate::sheet_ops::valid_name(wb, Some(index), &sheet.name) {
+                    return Err(TxError::InvalidSheetName);
+                }
+                let target_id = wb.sheets[index].identity;
+                if wb.pivots.iter().any(|p| p.target_sheet == index)
+                    || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
+                {
+                    return Err(TxError::Conflict(CellShiftConflict::Pivot));
+                }
+                if sheet.is_hidden()
+                    && !wb
+                        .sheets
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| i != index && !s.is_hidden())
+                {
+                    return Err(TxError::CannotDeleteLastSheet);
+                }
+                let new_identity = sheet.identity;
+                let old_sheet = std::mem::replace(&mut wb.sheets[index], *sheet);
+                let old_identity = old_sheet.identity;
+                wb.calc_pending_sheets.remove(&index);
+                wb.dirty = true;
+                wb.bump_coord_epoch();
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index,
+                        identity: new_identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::Replace {
+                            other: Box::new(old_sheet),
+                            other_identity: old_identity,
+                        },
+                    },
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
+                    effects: TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: true,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets: vec![index],
+                        new_focus: Some((index, 0, 0)),
+                        external_ref_changes: Vec::new(),
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
             SheetTabIntent::Delete { index } => {
                 let three_d_order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let Some(rec) = crate::sheet_ops::delete_with_history(wb, index) else {
@@ -5445,6 +5610,85 @@ impl WorkbookTx {
                             old_name,
                             three_d_order,
                         }],
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::DeleteMany { mut indices } => {
+                indices.sort_unstable();
+                indices.reverse();
+                let active_id = wb.sheets.get(focus.0).map(|s| s.identity);
+                let mut steps = Vec::with_capacity(indices.len());
+                let mut meta = Vec::with_capacity(indices.len());
+                let mut external_ref_changes = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    let three_d_order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+                    let Some(rec) = crate::sheet_ops::delete_with_history(wb, idx) else {
+                        return Err(TxError::InvalidSheet);
+                    };
+                    let old_name = rec.sheet.name.clone();
+                    let identity = rec.sheet.identity;
+                    meta.push((idx, SheetMetaKind::SheetTab(SheetTabSync::Delete { index: idx })));
+                    external_ref_changes.push(crate::xlinks::ExternalRefChange::DeleteSheet {
+                        old_name,
+                        three_d_order,
+                    });
+                    steps.push(DeletedTabStep {
+                        index: idx,
+                        identity,
+                        sheet: Some(Box::new(rec.sheet)),
+                        local_names: rec.local_names,
+                        references: rec.references,
+                        pivots: rec.pivots,
+                    });
+                }
+                let first_index = steps[0].index;
+                let first_identity = steps[0].identity;
+                let new_focus = if let Some(id) = active_id
+                    && let Some(pos) = wb.sheets.iter().position(|s| s.identity == id && !s.is_hidden())
+                {
+                    (pos != focus.0).then_some((pos, focus.1, focus.2))
+                } else {
+                    let fallback = wb
+                        .sheets
+                        .iter()
+                        .position(|s| !s.is_hidden())
+                        .unwrap_or(0);
+                    Some((fallback, 0, 0))
+                };
+                let touched_sheets = (0..wb.sheets.len()).collect();
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index: first_index,
+                        identity: first_identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::DeleteMany { steps },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
+                    effects: TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: true,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets,
+                        new_focus,
+                        external_ref_changes,
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5612,6 +5856,68 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: Some((to, 0, 0)),
+                        external_ref_changes: Vec::new(),
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::DuplicateMany { items } => {
+                let first_to = wb.sheets.len();
+                let mut steps = Vec::with_capacity(items.len());
+                let mut meta = Vec::with_capacity(items.len());
+                for (from, name) in items {
+                    let trimmed = name.trim();
+                    let to = wb.sheets.len();
+                    if !crate::sheet_ops::duplicate_sheet_in_workbook(wb, from, to, trimmed) {
+                        return Err(TxError::InvalidSheetName);
+                    }
+                    let identity = wb.sheets[to].identity;
+                    meta.push((
+                        to,
+                        SheetMetaKind::SheetTab(SheetTabSync::Add {
+                            name: trimmed.to_owned(),
+                        }),
+                    ));
+                    steps.push(InsertedTabStep {
+                        index: to,
+                        identity,
+                        removed: None,
+                        pivots: DeletedSheetPivots::default(),
+                    });
+                }
+                let first_identity = steps[0].identity;
+                let touched_sheets = (first_to..wb.sheets.len()).collect();
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index: first_to,
+                        identity: first_identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::DuplicateMany { steps },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
+                    effects: TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: true,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets,
+                        new_focus: Some((first_to, 0, 0)),
                         external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,

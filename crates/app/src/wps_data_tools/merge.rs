@@ -1,0 +1,1691 @@
+//! 「合并多表」弹窗：四种合并模式、当前工作簿/多文件/整文件夹来源管理、后台预览与后台合并。
+//!
+//! 这里只读工作簿快照，不直接修改工作簿或引用宿主状态。
+//! 文件读取、文件夹扫描、预览统计和最终合并都在后台线程完成，支持随时取消；
+//! 落盘到当前工作簿由宿主通过统一事务（`SheetTabIntent::AppendMany`）单步提交。
+
+use super::pair::OtherSource;
+use super::split::{POLL, SplitJob, SplitView};
+use crate::i18n::{is_en, pick};
+use crate::ui_kit;
+use eframe::egui;
+use sheetcore::merge_tables::{
+    self, AggregateColumnSpec, AggregateFunc, DetectedColumn, ExternalBookSnapshot, HeaderMode,
+    MergeMode, MergeOptions, MergePreview, MergeProgress, MergeSnapshot, MergeTarget,
+};
+use sheetcore::model::{Sheet, Workbook};
+use sheetcore::other_book;
+use sheetcore::sheet_split::{self, SplitControl};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 宿主持有的已打开标签页快照，用于在添加文件或扫描文件夹时自动复用未保存修改。
+pub(super) struct OpenTabBook {
+    pub path: PathBuf,
+    pub book: Box<Workbook>,
+    pub recalc: bool,
+}
+
+/// 后台合并产出的最终结果，交由宿主统一提交。
+pub(super) enum MergeOutput {
+    Sheets {
+        sheets: Vec<Sheet>,
+        styles: sheetcore::style::StyleTable,
+        images: sheetcore::cell_images::Assets,
+        summary: String,
+    },
+    Workbook {
+        book: Box<Workbook>,
+        summary: String,
+    },
+}
+
+/// 弹窗向宿主发出的事件。
+pub(super) enum MergeEvent {
+    None,
+    Close,
+    PickFiles,
+    PickFolder,
+    ReloadFile(PathBuf),
+    Start,
+    Commit(MergeOutput),
+}
+
+struct ExternalFileEntry {
+    path: PathBuf,
+    file_name: String,
+    file_stem: String,
+    book: Arc<Workbook>,
+    selected_sheets: HashSet<u64>,
+    expanded: bool,
+    from_open_tab: bool,
+    generation: u64,
+}
+
+impl Drop for ExternalFileEntry {
+    fn drop(&mut self) {
+        let book = std::mem::replace(&mut self.book, Arc::new(Workbook::new_blank()));
+        if let Some(book) = Arc::into_inner(book) {
+            crate::recalc_sched::drop_large_workbook_and_collect(book);
+        }
+    }
+}
+
+impl ExternalFileEntry {
+    fn visible_sheets(&self) -> impl Iterator<Item = &Sheet> {
+        self.book.sheets.iter().filter(|s| !s.hidden)
+    }
+
+    fn selected_ordered_ids(&self) -> Vec<u64> {
+        self.visible_sheets()
+            .filter(|s| self.selected_sheets.contains(&s.identity))
+            .map(|s| s.identity)
+            .collect()
+    }
+}
+
+struct LoadedFileItem {
+    path: PathBuf,
+    file_name: String,
+    file_stem: String,
+    book: Arc<Workbook>,
+    from_open_tab: bool,
+}
+
+struct LoadBatchOutcome {
+    loaded: Vec<LoadedFileItem>,
+    warnings: Vec<String>,
+    /// 单文件重载时保留路径对应关系
+    reload_only: bool,
+}
+
+struct RunningJob<T> {
+    job: SplitJob<T>,
+    progress: Arc<MergeProgress>,
+    cancelled_flag: Arc<AtomicBool>,
+}
+
+impl<T: Send + 'static> RunningJob<T> {
+    fn spawn(
+        work: impl FnOnce(&SplitControl, &MergeProgress) -> anyhow::Result<T> + Send + 'static,
+    ) -> Self {
+        let progress = Arc::new(MergeProgress::new());
+        let p_worker = Arc::clone(&progress);
+        let job = SplitJob::spawn(move |ctl| work(ctl, &p_worker));
+        Self {
+            job,
+            progress,
+            cancelled_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled_flag.store(true, Ordering::Relaxed);
+        self.job.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled_flag.load(Ordering::Relaxed)
+    }
+
+    fn progress(&self) -> (usize, usize) {
+        self.progress.get()
+    }
+
+    fn poll(&self) -> Option<Result<T, String>> {
+        self.job.poll()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlanKey {
+    /// 当前工作簿选中工作表的 `(identity, cell_rev, style_rev, hidden_rev, hidden_user_rev)`
+    current_stamps: Vec<(u64, u64, u64, u64, u64)>,
+    /// 外部文件 `(path, generation, selected_sheet_ids)`
+    external_stamps: Vec<(PathBuf, u64, Vec<u64>)>,
+    recalc: bool,
+    room: bool,
+    options: MergeOptions,
+}
+
+struct PreviewState {
+    key: PlanKey,
+    result: Result<Arc<MergePreview>, String>,
+}
+
+pub(super) struct MergePanel {
+    current_title: String,
+    current_stem: String,
+    pub folder: Option<PathBuf>,
+    pub options: MergeOptions,
+    pub include_subfolders: bool,
+    pub selected_current: HashSet<u64>,
+    current_search: String,
+    manual_header_row: f64,
+    external_files: Vec<ExternalFileEntry>,
+    next_generation: u64,
+    file_warnings: Vec<String>,
+    loading: Option<RunningJob<LoadBatchOutcome>>,
+    planning: Option<(PlanKey, SplitJob<MergePreview>)>,
+    preview: Option<PreviewState>,
+    detected_columns: Vec<DetectedColumn>,
+    suggested_agg_keys: Vec<String>,
+    exec_job: Option<RunningJob<MergeOutput>>,
+    pub error: String,
+    #[cfg(test)]
+    preview_runs: usize,
+}
+
+impl MergePanel {
+    pub(super) fn new(
+        current_title: String,
+        current_path: Option<PathBuf>,
+        visible_sheets: &[u64],
+    ) -> Self {
+        let current_stem = current_path
+            .as_deref()
+            .map(merge_tables::path_stem)
+            .unwrap_or_else(|| current_title.clone());
+        let folder = current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        Self {
+            current_title,
+            current_stem,
+            folder,
+            options: MergeOptions::default(),
+            include_subfolders: false,
+            selected_current: visible_sheets.iter().copied().collect(),
+            current_search: String::new(),
+            manual_header_row: 1.0,
+            external_files: Vec::new(),
+            next_generation: 1,
+            file_warnings: Vec::new(),
+            loading: None,
+            planning: None,
+            preview: None,
+            detected_columns: Vec::new(),
+            suggested_agg_keys: Vec::new(),
+            exec_job: None,
+            error: String::new(),
+            #[cfg(test)]
+            preview_runs: 0,
+        }
+    }
+
+    /// 后台加载选中的外部文件（支持已打开标签页的未保存快照复用）。
+    pub(super) fn add_sources(&mut self, sources: Vec<Result<OtherSource, String>>) {
+        if sources.is_empty() {
+            return;
+        }
+        self.error.clear();
+        self.loading = Some(RunningJob::spawn(move |ctl, progress| {
+            progress.begin(sources.len());
+            let mut loaded = Vec::new();
+            let mut warnings = Vec::new();
+            for item in sources {
+                if ctl.is_cancelled() {
+                    anyhow::bail!("已取消读取");
+                }
+                match item {
+                    Err(msg) => warnings.push(msg),
+                    Ok(source) => match load_other_source(source, ctl) {
+                        Ok(file) => loaded.push(file),
+                        Err(e) => warnings.push(e),
+                    },
+                }
+                progress.step();
+            }
+            Ok(LoadBatchOutcome {
+                loaded,
+                warnings,
+                reload_only: false,
+            })
+        }));
+    }
+
+    /// 后台重新读取单个外部文件，成功后保留其原先勾选的工作表名。
+    pub(super) fn reload_source(&mut self, path: PathBuf, source: Result<OtherSource, String>) {
+        self.error.clear();
+        self.loading = Some(RunningJob::spawn(move |ctl, progress| {
+            progress.begin(1);
+            let mut loaded = Vec::new();
+            let mut warnings = Vec::new();
+            match source {
+                Err(msg) => warnings.push(format!("{}: {msg}", merge_tables::path_file_name(&path))),
+                Ok(src) => match load_other_source(src, ctl) {
+                    Ok(file) => loaded.push(file),
+                    Err(e) => warnings.push(e),
+                },
+            }
+            progress.step();
+            Ok(LoadBatchOutcome {
+                loaded,
+                warnings,
+                reload_only: true,
+            })
+        }));
+    }
+
+    /// 后台扫描整个文件夹并读取其中的全部受支持表格文件（跳过临时文件，复用已打开标签页未保存内容）。
+    pub(super) fn add_folder(
+        &mut self,
+        folder: PathBuf,
+        open_tabs: Vec<OpenTabBook>,
+        current_path: Option<PathBuf>,
+    ) {
+        self.folder = Some(folder.clone());
+        self.error.clear();
+        let recursive = self.include_subfolders;
+        self.loading = Some(RunningJob::spawn(move |ctl, progress| {
+            let scan = merge_tables::scan_folder_files(&folder, recursive, ctl)?;
+            let mut warnings = scan.warnings;
+            if scan.files.is_empty() {
+                warnings.push(if is_en() {
+                    format!("No supported spreadsheet files found in {}", folder.display())
+                } else {
+                    format!("文件夹 {} 中未找到可合并的表格文件", folder.display())
+                });
+                return Ok(LoadBatchOutcome {
+                    loaded: Vec::new(),
+                    warnings,
+                    reload_only: false,
+                });
+            }
+            progress.begin(scan.files.len());
+            let mut open_pool = open_tabs;
+            let mut loaded = Vec::new();
+            for path in scan.files {
+                if ctl.is_cancelled() {
+                    anyhow::bail!("已取消读取");
+                }
+                if current_path
+                    .as_ref()
+                    .is_some_and(|cp| crate::recent::same(cp, &path))
+                {
+                    warnings.push(format!(
+                        "{}（当前已打开文件，请直接在上方选择其工作表）",
+                        merge_tables::path_file_name(&path)
+                    ));
+                    progress.step();
+                    continue;
+                }
+                let open_pos = open_pool
+                    .iter()
+                    .position(|t| crate::recent::same(&t.path, &path));
+                let source = if let Some(idx) = open_pos {
+                    let tab = open_pool.swap_remove(idx);
+                    OtherSource::Open {
+                        path: tab.path,
+                        book: tab.book,
+                        recalc: tab.recalc,
+                    }
+                } else {
+                    OtherSource::Disk(path)
+                };
+                match load_other_source(source, ctl) {
+                    Ok(file) => loaded.push(file),
+                    Err(e) => warnings.push(e),
+                }
+                progress.step();
+            }
+            Ok(LoadBatchOutcome {
+                loaded,
+                warnings,
+                reload_only: false,
+            })
+        }));
+    }
+
+    fn poll_loading(&mut self) {
+        let Some(job) = &self.loading else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            return;
+        };
+        let cancelled = job.is_cancelled();
+        self.loading = None;
+        if cancelled {
+            return;
+        }
+        match result {
+            Ok(outcome) => {
+                if outcome.reload_only {
+                    self.file_warnings.clear();
+                }
+                for item in outcome.loaded {
+                    self.install_loaded_file(item);
+                }
+                for warn in outcome.warnings {
+                    if !self.file_warnings.contains(&warn) {
+                        self.file_warnings.push(warn);
+                    }
+                }
+            }
+            Err(e) => {
+                self.file_warnings.push(e);
+            }
+        }
+    }
+
+    fn install_loaded_file(&mut self, item: LoadedFileItem) {
+        let visible: Vec<(u64, String)> = item
+            .book
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| (s.identity, s.name.clone()))
+            .collect();
+        if visible.is_empty() {
+            self.file_warnings.push(format!(
+                "「{}」中没有可见的工作表",
+                item.file_name
+            ));
+            return;
+        }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+
+        if let Some(existing) = self
+            .external_files
+            .iter_mut()
+            .find(|f| crate::recent::same(&f.path, &item.path))
+        {
+            let prev_names: HashSet<String> = existing
+                .book
+                .sheets
+                .iter()
+                .filter(|s| existing.selected_sheets.contains(&s.identity))
+                .map(|s| s.name.to_lowercase())
+                .collect();
+            let mut next_selected: HashSet<u64> = visible
+                .iter()
+                .filter(|(_, name)| prev_names.contains(&name.to_lowercase()))
+                .map(|(id, _)| *id)
+                .collect();
+            if next_selected.is_empty() {
+                next_selected = visible.iter().map(|(id, _)| *id).collect();
+            }
+            existing.book = item.book;
+            existing.file_name = item.file_name;
+            existing.file_stem = item.file_stem;
+            existing.selected_sheets = next_selected;
+            existing.from_open_tab = item.from_open_tab;
+            existing.generation = generation;
+        } else {
+            let selected_sheets = visible.iter().map(|(id, _)| *id).collect();
+            let expanded = visible.len() > 1 && self.external_files.len() < 4;
+            self.external_files.push(ExternalFileEntry {
+                path: item.path,
+                file_name: item.file_name,
+                file_stem: item.file_stem,
+                book: item.book,
+                selected_sheets,
+                expanded,
+                from_open_tab: item.from_open_tab,
+                generation,
+            });
+        }
+    }
+
+    fn has_any_selected_source(&self, view: &SplitView<'_>) -> bool {
+        let cur = view
+            .book
+            .sheets
+            .iter()
+            .any(|s| !s.hidden && self.selected_current.contains(&s.identity));
+        cur || self
+            .external_files
+            .iter()
+            .any(|f| !f.selected_ordered_ids().is_empty())
+    }
+
+    fn plan_key(&self, view: &SplitView<'_>) -> PlanKey {
+        let current_stamps: Vec<_> = view
+            .book
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden && self.selected_current.contains(&s.identity))
+            .map(|s| {
+                (
+                    s.identity,
+                    s.cell_revision(),
+                    s.display_style_revision(),
+                    s.hidden_rows.revision(),
+                    s.hidden_rows_user.revision(),
+                )
+            })
+            .collect();
+        let external_stamps: Vec<_> = self
+            .external_files
+            .iter()
+            .map(|f| (f.path.clone(), f.generation, f.selected_ordered_ids()))
+            .collect();
+        PlanKey {
+            current_stamps,
+            external_stamps,
+            recalc: view.recalc,
+            room: view.room,
+            options: self.options.clone(),
+        }
+    }
+
+    fn build_snapshot(&self, view: &SplitView<'_>, current_title: &str) -> MergeSnapshot {
+        let current_sheet_ids: Vec<u64> = view
+            .book
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden && self.selected_current.contains(&s.identity))
+            .map(|s| s.identity)
+            .collect();
+        let external_books: Vec<ExternalBookSnapshot> = self
+            .external_files
+            .iter()
+            .filter_map(|f| {
+                let ids = f.selected_ordered_ids();
+                (!ids.is_empty()).then(|| ExternalBookSnapshot {
+                    path: f.path.clone(),
+                    file_name: f.file_name.clone(),
+                    file_stem: f.file_stem.clone(),
+                    book: Arc::clone(&f.book),
+                    selected_sheet_ids: ids,
+                })
+            })
+            .collect();
+        MergeSnapshot {
+            current_book: view.book.clone(),
+            current_title: current_title.to_owned(),
+            current_stem: self.current_stem.clone(),
+            current_recalc: view.recalc,
+            current_sheet_ids,
+            external_books,
+        }
+    }
+
+    fn refresh_preview(&mut self, view: &SplitView<'_>) {
+        // 剔除已被删除或隐藏的当前工作簿表 ID
+        let valid_cur: HashSet<u64> = view
+            .book
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| s.identity)
+            .collect();
+        self.selected_current.retain(|id| valid_cur.contains(id));
+
+        let wanted = self
+            .has_any_selected_source(view)
+            .then(|| self.plan_key(view));
+
+        if let Some((key, job)) = &self.planning {
+            let Some(result) = job.poll() else {
+                if Some(key) != wanted.as_ref() {
+                    job.cancel();
+                }
+                return;
+            };
+            let key = key.clone();
+            self.planning = None;
+            if Some(&key) == wanted.as_ref() {
+                if let Ok(prev) = &result {
+                    if !prev.columns.is_empty() {
+                        self.detected_columns = prev.columns.clone();
+                    }
+                    if !prev.suggested_agg_keys.is_empty() {
+                        self.suggested_agg_keys = prev.suggested_agg_keys.clone();
+                    }
+                }
+                self.preview = Some(PreviewState {
+                    key,
+                    result: result.map(Arc::new),
+                });
+            }
+        }
+
+        let Some(key) = wanted else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+        let snapshot = self.build_snapshot(view, &self.current_title);
+        let options = key.options.clone();
+        #[cfg(test)]
+        {
+            self.preview_runs += 1;
+        }
+        let job = SplitJob::spawn(move |ctl| {
+            merge_tables::preview_on_snapshot(snapshot, &options, ctl)
+        });
+        self.planning = Some((key, job));
+    }
+
+    fn blocker(&self, view: &SplitView<'_>) -> Result<Arc<MergePreview>, String> {
+        if self.loading.is_some() {
+            return Err(pick("正在读取外部文件…", "Loading external files…").to_owned());
+        }
+        if !self.has_any_selected_source(view) {
+            return Err(pick("请至少选择一张要合并的工作表", "Select at least one sheet to merge").to_owned());
+        }
+        let waiting = || pick("正在分析源表与预览结果…", "Analyzing source sheets…").to_owned();
+        let key = self.plan_key(view);
+        let Some(preview_state) = self.preview.as_ref().filter(|p| p.key == key) else {
+            return Err(waiting());
+        };
+        if self.planning.is_some() {
+            return Err(waiting());
+        }
+        let preview = preview_state.result.clone()?;
+        if preview.output_sheets > merge_tables::MAX_SHEETS {
+            return Err(if is_en() {
+                format!(
+                    "{} sheets selected; at most {} can be merged at once",
+                    preview.output_sheets,
+                    merge_tables::MAX_SHEETS
+                )
+            } else {
+                format!(
+                    "一次最多生成 {} 张表，当前选中 {} 张",
+                    merge_tables::MAX_SHEETS,
+                    preview.output_sheets
+                )
+            });
+        }
+        if self.options.target == MergeTarget::CurrentWorkbook && view.room {
+            let max_s = sheetcore::room_tx::MAX_SHEET_TAB_OPS;
+            let max_c = sheetcore::room_tx::MAX_SHEET_TAB_CELLS;
+            if preview.output_sheets > max_s || preview.estimated_cells > max_c {
+                return Err(if is_en() {
+                    format!(
+                        "Collaboration rooms allow at most {max_s} sheets and {max_c} cells per merge. Select fewer sheets or output to a New Workbook"
+                    )
+                } else {
+                    format!(
+                        "协作房间一次最多新增 {max_s} 张表、{max_c} 个单元格；请减少源表，或改为输出到新工作簿"
+                    )
+                });
+            }
+        }
+        Ok(preview)
+    }
+
+    /// 在后台启动最终合并任务。
+    pub(super) fn start(
+        &mut self,
+        view: &SplitView<'_>,
+        current_title: &str,
+    ) -> Result<(), String> {
+        self.blocker(view)?;
+        self.current_title = current_title.to_owned();
+        let snapshot = self.build_snapshot(view, current_title);
+        let options = self.options.clone();
+        let date_system = view.book.date_system;
+        let room = view.room;
+        self.error.clear();
+        self.exec_job = Some(RunningJob::spawn(move |ctl, progress| {
+            let mut result =
+                merge_tables::execute_on_snapshot(snapshot, &options, ctl, Some(progress))?;
+            let summary = done_message(&options, &result);
+            match options.target {
+                MergeTarget::NewWorkbook => {
+                    let draft = options.effective_output_sheet_name().to_owned();
+                    let book = merge_tables::build_detached_workbook(result, date_system, draft);
+                    Ok(MergeOutput::Workbook {
+                        book: Box::new(book),
+                        summary,
+                    })
+                }
+                MergeTarget::CurrentWorkbook => {
+                    if room {
+                        result.sheets = sheet_split::prepare_for_room(result.sheets)?;
+                    }
+                    Ok(MergeOutput::Sheets {
+                        sheets: result.sheets,
+                        styles: result.styles,
+                        images: result.images,
+                        summary,
+                    })
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, view: &SplitView<'_>) -> MergeEvent {
+        let mut landed = None;
+        if let Some(job) = &self.exec_job {
+            match job.poll() {
+                None => ctx.request_repaint_after(POLL),
+                Some(result) => {
+                    let cancelled = job.is_cancelled();
+                    self.exec_job = None;
+                    match result {
+                        Ok(output) if !cancelled => landed = Some(output),
+                        Ok(_) => {}
+                        Err(e) if !cancelled => self.error = e,
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        self.poll_loading();
+        if landed.is_none() && self.exec_job.is_none() && self.loading.is_none() {
+            self.refresh_preview(view);
+        }
+        if self.loading.is_some() || self.planning.is_some() {
+            ctx.request_repaint_after(POLL);
+        }
+
+        let mut open = true;
+        let mut event = MergeEvent::None;
+        ui_kit::window(ctx, pick("合并多表", "Merge Tables"), 680.0)
+            .id_salt("wps_merge_tables")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                event = self.body(ui, view);
+            });
+        match landed {
+            Some(output) => MergeEvent::Commit(output),
+            None if !open => MergeEvent::Close,
+            None => event,
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> MergeEvent {
+        let running = self.exec_job.is_some();
+        let mut event = MergeEvent::None;
+        let screen_h = ui.ctx().screen_rect().height();
+        let body_max_h = (screen_h - 175.0).clamp(240.0, 560.0);
+
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("merge_dialog_body_scroll")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.add_enabled_ui(!running, |ui| {
+                    self.mode_section(ui);
+                    if let Some(ev) = self.sources_section(ui, view) {
+                        event = ev;
+                    }
+                    self.options_section(ui);
+                    self.output_section(ui);
+                });
+                self.preview_section(ui);
+            });
+
+        if !self.error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("合并未完成", "Merge did not finish"),
+                &self.error,
+            );
+        }
+
+        if let Some(job) = &self.exec_job {
+            let (done, total) = job.progress();
+            let label = if job.is_cancelled() {
+                pick("正在取消…", "Cancelling…").to_owned()
+            } else if total == 0 {
+                pick("正在准备合并数据…", "Preparing merge…").to_owned()
+            } else {
+                format!("{} {done}/{total}", pick("正在合并", "Merging"))
+            };
+            ui_kit::progress_bar(ui, done as f32 / total.max(1) as f32, &label);
+            let stoppable = !job.is_cancelled();
+            ui_kit::footer(ui, |ui| {
+                let stop = ui.add_enabled_ui(stoppable, |ui| {
+                    ui_kit::secondary_button(ui, pick("停止合并", "Stop"))
+                });
+                if stop.inner.clicked() {
+                    job.cancel();
+                }
+            });
+            return event;
+        }
+
+        let ready = self.blocker(view);
+        if let Err(reason) = &ready {
+            ui.label(
+                egui::RichText::new(reason)
+                    .size(ui_kit::T_SMALL)
+                    .color(crate::theme::palette().text_weak),
+            );
+        }
+        let action = match (&ready, self.options.mode, is_en()) {
+            (Ok(p), MergeMode::CombineAsSheets, false) => {
+                format!("合并为 {} 张表", p.output_sheets)
+            }
+            (Ok(p), MergeMode::CombineAsSheets, true) => {
+                format!("Combine {} Sheets", p.output_sheets)
+            }
+            (Ok(p), MergeMode::AggregateByKey, false) => {
+                format!("生成汇总（{} 组）", p.estimated_rows)
+            }
+            (Ok(p), MergeMode::AggregateByKey, true) => {
+                format!("Aggregate ({} Groups)", p.estimated_rows)
+            }
+            (Ok(p), _, false) => format!("开始合并（{} 行）", p.estimated_rows),
+            (Ok(p), _, true) => format!("Merge ({} Rows)", p.estimated_rows),
+            (Err(_), _, false) => "开始合并".into(),
+            (Err(_), _, true) => "Merge".into(),
+        };
+        let (ok, cancel) =
+            ui_kit::footer_ok_cancel(ui, &action, ready.is_ok(), pick("取消", "Cancel"));
+        if cancel {
+            MergeEvent::Close
+        } else if ok {
+            self.error.clear();
+            MergeEvent::Start
+        } else {
+            event
+        }
+    }
+
+    fn mode_section(&mut self, ui: &mut egui::Ui) {
+        ui_kit::field(ui, pick("合并方式", "Mode"), |ui| {
+            if let Some(mode) = ui_kit::dialog_segmented_pills(
+                ui,
+                Some(self.options.mode),
+                &[
+                    (MergeMode::ByHeaderName, pick("按表头合并", "By Header")),
+                    (MergeMode::ByColumnPosition, pick("按列位置合并", "By Position")),
+                    (MergeMode::AggregateByKey, pick("按表头汇总", "Aggregate")),
+                    (MergeMode::CombineAsSheets, pick("合为多工作表", "As Sheets")),
+                ],
+            ) {
+                self.options.mode = mode;
+                if mode != MergeMode::ByColumnPosition
+                    && self.options.header_mode == HeaderMode::NoHeader
+                {
+                    self.options.header_mode = HeaderMode::Auto;
+                }
+                self.error.clear();
+            }
+        });
+        let hint = match self.options.mode {
+            MergeMode::ByHeaderName => pick(
+                "自动识别每张表的真实表头（跳过大标题行），按同名列对齐纵向堆叠到一张总表。",
+                "Detects headers on each sheet (skipping banner titles) and stacks rows aligned by column name.",
+            ),
+            MergeMode::ByColumnPosition => pick(
+                "按列位置顺序纵向堆叠，适合各表无表头、表头空白或列名略有差异的情况。",
+                "Stacks rows by column position; works even when headers differ or are absent.",
+            ),
+            MergeMode::AggregateByKey => pick(
+                "按 1–3 列关键字段跨表归组并汇总数值（支持求和、计数、平均、最大、最小与总计行）。",
+                "Groups across all sheets by 1–3 key columns and computes Sum/Count/Average/Max/Min.",
+            ),
+            MergeMode::CombineAsSheets => pick(
+                "将所选工作表作为独立工作表合并到同一工作簿，完整保留原表样式、合并、列宽行高与图片。",
+                "Combines selected sheets as separate preserved tabs keeping styles, merges, sizes, and images.",
+            ),
+        };
+        ui_kit::field(ui, "", |ui| {
+            ui.label(
+                egui::RichText::new(hint)
+                    .size(ui_kit::T_SMALL)
+                    .color(crate::theme::palette().text_weak),
+            );
+        });
+    }
+
+    fn sources_section(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> Option<MergeEvent> {
+        let mut event = None;
+        let pal = crate::theme::palette();
+
+        ui.horizontal(|ui| {
+            ui_kit::dialog_section_title(ui, pick("数据来源", "Sources"));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(self.loading.is_none(), |ui| {
+                if ui_kit::compact_button(ui, pick("添加文件…", "Add Files…"))
+                    .on_hover_text(pick(
+                        "支持 .xlsx / .xlsm / .xls / .xlsb / .csv / .tsv，已打开文件自动复用未保存内容",
+                        "Supports .xlsx/.xlsm/.xls/.xlsb/.csv/.tsv; reuses unsaved snapshots for open tabs",
+                    ))
+                    .clicked()
+                {
+                    event = Some(MergeEvent::PickFiles);
+                }
+                if ui_kit::compact_button(ui, pick("添加文件夹…", "Add Folder…"))
+                    .on_hover_text(pick(
+                        "批量扫描文件夹内所有表格文件（自动跳过 ~$ 与临时文件，上限 500 个）",
+                        "Scans all spreadsheets in a folder (skips ~$ temp files, up to 500 files)",
+                    ))
+                    .clicked()
+                {
+                    event = Some(MergeEvent::PickFolder);
+                }
+            });
+            ui_kit::checkbox(
+                ui,
+                &mut self.include_subfolders,
+                pick("含子文件夹", "Subfolders"),
+            );
+        });
+
+        // 工作表名关键词筛选（跨当前工作簿与外部工作簿统一生效）
+        ui_kit::field(ui, pick("表名筛选", "Sheet Filter"), |ui| {
+            let w = (ui.available_width() - 32.0).max(160.0);
+            let _ = ui_kit::text_input_sized(
+                ui,
+                Some(egui::Id::new("merge_sheet_name_filter")),
+                &mut self.options.sheet_name_filter,
+                pick("可选：只合并表名包含此文字的工作表（如「明细」）", "Optional: only include sheets containing text"),
+                egui::vec2(w, 26.0),
+            );
+            if !self.options.sheet_name_filter.is_empty()
+                && ui_kit::close_icon_button(ui, pick("清除筛选", "Clear filter")).clicked()
+            {
+                self.options.sheet_name_filter.clear();
+            }
+        });
+
+        // 后台读取进度条
+        if let Some(job) = &self.loading {
+            let (done, total) = job.progress();
+            let text = if job.is_cancelled() {
+                pick("正在取消读取…", "Cancelling…").to_owned()
+            } else if total == 0 {
+                pick("正在扫描文件夹…", "Scanning folder…").to_owned()
+            } else {
+                format!("{} {done}/{total}", pick("正在读取外部文件", "Loading files"))
+            };
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new(text).size(ui_kit::T_SMALL).color(pal.text_weak));
+                if !job.is_cancelled()
+                    && ui_kit::small_action(ui, pick("停止", "Stop")).clicked()
+                {
+                    job.cancel();
+                }
+            });
+        }
+
+        // 读取告警（不静默丢弃失败文件）
+        if !self.file_warnings.is_empty() {
+            let shown: Vec<&str> = self
+                .file_warnings
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let extra = self.file_warnings.len().saturating_sub(shown.len());
+            let mut body = shown.join("；");
+            if extra > 0 {
+                body.push_str(&if is_en() {
+                    format!(" (+{extra} more)")
+                } else {
+                    format!("（另有 {extra} 条）")
+                });
+            }
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Warn,
+                pick("部分文件未读入或有提示", "Some files had warnings"),
+                &body,
+            );
+            if ui_kit::small_action(ui, pick("清除提示", "Dismiss")).clicked() {
+                self.file_warnings.clear();
+            }
+        }
+
+        // 来源列表框：当前工作簿工作表 + 已添加的外部工作簿及其工作表勾选
+        let visible_cur: Vec<(u64, &str)> = view
+            .book
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| (s.identity, s.name.as_str()))
+            .collect();
+        let list_h = if self.external_files.is_empty() { 130.0 } else { 175.0 };
+        let mut remove_file: Option<usize> = None;
+        let mut reload_file: Option<PathBuf> = None;
+
+        ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui_kit::style_list_scrollbar(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("merge_sources_list_scroll")
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    // --- 当前工作簿区块 ---
+                    let cur_sel_count = visible_cur
+                        .iter()
+                        .filter(|(id, _)| self.selected_current.contains(id))
+                        .count();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}（{cur_sel_count}/{}）",
+                                pick("当前工作簿", "Current Workbook"),
+                                visible_cur.len()
+                            ))
+                            .strong()
+                            .size(ui_kit::T_SMALL),
+                        );
+                        if ui_kit::small_action(ui, pick("全选", "All")).clicked() {
+                            self.selected_current =
+                                visible_cur.iter().map(|(id, _)| *id).collect();
+                        }
+                        if ui_kit::small_action(ui, pick("清空", "Clear")).clicked() {
+                            self.selected_current.clear();
+                        }
+                        if visible_cur.len() > 6 {
+                            let _ = ui_kit::text_input_sized(
+                                ui,
+                                Some(egui::Id::new("merge_cur_sheet_search")),
+                                &mut self.current_search,
+                                pick("搜索表名…", "Search sheets…"),
+                                egui::vec2(140.0, 22.0),
+                            );
+                        }
+                    });
+                    let q_cur = self.current_search.trim().to_lowercase();
+                    let row_w = (ui.available_width() - 8.0).max(160.0);
+                    for &(id, name) in &visible_cur {
+                        if !q_cur.is_empty() && !name.to_lowercase().contains(&q_cur) {
+                            continue;
+                        }
+                        let on = self.selected_current.contains(&id);
+                        if ui_kit::check_row(ui, name, on, true, row_w).clicked() {
+                            if on {
+                                self.selected_current.remove(&id);
+                            } else {
+                                self.selected_current.insert(id);
+                            }
+                        }
+                    }
+
+                    // --- 外部文件区块 ---
+                    if !self.external_files.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}（{}）",
+                                    pick("外部文件", "External Files"),
+                                    self.external_files.len()
+                                ))
+                                .strong()
+                                .size(ui_kit::T_SMALL),
+                            );
+                            if ui_kit::small_action(ui, pick("清空文件", "Clear Files")).clicked() {
+                                self.external_files.clear();
+                            }
+                        });
+                        for (fi, entry) in self.external_files.iter_mut().enumerate() {
+                            let vis_sheets: Vec<(u64, String)> = entry
+                                .visible_sheets()
+                                .map(|s| (s.identity, s.name.clone()))
+                                .collect();
+                            let checked_n = vis_sheets
+                                .iter()
+                                .filter(|(id, _)| entry.selected_sheets.contains(id))
+                                .count();
+                            ui.horizontal(|ui| {
+                                let tag = if entry.from_open_tab {
+                                    pick(" [已打开]", " [Open]")
+                                } else {
+                                    ""
+                                };
+                                let title = format!(
+                                    "{}{tag} ({checked_n}/{})",
+                                    entry.file_name,
+                                    vis_sheets.len()
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&title).size(ui_kit::T_SMALL),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(entry.path.display().to_string());
+                                if vis_sheets.len() > 1 {
+                                    let toggle_lbl = if entry.expanded {
+                                        pick("收起", "Hide")
+                                    } else {
+                                        pick("选表", "Sheets")
+                                    };
+                                    if ui_kit::small_action(ui, toggle_lbl).clicked() {
+                                        entry.expanded = !entry.expanded;
+                                    }
+                                }
+                                if ui_kit::small_action(ui, pick("重载", "Reload")).clicked() {
+                                    reload_file = Some(entry.path.clone());
+                                }
+                                if ui_kit::small_action(ui, pick("移除", "Remove")).clicked() {
+                                    remove_file = Some(fi);
+                                }
+                            });
+                            if entry.expanded {
+                                ui.indent(("merge_ext_sheets", fi), |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui_kit::small_action(ui, pick("全选", "All")).clicked() {
+                                            entry.selected_sheets =
+                                                vis_sheets.iter().map(|(id, _)| *id).collect();
+                                        }
+                                        if ui_kit::small_action(ui, pick("清空", "Clear")).clicked() {
+                                            entry.selected_sheets.clear();
+                                        }
+                                    });
+                                    let sub_w = (ui.available_width() - 8.0).max(120.0);
+                                    for (sid, sname) in &vis_sheets {
+                                        let on = entry.selected_sheets.contains(sid);
+                                        if ui_kit::check_row(ui, sname, on, true, sub_w).clicked() {
+                                            if on {
+                                                entry.selected_sheets.remove(sid);
+                                            } else {
+                                                entry.selected_sheets.insert(*sid);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+        });
+
+        if let Some(fi) = remove_file {
+            self.external_files.remove(fi);
+        }
+        if let Some(path) = reload_file {
+            event = Some(MergeEvent::ReloadFile(path));
+        }
+        event
+    }
+
+    fn options_section(&mut self, ui: &mut egui::Ui) {
+        match self.options.mode {
+            MergeMode::CombineAsSheets => {
+                ui_kit::field(ui, pick("工作表命名", "Sheet Names"), |ui| {
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.options.sheet_name_prefix,
+                        pick(
+                            "加上来源工作簿前缀（文件名-表名）",
+                            "Prefix with workbook filename ({file}-{sheet})",
+                        ),
+                    );
+                });
+            }
+            MergeMode::ByHeaderName | MergeMode::ByColumnPosition | MergeMode::AggregateByKey => {
+                self.header_mode_row(ui);
+                ui_kit::field(ui, pick("数据选项", "Options"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui_kit::checkbox(
+                            ui,
+                            &mut self.options.skip_totals,
+                            pick("跳过合计、小计与表尾行", "Skip total/footer rows"),
+                        );
+                        ui_kit::checkbox(
+                            ui,
+                            &mut self.options.visible_only,
+                            pick("只合并可见行", "Visible rows only"),
+                        );
+                        if matches!(
+                            self.options.mode,
+                            MergeMode::ByHeaderName | MergeMode::ByColumnPosition
+                        ) {
+                            ui_kit::checkbox(
+                                ui,
+                                &mut self.options.include_source_cols,
+                                pick("附带来源工作簿/表名列", "Include source columns"),
+                            );
+                            ui_kit::checkbox(
+                                ui,
+                                &mut self.options.deduplicate_rows,
+                                pick("去除完全重复行", "Remove duplicate rows"),
+                            );
+                        }
+                    });
+                });
+                if self.options.mode == MergeMode::AggregateByKey {
+                    self.aggregate_options_rows(ui);
+                }
+            }
+        }
+    }
+
+    fn header_mode_row(&mut self, ui: &mut egui::Ui) {
+        let cur_kind: u8 = match self.options.header_mode {
+            HeaderMode::Auto => 0,
+            HeaderMode::ManualRow(_) => 1,
+            HeaderMode::NoHeader => 2,
+        };
+        ui_kit::field(ui, pick("表头行", "Header Row"), |ui| {
+            let mut choices: Vec<(u8, &str)> = vec![
+                (0, pick("每表自动识别", "Auto-detect")),
+                (1, pick("指定统一行", "Manual Row")),
+            ];
+            if self.options.mode == MergeMode::ByColumnPosition {
+                choices.push((2, pick("无表头", "No Header")));
+            }
+            if let Some(kind) = ui_kit::dialog_segmented_pills(ui, Some(cur_kind), &choices) {
+                self.options.header_mode = match kind {
+                    0 => HeaderMode::Auto,
+                    1 => HeaderMode::ManualRow((self.manual_header_row as u32).max(1)),
+                    _ => HeaderMode::NoHeader,
+                };
+            }
+            if let HeaderMode::ManualRow(r) = self.options.header_mode {
+                self.manual_header_row = f64::from(r.max(1));
+                ui.label(pick("第", "Row"));
+                if ui_kit::spin(ui, &mut self.manual_header_row, 1.0, 200.0, 1.0, 72.0) {
+                    self.options.header_mode =
+                        HeaderMode::ManualRow((self.manual_header_row as u32).max(1));
+                }
+                ui.label(pick("行", ""));
+            }
+        });
+    }
+
+    fn effective_agg_keys(&self) -> Vec<String> {
+        let known: HashSet<&str> = self
+            .detected_columns
+            .iter()
+            .map(|c| c.header_key.as_str())
+            .collect();
+        let kept: Vec<String> = self
+            .options
+            .agg_key_columns
+            .iter()
+            .filter(|k| known.contains(k.as_str()))
+            .take(merge_tables::MAX_AGG_KEYS)
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            kept
+        } else {
+            self.suggested_agg_keys.clone()
+        }
+    }
+
+    fn effective_agg_values(&self, keys: &[String]) -> Vec<AggregateColumnSpec> {
+        let known: HashSet<&str> = self
+            .detected_columns
+            .iter()
+            .map(|c| c.header_key.as_str())
+            .collect();
+        let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let kept: Vec<AggregateColumnSpec> = self
+            .options
+            .agg_value_columns
+            .iter()
+            .filter(|v| known.contains(v.header_key.as_str()) && !key_set.contains(v.header_key.as_str()))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            return kept;
+        }
+        self.detected_columns
+            .iter()
+            .filter(|c| c.mostly_numeric && !key_set.contains(c.header_key.as_str()))
+            .map(|c| AggregateColumnSpec {
+                header_key: c.header_key.clone(),
+                title: c.title.clone(),
+                func: self.options.agg_default_func,
+            })
+            .collect()
+    }
+
+    fn aggregate_options_rows(&mut self, ui: &mut egui::Ui) {
+        if self.detected_columns.is_empty() {
+            return;
+        }
+        let cols = self.detected_columns.clone();
+        let mut keys = self.effective_agg_keys();
+        let mut keys_changed = false;
+        let mut remove_key = None;
+
+        for i in 0..keys.len() {
+            let lbl = if i == 0 {
+                pick("分组列", "Group By")
+            } else {
+                pick("再按", "Then By")
+            };
+            ui_kit::field(ui, lbl, |ui| {
+                let current_key = keys[i].clone();
+                let current_title = cols
+                    .iter()
+                    .find(|c| c.header_key == current_key)
+                    .map_or(current_key.as_str(), |c| c.title.as_str());
+                let mut picked = None;
+                let _ = ui_kit::combo_box_custom(
+                    ui,
+                    ("merge_agg_key", i),
+                    current_title,
+                    200.0,
+                    |ui, close| {
+                        for c in &cols {
+                            if keys
+                                .iter()
+                                .enumerate()
+                                .any(|(n, k)| n != i && *k == c.header_key)
+                            {
+                                continue;
+                            }
+                            if ui_kit::combo_option_row(
+                                ui,
+                                &c.title,
+                                c.header_key == current_key,
+                                188.0,
+                            )
+                            .clicked()
+                            {
+                                picked = Some(c.header_key.clone());
+                                *close = true;
+                            }
+                        }
+                    },
+                );
+                if let Some(nk) = picked {
+                    keys[i] = nk;
+                    keys_changed = true;
+                }
+                if keys.len() > 1 && ui_kit::small_action(ui, pick("移除", "Remove")).clicked() {
+                    remove_key = Some(i);
+                }
+                if i + 1 == keys.len() && keys.len() < merge_tables::MAX_AGG_KEYS {
+                    if let Some(spare) = cols.iter().find(|c| !keys.contains(&c.header_key))
+                        && ui_kit::small_action(ui, pick("+ 添加分组列", "+ Add Key")).clicked()
+                    {
+                        keys.push(spare.header_key.clone());
+                        keys_changed = true;
+                    }
+                }
+            });
+        }
+        if let Some(idx) = remove_key {
+            keys.remove(idx);
+            keys_changed = true;
+        }
+        if keys_changed {
+            self.options
+                .agg_value_columns
+                .retain(|v| !keys.contains(&v.header_key));
+            self.options.agg_key_columns = keys.clone();
+        }
+
+        // 默认聚合函数与总计行开关
+        ui_kit::field(ui, pick("汇总方式", "Function"), |ui| {
+            let prev = self.options.agg_default_func;
+            let funcs = [
+                (AggregateFunc::Sum, pick("求和", "Sum")),
+                (AggregateFunc::Count, pick("计数", "Count")),
+                (AggregateFunc::Average, pick("平均值", "Average")),
+                (AggregateFunc::Max, pick("最大值", "Max")),
+                (AggregateFunc::Min, pick("最小值", "Min")),
+            ];
+            let _ = ui_kit::combo_box(
+                ui,
+                "merge_agg_default_func",
+                &mut self.options.agg_default_func,
+                &funcs,
+                110.0,
+            );
+            if self.options.agg_default_func != prev {
+                for spec in &mut self.options.agg_value_columns {
+                    spec.func = self.options.agg_default_func;
+                }
+            }
+            ui_kit::checkbox(
+                ui,
+                &mut self.options.include_grand_total,
+                pick("末尾添加总计行", "Add grand total row"),
+            );
+        });
+
+        // 汇总数值列多选与单列函数设置
+        let mut vals = self.effective_agg_values(&keys);
+        let mut vals_changed = false;
+        ui_kit::field(ui, pick("汇总列", "Values"), |ui| {
+            let pal = crate::theme::palette();
+            ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::style_list_scrollbar(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("merge_agg_value_cols_scroll")
+                    .max_height(88.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let funcs = [
+                            (AggregateFunc::Sum, pick("求和", "Sum")),
+                            (AggregateFunc::Count, pick("计数", "Count")),
+                            (AggregateFunc::Average, pick("平均值", "Average")),
+                            (AggregateFunc::Max, pick("最大值", "Max")),
+                            (AggregateFunc::Min, pick("最小值", "Min")),
+                        ];
+                        for c in &cols {
+                            if keys.contains(&c.header_key) {
+                                continue;
+                            }
+                            let existing_idx =
+                                vals.iter().position(|v| v.header_key == c.header_key);
+                            let checked = existing_idx.is_some();
+                            ui.horizontal(|ui| {
+                                if ui_kit::check_row(ui, &c.title, checked, true, 220.0).clicked() {
+                                    if let Some(pos) = existing_idx {
+                                        vals.remove(pos);
+                                    } else {
+                                        vals.push(AggregateColumnSpec {
+                                            header_key: c.header_key.clone(),
+                                            title: c.title.clone(),
+                                            func: self.options.agg_default_func,
+                                        });
+                                    }
+                                    vals_changed = true;
+                                }
+                                if let Some(pos) = existing_idx
+                                    && let Some(spec) = vals.get_mut(pos)
+                                {
+                                    let before = spec.func;
+                                    let _ = ui_kit::combo_box(
+                                        ui,
+                                        ("merge_agg_col_fn", &c.header_key),
+                                        &mut spec.func,
+                                        &funcs,
+                                        88.0,
+                                    );
+                                    if spec.func != before {
+                                        vals_changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+        });
+        if vals_changed {
+            self.options.agg_value_columns = vals;
+        }
+    }
+
+    fn output_section(&mut self, ui: &mut egui::Ui) {
+        ui_kit::field(ui, pick("输出到", "Output"), |ui| {
+            if let Some(t) = ui_kit::dialog_segmented_pills(
+                ui,
+                Some(self.options.target),
+                &[
+                    (
+                        MergeTarget::CurrentWorkbook,
+                        pick("当前工作簿新表", "Current Workbook"),
+                    ),
+                    (MergeTarget::NewWorkbook, pick("新建工作簿", "New Workbook")),
+                ],
+            ) {
+                self.options.target = t;
+                self.error.clear();
+            }
+        });
+        if self.options.mode != MergeMode::CombineAsSheets {
+            let default_name = match self.options.mode {
+                MergeMode::AggregateByKey => pick("合并汇总", "Merged Summary"),
+                _ => pick("合并总表", "Merged Sheet"),
+            };
+            ui_kit::field(ui, pick("结果表名", "Sheet Name"), |ui| {
+                let _ = ui_kit::text_input_sized(
+                    ui,
+                    Some(egui::Id::new("merge_output_sheet_name")),
+                    &mut self.options.output_sheet_name,
+                    default_name,
+                    egui::vec2(220.0, 26.0),
+                );
+            });
+        }
+    }
+
+    fn preview_section(&self, ui: &mut egui::Ui) {
+        let pal = crate::theme::palette();
+        ui.horizontal(|ui| {
+            ui_kit::dialog_section_title(ui, pick("合并预览", "Preview"));
+            if self.planning.as_ref().is_some_and(|(_, j)| j.slow()) {
+                ui.spinner();
+            }
+        });
+        let Some(state) = &self.preview else {
+            return;
+        };
+        match &state.result {
+            Err(e) => {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick("按当前设置无法合并", "Cannot merge with these settings"),
+                    e,
+                );
+            }
+            Ok(p) => {
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let headline = match (self.options.mode, is_en()) {
+                        (MergeMode::CombineAsSheets, false) => format!(
+                            "共 {} 张源表 → 生成 {} 张独立工作表（合计约 {} 行）",
+                            p.source_tables, p.output_sheets, p.estimated_rows
+                        ),
+                        (MergeMode::CombineAsSheets, true) => format!(
+                            "{} source sheets → {} preserved tabs (~{} rows total)",
+                            p.source_tables, p.output_sheets, p.estimated_rows
+                        ),
+                        (MergeMode::AggregateByKey, false) => format!(
+                            "共 {} 张源表 → 汇总为 {} 组、{} 列",
+                            p.source_tables, p.estimated_rows, p.estimated_cols
+                        ),
+                        (MergeMode::AggregateByKey, true) => format!(
+                            "{} source sheets → {} groups, {} columns",
+                            p.source_tables, p.estimated_rows, p.estimated_cols
+                        ),
+                        (_, false) => format!(
+                            "共 {} 张源表 → 预计输出 {} 行、{} 列",
+                            p.source_tables, p.estimated_rows, p.estimated_cols
+                        ),
+                        (_, true) => format!(
+                            "{} source sheets → ~{} rows, {} columns",
+                            p.source_tables, p.estimated_rows, p.estimated_cols
+                        ),
+                    };
+                    ui.label(egui::RichText::new(headline).size(ui_kit::T_BODY));
+
+                    if !p.columns.is_empty() {
+                        let names: Vec<&str> = p.columns.iter().map(|c| c.title.as_str()).collect();
+                        let col_line = format!(
+                            "{}{}",
+                            pick("识别到字段：", "Detected columns: "),
+                            names.join(pick("、", ", "))
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&col_line)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&col_line);
+                    }
+
+                    let skipped = skipped_summary(p);
+                    if !skipped.is_empty() {
+                        ui.label(
+                            egui::RichText::new(skipped)
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                        );
+                    }
+                    for w in p.warnings.iter().take(3) {
+                        ui.label(
+                            egui::RichText::new(w)
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.warn_fg),
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn load_other_source(source: OtherSource, ctl: &SplitControl) -> Result<LoadedFileItem, String> {
+    let (path, book, from_open_tab) = match source {
+        OtherSource::Disk(path) => {
+            let book = merge_tables::load_external_workbook(&path, ctl)
+                .map_err(|e| format!("{}：{e:#}", merge_tables::path_file_name(&path)))?;
+            (path, book, false)
+        }
+        OtherSource::Open { path, book, recalc } => {
+            let mut book = other_book::from_open(*book, recalc);
+            book.path = Some(path.clone());
+            (path, book, true)
+        }
+    };
+    let file_name = merge_tables::path_file_name(&path);
+    let file_stem = merge_tables::path_stem(&path);
+    Ok(LoadedFileItem {
+        path,
+        file_name,
+        file_stem,
+        book: Arc::new(book),
+        from_open_tab,
+    })
+}
+
+fn skipped_summary(p: &MergePreview) -> String {
+    let items = [
+        (p.skipped_empty_sheets, pick("张空表", " empty sheets")),
+        (p.skipped_totals, pick("行合计/表尾", " total/footer rows")),
+        (p.skipped_hidden, pick("行隐藏行", " hidden rows")),
+        (p.skipped_duplicates, pick("行重复行", " duplicate rows")),
+        (p.skipped_blank_keys, pick("行空关键列", " blank-key rows")),
+    ];
+    let parts: Vec<String> = items
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, lbl)| format!("{n}{lbl}"))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{}{}",
+            pick("已跳过：", "Skipped: "),
+            parts.join(pick("、", ", "))
+        )
+    }
+}
+
+fn done_message(opts: &MergeOptions, res: &merge_tables::MergeResult) -> String {
+    let dest = match (opts.target, is_en()) {
+        (MergeTarget::NewWorkbook, false) => "已在新工作簿中",
+        (MergeTarget::NewWorkbook, true) => "Opened new workbook: ",
+        (MergeTarget::CurrentWorkbook, false) => "已",
+        (MergeTarget::CurrentWorkbook, true) => "",
+    };
+    match (opts.mode, is_en()) {
+        (MergeMode::CombineAsSheets, false) => {
+            format!("{dest}合并 {} 张工作表", res.sheets.len())
+        }
+        (MergeMode::CombineAsSheets, true) => {
+            format!("{dest}Combined {} sheets", res.sheets.len())
+        }
+        (MergeMode::AggregateByKey, false) => format!(
+            "{dest}汇总 {} 张源表为 {} 组",
+            res.source_tables, res.total_rows
+        ),
+        (MergeMode::AggregateByKey, true) => format!(
+            "{dest}Aggregated {} sheets into {} groups",
+            res.source_tables, res.total_rows
+        ),
+        (_, false) => format!(
+            "{dest}合并 {} 张源表，共 {} 行",
+            res.source_tables, res.total_rows
+        ),
+        (_, true) => format!(
+            "{dest}Merged {} sheets, {} rows",
+            res.source_tables, res.total_rows
+        ),
+    }
+}
+
+#[cfg(test)]
+impl MergePanel {
+    /// 阻塞直到外部文件加载与后台预览均完成（供测试使用）。
+    pub(super) fn settle(&mut self, view: &SplitView<'_>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            self.poll_loading();
+            if self.loading.is_none() {
+                self.refresh_preview(view);
+                if self.planning.is_none() {
+                    return;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "合并预览超时");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    pub(super) fn wait_exec(&mut self) -> Result<MergeOutput, String> {
+        let job = self.exec_job.take().expect("merge exec_job not started");
+        job.job.wait()
+    }
+
+    pub(super) fn has_exec_job(&self) -> bool {
+        self.exec_job.is_some()
+    }
+
+    pub(super) fn preview_result(&self) -> Option<Result<&MergePreview, &str>> {
+        self.preview.as_ref().map(|p| match &p.result {
+            Ok(arc) => Ok(arc.as_ref()),
+            Err(e) => Err(e.as_str()),
+        })
+    }
+
+    pub(super) fn file_warnings(&self) -> &[String] {
+        &self.file_warnings
+    }
+
+    pub(super) fn external_file_count(&self) -> usize {
+        self.external_files.len()
+    }
+
+    pub(super) fn set_external_sheet_enabled(
+        &mut self,
+        file_name: &str,
+        sheet_name: &str,
+        enabled: bool,
+    ) {
+        let entry = self
+            .external_files
+            .iter_mut()
+            .find(|f| f.file_name == file_name)
+            .expect("external file not found");
+        let id = entry
+            .book
+            .sheets
+            .iter()
+            .find(|s| s.name == sheet_name)
+            .expect("sheet not found in external file")
+            .identity;
+        if enabled {
+            entry.selected_sheets.insert(id);
+        } else {
+            entry.selected_sheets.remove(&id);
+        }
+    }
+
+    pub(super) fn preview_runs(&self) -> usize {
+        self.preview_runs
+    }
+}

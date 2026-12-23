@@ -916,14 +916,18 @@
           </box>
         </group>
         <group id="GroupWpsData" label="批处理工具">
-          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、核对、工作表批量管理、文本与数值批处理及单元格图片">
-            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
+          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、核对、二维/一维互转、工资条、工作表批量管理、行列空值与文本批处理及单元格图片">
+            <button id="MergeTables" label="合并多表…" screentip="按表头名称、列位置、分类汇总或合并为多工作表，支持本簿、多文件与整文件夹合并" onAction="MergeTables"/>
             <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
             <button id="LookupFill" label="查找录入…" screentip="按编号、姓名等从另一张表找到对应行，把选中的列填进当前表，不用写公式" onAction="LookupFill"/>
             <button id="ReconcileTables" label="两表核对…" screentip="按编号、日期等把两张表逐行配对，列出内容不同、只在一张表里和重复的记录，也可以在原表上标色" onAction="ReconcileTables"/>
+            <button id="TableReshape" label="二维/一维表互转…" screentip="将交叉矩阵二维表逆透视为明细一维表，或将一维流水表按行列聚合展开为二维交叉表" onAction="TableReshape"/>
+            <button id="Payslip" label="生成工资条…" screentip="为每条记录重复表头、添加分隔行/裁剪线与分页符，支持生成新表或按人拆分导出独立文件" onAction="Payslip"/>
+            <menuSeparator id="WpsDataSepSheets"/>
             <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
-            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
+            <button id="ManageWorksheets" label="批量管理工作表…" screentip="批量重命名、复制、删除、隐藏/取消隐藏、设标签颜色、排序、按表拆分文件及生成目录" onAction="ManageWorksheets"/>
             <menuSeparator id="WpsDataSepTrim"/>
+            <button id="RowColClean" label="行列与空值处理…" screentip="批量向下/向上/左右/固定值填充空白格、按间隔或分组批量插空行、按条件或筛选隐藏批量删行" onAction="RowColClean"/>
             <button id="TextBatch" label="批量处理文本…" screentip="给选区里的文字统一加头加尾、截取几位、只留数字或汉字、删除换行和多余空格，先预览再处理" onAction="TextBatch"/>
             <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
             <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>

@@ -1581,6 +1581,9 @@ pub struct MetaEdit {
     /// Gen 6 peer-equality reversible metadata edits (`PageSetup`, `Outline`, `Sparklines`,
     /// `TabColor`, `Scenarios`, `IgnoredErrors`, `CalcSettings`).
     pub kinds: Vec<crate::sync::SheetMetaKind>,
+    /// Multi-sheet batch tab-color changes `(sheet_idx, sheet_identity, before, after)`
+    /// committed as a single 1-step Undo/Redo entry with Gen-6 `TabColor` sync.
+    pub batch_tab_colors: Vec<(usize, u64, Option<[u8; 3]>, Option<[u8; 3]>)>,
 }
 
 impl MetaEdit {
@@ -1654,6 +1657,19 @@ impl MetaEdit {
                 return false;
             }
         }
+        for &(si, sid, before, after) in &self.batch_tab_colors {
+            let Some(sh) = wb.sheets.get(si) else {
+                return false;
+            };
+            if sh.identity != sid {
+                return false;
+            }
+            let (from, to) = if redo { (before, after) } else { (after, before) };
+            let kind = crate::sync::SheetMetaKind::TabColor { before: from, after: to };
+            if wb.sheet_meta_admission(si, &kind).is_err() {
+                return false;
+            }
+        }
         true
     }
 
@@ -1676,6 +1692,7 @@ impl MetaEdit {
             && self.sparklines.is_none()
             && self.names.is_none()
             && self.kinds.is_empty()
+            && self.batch_tab_colors.is_empty()
     }
 
     pub(crate) fn apply_with_guard(
@@ -1693,6 +1710,16 @@ impl MetaEdit {
         let mut syncs = Vec::new();
         let mut rich_touched = Vec::new();
         let mut rich_skipped = std::collections::HashSet::new();
+        for &(si, sid, before, after) in &self.batch_tab_colors {
+            if let Some(target_sh) = sheets.get_mut(si)
+                && target_sh.identity == sid
+            {
+                let (from, to) = if redo { (before, after) } else { (after, before) };
+                target_sh.tab_color = to;
+                target_sh.tab_color_dirty = true;
+                syncs.push((si, SheetMetaKind::TabColor { before: from, after: to }));
+            }
+        }
         let Some(sh) = sheets.get_mut(self.sheet) else {
             return (syncs, rich_touched, rich_skipped, 0);
         };
@@ -4442,6 +4469,26 @@ impl TxAction {
                         *pivots = rec.pivots;
                         wb.calc_pending_sheets.remove(index);
                     }
+                    SheetTabChange::Replace {
+                        other,
+                        other_identity,
+                    } => {
+                        let expected_id = if redo { *other_identity } else { *identity };
+                        let Some(live) = wb.sheets.get_mut(*index) else {
+                            return None;
+                        };
+                        if live.identity != expected_id {
+                            return None;
+                        }
+                        std::mem::swap(live, other.as_mut());
+                        wb.calc_pending_sheets.remove(index);
+                        wb.bump_coord_epoch();
+                        focus = if redo {
+                            (*index, 0, 0)
+                        } else {
+                            *previous_focus
+                        };
+                    }
                     SheetTabChange::Delete {
                         sheet,
                         local_names,
@@ -4486,6 +4533,126 @@ impl TxAction {
                             return None;
                         }
                         focus = (*index, previous_focus.1, previous_focus.2);
+                    }
+                    SheetTabChange::DeleteMany { steps } if redo => {
+                        if wb.sheets.len() <= steps.len() {
+                            return None;
+                        }
+                        let mut sim_vis: Vec<(u64, bool)> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| (s.identity, !s.is_hidden()))
+                            .collect();
+                        for step in steps.iter() {
+                            if step.index >= sim_vis.len()
+                                || sim_vis[step.index].0 != step.identity
+                            {
+                                return None;
+                            }
+                            sim_vis.remove(step.index);
+                        }
+                        if !sim_vis.iter().any(|&(_, vis)| vis) {
+                            return None;
+                        }
+                        for step in steps.iter_mut() {
+                            let rec = crate::sheet_ops::delete_with_history(wb, step.index)?;
+                            step.sheet = Some(Box::new(rec.sheet));
+                            step.local_names = rec.local_names;
+                            step.references = rec.references;
+                            step.pivots = rec.pivots;
+                        }
+                        let fallback = wb.sheets.iter().position(|s| !s.is_hidden()).unwrap_or(0);
+                        focus = (fallback, 0, 0);
+                    }
+                    SheetTabChange::DeleteMany { steps } => {
+                        let mut planned_names: HashSet<String> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.name.to_ascii_lowercase())
+                            .collect();
+                        let mut sim_len = wb.sheets.len();
+                        for step in steps.iter().rev() {
+                            let Some(sh) = step.sheet.as_deref() else {
+                                return None;
+                            };
+                            if step.index > sim_len
+                                || !crate::sheet_ops::valid_name(wb, None, &sh.name)
+                                || !planned_names.insert(sh.name.to_ascii_lowercase())
+                            {
+                                return None;
+                            }
+                            sim_len += 1;
+                        }
+                        for step in steps.iter_mut().rev() {
+                            let sh = *step.sheet.take()?;
+                            if !crate::sheet_ops::restore_deleted_sheet(
+                                wb,
+                                step.index,
+                                sh,
+                                &step.local_names,
+                                &step.references,
+                                &mut step.pivots,
+                            ) {
+                                return None;
+                            }
+                        }
+                        focus = *previous_focus;
+                    }
+                    SheetTabChange::DuplicateMany { steps } if redo => {
+                        let mut planned_names: HashSet<String> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.name.to_ascii_lowercase())
+                            .collect();
+                        let mut sim_len = wb.sheets.len();
+                        for step in steps.iter() {
+                            let Some(sh) = step.removed.as_deref() else {
+                                return None;
+                            };
+                            if step.index > sim_len
+                                || !crate::sheet_ops::valid_name(wb, None, &sh.name)
+                                || !planned_names.insert(sh.name.to_ascii_lowercase())
+                            {
+                                return None;
+                            }
+                            sim_len += 1;
+                        }
+                        for step in steps.iter_mut() {
+                            let sh = *step.removed.take()?;
+                            if !crate::sheet_ops::insert_sheet(wb, step.index, sh) {
+                                return None;
+                            }
+                            crate::sheet_ops::restore_sheet_pivots(wb, step.index, &mut step.pivots);
+                        }
+                        focus = (*index, 0, 0);
+                    }
+                    SheetTabChange::DuplicateMany { steps } => {
+                        if wb.sheets.len() <= steps.len() {
+                            return None;
+                        }
+                        let mut sim_vis: Vec<(u64, bool)> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| (s.identity, !s.is_hidden()))
+                            .collect();
+                        for step in steps.iter().rev() {
+                            if step.index >= sim_vis.len()
+                                || sim_vis[step.index].0 != step.identity
+                            {
+                                return None;
+                            }
+                            sim_vis.remove(step.index);
+                        }
+                        if !sim_vis.iter().any(|&(_, vis)| vis) {
+                            return None;
+                        }
+                        for step in steps.iter_mut().rev() {
+                            let rec = crate::sheet_ops::delete_with_history(wb, step.index)?;
+                            step.removed = Some(Box::new(rec.sheet));
+                            step.pivots = rec.pivots;
+                            wb.calc_pending_sheets.remove(&step.index);
+                        }
+                        focus = *previous_focus;
                     }
                     SheetTabChange::Move { from, to } => {
                         let (src, dst) = if redo { (*from, *to) } else { (*to, *from) };
@@ -10312,9 +10479,21 @@ impl UndoStack {
                     sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
                         + references.payload_bytes()
                 }
+                SheetTabChange::DeleteMany { steps } => steps
+                    .iter()
+                    .map(|step| {
+                        step.sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
+                            + step.references.payload_bytes()
+                    })
+                    .sum(),
+                SheetTabChange::DuplicateMany { steps } => steps
+                    .iter()
+                    .map(|step| step.removed.as_ref().map_or(0, |s| s.allocated_bytes() + 1024))
+                    .sum(),
                 SheetTabChange::AppendMany { identities, removed } => {
                     identities.len() * 8 + removed.iter().map(Sheet::allocated_bytes).sum::<usize>()
                 }
+                SheetTabChange::Replace { other, .. } => other.allocated_bytes() + 1024,
                 SheetTabChange::Append { .. }
                 | SheetTabChange::Insert { .. }
                 | SheetTabChange::Move { .. }
@@ -10332,6 +10511,7 @@ impl UndoStack {
                     + edit.rich.len() * 64
                     + edit.hyperlinks.len() * 96
                     + edit.kinds.len() * 256
+                    + edit.batch_tab_colors.len() * 32
             }
             TxDelta::Chart(edit) => {
                 let b_bytes: usize = edit.charts_before.iter().map(chart_heap_bytes).sum();
@@ -11994,7 +12174,9 @@ impl UndoStack {
                 {
                     return None;
                 }
-                if !edit.kinds.is_empty() && !edit.kinds_match(wb, false) {
+                if (!edit.kinds.is_empty() || !edit.batch_tab_colors.is_empty())
+                    && !edit.kinds_match(wb, false)
+                {
                     return None;
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
@@ -12110,7 +12292,9 @@ impl UndoStack {
                 {
                     return None;
                 }
-                if !edit.kinds.is_empty() && !edit.kinds_match(wb, true) {
+                if (!edit.kinds.is_empty() || !edit.batch_tab_colors.is_empty())
+                    && !edit.kinds_match(wb, true)
+                {
                     return None;
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {

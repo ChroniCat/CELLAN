@@ -1,52 +1,47 @@
+mod clean;
 mod lookup;
+mod manage;
+mod merge;
 mod pair;
+mod payslip;
 mod reconcile;
+mod reshape;
 mod split;
 mod text_batch;
 
 use crate::SheetApp;
 use anyhow::{Result, ensure};
+use clean::{CleanEvent, CleanPanel, CleanPlan};
 use eframe::egui;
 use lookup::{LookupEvent, LookupPanel};
+use manage::{ManageEvent, ManageOutput, ManagePanel};
+use merge::{MergeEvent, MergeOutput, MergePanel, OpenTabBook};
 use pair::{FileRequest, OtherSource};
+use payslip::{PayslipEvent, PayslipOutput, PayslipPanel, PayslipTarget};
 use reconcile::{ReconcileEvent, ReconcilePanel};
+use reshape::{ReshapeEvent, ReshapeOutput, ReshapePanel, ReshapeTarget};
 use sheetcore::model::{Sheet, Value};
 use sheetcore::wps_data;
 use split::{SplitEvent, SplitOutput, SplitPanel, SplitTarget, SplitView};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::Arc,
 };
 use text_batch::{TextBatchEvent, TextBatchPanel};
-
-enum WpsBgOutput {
-    Merge {
-        sheet: Sheet,
-        styles: sheetcore::style::StyleTable,
-        assets: sheetcore::cell_images::Assets,
-    },
-}
-
-struct WpsBgJob {
-    rx: mpsc::Receiver<Result<WpsBgOutput, String>>,
-    label: String,
-}
 
 #[derive(Default)]
 pub(super) struct ToolsDialog {
     document: u64,
-    action: String,
-    sheets: Vec<u64>,
-    files: Vec<PathBuf>,
+    merge: Option<Box<MergePanel>>,
+    manage: Option<Box<ManagePanel>>,
     split: Option<Box<SplitPanel>>,
     lookup: Option<Box<LookupPanel>>,
     reconcile: Option<Box<ReconcilePanel>>,
+    reshape: Option<Box<ReshapePanel>>,
+    payslip: Option<Box<PayslipPanel>>,
+    clean: Option<Box<CleanPanel>>,
     text: Option<Box<TextBatchPanel>>,
-    prefix: String,
-    management: u8,
-    error: String,
-    bg_job: Option<WpsBgJob>,
 }
 
 impl SheetApp {
@@ -132,23 +127,36 @@ impl SheetApp {
             .map(|s| s.identity)
             .collect();
         let current = self.wb.sheets[self.sheet_idx].identity;
-        let split = (action == "SplitTable").then(|| {
-            let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-            Box::new(SplitPanel::new(current, self.sel, folder))
+        let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let merge = (action == "MergeTables").then(|| {
+            let title = self.tab_title(self.workspace.active_tab);
+            Box::new(MergePanel::new(title, self.wb.path.clone(), &visible))
         });
+        let manage = (action == "ManageWorksheets").then(|| {
+            let title = self.tab_title(self.workspace.active_tab);
+            Box::new(ManagePanel::new(&self.wb, folder.clone(), title))
+        });
+        let split = (action == "SplitTable")
+            .then(|| Box::new(SplitPanel::new(current, self.sel, folder.clone())));
         let lookup = (action == "LookupFill")
             .then(|| Box::new(LookupPanel::new(current, self.sel, &self.split_view())));
         let reconcile = (action == "ReconcileTables")
             .then(|| Box::new(ReconcilePanel::new(current, self.sel, &self.split_view())));
+        let reshape = (action == "TableReshape")
+            .then(|| Box::new(ReshapePanel::new(current, self.sel)));
+        let payslip = (action == "Payslip")
+            .then(|| Box::new(PayslipPanel::new(current, self.sel, folder)));
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
-            action: action.into(),
-            sheets: visible,
+            merge,
+            manage,
             split,
             lookup,
             reconcile,
+            reshape,
+            payslip,
+            clean: (action == "RowColClean").then(|| Box::new(CleanPanel::new(self.sel))),
             text: (action == "TextBatch").then(Box::default),
-            ..Default::default()
         });
     }
 
@@ -275,249 +283,345 @@ impl SheetApp {
         Ok(())
     }
 
-    fn run_data_dialog(&mut self, d: &ToolsDialog) -> Result<()> {
-        ensure!(d.document == self.doc_uid, "操作所属工作簿已切换");
-        ensure!(self.finish_pending_edit(), "{}", self.status);
-        match d.action.as_str() {
-            "MergeTables" => {
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                let mut extra = vec![];
-                for path in &d.files {
-                    let (mut book, diag) = sheetcore::xlsx::load_diag(path)?;
-                    ensure!(!diag.has_fatal(), "无法完整读取 {}：{}", path.display(), diag.summary());
-                    if book.calc_pending {
-                        sheetcore::formula::recalc_all(&mut book);
-                    }
-                    extra.push((path.display().to_string(), book));
+    fn collect_open_tab_books(&self) -> Vec<OpenTabBook> {
+        self.workspace
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                crate::TabSlot::Parked(doc) if !doc.core.tasks.awaiting_open_workbook() => {
+                    let path = doc.core.wb.path.as_ref()?.clone();
+                    let recalc = !doc.core.wb.calc_manual
+                        && (doc.core.wb.calc_pending
+                            || doc.core.tasks.has_pending_calculation(false));
+                    Some(OpenTabBook {
+                        path,
+                        book: Box::new(doc.core.wb.clone()),
+                        recalc,
+                    })
                 }
-                let title = self.tab_title(self.workspace.active_tab);
-                let mut assets = self.wb.cell_images.clone();
-                let mut inputs = Vec::new();
-                let mut current = std::borrow::Cow::Borrowed(&self.wb);
-                if !current.calc_manual && (current.calc_pending || self.tasks.recalc_pending()) {
-                    sheetcore::formula::recalc_all(current.to_mut());
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn show_merge_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.merge.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            MergeEvent::None => {}
+            MergeEvent::Close => return,
+            MergeEvent::PickFiles => {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    crate::i18n::pick("电子表格", "Spreadsheets"),
+                    sheetcore::other_book::EXTENSIONS,
+                );
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
                 }
-                for (si, sheet) in current.sheets.iter().enumerate() {
-                    if d.sheets.contains(&sheet.identity) && !sheet.hidden {
-                        inputs.push((
-                            title.as_str(),
-                            wps_data::image_value_sheet(&current, si, &mut assets),
-                            &current.styles,
-                            current.date_system,
-                        ));
-                    }
+                if let Some(paths) = dialog.pick_files() {
+                    let sources = paths.into_iter().map(|p| self.other_source(p)).collect();
+                    panel.add_sources(sources);
+                    ctx.request_repaint();
                 }
-                for (label, book) in &extra {
-                    let filename = Path::new(label)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(label);
-                    for (si, _) in book.sheets.iter().enumerate().filter(|(_, s)| !s.hidden) {
-                        inputs.push((
-                            filename,
-                            wps_data::image_value_sheet(book, si, &mut assets),
-                            &book.styles,
-                            book.date_system,
-                        ));
-                    }
-                }
-                let sources = inputs
-                    .iter()
-                    .map(|(title, sh, styles, epoch)| (*title, sh.as_ref(), *styles, *epoch))
-                    .collect::<Vec<_>>();
-                let mut styles = self.wb.styles.clone();
-                let sheet = wps_data::merge_tables(&sources, &mut styles, self.wb.date_system)?;
-                self.wb.styles = styles;
-                self.wb.cell_images = assets;
-                self.add_tool_sheets(vec![sheet], "已生成合并总表")
             }
-            "ManageWorksheets" => {
+            MergeEvent::PickFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    let open = self.collect_open_tab_books();
+                    panel.add_folder(folder, open, self.wb.path.clone());
+                    ctx.request_repaint();
+                }
+            }
+            MergeEvent::ReloadFile(path) => {
+                let src = self.other_source(path.clone());
+                panel.reload_source(path, src);
+                ctx.request_repaint();
+            }
+            MergeEvent::Start => {
+                panel.error = self.start_merge(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            MergeEvent::Commit(output) => match self.commit_merge(d.document, output) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_merge(&mut self, panel: &mut MergePanel) -> Result<(), String> {
+        if !self.finish_pending_edit()
+            || (panel.options.target == sheetcore::merge_tables::MergeTarget::CurrentWorkbook
+                && !self.can_change_sheets())
+        {
+            return Err(self.status.clone());
+        }
+        let title = self.tab_title(self.workspace.active_tab);
+        panel.start(&self.split_view(), &title)
+    }
+
+    /// Atomically settle styles/names and commit generated tool sheets via `AppendMany`,
+    /// rolling back newly interned styles and cell-image assets if the transaction fails.
+    fn commit_settled_tool_sheets(
+        &mut self,
+        sheets: Vec<Sheet>,
+        styles: &sheetcore::style::StyleTable,
+        images: sheetcore::cell_images::Assets,
+        label: &str,
+        fail_prefix: &str,
+        summary: String,
+    ) -> Result<()> {
+        ensure!(self.can_change_sheets(), "{}", self.status);
+        let prev_styles = self.wb.styles.clone();
+        let sheets = sheetcore::sheet_split::settle_sheets(
+            sheets,
+            styles,
+            &self.wb.sheets,
+            &mut self.wb.styles,
+        );
+        let mut added_images = Vec::new();
+        for (id, image) in images {
+            if !self.wb.cell_images.contains_key(&id) {
+                added_images.push(id.clone());
+                self.wb.cell_images.insert(id, image);
+            }
+        }
+        if let Err(e) = self.execute_local_tx(
+            sheetcore::tx::TxIntent::from_sheet_tab(
+                sheetcore::tx::SheetTabIntent::AppendMany { sheets },
+            ),
+            Some(label.into()),
+            (self.sheet_idx, self.sel.0, self.sel.1),
+        ) {
+            self.wb.styles = prev_styles;
+            for id in added_images {
+                self.wb.cell_images.remove(&id);
+            }
+            return Err(match e {
+                sheetcore::tx::TxError::WriteBlocked
+                | sheetcore::tx::TxError::CollabRejected => anyhow::anyhow!("{}", self.status),
+                other => anyhow::anyhow!("{fail_prefix}：{other:?}"),
+            });
+        }
+        if self.net.is_none() {
+            self.status = summary;
+        }
+        Ok(())
+    }
+
+    fn commit_merge(&mut self, doc_uid: u64, output: MergeOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        match output {
+            MergeOutput::Workbook { book, summary } => {
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = summary;
+                Ok(())
+            }
+            MergeOutput::Sheets {
+                sheets,
+                styles,
+                images,
+                summary,
+            } => self.commit_settled_tool_sheets(
+                sheets,
+                &styles,
+                images,
+                "合并多表",
+                "未能加入合并结果表",
+                summary,
+            ),
+        }
+    }
+
+    fn show_manage_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.manage.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            ManageEvent::None => {}
+            ManageEvent::Close => return,
+            ManageEvent::PickFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    panel.folder = Some(folder);
+                }
+            }
+            ManageEvent::OpenFolder(folder) => {
+                if let Err(e) = crate::backup_center::open_folder_in_explorer(&folder) {
+                    panel.error = e;
+                }
+            }
+            ManageEvent::Commit => match self.commit_manage(d.document, panel) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+            ManageEvent::StartExport => {
+                panel.error = self.start_manage_export(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            ManageEvent::ExportFinished { count, folder } => {
+                self.status = format!("已导出 {count} 个工作簿到 {}", folder.display());
+            }
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_manage_export(&mut self, panel: &mut ManagePanel) -> Result<(), String> {
+        if !self.finish_pending_edit() {
+            return Err(self.status.clone());
+        }
+        panel.start_export(&self.split_view())
+    }
+
+    fn commit_manage(&mut self, doc_uid: u64, panel: &mut ManagePanel) -> Result<()> {
+        use sheetcore::tx::{SheetTabIntent, SheetTabPatch, TxError, TxIntent};
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        let output = panel
+            .build_commit(&self.split_view())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        match output {
+            ManageOutput::SheetOps {
+                ops,
+                label,
+                status_msg,
+            } => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
-                ensure!(!d.sheets.is_empty(), "请选择工作表");
-                if d.management == 3 {
-                    let mut used: HashSet<String> = self
+                if self.net.is_some() {
+                    self.submit_room_sheet_tab_ops(ops, Some(&label))
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    return Ok(());
+                }
+                let patch = SheetTabPatch::prepare_ops(&self.wb, ops)
+                    .ok_or_else(|| anyhow::anyhow!("工作表批量操作无效或存在名称冲突"))?;
+                self.execute_local_tx(
+                    TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
+                    Some(label),
+                    focus,
+                )
+                .map_err(|e| match e {
+                    TxError::WriteBlocked | TxError::CollabRejected => {
+                        anyhow::anyhow!("{}", self.status)
+                    }
+                    other => anyhow::anyhow!("{}", other.message()),
+                })?;
+                self.status = status_msg;
+                Ok(())
+            }
+            ManageOutput::Duplicate {
+                sources,
+                label,
+                status_msg,
+            } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                self.execute_local_tx(
+                    TxIntent::from_sheet_tab(SheetTabIntent::DuplicateMany { items: sources }),
+                    Some(label),
+                    focus,
+                )
+                .map_err(|e| match e {
+                    TxError::WriteBlocked | TxError::CollabRejected => {
+                        anyhow::anyhow!("{}", self.status)
+                    }
+                    other => anyhow::anyhow!("{}", other.message()),
+                })?;
+                if self.net.is_none() {
+                    self.status = status_msg;
+                }
+                Ok(())
+            }
+            ManageOutput::Delete {
+                indices,
+                label,
+                status_msg,
+            } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                if self.net.is_some() {
+                    let ops = sheetcore::sheet_manage::delete_ops_descending(&self.wb, &indices)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    self.submit_room_sheet_tab_ops(ops, Some(&label))
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    return Ok(());
+                }
+                self.execute_local_tx(
+                    TxIntent::from_sheet_tab(SheetTabIntent::DeleteMany { indices }),
+                    Some(label),
+                    focus,
+                )
+                .map_err(|e| match e {
+                    TxError::WriteBlocked | TxError::CollabRejected => {
+                        anyhow::anyhow!("{}", self.status)
+                    }
+                    other => anyhow::anyhow!("{}", other.message()),
+                })?;
+                self.status = status_msg;
+                Ok(())
+            }
+            ManageOutput::TabColor {
+                updates,
+                label,
+                status_msg,
+            } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                self.commit_batch_tab_colors(&updates, label)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                self.status = status_msg;
+                Ok(())
+            }
+            ManageOutput::Directory {
+                mut sheet,
+                styles,
+                replace_index,
+                insert_first,
+                label,
+                status_msg,
+            } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                let prev_styles = self.wb.styles.clone();
+                self.wb.remap_sheet_styles_from(&mut sheet, &styles);
+                let intent = if let Some(idx) = replace_index {
+                    SheetTabIntent::Replace {
+                        index: idx,
+                        sheet: Box::new(sheet),
+                    }
+                } else {
+                    let mut taken: HashSet<_> = self
                         .wb
                         .sheets
                         .iter()
                         .map(|s| s.name.to_lowercase())
                         .collect();
-                    let mut next_to = self.wb.sheets.len();
-                    let mut ops = Vec::with_capacity(d.sheets.len());
-                    for &id in &d.sheets {
-                        let i = self
-                            .wb
-                            .sheets
-                            .iter()
-                            .position(|s| s.identity == id)
-                            .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
-                        let base = self.wb.sheets[i].name.clone();
-                        let new_name = wps_data::unique_sheet_name(&format!("{base} (2)"), &mut used);
-                        ops.push(sheetcore::tx::SheetTabOp::Duplicate {
-                            from: i,
-                            from_name: base,
-                            to: next_to,
-                            new_name,
-                        });
-                        next_to += 1;
+                    sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
+                    if insert_first {
+                        SheetTabIntent::Insert {
+                            index: 0,
+                            sheet: Box::new(sheet),
+                        }
+                    } else {
+                        SheetTabIntent::AppendMany { sheets: vec![sheet] }
                     }
-                    if self.net.is_some() {
-                        self.submit_room_sheet_tab_ops(ops, Some("批量复制工作表"))
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                        return Ok(());
-                    }
-                    if ops.len() > 1 {
-                        let patch = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops)
-                            .ok_or_else(|| anyhow::anyhow!("工作表批量复制无效或名称冲突"))?;
-                        self.execute_local_tx(
-                            sheetcore::tx::TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
-                            Some("批量复制工作表".into()),
-                            (self.sheet_idx, self.sel.0, self.sel.1),
-                        )
-                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                        self.status = "已批量复制所选工作表".into();
-                        return Ok(());
-                    }
-                    for &id in &d.sheets {
-                        let i = self
-                            .wb
-                            .sheets
-                            .iter()
-                            .position(|s| s.identity == id)
-                            .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
-                        ensure!(
-                            self.copy_sheet_to(i, self.wb.sheets.len()),
-                            "{}",
-                            self.status
-                        );
-                    }
-                    self.status = "已批量复制所选工作表".into();
-                    return Ok(());
-                }
-                ensure!(!d.prefix.trim().is_empty(), "请填写名称");
-                let ids: HashSet<_> = d.sheets.iter().copied().collect();
-                let mut used: HashSet<_> = self
-                    .wb
-                    .sheets
-                    .iter()
-                    .map(|s| s.name.to_lowercase())
-                    .collect();
-                let mut plan = vec![];
-                for (i, sh) in self
-                    .wb
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| ids.contains(&s.identity))
+                };
+                if let Err(e) =
+                    self.execute_local_tx(TxIntent::from_sheet_tab(intent), Some(label), focus)
                 {
-                    let proposed = match d.management {
-                        1 => format!("{}{}", sh.name, d.prefix),
-                        2 => format!("{}{:02}", d.prefix, plan.len() + 1),
-                        _ => format!("{}{}", d.prefix, sh.name),
-                    };
-                    let new = wps_data::unique_sheet_name(&proposed, &mut used);
-                    plan.push((i, new));
+                    self.wb.styles = prev_styles;
+                    return Err(match e {
+                        TxError::WriteBlocked | TxError::CollabRejected => {
+                            anyhow::anyhow!("{}", self.status)
+                        }
+                        other => anyhow::anyhow!("{}", other.message()),
+                    });
                 }
-                let ops: Vec<sheetcore::tx::SheetTabOp> = plan
-                    .iter()
-                    .filter_map(|(index, new_name)| {
-                        let old_name = self.wb.sheets.get(*index)?.name.clone();
-                        (old_name != *new_name).then_some(sheetcore::tx::SheetTabOp::Rename {
-                            index: *index,
-                            old_name,
-                            new_name: new_name.clone(),
-                        })
-                    })
-                    .collect();
-                if self.net.is_some() {
-                    if !ops.is_empty() {
-                        self.submit_room_sheet_tab_ops(ops, Some("批量重命名工作表"))
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    }
-                    return Ok(());
+                if self.net.is_none() {
+                    self.status = status_msg;
                 }
-                if ops.len() > 1 {
-                    let patch = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops)
-                        .ok_or_else(|| anyhow::anyhow!("批量重命名无效或名称冲突"))?;
-                    self.execute_local_tx(
-                        sheetcore::tx::TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
-                        Some("批量重命名".into()),
-                        (self.sheet_idx, self.sel.0, self.sel.1),
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                    self.status = "已批量重命名工作表".into();
-                    return Ok(());
-                }
-                for (index, name) in plan {
-                    self.execute_local_tx(
-                        sheetcore::tx::TxIntent::from_sheet_tab(
-                            sheetcore::tx::SheetTabIntent::Rename { index, name },
-                        ),
-                        Some("批量重命名".into()),
-                        (self.sheet_idx, self.sel.0, self.sel.1),
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                }
-                self.status = "已批量重命名工作表".into();
                 Ok(())
-            }
-            _ => anyhow::bail!("未知工作表工具"),
-        }
-    }
-
-    fn start_wps_bg_job(&mut self, d: &ToolsDialog) -> Result<WpsBgJob> {
-        ensure!(d.document == self.doc_uid, "操作所属工作簿已切换");
-        ensure!(self.finish_pending_edit(), "{}", self.status);
-        match d.action.as_str() {
-            "MergeTables" => {
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                let title = self.tab_title(self.workspace.active_tab);
-                let selected_ids = d.sheets.clone();
-                let files = d.files.clone();
-                let wb_snap = self.wb.clone();
-                let needs_recalc = !wb_snap.calc_manual
-                    && (wb_snap.calc_pending || self.tasks.has_pending_calculation(false));
-                let (tx, rx) = mpsc::channel();
-                crate::bg_gate::spawn_named("cellan-wps-data-tools", move || {
-                    let res = wps_data::merge_workbooks_with_external_files(
-                        wb_snap,
-                        &title,
-                        &selected_ids,
-                        &files,
-                        needs_recalc,
-                    )
-                    .map(|(sheet, styles, assets)| WpsBgOutput::Merge {
-                        sheet,
-                        styles,
-                        assets,
-                    })
-                    .map_err(|e| e.to_string());
-                    let _ = tx.send(res);
-                });
-                Ok(WpsBgJob {
-                    rx,
-                    label: "正在后台合并多表…".into(),
-                })
-            }
-            _ => anyhow::bail!("不支持后台执行该工作表工具"),
-        }
-    }
-
-    fn commit_wps_bg_output(&mut self, doc_uid: u64, output: WpsBgOutput) -> Result<()> {
-        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
-        match output {
-            WpsBgOutput::Merge {
-                mut sheet,
-                styles,
-                assets,
-            } => {
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                // Remap output sheet styles into live `self.wb.styles` and merge only new image
-                // assets so concurrent styles/images added while the worker ran are never clobbered.
-                self.wb.remap_sheet_styles_from(&mut sheet, &styles);
-                for (id, asset) in assets {
-                    self.wb.cell_images.entry(id).or_insert(asset);
-                }
-                self.add_tool_sheets(vec![sheet], "已生成合并总表")
             }
         }
     }
@@ -883,6 +987,322 @@ impl SheetApp {
         Ok(())
     }
 
+    fn show_reshape_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.reshape.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            ReshapeEvent::None => {}
+            ReshapeEvent::Close => return,
+            ReshapeEvent::Start => {
+                panel.error = self.start_reshape(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            ReshapeEvent::Commit(output) => match self.commit_reshape(d.document, output) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_reshape(&mut self, panel: &mut ReshapePanel) -> Result<(), String> {
+        if !self.finish_pending_edit()
+            || (panel.target == ReshapeTarget::Sheet && !self.can_change_sheets())
+        {
+            return Err(self.status.clone());
+        }
+        panel.start(&self.split_view())
+    }
+
+    fn commit_reshape(&mut self, doc_uid: u64, output: ReshapeOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        match output {
+            ReshapeOutput::Workbook { book, summary } => {
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = summary;
+            }
+            ReshapeOutput::Sheets {
+                sheets,
+                styles,
+                images,
+                summary,
+            } => {
+                return self.commit_settled_tool_sheets(
+                    sheets,
+                    &styles,
+                    images,
+                    "二维/一维表互转",
+                    "未能加入结果表",
+                    summary,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn show_payslip_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.payslip.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            PayslipEvent::None => {}
+            PayslipEvent::Close => return,
+            PayslipEvent::PickFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    panel.folder = Some(folder);
+                }
+            }
+            PayslipEvent::OpenFolder(folder) => {
+                if let Err(e) = crate::backup_center::open_folder_in_explorer(&folder) {
+                    panel.error = e;
+                }
+            }
+            PayslipEvent::Start => {
+                panel.error = self.start_payslip(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            PayslipEvent::Commit(output) => match self.commit_payslip(d.document, output) {
+                Ok(()) if panel.stays_open() => {}
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_payslip(&mut self, panel: &mut PayslipPanel) -> Result<(), String> {
+        if !self.finish_pending_edit()
+            || (panel.target == PayslipTarget::ThisWorkbook && !self.can_change_sheets())
+        {
+            return Err(self.status.clone());
+        }
+        panel.start(&self.split_view())
+    }
+
+    fn commit_payslip(&mut self, doc_uid: u64, output: PayslipOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        match output {
+            PayslipOutput::Files { count, folder } => {
+                self.status = format!("已导出 {count} 份工资条到 {}", folder.display());
+            }
+            PayslipOutput::Workbook { book, records } => {
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = format!("已在新工作簿中生成 {records} 条工资条");
+            }
+            PayslipOutput::Sheets {
+                sheets,
+                styles,
+                images,
+                records,
+            } => {
+                return self.commit_settled_tool_sheets(
+                    sheets,
+                    &styles,
+                    images,
+                    "生成工资条",
+                    "未能加入工资条工作表",
+                    format!("已生成 {records} 条工资条"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn show_clean_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.clean.as_mut() else { return };
+        match panel.show(ctx, &self.split_view(), self.sheet_idx, self.sel, &self.sel_rects()) {
+            CleanEvent::None => {}
+            CleanEvent::Close => return,
+            CleanEvent::Commit => match self.commit_clean(d.document, panel) {
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn commit_clean(&mut self, doc_uid: u64, panel: &mut CleanPanel) -> Result<()> {
+        use crate::structural_ops::StructuralOpsHost;
+        use crate::tx_exec::{AccessRequirements, ValuesBatchOutcome};
+        use sheetcore::protection::ProtOp;
+        use sheetcore::structural::Structural;
+        use sheetcore::tx::{
+            CellBatchIntent, PasteCellWrite, PasteRichWrite, PasteStyleWrite, SheetPasteIntent,
+            TxError, TxIntent, WorkbookTx,
+        };
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        let (si, active, rects) = (self.sheet_idx, self.sel, self.sel_rects());
+        let done = panel
+            .ready(&self.split_view(), si, active, &rects)
+            .map(clean::done_message)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        let Some(plan) = panel.take_plan() else {
+            anyhow::bail!("预览结果不可用，请重试");
+        };
+        match plan {
+            CleanPlan::FillBlanks(p) => {
+                const LABEL: &str = "批量填充空单元格";
+                let focus = p.writes.first().map_or(active, |w| (w.row, w.col));
+                if !p.has_style_writes {
+                    let intent = CellBatchIntent::new(si, p.cell_writes());
+                    match self.execute_cell_batch_edit(intent, LABEL, (si, focus.0, focus.1)) {
+                        Ok(_) => {
+                            self.status = done;
+                            Ok(())
+                        }
+                        Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                            Err(anyhow::anyhow!("{}", self.status))
+                        }
+                        Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+                    }
+                } else {
+                    let mut styles = self.wb.styles.clone();
+                    let mut ids = std::collections::HashMap::new();
+                    let mut intent = SheetPasteIntent::new(si);
+                    let mut req = AccessRequirements::for_sheet(si);
+                    intent.writes.reserve(p.writes.len());
+                    for w in &p.writes {
+                        let style = match w.style_pair {
+                            Some(pair) => Some(match ids.get(&pair) {
+                                Some(&id) => id,
+                                None => {
+                                    let id = sheetcore::row_col_clean::merge_number_format(
+                                        &mut styles,
+                                        pair.0,
+                                        &p.styles,
+                                        pair.1,
+                                    )?;
+                                    ids.insert(pair, id);
+                                    id
+                                }
+                            }),
+                            None => None,
+                        };
+                        req.content_cells.push((w.row, w.col));
+                        if style.is_some() {
+                            req.format_cell_coords.push((w.row, w.col));
+                        }
+                        intent.writes.push(PasteCellWrite {
+                            row: w.row,
+                            col: w.col,
+                            cell: Some(sheetcore::model::Cell {
+                                value: w.value.clone(),
+                                formula: None,
+                            }),
+                            dynamic: None,
+                            style: style.map(PasteStyleWrite::Id),
+                            rich: PasteRichWrite::Clear,
+                        });
+                    }
+                    let previous = std::mem::replace(&mut self.wb.styles, styles);
+                    let result =
+                        self.execute_sheet_paste_edit(intent, &req, LABEL, (si, focus.0, focus.1));
+                    if !matches!(result, Ok(ValuesBatchOutcome::Committed(_))) {
+                        self.wb.styles = previous;
+                    }
+                    match result {
+                        Ok(ValuesBatchOutcome::Committed(_)) => {
+                            self.status = done;
+                            Ok(())
+                        }
+                        Ok(ValuesBatchOutcome::QueuedInRoom | ValuesBatchOutcome::NoOp) => Ok(()),
+                        Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                            Err(anyhow::anyhow!("{}", self.status))
+                        }
+                        Err(e) => Err(anyhow::anyhow!("{}", e.message())),
+                    }
+                }
+            }
+            CleanPlan::InsertRows(p) => {
+                const LABEL: &str = "批量插入行";
+                if self.doc.calc.deps_pending {
+                    let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
+                    self.status = msg.clone();
+                    anyhow::bail!(msg);
+                }
+                if StructuralOpsHost::prot_denied(self, ProtOp::InsertRows, LABEL) {
+                    anyhow::bail!("{}", self.status);
+                }
+                if self.net.is_some() || self.doc.collab.room_lost {
+                    if let Some((at, n)) = p.single_spot() {
+                        let op = Structural::InsertRows { at, n };
+                        if let Some((holder, lr, lc)) =
+                            StructuralOpsHost::structural_lease_conflict(self, si, &op)
+                        {
+                            let msg = format!(
+                                "{holder} 正在编辑 {}，无法在此处插入行",
+                                sheetcore::model::cell_name(lr, lc)
+                            );
+                            self.status = msg.clone();
+                            anyhow::bail!(msg);
+                        }
+                        self.try_request_room_axis_structural(si, &op)
+                            .map_err(|msg| anyhow::anyhow!(msg))?;
+                        return Ok(());
+                    }
+                    let msg = "当前协作会话暂不支持一次在多处同时插入行，请分次操作或先在本地编辑"
+                        .to_string();
+                    self.status = msg.clone();
+                    anyhow::bail!(msg);
+                }
+                let intent = TxIntent::from_multi_insert_with_inserted_borders(
+                    si,
+                    sheetcore::refs::Axis::Row,
+                    p.positions,
+                );
+                WorkbookTx::preflight(&self.wb, &intent)
+                    .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+                self.execute_local_tx(intent, Some(LABEL.into()), (si, active.0, active.1))
+                    .map_err(|e| match e {
+                        TxError::WriteBlocked | TxError::CollabRejected => {
+                            anyhow::anyhow!("{}", self.status)
+                        }
+                        other => anyhow::anyhow!("{}", other.message()),
+                    })?;
+                self.status = done;
+                Ok(())
+            }
+            CleanPlan::DeleteRows(p) => {
+                const LABEL: &str = "按条件删除行";
+                if StructuralOpsHost::prot_denied(self, ProtOp::DeleteRows, LABEL) {
+                    anyhow::bail!("{}", self.status);
+                }
+                if self.net.is_some() || self.doc.collab.room_lost {
+                    for &(lo, hi) in &p.intervals {
+                        let op = Structural::DeleteRows {
+                            at: lo,
+                            n: hi.saturating_sub(lo).saturating_add(1),
+                        };
+                        if let Some((holder, lr, lc)) =
+                            StructuralOpsHost::structural_lease_conflict(self, si, &op)
+                        {
+                            let msg = format!(
+                                "{holder} 正在编辑 {}，无法删除相关行",
+                                sheetcore::model::cell_name(lr, lc)
+                            );
+                            self.status = msg.clone();
+                            anyhow::bail!(msg);
+                        }
+                    }
+                }
+                match self.execute_delete_row_intervals(si, p.intervals, LABEL.into()) {
+                    Ok(true) => {
+                        self.status = done;
+                        Ok(())
+                    }
+                    Ok(false) => Ok(()),
+                    Err(msg) => Err(anyhow::anyhow!(msg)),
+                }
+            }
+        }
+    }
+
     fn show_text_batch_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
         let Some(panel) = d.text.as_mut() else { return };
         match panel.show(ctx, &self.split_view(), self.sheet_idx, &self.sel_rects()) {
@@ -930,11 +1350,17 @@ impl SheetApp {
     }
 
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
+        let Some(d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
         };
         if d.document != self.doc_uid {
             return;
+        }
+        if d.merge.is_some() {
+            return self.show_merge_panel(ctx, d);
+        }
+        if d.manage.is_some() {
+            return self.show_manage_panel(ctx, d);
         }
         if d.split.is_some() {
             return self.show_split_panel(ctx, d);
@@ -945,187 +1371,37 @@ impl SheetApp {
         if d.reconcile.is_some() {
             return self.show_reconcile_panel(ctx, d);
         }
+        if d.reshape.is_some() {
+            return self.show_reshape_panel(ctx, d);
+        }
+        if d.payslip.is_some() {
+            return self.show_payslip_panel(ctx, d);
+        }
+        if d.clean.is_some() {
+            return self.show_clean_panel(ctx, d);
+        }
         if d.text.is_some() {
             return self.show_text_batch_panel(ctx, d);
-        }
-        if let Some(job) = d.bg_job.take() {
-            match job.rx.try_recv() {
-                Ok(Ok(output)) => match self.commit_wps_bg_output(d.document, output) {
-                    Ok(()) => return,
-                    Err(e) => d.error = e.to_string(),
-                },
-                Ok(Err(msg)) => {
-                    d.error = msg;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    d.error = "后台任务意外中断".into();
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    d.bg_job = Some(job);
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                }
-            }
-        }
-        let busy_label = d.bg_job.as_ref().map(|j| j.label.clone());
-        let is_busy = busy_label.is_some();
-        let en = crate::i18n::is_en();
-        let title = if en {
-            match d.action.as_str() {
-                "MergeTables" => "Merge Worksheets",
-                _ => "Batch Worksheet Manager",
-            }
-        } else {
-            match d.action.as_str() {
-                "MergeTables" => "合并多表",
-                _ => "批量工作表管理",
-            }
-        };
-        let visible: Vec<_> = self
-            .wb
-            .sheets
-            .iter()
-            .filter(|s| !s.hidden)
-            .map(|s| (s.identity, s.name.as_str()))
-            .collect();
-        let mut open = true;
-        let mut apply = false;
-        crate::ui_kit::window(ctx, title, if en { 460.0_f32 } else { 440.0_f32 })
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if matches!(d.action.as_str(), "MergeTables" | "ManageWorksheets") {
-                    crate::ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt("wps_dt_sheets_scroll")
-                        .max_height(170.)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for &(id, name) in &visible {
-                                let mut on = d.sheets.contains(&id);
-                                if ui.checkbox(&mut on, name).changed() {
-                                    if on {
-                                        d.sheets.push(id)
-                                    } else {
-                                        d.sheets.retain(|&old| old != id)
-                                    }
-                                }
-                            }
-                        });
-                }
-                if d.action == "MergeTables" {
-                    ui.label(if en {
-                        "Merge data by header row column names, including source workbook and sheet name."
-                    } else {
-                        "按首行字段名合并数据值，附来源工作簿和表名。"
-                    });
-                    if crate::ui_kit::compact_button(ui, if en { "Add Workbooks..." } else { "添加其他工作簿…" })
-                        .clicked()
-                    {
-                        if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter("Excel", &["xlsx", "xlsm", "xls"])
-                            .pick_files()
-                        {
-                            for p in paths {
-                                if !d.files.contains(&p) {
-                                    d.files.push(p);
-                                }
-                            }
-                        }
-                    }
-                    let mut remove = None;
-                    if !d.files.is_empty() {
-                        crate::ui_kit::style_list_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("wps_merge_files_scroll")
-                            .max_height(140.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for (i, p) in d.files.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(p.file_name().unwrap_or_default().to_string_lossy());
-                                        if crate::ui_kit::small_action(ui, if en { "Remove" } else { "移除" }).clicked() {
-                                            remove = Some(i)
-                                        }
-                                    });
-                                }
-                            });
-                    }
-                    if let Some(i) = remove {
-                        d.files.remove(i);
-                    }
-                } else {
-                    let modes = if en {
-                        ["Add Prefix", "Add Suffix", "Numbered", "Duplicate Sheets"]
-                    } else {
-                        ["加前缀", "加后缀", "编号命名", "复制工作表"]
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, name) in modes.iter().enumerate() {
-                            ui.radio_value(&mut d.management, i as u8, *name);
-                        }
-                    });
-                    if d.management != 3 {
-                        ui.label(if en { "Name" } else { "名称" });
-                        let resp = crate::ui_kit::text_input(
-                            ui,
-                            &mut d.prefix,
-                            if en {
-                                "Enter sheet name prefix / suffix"
-                            } else {
-                                "输入工作表名称前缀/后缀"
-                            },
-                        );
-                        crate::ui_kit::autofocus(ui, &resp);
-                    }
-                }
-                if let Some(ref msg) = busy_label {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(msg);
-                    });
-                }
-                if !d.error.is_empty() {
-                    ui.colored_label(crate::theme::palette().err_fg, &d.error);
-                }
-                let (ok, cancel) = crate::ui_kit::footer_ok_cancel(
-                    ui,
-                    if en { "Run" } else { "执行" },
-                    !is_busy,
-                    if en { "Cancel" } else { "取消" },
-                );
-                apply = ok && !is_busy;
-                if cancel {
-                    open = false;
-                }
-            });
-        if apply {
-            d.error.clear();
-            if d.action == "MergeTables" {
-                match self.start_wps_bg_job(&d) {
-                    Ok(job) => {
-                        d.bg_job = Some(job);
-                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                    }
-                    Err(e) => d.error = e.to_string(),
-                }
-            } else {
-                match self.run_data_dialog(&d) {
-                    Ok(()) => return,
-                    Err(e) => d.error = e.to_string(),
-                }
-            }
-        }
-        if open {
-            self.dialogs.data.wps_data_dialog = Some(d);
         }
     }
 }
 
 #[cfg(test)]
+pub(crate) mod clean_tests;
+#[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod manage_tests;
+#[cfg(test)]
+mod merge_tests;
 #[cfg(test)]
 mod other_file_tests;
 #[cfg(test)]
+mod payslip_tests;
+#[cfg(test)]
 mod reconcile_tests;
+#[cfg(test)]
+mod reshape_tests;
 #[cfg(test)]
 pub(crate) mod split_tests;
 #[cfg(test)]
@@ -1146,11 +1422,11 @@ mod tests {
         assert!(input.calc_pending);
         assert_eq!(input.sheets[0].value(1, 3), Value::Number(0.0));
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.ribbon_action("MergeTables", &ctx);
-        let mut dialog = app.dialogs.data.wps_data_dialog.take().unwrap();
-        dialog.sheets.clear();
-        dialog.files.push(source.clone());
-        app.run_data_dialog(&dialog).unwrap();
+        merge_tests::run_merge(&mut app, &ctx, |panel, host| {
+            panel.selected_current.clear();
+            panel.add_sources(vec![host.other_source(source.clone())]);
+        })
+        .unwrap();
         let saved = env.path("merged.xlsx");
         sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
         let result = sheetcore::xlsx::load(&saved).unwrap();
@@ -1207,16 +1483,16 @@ mod tests {
             height: 2,
         };
         app.wb.cell_images.insert("001".into(), photo.clone());
-        app.ribbon_action("MergeTables", &ctx);
-        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
         let mut external = Workbook::new_blank();
         external.sheets[0].name = "外部采购".into();
         external.sheets[0].set(0, 0, wps_data::text_cell("金额"));
         external.sheets[0].set(1, 0, wps_data::text_cell("295"));
         let extra = env.path("外部.xlsx");
         sheetcore::xlsx::save_atomic(&extra, &external).unwrap();
-        dlg.files.push(extra);
-        app.run_data_dialog(&dlg).unwrap();
+        merge_tests::run_merge(&mut app, &ctx, |panel, host| {
+            panel.add_sources(vec![host.other_source(extra.clone())]);
+        })
+        .unwrap();
         assert_eq!(app.wb.sheets.last().unwrap().value(4, 1).display(), "月末");
         assert_eq!(
             app.wb.sheets.last().unwrap().value(5, 0).display(),
@@ -1266,18 +1542,34 @@ mod tests {
                 assert!(wb.cell_images.is_empty());
             }
         }
+        let pair = [app.wb.sheets[0].identity, app.wb.sheets[1].identity];
         app.ribbon_action("ManageWorksheets", &ctx);
         let mut manage = app.dialogs.data.wps_data_dialog.take().unwrap();
-        manage.sheets = vec![app.wb.sheets[0].identity, app.wb.sheets[1].identity];
-        manage.prefix = "台账".into();
-        manage.management = 2;
-        app.run_data_dialog(&manage).unwrap();
+        {
+            let p = manage.manage.as_mut().unwrap();
+            p.tab = manage::ManageTab::Rename;
+            p.rename_kind = manage::RenameKind::Numbered;
+            p.selected = pair.into_iter().collect();
+            p.num_prefix = "台账".into();
+            p.num_start = 1;
+            p.num_pad = 2;
+        }
+        app.commit_manage(manage.document, manage.manage.as_mut().unwrap())
+            .unwrap();
         assert_eq!(
             (&*app.wb.sheets[0].name, &*app.wb.sheets[1].name),
             ("台账01", "台账02")
         );
-        manage.management = 3;
-        app.run_data_dialog(&manage).unwrap();
+        app.ribbon_action("ManageWorksheets", &ctx);
+        let mut manage = app.dialogs.data.wps_data_dialog.take().unwrap();
+        {
+            let p = manage.manage.as_mut().unwrap();
+            p.tab = manage::ManageTab::Structure;
+            p.structure_action = manage::StructureAction::Duplicate;
+            p.selected = pair.into_iter().collect();
+        }
+        app.commit_manage(manage.document, manage.manage.as_mut().unwrap())
+            .unwrap();
         assert_eq!(app.wb.sheets.len(), 5);
         assert_eq!(app.wb.sheets[4].value(2, 2).display(), "13");
         app.switch_sheet_view(0);
@@ -1346,5 +1638,38 @@ mod tests {
         // Single redo restores all 3 split sheets atomically!
         app.do_undo(true);
         assert_eq!(app.wb.sheets.len(), 4);
+
+        // Failed settled commit rolls back newly interned styles and cell_images cleanly.
+        let styles_before = app.wb.styles.len();
+        let images_before = app.wb.cell_images.len();
+        let mut extra_styles = sheetcore::style::StyleTable::default();
+        let _new_sid = extra_styles.intern(sheetcore::style::CellStyle {
+            fill: Some([77, 88, 99]),
+            ..Default::default()
+        });
+        let mut extra_images = sheetcore::cell_images::Assets::new();
+        extra_images.insert(
+            "TEMP_ROLLBACK_IMG".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![9, 8, 7]),
+                alt: "temp".into(),
+                ext: "png".into(),
+                width: 1,
+                height: 1,
+            },
+        );
+        // Empty `sheets` fails `AppendMany` with `TxError::NoOp`, triggering rollback.
+        let err = app.commit_settled_tool_sheets(
+            Vec::new(),
+            &extra_styles,
+            extra_images,
+            "回滚检查",
+            "失败",
+            "done".into(),
+        );
+        assert!(err.is_err());
+        assert_eq!(app.wb.styles.len(), styles_before);
+        assert_eq!(app.wb.cell_images.len(), images_before);
+        assert!(!app.wb.cell_images.contains_key("TEMP_ROLLBACK_IMG"));
     }
 }
