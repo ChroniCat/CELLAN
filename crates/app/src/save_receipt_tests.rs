@@ -296,3 +296,146 @@ fn structural_save_uses_only_the_plan_for_the_current_document_generation() {
         assert!(matches!(wb.sheets[0].value(0,0),Value::Error(_)));
     }
 }
+
+#[test]
+fn humanize_save_preserves_occupied_owner_for_os_error_5_and_32_and_keeps_conflict() {
+    // 1) Structured SaveOccupiedError wrapping os error 5 + owner "张三" must NEVER report
+    //    permission denied / read-only, and MUST preserve "占用者：张三".
+    let occ_5 = anyhow::Error::new(sheetcore::xlsx::SaveOccupiedError {
+        owner: Some("张三".into()),
+        detail: "替换 S:\\shared.xlsx 失败（Access is denied. (os error 5)；检测到该文件正被其他程序（如 Excel / WPS，占用者：张三）打开占用，请先关闭后再保存）".into(),
+    })
+    .context("保存工作簿失败");
+    let msg_5 = humanize_save_anyhow(&occ_5);
+    assert!(msg_5.contains("占用"), "{msg_5}");
+    assert!(msg_5.contains("占用者：张三"), "{msg_5}");
+    assert!(!msg_5.contains("没有写入权限") && !msg_5.contains("只读"), "{msg_5}");
+    // Passing humanized message again through humanize_save_error_text (as doc_io/save.rs does)
+    // must remain idempotent and keep the owner name.
+    assert_eq!(humanize_save_error_text(&msg_5), msg_5);
+
+    // Owner name containing ASCII comma ("Zhang, San") must not be truncated.
+    let occ_comma = anyhow::Error::new(sheetcore::xlsx::SaveOccupiedError {
+        owner: Some("Zhang, San".into()),
+        detail: "替换 S:\\shared.xlsx 失败（os error 32；检测到该文件正被其他程序（如 Excel / WPS，占用者：Zhang, San）打开占用，请先关闭后再保存）".into(),
+    });
+    let msg_comma = humanize_save_anyhow(&occ_comma);
+    assert!(msg_comma.contains("占用者：Zhang, San"), "{msg_comma}");
+    assert_eq!(humanize_save_error_text(&msg_comma), msg_comma);
+
+    // Structured SaveOccupiedError without owner still reports occupancy (not permission denied).
+    let occ_anon = anyhow::Error::new(sheetcore::xlsx::SaveOccupiedError {
+        owner: None,
+        detail: "替换 S:\\shared.xlsx 失败（Access is denied. (os error 5)；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存）".into(),
+    });
+    let msg_anon = humanize_save_anyhow(&occ_anon);
+    assert!(msg_anon.contains("占用"), "{msg_anon}");
+    assert!(!msg_anon.contains("没有写入权限") && !msg_anon.contains("只读"), "{msg_anon}");
+
+    // 2) String-only humanize_save_error_text handles both os error 5 + 打开占用 and os error 32 + 占用者.
+    let text_5 = humanize_save_error_text(
+        "替换 S:\\shared.xlsx 失败（Access is denied. (os error 5)；检测到该文件正被其他程序（如 Excel / WPS，占用者：张三）打开占用，请先关闭后再保存）",
+    );
+    assert!(text_5.contains("占用") && text_5.contains("占用者：张三"), "{text_5}");
+    assert!(!text_5.contains("没有写入权限") && !text_5.contains("只读"), "{text_5}");
+
+    let text_32 = humanize_save_error_text(
+        "替换 S:\\shared.xlsx 失败（The process cannot access the file because it is being used by another process. (os error 32)；检测到该文件正被其他程序（如 Excel / WPS，占用者：张三）打开占用，请先关闭后再保存）",
+    );
+    assert!(text_32.contains("占用") && text_32.contains("占用者：张三"), "{text_32}");
+
+    // 3) Genuine PermissionDenied without occupancy marker still reports permission/read-only.
+    let pure_denied = humanize_save_error_text("替换 S:\\shared.xlsx 失败（Access is denied. (os error 5)）");
+    assert!(pure_denied.contains("没有写入权限") && pure_denied.contains("只读"), "{pure_denied}");
+
+    // 4) Digest mismatch conflict stays conflict (not occupancy).
+    let conflict = humanize_save_error_text(
+        "替换 S:\\shared.xlsx 失败（原文件已被其他进程修改，请重新打开或另存副本）",
+    );
+    assert!(conflict.contains("其他进程修改"), "{conflict}");
+    assert!(!conflict.contains("占用"), "{conflict}");
+
+    // 5) M5: SMB disconnected network errors (53 / 64) map to network unavailable message.
+    for code in [53, 64] {
+        let io_err = anyhow::Error::new(std::io::Error::from_raw_os_error(code))
+            .context("无法访问保存目标 \\\\srv\\share\\book.xlsx");
+        let humanized = humanize_save_anyhow(&io_err);
+        assert!(
+            humanized.contains("网络共享盘"),
+            "os error {code} must report network share unavailable: {humanized}"
+        );
+        let text_humanized = humanize_save_error_text(&format!(
+            "无法访问保存目标 \\\\srv\\share\\book.xlsx: network error (os error {code})"
+        ));
+        assert!(
+            text_humanized.contains("网络共享盘"),
+            "text os error {code} must report network share unavailable: {text_humanized}"
+        );
+    }
+}
+
+#[test]
+fn poll_base_hash_refuses_overwrite_and_discards_stale_mismatched_digest() {
+    let env = crate::test_env::TestEnv::new("poll-base-hash-guard");
+    let path = env.path("shared.xlsx");
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+    sheetcore::xlsx::save_atomic(&path, &seed).unwrap();
+
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    let d0 = wb.shared_disk_digest_for_current_path().unwrap();
+    let h0 = hex::encode(d0);
+    let d1 = [0xAB; 32];
+    let h1 = hex::encode(d1);
+
+    // 1) Normal initial population when wb_base_hash is empty and digest matches wb.
+    let mut tasks = DocumentTasks::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((path.clone(), h0.clone())).unwrap();
+    tasks.base_hash_rx = Some(rx);
+    let mut base_hash = String::new();
+    assert_eq!(tasks.poll_base_hash(&wb, &mut base_hash), Some(h0.clone()));
+    assert_eq!(base_hash, h0);
+    assert!(tasks.base_hash_rx.is_none());
+
+    // 2) Refuses to overwrite an already non-empty wb_base_hash (e.g. updated by snapshot/Saved).
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((path.clone(), h0.clone())).unwrap();
+    tasks.base_hash_rx = Some(rx);
+    let mut advanced_hash = h1.clone();
+    assert_eq!(tasks.poll_base_hash(&wb, &mut advanced_hash), None);
+    assert_eq!(advanced_hash, h1, "must never overwrite existing non-empty wb_base_hash");
+    assert!(tasks.base_hash_rx.is_none());
+
+    // 3) Even when wb_base_hash is empty, discards a stale hash that mismatches wb's bound digest.
+    assert!(wb.rebase_shared_ooxml_disk_base(d1, Some(d0)));
+    assert_eq!(wb.try_shared_disk_digest_for_current_path(), Some(d1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((path.clone(), h0.clone())).unwrap();
+    tasks.base_hash_rx = Some(rx);
+    let mut empty_hash = String::new();
+    assert_eq!(tasks.poll_base_hash(&wb, &mut empty_hash), None);
+    assert!(
+        empty_hash.is_empty(),
+        "stale delayed open hash D0 must be discarded when wb is already bound to D1"
+    );
+    assert!(tasks.base_hash_rx.is_none());
+
+    // 4) Same discard protection applies to XLSB / BIFF8 bound workbooks via shared digest.
+    let mut xlsb_wb = Workbook::new_blank();
+    xlsb_wb.path = Some(path.clone());
+    xlsb_wb.xlsb_source = Some(d1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((path.clone(), h0.clone())).unwrap();
+    tasks.base_hash_rx = Some(rx);
+    let mut xlsb_hash = String::new();
+    assert_eq!(tasks.poll_base_hash(&xlsb_wb, &mut xlsb_hash), None);
+    assert!(xlsb_hash.is_empty());
+
+    // 5) Matching hash for xlsb_wb is accepted when wb_base_hash is empty.
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((path.clone(), h1.clone())).unwrap();
+    tasks.base_hash_rx = Some(rx);
+    assert_eq!(tasks.poll_base_hash(&xlsb_wb, &mut xlsb_hash), Some(h1.clone()));
+    assert_eq!(xlsb_hash, h1);
+}

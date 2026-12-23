@@ -218,6 +218,7 @@ pub(super) fn load_preflighted(
         simple_biff_source: false,
         wps_origin: pf.has_wps_ext,
         password_mode: None,
+        delegated_full_rewrite: false,
         normalized,
         has_normalized: true,
         _directory: Some(directory),
@@ -323,6 +324,7 @@ pub(super) fn load(
             && crate::xls_write::lossy_features(raw).is_empty(),
         wps_origin,
         password_mode: None,
+        delegated_full_rewrite: false,
         normalized,
         has_normalized: true,
         _directory: Some(directory),
@@ -1028,6 +1030,15 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     let mut copy = wb.clone();
     if let Some(source) = &wb.office_source {
         copy.path = source.normalized_path().map(Path::to_path_buf);
+        if source.delegated_full_rewrite {
+            copy.names_dirty = true;
+            copy.protection_dirty = true;
+            for sheet in &mut copy.sheets {
+                sheet.saved_cells = None;
+                sheet.source_cells = None;
+                rewrite_shared_sheet(sheet);
+            }
+        }
     } else if let Some(base) = wb
         .path
         .as_deref()
@@ -1149,6 +1160,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         simple_biff_source: false,
         wps_origin,
         password_mode: actual_cipher,
+        delegated_full_rewrite: false,
         normalized,
         has_normalized: true,
         _directory: Some(directory),
@@ -1188,6 +1200,7 @@ pub(super) fn simple_biff_receipt(
             simple_biff_source: true,
             wps_origin: source.wps_origin,
             password_mode: crate::crypto::biff::password_mode(staged)?,
+            delegated_full_rewrite: false,
             _directory: None,
         }));
         receipt.source_encryption = wb.encryption.clone();

@@ -328,3 +328,242 @@ fn seeded_room_hosts_follow_shared_filesystem_leases() {
         }
     }
 }
+
+#[test]
+fn foreign_save_host_blocks_fresh_modern_election_and_allows_owner_or_stale() {
+    let env = crate::test_env::TestEnv::new("h5-modern-elect-save");
+    let file = env.path("ledger.xlsx");
+    std::fs::write(&file, b"workbook").unwrap();
+
+    // Another client holds fresh `.~CELLAN/*.elect` before writing `.lock`.
+    assert!(claim_election_for(&file, "sess-electing"));
+    assert!(read(&file).is_none());
+    assert!(
+        foreign_save_host(&file, None).is_err(),
+        "unhosted writer must be blocked while another client holds fresh modern .elect"
+    );
+    assert!(
+        foreign_save_host(&file, Some("sess-other")).is_err(),
+        "different session must be blocked while another client holds fresh modern .elect"
+    );
+    assert!(
+        foreign_save_host(&file, Some("sess-electing"))
+            .unwrap()
+            .is_none(),
+        "election owner must be allowed to save"
+    );
+
+    // Once `.elect` is proven stale (> STALE_SECS) with no live host card, saving is allowed.
+    let stale_beat = now_secs().saturating_sub(STALE_SECS + 100);
+    atomic_write_text(
+        &elect_path(&file),
+        &format!("machine=REMOTE\npid=1\nbeat={stale_beat}\nsession=sess-electing\n"),
+    )
+    .unwrap();
+    set_age(&elect_path(&file), true);
+    assert!(
+        foreign_save_host(&file, None).unwrap().is_none(),
+        "proven-stale modern .elect must not block save"
+    );
+
+    // Corrupt / 0-byte fresh `.elect` must fail closed.
+    unhide_before_replace(&elect_path(&file));
+    std::fs::write(elect_path(&file), b"").unwrap();
+    assert!(
+        foreign_save_host(&file, None).is_err(),
+        "fresh unreadable modern .elect must fail closed"
+    );
+}
+
+#[test]
+fn foreign_save_host_classifies_unreachable_path_and_permission_errors() {
+    let env = crate::test_env::TestEnv::new("m5-save-host-err-classify");
+
+    let denied = classify_save_host_io_err(&std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied",
+    ));
+    assert!(denied.contains("权限"), "got: {denied}");
+    assert!(!denied.contains("无法确认工作簿的协作状态"));
+
+    let missing = classify_save_host_io_err(&std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "missing",
+    ));
+    assert!(missing.contains("无法访问共享盘路径"), "got: {missing}");
+    assert!(!missing.contains("无法确认工作簿的协作状态"));
+
+    #[cfg(windows)]
+    {
+        let err5 = classify_save_host_io_err(&std::io::Error::from_raw_os_error(5));
+        assert!(err5.contains("权限"), "os error 5 got: {err5}");
+        for code in [2, 3, 53, 64, 67, 1231] {
+            let msg = classify_save_host_io_err(&std::io::Error::from_raw_os_error(code));
+            assert!(
+                msg.contains("无法访问共享盘路径"),
+                "os error {code} must report unreachable path, got: {msg}"
+            );
+        }
+        if let Some(drive) = (b'E'..=b'Z')
+            .rev()
+            .find(|&d| std::fs::metadata(format!("{}:\\", d as char)).is_err())
+        {
+            let disconnected = PathBuf::from(format!("{}:\\finance\\book.xlsx", drive as char));
+            let err = foreign_save_host(&disconnected, None).unwrap_err();
+            assert!(
+                err.contains("无法访问共享盘路径"),
+                "disconnected/unmapped drive must report unreachable path, got: {err}"
+            );
+        }
+    }
+
+    let other = classify_save_host_io_err(&std::io::Error::other("协作目录已被同名文件占用"));
+    assert_eq!(other, SAVE_HOST_BUSY_MSG);
+
+    // Local save into a not-yet-created subdirectory under an existing drive remains allowed.
+    let fresh_local = env.path("not_created_yet/new_book.xlsx");
+    assert!(foreign_save_host(&fresh_local, None).unwrap().is_none());
+}
+
+#[test]
+fn publish_session_card_protects_foreign_unreachable_fresh_and_transfers_elect_on_tiebreak() {
+    let env = crate::test_env::TestEnv::new("h11-publish-unreachable-and-tiebreak");
+    let file = env.path("ledger.xlsx");
+    std::fs::write(&file, b"workbook").unwrap();
+
+    // 1. Even if session A owns `.elect`, a non-tiebreak heartbeat observing a foreign
+    //    `UnreachableButFresh` `.lock` MUST return WouldBlock without clobbering `.lock`.
+    assert!(claim_election_for(&file, "sess-a"));
+    let foreign_body = format!(
+        "version=2\nfile=ledger.xlsx\nhost=office.test:7878\nhosts=office.test:7878\nuser=HostB\nmachine=PC-B\npid=22\nbeat={}\nsession=sess-b\nstarted_ms=2000\npeers=1\n",
+        now_secs()
+    );
+    atomic_write_text(&lock_path(&file), &foreign_body).unwrap();
+    let foreign_b = read(&file).unwrap();
+    assert_eq!(
+        probe_host_for_file(&file, &foreign_b),
+        HostLiveness::UnreachableButFresh
+    );
+    let err = publish_session_card(
+        &file,
+        "office.test:7879",
+        &[],
+        "HostA",
+        "sess-a",
+        1000,
+        "",
+        Some(2),
+        DiscoveryWrite::Heartbeat {
+            observed: Some(&foreign_b),
+            won_tiebreak: false,
+        },
+        &mut ProbeCache::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        read(&file).unwrap().session,
+        "sess-b",
+        "foreign UnreachableButFresh .lock must never be clobbered"
+    );
+
+    // 2. When `won_tiebreak == true` succeeds, `.elect` transfers atomically from loser to winner
+    //    so the winner's next regular heartbeat succeeds immediately.
+    release_election_for(&file, "sess-a");
+    remove(&file);
+    assert!(claim_election_for(&file, "sess-loser"));
+    write_session_full(
+        &file,
+        "office.test:7878",
+        &[],
+        "Loser",
+        "sess-loser",
+        2000,
+        "",
+        Some(1),
+    )
+    .unwrap();
+    let loser_card = read(&file).unwrap();
+    assert!(election_owned_by_card(&file, &loser_card));
+    assert!(wins_tiebreak_with_peers(
+        1000,
+        "sess-winner",
+        Some(3),
+        &loser_card
+    ));
+    publish_session_card(
+        &file,
+        "office.test:7879",
+        &[],
+        "Winner",
+        "sess-winner",
+        1000,
+        "",
+        Some(3),
+        DiscoveryWrite::Heartbeat {
+            observed: Some(&loser_card),
+            won_tiebreak: true,
+        },
+        &mut ProbeCache::new(),
+    )
+    .unwrap();
+    let winner_card = read(&file).unwrap();
+    assert_eq!(winner_card.session, "sess-winner");
+    assert_eq!(
+        read_election(&file).map(|e| e.0),
+        Some("sess-winner".to_string()),
+        "tiebreak winner must receive .elect ownership atomically"
+    );
+    assert!(election_owned_by_card(&file, &winner_card));
+    assert!(!election_owned_by_card(&file, &loser_card));
+    publish_session_card(
+        &file,
+        "office.test:7879",
+        &[],
+        "Winner",
+        "sess-winner",
+        1000,
+        "",
+        Some(3),
+        DiscoveryWrite::Heartbeat {
+            observed: Some(&winner_card),
+            won_tiebreak: false,
+        },
+        &mut ProbeCache::new(),
+    )
+    .unwrap();
+
+    // 3. When `.elect` is absent before `won_tiebreak == true`, `.elect` is created for winner.
+    release_election_for(&file, "sess-winner");
+    assert!(!elect_path(&file).exists());
+    let cur_card = read(&file).unwrap();
+    publish_session_card(
+        &file,
+        "office.test:7880",
+        &[],
+        "Winner2",
+        "sess-winner-2",
+        500,
+        "",
+        Some(4),
+        DiscoveryWrite::Heartbeat {
+            observed: Some(&cur_card),
+            won_tiebreak: true,
+        },
+        &mut ProbeCache::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        read_election(&file).map(|e| e.0),
+        Some("sess-winner-2".to_string())
+    );
+
+    // 4. `refresh_election_checked` reports true for owner and false when foreign fresh `.elect` exists.
+    assert!(refresh_election_checked(&file, "sess-winner-2"));
+    assert!(!refresh_election_checked(&file, "sess-intruder"));
+    assert_eq!(
+        read_election(&file).map(|e| e.0),
+        Some("sess-winner-2".to_string())
+    );
+    withdraw_host_session(&file, "sess-winner-2");
+}

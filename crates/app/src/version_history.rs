@@ -801,7 +801,7 @@ impl SheetApp {
             if let TabSlot::Parked(doc) = tab
                 && let Some(notice) = warning(doc.core.doc_uid, &mut doc.core.tasks)
             {
-                doc.state.load.notice = Some(notice);
+                doc.state.load.push_notice(notice);
             }
         }
     }

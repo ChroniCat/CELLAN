@@ -592,7 +592,9 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                     ) {
                         Ok((wb, diag)) => {
                             let base_hash = if diag.is_complete() && !wb.load_incomplete {
-                                session_lock::file_base_hash(&path)
+                                wb.shared_disk_digest_for_current_path()
+                                    .map(hex::encode)
+                                    .unwrap_or_else(|| session_lock::file_base_hash(&path))
                             } else if sheetcore::xlsx::is_biff8_seamless_open(&wb, &diag) {
                                 wb.biff8_source.map(hex::encode).unwrap_or_default()
                             } else {
@@ -634,10 +636,6 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                 let _ = tx.send(OpenMsg::NeedsPassword(path));
                 return;
             }
-            let hash_path = path.clone();
-            let hash_job = open_formulas::OpenIoWorker::start(move || {
-                session_lock::file_base_hash(&hash_path)
-            });
             match sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl_bg)) {
                 Ok((wb, diag)) => {
                     if prof {
@@ -647,11 +645,45 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                     let (base_hash, aux_worker) = if seamless_biff8
                         && let Some(digest) = wb.biff8_source
                     {
-                        let _ = hash_job.resolve(false, false, &path, hash_tx, &open_cancel);
                         (hex::encode(digest), None)
+                    } else if let Some(digest) = wb
+                        .xlsb_source
+                        .filter(|_| sheetcore::xlsx::can_save_compat_diagnostics(&wb, &diag))
+                    {
+                        (hex::encode(digest), None)
+                    } else if diag.is_complete() && !wb.load_incomplete {
+                        match wb.shared_disk_digest_state_for_current_path() {
+                            Some(sheetcore::model::SharedDiskDigestState::Ready(digest)) => {
+                                (hex::encode(digest), None)
+                            }
+                            Some(sheetcore::model::SharedDiskDigestState::Pending(waiter)) => {
+                                let hash_job = open_formulas::OpenIoWorker::start(move || {
+                                    waiter.wait().map(hex::encode).unwrap_or_default()
+                                });
+                                hash_job.resolve(
+                                    true,
+                                    wait_hash_for_share,
+                                    &path,
+                                    hash_tx,
+                                    &open_cancel,
+                                )
+                            }
+                            None => {
+                                let hash_path = path.clone();
+                                let hash_job = open_formulas::OpenIoWorker::start(move || {
+                                    session_lock::file_base_hash(&hash_path)
+                                });
+                                hash_job.resolve(
+                                    true,
+                                    wait_hash_for_share,
+                                    &path,
+                                    hash_tx,
+                                    &open_cancel,
+                                )
+                            }
+                        }
                     } else {
-                        let need_hash = diag.is_complete() && !wb.load_incomplete;
-                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx, &open_cancel)
+                        (String::new(), None)
                     };
                     let aux = aux_tx.map(|aux_tx| {
                         let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
@@ -752,7 +784,9 @@ pub(crate) fn open_path_with_password_inner(
             match sheetcore::xlsx::load_with_password_diag_with_control(&path, &pw, Some(ctrl_bg)) {
                 Ok((wb, diag)) => {
                     let base_hash = if diag.is_complete() && !wb.load_incomplete {
-                        session_lock::file_base_hash(&path)
+                        wb.shared_disk_digest_for_current_path()
+                            .map(hex::encode)
+                            .unwrap_or_else(|| session_lock::file_base_hash(&path))
                     } else if sheetcore::xlsx::is_biff8_seamless_open(&wb, &diag) {
                         wb.biff8_source.map(hex::encode).unwrap_or_default()
                     } else {
@@ -1039,6 +1073,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     c.doc.calc.bg_recalc_rx = None;
+                    if !base_hash.is_empty() {
+                        c.tasks.base_hash_rx = None;
+                    }
                     c.doc.collab.wb_base_hash = base_hash;
                     c.doc.load.show_load_diag = should_open_load_diag(&wb, &diag);
                     c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
@@ -1845,17 +1882,12 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.core.tasks.busy = false;
                         doc.core.tasks.open_label = None;
                         doc.core.tasks.clear_open_ctrl();
+                        if !base_hash.is_empty() {
+                            doc.core.tasks.base_hash_rx = None;
+                        }
                         doc.state.collab.wb_base_hash = base_hash;
                         doc.state.load.show_load_diag = should_open_load_diag(&wb, &diag);
-                        if doc
-                            .state
-                            .load
-                            .notice
-                            .as_ref()
-                            .is_some_and(|n| n.tag == Some("load_incomplete"))
-                        {
-                            doc.state.load.notice = None;
-                        }
+                        doc.state.load.clear_notice_tag("load_incomplete");
                         doc.state.load.load_diag =
                             if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
@@ -1942,12 +1974,12 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             doc.state.audit.audit_state.rev_count_at_last_save =
                                 doc.state.audit.rev.len();
                             if let Some(b) = audit_banner {
-                                doc.state.load.notice = Some(b);
+                                doc.state.load.push_notice(b);
                             }
                         }
                         if let Some(sharing) = &doc.core.wb.file_sharing {
                             if sharing.requires_password() || sharing.read_only_recommended {
-                                doc.state.load.notice = Some(NoticeBanner {
+                                doc.state.load.push_notice(NoticeBanner {
                                     level: NoticeLevel::Warn,
                                     title: if sharing.requires_password() {
                                         "原文件设置了修改密码"
@@ -1970,7 +2002,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         if let Some(banner) = doc.state.load.load_diag.as_ref().and_then(|d| {
                             build_load_incomplete_notice(&doc.core.wb, d, doc.core.doc_uid)
                         }) {
-                            doc.state.load.notice = Some(banner);
+                            doc.state.load.push_notice(banner);
                         }
                         if doc.core.wb.path.is_some()
                             && doc.core.net.is_none()
@@ -2039,7 +2071,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                                 doc.state.audit.audit_state.rev_count_at_last_save =
                                     doc.state.audit.rev.len();
                                 if let Some(b) = audit_banner {
-                                    doc.state.load.notice = Some(b);
+                                    doc.state.load.push_notice(b);
                                 }
                             }
                             true
@@ -2160,7 +2192,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.audit.audit_state.rev_count_at_last_save =
                             doc.state.audit.rev.len().saturating_sub(live_new_len);
                         if let Some(b) = banner {
-                            doc.state.load.notice = Some(b);
+                            doc.state.load.push_notice(b);
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}

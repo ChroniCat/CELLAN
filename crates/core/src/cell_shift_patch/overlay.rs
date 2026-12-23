@@ -2865,13 +2865,11 @@ impl CellShiftOverlay {
             biff8_row_ops,
             biff8_col_ops,
             ooxml_source: if wb.biff8_source.is_none()
-                && wb.xlsb_source.is_none()
-                && wb.office_source.is_none()
                 && wb.document_signature_source.is_none()
                 && wb.decrypted.is_none()
-                && !wb.load_incomplete
+                && (!wb.load_incomplete || wb.xlsb_source.is_some())
             {
-                wb.package_digest_for_current_path()
+                wb.shared_disk_digest_for_current_path()
             } else {
                 None
             },
@@ -5228,5 +5226,49 @@ mod pivot_overlay_tests {
             clean_peer.dirty,
             "clean shared peer joining dirty host must become dirty for failover"
         );
+    }
+
+    #[test]
+    fn overlay_propagates_ooxml_source_for_plain_xls_office_and_xlsb() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Plain `.xls` (`!ooxml_template` in package_revision).
+        let xls_path = dir.path().join("plain_overlay.xls");
+        let mut base = Workbook::new_blank();
+        base.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        crate::xlsx::save_atomic(&xls_path, &base).unwrap();
+        let xls_wb = crate::xlsx::load(&xls_path).unwrap();
+        let xls_digest = xls_wb.shared_disk_digest_for_current_path().unwrap();
+        let xls_ov = CellShiftOverlay::capture(&xls_wb);
+        assert!(xls_ov.wire_valid());
+        assert_eq!(xls_ov.ooxml_source(), Some(xls_digest));
+
+        // 2) `office_source` (e.g. lazy_simple_biff `.xls` / `.et`).
+        let mut office_wb = xls_wb.clone();
+        office_wb.package_revision.set(None);
+        office_wb.office_source = Some(std::sync::Arc::new(
+            crate::office_compat::Source::lazy_simple_biff([0x5A; 32], xls_path.clone()),
+        ));
+        let office_ov = CellShiftOverlay::capture(&office_wb);
+        assert!(office_ov.wire_valid());
+        assert_eq!(office_ov.ooxml_source(), Some([0x5A; 32]));
+
+        // 3) `.xlsb` (`xlsb_source` with `load_incomplete == true`).
+        let mut xlsb_wb = Workbook::new_blank();
+        xlsb_wb.path = Some(dir.path().join("real.xlsb"));
+        xlsb_wb.xlsb_source = Some([0x6B; 32]);
+        xlsb_wb.load_incomplete = true;
+        let xlsb_ov = CellShiftOverlay::capture(&xlsb_wb);
+        assert!(xlsb_ov.wire_valid());
+        assert_eq!(xlsb_ov.ooxml_source(), Some([0x6B; 32]));
+
+        // 4) BIFF8 (`biff8_source`) keeps `biff8_source` and omits `ooxml_source`.
+        let mut biff_wb = Workbook::new_blank();
+        biff_wb.path = Some(xls_path);
+        biff_wb.biff8_source = Some([0x7C; 32]);
+        let biff_ov = CellShiftOverlay::capture(&biff_wb);
+        assert!(biff_ov.wire_valid());
+        assert_eq!(biff_ov.biff8_source(), Some([0x7C; 32]));
+        assert!(biff_ov.ooxml_source().is_none());
     }
 }

@@ -2564,6 +2564,8 @@ impl SheetApp {
                         }
                     }
                     self.dialogs.collab_chart_app.members_join_error = None;
+                    self.clear_notice_tag("collab_join_denied");
+                    self.clear_notice_tag("collab_lease_lost");
                     let was_in_snapshot = self.doc.collab.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
                     // 握手完成前发出去的光标会被丢掉；清一下，下一帧重发。
@@ -2684,6 +2686,8 @@ impl SheetApp {
                     self.doc.collab.awaiting_initial_discovery = false;
                     self.clear_notice_tag("collab_fw_blocked");
                     self.clear_notice_tag("collab_join_blocked_dirty");
+                    self.clear_notice_tag("collab_join_denied");
+                    self.clear_notice_tag("collab_lease_lost");
                     self.doc.calc.deps_pending = false;
                     let pending_overlay = self.doc.collab.shift_intro.overlay.take();
                     let has_full_overlay = pending_overlay
@@ -2864,6 +2868,7 @@ impl SheetApp {
                             if !adopt_host_sheets && self.wb.biff8_source.is_some() {
                                 if let Some(host_biff8_digest) = overlay.biff8_source() {
                                     self.doc.collab.wb_base_hash = hex::encode(host_biff8_digest);
+                                    self.tasks.base_hash_rx = None;
                                 } else if has_full_overlay && !self.doc.collab.snapshot_is_delta
                                     && legacy_struct_start < self.doc.collab.struct_history.len()
                                 {
@@ -2882,20 +2887,22 @@ impl SheetApp {
                                 if self.wb.rebase_shared_ooxml_disk_base(host_ooxml_digest, None) {
                                     self.doc.collab.pending_ooxml = None;
                                     self.doc.collab.wb_base_hash = hex::encode(host_ooxml_digest);
-                                } else if self.wb.package_digest_for_current_path()
+                                    self.tasks.base_hash_rx = None;
+                                } else if self.wb.shared_disk_digest_for_current_path()
                                     == Some(host_ooxml_digest)
                                 {
                                     self.doc.collab.pending_ooxml = None;
                                     if self.doc.collab.wb_base_hash.is_empty() {
                                         self.doc.collab.wb_base_hash = hex::encode(host_ooxml_digest);
                                     }
+                                    self.tasks.base_hash_rx = None;
                                 }
                                 if !self.doc.collab.snapshot_is_delta
                                     && !was_dirty_before_snapshot
                                     && overlay.host_clean() == Some(true)
                                     && self.doc.collab.rejoin_outbox.is_none()
                                     && !self.has_doc_rejoin_pivot_outbox()
-                                    && self.wb.package_digest_for_current_path()
+                                    && self.wb.shared_disk_digest_for_current_path()
                                         == Some(host_ooxml_digest)
                                 {
                                     self.wb.clear_clean_snapshot_dirty_flags();
@@ -3807,6 +3814,12 @@ impl SheetApp {
                         } else {
                             format!("加入失败：{reason}")
                         };
+                        if !retrying {
+                            self.doc.collab.auto_share = false;
+                            if self.wb.path.is_some() {
+                                self.set_collab_join_denied_notice(&reason);
+                            }
+                        }
                         self.status = err_msg.clone();
                         self.revert_pending_home_join(Some(err_msg));
                     }
@@ -3833,10 +3846,26 @@ impl SheetApp {
                             "{name} 请求保存，但当前共享工作簿尚未命名保存，请按 Ctrl+S 先保存一次"
                         ));
                     } else if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
-                        if self.wb.dirty
-                            && self.tasks.saving.is_none()
-                            && self.tasks.open_rx.is_none()
-                        {
+                        if self.tasks.open_rx.is_some() {
+                            if let Some(net) = self.net.as_ref() {
+                                net.reject_save_request(
+                                    site,
+                                    "主持人正在加载工作簿，请稍后再保存。".into(),
+                                );
+                            }
+                        } else if self.tasks.saving.is_some() {
+                            if self.wb.document_signature_source.is_some() {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reject_save_request(
+                                        site,
+                                        "主持人正在保存已签名工作簿，新改动需在保存完成后由主持人选择证书再次签署。"
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                self.tasks.manual_save_queued |= self.wb.dirty;
+                            }
+                        } else if self.wb.dirty {
                             if self.wb.document_signature_source.is_some() {
                                 if self.workspace.polling_parked_collab {
                                     self.set_notice(NoticeBanner {
@@ -3892,7 +3921,7 @@ impl SheetApp {
                                     self.status = msg;
                                 }
                             }
-                        } else if !self.wb.dirty && self.tasks.saving.is_none() {
+                        } else {
                             if let Some(net) = self.net.as_ref() {
                                 let clk = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
                                 let cur = net.current_watermark_cursor();
@@ -4037,7 +4066,7 @@ impl SheetApp {
                         if let Some(mut revision) = ooxml_revision {
                             if let Some((room, pending)) = &self.doc.collab.pending_ooxml
                                 && (*room == room_id
-                                    || self.wb.package_digest_for_current_path()
+                                    || self.wb.shared_disk_digest_for_current_path()
                                         == Some(pending.previous))
                                 && pending.saved == revision.previous
                             {
@@ -4066,8 +4095,9 @@ impl SheetApp {
                                 if self.wb.accept_shared_ooxml_revision(revision) {
                                     self.doc.collab.pending_ooxml = None;
                                     self.doc.collab.wb_base_hash = hex::encode(revision.saved);
+                                    self.tasks.base_hash_rx = None;
                                 }
-                            } else if self.wb.package_digest_for_current_path()
+                            } else if self.wb.shared_disk_digest_for_current_path()
                                 == Some(revision.previous)
                             {
                                 self.doc.collab.pending_ooxml = Some((room_id, revision));

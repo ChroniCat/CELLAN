@@ -3341,3 +3341,789 @@ fn host_heartbeat_reports_persistent_lock_publish_failure_and_clears_on_recovery
     );
     hb.stop();
 }
+
+#[test]
+fn shared_ooxml_snapshot_and_saved_clear_stale_base_hash_rx() {
+    let env = crate::test_env::TestEnv::new("c1-clear-stale-base-hash-rx");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "c1-base-hash.xlsx", book(10.0));
+    let d0 = host.wb.shared_disk_digest_for_current_path().unwrap();
+    let d0_hex = hex::encode(d0);
+
+    // Part A: Clean `Saved` receipt advances `wb_base_hash` from D0 -> D1 and clears stale `base_hash_rx`.
+    let (tx_a, rx_a) = mpsc::channel();
+    tx_a.send((path.clone(), d0_hex.clone())).unwrap();
+    guest.tasks.base_hash_rx = Some(rx_a);
+
+    host.wb.sheets[0].zoom_scale = 125;
+    host.wb.sheets[0].view_dirty = true;
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some()
+        || guest.wb.shared_disk_digest_for_current_path() == Some(d0)
+    {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "clean Saved D0->D1 timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+    assert!(
+        guest.tasks.base_hash_rx.is_none(),
+        "clean Saved receipt must clear stale open-time base_hash_rx"
+    );
+    assert_eq!(guest.doc.collab.wb_base_hash, hex::encode(d1));
+
+    // Part B: Late-joining `SnapshotDone` rebases `wb_base_hash` from D1 -> D2 and clears stale `base_hash_rx`.
+    let mut late_guest = app();
+    late_guest.workspace.show_start = false;
+    late_guest.app.my_name = "晚到访客".into();
+    late_guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(late_guest.wb.shared_disk_digest_for_current_path(), Some(d1));
+
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("77".into()));
+    assert!(host.commit_edit(None));
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some() || host.wb.dirty {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "host save D1->D2 timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d2 = host.wb.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d1, d2);
+
+    let (tx_b, rx_b) = mpsc::channel();
+    tx_b.send((path.clone(), hex::encode(d1))).unwrap();
+    late_guest.tasks.base_hash_rx = Some(rx_b);
+    let (Some(addr), secret) = host.active_share_addr_and_secret() else {
+        panic!("host should listen");
+    };
+    late_guest.doc.collab.shared_client_source = Some((late_guest.doc_uid, path.clone()));
+    late_guest.dialogs.collab_chart_app.join_addr = addr;
+    late_guest.doc.collab.room_password = secret;
+    late_guest.join_shared();
+    review_183_poll_until(
+        &mut [&mut host, &mut late_guest],
+        8000,
+        "late guest completes SnapshotDone",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(
+        late_guest.tasks.base_hash_rx.is_none(),
+        "SnapshotDone digest rebase must clear stale open-time base_hash_rx"
+    );
+    assert_eq!(late_guest.wb.shared_disk_digest_for_current_path(), Some(d2));
+    assert_eq!(late_guest.doc.collab.wb_base_hash, hex::encode(d2));
+
+    late_guest.leave_session();
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn shared_ooxml_pending_revision_rebases_when_detached_and_before_seed_snapshot() {
+    let env = crate::test_env::TestEnv::new("h3-pending-ooxml-detached-and-preseed");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "h3-detached.xlsx", book(10.0));
+    let d0 = guest.wb.shared_disk_digest_for_current_path().unwrap();
+
+    // Load a third peer from D0 BEFORE host saves D1 so we can verify that the new host's
+    // initial `seed_snapshot`/`sync_app_overlay_state` already advertises D1 (not stale D0).
+    let mut peer_c = app();
+    peer_c.workspace.show_start = false;
+    peer_c.app.my_name = "晚连成员".into();
+    peer_c.wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(peer_c.wb.shared_disk_digest_for_current_path(), Some(d0));
+
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("17".into()));
+    assert!(host.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives A1=17",
+        |p| p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0),
+    );
+
+    host.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.tasks.saving.is_some() || host.wb.dirty {
+        host.poll_save();
+        assert!(Instant::now() < deadline, "host save D0->D1 timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d1 = host.wb.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("23".into()));
+    assert!(guest.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest parks D0->D1 in pending_ooxml while staying dirty",
+        |p| {
+            p[1].doc.collab.pending_ooxml.is_some()
+                && p[0].wb.sheet(0).value(0, 1) == Value::Number(23.0)
+        },
+    );
+    assert_eq!(guest.wb.shared_disk_digest_for_current_path(), Some(d0));
+
+    // Host leaves, then simulate a failed failover join retry / detach (`net == None && !room_lost`)
+    // where `pending_ooxml` and `shared_client_source` are still held.
+    host.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.doc.collab.room_lost {
+        guest.poll_net();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(n) = guest.net.take() {
+        n.shutdown();
+    }
+    guest.doc.collab.room_lost = false;
+    let (stale_tx, stale_rx) = mpsc::channel();
+    stale_tx.send((path.clone(), hex::encode(d0))).unwrap();
+    guest.tasks.base_hash_rx = Some(stale_rx);
+
+    assert!(guest.net.is_none() && !guest.doc.collab.room_lost);
+    assert!(guest.is_shared_client_source() && guest.doc.collab.pending_ooxml.is_some());
+
+    // Starting host directly MUST rebase `pending_ooxml` BEFORE `seed_snapshot` even when
+    // `net.is_none() && !room_lost`.
+    guest.start_host();
+    assert!(guest.net.as_ref().is_some_and(|n| n.hosting));
+    assert!(guest.doc.collab.pending_ooxml.is_none());
+    assert!(guest.tasks.base_hash_rx.is_none());
+    assert_eq!(guest.wb.shared_disk_digest_for_current_path(), Some(d1));
+    assert_eq!(guest.doc.collab.wb_base_hash, hex::encode(d1));
+
+    // A peer joining immediately after `start_host()` must receive `ooxml_source == Some(d1)`
+    // from the seeded snapshot/overlay (proving rebase ran BEFORE `host_auto_avoiding_ports`).
+    let (Some(new_addr), new_secret) = guest.active_share_addr_and_secret() else {
+        panic!("new host should listen");
+    };
+    peer_c.doc.collab.shared_client_source = Some((peer_c.doc_uid, path.clone()));
+    peer_c.dialogs.collab_chart_app.join_addr = new_addr;
+    peer_c.doc.collab.room_password = new_secret;
+    peer_c.join_shared();
+    review_183_poll_until(
+        &mut [&mut guest, &mut peer_c],
+        8000,
+        "peer_c joins rebased host and receives D1 digest",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert_eq!(
+        peer_c.wb.shared_disk_digest_for_current_path(),
+        Some(d1),
+        "seeded snapshot overlay must already carry rebased D1 before listening"
+    );
+
+    // New host saves cleanly D1 -> D2 without false disk conflict.
+    guest.save(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guest.tasks.saving.is_some() || guest.wb.dirty {
+        guest.poll_net();
+        guest.poll_save();
+        peer_c.poll_net();
+        assert!(
+            Instant::now() < deadline,
+            "detached promoted host save D1->D2 failed, status={}",
+            guest.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(23.0));
+
+    peer_c.leave_session();
+    guest.leave_session();
+}
+
+#[test]
+fn shared_guest_reconnect_without_lock_card_preserves_shared_client_source() {
+    let env = crate::test_env::TestEnv::new("h4-reconnect-preserves-shared-source");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("h4-shared.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.app.my_name = "主持人".into();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.doc.collab.room_password = "room-pw".into();
+    host.start_host();
+    let lock_info = session_lock::read(&path).unwrap();
+
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.app.my_name = "协作者".into();
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.room_password = "room-pw".into();
+    guest.join_lock(&lock_info);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins shared host",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    let orig_uid = guest.doc_uid;
+    assert!(guest.is_shared_client_source());
+    assert!(guest.is_delegated_collab_client());
+
+    // Simulate transient SMB lock absence (`matching_lock == None`) while guest is `room_lost`.
+    host.stop_host_heartbeat();
+    let _ = std::fs::remove_file(session_lock::lock_path(&path));
+    session_lock::invalidate_read_cache(&path);
+    assert!(session_lock::read(&path).is_none());
+    guest.doc.collab.room_lost = true;
+
+    // Guest manually reconnects to the same host address in-place.
+    guest.dialogs.collab_chart_app.join_addr = lock_info.host.clone();
+    guest.doc.collab.room_password = "room-pw".into();
+    guest.join_shared();
+    assert_eq!(guest.doc_uid, orig_uid, "reconnecting_guest must stay on the same tab");
+    assert!(
+        guest.is_shared_client_source(),
+        "reconnecting_guest with matching_lock == None must NEVER clear shared_client_source"
+    );
+
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest completes in-place reconnect",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(guest.is_shared_client_source());
+    assert!(guest.is_delegated_collab_client());
+    assert!(guest.shared_source_requires_host());
+    assert!(!guest.guest_can_save_local_copy());
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn election_busy_preserves_awaiting_initial_discovery_and_defers_pivot_refresh() {
+    let env = crate::test_env::TestEnv::new("h8-election-busy-keeps-discovery");
+    let path = env.path("h8-busy.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(10.0)).unwrap();
+
+    let mut guest = app();
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.auto_share = true;
+    guest.doc.collab.awaiting_initial_discovery = true;
+    guest.tasks.refresh_pivots_on_open = vec![1];
+
+    guest.apply_host_start_outcome(
+        guest.doc_uid,
+        guest.workspace.wb_epoch,
+        guest.wb.path.clone(),
+        crate::doc_session::HostStartKind::AutoJoin,
+        true,
+        crate::doc_session::HostStartPreflightOutcome::ElectionBusy {
+            mark_auto_join_tried: true,
+        },
+        None,
+    );
+    assert!(
+        guest.doc.collab.awaiting_initial_discovery,
+        "ElectionBusy must NOT clear awaiting_initial_discovery before SessionMonitor resolves winner"
+    );
+
+    // Pivot open refresh must remain deferred while awaiting_initial_discovery is still true.
+    guest.tick_pivot_auto_refresh();
+    assert_eq!(guest.tasks.refresh_pivots_on_open, vec![1]);
+    assert!(!guest.wb.dirty);
+
+    // Non-ElectionBusy completion settles awaiting_initial_discovery.
+    guest.apply_host_start_outcome(
+        guest.doc_uid,
+        guest.workspace.wb_epoch,
+        guest.wb.path.clone(),
+        crate::doc_session::HostStartKind::AutoJoin,
+        true,
+        crate::doc_session::HostStartPreflightOutcome::NoAction,
+        None,
+    );
+    assert!(!guest.doc.collab.awaiting_initial_discovery);
+}
+
+#[test]
+fn collab_join_denied_shows_persistent_notice_stops_auto_share_and_clears_on_join() {
+    let env = crate::test_env::TestEnv::new("h9-join-denied-notice");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("h9-denied.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(50.0)).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.doc.collab.room_password = "correct-pw".into();
+    host.start_host();
+    let info = session_lock::read(&path).unwrap();
+
+    // Part A: Wrong password triggers NetEvent::Denied -> persistent `collab_join_denied` notice & stops `auto_share`.
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.auto_share = true;
+    guest.doc.collab.room_password = "wrong-pw".into();
+    guest.join_lock(&info);
+    assert!(guest.net.is_some());
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest receives NetEvent::Denied for wrong password",
+        |p| p[1].net.is_none(),
+    );
+    assert!(
+        !guest.doc.collab.auto_share,
+        "deterministic NetEvent::Denied must stop auto_share to prevent 1.9s retry spam"
+    );
+    let notice = guest
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("NetEvent::Denied on file-backed workbook must set persistent NoticeBanner");
+    assert_eq!(notice.tag, Some("collab_join_denied"));
+    assert_eq!(notice.level, NoticeLevel::Warn);
+    assert_eq!(notice.target_doc_uid, Some(guest.doc_uid));
+    assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::ReconnectCollab));
+    assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveAs));
+
+    // Part B: Successful join clears `collab_join_denied`.
+    guest.doc.collab.room_password = "correct-pw".into();
+    guest.join_lock(&info);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins with correct password",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(
+        guest.doc.load.notice.as_ref().and_then(|n| n.tag) != Some("collab_join_denied"),
+        "successful join must clear collab_join_denied notice"
+    );
+    assert!(
+        !guest.doc.load.notice_queue.iter().any(|n| n.tag == Some("collab_join_denied")),
+        "successful join must also clear queued collab_join_denied notice"
+    );
+    guest.leave_session();
+
+    // Part C: `join_lock` Err(e) on file-backed workbook also shows persistent `collab_join_denied` notice.
+    let mut bad_guest = app();
+    bad_guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    let mut bad_info = info.clone();
+    bad_info.host = "127.0.0.1:notaport".into();
+    bad_info.hosts = vec!["127.0.0.1:notaport".into()];
+    bad_guest.join_lock(&bad_info);
+    assert!(bad_guest.net.is_none());
+    assert_eq!(
+        bad_guest.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_join_denied"),
+        "join_lock Err(e) on file-backed workbook must show persistent collab_join_denied notice"
+    );
+
+    host.leave_session();
+}
+
+#[test]
+fn host_heartbeat_lease_lost_demotes_active_and_parked_host_preserving_edits() {
+    let env = crate::test_env::TestEnv::new("h10-lease-lost-demotes");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let ctx = egui::Context::default();
+
+    // Part A: Active host demotes on sustained heartbeat lease failure while preserving unsaved edits.
+    let active_dir = env.path("active-lease");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    let active_path = active_dir.join("ledger.xlsx");
+    sheetcore::xlsx::save_atomic(&active_path, &book(1.0)).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&active_path).unwrap();
+    host.doc.collab.auto_share = true;
+    host.start_host();
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("777".into()));
+    assert!(host.commit_edit(None));
+    assert!(host.wb.dirty);
+
+    let (port, sess, started_ms, lock_secret, peer_counter, net_alive) = {
+        let n = host.net.as_ref().unwrap();
+        (
+            n.port,
+            n.session_id.clone(),
+            n.started_ms,
+            n.lock_secret.clone(),
+            n.host_peer_counter(),
+            Some(n.alive_flag()),
+        )
+    };
+    host.stop_host_heartbeat();
+    session_lock::flush_io_queue_bounded();
+    let _ = std::fs::remove_dir_all(active_dir.join(".~CELLAN"));
+    std::fs::write(active_dir.join(".~CELLAN"), b"block-sidecar").unwrap();
+    host.doc.collab.host_heartbeat = Some(HostHeartbeat::start_with_interval(
+        active_path.clone(),
+        port,
+        "主持人".into(),
+        sess,
+        started_ms,
+        lock_secret,
+        peer_counter,
+        net_alive,
+        Some(ctx.clone()),
+        true,
+        Duration::from_millis(40),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.net.is_some() {
+        host.poll_host_heartbeats(&ctx);
+        assert!(Instant::now() < deadline, "active host did not demote on lease_lost");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(host.doc.collab.host_heartbeat.is_none());
+    assert!(!host.doc.collab.auto_share);
+    assert!(host.wb.dirty);
+    assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(777.0));
+    let notice = host.doc.load.notice.as_ref().expect("collab_lease_lost notice expected");
+    assert_eq!(notice.tag, Some("collab_lease_lost"));
+    assert_eq!(notice.level, NoticeLevel::Warn);
+    assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::ReconnectCollab));
+    assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveAs));
+
+    // Part B: Parked host demotes on lease_lost and pushes notice via `push_notice` (preserving higher-priority Error).
+    let parked_dir = env.path("parked-lease");
+    std::fs::create_dir_all(&parked_dir).unwrap();
+    let parked_path = parked_dir.join("ledger.xlsx");
+    sheetcore::xlsx::save_atomic(&parked_path, &book(2.0)).unwrap();
+
+    let mut multi = app();
+    multi.workspace.show_start = false;
+    multi.wb = sheetcore::xlsx::load(&parked_path).unwrap();
+    multi.doc.collab.auto_share = true;
+    multi.start_host();
+    multi.sel = (0, 0);
+    multi.sel_end = (0, 0);
+    multi.begin_edit(Some("888".into()));
+    assert!(multi.commit_edit(None));
+    let parked_uid = multi.doc_uid;
+    multi.open_in_new_tab(PathBuf::new());
+
+    if let TabSlot::Parked(doc) = &mut multi.workspace.tabs[0] {
+        assert_eq!(doc.core.doc_uid, parked_uid);
+        // Pre-seed a higher-priority Error notice to confirm M3 (`push_notice` does not clobber Error).
+        doc.state.load.push_notice(NoticeBanner {
+            level: NoticeLevel::Error,
+            title: "保存失败".into(),
+            detail: "高优错误必须保留".into(),
+            actions: Vec::new(),
+            tag: Some("save_failed"),
+            target_doc_uid: Some(parked_uid),
+        });
+        let (p_port, p_sess, p_started, p_secret, p_peers, p_alive) = {
+            let n = doc.core.net.as_ref().unwrap();
+            (
+                n.port,
+                n.session_id.clone(),
+                n.started_ms,
+                n.lock_secret.clone(),
+                n.host_peer_counter(),
+                Some(n.alive_flag()),
+            )
+        };
+        if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
+            old.stop();
+        }
+        session_lock::flush_io_queue_bounded();
+        let _ = std::fs::remove_dir_all(parked_dir.join(".~CELLAN"));
+        std::fs::write(parked_dir.join(".~CELLAN"), b"block-sidecar").unwrap();
+        doc.state.collab.host_heartbeat = Some(HostHeartbeat::start_with_interval(
+            parked_path.clone(),
+            p_port,
+            "主持人".into(),
+            p_sess,
+            p_started,
+            p_secret,
+            p_peers,
+            p_alive,
+            Some(ctx.clone()),
+            true,
+            Duration::from_millis(40),
+        ));
+    } else {
+        panic!("tab 0 should be parked");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        multi.poll_host_heartbeats(&ctx);
+        if let TabSlot::Parked(doc) = &multi.workspace.tabs[0]
+            && doc.core.net.is_none()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "parked host did not demote on lease_lost");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if let TabSlot::Parked(doc) = &multi.workspace.tabs[0] {
+        assert!(doc.state.collab.host_heartbeat.is_none());
+        assert!(!doc.state.collab.auto_share);
+        assert!(doc.core.wb.dirty);
+        assert_eq!(doc.core.wb.sheet(0).value(0, 0), Value::Number(888.0));
+        assert_eq!(
+            doc.state.load.notice.as_ref().and_then(|n| n.tag),
+            Some("save_failed"),
+            "push_notice must keep higher-priority Error banner at top"
+        );
+        assert!(
+            doc.state.load.notice_queue.iter().any(|n| n.tag == Some("collab_lease_lost")),
+            "collab_lease_lost must be queued behind higher-priority Error banner"
+        );
+    } else {
+        panic!("tab 0 should remain parked");
+    }
+}
+
+#[test]
+fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
+    let env = crate::test_env::TestEnv::new("h11-beat-lock-unreachable-fresh");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("beat-fw/ledger.xlsx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(10.0)).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.doc.collab.auto_share = true;
+    host.start_host();
+    host.stop_host_heartbeat();
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("333".into()));
+    assert!(host.commit_edit(None));
+
+    // Write a foreign UnreachableButFresh `.lock` + matching `.elect` (RFC1112 reserved address).
+    let fw_sess = "foreign_fw_host_h11";
+    let beat = session_lock::now_secs();
+    let started_ms = session_lock::now_ms();
+    session_lock::ensure_sidecar_dir(&path).unwrap();
+    std::fs::write(
+        session_lock::lock_path(&path),
+        format!(
+            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=对端宿主\nmachine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\nstarted_ms={started_ms}\npeers=2\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        session_lock::elect_path(&path),
+        format!("machine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\n"),
+    )
+    .unwrap();
+    session_lock::invalidate_read_cache(&path);
+
+    host.doc.collab.lock_beat = None;
+    host.beat_lock();
+
+    assert_eq!(
+        session_lock::read(&path).unwrap().session,
+        fw_sess,
+        "beat_lock must NEVER overwrite a foreign UnreachableButFresh .lock card"
+    );
+    assert!(host.net.is_none(), "beat_lock must demote when foreign UnreachableButFresh owns .elect");
+    assert!(!host.doc.collab.auto_share);
+    assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(333.0));
+    assert_eq!(
+        host.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_lease_lost")
+    );
+}
+
+#[test]
+fn save_requested_queues_manual_save_while_saving_and_rejects_while_opening() {
+    let env = crate::test_env::TestEnv::new("m1-save-requested-queue-and-reject");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "m1-save-req.xlsx", book(10.0));
+    let guest_site = guest.net.as_ref().unwrap().site;
+    host.app.autosave = false;
+
+    // Part A: While `tasks.saving.is_some()` and `wb.dirty == true`, `SaveRequested` queues Save #2.
+    let (_save_tx, save_rx) = mpsc::channel();
+    host.tasks.saving = Some(document_tasks::PendingSave {
+        target: path.clone(),
+        rx: save_rx,
+        quiet: false,
+        used_dirty_graph: false,
+        host: None,
+    });
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("55".into()));
+    assert!(host.commit_edit(None));
+    assert!(host.wb.dirty && !host.tasks.manual_save_queued);
+
+    host.net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(net::NetEvent::SaveRequested {
+            site: guest_site,
+            name: "协作者".into(),
+        });
+    host.poll_net();
+    assert!(
+        host.tasks.manual_save_queued,
+        "SaveRequested while saving with newer dirty edits must set manual_save_queued"
+    );
+
+    // Part B: While `tasks.saving.is_some()` on a signed workbook, `SaveRequested` rejects instead of queuing silently.
+    host.tasks.manual_save_queued = false;
+    host.wb.document_signature_source = Some([0xAB; 32]);
+    host.net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(net::NetEvent::SaveRequested {
+            site: guest_site,
+            name: "协作者".into(),
+        });
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives resign rejection for signed workbook SaveRequested while saving",
+        |p| p[1].status.contains("已签名工作簿"),
+    );
+    assert!(!host.tasks.manual_save_queued);
+    host.wb.document_signature_source = None;
+    host.tasks.saving = None;
+
+    // Part C: While `tasks.open_rx.is_some()`, `SaveRequested` explicitly rejects.
+    let (_open_tx, open_rx) = mpsc::channel();
+    host.tasks.open_rx = Some(open_rx);
+    host.net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(net::NetEvent::SaveRequested {
+            site: guest_site,
+            name: "协作者".into(),
+        });
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives loading rejection when host open_rx is active",
+        |p| p[1].status.contains("主持人正在加载工作簿"),
+    );
+    host.tasks.open_rx = None;
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn run_file_election_preflight_gates_expected_dead_on_graceful_close() {
+    let env = crate::test_env::TestEnv::new("m4-preflight-graceful-dead");
+    let path = env.path("m4-preflight/ledger.xlsx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+
+    let live_sess = "sess_live_a_m4";
+    let beat = session_lock::now_secs();
+    let started_ms = session_lock::now_ms();
+    session_lock::ensure_sidecar_dir(&path).unwrap();
+    // Part A: Only fresh `.elect` exists (simulating transient empty `.lock` read on SMB).
+    // With `host_closed_gracefully == false`, `expected_dead` MUST NOT be passed to reclaim `.elect`!
+    std::fs::write(
+        session_lock::elect_path(&path),
+        format!("machine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\n"),
+    )
+    .unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let mut probe_cache = session_lock::ProbeCache::new();
+    let outcome = SheetApp::run_file_election_preflight_for_test(
+        &path,
+        None,
+        Some(live_sess),
+        false,
+        false,
+        &mut probe_cache,
+        &cancelled,
+    );
+    assert!(
+        matches!(outcome, crate::doc_session::HostStartPreflightOutcome::ElectionBusy { .. }),
+        "non-graceful takeover must not steal fresh .elect via expected_dead"
+    );
+    assert!(
+        std::fs::read_to_string(session_lock::elect_path(&path))
+            .unwrap()
+            .contains(live_sess),
+        "live host .elect must remain intact"
+    );
+
+    // Part B: With foreign UnreachableButFresh `.lock` + `.elect` and `host_closed_gracefully == false`,
+    // preflight must return `FirewalledHost` (not `ReadyToHost` or `ElectionBusy`).
+    std::fs::write(
+        session_lock::lock_path(&path),
+        format!(
+            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=原宿主\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\nstarted_ms={started_ms}\npeers=1\n"
+        ),
+    )
+    .unwrap();
+    session_lock::invalidate_read_cache(&path);
+    let mut probe_cache = session_lock::ProbeCache::new();
+    let outcome = SheetApp::run_file_election_preflight_for_test(
+        &path,
+        None,
+        Some(live_sess),
+        false,
+        false,
+        &mut probe_cache,
+        &cancelled,
+    );
+    assert!(
+        matches!(
+            outcome,
+            crate::doc_session::HostStartPreflightOutcome::FirewalledHost { ref info, .. }
+                if info.session == live_sess
+        ),
+        "non-graceful takeover over UnreachableButFresh must return FirewalledHost"
+    );
+    assert!(
+        std::fs::read_to_string(session_lock::elect_path(&path))
+            .unwrap()
+            .contains(live_sess)
+    );
+
+    // Part C: With `host_closed_gracefully == true`, graceful takeover reclaims `.elect` and returns `ReadyToHost`.
+    let mut probe_cache = session_lock::ProbeCache::new();
+    let outcome = SheetApp::run_file_election_preflight_for_test(
+        &path,
+        None,
+        Some(live_sess),
+        true,
+        false,
+        &mut probe_cache,
+        &cancelled,
+    );
+    match outcome {
+        crate::doc_session::HostStartPreflightOutcome::ReadyToHost { election, .. } => {
+            if let Some(g) = election {
+                g.release_now();
+            }
+        }
+        other => panic!("graceful takeover should return ReadyToHost, got {:?}", std::mem::discriminant(&other)),
+    }
+}

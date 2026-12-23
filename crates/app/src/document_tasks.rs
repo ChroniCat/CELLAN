@@ -1444,7 +1444,14 @@ impl DocumentTasks {
         match rx.try_recv() {
             Ok((path, hash)) => {
                 self.base_hash_rx = None;
-                if !wb.dirty && wb.path.as_deref() == Some(path.as_path()) && !hash.is_empty() {
+                if !wb.dirty
+                    && wb.path.as_deref() == Some(path.as_path())
+                    && !hash.is_empty()
+                    && wb_base_hash.is_empty()
+                    && wb
+                        .try_shared_disk_digest_for_current_path()
+                        .is_none_or(|d| hex::encode(d).eq_ignore_ascii_case(&hash))
+                {
                     *wb_base_hash = hash.clone();
                     return Some(hash);
                 }
@@ -3128,8 +3135,37 @@ impl DocumentTasks {
     }
 }
 
+fn format_save_occupied_message(owner: Option<&str>) -> String {
+    match owner.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(owner) => format!(
+            "文件正被其他程序（如 Excel 或 WPS，占用者：{owner}）打开占用，请关闭后再重试，或点击「另存为」保存到新位置。"
+        ),
+        None => {
+            "文件可能正被其他程序（如 Excel 或 WPS）占用，请关闭后再重试，或点击「另存为」保存到新位置。"
+                .into()
+        }
+    }
+}
+
+fn extract_occupied_owner(text: &str) -> Option<&str> {
+    let rest = text
+        .split_once("占用者：")
+        .or_else(|| text.split_once("占用者:"))?
+        .1;
+    let end = rest
+        .find(|c| matches!(c, '）' | ')' | '，' | '；' | ';' | '。' | '\n' | '\r'))
+        .unwrap_or(rest.len());
+    let owner = rest[..end].trim();
+    (!owner.is_empty()).then_some(owner)
+}
+
 /// 将底层保存 `anyhow::Error` 链转换为面向普通用户的简洁中文提示（不含重复的「保存失败」前缀）。
 pub(crate) fn humanize_save_anyhow(err: &anyhow::Error) -> String {
+    for cause in err.chain() {
+        if let Some(occ) = cause.downcast_ref::<sheetcore::xlsx::SaveOccupiedError>() {
+            return format_save_occupied_message(occ.owner.as_deref());
+        }
+    }
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if let Some(msg) = humanize_save_io_error(io_err) {
@@ -3150,6 +3186,11 @@ fn humanize_save_io_error(err: &std::io::Error) -> Option<&'static str> {
         Some(5) => {
             return Some(
                 "没有写入权限，目标文件或文件夹可能为只读，请检查权限或点击「另存为」保存到其他目录。",
+            );
+        }
+        Some(53 | 64 | 67 | 1231) => {
+            return Some(
+                "无法访问网络共享盘或目标路径，请检查网络连接与共享盘状态，或点击「另存为」保存到本地。",
             );
         }
         Some(2 | 3) => {
@@ -3215,7 +3256,10 @@ pub(crate) fn humanize_save_error_text(raw: &str) -> String {
         return "写入文件时发生未知错误，请重试或点击「另存为」保存到其他位置。".into();
     }
     let lower = text.to_ascii_lowercase();
-    if contains_os_error_code(&lower, "32")
+    if text.contains("打开占用")
+        || text.contains("占用者：")
+        || text.contains("占用者:")
+        || contains_os_error_code(&lower, "32")
         || contains_os_error_code(&lower, "33")
         || lower.contains("being used by another process")
         || lower.contains("sharing violation")
@@ -3223,7 +3267,7 @@ pub(crate) fn humanize_save_error_text(raw: &str) -> String {
         || text.contains("另一个程序正在使用此文件")
         || text.contains("文件被占用")
     {
-        return "文件可能正被其他程序（如 Excel 或 WPS）占用，请关闭后再重试，或点击「另存为」保存到新位置。".into();
+        return format_save_occupied_message(extract_occupied_owner(text));
     }
     if contains_os_error_code(&lower, "5")
         || lower.contains("access is denied")
@@ -3231,6 +3275,17 @@ pub(crate) fn humanize_save_error_text(raw: &str) -> String {
         || text.contains("拒绝访问")
     {
         return "没有写入权限，目标文件或文件夹可能为只读，请检查权限或点击「另存为」保存到其他目录。".into();
+    }
+    if contains_os_error_code(&lower, "53")
+        || contains_os_error_code(&lower, "64")
+        || contains_os_error_code(&lower, "67")
+        || contains_os_error_code(&lower, "1231")
+        || lower.contains("network path was not found")
+        || lower.contains("network name is no longer available")
+        || text.contains("找不到网络路径")
+        || text.contains("指定的网络名不再可用")
+    {
+        return "无法访问网络共享盘或目标路径，请检查网络连接与共享盘状态，或点击「另存为」保存到本地。".into();
     }
     if contains_os_error_code(&lower, "112")
         || contains_os_error_code(&lower, "39")

@@ -101,6 +101,25 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
 }
 
 #[cfg(windows)]
+const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+#[cfg(windows)]
+const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
+
+#[cfg(windows)]
+fn replace_with_acl_fallback(
+    mut call: impl FnMut(u32) -> std::io::Result<()>,
+    can_retry_after_denied: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
+    match call(0) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(5) && can_retry_after_denied() => {
+            call(REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
 fn replace_with_backup(target: &Path, replacement: &Path, backup: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -116,20 +135,25 @@ fn replace_with_backup(target: &Path, replacement: &Path, backup: &Path) -> std:
     }
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let (a, b, c) = (wide(target), wide(replacement), wide(backup));
-    if unsafe {
-        ReplaceFileW(
-            a.as_ptr(),
-            b.as_ptr(),
-            c.as_ptr(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    let call = |flags: u32| -> std::io::Result<()> {
+        if unsafe {
+            ReplaceFileW(
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    replace_with_acl_fallback(call, || {
+        matches!(backup.try_exists(), Ok(false)) && matches!(replacement.try_exists(), Ok(true))
+    })
 }
 
 #[cfg(windows)]
@@ -1259,5 +1283,55 @@ mod replacement_tests {
                 .any(|e| e.file_name().to_string_lossy().starts_with(".cellan-replace-")),
             "failed replace without previous must clean up recovery tempdir"
         );
+    }
+
+    #[test]
+    fn replace_with_acl_fallback_retries_once_on_access_denied_only_when_safe() {
+        let mut seen_flags = Vec::new();
+        let res = replace_with_acl_fallback(
+            |flags| {
+                seen_flags.push(flags);
+                if flags == 0 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            || true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(
+            seen_flags,
+            vec![
+                0,
+                REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS
+            ]
+        );
+
+        // When backup/replacement state is not clean for retry, do not retry.
+        let mut unsafe_flags = Vec::new();
+        let err = replace_with_acl_fallback(
+            |flags| {
+                unsafe_flags.push(flags);
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(unsafe_flags, vec![0]);
+
+        // Non-5 errors (e.g. os error 32) must not trigger ACL fallback.
+        let mut sharing_flags = Vec::new();
+        let err32 = replace_with_acl_fallback(
+            |flags| {
+                sharing_flags.push(flags);
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(err32.raw_os_error(), Some(32));
+        assert_eq!(sharing_flags, vec![0]);
     }
 }

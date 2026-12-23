@@ -682,6 +682,7 @@ pub fn write_session_full(
     )
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum DiscoveryWrite<'a> {
     Publish,
     // The caller probed this card and completed any live-room tiebreak.
@@ -702,6 +703,17 @@ pub(crate) fn publish_session_card(
 ) -> std::io::Result<()> {
     let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
     // 不在占用卡守卫内等待 TCP。复用本轮已经实测的旧卡，获取守卫后复核它没有变化。
+    if let DiscoveryWrite::Heartbeat {
+        observed: Some(card),
+        won_tiebreak: false,
+    } = intent
+    {
+        if !is_owned_by_session(card, Some(session))
+            && probe_cache.probe_host_for_file(file, card) != HostLiveness::Dead
+        {
+            return Err(busy());
+        }
+    }
     let old = read_card(file, true);
     if let Some(info) = &old
         && probe_cache.probe_host_for_file(file, info) != HostLiveness::Dead
@@ -738,17 +750,11 @@ pub(crate) fn publish_session_card(
         return Err(busy());
     }
     let elect = read_election_with_retry(file);
-    if let Some(owner) = elect {
+    if let Some(ref owner) = elect {
         // A deliberate, observed tiebreak may replace the incumbent's card.
         // An old heartbeat which never observed that incumbent may not.
-        if !owns_election(&owner, session)
-            && !observed.is_some_and(|card| {
-                if owner.0.is_empty() {
-                    card.session.is_empty() && card.machine == owner.1 && card.pid == owner.2
-                } else {
-                    card.session == owner.0
-                }
-            })
+        if !owns_election(owner, session)
+            && !observed.is_some_and(|card| election_record_matches_card(owner, card))
         {
             return Err(busy());
         }
@@ -791,7 +797,29 @@ pub(crate) fn publish_session_card(
         sheetcore::sync::PROTOCOL_GEN_CURRENT,
         sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
     ));
-    atomic_write_text(&p, &info)
+    atomic_write_text(&p, &info)?;
+    if observed.is_some() {
+        let ep = elect_path(file);
+        let body = format_election(session);
+        match elect {
+            Some(ref owner) if !owns_election(owner, session) => {
+                let _ = change_election_if_current(file, Some(owner), || {
+                    atomic_write_text(&ep, &body).is_ok()
+                });
+            }
+            None => {
+                if let Ok(mut f) = create_new_hidden(&ep) {
+                    let ok = f.write_all(body.as_bytes()).and_then(|()| f.flush()).is_ok();
+                    drop(f);
+                    if !ok {
+                        let _ = remove_file_retry(&ep);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn remove(file: &Path) {
@@ -961,14 +989,61 @@ fn legacy_allows_hosting(file: &Path, cache: &mut ProbeCache) -> bool {
     }
 }
 
-/// 保存前必须同时核对两处。自己的卡片不能掩盖另一处的活跃宿主。
+const SAVE_HOST_BUSY_MSG: &str =
+    "无法确认工作簿的协作状态，已阻止覆盖原文件，请稍后重试或另存为副本";
+
+fn classify_save_host_io_err(err: &std::io::Error) -> String {
+    let raw = err.raw_os_error();
+    if err.kind() == std::io::ErrorKind::PermissionDenied || raw == Some(5) {
+        return "没有共享目录访问权限，已阻止保存，请检查权限或另存为副本".to_owned();
+    }
+    if err.kind() == std::io::ErrorKind::NotFound
+        || matches!(raw, Some(2 | 3 | 53 | 64 | 67 | 1231))
+    {
+        return "无法访问共享盘路径（网络断开或目录不可用），已阻止保存，请检查网络连接或另存为副本"
+            .to_owned();
+    }
+    SAVE_HOST_BUSY_MSG.to_owned()
+}
+
+fn check_absent_or_expired_for_save(card: &Path) -> Result<(), String> {
+    match card.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            if std::fs::File::open(card).is_ok()
+                && fs_file_age_secs(card).is_some_and(|age| age > STALE_SECS)
+            {
+                Ok(())
+            } else {
+                Err(SAVE_HOST_BUSY_MSG.to_owned())
+            }
+        }
+        Err(e) => Err(classify_save_host_io_err(&e)),
+    }
+}
+
+/// 保存前必须同时核对两处。自己的卡片不能掩盖另一处的活跃宿主，且现代 `.~CELLAN/*.elect` 选主窗口同样受保护。
 pub(crate) fn foreign_save_host(
     file: &Path,
     my_session: Option<&str>,
 ) -> Result<Option<LockInfo>, String> {
     flush_pending_writes_for_non_worker_read(file);
-    let busy = || "无法确认工作簿的协作状态，已阻止覆盖原文件，请稍后重试或另存为副本".to_owned();
-    let current_dir = has_sidecar_dir(file).map_err(|_| busy())?;
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::metadata(parent) {
+            let is_not_found = e.kind() == std::io::ErrorKind::NotFound
+                || matches!(e.raw_os_error(), Some(2 | 3));
+            let is_missing_drive_root = extract_drive_letter_for_remote_check(file).is_some_and(
+                |drive| {
+                    let root = format!("{}:\\", drive as char);
+                    std::fs::metadata(&root).is_err()
+                },
+            );
+            if !is_not_found || is_remote_network_share(file) || is_missing_drive_root {
+                return Err(classify_save_host_io_err(&e));
+            }
+        }
+    }
+    let current_dir = has_sidecar_dir(file).map_err(|e| classify_save_host_io_err(&e))?;
     for legacy in [true, false] {
         if !legacy && !current_dir {
             continue;
@@ -979,12 +1054,30 @@ pub(crate) fn foreign_save_host(
             {
                 return Ok(Some(info));
             }
-        } else if !absent_or_expired(&card_path(file, legacy)) {
-            return Err(busy());
+        } else {
+            check_absent_or_expired_for_save(&card_path(file, legacy))?;
         }
     }
-    if !absent_or_expired(&legacy_path(file, "elect")) {
-        return Err(busy());
+    check_absent_or_expired_for_save(&legacy_path(file, "elect"))?;
+    if current_dir {
+        let ep = elect_path(file);
+        match ep.try_exists() {
+            Ok(false) => {}
+            Ok(true) => {
+                let my_sess = my_session.unwrap_or("");
+                let owned = read_election_with_retry(file)
+                    .is_some_and(|record| owns_election(&record, my_sess));
+                if !owned {
+                    let mut probe_cache = ProbeCache::new();
+                    if !election_is_stale_inner(file, my_session, &mut probe_cache)
+                        && ep.try_exists().map_err(|e| classify_save_host_io_err(&e))?
+                    {
+                        return Err(SAVE_HOST_BUSY_MSG.to_owned());
+                    }
+                }
+            }
+            Err(e) => return Err(classify_save_host_io_err(&e)),
+        }
     }
     Ok(None)
 }
@@ -1925,6 +2018,23 @@ fn owns_election(record: &ElectionRecord, session: &str) -> bool {
     }
 }
 
+fn election_record_matches_card(owner: &ElectionRecord, card: &LockInfo) -> bool {
+    if owner.0.is_empty() {
+        card.session.is_empty() && card.machine == owner.1 && card.pid == owner.2
+    } else {
+        card.session == owner.0
+    }
+}
+
+/// 判断共享目录中的 `.elect`（若存在且可读）是否归属指定占用卡对应的宿主。
+pub(crate) fn election_owned_by_card(file: &Path, card: &LockInfo) -> bool {
+    if card.legacy_path {
+        return !absent_or_expired(&legacy_path(file, "elect"));
+    }
+    read_election_with_retry(file)
+        .is_some_and(|owner| election_record_matches_card(&owner, card))
+}
+
 /// 判断是否已存在尚未过期的选主文件（供 `SessionMonitor` 在同事刚赢得 `.elect`、
 /// 尚未写出 `.lock` 的窗口内退避等待，避免在 UI 线程反复触发无效选主与 SMB I/O）。
 pub fn has_fresh_election(file: &Path) -> bool {
@@ -2076,31 +2186,38 @@ fn claim_current_election(
     })
 }
 
-/// 宿主运行期伴随心跳续期选主文件，防止 20 秒后选主卡失效被误抢占；
-/// 若磁盘上残留已过期的外部崩溃选主卡，也安全回收并重建为当前宿主。
-pub fn refresh_election(file: &Path, session: &str) {
+/// 宿主运行期伴随心跳续期选主文件，并返回本次续期/回收后是否成功持有本会话的 `.elect`。
+pub(crate) fn refresh_election_checked(file: &Path, session: &str) -> bool {
     let p = elect_path(file);
-    if !p.exists() {
-        let _ = claim_election_for(file, session);
-        return;
+    match p.try_exists() {
+        Ok(false) => return claim_election_for(file, session),
+        Err(_) => return false,
+        Ok(true) => {}
     }
     if let Some(record) = read_election(file)
         && owns_election(&record, session)
     {
-        let _ = change_election_if_current(file, Some(&record), || {
+        return change_election_if_current(file, Some(&record), || {
             atomic_write_text(&p, &format_election(session)).is_ok()
         });
-        return;
     }
-    if !p.exists() {
-        let _ = claim_election_for(file, session);
-        return;
+    match p.try_exists() {
+        Ok(false) => return claim_election_for(file, session),
+        Err(_) => return false,
+        Ok(true) => {}
     }
     let my_sess = (!session.is_empty()).then_some(session);
     let mut probe_cache = ProbeCache::new();
     if election_is_stale_inner(file, my_sess, &mut probe_cache) {
-        let _ = claim_election_takeover_with_cache(file, session, None, &mut probe_cache);
+        return claim_election_takeover_with_cache(file, session, None, &mut probe_cache);
     }
+    false
+}
+
+/// 宿主运行期伴随心跳续期选主文件，防止 20 秒后选主卡失效被误抢占；
+/// 若磁盘上残留已过期的外部崩溃选主卡，也安全回收并重建为当前宿主。
+pub fn refresh_election(file: &Path, session: &str) {
+    let _ = refresh_election_checked(file, session);
 }
 
 pub fn release_election(file: &Path) {

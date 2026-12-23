@@ -627,7 +627,7 @@ impl SheetApp {
                 crate::doc_io::xls_bounds_guard::check_tx_intent_bounds(&self.wb, &intent, check_label)
             {
                 self.status = msg.clone();
-                self.doc.load.notice = Some(
+                self.doc.load.push_notice(
                     crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
                 );
                 return Err(TxError::WriteBlocked);
@@ -679,7 +679,7 @@ impl SheetApp {
             if !self.status.contains("原包不支持") {
                 self.status.push_str(&status_tail);
             }
-            self.doc.load.notice = Some(banner);
+            self.doc.load.push_notice(banner);
         }
         Ok((outcome.entry_id, outcome.effects))
     }
@@ -2813,8 +2813,9 @@ impl SheetApp {
                 crate::doc_io::xls_bounds_guard::check_cell_batch(&self.wb, &intent, label)
         {
             self.status = msg.clone();
-            self.doc.load.notice =
-                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            self.doc.load.push_notice(
+                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+            );
             return Err(TxError::WriteBlocked);
         }
         let tx = TxIntent::CellBatch(intent);
@@ -3127,8 +3128,9 @@ impl SheetApp {
             crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &intent, label)
         {
             self.status = msg.clone();
-            self.doc.load.notice =
-                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            self.doc.load.push_notice(
+                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+            );
             return Err(TxError::WriteBlocked);
         }
         if !self.preflight_paste_access(req, label) {

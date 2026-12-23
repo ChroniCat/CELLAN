@@ -4123,6 +4123,56 @@ impl SheetApp {
         let Some(dest) = dest else {
             return;
         };
+        let sync_override = std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty());
+        self.export_clean_copy_to_path(dest, sync_override);
+    }
+
+    pub(crate) fn export_clean_copy_to_path(&mut self, dest: PathBuf, sync_override: bool) {
+        let mut protected_paths: Vec<PathBuf> = Vec::new();
+        protected_paths.extend(self.wb.path.iter().cloned());
+        protected_paths.extend(self.tasks.open_path.iter().cloned());
+        protected_paths.extend(self.tasks.saving.iter().map(|s| s.target.clone()));
+        protected_paths.extend(self.tasks.csv_export.iter().map(|j| j.target.clone()));
+        protected_paths.extend(
+            self.doc
+                .collab
+                .shared_client_source
+                .as_ref()
+                .map(|(_, p)| p.clone()),
+        );
+        for tab in &self.workspace.tabs {
+            let crate::doc_session::TabSlot::Parked(doc) = tab else { continue };
+            protected_paths.extend(doc.core.wb.path.iter().cloned());
+            protected_paths.extend(doc.core.tasks.open_path.iter().cloned());
+            protected_paths.extend(doc.core.tasks.saving.iter().map(|s| s.target.clone()));
+            protected_paths.extend(doc.core.tasks.csv_export.iter().map(|j| j.target.clone()));
+            protected_paths.extend(
+                doc.state
+                    .collab
+                    .shared_client_source
+                    .as_ref()
+                    .map(|(_, p)| p.clone()),
+            );
+        }
+        if protected_paths
+            .iter()
+            .any(|p| crate::single_instance::same_file_path(p, &dest))
+        {
+            let msg = if self
+                .wb
+                .path
+                .as_deref()
+                .is_some_and(|p| crate::single_instance::same_file_path(p, &dest))
+            {
+                "对外干净副本不能直接覆盖当前受审计原文件，请另选路径".to_string()
+            } else {
+                "对外干净副本不能直接覆盖已打开、正在保存或协作中的工作簿文件，请另选路径"
+                    .to_string()
+            };
+            self.status = msg.clone();
+            self.dialogs.review.audit_archive_msg = Some((false, msg));
+            return;
+        }
         let selection = match sheetcore::xlsx::SaveTarget::for_workbook(&self.wb, &dest) {
             Ok(selection) => selection,
             Err(e) => {
@@ -4132,23 +4182,28 @@ impl SheetApp {
                 return;
             }
         };
-        if self
-            .wb
-            .path
-            .as_deref()
-            .is_some_and(|p| crate::single_instance::same_file_path(p, &dest))
-        {
-            let msg = "对外干净副本不能直接覆盖当前受审计原文件，请另选路径".to_string();
-            self.status = msg.clone();
-            self.dialogs.review.audit_archive_msg = Some((false, msg));
-            return;
-        }
-        let sync_override = std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty());
         let selection = if sync_override {
             selection
         } else {
             let Some(approved) = Self::confirm_bound_export(selection) else { return };
             approved
+        };
+        let my_host_session = self
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.session_id.clone());
+        let check_collab = |target: &std::path::Path, session: Option<&str>| -> Result<(), String> {
+            if let Some(msg) = crate::doc_io::save::check_save_host(target, session) {
+                return Err(msg);
+            }
+            if crate::session_lock::has_fresh_election(target) {
+                return Err(
+                    "检测到其他同事正在启动此文件的实时协作，已阻止导出覆盖原文件，请另选路径"
+                        .into(),
+                );
+            }
+            Ok(())
         };
         if !cfg!(test) && !sync_override {
             let wb_snap = self.wb.clone();
@@ -4160,14 +4215,21 @@ impl SheetApp {
             self.dialogs.review.audit_archive_msg = Some((true, msg));
             let tx_err = tx.clone();
             if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-                let res = sheetcore::audit::save_clean_copy_to(&selection, &wb_snap)
-                    .map(|()| dest_bg)
-                    .map_err(|e| format!("{e:#}"));
+                let res = check_collab(&dest_bg, my_host_session.as_deref()).and_then(|()| {
+                    sheetcore::audit::save_clean_copy_to(&selection, &wb_snap)
+                        .map(|()| dest_bg)
+                        .map_err(|e| format!("{e:#}"))
+                });
                 crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
                 let _ = tx.send(res);
             }) {
                 let _ = tx_err.send(Err(format!("无法启动后台导出线程：{err}")));
             }
+            return;
+        }
+        if let Err(msg) = check_collab(&dest, my_host_session.as_deref()) {
+            self.status = msg.clone();
+            self.dialogs.review.audit_archive_msg = Some((false, msg));
             return;
         }
         match sheetcore::audit::save_clean_copy_to(&selection, &self.wb) {

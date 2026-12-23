@@ -1699,7 +1699,7 @@ impl SheetApp {
                     } else {
                         format!("图片导出失败：{err}")
                     };
-                    self.doc.load.notice = Some(crate::NoticeBanner {
+                    self.doc.load.push_notice(crate::NoticeBanner {
                         level: crate::NoticeLevel::Error,
                         title: crate::i18n::pick("图片导出失败", "Image export failed").into(),
                         detail: err,
@@ -1718,7 +1718,7 @@ impl SheetApp {
                 match res {
                     Ok(crate::image_export::ImageExportOutcome::Cancelled) => {}
                     Ok(outcome) => {
-                        doc.state.load.notice = Some(crate::NoticeBanner {
+                        doc.state.load.push_notice(crate::NoticeBanner {
                             level: crate::NoticeLevel::Info,
                             title: crate::i18n::pick("后台图片导出已完成", "Background image export finished")
                                 .into(),
@@ -1729,7 +1729,7 @@ impl SheetApp {
                         });
                     }
                     Err(err) => {
-                        doc.state.load.notice = Some(crate::NoticeBanner {
+                        doc.state.load.push_notice(crate::NoticeBanner {
                             level: crate::NoticeLevel::Error,
                             title: crate::i18n::pick("图片导出失败", "Image export failed").into(),
                             detail: err,

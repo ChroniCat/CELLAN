@@ -100,8 +100,9 @@ impl SheetApp {
             crate::doc_io::xls_bounds_guard::check_cell_coord(&self.wb, r, c, "编辑单元格")
         {
             self.status = msg.clone();
-            self.doc.load.notice =
-                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            self.doc.load.push_notice(
+                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+            );
             return;
         }
         if self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
@@ -576,8 +577,9 @@ impl SheetApp {
                 crate::doc_io::xls_bounds_guard::check_cell_coord(&self.wb, r, c, "输入单元格")
             {
                 self.status = msg.clone();
-                self.doc.load.notice =
-                    Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+                self.doc.load.push_notice(
+                    crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+                );
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
@@ -668,7 +670,7 @@ impl SheetApp {
                     "写入数组公式",
                 ) {
                     self.status = msg.clone();
-                    self.doc.load.notice = Some(
+                    self.doc.load.push_notice(
                         crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
                     );
                     self.editing = Some(ed);
@@ -1433,8 +1435,9 @@ impl SheetApp {
                 "批量填充输入",
             ) {
                 self.status = msg.clone();
-                self.doc.load.notice =
-                    Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+                self.doc.load.push_notice(
+                    crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+                );
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;

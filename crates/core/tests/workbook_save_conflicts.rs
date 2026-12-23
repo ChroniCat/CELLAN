@@ -542,3 +542,313 @@ fn encrypted_xlsx_shared_revision_accept_and_rebase_roundtrip_and_reject_externa
     assert!(err.to_string().contains("其他进程"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
 }
+
+#[test]
+fn plain_xls_shared_revision_accept_rebase_and_external_conflict_roundtrip() {
+    use sheetcore::cell_shift_patch::CellShiftOverlay;
+    use sheetcore::sync::OoxmlSaveRevision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain_shared.xls");
+    let mut initial = Workbook::new_blank();
+    initial.sheets[0].set(0, 0, number(10.0));
+    xlsx::save_atomic(&path, &initial).unwrap();
+
+    let mut host = xlsx::load(&path).unwrap();
+    let mut guest = xlsx::load(&path).unwrap();
+    assert!(host.biff8_source.is_none());
+    let d0 = guest.shared_disk_digest_for_current_path().unwrap();
+    assert_eq!(guest.try_shared_disk_digest_for_current_path(), Some(d0));
+
+    let ov0 = CellShiftOverlay::capture(&host);
+    assert!(ov0.wire_valid());
+    assert_eq!(ov0.ooxml_source(), Some(d0));
+
+    // Host advances D0 -> D1.
+    host.sheets[0].set(0, 0, number(100.0));
+    guest.sheets[0].set(0, 0, number(100.0));
+    let r1 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r1.adopt_document(&mut host, &path, true);
+    let d1 = host.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    // Guest accepts D0 -> D1 (wrong prev and duplicate must be rejected).
+    assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: [0xEE; 32],
+        saved: d1,
+    }));
+    assert!(guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: d0,
+        saved: d1,
+    }));
+    assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: d0,
+        saved: d1,
+    }));
+    assert_eq!(guest.shared_disk_digest_for_current_path(), Some(d1));
+
+    // Promoted guest edits B1=200 and saves D1 -> D2 in-place (skips ZIP-only bind_shared_package).
+    guest.sheets[0].set(0, 1, number(200.0));
+    let r2 = xlsx::save_atomic_with_receipt(&path, &guest).unwrap();
+    r2.adopt_document(&mut guest, &path, true);
+    let d2 = guest.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d1, d2);
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(100.0));
+    assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(200.0));
+
+    // Host rebases D1 -> D2 via full_rewrite and saves D2 -> D3.
+    assert!(!host.rebase_shared_ooxml_disk_base(d2, Some([0xDD; 32])));
+    assert!(host.rebase_shared_ooxml_disk_base(d2, Some(d1)));
+    assert!(!host.rebase_shared_ooxml_disk_base(d2, Some(d2)));
+    host.sheets[0].set(0, 1, number(200.0));
+    host.sheets[0].set(0, 2, number(300.0));
+    let r3 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r3.adopt_document(&mut host, &path, true);
+    let d3 = host.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d2, d3);
+    assert_eq!(
+        xlsx::load(&path).unwrap().sheets[0].value(0, 2),
+        Value::Number(300.0)
+    );
+
+    // External modification must still be rejected without overwriting external bytes.
+    let mut external = xlsx::load(&path).unwrap();
+    external.sheets[0].set(1, 0, number(777.0));
+    xlsx::save_atomic(&path, &external).unwrap();
+    let ext_bytes = std::fs::read(&path).unwrap();
+    assert!(guest.rebase_shared_ooxml_disk_base(d3, Some(d2)));
+    guest.sheets[0].set(1, 1, number(888.0));
+    let err = xlsx::save_atomic_with_receipt(&path, &guest).unwrap_err();
+    assert!(err.to_string().contains("其他进程"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
+
+    // Save As recovery copy still succeeds cleanly.
+    let copy = dir.path().join("recovery.xls");
+    xlsx::save_atomic_with_receipt(&copy, &guest).unwrap();
+    assert_eq!(
+        xlsx::load(&copy).unwrap().sheets[0].value(1, 1),
+        Value::Number(888.0)
+    );
+}
+
+#[test]
+fn xlsb_shared_revision_accept_rebase_clears_baseline_and_rejects_external() {
+    use sheetcore::cell_shift_patch::CellShiftOverlay;
+    use sheetcore::sync::OoxmlSaveRevision;
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/office-compat/real.xlsb");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared_collab.xlsb");
+    std::fs::copy(&fixture, &path).unwrap();
+
+    let (mut host, _) = xlsx::load_diag(&path).unwrap();
+    let (mut guest, _) = xlsx::load_diag(&path).unwrap();
+    assert!(host.xlsb_source.is_some());
+    assert!(host.load_incomplete);
+    let d0 = host.shared_disk_digest_for_current_path().unwrap();
+    assert_eq!(host.try_shared_disk_digest_for_current_path(), Some(d0));
+    assert_eq!(host.xlsb_source, Some(d0));
+
+    let ov0 = CellShiftOverlay::capture(&host);
+    assert!(ov0.wire_valid());
+    assert_eq!(ov0.ooxml_source(), Some(d0));
+
+    let (si, nr, nc) = host
+        .sheets
+        .iter()
+        .enumerate()
+        .find_map(|(si, sh)| {
+            sh.iter().find_map(|(p, c)| {
+                (c.formula.is_none() && matches!(c.value, Value::Number(_)))
+                    .then_some((si, p.row, p.col))
+            })
+        })
+        .expect("editable numeric cell in real.xlsb");
+
+    // Host saves D0 -> D1.
+    host.sheets[si].set(nr, nc, number(42.5));
+    guest.sheets[si].set(nr, nc, number(42.5));
+    let r1 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r1.adopt_document(&mut host, &path, true);
+    let d1 = host.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d0, d1);
+
+    // Guest accepts D0 -> D1 (clears stale D0 xlsb_baseline).
+    assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: [0xAB; 32],
+        saved: d1,
+    }));
+    assert!(guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: d0,
+        saved: d1,
+    }));
+    assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+        previous: d0,
+        saved: d1,
+    }));
+    assert_eq!(guest.shared_disk_digest_for_current_path(), Some(d1));
+
+    // Promoted guest saves D1 -> D2 cleanly without stale baseline conflict.
+    guest.sheets[si].set(nr, nc, number(88.25));
+    let r2 = xlsx::save_atomic_with_receipt(&path, &guest).unwrap();
+    r2.adopt_document(&mut guest, &path, true);
+    let d2 = guest.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d1, d2);
+    let (reopened, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(reopened.sheets[si].value(nr, nc), Value::Number(88.25));
+
+    // Host rebases D1 -> D2 and saves D2 -> D3.
+    assert!(!host.rebase_shared_ooxml_disk_base(d2, Some([0xCD; 32])));
+    assert!(host.rebase_shared_ooxml_disk_base(d2, Some(d1)));
+    assert!(!host.rebase_shared_ooxml_disk_base(d2, Some(d2)));
+    host.sheets[si].set(nr, nc, number(123.5));
+    let r3 = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    r3.adopt_document(&mut host, &path, true);
+    let d3 = host.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(d2, d3);
+    let (reopened2, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(reopened2.sheets[si].value(nr, nc), Value::Number(123.5));
+
+    // External modification must still be rejected.
+    sheetcore::patch::append_entry(&path, "vendor/ext.txt", b"external-edit").unwrap();
+    let ext_bytes = std::fs::read(&path).unwrap();
+    assert!(guest.rebase_shared_ooxml_disk_base(d3, Some(d2)));
+    guest.sheets[si].set(nr, nc, number(256.0));
+    let err = xlsx::save_atomic_with_receipt(&path, &guest).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("其他进程"),
+        "expected external conflict, got: {err:#}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
+}
+
+#[test]
+fn missing_parent_dir_propagates_io_error_instead_of_external_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("mapped_share");
+    std::fs::create_dir_all(&sub).unwrap();
+    let path = sub.join("shared.xlsx");
+
+    let make_seed = || {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, number(1.0));
+        wb
+    };
+    xlsx::save_atomic(&path, &make_seed()).unwrap();
+
+    // 1) File removed inside an existing parent directory -> external removal conflict.
+    let mut wb_removed = xlsx::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    wb_removed.sheets[0].set(0, 0, number(2.0));
+    let removed_err = xlsx::save_atomic(&path, &wb_removed).unwrap_err();
+    assert!(
+        removed_err.to_string().contains("原文件已被其他进程修改或移走"),
+        "missing file in existing dir must report external removal: {removed_err:#}"
+    );
+
+    // 2) Entire parent directory missing (simulating disconnected mapped drive Z:\...) ->
+    //    must propagate underlying io::Error (os error 3 on Windows), NOT external conflict,
+    //    and must NOT recreate the missing directory.
+    xlsx::save_atomic(&path, &make_seed()).unwrap();
+    let mut wb_disconnected = xlsx::load(&path).unwrap();
+    std::fs::remove_dir_all(&sub).unwrap();
+    wb_disconnected.sheets[0].set(0, 0, number(3.0));
+    let disconnected_err = xlsx::save_atomic(&path, &wb_disconnected).unwrap_err();
+    let text = format!("{disconnected_err:#}");
+    assert!(
+        !text.contains("原文件已被其他进程修改或移走"),
+        "missing parent dir must NOT misreport external removal conflict: {text}"
+    );
+    let io_cause = disconnected_err
+        .chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .expect("missing parent dir must preserve std::io::Error in chain");
+    #[cfg(windows)]
+    assert_eq!(
+        io_cause.raw_os_error(),
+        Some(3),
+        "expected ERROR_PATH_NOT_FOUND (3), got: {io_cause:?}"
+    );
+    assert!(
+        !sub.exists(),
+        "failed metadata check must abort before create_dir_all recreates missing parent"
+    );
+
+    // 3) Target path replaced by a directory -> non-file error (not external conflict).
+    std::fs::create_dir_all(&sub).unwrap();
+    xlsx::save_atomic(&path, &make_seed()).unwrap();
+    let mut wb_dir = xlsx::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    wb_dir.sheets[0].set(0, 0, number(4.0));
+    let dir_err = xlsx::save_atomic(&path, &wb_dir).unwrap_err();
+    assert!(
+        dir_err.to_string().contains("不是普通文件"),
+        "directory target must report non-file error: {dir_err:#}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn active_lock_with_office_owner_returns_structured_save_occupied_error() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let make_owner_file = |name: &str| -> Vec<u8> {
+        let mut out = vec![0x20u8; 165];
+        out[0] = 0;
+        let units: Vec<u16> = name.encode_utf16().collect();
+        out[55..57].copy_from_slice(&(units.len() as u16).to_le_bytes());
+        for (i, unit) in units.iter().enumerate() {
+            out[57 + 2 * i..59 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner_lock.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, number(10.0));
+    xlsx::save_atomic(&path, &wb).unwrap();
+
+    let mut writer = xlsx::load(&path).unwrap();
+    let mut stale = xlsx::load(&path).unwrap();
+    let lock_file = dir.path().join("~$owner_lock.xlsx");
+    std::fs::write(&lock_file, make_owner_file("张三")).unwrap();
+
+    // 1) Active OS lock + `~$` owner -> structured SaveOccupiedError preserving owner "张三".
+    {
+        let _office_handle = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        writer.sheets[0].set(0, 0, number(20.0));
+        let err = xlsx::save_atomic(&path, &writer).unwrap_err();
+        let occ = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<xlsx::SaveOccupiedError>())
+            .unwrap_or_else(|| panic!("expected SaveOccupiedError, got: {err:#}"));
+        assert_eq!(occ.owner.as_deref(), Some("张三"));
+        assert!(occ.detail.contains("占用者：张三"), "{}", occ.detail);
+        assert!(occ.detail.contains("打开占用"), "{}", occ.detail);
+    }
+
+    // 2) After lock is released and file advances, stale client with orphaned `~$` file
+    //    must get digest conflict, NEVER SaveOccupiedError.
+    writer.sheets[0].set(0, 0, number(30.0));
+    xlsx::save_atomic(&path, &writer).unwrap();
+    stale.sheets[0].set(0, 1, number(99.0));
+    let conflict = xlsx::save_atomic(&path, &stale).unwrap_err();
+    assert!(
+        conflict
+            .chain()
+            .find_map(|c| c.downcast_ref::<xlsx::SaveOccupiedError>())
+            .is_none(),
+        "digest mismatch with stale ~$ file must NOT return SaveOccupiedError: {conflict:#}"
+    );
+    assert!(conflict.to_string().contains("其他进程"), "{conflict}");
+    assert!(!conflict.to_string().contains("打开占用"), "{conflict}");
+}

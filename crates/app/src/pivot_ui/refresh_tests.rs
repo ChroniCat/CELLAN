@@ -2814,3 +2814,55 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     );
     assert_eq!(app.undo.depth(), depth_before_prot);
 }
+
+#[test]
+fn pivot_auto_refresh_deferred_during_initial_discovery_and_pending_host_start() {
+    let _env = TestEnv::new("pivot-h8-auto-refresh-discovery-guard");
+    let mut app = report_app(true);
+    app.tasks.refresh_pivots_on_open.clear();
+    app.wb.dirty = false;
+
+    // Simulate open-time formula recalculation mutating a source cell (bumping `cell_revision`)
+    // without dirtying the workbook before async shared-file discovery settles.
+    app.wb.sheet_mut(0).set(1, 1, number(777.));
+    assert!(!app.wb.dirty);
+
+    // 1. Blocked while `awaiting_initial_discovery == true`.
+    app.doc.collab.awaiting_initial_discovery = true;
+    app.tick_pivot_auto_refresh();
+    assert_eq!(
+        app.wb.sheet(1).value(2, 1),
+        Value::Number(100.),
+        "auto_refresh pivot must not refresh during awaiting_initial_discovery"
+    );
+    assert!(
+        !app.wb.dirty,
+        "auto_refresh pivot must not dirty workbook before discovery settles"
+    );
+
+    // 2. Blocked while `pending_host_start.is_some()`.
+    app.doc.collab.awaiting_initial_discovery = false;
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.doc.collab.pending_host_start = Some(crate::doc_session::PendingHostStart {
+        doc_uid: app.doc_uid,
+        wb_epoch: app.workspace.wb_epoch,
+        path: app.wb.path.clone(),
+        kind: crate::doc_session::HostStartKind::AutoJoin,
+        allow_auto_join: true,
+        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rx,
+    });
+    app.tick_pivot_auto_refresh();
+    assert_eq!(
+        app.wb.sheet(1).value(2, 1),
+        Value::Number(100.),
+        "auto_refresh pivot must not refresh while pending_host_start is active"
+    );
+    assert!(!app.wb.dirty);
+
+    // 3. Once discovery settles (`awaiting_initial_discovery == false` and `pending_host_start == None`),
+    //    auto_refresh runs normally.
+    app.doc.collab.pending_host_start = None;
+    app.tick_pivot_auto_refresh();
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(777.));
+}

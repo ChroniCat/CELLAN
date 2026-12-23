@@ -1148,8 +1148,9 @@ impl SheetApp {
             crate::doc_io::xls_bounds_guard::check_cell_shift_bounds(&self.wb, si, &op)
         {
             self.status = msg.clone();
-            self.doc.load.notice =
-                Some(crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg));
+            self.doc.load.push_notice(
+                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+            );
             return;
         }
         let intent = TxIntent::from_cell_shift(si, &op);

@@ -5639,9 +5639,93 @@ fn retain_and_sync_large_same_vol(staged: &Path, dst_base: &Path) -> Result<[u8;
     })
 }
 
+/// Structured error returned when replacing a workbook fails because another
+/// application (e.g. Excel / WPS) holds an active OS-level file lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveOccupiedError {
+    pub owner: Option<String>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SaveOccupiedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for SaveOccupiedError {}
+
+fn is_retryable_replace_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 1175 | 1176))
+}
+
+fn classify_replace_failure(
+    path: &Path,
+    e: std::io::Error,
+    mut occupied_by_app: bool,
+) -> anyhow::Error {
+    // Only attribute a replacement failure to Excel/WPS occupancy when the OS
+    // actually reports a sharing/lock violation (or a PermissionDenied / os error 5 /
+    // ReplaceFileW 1175 / 1176 confirmed by a write-excluding open probe). Never attach
+    // WPS occupancy text to SHA-256 digest mismatch (`AlreadyExists`) merely because an
+    // orphaned `~$` lock file remains in the shared folder.
+    let is_sharing_err = matches!(e.raw_os_error(), Some(32 | 33));
+    let confirmed_lock = if is_sharing_err {
+        true
+    } else if is_retryable_replace_lock_error(&e) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _paused = crate::write_guard::pause(path);
+            matches!(
+                std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .share_mode(1)
+                    .open(path)
+                    .err()
+                    .and_then(|err| err.raw_os_error()),
+                Some(32 | 33)
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    if confirmed_lock {
+        occupied_by_app = true;
+    }
+    if occupied_by_app {
+        let office_lock = crate::write_guard::office_owner(path)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let detail = match office_lock.as_deref() {
+            Some(owner) => format!(
+                "替换 {} 失败（{e}；检测到该文件正被其他程序（如 Excel / WPS，占用者：{owner}）打开占用，请先关闭后再保存）",
+                path.display()
+            ),
+            None => format!(
+                "替换 {} 失败（{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存）",
+                path.display()
+            ),
+        };
+        return anyhow::Error::new(SaveOccupiedError {
+            owner: office_lock,
+            detail,
+        });
+    }
+    let msg = format!("替换 {} 失败（{}）", path.display(), e);
+    anyhow::Error::new(e).context(msg)
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_ASYNC_MAX_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_REPLACE_ERR: std::cell::Cell<Option<(i32, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 fn same_vol_async_max_bytes() -> u64 {
@@ -5709,7 +5793,14 @@ fn save_atomic_model_inner(
         && let Some(base) = &source.delegated
         && wb.path.as_ref() == Some(&source.path)
     {
-        bind_shared_package(wb, &source, base, same_file(path, &source.path))?;
+        if source.ooxml_template {
+            bind_shared_package(wb, &source, base, same_file(path, &source.path))?;
+        } else if same_file(path, &source.path) {
+            anyhow::ensure!(
+                target.expected == Some(base.digest),
+                "原文件已被其他进程修改或移走，请重新打开或另存副本"
+            );
+        }
     }
     let original_ooxml = wb.package_revision.snapshot(Some(path));
     if let Some(template) = wb.package_revision.template(Some(path)) {
@@ -5717,14 +5808,41 @@ fn save_atomic_model_inner(
         // unmaps before we verify or overwrite `path` (even if `load_incomplete` skips template).
         let _ = template.preserved.wait_ready();
     }
-    if let Some(expected) = original_ooxml.as_ref().and_then(|source| source.wait_digest()) {
+    if let Some(expected) = original_ooxml.as_ref().and_then(|source| source.expected_digest()) {
         // Avoid a redundant full-file read before serialization (which triggers an extra Windows
         // Defender on-access scan on encrypted CFB files); `target.commit` (`replace_verified`)
         // performs the authoritative SHA-256 verification under a write-denying handle before replacing.
         anyhow::ensure!(
-            target.expected == Some(expected) && path.is_file(),
+            target.expected == Some(expected),
             "原文件已被其他进程修改或移走，请重新打开或另存副本"
         );
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => anyhow::bail!("保存目标 {} 不是普通文件，无法覆盖", path.display()),
+            Err(e) => {
+                let parent_exists = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .is_none_or(|p| p.try_exists().unwrap_or(false));
+                let is_file_removed = e.kind() == std::io::ErrorKind::NotFound
+                    && {
+                        #[cfg(windows)]
+                        {
+                            e.raw_os_error() != Some(3)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            true
+                        }
+                    }
+                    && parent_exists;
+                if is_file_removed {
+                    anyhow::bail!("原文件已被其他进程修改或移走，请重新打开或另存副本");
+                }
+                return Err(anyhow::Error::new(e)
+                    .context(format!("无法访问保存目标 {}", path.display())));
+            }
+        }
     }
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         anyhow::bail!("替换 {} 失败：目标文件为只读属性，原文件未被修改", path.display());
@@ -6244,7 +6362,18 @@ fn save_atomic_model_inner(
         set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
     }
 
-    let replace_staged = || target.commit(&tmp, saved_digest);
+    let replace_staged = || {
+        #[cfg(test)]
+        if let Some((code, remaining)) = TEST_REPLACE_ERR.with(|c| c.get())
+            && remaining > 0
+        {
+            TEST_REPLACE_ERR.with(|c| {
+                c.set((remaining > 1).then_some((code, remaining - 1)));
+            });
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+        target.commit(&tmp, saved_digest)
+    };
     // Recheck an in-place note edit after serializing: another editor may have
     // saved the comments while the private package was being built or verified.
     if !provider && !is_xls && wb.source_encryption.is_none() && wb.sheets.iter().any(|s| s.notes_dirty)
@@ -6264,11 +6393,8 @@ fn save_atomic_model_inner(
         Err(mut last_err) => {
             had_retry = true;
             // Windows 桌面下杀毒实时扫描 (Defender)、资源管理器缩略图/索引器或云盘同步会短暂以无 FILE_SHARE_DELETE
-            // 句柄读取刚写完的临时文件或原文件，引发瞬时 os error 5 / 32：带退避重试可自动化解绝大多数误报。
-            if !target_readonly
-                && (last_err.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(last_err.raw_os_error(), Some(5 | 32 | 33)))
-            {
+            // 句柄读取刚写完的临时文件或原文件，引发瞬时 os error 5 / 32 / 33 / 1175 / 1176：带退避重试可自动化解绝大多数误报。
+            if !target_readonly && is_retryable_replace_lock_error(&last_err) {
                 for wait_ms in [15u64, 25, 40, 60, 90, 120, 150, 180] {
                     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                     match replace_staged() {
@@ -6285,8 +6411,7 @@ fn save_atomic_model_inner(
                 Ok(())
             } else if let Some(expected) = target.expected
                 && !target_readonly
-                && (last_err.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(last_err.raw_os_error(), Some(5 | 32 | 33)))
+                && is_retryable_replace_lock_error(&last_err)
             {
                 #[cfg(windows)]
                 { replace_locked(path, &tmp, expected, saved_digest, original_ooxml.as_ref()) }
@@ -6352,60 +6477,7 @@ fn save_atomic_model_inner(
             }
             Ok(receipt)
         }
-        Err(e) => {
-            // Only attribute a replacement failure to Excel/WPS occupancy when the OS
-            // actually reports a sharing/lock violation (or a PermissionDenied/os error 5
-            // confirmed by a write-excluding open probe). Never attach WPS occupancy text
-            // to SHA-256 digest mismatch (`AlreadyExists`) merely because an orphaned `~$`
-            // lock file remains in the shared folder.
-            let is_sharing_err = matches!(e.raw_os_error(), Some(32 | 33));
-            let confirmed_lock = if is_sharing_err {
-                true
-            } else if e.kind() == std::io::ErrorKind::PermissionDenied
-                || e.raw_os_error() == Some(5)
-            {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    let _paused = crate::write_guard::pause(path);
-                    matches!(
-                        std::fs::File::options()
-                            .read(true)
-                            .write(true)
-                            .share_mode(1)
-                            .open(path)
-                            .err()
-                            .and_then(|err| err.raw_os_error()),
-                        Some(32 | 33)
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            } else {
-                false
-            };
-            if confirmed_lock {
-                occupied_by_app = true;
-            }
-            let office_lock = occupied_by_app
-                .then(|| crate::write_guard::office_owner(path))
-                .flatten();
-            let detail = if occupied_by_app {
-                match office_lock.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(owner) => format!(
-                        "{e}；检测到该文件正被其他程序（如 Excel / WPS，占用者：{owner}）打开占用，请先关闭后再保存"
-                    ),
-                    None => format!(
-                        "{e}；检测到该文件正被其他程序（如 Excel / WPS）打开占用，请先关闭后再保存"
-                    ),
-                }
-            } else {
-                e.to_string()
-            };
-            Err(anyhow::anyhow!("替换 {} 失败（{}）", path.display(), detail))
-        }
+        Err(e) => Err(classify_replace_failure(path, e, occupied_by_app)),
     }
 }
 
@@ -8563,6 +8635,20 @@ fn save_plain_base(
                 .filter(|p| p.exists() && input.package_revision.expected(p).is_none()).cloned())
             .or_else(|| input.base_package.as_ref().map(|b| b.path.clone()).filter(|p| p.exists()))
     };
+    if input
+        .office_source
+        .as_ref()
+        .is_some_and(|s| s.delegated_full_rewrite)
+    {
+        let snapshot = input.to_mut();
+        snapshot.names_dirty = true;
+        snapshot.protection_dirty = true;
+        for sheet in &mut snapshot.sheets {
+            sheet.saved_cells = None;
+            sheet.source_cells = None;
+            rewrite_shared_sheet(sheet);
+        }
+    }
     let mut flags = Vec::new();
     let result = save_plain_at(path, input, source.as_deref(), &mut flags);
     if let Some(book) = borrowed {
@@ -15854,6 +15940,273 @@ mod tests {
         let mut hidden_check = reopened;
         hidden_check.sheets[2].hidden = true;
         assert_eq!(hidden_check.effective_active_sheet(), 0);
+    }
+
+    #[test]
+    fn office_source_lazy_simple_biff_and_normalized_accept_rebase_and_save() {
+        use crate::cell_shift_patch::CellShiftOverlay;
+        use crate::office_compat::Source;
+        use crate::sync::OoxmlSaveRevision;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("office_shared.xls");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        save_atomic(&path, &seed).unwrap();
+        let d0 = binary::native::digest(&path).unwrap();
+
+        let attach_lazy = |wb: &mut Workbook, digest: [u8; 32]| {
+            wb.package_revision.set(None);
+            wb.biff8_source = None;
+            wb.office_source = Some(std::sync::Arc::new(Source::lazy_simple_biff(
+                digest,
+                path.clone(),
+            )));
+            wb.load_incomplete = false;
+        };
+
+        let mut host = load(&path).unwrap();
+        let mut guest = load(&path).unwrap();
+        attach_lazy(&mut host, d0);
+        attach_lazy(&mut guest, d0);
+        assert_eq!(host.shared_disk_digest_for_current_path(), Some(d0));
+        assert_eq!(host.try_shared_disk_digest_for_current_path(), Some(d0));
+        let ov0 = CellShiftOverlay::capture(&host);
+        assert!(ov0.wire_valid());
+        assert_eq!(ov0.ooxml_source(), Some(d0));
+
+        // Host saves D0 -> D1 (simple_biff_receipt advances office_source.original_digest).
+        host.sheets[0].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        guest.sheets[0].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        let r1 = save_atomic_with_receipt(&path, &host).unwrap();
+        r1.adopt_document(&mut host, &path, true);
+        let d1 = host.shared_disk_digest_for_current_path().unwrap();
+        assert_ne!(d0, d1);
+        assert_eq!(host.office_source.as_ref().unwrap().original_digest, d1);
+
+        // Guest accepts D0 -> D1.
+        assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: [0x12; 32],
+            saved: d1,
+        }));
+        assert!(guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: d0,
+            saved: d1,
+        }));
+        assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: d0,
+            saved: d1,
+        }));
+        assert_eq!(guest.shared_disk_digest_for_current_path(), Some(d1));
+
+        // Guest promotes, edits B1=30, saves D1 -> D2 cleanly.
+        guest.sheets[0].set(0, 1, Cell { value: Value::Number(30.0), formula: None });
+        let r2 = save_atomic_with_receipt(&path, &guest).unwrap();
+        r2.adopt_document(&mut guest, &path, true);
+        let d2 = guest.shared_disk_digest_for_current_path().unwrap();
+        assert_ne!(d1, d2);
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(20.0));
+        assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(30.0));
+
+        // Host rebases D1 -> D2 and saves D2 -> D3.
+        assert!(!host.rebase_shared_ooxml_disk_base(d2, Some([0x34; 32])));
+        assert!(host.rebase_shared_ooxml_disk_base(d2, Some(d1)));
+        assert!(!host.rebase_shared_ooxml_disk_base(d2, Some(d2)));
+        host.sheets[0].set(0, 1, Cell { value: Value::Number(30.0), formula: None });
+        host.sheets[0].set(0, 2, Cell { value: Value::Number(40.0), formula: None });
+        let r3 = save_atomic_with_receipt(&path, &host).unwrap();
+        r3.adopt_document(&mut host, &path, true);
+        let d3 = host.shared_disk_digest_for_current_path().unwrap();
+        assert_ne!(d2, d3);
+        assert_eq!(load(&path).unwrap().sheets[0].value(0, 2), Value::Number(40.0));
+
+        // External overwrite is still rejected on office_source.
+        let mut ext = load(&path).unwrap();
+        ext.sheets[0].set(2, 0, Cell { value: Value::Number(777.0), formula: None });
+        save_atomic(&path, &ext).unwrap();
+        let ext_bytes = std::fs::read(&path).unwrap();
+        assert!(guest.rebase_shared_ooxml_disk_base(d3, Some(d2)));
+        guest.sheets[0].set(2, 1, Cell { value: Value::Number(888.0), formula: None });
+        let err = save_atomic_with_receipt(&path, &guest).unwrap_err();
+        assert!(err.to_string().contains("其他进程"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), ext_bytes);
+
+        // Provider-backed normalized office_source (has_normalized=true, simple_biff_source=false):
+        // rebasing sets delegated_full_rewrite so saving never reuses stale D0 normalized sheet XML.
+        let norm_dir = tempfile::tempdir().unwrap();
+        let norm_path = norm_dir.path().join("source.xlsx");
+        let mut norm_seed = Workbook::new_blank();
+        norm_seed.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        save_atomic(&norm_path, &norm_seed).unwrap();
+        let mut norm_wb = load(&norm_path).unwrap();
+        norm_wb.path = Some(dir.path().join("provider.et"));
+        norm_wb.office_source = Some(std::sync::Arc::new(Source {
+            original_digest: [0xA1; 32],
+            normalized: norm_path,
+            has_normalized: true,
+            attachments: None,
+            native_properties: None,
+            simple_biff_source: false,
+            wps_origin: true,
+            password_mode: None,
+            delegated_full_rewrite: false,
+            _directory: Some(std::sync::Arc::new(norm_dir)),
+        }));
+        norm_wb.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        norm_wb.clear_clean_snapshot_dirty_flags();
+        assert!(norm_wb.rebase_shared_ooxml_disk_base([0xB2; 32], Some([0xA1; 32])));
+        assert!(norm_wb.office_source.as_ref().unwrap().delegated_full_rewrite);
+        let export_xlsx = dir.path().join("from_rebased_provider.xlsx");
+        save_atomic(&export_xlsx, &norm_wb).unwrap();
+        assert_eq!(
+            load(&export_xlsx).unwrap().sheets[0].value(0, 0),
+            Value::Number(999.0),
+            "rebased provider office_source must rewrite live cells instead of copying stale normalized XML"
+        );
+
+        // Simple normalized office_source clears its stale normalized cache on accept.
+        let simple_dir = tempfile::tempdir().unwrap();
+        let simple_norm = simple_dir.path().join("source.xlsx");
+        save_atomic(&simple_norm, &norm_seed).unwrap();
+        let mut simple_wb = load(&simple_norm).unwrap();
+        simple_wb.path = Some(dir.path().join("simple_norm.xls"));
+        simple_wb.office_source = Some(std::sync::Arc::new(Source {
+            original_digest: [0xC1; 32],
+            normalized: simple_norm,
+            has_normalized: true,
+            attachments: None,
+            native_properties: None,
+            simple_biff_source: true,
+            wps_origin: false,
+            password_mode: None,
+            delegated_full_rewrite: false,
+            _directory: Some(std::sync::Arc::new(simple_dir)),
+        }));
+        assert!(simple_wb.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: [0xC1; 32],
+            saved: [0xC2; 32],
+        }));
+        let updated = simple_wb.office_source.as_ref().unwrap();
+        assert_eq!(updated.original_digest, [0xC2; 32]);
+        assert!(!updated.has_normalized);
+        assert!(updated._directory.is_none());
+    }
+
+    #[test]
+    fn replace_error_1175_and_1176_retry_fallback_and_confirmed_lock_probe() {
+        struct ClearReplaceErr;
+        impl Drop for ClearReplaceErr {
+            fn drop(&mut self) {
+                TEST_REPLACE_ERR.with(|c| c.set(None));
+            }
+        }
+        let _guard = ClearReplaceErr;
+
+        for code in [5, 32, 33, 1175, 1176] {
+            assert!(
+                is_retryable_replace_lock_error(&std::io::Error::from_raw_os_error(code)),
+                "os error {code} must be retryable"
+            );
+        }
+        for code in [2, 3, 53, 64, 112] {
+            assert!(
+                !is_retryable_replace_lock_error(&std::io::Error::from_raw_os_error(code)),
+                "os error {code} must not be classified as lock error"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smb_1175.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        save_atomic(&path, &wb).unwrap();
+
+        // 1) Transient os error 1175 (2 failures) succeeds via backoff retry loop.
+        let mut wb1 = load(&path).unwrap();
+        wb1.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+        TEST_REPLACE_ERR.with(|c| c.set(Some((1175, 2))));
+        save_atomic(&path, &wb1).expect("transient 1175 must recover via retry");
+        TEST_REPLACE_ERR.with(|c| c.set(None));
+        assert_eq!(load(&path).unwrap().sheets[0].value(0, 0), Value::Number(11.0));
+
+        // 2) Persistent os error 1175 & 1176 exhaust retry loop and succeed via replace_locked fallback on Windows.
+        #[cfg(windows)]
+        for (code, val) in [(1175, 22.0), (1176, 33.0)] {
+            let mut w = load(&path).unwrap();
+            w.sheets[0].set(0, 0, Cell { value: Value::Number(val), formula: None });
+            TEST_REPLACE_ERR.with(|c| c.set(Some((code, 20))));
+            save_atomic(&path, &w)
+                .unwrap_or_else(|e| panic!("persistent {code} must fall back to replace_locked: {e:#}"));
+            TEST_REPLACE_ERR.with(|c| c.set(None));
+            assert_eq!(load(&path).unwrap().sheets[0].value(0, 0), Value::Number(val));
+        }
+
+        // 3) classify_replace_failure: os error 5 / 1175 / 1176 / 32 with active lock + `~$` owner "张三"
+        //    must return SaveOccupiedError { owner: Some("张三") }; without active lock, must NOT.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let mut owner_buf = vec![0x20u8; 165];
+            owner_buf[0] = 0;
+            let units: Vec<u16> = "张三".encode_utf16().collect();
+            owner_buf[55..57].copy_from_slice(&(units.len() as u16).to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                owner_buf[57 + 2 * i..59 + 2 * i].copy_from_slice(&u.to_le_bytes());
+            }
+            std::fs::write(dir.path().join("~$smb_1175.xlsx"), owner_buf).unwrap();
+
+            {
+                let _lock = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .share_mode(1)
+                    .open(&path)
+                    .unwrap();
+                for code in [5, 32, 1175, 1176] {
+                    let err = classify_replace_failure(
+                        &path,
+                        std::io::Error::from_raw_os_error(code),
+                        false,
+                    );
+                    let occ = err
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<SaveOccupiedError>())
+                        .unwrap_or_else(|| {
+                            panic!("os error {code} with active lock must produce SaveOccupiedError: {err:#}")
+                        });
+                    assert_eq!(occ.owner.as_deref(), Some("张三"));
+                    assert!(occ.detail.contains("占用者：张三"), "{}", occ.detail);
+                    assert!(occ.detail.contains("打开占用"), "{}", occ.detail);
+                }
+            }
+
+            // Without an active lock (even with orphaned `~$` file), os error 5 stays PermissionDenied
+            // and AlreadyExists stays digest conflict (NEVER SaveOccupiedError).
+            let denied = classify_replace_failure(&path, std::io::Error::from_raw_os_error(5), false);
+            assert!(
+                denied.chain().find_map(|c| c.downcast_ref::<SaveOccupiedError>()).is_none(),
+                "unconfirmed os error 5 must NOT return SaveOccupiedError: {denied:#}"
+            );
+            assert!(
+                denied
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.raw_os_error() == Some(5))
+            );
+            let conflict = classify_replace_failure(
+                &path,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "原文件已被其他进程修改，请重新打开或另存副本",
+                ),
+                false,
+            );
+            assert!(conflict.chain().find_map(|c| c.downcast_ref::<SaveOccupiedError>()).is_none());
+            assert!(conflict.to_string().contains("其他进程"));
+            assert!(!conflict.to_string().contains("打开占用"));
+        }
     }
 }
 

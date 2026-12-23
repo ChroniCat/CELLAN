@@ -618,7 +618,7 @@ pub(super) fn workbook_overlay_hash(
     wb.encryption.is_some().hash(&mut h);
     wb.document_signature_source.is_some().hash(&mut h);
     wb.biff8_source.hash(&mut h);
-    wb.try_package_digest_for_current_path().hash(&mut h);
+    wb.try_shared_disk_digest_for_current_path().hash(&mut h);
     wb.biff8_row_ops.len().hash(&mut h);
     if !wb.biff8_row_ops.is_empty() {
         hash_debug(&mut h, &wb.biff8_row_ops);
@@ -1120,7 +1120,7 @@ fn workbook_fast_sync_stamp(
     wb.cell_images.len().hash(&mut h);
     wb.cell_image_catalog.len().hash(&mut h);
     wb.biff8_source.hash(&mut h);
-    wb.try_package_digest_for_current_path().hash(&mut h);
+    wb.try_shared_disk_digest_for_current_path().hash(&mut h);
     wb.biff8_row_ops.len().hash(&mut h);
     wb.protection_dirty.hash(&mut h);
     wb.protection.is_some().hash(&mut h);

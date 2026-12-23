@@ -21,7 +21,12 @@ struct HostStartPreflightRequest {
     my_name: String,
 }
 
-fn run_file_election_preflight(
+pub(crate) enum HostDemotion<'a> {
+    Conflict(&'a session_lock::LockInfo),
+    LeaseLost(&'a str),
+}
+
+pub(crate) fn run_file_election_preflight(
     path: &std::path::Path,
     my_host_session: Option<&str>,
     takeover_from: Option<&str>,
@@ -35,11 +40,10 @@ fn run_file_election_preflight(
     }
     let session_id = session_lock::new_session_id();
     let started_ms = session_lock::now_ms();
+    let graceful_dead = takeover_from.filter(|s| host_closed_gracefully && !s.is_empty());
     if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
         if !session_lock::is_owned_by_session(&info, my_host_session) {
-            let expected_dead = takeover_from
-                .filter(|s| !s.is_empty())
-                .is_some_and(|prev| info.session == prev);
+            let expected_dead = graceful_dead.is_some_and(|prev| info.session == prev);
             // 任何异主占用卡（即便因跨机时钟偏差 `!is_fresh` 或携带 `expected_dead`）都必须先做并行 TCP + 文件时钟探活，
             // 只要对方 TCP 可达，或非优雅退场且防火墙受阻仍新鲜，一律让位/提示，绝不开出第二个宿主房间。
             match probe_cache.probe_host_for_file(path, &info) {
@@ -49,9 +53,7 @@ fn run_file_election_preflight(
                         mark_auto_join_tried,
                     };
                 }
-                session_lock::HostLiveness::UnreachableButFresh
-                    if !(expected_dead && host_closed_gracefully) =>
-                {
+                session_lock::HostLiveness::UnreachableButFresh if !expected_dead => {
                     return HostStartPreflightOutcome::FirewalledHost {
                         info,
                         write_hint_sent: false,
@@ -69,16 +71,14 @@ fn run_file_election_preflight(
     if !session_lock::claim_election_takeover_with_cache(
         path,
         &session_id,
-        takeover_from,
+        graceful_dead,
         probe_cache,
     ) {
         if cancelled.load(Ordering::Acquire) {
             return HostStartPreflightOutcome::Cancelled;
         }
         if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
-            let superseded = takeover_from
-                .filter(|s| !s.is_empty())
-                .map_or(true, |prev| info.session != prev);
+            let superseded = graceful_dead.map_or(true, |prev| info.session != prev);
             if !session_lock::is_owned_by_session(&info, my_host_session) {
                 match probe_cache.probe_host_for_file(path, &info) {
                     session_lock::HostLiveness::Reachable => {
@@ -88,6 +88,13 @@ fn run_file_election_preflight(
                         };
                     }
                     session_lock::HostLiveness::UnreachableButFresh if superseded => {
+                        if !host_closed_gracefully {
+                            return HostStartPreflightOutcome::FirewalledHost {
+                                info,
+                                write_hint_sent: false,
+                                mark_auto_join_tried,
+                            };
+                        }
                         return HostStartPreflightOutcome::DeferToHost {
                             info,
                             mark_auto_join_tried,
@@ -108,9 +115,7 @@ fn run_file_election_preflight(
         return HostStartPreflightOutcome::Cancelled;
     }
     if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
-        let superseded = takeover_from
-            .filter(|s| !s.is_empty())
-            .map_or(true, |prev| info.session != prev);
+        let superseded = graceful_dead.map_or(true, |prev| info.session != prev);
         if !session_lock::is_owned_by_session(&info, my_host_session) {
             match probe_cache.probe_host_for_file(path, &info) {
                 session_lock::HostLiveness::Reachable => {
@@ -122,6 +127,13 @@ fn run_file_election_preflight(
                 }
                 session_lock::HostLiveness::UnreachableButFresh if superseded => {
                     election.release_now();
+                    if !host_closed_gracefully {
+                        return HostStartPreflightOutcome::FirewalledHost {
+                            info,
+                            write_hint_sent: false,
+                            mark_auto_join_tried,
+                        };
+                    }
                     return HostStartPreflightOutcome::DeferToHost {
                         info,
                         mark_auto_join_tried,
@@ -612,6 +624,22 @@ impl SheetApp {
         });
     }
 
+    pub(crate) fn set_collab_join_denied_notice(&mut self, reason: &str) {
+        self.set_notice(NoticeBanner {
+            level: NoticeLevel::Warn,
+            title: "无法加入实时协作，当前处于离线单机状态".into(),
+            detail: format!(
+                "{reason}。在此期间的本地修改已保留，无法直接覆盖共享原文件，请打开协作面板核对口令或重新加入，也可以「另存为」保留副本。"
+            ),
+            actions: vec![
+                ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                ("另存为".into(), NoticeAction::SaveAs),
+            ],
+            tag: Some("collab_join_denied"),
+            target_doc_uid: Some(self.doc_uid),
+        });
+    }
+
     // Immediate delivery belongs only to the committing document. Do not give
     // unrelated parked tabs another full pass on every foreground keystroke.
     pub(crate) fn drain_committed_outbox(&mut self) {
@@ -986,7 +1014,7 @@ impl SheetApp {
 
     pub(crate) fn demote_parked_conflicting_host(
         doc: &mut DocSession,
-        winner: &session_lock::LockInfo,
+        demotion: HostDemotion<'_>,
     ) {
         if let Some(pending) = doc.state.collab.pending_host_start.take() {
             pending.cancel();
@@ -1002,6 +1030,7 @@ impl SheetApp {
             .map(|n| n.session_id.clone())
             .unwrap_or_default();
         if let Some(n) = doc.core.net.take() {
+            n.cancel_media(0);
             n.shutdown();
         }
         if let Some(p) = doc.core.wb.path.as_deref() {
@@ -1018,6 +1047,10 @@ impl SheetApp {
         doc.state.collab.peers_list.clear();
         doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
+        doc.state.collab.pending_edit = None;
+        doc.state.collab.my_lock = None;
+        doc.state.collab.requested_lock = None;
+        doc.state.collab.last_cursor = None;
         doc.state.collab.room_lost = false;
         doc.state.collab.host_closed_gracefully = false;
         doc.state.collab.closed_host_session = None;
@@ -1027,42 +1060,75 @@ impl SheetApp {
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
         doc.state.collab.media.clear();
-        if doc.core.wb.dirty {
-            doc.state.collab.auto_share = false;
-            let who = if winner.user.is_empty() {
-                winner.machine.as_str()
-            } else {
-                winner.user.as_str()
-            };
-            if let Some(reason) = winner
-                .negotiate_protocol()
-                .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
-            {
-                doc.state.load.notice = Some(NoticeBanner {
+        doc.state.collab.fw_blocked_peer = None;
+        doc.state.collab.lock_beat = None;
+        doc.state.collab.collab_ui_cache = None;
+        match demotion {
+            HostDemotion::Conflict(winner) => {
+                if doc.core.wb.dirty {
+                    doc.state.collab.auto_share = false;
+                    let who = if winner.user.is_empty() {
+                        winner.machine.as_str()
+                    } else {
+                        winner.user.as_str()
+                    };
+                    if let Some(reason) = winner
+                        .negotiate_protocol()
+                        .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+                    {
+                        doc.state.load.push_notice(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "后台标签页检测到不兼容协议主持人".into(),
+                            detail: format!(
+                                "{who}（{}）正在主持此工作簿，但{reason}。已停止本标签页重复共享并保留未保存改动。",
+                                winner.host
+                            ),
+                            actions: vec![("检查更新".into(), NoticeAction::CheckUpdate)],
+                            tag: Some("collab_protocol_upgrade"),
+                            target_doc_uid: Some(doc.core.doc_uid),
+                        });
+                    } else {
+                        doc.state.load.push_notice(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "后台标签页检测到双主持人冲突".into(),
+                            detail: format!(
+                                "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
+                                winner.host
+                            ),
+                            actions: Vec::new(),
+                            tag: Some("collab_conflict"),
+                            target_doc_uid: Some(doc.core.doc_uid),
+                        });
+                    }
+                }
+            }
+            HostDemotion::LeaseLost(reason) => {
+                doc.state.collab.auto_share = false;
+                doc.state.load.clear_notice_tag("collab_lock_publish_err");
+                let detail = if reason.trim().is_empty() {
+                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
+                } else {
+                    format!(
+                        "共享盘协作租约已失效（{reason}），已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
+                    )
+                };
+                doc.state.load.push_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
-                    title: "后台标签页检测到不兼容协议主持人".into(),
-                    detail: format!(
-                        "{who}（{}）正在主持此工作簿，但{reason}。已停止本标签页重复共享并保留未保存改动。",
-                        winner.host
-                    ),
-                    actions: vec![("检查更新".into(), NoticeAction::CheckUpdate)],
-                    tag: Some("collab_protocol_upgrade"),
-                    target_doc_uid: Some(doc.core.doc_uid),
-                });
-            } else {
-                doc.state.load.notice = Some(NoticeBanner {
-                    level: NoticeLevel::Warn,
-                    title: "后台标签页检测到双主持人冲突".into(),
-                    detail: format!(
-                        "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
-                        winner.host
-                    ),
-                    actions: Vec::new(),
-                    tag: Some("collab_conflict"),
+                    title: "后台标签页协作主持租约已失效，已自动停止共享".into(),
+                    detail,
+                    actions: vec![
+                        ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                        ("另存为".into(), NoticeAction::SaveAs),
+                    ],
+                    tag: Some("collab_lease_lost"),
                     target_doc_uid: Some(doc.core.doc_uid),
                 });
             }
         }
+    }
+
+    pub(crate) fn demote_parked_lost_lease_host(doc: &mut DocSession, reason: &str) {
+        Self::demote_parked_conflicting_host(doc, HostDemotion::LeaseLost(reason));
     }
 
     /// 五类主动退出协作路径的统一状态机入口（默认 2 秒有界超时）。
@@ -1272,7 +1338,7 @@ impl SheetApp {
         let _ = self.exit_collab_session(reason);
     }
 
-    pub(crate) fn demote_conflicting_host(&mut self, winner: &session_lock::LockInfo) {
+    pub(crate) fn demote_conflicting_host(&mut self, demotion: HostDemotion<'_>) {
         let can_auto_rejoin = self.doc.collab.auto_share && !self.wb.dirty;
         self.cancel_pending_host_start();
         self.stop_host_heartbeat();
@@ -1320,56 +1386,88 @@ impl SheetApp {
         self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
-        self.dialogs.collab_chart_app.join_addr = winner.host.clone();
-        let who = if winner.user.is_empty() {
-            winner.machine.as_str()
-        } else {
-            winner.user.as_str()
-        };
-        if can_auto_rejoin {
-            self.join_lock(winner);
-            if self.net.is_some() {
-                return;
+        match demotion {
+            HostDemotion::Conflict(winner) => {
+                self.dialogs.collab_chart_app.join_addr = winner.host.clone();
+                let who = if winner.user.is_empty() {
+                    winner.machine.as_str()
+                } else {
+                    winner.user.as_str()
+                };
+                if can_auto_rejoin {
+                    self.join_lock(winner);
+                    if self.net.is_some() {
+                        return;
+                    }
+                    if self.editing.is_some()
+                        || self.doc.collab.pending_edit.is_some()
+                        || self.editor.dv_alert.is_some()
+                    {
+                        self.status = format!(
+                            "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
+                            winner.host
+                        );
+                        eprintln!("[net] {}", self.status);
+                        return;
+                    }
+                }
+                self.doc.collab.auto_share = false;
+                self.dialogs.collab_chart_app.members_open = true;
+                if let Some(reason) = winner
+                    .negotiate_protocol()
+                    .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+                {
+                    let err_msg = format!("协作协议版本不兼容：{reason}");
+                    self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
+                    self.set_notice(NoticeBanner {
+                        level: NoticeLevel::Warn,
+                        title: "检测到不兼容协议主持人，已保留本地未保存改动".into(),
+                        detail: format!(
+                            "{who}（{}）已在主持此工作簿，但{reason}。已停止重复共享并保留本地未保存编辑，请检查更新。",
+                            winner.host
+                        ),
+                        actions: vec![
+                            ("检查更新".into(), NoticeAction::CheckUpdate),
+                            ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                        ],
+                        tag: Some("collab_protocol_upgrade"),
+                        target_doc_uid: Some(self.doc_uid),
+                    });
+                    self.status = err_msg;
+                } else {
+                    self.status = format!(
+                        "检测到双主持人冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
+                        winner.host
+                    );
+                }
             }
-            if self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some() {
-                self.status = format!(
-                    "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
-                    winner.host
-                );
-                eprintln!("[net] {}", self.status);
-                return;
+            HostDemotion::LeaseLost(reason) => {
+                self.doc.collab.auto_share = false;
+                let detail = if reason.trim().is_empty() {
+                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
+                } else {
+                    format!(
+                        "共享盘协作租约已失效（{reason}），已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
+                    )
+                };
+                self.set_notice(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "协作主持租约已失效，已自动停止共享".into(),
+                    detail,
+                    actions: vec![
+                        ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                        ("另存为".into(), NoticeAction::SaveAs),
+                    ],
+                    tag: Some("collab_lease_lost"),
+                    target_doc_uid: Some(self.doc_uid),
+                });
             }
-        }
-        self.doc.collab.auto_share = false;
-        self.dialogs.collab_chart_app.members_open = true;
-        if let Some(reason) = winner
-            .negotiate_protocol()
-            .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
-        {
-            let err_msg = format!("协作协议版本不兼容：{reason}");
-            self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
-            self.set_notice(NoticeBanner {
-                level: NoticeLevel::Warn,
-                title: "检测到不兼容协议主持人，已保留本地未保存改动".into(),
-                detail: format!(
-                    "{who}（{}）已在主持此工作簿，但{reason}。已停止重复共享并保留本地未保存编辑，请检查更新。",
-                    winner.host
-                ),
-                actions: vec![
-                    ("检查更新".into(), NoticeAction::CheckUpdate),
-                    ("打开协作面板".into(), NoticeAction::ReconnectCollab),
-                ],
-                tag: Some("collab_protocol_upgrade"),
-                target_doc_uid: Some(self.doc_uid),
-            });
-            self.status = err_msg;
-        } else {
-            self.status = format!(
-                "检测到双主持人冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
-                winner.host
-            );
         }
         eprintln!("[net] {}", self.status);
+    }
+
+    pub(crate) fn demote_lost_lease_host(&mut self, reason: &str) {
+        self.demote_conflicting_host(HostDemotion::LeaseLost(reason));
     }
 
     /// 协作协议代际不兼容时的统一安全降级处理：
@@ -1662,18 +1760,23 @@ impl SheetApp {
         {
             return;
         }
-        self.doc.collab.awaiting_initial_discovery = false;
+        if !matches!(outcome, HostStartPreflightOutcome::ElectionBusy { .. }) {
+            self.doc.collab.awaiting_initial_discovery = false;
+        }
         match &kind {
             HostStartKind::AutoHost => {
                 if self.net.is_some() || !self.doc.collab.auto_share {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     return;
                 }
             }
             HostStartKind::AutoJoin => {
                 if self.net.is_some() || !self.doc.collab.auto_share {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     return;
                 }
                 if self.wb.dirty {
+                    self.doc.collab.awaiting_initial_discovery = false;
                     if let HostStartPreflightOutcome::DeferToHost { info, .. }
                     | HostStartPreflightOutcome::FirewalledHost { info, .. } = &outcome
                     {
@@ -1920,6 +2023,7 @@ impl SheetApp {
                 .rebase_shared_ooxml_disk_base(pending.saved, Some(pending.previous))
         {
             self.doc.collab.wb_base_hash = hex::encode(pending.saved);
+            self.tasks.base_hash_rx = None;
         }
         self.doc.collab.pending_ooxml = None;
         self.stop_host_heartbeat();
@@ -2149,6 +2253,20 @@ impl SheetApp {
                 });
             }
         }
+        // Unconditionally rebase any pending shared disk revision BEFORE
+        // `host_auto_avoiding_ports` (`seed_snapshot`, `sync_app_overlay_state`,
+        // `set_base_hash`, and `ready.send(())`), even when `net.is_none() && !room_lost`,
+        // so no joining peer or checkpoint ever sees the stale pre-promotion disk digest.
+        if self.is_shared_client_source()
+            && let Some((_, pending)) = self.doc.collab.pending_ooxml.as_ref()
+        {
+            let (saved, previous) = (pending.saved, pending.previous);
+            if self.wb.rebase_shared_ooxml_disk_base(saved, Some(previous)) {
+                self.doc.collab.wb_base_hash = hex::encode(saved);
+                self.tasks.base_hash_rx = None;
+                self.doc.collab.pending_ooxml = None;
+            }
+        }
         let mut peer = Peer::new(site);
         match net::host_auto_avoiding_ports(
             election.as_ref().map_or(&[], |e| e.legacy_ports.as_slice()),
@@ -2193,6 +2311,8 @@ impl SheetApp {
                     if !self.wb.dirty && !self.doc.collab.wb_base_hash.is_empty() {
                         n.set_base_hash(self.doc.collab.wb_base_hash.clone());
                     }
+                } else {
+                    self.doc.collab.pending_ooxml = None;
                 }
                 n.lock_secret = lock_secret.clone();
                 n.share_secret = share_secret_for_net;
@@ -2208,6 +2328,8 @@ impl SheetApp {
                 self.doc.collab.collab_ui_cache = None;
                 self.clear_notice_tag("collab_fw_blocked");
                 self.clear_notice_tag("collab_join_blocked_dirty");
+                self.clear_notice_tag("collab_join_denied");
+                self.clear_notice_tag("collab_lease_lost");
                 if let Some(p) = self.wb.path.as_deref() {
                     session_lock::invalidate_read_cache(p);
                 }
@@ -2602,15 +2724,18 @@ impl SheetApp {
                 self.net = Some(n);
                 self.clear_notice_tag("collab_fw_blocked");
                 self.clear_notice_tag("collab_join_blocked_dirty");
+                self.clear_notice_tag("collab_join_denied");
+                self.clear_notice_tag("collab_lease_lost");
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协作…", who);
                 eprintln!("[net] {}", self.status);
             }
             Err(e) => {
-                self.status = format!(
-                    "{} 正在编辑，但连不上 {}（{}）",
-                    who, info.host, e
-                );
+                let msg = format!("{} 正在编辑，但连不上 {}（{}）", who, info.host, e);
+                if self.wb.path.is_some() {
+                    self.set_collab_join_denied_notice(&msg);
+                }
+                self.status = msg;
             }
         }
     }
@@ -2669,20 +2794,45 @@ impl SheetApp {
         let observed = session_lock::read_for_coordination(&path, &mut probe_cache);
         let mut won_tiebreak = false;
         if let Some(existing) = observed.as_ref() {
-            if !session_lock::is_owned_by_session(existing, Some(&my_session))
-                && probe_cache.probe_host_for_file(&path, existing)
-                    == session_lock::HostLiveness::Reachable
-            {
-                if !session_lock::wins_tiebreak_with_peers(
-                    my_started_ms,
-                    &my_session,
-                    Some(my_peers),
-                    existing,
-                ) {
-                    self.demote_conflicting_host(existing);
-                    return;
+            if !session_lock::is_owned_by_session(existing, Some(&my_session)) {
+                match probe_cache.probe_host_for_file(&path, existing) {
+                    session_lock::HostLiveness::Reachable => {
+                        if !session_lock::wins_tiebreak_with_peers(
+                            my_started_ms,
+                            &my_session,
+                            Some(my_peers),
+                            existing,
+                        ) {
+                            self.demote_conflicting_host(HostDemotion::Conflict(existing));
+                            return;
+                        }
+                        won_tiebreak = true;
+                    }
+                    session_lock::HostLiveness::UnreachableButFresh => {
+                        let foreign_owns_elect =
+                            session_lock::election_owned_by_card(&path, existing);
+                        let loses_tiebreak = !session_lock::wins_tiebreak_with_peers(
+                            my_started_ms,
+                            &my_session,
+                            Some(my_peers),
+                            existing,
+                        );
+                        if foreign_owns_elect || loses_tiebreak {
+                            let who = if existing.user.is_empty() {
+                                existing.machine.as_str()
+                            } else {
+                                existing.user.as_str()
+                            };
+                            let reason = format!(
+                                "检测到不可直连但仍活跃的主持人 {who}（{}），为防止双主持人脑裂已停止共享",
+                                existing.host
+                            );
+                            self.demote_lost_lease_host(&reason);
+                        }
+                        return;
+                    }
+                    session_lock::HostLiveness::Dead => {}
                 }
-                won_tiebreak = true;
             }
         }
         let ips = session_lock::local_lan_ips();
@@ -2774,7 +2924,9 @@ impl SheetApp {
                     }
                 }
                 if let Some(winner) = status.conflict_winner {
-                    self.demote_conflicting_host(&winner);
+                    self.demote_conflicting_host(HostDemotion::Conflict(&winner));
+                } else if let Some(reason) = status.lease_lost {
+                    self.demote_lost_lease_host(&reason);
                 }
             }
         } else if self.doc.collab.host_heartbeat.is_some() {
@@ -2826,7 +2978,7 @@ impl SheetApp {
                         false,
                     ));
                 }
-                let winner = if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
+                let (winner, lease_lost) = if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
                     hb.set_wake_ctx(ctx);
                     let status = hb.take_status();
                     if let Some(editor) = status.office_editor_update {
@@ -2835,7 +2987,7 @@ impl SheetApp {
                     if let Some(err_opt) = status.lock_publish_error_update {
                         match err_opt {
                             Some(err) => {
-                                doc.state.load.notice = Some(NoticeBanner {
+                                doc.state.load.push_notice(NoticeBanner {
                                     level: NoticeLevel::Warn,
                                     title: "共享盘协作状态卡更新失败".into(),
                                     detail: format!(
@@ -2847,24 +2999,18 @@ impl SheetApp {
                                 });
                             }
                             None => {
-                                if doc
-                                    .state
-                                    .load
-                                    .notice
-                                    .as_ref()
-                                    .is_some_and(|n| n.tag == Some("collab_lock_publish_err"))
-                                {
-                                    doc.state.load.notice = None;
-                                }
+                                doc.state.load.clear_notice_tag("collab_lock_publish_err");
                             }
                         }
                     }
-                    status.conflict_winner
+                    (status.conflict_winner, status.lease_lost)
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some(winner) = winner {
-                    Self::demote_parked_conflicting_host(doc, &winner);
+                    Self::demote_parked_conflicting_host(doc, HostDemotion::Conflict(&winner));
+                } else if let Some(reason) = lease_lost {
+                    Self::demote_parked_lost_lease_host(doc, &reason);
                 }
             } else if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
                 old.stop();
@@ -3562,7 +3708,17 @@ impl SheetApp {
                 if !forwardable {
                     n.share_secret.clear();
                 }
-                self.doc.collab.shared_client_source = self.wb.path.clone().filter(|_| same_shared_doc)
+                let keep_shared_source = same_shared_doc
+                    || self.is_shared_client_source()
+                    || (!force_new_tab
+                        && !is_invite_link
+                        && !protect_unrelated_workbook
+                        && self.wb.path.as_deref().is_some_and(session_lock::is_network_path));
+                self.doc.collab.shared_client_source = self
+                    .wb
+                    .path
+                    .clone()
+                    .filter(|_| keep_shared_source)
                     .map(|path| (self.doc_uid, path));
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
@@ -3597,15 +3753,43 @@ impl SheetApp {
                     n.set_wake_ctx(&ctx);
                 }
                 self.net = Some(n);
+                self.clear_notice_tag("collab_fw_blocked");
+                self.clear_notice_tag("collab_join_blocked_dirty");
+                self.clear_notice_tag("collab_join_denied");
+                self.clear_notice_tag("collab_lease_lost");
                 self.status = format!("正在后台连接 {addr} …");
             }
             Err(e) => {
                 let msg = format!("连接失败: {e}");
+                if self.wb.path.is_some() {
+                    self.set_collab_join_denied_notice(&msg);
+                }
                 self.status = msg.clone();
                 self.workspace.pending_home_join_doc = pending_home_join;
                 self.revert_pending_home_join(Some(msg));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_file_election_preflight_for_test(
+        path: &std::path::Path,
+        my_host_session: Option<&str>,
+        takeover_from: Option<&str>,
+        host_closed_gracefully: bool,
+        mark_auto_join_tried: bool,
+        probe_cache: &mut session_lock::ProbeCache,
+        cancelled: &AtomicBool,
+    ) -> HostStartPreflightOutcome {
+        run_file_election_preflight(
+            path,
+            my_host_session,
+            takeover_from,
+            host_closed_gracefully,
+            mark_auto_join_tried,
+            probe_cache,
+            cancelled,
+        )
     }
 }
 

@@ -5574,6 +5574,37 @@ pub(crate) enum NonblockingDigest {
     Pending(std::sync::Arc<BasePackage>),
 }
 
+/// Waiter for an in-flight open-time package retain digest. Holds only the
+/// completion signal, never keeping the retained temporary file alive.
+#[derive(Clone, Debug)]
+pub struct PendingDiskDigest {
+    signal: std::sync::Arc<AsyncBaseWrite>,
+}
+
+impl PendingDiskDigest {
+    /// Block until the background retain finishes hashing the exact opened bytes.
+    pub fn wait(&self) -> Option<[u8; 32]> {
+        let mut guard = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.done {
+            guard = self.signal.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.digest
+    }
+
+    /// Non-blocking read of the retained digest once background hashing completes.
+    pub fn try_get(&self) -> Option<[u8; 32]> {
+        let guard = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.done.then_some(guard.digest).flatten()
+    }
+}
+
+/// Non-blocking state of the authoritative on-disk digest bound to `Workbook::path`.
+#[derive(Clone, Debug)]
+pub enum SharedDiskDigestState {
+    Ready([u8; 32]),
+    Pending(PendingDiskDigest),
+}
+
 impl PackageSource {
     pub(crate) fn new(
         path: PathBuf,
@@ -6197,18 +6228,112 @@ impl Workbook {
         }
     }
 
+    /// Authoritative on-disk digest bound to `self.path` across OOXML, plain `.xls`,
+    /// BIFF8, XLSB, Office-backed (`.xls`/`.et`/`.ett`), and signed workbooks.
+    pub fn shared_disk_digest_for_current_path(&self) -> Option<[u8; 32]> {
+        self.path.as_ref()?;
+        self.package_digest_for_current_path()
+            .or(self.document_signature_source)
+            .or(self.biff8_source)
+            .or(self.xlsb_source)
+            .or_else(|| self.office_source.as_ref().map(|s| s.original_digest))
+    }
+
+    /// Non-blocking version of [`Self::shared_disk_digest_for_current_path`] (safe on the UI thread).
+    pub fn try_shared_disk_digest_for_current_path(&self) -> Option<[u8; 32]> {
+        self.path.as_ref()?;
+        self.try_package_digest_for_current_path()
+            .or(self.document_signature_source)
+            .or(self.biff8_source)
+            .or(self.xlsb_source)
+            .or_else(|| self.office_source.as_ref().map(|s| s.original_digest))
+    }
+
+    /// Non-blocking state of the authoritative on-disk digest bound to `self.path`.
+    /// For async-retained OOXML opens whose SHA-256 is still computing off-thread,
+    /// returns `Pending(waiter)` so open workers can await the exact opened bytes
+    /// without re-opening `self.path`.
+    pub fn shared_disk_digest_state_for_current_path(&self) -> Option<SharedDiskDigestState> {
+        self.path.as_ref()?;
+        if let Some(d) = self.document_signature_source {
+            return Some(SharedDiskDigestState::Ready(d));
+        }
+        if let Some(source) = self.package_revision.snapshot(None)
+            && self.path.as_ref() == Some(&source.path)
+        {
+            return match source.try_expected_or_pending() {
+                NonblockingDigest::Ready(d) => Some(SharedDiskDigestState::Ready(d)),
+                NonblockingDigest::Pending(pkg) => pkg.pending_write.as_ref().map(|s| {
+                    SharedDiskDigestState::Pending(PendingDiskDigest {
+                        signal: std::sync::Arc::clone(s),
+                    })
+                }),
+            };
+        }
+        self.biff8_source
+            .or(self.xlsb_source)
+            .or_else(|| self.office_source.as_ref().map(|s| s.original_digest))
+            .map(SharedDiskDigestState::Ready)
+    }
+
     /// Called only for a fully acknowledged save of the same shared original.
     /// The writer will verify and retain the new bytes before using this base.
     pub fn accept_shared_ooxml_revision(&mut self, revision: crate::sync::OoxmlSaveRevision) -> bool {
+        if self.path.is_none()
+            || self.biff8_source.is_some()
+            || self.document_signature_source.is_some()
+            || self.decrypted.is_some()
+        {
+            return false;
+        }
+        if let Some(current) = self.xlsb_source {
+            if current != revision.previous {
+                return false;
+            }
+            self.xlsb_source = Some(revision.saved);
+            self.xlsb_baseline = None;
+            return true;
+        }
+        if self.load_incomplete {
+            return false;
+        }
+        if let Some(office) = self.office_source.as_mut() {
+            if office.original_digest != revision.previous {
+                return false;
+            }
+            let src = std::sync::Arc::make_mut(office);
+            src.original_digest = revision.saved;
+            if src.has_normalized {
+                if src.simple_biff_source && src.attachments.is_none() && !self.has_vba {
+                    src.has_normalized = false;
+                    src.delegated_full_rewrite = false;
+                    src._directory = None;
+                    if let Some(p) = self.path.as_ref() {
+                        src.normalized = p.clone();
+                    }
+                    self.package_revision.set(None);
+                } else {
+                    src.delegated_full_rewrite = true;
+                }
+            }
+            return true;
+        }
         let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
         let Some(source) = guard.as_mut() else { return false };
         if self.path.as_ref() != Some(&source.path)
-            || !source.ooxml_template
-            || self.document_signature_source.is_some()
-            || self.decrypted.is_some() || self.office_source.is_some()
-            || self.load_incomplete || source.expected_digest() != Some(revision.previous)
+            || source.expected_digest() != Some(revision.previous)
         {
             return false;
+        }
+        if !source.ooxml_template {
+            // Plain `.xls` without Office/BIFF8 container source: full native rewrite on next save.
+            source.delegated = Some(std::sync::Arc::new(DelegatedPackage {
+                digest: revision.saved,
+                sheets: std::collections::HashMap::new(),
+                pivot_shifts: Vec::new(),
+                full_rewrite: true,
+            }));
+            return true;
         }
         // Names and cell versions belong to the acknowledged snapshot. They
         // may change again (including a rename or undo) before the next save.
@@ -6223,32 +6348,79 @@ impl Workbook {
         true
     }
 
-    /// Rebase a shared-file OOXML workbook's expected disk digest when the room's
+    /// Rebase a shared-file workbook's expected disk digest when the room's
     /// authoritative on-disk version advanced beyond the bytes originally loaded
     /// (for example, a late-joining guest receiving `CellShiftOverlay::ooxml_source`,
     /// or a guest promoting to host while holding a contiguous `pending_ooxml`).
     ///
+    /// Covers OOXML (`.xlsx`/`.xlsm`), plain `.xls` (`!ooxml_template`),
+    /// Office-backed (`.xls`/`.et`/`.ett`), and `.xlsb` workbooks.
+    ///
     /// - When `expected_previous` is `Some(prev)`, requires the current expected
     ///   digest to match `prev` (rejecting non-contiguous/stale chains).
     /// - Returns `false` if `digest` already equals the current expected digest or
-    ///   if the workbook is not a complete, unsigned OOXML package on `self.path`.
-    /// - Sets `full_rewrite = true` so the next in-place save verifies `digest`
-    ///   against disk, preserves unmodeled OOXML parts from `digest`, and rewrites
-    ///   every live sheet/metadata without dropping concurrent edits.
+    ///   if the workbook is not an eligible unsigned shared-file source on `self.path`.
+    /// - Sets `full_rewrite = true` (or invalidates stale normalized/XLSB baselines) so
+    ///   the next in-place save verifies `digest` against disk and writes every live
+    ///   sheet/metadata without dropping concurrent edits.
     pub fn rebase_shared_ooxml_disk_base(
         &mut self,
         digest: [u8; 32],
         expected_previous: Option<[u8; 32]>,
     ) -> bool {
-        let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(source) = guard.as_mut() else { return false };
-        if self.path.as_ref() != Some(&source.path)
-            || !source.ooxml_template
+        if self.path.is_none()
+            || self.biff8_source.is_some()
             || self.document_signature_source.is_some()
             || self.decrypted.is_some()
-            || self.office_source.is_some()
-            || self.load_incomplete
         {
+            return false;
+        }
+        if let Some(current) = self.xlsb_source {
+            if current == digest {
+                return false;
+            }
+            if let Some(prev) = expected_previous
+                && current != prev
+            {
+                return false;
+            }
+            self.xlsb_source = Some(digest);
+            self.xlsb_baseline = None;
+            return true;
+        }
+        if self.load_incomplete {
+            return false;
+        }
+        if let Some(office) = self.office_source.as_mut() {
+            let current = office.original_digest;
+            if current == digest {
+                return false;
+            }
+            if let Some(prev) = expected_previous
+                && current != prev
+            {
+                return false;
+            }
+            let src = std::sync::Arc::make_mut(office);
+            src.original_digest = digest;
+            if src.has_normalized {
+                if src.simple_biff_source && src.attachments.is_none() && !self.has_vba {
+                    src.has_normalized = false;
+                    src.delegated_full_rewrite = false;
+                    src._directory = None;
+                    if let Some(p) = self.path.as_ref() {
+                        src.normalized = p.clone();
+                    }
+                    self.package_revision.set(None);
+                } else {
+                    src.delegated_full_rewrite = true;
+                }
+            }
+            return true;
+        }
+        let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = guard.as_mut() else { return false };
+        if self.path.as_ref() != Some(&source.path) {
             return false;
         }
         let current = source.expected_digest();

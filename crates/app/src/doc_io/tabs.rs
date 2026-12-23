@@ -1175,6 +1175,13 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
         }
         None
     };
+    c.doc
+        .load
+        .notice_queue
+        .retain(|n| n.target_doc_uid.is_none() || n.target_doc_uid == Some(*c.doc_uid));
+    if c.doc.load.notice.is_none() && !c.doc.load.notice_queue.is_empty() {
+        c.doc.load.dismiss_notice();
+    }
     let mut parked = DocSession::new_blank_boxed(title);
     let DocSession { core, state, .. } = parked.as_mut();
     let DocCore {
@@ -1244,8 +1251,11 @@ pub(crate) fn activate_parked_inner(
             state.calc.open_edited_keys_overflow = false;
             state.view.zoom = state.view.zoom.clamp(0.1, 4.0);
             state.collab.clear_transient_on_park();
-            if state.load.notice.is_none() {
-                state.load.notice = carry_global_notice;
+            if state.load.notice.is_none() && !state.load.notice_queue.is_empty() {
+                state.load.dismiss_notice();
+            }
+            if let Some(g) = carry_global_notice {
+                state.load.push_notice(g);
             }
             std::mem::swap(c.wb, wb);
             std::mem::swap(c.undo, undo);
@@ -1709,15 +1719,33 @@ pub(crate) fn can_rename_tab(host: &impl DocIoHost, uid: u64) -> Result<(), Stri
             doc.state.calc.parked_pivot.is_some(),
         ),
     };
+    let shared_requires_host = crate::collab_session::doc_shared_source_requires_host(
+        uid,
+        wb.path.as_ref(),
+        net,
+        tasks,
+        collab,
+    );
     if net.is_some()
         || collab.room_lost
         || collab.joined_doc
+        || collab.awaiting_initial_discovery
         || collab.pending_host_start.is_some()
         || collab.ready_host_start.is_some()
         || collab.delegated_save_pending.is_some()
         || !collab.outbox.is_empty()
+        || shared_requires_host
     {
-        if wb.path.is_none() && (net.is_some_and(|n| !n.hosting) || collab.joined_doc) {
+        if collab.awaiting_initial_discovery && net.is_none() && !shared_requires_host {
+            return Err(crate::i18n::pick(
+                "正在检测共享协作状态，请稍候再重命名",
+                "Checking shared collaboration status; try renaming shortly",
+            )
+            .into());
+        }
+        if shared_requires_host
+            || (wb.path.is_none() && (net.is_some_and(|n| !n.hosting) || collab.joined_doc))
+        {
             return Err(crate::i18n::pick(
                 "协作访客暂不支持重命名共享工作簿",
                 "Guests cannot rename a shared workbook",
@@ -1875,14 +1903,23 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
     let conflict = {
         let (c, _) = host.io_ref();
         c.workspace.tabs.iter().any(|tab| {
-            let (other_uid, wb, tasks) = match tab {
-                TabSlot::Active => (c.doc_uid, c.wb, c.tasks),
-                TabSlot::Parked(doc) => (doc.core.doc_uid, &doc.core.wb, doc.core.tasks.as_ref()),
+            let (other_uid, wb, tasks, collab) = match tab {
+                TabSlot::Active => (c.doc_uid, c.wb, c.tasks, &c.doc.collab),
+                TabSlot::Parked(doc) => (
+                    doc.core.doc_uid,
+                    &doc.core.wb,
+                    doc.core.tasks.as_ref(),
+                    &doc.state.collab,
+                ),
             };
             if other_uid == uid {
                 return false;
             }
             wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                || collab
+                    .shared_client_source
+                    .as_ref()
+                    .is_some_and(|(_, p)| probe.matches(p))
                 || tasks.open_path.as_deref().is_some_and(|p| probe.matches(p))
                 || tasks.saving.as_ref().is_some_and(|s| probe.matches(&s.target))
                 || tasks.csv_export.as_ref().is_some_and(|j| probe.matches(&j.target))
@@ -1898,6 +1935,28 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
 
     let same_file_case_only = sheetcore::path_norm::eq_nfc_case_insensitive(&old_name, &final_name)
         && sheetcore::xlsx::same_file(&old_path, &new_path);
+    if let Some(msg) = super::save::check_save_host(&old_path, None) {
+        return Err(msg);
+    }
+    if crate::session_lock::has_fresh_election(&old_path) {
+        return Err(crate::i18n::pick(
+            "检测到其他同事正在启动此文件的实时协作，暂不支持重命名原文件",
+            "Another collaborator is starting a shared session for this file; cannot rename now",
+        )
+        .into());
+    }
+    if !same_file_case_only {
+        if let Some(msg) = super::save::check_save_host(&new_path, None) {
+            return Err(msg);
+        }
+        if crate::session_lock::has_fresh_election(&new_path) {
+            return Err(crate::i18n::pick(
+                "目标文件名正处于实时协作选主状态，请换一个名称",
+                "Target file name has an active collaboration election; choose another name",
+            )
+            .into());
+        }
+    }
     rename_file_no_overwrite(&old_path, &new_path, same_file_case_only)?;
 
     {

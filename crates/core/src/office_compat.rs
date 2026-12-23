@@ -44,6 +44,7 @@ pub struct Source {
     pub(crate) simple_biff_source: bool,
     pub(crate) wps_origin: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
+    pub(crate) delegated_full_rewrite: bool,
     pub(crate) _directory: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -141,6 +142,7 @@ impl Source {
             simple_biff_source: true,
             wps_origin: false,
             password_mode: None,
+            delegated_full_rewrite: false,
             _directory: None,
         }
     }

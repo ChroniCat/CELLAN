@@ -8023,3 +8023,753 @@ fn close_save_non_convergence_circuit_breaker_halts_active_and_parked_loops() {
         app_c.workspace.close_save_error
     );
 }
+
+#[test]
+fn ocr_c1_open_base_hash_matches_bound_digest_plain_encrypted_and_xls() {
+    let env = crate::test_env::TestEnv::new("ocr-c1-open-base-hash");
+
+    // 1. Plain OOXML open derives `wb_base_hash` from the workbook's bound digest.
+    let plain_path = env.path("plain.xlsx");
+    sheetcore::xlsx::save_atomic(&plain_path, &book(11.0)).unwrap();
+    let expected_plain = session_lock::file_base_hash(&plain_path);
+    let mut app_plain = app();
+    app_plain.open_path(plain_path.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app_plain.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app_plain.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app_plain.wb.load_incomplete);
+    assert_eq!(app_plain.doc.collab.wb_base_hash, expected_plain);
+    assert_eq!(
+        app_plain
+            .wb
+            .shared_disk_digest_for_current_path()
+            .map(hex::encode)
+            .as_deref(),
+        Some(expected_plain.as_str())
+    );
+    assert!(app_plain.tasks.base_hash_rx.is_none());
+
+    // 2. Password-encrypted open derives `wb_base_hash` from `wb`'s bound encrypted digest
+    //    without issuing a second independent disk read.
+    let enc_path = env.path("encrypted.xlsx");
+    let mut enc_wb = book(22.0);
+    enc_wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("secret123"));
+    sheetcore::xlsx::save_atomic(&enc_path, &enc_wb).unwrap();
+    let expected_enc = session_lock::file_base_hash(&enc_path);
+    let mut app_enc = app();
+    doc_io::open::open_path_with_password_inner(
+        &mut *app_enc,
+        enc_path.clone(),
+        "secret123".into(),
+        false,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app_enc.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app_enc.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app_enc.wb.load_incomplete);
+    assert_eq!(app_enc.wb.sheet(0).value(0, 0), Value::Number(22.0));
+    assert_eq!(app_enc.doc.collab.wb_base_hash, expected_enc);
+    assert_eq!(
+        app_enc
+            .wb
+            .shared_disk_digest_for_current_path()
+            .map(hex::encode)
+            .as_deref(),
+        Some(expected_enc.as_str())
+    );
+    assert!(app_enc.tasks.base_hash_rx.is_none());
+
+    // 3. Plain `.xls` open binds `wb_base_hash` to `shared_disk_digest_for_current_path()`.
+    let xls_path = env.path("plain.xls");
+    sheetcore::xlsx::save_atomic(&xls_path, &book(33.0)).unwrap();
+    let expected_xls = session_lock::file_base_hash(&xls_path);
+    let mut app_xls = app();
+    app_xls.open_path(xls_path.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app_xls.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app_xls.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app_xls.wb.load_incomplete);
+    assert_eq!(app_xls.doc.collab.wb_base_hash, expected_xls);
+    assert_eq!(
+        app_xls
+            .wb
+            .shared_disk_digest_for_current_path()
+            .map(hex::encode)
+            .as_deref(),
+        Some(expected_xls.as_str())
+    );
+
+    // 4. An async-retained package exposes `Pending(waiter)` without re-reading disk, and
+    //    fails closed (`None`) if retain aborts even when the disk file was replaced.
+    let mut pending_wb = book(44.0);
+    pending_wb.path = Some(plain_path.clone());
+    let gate = pending_wb.attach_blocked_package_retain_for_test(
+        plain_path.clone(),
+        env.path("retained-base.xlsx"),
+    );
+    let state = pending_wb
+        .shared_disk_digest_state_for_current_path()
+        .expect("blocked retain must expose Pending digest state");
+    let sheetcore::model::SharedDiskDigestState::Pending(waiter) = state else {
+        panic!("expected Pending state for blocked open retain");
+    };
+    sheetcore::xlsx::save_atomic(&plain_path, &book(999.0)).unwrap();
+    gate.finish(false);
+    assert!(
+        waiter.wait().is_none(),
+        "failed open retain waiter must return None instead of re-reading modified disk file"
+    );
+}
+
+#[test]
+fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_external_edit() {
+    let env = crate::test_env::TestEnv::new("ocr-c2-backup-restore");
+    let ctx = egui::Context::default();
+    let prefs = ui_prefs::UiPrefs::default();
+    let shared = env.path("shared_backup.xlsx");
+    sheetcore::xlsx::save_atomic(&shared, &book(10.0)).unwrap();
+    let wb_v1 = sheetcore::xlsx::load(&shared).unwrap();
+
+    let mut state = crate::backup_center::BackupCenterState::default();
+    let poll_idle = |st: &mut crate::backup_center::BackupCenterState,
+                     doc_id: Option<String>|
+     -> Vec<crate::backup_center::BackupHostEffect> {
+        let mut all = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            all.extend(st.poll_worker(Some(&ctx), doc_id.clone(), Some(shared.clone()), &prefs));
+            if !st.is_busy() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "backup worker did not finish in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        all
+    };
+
+    assert!(state.trigger_manual_backup(
+        Some(&ctx),
+        501,
+        "shared_backup.xlsx".into(),
+        &wb_v1,
+        "v1".into(),
+        &prefs,
+    ));
+    let _ = poll_idle(&mut state, None);
+    let doc_id = sheetcore::backup::vault::doc_id_for_path(&shared);
+    let vault =
+        sheetcore::backup::vault::Vault::open(crate::backup_center::storage_root().unwrap())
+            .unwrap();
+    let snaps = vault.list_snapshots(&doc_id).unwrap();
+    assert_eq!(snaps.len(), 1);
+    let v1_snap_id = snaps[0].snap_id.clone();
+
+    sheetcore::xlsx::save_atomic(&shared, &book(20.0)).unwrap();
+    let wb_v2 = sheetcore::xlsx::load(&shared).unwrap();
+
+    // Case A: Live foreign host `.lock` blocks RestoreToCurrentDoc while keeping PreRestore snapshot.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    session_lock::write_session(&shared, &addr, "host-a", "sess-foreign-c2", 100).unwrap();
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        501,
+        "shared_backup.xlsx".into(),
+        &wb_v2,
+        doc_id.clone(),
+        v1_snap_id.clone(),
+        None,
+    ));
+    let effects_a = poll_idle(&mut state, Some(doc_id.clone()));
+    let msgs_a: Vec<&str> = effects_a
+        .iter()
+        .filter_map(|e| match e {
+            crate::backup_center::BackupHostEffect::StatusMessage(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !effects_a
+            .iter()
+            .any(|e| matches!(e, crate::backup_center::BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "foreign host must block Backup Center RestoreToCurrentDoc: {msgs_a:?}"
+    );
+    assert!(
+        msgs_a
+            .iter()
+            .any(|m| m.contains("已阻止") && m.contains("已保留恢复前保护快照")),
+        "expected clear blocked error with pre-restore notice, got {msgs_a:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(20.0)
+    );
+    drop(listener);
+    session_lock::remove(&shared);
+
+    // Case B: Fresh `.elect` (without `.lock`) blocks RestoreToCurrentDoc.
+    assert!(session_lock::claim_election_for(&shared, "sess-elect-c2"));
+    assert!(session_lock::has_fresh_election(&shared));
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        501,
+        "shared_backup.xlsx".into(),
+        &wb_v2,
+        doc_id.clone(),
+        v1_snap_id.clone(),
+        None,
+    ));
+    let effects_b = poll_idle(&mut state, Some(doc_id.clone()));
+    let msgs_b: Vec<&str> = effects_b
+        .iter()
+        .filter_map(|e| match e {
+            crate::backup_center::BackupHostEffect::StatusMessage(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !effects_b
+            .iter()
+            .any(|e| matches!(e, crate::backup_center::BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "fresh .elect must block Backup Center RestoreToCurrentDoc: {msgs_b:?}"
+    );
+    assert!(
+        msgs_b
+            .iter()
+            .any(|m| m.contains("已阻止") && m.contains("已保留恢复前保护快照")),
+        "expected fresh election blocked error, got {msgs_b:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(20.0)
+    );
+    session_lock::release_election_for(&shared, "sess-elect-c2");
+
+    // Case C: Concurrent external modification to `shared` (without any lock) is never
+    //         silently clobbered because RestoreToCurrentDoc verifies `SaveTarget::for_workbook`.
+    sheetcore::xlsx::save_atomic(&shared, &book(777.0)).unwrap();
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        501,
+        "shared_backup.xlsx".into(),
+        &wb_v2,
+        doc_id.clone(),
+        v1_snap_id.clone(),
+        None,
+    ));
+    let effects_c = poll_idle(&mut state, Some(doc_id.clone()));
+    let msgs_c: Vec<&str> = effects_c
+        .iter()
+        .filter_map(|e| match e {
+            crate::backup_center::BackupHostEffect::StatusMessage(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !effects_c
+            .iter()
+            .any(|e| matches!(e, crate::backup_center::BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "external modification must prevent RestoreToCurrentDoc overwrite: {msgs_c:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(777.0)
+    );
+}
+
+#[test]
+fn ocr_h2_host_save_as_same_path_binds_host_and_emits_saved_receipt() {
+    let env = crate::test_env::TestEnv::new("ocr-h2-host-save-as");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared = env.path("SharedCase.xlsx");
+    sheetcore::xlsx::save_atomic(&shared, &book(10.0)).unwrap();
+
+    let mut host = app();
+    host.wb = sheetcore::xlsx::load(&shared).unwrap();
+    host.doc.collab.wb_base_hash = host
+        .wb
+        .shared_disk_digest_for_current_path()
+        .map(hex::encode)
+        .unwrap();
+    host.start_host();
+    let lock = session_lock::read(&shared).expect("host lock card");
+
+    let mut guest = app();
+    guest.wb = sheetcore::xlsx::load(&shared).unwrap();
+    guest.doc.collab.wb_base_hash = guest
+        .wb
+        .shared_disk_digest_for_current_path()
+        .map(hex::encode)
+        .unwrap();
+    guest.join_lock(&lock);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !guest.doc.collab.joined_doc && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.doc.collab.joined_doc && guest.is_shared_client_source());
+
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("55".into()));
+    assert!(host.commit_edit(None));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while guest.wb.sheet(0).value(0, 0) != Value::Number(55.0) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(55.0));
+    assert!(guest.wb.dirty);
+    host.poll_net();
+
+    let before_digest = host.wb.shared_disk_digest_for_current_path().unwrap();
+    // Save As selecting the exact same shared file with different Windows casing.
+    let same_diff_case = env.path("sharedcase.xlsx");
+    env.sc("SC_SAVE_AS", same_diff_case.to_str().unwrap());
+    host.save(true);
+    assert!(
+        host.tasks
+            .saving
+            .as_ref()
+            .is_some_and(|s| s.host.is_some()),
+        "Host Save As targeting same shared path must bind pending.host, status={}",
+        host.status
+    );
+    wait_for_background_saves(&mut host);
+    assert!(
+        host.net.as_ref().is_some_and(|n| n.hosting),
+        "Host Save As to same path (case difference) must keep hosting without leaving room"
+    );
+    let after_digest = host.wb.shared_disk_digest_for_current_path().unwrap();
+    assert_ne!(after_digest, before_digest);
+    assert_eq!(host.doc.collab.wb_base_hash, hex::encode(after_digest));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while guest.wb.dirty && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!guest.wb.dirty, "guest must receive Msg::Saved after host Save As same path");
+    assert_eq!(
+        guest.wb.shared_disk_digest_for_current_path(),
+        Some(after_digest)
+    );
+    assert_eq!(guest.doc.collab.wb_base_hash, hex::encode(after_digest));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn ocr_h5_inplace_save_blocked_during_initial_discovery_allows_save_as_other_path() {
+    let env = crate::test_env::TestEnv::new("ocr-h5-discovery-save");
+    let orig = env.path("discovering.xlsx");
+    let copy = env.path("discovering_copy.xlsx");
+    sheetcore::xlsx::save_atomic(&orig, &book(1.0)).unwrap();
+
+    let mut a = app();
+    a.app.autosave = true;
+    a.workspace.has_open_workbook = true;
+    a.wb = sheetcore::xlsx::load(&orig).unwrap();
+    put(&mut a.wb, 99.0);
+    a.doc.collab.awaiting_initial_discovery = true;
+    a.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+
+    // 1. Direct Ctrl+S blocked.
+    a.save(false);
+    assert!(a.tasks.saving.is_none());
+    assert!(a.status.contains("正在检测共享协作状态"), "status={}", a.status);
+
+    // 2. Autosave blocked.
+    a.tick_autosave(None);
+    assert!(a.tasks.saving.is_none());
+
+    // 3. Save All blocked from in-place overwrite.
+    doc_io::save::save_all_open_tabs(&mut *a);
+    assert!(a.tasks.saving.is_none());
+    assert!(a.status.contains("正在检测共享协作状态"), "status={}", a.status);
+
+    // 4. Close-save pauses instead of overwriting.
+    doc_io::save::save_closing_document(&mut *a, 0, false);
+    assert!(a.tasks.saving.is_none());
+    assert_eq!(a.workspace.tab_close_confirm, Some(a.doc_uid));
+    assert!(
+        a.workspace
+            .close_save_error
+            .as_deref()
+            .is_some_and(|m| m.contains("正在检测共享协作状态")),
+        "close_save_error={:?}",
+        a.workspace.close_save_error
+    );
+    a.workspace.tab_close_confirm = None;
+    a.workspace.close_save_error = None;
+
+    // 5. Explicit Save As targeting the SAME path is blocked.
+    env.sc("SC_SAVE_AS", orig.to_str().unwrap());
+    a.save(true);
+    assert!(a.tasks.saving.is_none());
+    assert_eq!(
+        sheetcore::xlsx::load(&orig).unwrap().sheet(0).value(0, 0),
+        Value::Number(1.0)
+    );
+
+    // 6. Explicit Save As targeting a DIFFERENT path succeeds without touching original.
+    env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+    a.save(true);
+    wait_for_background_saves(&mut a);
+    assert_eq!(a.wb.path.as_ref(), Some(&copy));
+    assert_eq!(
+        sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(0, 0),
+        Value::Number(99.0)
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&orig).unwrap().sheet(0).value(0, 0),
+        Value::Number(1.0)
+    );
+
+    // 7. Once discovery completes (`awaiting_initial_discovery == false`), in-place save works.
+    let mut b = app();
+    b.wb = sheetcore::xlsx::load(&orig).unwrap();
+    put(&mut b.wb, 123.0);
+    assert!(!b.doc.collab.awaiting_initial_discovery);
+    b.save(false);
+    wait_for_background_saves(&mut b);
+    assert_eq!(
+        sheetcore::xlsx::load(&orig).unwrap().sheet(0).value(0, 0),
+        Value::Number(123.0)
+    );
+}
+
+#[test]
+fn ocr_h6_save_committed_and_save_after_media_reject_overwriting_shared_original() {
+    let env = crate::test_env::TestEnv::new("ocr-h6-save-after-media");
+    let shared = env.path("shared_media.xlsx");
+    let copy = env.path("shared_media_copy.xlsx");
+    sheetcore::xlsx::save_atomic(&shared, &book(10.0)).unwrap();
+
+    let mut a = app();
+    a.wb = sheetcore::xlsx::load(&shared).unwrap();
+    a.doc.collab.shared_client_source = Some((a.doc_uid, shared.clone()));
+    put(&mut a.wb, 88.0);
+    assert!(a.shared_source_requires_host());
+
+    // 1. `save_committed` rejects choosing the shared original BEFORE queueing deferred save.
+    env.sc("SC_SAVE_AS", shared.to_str().unwrap());
+    a.save(true);
+    assert!(a.tasks.saving.is_none());
+    assert!(!a.doc.collab.media.has_deferred_save());
+    assert!(a.status.contains("协作主持人"), "status={}", a.status);
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(10.0)
+    );
+
+    // 2. `save_after_media` rejects overwriting shared original with `force_dialog = true`.
+    let target_shared = sheetcore::xlsx::SaveTarget::capture(&shared).unwrap();
+    doc_io::save::resume_deferred_media_save(&mut *a, true, Some(target_shared));
+    assert!(a.tasks.saving.is_none());
+    assert!(a.status.contains("协作主持人"), "status={}", a.status);
+
+    // 3. `save_after_media` rejects in-place save (`force_dialog = false`).
+    doc_io::save::resume_deferred_media_save(&mut *a, false, None);
+    assert!(a.tasks.saving.is_none());
+    assert!(a.status.contains("协作主持人"), "status={}", a.status);
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(10.0)
+    );
+
+    // 4. `save_after_media` allows saving to a different copy path.
+    let target_copy = sheetcore::xlsx::SaveTarget::capture(&copy).unwrap();
+    doc_io::save::resume_deferred_media_save(&mut *a, true, Some(target_copy));
+    wait_for_background_saves(&mut a);
+    assert_eq!(
+        sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(0, 0),
+        Value::Number(88.0)
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared).unwrap().sheet(0).value(0, 0),
+        Value::Number(10.0)
+    );
+}
+
+#[test]
+fn ocr_h7_export_clean_copy_blocks_open_tab_shared_source_foreign_host_and_election() {
+    let env = crate::test_env::TestEnv::new("ocr-h7-clean-copy");
+    let shared_tab = env.path("tab_shared.xlsx");
+    let foreign_file = env.path("foreign_hosted.xlsx");
+    let elect_file = env.path("electing.xlsx");
+    let safe_dest = env.path("clean_out.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_tab, &book(10.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&foreign_file, &book(20.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&elect_file, &book(30.0)).unwrap();
+
+    // Active tab is blank (like an invited guest), while tab 0 holds `shared_tab`.
+    let mut a = app();
+    a.workspace.has_open_workbook = true;
+    a.wb = sheetcore::xlsx::load(&shared_tab).unwrap();
+    a.open_in_new_tab(PathBuf::new());
+    put(&mut a.wb, 999.0);
+    assert!(a.wb.path.is_none());
+
+    // 1. Blocked when destination matches parked tab's `wb.path`.
+    a.export_clean_copy_to_path(shared_tab.clone(), true);
+    assert!(
+        matches!(a.dialogs.review.audit_archive_msg, Some((false, _))),
+        "expected rejection for parked open tab path, got {:?}",
+        a.dialogs.review.audit_archive_msg
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared_tab).unwrap().sheet(0).value(0, 0),
+        Value::Number(10.0)
+    );
+
+    // 2. Blocked when destination matches active tab's `shared_client_source` (even with `wb.path == None`).
+    a.force_close_tab(0);
+    a.doc.collab.shared_client_source = Some((a.doc_uid, shared_tab.clone()));
+    a.export_clean_copy_to_path(shared_tab.clone(), true);
+    assert!(
+        matches!(a.dialogs.review.audit_archive_msg, Some((false, _))),
+        "expected rejection for shared_client_source, got {:?}",
+        a.dialogs.review.audit_archive_msg
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&shared_tab).unwrap().sheet(0).value(0, 0),
+        Value::Number(10.0)
+    );
+    a.doc.collab.shared_client_source = None;
+
+    // 3. Blocked when destination has a live foreign host `.lock`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    session_lock::write_session(&foreign_file, &addr, "host-b", "sess-h7", 100).unwrap();
+    a.export_clean_copy_to_path(foreign_file.clone(), true);
+    assert!(
+        matches!(&a.dialogs.review.audit_archive_msg, Some((false, m)) if m.contains("已阻止")),
+        "expected foreign host rejection, got {:?}",
+        a.dialogs.review.audit_archive_msg
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&foreign_file).unwrap().sheet(0).value(0, 0),
+        Value::Number(20.0)
+    );
+    drop(listener);
+    session_lock::remove(&foreign_file);
+
+    // 4. Blocked when destination has a fresh `.elect` (without `.lock`).
+    assert!(session_lock::claim_election_for(&elect_file, "sess-h7-elect"));
+    a.export_clean_copy_to_path(elect_file.clone(), true);
+    assert!(
+        matches!(&a.dialogs.review.audit_archive_msg, Some((false, m)) if m.contains("已阻止")),
+        "expected fresh election rejection, got {:?}",
+        a.dialogs.review.audit_archive_msg
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&elect_file).unwrap().sheet(0).value(0, 0),
+        Value::Number(30.0)
+    );
+    session_lock::release_election_for(&elect_file, "sess-h7-elect");
+
+    // 5. Unshared clean destination succeeds.
+    a.export_clean_copy_to_path(safe_dest.clone(), true);
+    assert!(
+        matches!(a.dialogs.review.audit_archive_msg, Some((true, _))),
+        "expected clean copy export success, got {:?}",
+        a.dialogs.review.audit_archive_msg
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&safe_dest).unwrap().sheet(0).value(0, 0),
+        Value::Number(999.0)
+    );
+}
+
+#[test]
+fn ocr_m2_tab_rename_blocks_shared_guest_discovery_foreign_host_and_election() {
+    let env = crate::test_env::TestEnv::new("ocr-m2-tab-rename");
+    let shared = env.path("m2_shared.xlsx");
+    let elect_target = env.path("target_elect.xlsx");
+    sheetcore::xlsx::save_atomic(&shared, &book(1.0)).unwrap();
+
+    let mut a = app();
+    a.workspace.has_open_workbook = true;
+    a.wb = sheetcore::xlsx::load(&shared).unwrap();
+    let uid = a.doc_uid;
+
+    // 1. Offline shared guest (`shared_client_source` set, `net = None, room_lost = false`) is blocked.
+    a.doc.collab.shared_client_source = Some((uid, shared.clone()));
+    assert!(doc_io::tabs::can_rename_tab(&*a, uid).is_err());
+    assert!(doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "guest_renamed").is_err());
+    assert!(shared.exists());
+    a.doc.collab.shared_client_source = None;
+
+    // 2. `awaiting_initial_discovery` is blocked.
+    a.doc.collab.awaiting_initial_discovery = true;
+    let err = doc_io::tabs::can_rename_tab(&*a, uid).unwrap_err();
+    assert!(err.contains("正在检测共享协作状态"), "err={err}");
+    assert!(doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "disc_renamed").is_err());
+    a.doc.collab.awaiting_initial_discovery = false;
+
+    // 3. Fresh `.elect` on source file blocks rename.
+    assert!(session_lock::claim_election_for(&shared, "sess-m2-src"));
+    assert!(doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "src_elect_renamed").is_err());
+    assert!(shared.exists());
+    session_lock::release_election_for(&shared, "sess-m2-src");
+
+    // 4. Fresh `.elect` on destination path blocks rename.
+    assert!(session_lock::claim_election_for(&elect_target, "sess-m2-dst"));
+    assert!(doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "target_elect").is_err());
+    assert!(shared.exists());
+    session_lock::release_election_for(&elect_target, "sess-m2-dst");
+
+    // 5. Foreign active host `.lock` on source file blocks rename.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    session_lock::write_session(&shared, &addr, "host-c", "sess-m2-lock", 100).unwrap();
+    assert!(doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "lock_renamed").is_err());
+    assert!(shared.exists());
+    drop(listener);
+    session_lock::remove(&shared);
+
+    // 6. Clean unshared file renames normally.
+    let res = doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "clean_renamed");
+    assert!(res.is_ok(), "clean rename failed: {res:?}");
+    assert!(env.path("clean_renamed.xlsx").exists());
+    assert!(!shared.exists());
+}
+
+#[test]
+fn ocr_m3_tab_switch_preserves_queued_collab_notice_and_parked_open_aux_preserves_fw_banner() {
+    let _env = crate::test_env::TestEnv::new("ocr-m3-notices");
+    let mut a = app();
+    a.workspace.has_open_workbook = true;
+    let uid0 = a.doc_uid;
+
+    // 1. Push doc-scoped `collab_fw_blocked` (Warn), then push a global Error banner so
+    //    `collab_fw_blocked` moves into `notice_queue`.
+    a.set_notice(NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: "无法连接协作主持人".into(),
+        detail: "请检查防火墙".into(),
+        actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+        tag: Some("collab_fw_blocked"),
+        target_doc_uid: Some(uid0),
+    });
+    a.set_notice(NoticeBanner {
+        level: NoticeLevel::Error,
+        title: "全局错误提示".into(),
+        detail: "跨标签显示".into(),
+        actions: Vec::new(),
+        tag: Some("global_err"),
+        target_doc_uid: None,
+    });
+    assert_eq!(a.doc.load.notice.as_ref().and_then(|n| n.tag), Some("global_err"));
+    assert_eq!(a.doc.load.notice_queue.len(), 1);
+
+    // 2. Switching to a new tab parks tab 0: `park_current_inner` must immediately promote
+    //    `collab_fw_blocked` into parked tab 0's `notice`, while carrying `global_err` to tab 1.
+    a.open_in_new_tab(PathBuf::new());
+    assert_eq!(a.doc.load.notice.as_ref().and_then(|n| n.tag), Some("global_err"));
+    assert_eq!(
+        parked(&a, 0).state.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_fw_blocked")
+    );
+
+    // Dismiss global notice on tab 1 and switch back to tab 0 -> `collab_fw_blocked` is visible!
+    a.doc.load.dismiss_notice();
+    assert!(a.doc.load.notice.is_none());
+    a.switch_tab(0);
+    assert_eq!(
+        a.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_fw_blocked")
+    );
+
+    // 3. Switching back while tab 1 holds a lower-priority global Info notice must merge it via
+    //    `push_notice` instead of dropping it or clobbering `collab_fw_blocked`.
+    a.switch_tab(1);
+    a.set_notice(NoticeBanner {
+        level: NoticeLevel::Info,
+        title: "全局提示".into(),
+        detail: "不丢失".into(),
+        actions: Vec::new(),
+        tag: Some("global_info"),
+        target_doc_uid: None,
+    });
+    a.switch_tab(0);
+    assert_eq!(
+        a.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_fw_blocked")
+    );
+    assert!(
+        a.doc
+            .load
+            .notice_queue
+            .iter()
+            .any(|n| n.tag == Some("global_info")),
+        "global notice must be merged into notice_queue rather than dropped"
+    );
+    a.doc.load.clear_notice_tag("global_info");
+
+    // 4. Parked tab receiving async `open_aux_rx` audit warning must NOT overwrite
+    //    `collab_fw_blocked` via `doc.state.load.notice = Some(b)`.
+    a.switch_tab(1);
+    let (aux_tx, aux_rx) = mpsc::channel();
+    if let TabSlot::Parked(doc) = &mut a.workspace.tabs[0] {
+        doc.core.tasks.open_label = None;
+        doc.core.tasks.open_aux_pending = true;
+        doc.core.tasks.open_aux_rx = Some(aux_rx);
+    }
+    aux_tx
+        .send(OpenAuxData {
+            audit_verification: Some(sheetcore::audit::AuditVerification {
+                severity: sheetcore::audit::AuditSeverity::Warning,
+                doc_id: Some("doc-m3".into()),
+                head_seq: 1,
+                head_hash: "abc".into(),
+                current_state_hash: "def".into(),
+                expected_state_hash: None,
+                embedded_bytes: 0,
+                detailed_commit_count: 0,
+                rolled_up_commit_count: 0,
+                blame_count: 0,
+                strict_tamper_alert: false,
+                issues: vec![sheetcore::audit::AuditIssue {
+                    severity: sheetcore::audit::AuditSeverity::Warning,
+                    kind: sheetcore::audit::AuditIssueKind::IdentityKeyChanged,
+                    seq: Some(1),
+                    message: "作者公钥变化".into(),
+                }],
+            }),
+            revisions: Vec::new(),
+            views: Vec::new(),
+            recent_paths: None,
+            device_pubkey: None,
+        })
+        .unwrap();
+    a.poll_open();
+    let p0 = parked(&a, 0);
+    let mut tags: Vec<Option<&str>> = Vec::new();
+    if let Some(n) = &p0.state.load.notice {
+        tags.push(n.tag);
+    }
+    for q in &p0.state.load.notice_queue {
+        tags.push(q.tag);
+    }
+    assert!(
+        tags.contains(&Some("collab_fw_blocked")),
+        "parked open_aux must preserve collab_fw_blocked in notice/queue, got {tags:?}"
+    );
+    assert!(
+        tags.contains(&Some("audit_warn")),
+        "parked open_aux must also record audit_warn, got {tags:?}"
+    );
+}
+

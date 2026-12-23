@@ -4120,9 +4120,15 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("当前没有已打开的工作簿可恢复", true);
                         continue;
                     }
-                    if self.net.is_some() {
+                    if self.net.is_some()
+                        || self.doc.collab.room_lost
+                        || self.shared_source_requires_host()
+                        || self.doc.collab.awaiting_initial_discovery
+                        || self.doc.collab.pending_host_start.is_some()
+                        || self.doc.collab.ready_host_start.is_some()
+                    {
                         self.app.backup_center.set_feedback(
-                            "当前处于局域网协作会话，禁止直接覆盖恢复；请先退出协作或改用「在新标签打开」",
+                            "当前文档处于共享协作状态（或正在检测协作状态），禁止直接覆盖恢复；请改用「在新标签打开」",
                             true,
                         );
                         continue;
@@ -4598,7 +4604,9 @@ impl SheetApp {
                     }
                 }
                 NoticeAction::SaveAs => {
-                    self.doc.load.dismiss_notice();
+                    if !notice_tag_preserved_across_save_as(banner.tag) {
+                        self.doc.load.dismiss_notice();
+                    }
                     if switch_to_target(self) {
                         self.save(true);
                     }
@@ -15869,6 +15877,8 @@ pub(crate) struct HostHeartbeatStatus {
     pub(crate) office_editor_update: Option<Option<String>>,
     /// 共享盘 `.lock` 状态卡持续写入失败时为 `Some(Some(错误))`，恢复成功后为 `Some(None)`；无变化为 `None`。
     pub(crate) lock_publish_error_update: Option<Option<String>>,
+    /// 共享盘租约持续续期失败超过 `STALE_SECS` 或遭遇不可达但新鲜的外主接管时自我隔离降级的原因。
+    pub(crate) lease_lost: Option<String>,
 }
 
 struct HostHeartbeatShared {
@@ -15880,6 +15890,7 @@ struct HostHeartbeatShared {
     fw_blocked_update: Option<Option<String>>,
     office_editor_update: Option<Option<String>>,
     lock_publish_error_update: Option<Option<String>>,
+    lease_lost: Option<String>,
 }
 
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
@@ -15986,6 +15997,7 @@ impl HostHeartbeat {
                 fw_blocked_update: None,
                 office_editor_update: None,
                 lock_publish_error_update: None,
+                lease_lost: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -16008,14 +16020,61 @@ impl HostHeartbeat {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
+            let mut last_lease_ok = std::time::Instant::now();
             let mut first_publish_err: Option<std::time::Instant> = None;
             let mut reported_publish_err: Option<String> = None;
             let mut retry_soon = false;
+            let lease_timeout = (interval * 8)
+                .min(std::time::Duration::from_secs(session_lock::STALE_SECS));
             // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
             // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
             let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
             let mut last_office: Option<String> = None;
             report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
+            let self_fence_and_wait = |write_guard: sheetcore::write_guard::WriteGuard,
+                                       reason: String,
+                                       had_blocked: bool,
+                                       had_publish_err: bool| {
+                drop(write_guard);
+                if !is_stopped(&worker_shared, &net_alive) {
+                    session_lock::remove_for_session(&worker_path, &worker_session);
+                    session_lock::release_election_for(&worker_path, &worker_session);
+                }
+                let wake = {
+                    let (lock, _) = &*worker_shared;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.stopped
+                        || net_alive
+                            .as_ref()
+                            .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return;
+                    }
+                    g.lease_lost = Some(reason);
+                    if had_blocked {
+                        g.fw_blocked_update = Some(None);
+                    }
+                    if had_publish_err {
+                        g.lock_publish_error_update = Some(None);
+                    }
+                    g.wake_ctx.clone()
+                };
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+                let (lock, cvar) = &*worker_shared;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !g.stopped
+                    && !net_alive
+                        .as_ref()
+                        .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    let (g2, _) = cvar
+                        .wait_timeout(g, std::time::Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = g2;
+                }
+            };
             loop {
                 let user_name = {
                     let (lock, cvar) = &*worker_shared;
@@ -16049,55 +16108,91 @@ impl HostHeartbeat {
                 let peer_count = peer_counter.as_ref().map(|f| f().max(1)).unwrap_or(1);
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
-                //    也绝不向已离线/不可达的旧锁降级；按房间人数优先 + 确定性时间/会话号裁决。
+                //    也绝不覆写外部 `UnreachableButFresh` 占用卡；按房间人数优先 + 确定性时间/会话号裁决。
                 let mut probe_cache = session_lock::ProbeCache::new();
                 let observed = session_lock::read_for_coordination(&worker_path, &mut probe_cache);
-                let rival = observed.as_ref().filter(|existing| {
+                let mut won_tiebreak = false;
+                let mut skip_publish_reason: Option<String> = None;
+                if let Some(existing) = observed.as_ref().filter(|existing| {
                     !session_lock::is_owned_by_session(existing, Some(&worker_session))
-                        && probe_cache.probe_host_for_file(&worker_path, existing)
-                            == session_lock::HostLiveness::Reachable
-                });
-                if let Some(existing) = rival {
-                    if !session_lock::wins_tiebreak_with_peers(
-                        started_ms,
-                        &worker_session,
-                        Some(peer_count),
-                        existing,
-                    ) {
-                        let wake = {
-                            let (lock, _) = &*worker_shared;
-                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.stopped
-                                || net_alive
-                                    .as_ref()
-                                    .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
-                            {
+                }) {
+                    match probe_cache.probe_host_for_file(&worker_path, existing) {
+                        session_lock::HostLiveness::Reachable => {
+                            if !session_lock::wins_tiebreak_with_peers(
+                                started_ms,
+                                &worker_session,
+                                Some(peer_count),
+                                existing,
+                            ) {
+                                let wake = {
+                                    let (lock, _) = &*worker_shared;
+                                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.stopped
+                                        || net_alive.as_ref().is_some_and(|a| {
+                                            !a.load(std::sync::atomic::Ordering::Acquire)
+                                        })
+                                    {
+                                        return;
+                                    }
+                                    g.conflict_winner = Some(existing.clone());
+                                    if last_blocked.is_some() {
+                                        g.fw_blocked_update = Some(None);
+                                    }
+                                    g.wake_ctx.clone()
+                                };
+                                if let Some(ctx) = wake {
+                                    ctx.request_repaint();
+                                }
+                                // 裁决落败后立即停止覆写 `.lock`/`.elect` 并放开写入占用，等待 UI 完成降级并调用 `stop()`
+                                drop(write_guard);
+                                let (lock, cvar) = &*worker_shared;
+                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                while !g.stopped
+                                    && !net_alive.as_ref().is_some_and(|a| {
+                                        !a.load(std::sync::atomic::Ordering::Acquire)
+                                    })
+                                {
+                                    let (g2, _) = cvar
+                                        .wait_timeout(g, std::time::Duration::from_millis(250))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    g = g2;
+                                }
                                 return;
                             }
-                            g.conflict_winner = Some(existing.clone());
-                            if last_blocked.is_some() {
-                                g.fw_blocked_update = Some(None);
+                            won_tiebreak = true;
+                        }
+                        session_lock::HostLiveness::UnreachableButFresh => {
+                            let foreign_owns_elect =
+                                session_lock::election_owned_by_card(&worker_path, existing);
+                            let foreign_wins_tiebreak = !session_lock::wins_tiebreak_with_peers(
+                                started_ms,
+                                &worker_session,
+                                Some(peer_count),
+                                existing,
+                            );
+                            let who = if !existing.user.is_empty() {
+                                existing.user.as_str()
+                            } else if !existing.machine.is_empty() {
+                                existing.machine.as_str()
+                            } else {
+                                existing.host.as_str()
+                            };
+                            let detail = format!(
+                                "检测到另一位主持人「{who}」（{}）正在共享目录活跃主持但网络暂不可达，已自动退出主持以防止双主冲突",
+                                existing.host
+                            );
+                            if foreign_owns_elect || foreign_wins_tiebreak {
+                                self_fence_and_wait(
+                                    write_guard,
+                                    detail,
+                                    last_blocked.is_some(),
+                                    reported_publish_err.is_some(),
+                                );
+                                return;
                             }
-                            g.wake_ctx.clone()
-                        };
-                        if let Some(ctx) = wake {
-                            ctx.request_repaint();
+                            skip_publish_reason = Some(detail);
                         }
-                        // 裁决落败后立即停止覆写 `.lock`/`.elect` 并放开写入占用，等待 UI 完成降级并调用 `stop()`
-                        drop(write_guard);
-                        let (lock, cvar) = &*worker_shared;
-                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !g.stopped
-                            && !net_alive
-                                .as_ref()
-                                .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
-                        {
-                            let (g2, _) = cvar
-                                .wait_timeout(g, std::time::Duration::from_millis(250))
-                                .unwrap_or_else(|e| e.into_inner());
-                            g = g2;
-                        }
-                        return;
+                        session_lock::HostLiveness::Dead => {}
                     }
                 }
 
@@ -16105,58 +16200,86 @@ impl HostHeartbeat {
                     return;
                 }
 
-                // 2) 刷新 `.lock`（含实时人数）与 `.elect`
-                let ips = session_lock::local_lan_ips();
-                let addr = format!("{}:{port}", ips[0]);
-                let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                let publish_res = session_lock::publish_session_card(
-                    &worker_path,
-                    &addr,
-                    &hosts,
-                    &user_name,
-                    &worker_session,
-                    started_ms,
-                    &lock_secret,
-                    Some(peer_count),
-                    session_lock::DiscoveryWrite::Heartbeat {
-                        observed: observed.as_ref(),
-                        won_tiebreak: rival.is_some(),
-                    },
-                    &mut probe_cache,
-                );
-                let mut publish_err_update: Option<Option<String>> = None;
-                match publish_res {
-                    Ok(()) => {
-                        first_publish_err = None;
-                        retry_soon = false;
-                        if reported_publish_err.take().is_some() {
-                            publish_err_update = Some(None);
-                        }
+                // 2) 刷新 `.lock`（含实时人数）与 `.elect`，双向核验租约续期成功；
+                //    持续超过 `lease_timeout`（默认 20s == STALE_SECS）即自我隔离并释放 `WriteGuard`。
+                let skip_publish = skip_publish_reason.is_some();
+                let (publish_ok, publish_err_msg) = if let Some(reason) = skip_publish_reason {
+                    (false, Some(reason))
+                } else {
+                    let ips = session_lock::local_lan_ips();
+                    let addr = format!("{}:{port}", ips[0]);
+                    let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+                    match session_lock::publish_session_card(
+                        &worker_path,
+                        &addr,
+                        &hosts,
+                        &user_name,
+                        &worker_session,
+                        started_ms,
+                        &lock_secret,
+                        Some(peer_count),
+                        session_lock::DiscoveryWrite::Heartbeat {
+                            observed: observed.as_ref(),
+                            won_tiebreak,
+                        },
+                        &mut probe_cache,
+                    ) {
+                        Ok(()) => (true, None),
+                        Err(err) => (false, Some(err.to_string())),
                     }
-                    Err(err) => {
-                        retry_soon = true;
-                        let since = *first_publish_err.get_or_insert_with(std::time::Instant::now);
-                        let threshold = (interval * 3).min(std::time::Duration::from_secs(12));
-                        if since.elapsed() >= threshold {
-                            let msg = err.to_string();
-                            if reported_publish_err.as_deref() != Some(msg.as_str()) {
-                                reported_publish_err = Some(msg.clone());
-                                publish_err_update = Some(Some(msg));
-                            }
-                        }
-                    }
-                }
+                };
                 session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);
                     session_lock::release_election_for(&worker_path, &worker_session);
                     return;
                 }
-                session_lock::refresh_election(&worker_path, &worker_session);
+                let elect_ok = if skip_publish {
+                    false
+                } else {
+                    session_lock::refresh_election_checked(&worker_path, &worker_session)
+                };
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);
                     session_lock::release_election_for(&worker_path, &worker_session);
                     return;
+                }
+                let mut publish_err_update: Option<Option<String>> = None;
+                if publish_ok && elect_ok {
+                    last_lease_ok = std::time::Instant::now();
+                    first_publish_err = None;
+                    retry_soon = false;
+                    if reported_publish_err.take().is_some() {
+                        publish_err_update = Some(None);
+                    }
+                } else {
+                    let err_msg = publish_err_msg
+                        .unwrap_or_else(|| "无法续期共享目录选主租约（.elect）".to_string());
+                    if last_lease_ok.elapsed() >= lease_timeout {
+                        let reason = if skip_publish {
+                            err_msg
+                        } else {
+                            format!(
+                                "共享盘协作租约连续续期失败已超时（{err_msg}），已自动退出主持以防止双主冲突"
+                            )
+                        };
+                        self_fence_and_wait(
+                            write_guard,
+                            reason,
+                            last_blocked.is_some(),
+                            reported_publish_err.is_some(),
+                        );
+                        return;
+                    }
+                    retry_soon = true;
+                    let since = *first_publish_err.get_or_insert_with(std::time::Instant::now);
+                    let threshold = (interval * 3).min(std::time::Duration::from_secs(12));
+                    if since.elapsed() >= threshold {
+                        if reported_publish_err.as_deref() != Some(err_msg.as_str()) {
+                            reported_publish_err = Some(err_msg.clone());
+                            publish_err_update = Some(Some(err_msg));
+                        }
+                    }
                 }
                 report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
                 worker_beats.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -16241,6 +16364,7 @@ impl HostHeartbeat {
             fw_blocked_update: g.fw_blocked_update.take(),
             office_editor_update: g.office_editor_update.take(),
             lock_publish_error_update: g.lock_publish_error_update.take(),
+            lease_lost: g.lease_lost.take(),
         }
     }
 
@@ -16395,15 +16519,22 @@ impl SessionMonitor {
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
             let mut last_editor: Option<String> = None;
+            let mut active_discovery_settled: Option<(u64, PathBuf)> = None;
             // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
             let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
             let apply_update = |cfg: &mut SessionMonitorConfig,
                                 parked: &mut Vec<SessionMonitorConfig>,
                                 timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
+                                active_discovery_settled: &mut Option<(u64, PathBuf)>,
                                 next_active: SessionMonitorConfig,
                                 next_parked: Vec<SessionMonitorConfig>| {
-                if cfg.doc_uid != next_active.doc_uid || cfg.reset_needed(&next_active) {
+                if cfg.doc_uid != next_active.doc_uid
+                    || cfg.reset_needed(&next_active)
+                    || cfg.auto_share != next_active.auto_share
+                    || cfg.auto_share_forced != next_active.auto_share_forced
+                {
                     timing.remove(&next_active.doc_uid);
+                    *active_discovery_settled = None;
                 }
                 for np in &next_parked {
                     let prev = parked.iter().find(|p| p.doc_uid == np.doc_uid);
@@ -16472,6 +16603,7 @@ impl SessionMonitor {
                                     probed_liveness = Some(liveness);
                                     match liveness {
                                         session_lock::HostLiveness::Reachable => {
+                                            active_discovery_settled = None;
                                             let join_target = match session_lock::read_for_coordination(path, &mut probe_cache) {
                                                 Some(i2)
                                                     if !session_lock::is_owned_by_session(
@@ -16508,6 +16640,7 @@ impl SessionMonitor {
                                             }
                                         }
                                         session_lock::HostLiveness::UnreachableButFresh => {
+                                            active_discovery_settled = None;
                                             let spec = i.join_spec();
                                             let disp =
                                                 spec.split(',').next().unwrap_or(&spec).to_string();
@@ -16527,9 +16660,26 @@ impl SessionMonitor {
                                         }
                                         session_lock::HostLiveness::Dead => {
                                             if can_auto {
+                                                active_discovery_settled = None;
                                                 if send_event(SessionMonitorEvent::AutoHost {
                                                     prev_expired: None,
                                                 })
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                wake.request_repaint();
+                                            } else if active_discovery_settled
+                                                .as_ref()
+                                                .is_none_or(|(uid, p)| {
+                                                    *uid != cfg.doc_uid || p != path
+                                                })
+                                            {
+                                                active_discovery_settled =
+                                                    Some((cfg.doc_uid, path.clone()));
+                                                if send_event(
+                                                    SessionMonitorEvent::InitialDiscoveryDone,
+                                                )
                                                 .is_err()
                                                 {
                                                     break;
@@ -16539,6 +16689,7 @@ impl SessionMonitor {
                                         }
                                     }
                                 } else if can_auto {
+                                    active_discovery_settled = None;
                                     if session_lock::has_fresh_election(path) {
                                         next_fast_retry = true;
                                     } else {
@@ -16551,6 +16702,17 @@ impl SessionMonitor {
                                         }
                                         wake.request_repaint();
                                     }
+                                } else if active_discovery_settled
+                                    .as_ref()
+                                    .is_none_or(|(uid, p)| *uid != cfg.doc_uid || p != path)
+                                {
+                                    active_discovery_settled = Some((cfg.doc_uid, path.clone()));
+                                    if send_event(SessionMonitorEvent::InitialDiscoveryDone)
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    wake.request_repaint();
                                 }
                             }
                         }
@@ -16591,6 +16753,7 @@ impl SessionMonitor {
                         any_fast_retry |= next_fast_retry;
                     } else {
                         last_editor = None;
+                        active_discovery_settled = None;
                     }
 
                     // 后台挂起标签页的无感顺延监控与首次共享盘发现（宿主退出或崩溃后后台访客自动接任/转连，以及后台加载完成后的共享盘自动发现）
@@ -16692,11 +16855,25 @@ impl SessionMonitor {
                     };
                     match cmd_rx.recv_timeout(wait_dur) {
                         Ok(SessionMonitorCmd::Update(next, next_p)) => {
-                            apply_update(&mut cfg, &mut parked, &mut timing, next, next_p);
+                            apply_update(
+                                &mut cfg,
+                                &mut parked,
+                                &mut timing,
+                                &mut active_discovery_settled,
+                                next,
+                                next_p,
+                            );
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
                                     SessionMonitorCmd::Update(n, np) => {
-                                        apply_update(&mut cfg, &mut parked, &mut timing, n, np);
+                                        apply_update(
+                                            &mut cfg,
+                                            &mut parked,
+                                            &mut timing,
+                                            &mut active_discovery_settled,
+                                            n,
+                                            np,
+                                        );
                                     }
                                     SessionMonitorCmd::Stop => return,
                                 }
@@ -16708,13 +16885,28 @@ impl SessionMonitor {
                     }
                 } else {
                     last_editor = None;
+                    active_discovery_settled = None;
                     match cmd_rx.recv() {
                         Ok(SessionMonitorCmd::Update(next, next_p)) => {
-                            apply_update(&mut cfg, &mut parked, &mut timing, next, next_p);
+                            apply_update(
+                                &mut cfg,
+                                &mut parked,
+                                &mut timing,
+                                &mut active_discovery_settled,
+                                next,
+                                next_p,
+                            );
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
                                     SessionMonitorCmd::Update(n, np) => {
-                                        apply_update(&mut cfg, &mut parked, &mut timing, n, np);
+                                        apply_update(
+                                            &mut cfg,
+                                            &mut parked,
+                                            &mut timing,
+                                            &mut active_discovery_settled,
+                                            n,
+                                            np,
+                                        );
                                     }
                                     SessionMonitorCmd::Stop => return,
                                 }
@@ -21205,6 +21397,272 @@ mod edit_contract_tests;
 
 #[cfg(test)]
 mod aesthetics_settings_tests;
+
+fn notice_tag_preserved_across_save_as(tag: Option<&str>) -> bool {
+    matches!(
+        tag,
+        Some(
+            "collab_fw_blocked"
+                | "collab_join_blocked_dirty"
+                | "collab_join_denied"
+                | "collab_lease_lost"
+        )
+    )
+}
+
+#[cfg(test)]
+mod lock_host_ocr_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn host_heartbeat_self_fences_and_drops_write_guard_after_sustained_lease_failure() {
+        let env = test_env::TestEnv::new("h10-heartbeat-self-fence");
+        let path = env.path("hb-fence/ledger.xlsx");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, b"workbook").unwrap();
+
+        // Block `.~CELLAN` with a regular file so every `.lock`/`.elect` renewal fails.
+        let blocker = dir.join(".~CELLAN");
+        std::fs::write(&blocker, b"block-sidecar-dir").unwrap();
+
+        let mut hb = HostHeartbeat::start_with_interval(
+            path.clone(),
+            7878,
+            "主持人".into(),
+            "sess-h10-fence".into(),
+            session_lock::now_ms(),
+            "sec".into(),
+            None,
+            None,
+            None,
+            true,
+            Duration::from_millis(25),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lease_lost = None;
+        while Instant::now() < deadline {
+            if let Some(reason) = hb.take_status().lease_lost {
+                lease_lost = Some(reason);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let reason = lease_lost.expect("HostHeartbeat must emit lease_lost after sustained failure");
+        assert!(!reason.is_empty());
+
+        // WriteGuard must already be dropped once lease_lost is emitted.
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
+            "WriteGuard must be released upon lease self-fence"
+        );
+
+        // Even after the filesystem recovers and trigger_now() is called, the self-fenced
+        // heartbeat must never resurrect `.lock` or `.elect`.
+        std::fs::remove_file(&blocker).unwrap();
+        hb.trigger_now();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            session_lock::read(&path).is_none(),
+            "self-fenced HostHeartbeat must never rewrite .lock after recovery"
+        );
+        assert!(!session_lock::elect_path(&path).exists());
+        hb.stop();
+    }
+
+    #[test]
+    fn host_heartbeat_self_fences_on_foreign_unreachable_fresh_without_clobbering_lock() {
+        let env = test_env::TestEnv::new("h11-heartbeat-unreachable-fresh");
+        let path = env.path("hb-uf/ledger.xlsx");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, b"workbook").unwrap();
+
+        // Foreign host holds both `.elect` and an `UnreachableButFresh` `.lock` card.
+        assert!(session_lock::claim_election_for(&path, "sess-foreign"));
+        session_lock::write_session_full(
+            &path,
+            "office.test:7878",
+            &[],
+            "新主持人",
+            "sess-foreign",
+            2000,
+            "",
+            Some(1),
+        )
+        .unwrap();
+
+        // Zombie host wakes with an earlier started_ms (1000 < 2000) and equal peer count (1):
+        // because the foreign host is UnreachableButFresh AND owns `.elect`, zombie host must
+        // immediately self-fence via `lease_lost` (not `conflict_winner`) and never overwrite `.lock`.
+        let mut hb = HostHeartbeat::start_with_interval(
+            path.clone(),
+            7879,
+            "旧主持人".into(),
+            "sess-zombie".into(),
+            1000,
+            "sec".into(),
+            None,
+            None,
+            None,
+            true,
+            Duration::from_millis(30),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_lease_lost = None;
+        let mut got_conflict_winner = None;
+        while Instant::now() < deadline {
+            let st = hb.take_status();
+            if st.conflict_winner.is_some() {
+                got_conflict_winner = st.conflict_winner;
+            }
+            if st.lease_lost.is_some() {
+                got_lease_lost = st.lease_lost;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            got_conflict_winner.is_none(),
+            "unreachable firewalled foreign host must demote via lease_lost, not conflict_winner"
+        );
+        let reason = got_lease_lost.expect("expected immediate lease_lost on foreign UnreachableButFresh");
+        assert!(reason.contains("新主持人"), "reason should name foreign host: {reason}");
+        assert_eq!(
+            session_lock::read(&path).unwrap().session,
+            "sess-foreign",
+            "foreign .lock must remain intact"
+        );
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
+            "WriteGuard must be released immediately on foreign UnreachableButFresh self-fence"
+        );
+        hb.stop();
+    }
+
+    #[test]
+    fn session_monitor_emits_initial_discovery_done_for_local_active_tab() {
+        let env = test_env::TestEnv::new("h8-active-local-discovery");
+        let path = env.path("local.xlsx");
+        std::fs::write(&path, b"workbook").unwrap();
+
+        let cfg = SessionMonitorConfig {
+            doc_uid: 42,
+            path: Some(path),
+            auto_share: true,
+            auto_share_forced: false,
+            connected: false,
+            hosting: false,
+            room_lost: false,
+            ..Default::default()
+        };
+        let mon = SessionMonitor::start(cfg, Vec::new(), egui::Context::default());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_done = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match mon.evt_rx.recv_timeout(rem) {
+                Ok((_, SessionMonitorEvent::InitialDiscoveryDone)) => {
+                    saw_done = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        mon.stop();
+        assert!(
+            saw_done,
+            "SessionMonitor must emit InitialDiscoveryDone for local active tab when !can_auto"
+        );
+    }
+
+    #[test]
+    fn backup_restore_current_guard_and_save_as_notice_preservation() {
+        let env = test_env::TestEnv::new("c2-m3-backup-and-notice-guards");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        let path = env.path("shared.xlsx");
+        app.wb.path = Some(path.clone());
+
+        let fire_restore = |app: &mut SheetApp| {
+            app.apply_backup_host_effects(
+                &ctx,
+                vec![backup_center::BackupHostEffect::RequestRestoreCurrent {
+                    doc_id: "doc-1".into(),
+                    snap_id: "snap-1".into(),
+                    password: None,
+                }],
+            );
+        };
+
+        // 1. room_lost blocks RequestRestoreCurrent even when net is None
+        app.doc.collab.room_lost = true;
+        fire_restore(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        app.doc.collab.room_lost = false;
+
+        // 2. shared_client_source (shared_source_requires_host) blocks RequestRestoreCurrent
+        app.doc.collab.shared_client_source = Some((app.doc_uid, path.clone()));
+        assert!(app.shared_source_requires_host());
+        fire_restore(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        app.doc.collab.shared_client_source = None;
+
+        // 3. awaiting_initial_discovery blocks RequestRestoreCurrent
+        app.doc.collab.awaiting_initial_discovery = true;
+        fire_restore(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        app.doc.collab.awaiting_initial_discovery = false;
+
+        // 4. pending_host_start blocks RequestRestoreCurrent
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.doc.collab.pending_host_start = Some(doc_session::PendingHostStart {
+            doc_uid: app.doc_uid,
+            wb_epoch: app.workspace.wb_epoch,
+            path: Some(path.clone()),
+            kind: doc_session::HostStartKind::AutoJoin,
+            allow_auto_join: true,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+        });
+        fire_restore(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        app.doc.collab.pending_host_start = None;
+
+        // 5. ready_host_start blocks RequestRestoreCurrent
+        app.doc.collab.ready_host_start = Some(doc_session::ReadyHostStart {
+            session_id: "sess-ready".into(),
+            started_ms: 100,
+            election: None,
+            is_remote_share: true,
+            is_promotion: false,
+            wake_ctx: None,
+        });
+        fire_restore(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        app.doc.collab.ready_host_start = None;
+
+        // M3: NoticeAction::SaveAs preserves all four persistent collab notice tags
+        for tag in [
+            "collab_fw_blocked",
+            "collab_join_blocked_dirty",
+            "collab_join_denied",
+            "collab_lease_lost",
+        ] {
+            assert!(
+                notice_tag_preserved_across_save_as(Some(tag)),
+                "tag {tag} must stay visible if user cancels Save As"
+            );
+        }
+        assert!(!notice_tag_preserved_across_save_as(Some("save_failed")));
+        assert!(!notice_tag_preserved_across_save_as(None));
+    }
+}
 
 #[cfg(test)]
 mod home_options_wiring_tests {

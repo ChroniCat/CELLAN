@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use sheetcore::Workbook;
@@ -1015,20 +1015,9 @@ fn handle_cmd(
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     let snap_ext = mat.meta().ext.to_ascii_lowercase();
-                    if !dest_ext.is_empty() && dest_ext == snap_ext {
-                        atomic_copy_replace(mat.path(), &dest).map_err(|e| {
-                            LoadSnapError::Other(format!(
-                                "无法覆盖写入原文件（可能被其他程序占用，已保留恢复前保护快照）：{e}"
-                            ))
-                        })?;
-                        return Ok(RestorePayload::ReloadOnDisk {
-                            doc_uid: current_doc_uid,
-                            path: dest,
-                            pre_restore_snap_id,
-                            password: verified_pw,
-                        });
-                    }
-                    let can_losslessly_convert_to_xls = dest_ext == "xls"
+                    let same_ext_overwrite = !dest_ext.is_empty() && dest_ext == snap_ext;
+                    let can_losslessly_convert_to_xls = !same_ext_overwrite
+                        && dest_ext == "xls"
                         && !current_book.has_vba
                         && !current_book.has_biff8_unmodeled_objects()
                         && current_book.document_signature_source.is_none()
@@ -1053,8 +1042,52 @@ fn handle_cmd(
                             .any(|s| !s.dynamic_formula_declarations().is_empty())
                         && !sheetcore::xls_write::has_modern_protection_for_xls(&loaded)
                         && sheetcore::xls_write::native_lossy_features(&loaded).is_empty();
+                    if same_ext_overwrite || can_losslessly_convert_to_xls {
+                        if let Some(msg) = crate::doc_io::save::check_save_host(&dest, None) {
+                            return Err(LoadSnapError::Other(format!(
+                                "{msg}（已保留恢复前保护快照）；请改用「在新标签打开」"
+                            )));
+                        }
+                        if crate::session_lock::has_fresh_election(&dest) {
+                            return Err(LoadSnapError::Other(
+                                "检测到其他同事正在启动此文件的实时协作，已阻止恢复覆盖原文件（已保留恢复前保护快照）；请改用「在新标签打开」".into(),
+                            ));
+                        }
+                    }
+                    if same_ext_overwrite {
+                        let target = sheetcore::xlsx::SaveTarget::for_workbook(&current_book, &dest)
+                            .map_err(|e| {
+                                LoadSnapError::Other(format!(
+                                    "无法核验原文件状态（已保留恢复前保护快照）：{e:#}"
+                                ))
+                            })?;
+                        target
+                            .write_export(|staged| {
+                                let mut reader = File::open(mat.path())?;
+                                let mut writer = File::create(staged)?;
+                                io::copy(&mut reader, &mut writer)?;
+                                Ok(())
+                            })
+                            .map_err(|e| {
+                                LoadSnapError::Other(format!(
+                                    "无法覆盖写入原文件（可能被其他程序占用或外部已修改，已保留恢复前保护快照）：{e:#}"
+                                ))
+                            })?;
+                        return Ok(RestorePayload::ReloadOnDisk {
+                            doc_uid: current_doc_uid,
+                            path: dest,
+                            pre_restore_snap_id,
+                            password: verified_pw,
+                        });
+                    }
                     if can_losslessly_convert_to_xls {
-                        sheetcore::xlsx::save_atomic(&dest, &loaded).map_err(|e| {
+                        let target = sheetcore::xlsx::SaveTarget::for_workbook(&current_book, &dest)
+                            .map_err(|e| {
+                                LoadSnapError::Other(format!(
+                                    "无法核验原 .xls 文件状态（已保留恢复前保护快照）：{e:#}"
+                                ))
+                            })?;
+                        sheetcore::xlsx::save_snapshot_to_target(&target, *loaded).map_err(|e| {
                             LoadSnapError::Other(format!(
                                 "无法将历史快照写回原 .xls 文件（已保留恢复前保护快照）：{e:#}"
                             ))
@@ -1590,39 +1623,6 @@ fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-fn unique_temp_path(parent: &Path, stem: &str) -> PathBuf {
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{stem}.{pid}.{nanos}.tmp"))
-}
-
-fn atomic_copy_replace(src: &Path, dest: &Path) -> io::Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少目标目录"))?;
-    fs::create_dir_all(parent)?;
-    let tmp = unique_temp_path(parent, "cellan-restore");
-    let copy_res = (|| -> io::Result<()> {
-        let mut reader = File::open(src)?;
-        let mut writer = File::create(&tmp)?;
-        io::copy(&mut reader, &mut writer)?;
-        writer.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = replace_file_atomic(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn export_new_file_safe(src: &Path, dest: &Path) -> Result<(), String> {
     let absolute = std::path::absolute(dest).map_err(|e| e.to_string())?;
     let parent_raw = absolute
@@ -1651,39 +1651,4 @@ fn export_new_file_safe(src: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("导出备份副本失败：{err}"));
     }
     Ok(())
-}
-
-fn replace_file_atomic(tmp: &Path, dest: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let src_w: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = dest
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        return Err(io::Error::last_os_error());
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp, dest)
-    }
 }

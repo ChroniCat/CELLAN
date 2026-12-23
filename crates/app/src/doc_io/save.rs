@@ -22,16 +22,29 @@ use super::{DocIoHost, sheet_layout_revs, tabs};
 /// response from that reader. Reuse the save receipt, never reread the path.
 fn saved_base_hash(wb: &Workbook, biff: Option<&sheetcore::sync::Biff8SaveReceipt>) -> String {
     biff.map(|receipt| receipt.new_source)
-        .or_else(|| wb.package_digest_for_current_path())
+        .or_else(|| wb.shared_disk_digest_for_current_path())
         .map(hex::encode)
         .unwrap_or_default()
 }
 
 fn shared_revision(previous: Option<[u8; 32]>, wb: &Workbook) -> Option<sheetcore::sync::OoxmlSaveRevision> {
+    if wb.biff8_source.is_some() {
+        return None;
+    }
     Some(sheetcore::sync::OoxmlSaveRevision {
         previous: previous?,
-        saved: wb.package_digest_for_current_path()?,
+        saved: wb.shared_disk_digest_for_current_path()?,
     })
+}
+
+fn doc_awaiting_collab_discovery(
+    wb_path: Option<&PathBuf>,
+    net: Option<&crate::net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+) -> bool {
+    wb_path.is_some()
+        && net.is_none()
+        && (collab.awaiting_initial_discovery || collab.pending_host_start.is_some())
 }
 
 #[cfg(test)]
@@ -631,12 +644,26 @@ pub(crate) fn save_committed<H: DocIoHost>(
     }
     let active_tab = host.io_mut().0.workspace.active_tab;
     let mut other_paths = other_document_paths(host, active_tab);
+    let awaiting_discovery = {
+        let (c, _) = host.io_ref();
+        doc_awaiting_collab_discovery(c.wb.path.as_ref(), c.net.as_ref(), &c.doc.collab)
+    };
     if shared_requires_host {
         if !force_dialog {
             *host.io_mut().0.status = "请重新连接协作主持人后保存，或另存为副本。".into();
             return;
         }
-        let wb_path = host.io_mut().0.wb.path.clone();
+        let (c, _) = host.io_ref();
+        other_paths.extend(c.wb.path.clone());
+        other_paths.extend(c.doc.collab.shared_client_source.as_ref().map(|(_, p)| p.clone()));
+    }
+    if awaiting_discovery {
+        if !force_dialog {
+            *host.io_mut().0.status =
+                "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            return;
+        }
+        let wb_path = host.io_ref().0.wb.path.clone();
         other_paths.extend(wb_path);
     }
     if !force_dialog
@@ -690,6 +717,32 @@ pub(crate) fn save_committed<H: DocIoHost>(
             None
         }
     };
+    if let Some(target) = chosen.as_ref() {
+        let probe = single_instance::PathComparison::new(target.path());
+        if other_paths.iter().any(|p| probe.matches(p)) {
+            let (c, _) = host.io_mut();
+            *c.status = if shared_requires_host
+                && (c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                    || c.doc
+                        .collab
+                        .shared_client_source
+                        .as_ref()
+                        .is_some_and(|(_, p)| probe.matches(p)))
+            {
+                "共享原文件须由协作主持人保存，请另选其他文件名保存副本".into()
+            } else if awaiting_discovery
+                && c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+            {
+                "正在检测共享协作状态，另存副本不能覆盖当前原文件，请另选其他路径".into()
+            } else {
+                format!(
+                    "{} 已由其他标签页打开或正在保存，请选择其他目标",
+                    target.path().display()
+                )
+            };
+            return;
+        }
+    }
     let media_block: Option<String> = {
         let (c, _) = host.io_mut();
         let has_pending = c.doc.collab.media.has_pending();
@@ -738,7 +791,18 @@ pub(crate) fn save_committed<H: DocIoHost>(
     if ask_guest_copy_password(host, force_dialog, &mut chosen) {
         return;
     }
-    if !force_dialog && chosen.is_none() {
+    let same_as_current = {
+        let (c, _) = host.io_ref();
+        match chosen.as_ref() {
+            None => c.wb.path.is_some(),
+            Some(t) => c
+                .wb
+                .path
+                .as_deref()
+                .is_some_and(|p| sheetcore::xlsx::same_file(p, t.path())),
+        }
+    };
+    if same_as_current {
         for _ in 0..2 {
             let pending = host
                 .io_ref()
@@ -753,8 +817,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
         }
     }
     let save_host_info = save_host(host);
-    if !force_dialog
-        && chosen.is_none()
+    if same_as_current
         && certificate.is_none()
         && save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none())
     {
@@ -862,8 +925,94 @@ fn save_after_media<H: DocIoHost>(
     chosen: Option<sheetcore::xlsx::SaveTarget>,
 ) {
     let active_tab = host.io_ref().0.workspace.active_tab;
-    let other_paths = other_document_paths(host, active_tab);
+    let mut other_paths = other_document_paths(host, active_tab);
+    let shared_requires_host = host.shared_source_requires_host();
+    let awaiting_discovery = {
+        let (c, _) = host.io_ref();
+        doc_awaiting_collab_discovery(c.wb.path.as_ref(), c.net.as_ref(), &c.doc.collab)
+    };
+    if shared_requires_host {
+        if !force_dialog {
+            *host.io_mut().0.status = "请重新连接协作主持人后保存，或另存为副本。".into();
+            return;
+        }
+        let (c, _) = host.io_ref();
+        other_paths.extend(c.wb.path.clone());
+        other_paths.extend(c.doc.collab.shared_client_source.as_ref().map(|(_, p)| p.clone()));
+    }
+    if awaiting_discovery {
+        if !force_dialog {
+            *host.io_mut().0.status =
+                "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            return;
+        }
+        let wb_path = host.io_ref().0.wb.path.clone();
+        other_paths.extend(wb_path);
+    }
+    if let Some(target) = chosen.as_ref() {
+        let probe = single_instance::PathComparison::new(target.path());
+        if other_paths.iter().any(|p| probe.matches(p)) {
+            let (c, _) = host.io_mut();
+            *c.status = if shared_requires_host
+                && (c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                    || c.doc
+                        .collab
+                        .shared_client_source
+                        .as_ref()
+                        .is_some_and(|(_, p)| probe.matches(p)))
+            {
+                "共享原文件须由协作主持人保存，请另选其他文件名保存副本".into()
+            } else if awaiting_discovery
+                && c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+            {
+                "正在检测共享协作状态，另存副本不能覆盖当前原文件，请另选其他路径".into()
+            } else {
+                format!(
+                    "{} 已由其他标签页打开或正在保存，请选择其他目标",
+                    target.path().display()
+                )
+            };
+            return;
+        }
+    }
+    let same_as_current = {
+        let (c, _) = host.io_ref();
+        match chosen.as_ref() {
+            None => c.wb.path.is_some(),
+            Some(t) => c
+                .wb
+                .path
+                .as_deref()
+                .is_some_and(|p| sheetcore::xlsx::same_file(p, t.path())),
+        }
+    };
+    if same_as_current {
+        for _ in 0..2 {
+            let pending = host
+                .io_ref()
+                .0
+                .net
+                .as_ref()
+                .is_some_and(|n| n.hosting && n.has_pending_host_writes());
+            if !pending {
+                break;
+            }
+            host.poll_pending_host_writes();
+        }
+    }
     let save_host_info = save_host(host);
+    if same_as_current && save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none()) {
+        let (c, _) = host.io_mut();
+        if c.wb.path.is_some() {
+            c.tasks.manual_save_queued = true;
+            *c.status = crate::i18n::pick(
+                "正在同步协作成员编辑，完成后将自动保存…",
+                "Syncing collaborator edits; saving right after…",
+            )
+            .into();
+            return;
+        }
+    }
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
@@ -950,11 +1099,12 @@ pub(crate) fn other_document_paths(host: &impl DocIoHost, owner: usize) -> Vec<P
         if index == owner {
             continue;
         }
-        let (wb, tasks) = match tab {
-            TabSlot::Active => (c.wb, c.tasks),
-            TabSlot::Parked(doc) => (&doc.core.wb, doc.core.tasks.as_ref()),
+        let (wb, tasks, collab) = match tab {
+            TabSlot::Active => (c.wb, c.tasks, &c.doc.collab),
+            TabSlot::Parked(doc) => (&doc.core.wb, doc.core.tasks.as_ref(), &doc.state.collab),
         };
         paths.extend(wb.path.iter().chain(tasks.open_path.iter()).cloned());
+        paths.extend(collab.shared_client_source.as_ref().map(|(_, p)| p.clone()));
         paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
         paths.extend(tasks.csv_export.iter().map(|job| job.target.clone()));
     }
@@ -1250,7 +1400,10 @@ pub(crate) fn start_document_save_to(
     };
     let path = selection.path().to_owned();
     let export_path = tasks.csv_export.as_ref().map(|job| job.target.clone());
-    if export_path.as_ref() == Some(&path) {
+    if export_path
+        .as_deref()
+        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+    {
         return Err("此路径正在导出 CSV，请选择其他目标".into());
     }
     if !sheetcore::xlsx::can_save_document_to(wb, &path) {
@@ -1271,15 +1424,22 @@ pub(crate) fn start_document_save_to(
     } else if wb.has_vba && ext == "xlsx" {
         return Err("此工作簿含宏，请另存为 .xlsm 文件以保留宏。".into());
     }
-    if other_paths.contains(&path) {
+    if other_paths
+        .iter()
+        .any(|p| sheetcore::xlsx::same_file(p, &path))
+    {
         return Err(format!(
             "{} 已由其他标签页打开或正在保存，请选择其他目标",
             path.display()
         ));
     }
-    let original = !force_dialog && wb.path.as_ref() == Some(&path);
+    let same_as_current = wb
+        .path
+        .as_deref()
+        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path));
+    let original = !force_dialog && same_as_current;
     // Saving over the original file keeps its container or fails; it never rebuilds the file.
-    let preserving_biff = (original && wb.biff8_source.is_some())
+    let preserving_biff = (same_as_current && wb.biff8_source.is_some())
         || sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
     let biff_unmodeled_warns = if !preserving_biff
         && wb.has_biff8_unmodeled_objects()
@@ -1322,7 +1482,7 @@ pub(crate) fn start_document_save_to(
             check_save_host(target, session.as_deref())
         },
     );
-    if original {
+    if same_as_current {
         if let Some(pending) = &mut tasks.saving {
             pending.host = host;
         }
@@ -1576,11 +1736,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             .and_then(|s| s.host.as_ref())
             .filter(|(id, _, _)| c.net.as_ref().is_some_and(|n| n.hosting && n.session_id == *id))
             .map(|(_, clock, cursor)| (*clock, *cursor));
-        let new_path = c
-            .tasks
-            .saving
-            .as_ref()
-            .is_some_and(|s| Some(&s.target) != c.wb.path.as_ref());
+        let new_path = c.tasks.saving.as_ref().is_some_and(|s| {
+            c.wb.path
+                .as_deref()
+                .is_none_or(|p| !sheetcore::xlsx::same_file(p, &s.target))
+        });
         let previous_host_path = if new_path && c.net.as_ref().is_some_and(|n| n.hosting) {
             c.wb.path.clone()
         } else {
@@ -1598,7 +1758,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let prev_biff8_unmodeled = c.wb.biff8_unmodeled_objects.clone();
         let uid_for_backup = *c.doc_uid;
         let active_doc_gen_before_poll = *c.doc_gen;
-        let previous = saved_host.and_then(|_| c.wb.package_digest_for_current_path());
+        let previous = saved_host
+            .filter(|_| c.wb.biff8_source.is_none())
+            .and_then(|_| c.wb.shared_disk_digest_for_current_path());
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
@@ -1656,7 +1818,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     if let Some((before, after)) = c.tasks.last_save_pivots_rebase.take() {
                         c.doc.collab.shift_intro.rebase_pivots_after_save(before, after);
                     }
-                    if c.wb.path.as_deref() == Some(path.as_path()) {
+                    if c.wb
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+                    {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
                             c.doc.load.show_load_diag = false;
@@ -1806,12 +1972,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         .is_some_and(|n| n.hosting && n.session_id == *id)
                 })
                 .map(|(_, clock, cursor)| (*clock, *cursor));
-            let new_path = doc
-                .core
-                .tasks
-                .saving
-                .as_ref()
-                .is_some_and(|s| Some(&s.target) != doc.core.wb.path.as_ref());
+            let new_path = doc.core.tasks.saving.as_ref().is_some_and(|s| {
+                doc.core
+                    .wb
+                    .path
+                    .as_deref()
+                    .is_none_or(|p| !sheetcore::xlsx::same_file(p, &s.target))
+            });
             let previous_host_path = if new_path && doc.core.net.as_ref().is_some_and(|n| n.hosting)
             {
                 doc.core.wb.path.clone()
@@ -1835,7 +2002,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let parked_prev_unmodeled = doc.core.wb.biff8_unmodeled_objects.clone();
             let parked_uid = doc.core.doc_uid;
             let parked_doc_gen_before_poll = doc.core.doc_gen;
-            let previous = saved_host.and_then(|_| doc.core.wb.package_digest_for_current_path());
+            let previous = saved_host
+                .filter(|_| doc.core.wb.biff8_source.is_none())
+                .and_then(|_| doc.core.wb.shared_disk_digest_for_current_path());
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 match result {
                     Ok((path, applied)) => {
@@ -1855,6 +2024,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if let Some(source) = previous_host_path.as_deref() {
                                 H::stop_parked_doc_session_at(doc, Some(source));
                             }
+                            doc.state.load.clear_notice_tag("collab_fw_blocked");
+                            doc.state.load.clear_notice_tag("collab_join_blocked_dirty");
+                            doc.state.load.clear_notice_tag("collab_join_denied");
+                            doc.state.load.clear_notice_tag("collab_lease_lost");
                             *a.recent_cache = None;
                             let uid = doc.core.doc_uid;
                             a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
@@ -1887,42 +2060,26 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         {
                             doc.state.collab.shift_intro.rebase_pivots_after_save(before, after);
                         }
-                        if doc.core.wb.path.as_deref() == Some(path.as_path()) {
+                        if doc
+                            .core
+                            .wb
+                            .path
+                            .as_deref()
+                            .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+                        {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()
                             {
                                 doc.state.load.load_diag = None;
                                 doc.state.load.show_load_diag = false;
                                 doc.core.wb.load_incomplete = false;
-                                if doc
-                                    .state
-                                    .load
-                                    .notice
-                                    .as_ref()
-                                    .is_some_and(|n| n.tag == Some("load_incomplete"))
-                                {
-                                    doc.state.load.notice = None;
-                                }
+                                doc.state.load.clear_notice_tag("load_incomplete");
                             }
-                            if (!doc.core.wb.dirty || doc.core.wb.biff8_source.is_none())
-                                && doc
-                                    .state
-                                    .load
-                                    .notice
-                                    .as_ref()
-                                    .is_some_and(|n| n.tag == Some("biff8_struct_ceiling"))
-                            {
-                                doc.state.load.notice = None;
+                            if !doc.core.wb.dirty || doc.core.wb.biff8_source.is_none() {
+                                doc.state.load.clear_notice_tag("biff8_struct_ceiling");
                             }
-                            if !super::xls_bounds_guard::enforces_xls_grid_bounds(&doc.core.wb)
-                                && doc
-                                    .state
-                                    .load
-                                    .notice
-                                    .as_ref()
-                                    .is_some_and(|n| n.tag == Some("xls_bounds_limit"))
-                            {
-                                doc.state.load.notice = None;
+                            if !super::xls_bounds_guard::enforces_xls_grid_bounds(&doc.core.wb) {
+                                doc.state.load.clear_notice_tag("xls_bounds_limit");
                             }
                             doc.core.tasks.base_hash_rx = None;
                             doc.state.collab.wb_base_hash =
@@ -1955,15 +2112,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             a.recovery_inflight_gen.remove(&doc.core.doc_uid);
                             a.recovery_saved_gen.remove(&doc.core.doc_uid);
                             c.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
-                            if doc
-                                .state
-                                .load
-                                .notice
-                                .as_ref()
-                                .is_some_and(|n| n.tag == Some("save_converge_err"))
-                            {
-                                doc.state.load.notice = None;
-                            }
+                            doc.state.load.clear_notice_tag("save_converge_err");
                         } else if let Some(ref detail) = parked_convergence_err {
                             c.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
                             close_failure.get_or_insert((doc.core.doc_uid, detail.clone()));
@@ -1975,7 +2124,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 tag: Some("save_converge_err"),
                                 target_doc_uid: Some(doc.core.doc_uid),
                             };
-                            doc.state.load.notice = Some(banner.clone());
+                            doc.state.load.push_notice(banner.clone());
                             notices_to_set.push(banner);
                         }
                         let my_pk = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
@@ -1988,7 +2137,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             my_pk.as_deref(),
                         );
                         if xls_dropped_audit {
-                            doc.state.load.notice = Some(NoticeBanner {
+                            doc.state.load.push_notice(NoticeBanner {
                                 level: NoticeLevel::Warn,
                                 title: "另存为 .xls 已停止编辑审计".into(),
                                 detail: "旧版 .xls 格式不支持内嵌编辑审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
@@ -2006,7 +2155,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 && doc.core.wb.biff8_source.is_none()
                             {
                                 let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                                doc.state.load.notice = Some(NoticeBanner {
+                                doc.state.load.push_notice(NoticeBanner {
                                     level: NoticeLevel::Warn,
                                     title: "新副本未包含原 .xls 中的未建模对象".into(),
                                     detail: format!(
@@ -2017,9 +2166,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     tag: Some("biff8_unmodeled_dropped"),
                                     target_doc_uid: Some(doc.core.doc_uid),
                                 });
-                            } else if doc.state.load.notice.is_none() {
-                                doc.state.load.notice =
-                                    biff8_report_notice(&doc.core.wb, doc.core.doc_uid);
+                            } else if doc.state.load.notice.is_none()
+                                && let Some(report_notice) =
+                                    biff8_report_notice(&doc.core.wb, doc.core.doc_uid)
+                            {
+                                doc.state.load.push_notice(report_notice);
                             }
                         }
                     }
@@ -2038,7 +2189,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             tag: Some("save_err"),
                             target_doc_uid: Some(doc.core.doc_uid),
                         };
-                        doc.state.load.notice = Some(banner);
+                        doc.state.load.push_notice(banner);
                         parked_save_err = Some((
                             doc.core.doc_uid,
                             doc.title.clone(),
@@ -2093,6 +2244,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     if clear_collab_join_notices {
         host.clear_notice_tag("collab_fw_blocked");
         host.clear_notice_tag("collab_join_blocked_dirty");
+        host.clear_notice_tag("collab_join_denied");
+        host.clear_notice_tag("collab_lease_lost");
     }
     for notice in notices_to_set {
         host.set_notice(notice);
@@ -2497,6 +2650,10 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 c.net.as_ref(),
                                 c.tasks,
                                 &c.doc.collab,
+                            ) || doc_awaiting_collab_discovery(
+                                c.wb.path.as_ref(),
+                                c.net.as_ref(),
+                                &c.doc.collab,
                             ) {
                                 false
                             } else {
@@ -2540,6 +2697,10 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 doc.core.wb.path.as_ref(),
                                 doc.core.net.as_ref(),
                                 &doc.core.tasks,
+                                &doc.state.collab,
+                            ) || doc_awaiting_collab_discovery(
+                                doc.core.wb.path.as_ref(),
+                                doc.core.net.as_ref(),
                                 &doc.state.collab,
                             ) {
                                 false
@@ -3040,6 +3201,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     tasks,
                     collab,
                 )
+                && !doc_awaiting_collab_discovery(wb.path.as_ref(), net, collab)
                 && !(is_active && host.is_delegated_collab_client())
                 && !(is_active && host.shared_source_requires_host())
                 && !host.tab_has_queued_edits(idx);
@@ -3174,52 +3336,69 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     }
     let pre = {
         let (c, _) = host.io_mut();
-        let (has_reorder, saving, parked_calc_busy, dirty, uid, original, signed, delegated, covers, requires_host) =
-            match &c.workspace.tabs[idx] {
-                TabSlot::Active => (
-                    c.tasks.reorder.is_some(),
-                    c.tasks.saving.is_some(),
-                    false,
-                    c.wb.dirty,
-                    *c.doc_uid,
-                    c.wb.path.clone(),
-                    c.wb.document_signature_source.is_some(),
-                    active_delegated,
-                    active_covers,
-                    active_shared_requires_host,
-                ),
-                TabSlot::Parked(doc) => (
-                    doc.core.tasks.reorder.is_some(),
-                    doc.core.tasks.saving.is_some(),
-                    doc.core.tasks.open_rx.is_some()
-                        || (!(doc.state.calc.manual_calc || doc.core.wb.calc_manual)
-                            && doc.core.tasks.has_pending_calculation(false)
-                            && doc.state.calc.bg_deps_rx.is_some()),
-                    doc.core.wb.dirty,
+        let (
+            has_reorder,
+            saving,
+            parked_calc_busy,
+            dirty,
+            uid,
+            original,
+            signed,
+            delegated,
+            covers,
+            requires_host,
+            awaiting_discovery,
+        ) = match &c.workspace.tabs[idx] {
+            TabSlot::Active => (
+                c.tasks.reorder.is_some(),
+                c.tasks.saving.is_some(),
+                false,
+                c.wb.dirty,
+                *c.doc_uid,
+                c.wb.path.clone(),
+                c.wb.document_signature_source.is_some(),
+                active_delegated,
+                active_covers,
+                active_shared_requires_host,
+                doc_awaiting_collab_discovery(c.wb.path.as_ref(), c.net.as_ref(), &c.doc.collab),
+            ),
+            TabSlot::Parked(doc) => (
+                doc.core.tasks.reorder.is_some(),
+                doc.core.tasks.saving.is_some(),
+                doc.core.tasks.open_rx.is_some()
+                    || (!(doc.state.calc.manual_calc || doc.core.wb.calc_manual)
+                        && doc.core.tasks.has_pending_calculation(false)
+                        && doc.state.calc.bg_deps_rx.is_some()),
+                doc.core.wb.dirty,
+                doc.core.doc_uid,
+                doc.core.wb.path.clone(),
+                doc.core.wb.document_signature_source.is_some(),
+                crate::collab_session::is_doc_delegated_collab_client(
                     doc.core.doc_uid,
-                    doc.core.wb.path.clone(),
-                    doc.core.wb.document_signature_source.is_some(),
-                    crate::collab_session::is_doc_delegated_collab_client(
-                        doc.core.doc_uid,
-                        doc.core.wb.path.as_ref(),
-                        doc.core.net.as_ref(),
-                        &doc.state.collab,
-                    ),
-                    crate::collab_session::doc_host_receipt_covers_workbook(
-                        doc.core.doc_uid,
-                        doc.core.doc_gen,
-                        &doc.core.wb,
-                        &doc.state.collab,
-                    ),
-                    crate::collab_session::doc_shared_source_requires_host(
-                        doc.core.doc_uid,
-                        doc.core.wb.path.as_ref(),
-                        doc.core.net.as_ref(),
-                        &doc.core.tasks,
-                        &doc.state.collab,
-                    ),
+                    doc.core.wb.path.as_ref(),
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
                 ),
-            };
+                crate::collab_session::doc_host_receipt_covers_workbook(
+                    doc.core.doc_uid,
+                    doc.core.doc_gen,
+                    &doc.core.wb,
+                    &doc.state.collab,
+                ),
+                crate::collab_session::doc_shared_source_requires_host(
+                    doc.core.doc_uid,
+                    doc.core.wb.path.as_ref(),
+                    doc.core.net.as_ref(),
+                    &doc.core.tasks,
+                    &doc.state.collab,
+                ),
+                doc_awaiting_collab_discovery(
+                    doc.core.wb.path.as_ref(),
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
+                ),
+            ),
+        };
         if has_reorder {
             if idx != c.workspace.active_tab {
                 PreAction::SwitchAndPollReorder
@@ -3315,6 +3494,11 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 PreAction::Pause(
                     uid,
                     Some("请重新连接协作主持人后保存，或另存为副本。".into()),
+                )
+            } else if awaiting_discovery {
+                PreAction::Pause(
+                    uid,
+                    Some("正在检测共享协作状态，请稍候再保存或使用「另存为」".into()),
                 )
             } else if signed {
                 PreAction::ResignActive(uid)
