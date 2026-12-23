@@ -59,7 +59,9 @@ fn replace_zip_part(path: &Path, entry: &str, new_content: &str) {
         }
     }
     drop(z);
-    let dst = std::fs::File::create(path).unwrap();
+    // Replace the file like a real save does: a scanner may still have the old one mapped.
+    let staged = path.with_extension("staged");
+    let dst = std::fs::File::create(&staged).unwrap();
     let mut w = zip::ZipWriter::new(dst);
     let opts = zip::write::SimpleFileOptions::default();
     for (name, buf) in items {
@@ -67,6 +69,7 @@ fn replace_zip_part(path: &Path, entry: &str, new_content: &str) {
         std::io::Write::write_all(&mut w, &buf).unwrap();
     }
     w.finish().unwrap();
+    std::fs::rename(&staged, path).unwrap();
 }
 
 #[test]

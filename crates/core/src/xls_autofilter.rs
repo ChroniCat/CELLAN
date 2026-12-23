@@ -3,7 +3,8 @@
 //! - Sheet `FILTERMODE (0x009B)` (0 bytes, present iff filter has active criteria)
 //! - Sheet `AUTOFILTERINFO (0x009D)` (`cEntries: u16` = column count of filter range)
 //! - Sheet `AUTOFILTER (0x009E)` (`iEntry: u16`, `grbit: u16`, `doper1: [u8; 10]`, `doper2: [u8; 10]`, trailing `XLUnicodeStringNoCch` strings)
-//! - Sheet `AUTOFILTER12 (0x087E)` (Excel 2007+ extended AutoFilter: ALWAYS unmodeled)
+//! - Sheet `AUTOFILTER12 (0x087E)` with its `ContinueFrt12 (0x087F)` criteria: three or more
+//!   ticked values, or ticked years, months and days. Colours, dynamic filters and table filters stay unmodeled.
 //!
 //! Note on row hidden-bit semantics (MS-XLS §2.4.221 `ROW.fDyZero`):
 //! Unlike OOXML (which can distinguish manual `hidden` from AutoFilter-hidden rows),
@@ -15,7 +16,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::model::{Sheet, Value, Workbook};
-use crate::sort_filter::{CmpOp, Criterion, Filter, TopFilter};
+use crate::sort_filter::{CmpOp, Criterion, DateGroupItem, Filter, TopFilter};
 use crate::xls_formula::{DecodedExternSheet, DecodedSupBook, Externs};
 use crate::xls_print_names::{
     BIFF8_MAX_COL, BIFF8_MAX_ROW, BUILTIN_FILTER_DATABASE, BuiltinNameKind, encode_area3d_ptg,
@@ -27,6 +28,14 @@ pub(crate) const FILTERMODE: u16 = 0x009B;
 pub(crate) const AUTOFILTERINFO: u16 = 0x009D;
 pub(crate) const AUTOFILTER: u16 = 0x009E;
 pub(crate) const AUTOFILTER12: u16 = 0x087E;
+pub(crate) const CONTINUEFRT12: u16 = 0x087F;
+
+/// FrtRefHeader with the filtered range.
+const FRT_HEADER: usize = 12;
+/// `fWorksheetAutoFilter`: not the filter of a table.
+const AF12_WORKSHEET: u16 = 0x0008;
+/// Excel shows and stores at most this many distinct values per column.
+const MAX_TICKED: usize = 10_000;
 
 const BOF: u16 = 0x0809;
 const EOF: u16 = 0x000A;
@@ -403,14 +412,185 @@ fn parse_autofilter_record(body: &[u8]) -> Option<ParsedAutoFilterRec> {
 /// - `FILTERMODE (0x009B)`: modeled iff body is empty (0 bytes).
 /// - `AUTOFILTERINFO (0x009D)`: modeled iff body is 2 bytes with `cEntries > 0`.
 /// - `AUTOFILTER (0x009E)`: modeled iff binary structure and operators decode cleanly.
-/// - `AUTOFILTER12 (0x087E)`: ALWAYS `false` (unmodeled Excel 2007+ extended AutoFilter).
+/// - `AUTOFILTER12 (0x087E)`: modeled iff it is a list of ticked values and dates.
 pub(crate) fn is_modeled_filter_record(tag: u16, body: &[u8]) -> bool {
     match tag {
         FILTERMODE => body.is_empty(),
         AUTOFILTERINFO => body.len() == 2 && u16le(body, 0).is_some_and(|n| n > 0),
         AUTOFILTER => parse_autofilter_record(body).is_some(),
-        AUTOFILTER12 => false,
+        AUTOFILTER12 => parse_autofilter12(body).is_some(),
         _ => false,
+    }
+}
+
+/// The ticked values and dates of one column, read from `AUTOFILTER12` and the records behind it.
+struct TickedColumn {
+    i_entry: u16,
+    values_left: u32,
+    dates_left: u32,
+    values: HashSet<String>,
+    dates: Vec<DateGroupItem>,
+}
+
+fn parse_autofilter12(body: &[u8]) -> Option<TickedColumn> {
+    if body.len() != 60 || u16le(body, 0)? != AUTOFILTER12 {
+        return None;
+    }
+    let (hide_arrow, ft, cft) = (u32le(body, 14)?, u32le(body, 18)?, u32le(body, 22)?);
+    let (values, dates) = (u32le(body, 26)?, u32le(body, 30)?);
+    let (flags, list) = (u16le(body, 34)?, u32le(body, 40)?);
+    if hide_arrow != 0
+        || (ft, cft) != (0, 0)
+        || flags != AF12_WORKSHEET
+        || list != u32::MAX
+        || (values, dates) == (0, 0)
+        || values as usize > MAX_TICKED
+        || dates as usize > MAX_TICKED
+    {
+        return None;
+    }
+    Some(TickedColumn {
+        i_entry: u16le(body, 12)?,
+        values_left: values,
+        dates_left: dates,
+        values: HashSet::new(),
+        dates: Vec::new(),
+    })
+}
+
+impl TickedColumn {
+    fn done(&self) -> bool {
+        (self.values_left, self.dates_left) == (0, 0)
+    }
+
+    /// Reads one `ContinueFrt12`: all values come before the dates.
+    fn read(&mut self, body: &[u8]) -> Option<()> {
+        let data = body.get(FRT_HEADER..)?;
+        if self.values_left > 0 {
+            self.values_left -= 1;
+            let (oper, sgn) = (*data.first()?, *data.get(1)?);
+            let value = match oper {
+                DOPER_BLANK if data.len() == 10 => String::new(),
+                DOPER_STR if sgn == 2 => {
+                    let mut pos = 10;
+                    let text = decode_trailing_str(data, &mut pos, usize::from(*data.get(2)?))?;
+                    (pos == data.len()).then_some(text)?
+                }
+                DOPER_BOOLERR if sgn == 2 && data.len() == 10 => {
+                    let mut pos = 10;
+                    match decode_doper(data, data, &mut pos)? {
+                        DecodedOper::Cmp { val, .. } => val,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            self.values.insert(value);
+            return Some(());
+        }
+        self.dates_left = self.dates_left.checked_sub(1)?;
+        if data.len() != 24 {
+            return None;
+        }
+        let (year, month, day) = (u16le(data, 0)?, u32::from(u16le(data, 2)?), u32le(data, 4)?);
+        let level = u32le(data, 20)?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || level > 2 {
+            return None;
+        }
+        self.dates.push(DateGroupItem {
+            year: i32::from(year),
+            month: (level >= 1).then_some(month),
+            day: (level == 2).then_some(day),
+        });
+        Some(())
+    }
+
+    fn apply(self, filter: &mut Filter, abs_col: u32) -> bool {
+        if filter.top_filters.contains_key(&abs_col)
+            || filter.allows.contains_key(&abs_col)
+            || filter.criteria.contains_key(&abs_col)
+            || filter.date_groups.contains_key(&abs_col)
+        {
+            return false;
+        }
+        if !self.values.is_empty() {
+            filter.allows.insert(abs_col, self.values);
+        }
+        if !self.dates.is_empty() {
+            filter.date_groups.insert(abs_col, self.dates);
+        }
+        true
+    }
+}
+
+fn date_group_ok(date: &DateGroupItem) -> bool {
+    (1900..=9999).contains(&date.year)
+        && date.month.is_none_or(|m| (1..=12).contains(&m))
+        && date.day.is_none_or(|d| date.month.is_some() && (1..=31).contains(&d))
+}
+
+/// Whether the column needs `AUTOFILTER12`: the older record holds two values at most.
+fn needs_autofilter12(filter: &Filter, col: u32) -> bool {
+    filter.date_groups.get(&col).is_some_and(|dates| !dates.is_empty())
+        || filter.allows.get(&col).is_some_and(|set| set.len() > 2 || set.iter().any(|v| pattern_has_wildcard(v)))
+}
+
+fn emit_autofilter12(filter: &Filter, col: u32, emit: &mut dyn FnMut(u16, &[u8])) {
+    let (r1, c1, r2, c2) = filter.range;
+    let header = |tag: u16| {
+        let mut out = Vec::with_capacity(60);
+        for word in [tag, 1, r1 as u16, r2 as u16, c1 as u16, c2 as u16] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    };
+    let mut values: Vec<&str> = filter.allows.get(&col).into_iter().flatten().map(String::as_str).collect();
+    // Excel lists the blank last.
+    values.sort_unstable_by_key(|v| (v.is_empty(), *v));
+    let dates = filter.date_groups.get(&col).map_or(&[][..], Vec::as_slice);
+
+    // Older programs see a column with a filter but without a condition.
+    let entry = (col - c1) as u16;
+    let mut old = [0u8; 24];
+    old[..2].copy_from_slice(&entry.to_le_bytes());
+    old[2] = 1;
+    old[5] = 2;
+    emit(AUTOFILTER, &old);
+
+    let mut body = header(AUTOFILTER12);
+    body.extend_from_slice(&entry.to_le_bytes());
+    for number in [0, 0, 0, values.len() as u32, dates.len() as u32] {
+        body.extend_from_slice(&number.to_le_bytes());
+    }
+    body.extend_from_slice(&AF12_WORKSHEET.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&u32::MAX.to_le_bytes());
+    body.resize(60, 0);
+    emit(AUTOFILTER12, &body);
+
+    for value in values {
+        let mut body = header(CONTINUEFRT12);
+        let at = body.len();
+        body.extend_from_slice(&[0; 10]);
+        body[at + 1] = 2;
+        if value.is_empty() {
+            body[at] = DOPER_BLANK;
+        } else {
+            body[at] = DOPER_STR;
+            body[at + 2] = encode_unicode_no_cch(value, &mut body);
+            body[at + 3] = 1;
+        }
+        emit(CONTINUEFRT12, &body);
+    }
+    for date in dates {
+        let mut body = header(CONTINUEFRT12);
+        body.extend_from_slice(&(date.year as u16).to_le_bytes());
+        body.extend_from_slice(&(date.month.unwrap_or(1) as u16).to_le_bytes());
+        body.extend_from_slice(&date.day.unwrap_or(1).to_le_bytes());
+        body.extend_from_slice(&[0; 12]);
+        let level = u32::from(date.month.is_some()) + u32::from(date.day.is_some());
+        body.extend_from_slice(&level.to_le_bytes());
+        emit(CONTINUEFRT12, &body);
     }
 }
 
@@ -527,7 +707,7 @@ fn apply_parsed_record(filter: &mut Filter, abs_col: u32, rec: ParsedAutoFilterR
 /// from a single worksheet BIFF8 substream (`sheet_stream` starting at sheet `BOF` through `EOF`).
 ///
 /// Returns `(Option<Filter>, all_modeled)`:
-/// - `all_modeled == false` whenever `AUTOFILTER12`, malformed records, mismatched column counts,
+/// - `all_modeled == false` whenever an unmodeled `AUTOFILTER12`, malformed records, mismatched column counts,
 ///   or an orphaned `_FilterDatabase` (e.g. Advanced Filter without `AUTOFILTERINFO`) is seen.
 pub(crate) fn decode_sheet_autofilter(
     sheet_stream: &[u8],
@@ -538,6 +718,7 @@ pub(crate) fn decode_sheet_autofilter(
     let mut saw_filter_mode = false;
     let mut af_info_cols: Option<u16> = None;
     let mut parsed_recs: Vec<ParsedAutoFilterRec> = Vec::new();
+    let mut ticked: Vec<TickedColumn> = Vec::new();
     let mut all_modeled = true;
 
     while pos + 4 <= sheet_stream.len() {
@@ -569,6 +750,14 @@ pub(crate) fn decode_sheet_autofilter(
         if bof_depth != 1 {
             continue;
         }
+        if let Some(column) = ticked.last_mut().filter(|column| !column.done()) {
+            if tag == CONTINUEFRT12 && column.read(body).is_some() {
+                continue;
+            }
+            all_modeled = false;
+            column.values_left = 0;
+            column.dates_left = 0;
+        }
 
         match tag {
             FILTERMODE => {
@@ -594,9 +783,10 @@ pub(crate) fn decode_sheet_autofilter(
                     all_modeled = false;
                 }
             }
-            AUTOFILTER12 => {
-                all_modeled = false;
-            }
+            AUTOFILTER12 => match parse_autofilter12(body) {
+                Some(column) => ticked.push(column),
+                None => all_modeled = false,
+            },
             _ => {}
         }
     }
@@ -632,6 +822,12 @@ pub(crate) fn decode_sheet_autofilter(
             all_modeled = false;
         }
     }
+    for column in ticked {
+        let abs_col = c1 + u32::from(column.i_entry);
+        if !column.done() || abs_col > c2 || !column.apply(&mut filter, abs_col) {
+            all_modeled = false;
+        }
+    }
 
     (Some(filter), all_modeled)
 }
@@ -662,8 +858,7 @@ pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
     if r1 > r2 || c1 > c2 || r2 > BIFF8_MAX_ROW || c2 > BIFF8_MAX_COL {
         return false;
     }
-    if !f.date_groups.is_empty()
-        || !f.color_filters.is_empty()
+    if !f.color_filters.is_empty()
         || !f.multi_color_filters.is_empty()
         || !f.dynamic_filters.is_empty()
     {
@@ -676,13 +871,15 @@ pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
         if col < c1 || col > c2 || !seen_cols.insert(col) {
             return false;
         }
-        if set.is_empty() || set.len() > 2 {
+        if set.is_empty() || set.len() > MAX_TICKED || set.iter().any(|v| v.encode_utf16().count() > 255) {
             return false;
         }
-        for v in set {
-            if !v.is_empty() && (pattern_has_wildcard(v) || v.encode_utf16().count() > 255) {
-                return false;
-            }
+    }
+    for (&col, dates) in &f.date_groups {
+        // Values and dates ticked in the same column belong together.
+        seen_cols.insert(col);
+        if col < c1 || col > c2 || dates.is_empty() || dates.len() > MAX_TICKED || !dates.iter().all(date_group_ok) {
+            return false;
         }
     }
 
@@ -956,7 +1153,12 @@ pub(crate) fn encode_sheet_autofilter(
 
     let mut active_cols: BTreeSet<u32> = BTreeSet::new();
     for (&col, set) in f.allows.iter() {
-        if col >= c1 && col <= c2 && !set.is_empty() && set.len() <= 2 {
+        if col >= c1 && col <= c2 && !set.is_empty() {
+            active_cols.insert(col);
+        }
+    }
+    for (&col, dates) in &f.date_groups {
+        if col >= c1 && col <= c2 && !dates.is_empty() {
             active_cols.insert(col);
         }
     }
@@ -978,6 +1180,10 @@ pub(crate) fn encode_sheet_autofilter(
     emit(AUTOFILTERINFO, &c_entries.to_le_bytes());
 
     for col in active_cols {
+        if needs_autofilter12(f, col) {
+            emit_autofilter12(f, col, emit);
+            continue;
+        }
         let i_entry = (col - c1) as u16;
         let mut body = Vec::with_capacity(48);
         body.extend_from_slice(&i_entry.to_le_bytes());
@@ -1243,13 +1449,10 @@ mod tests {
     fn unmodeled_ooxml_and_autofilter12_are_honestly_flagged() {
         assert!(!is_modeled_filter_record(AUTOFILTER12, &[0x7E, 0x08, 0, 0]));
 
-        // >2 allows values -> cannot write losslessly
+        // A value longer than a BIFF8 string -> cannot write losslessly
         let mut wb = Workbook::new_blank();
         let mut f = Filter::new(0, 0, 5, 2);
-        f.allows.insert(
-            0,
-            HashSet::from(["A".into(), "B".into(), "C".into()]),
-        );
+        f.allows.insert(0, HashSet::from(["A".into(), "B".into(), "长".repeat(256)]));
         wb.sheets[0].filter = Some(f);
         assert!(!can_write(&wb));
 
@@ -1259,11 +1462,11 @@ mod tests {
         wb.sheets[0].filter = Some(f2);
         assert!(!can_write(&wb));
 
-        // Date groups -> cannot write losslessly
+        // A day without a month -> cannot write losslessly
         let mut f3 = Filter::new(0, 0, 5, 2);
         f3.date_groups.insert(
             0,
-            vec![DateGroupItem { year: 2026, month: Some(1), day: None }],
+            vec![DateGroupItem { year: 2026, month: None, day: Some(1) }],
         );
         wb.sheets[0].filter = Some(f3);
         assert!(!can_write(&wb));
@@ -1288,6 +1491,44 @@ mod tests {
         ]);
         let (_, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 5, 2)));
         assert!(!all_modeled);
+    }
+
+    /// Bytes as Excel writes them for three ticked values, a blank and three ticked dates.
+    #[test]
+    fn ticked_values_and_dates_match_the_records_of_excel() {
+        let mut wb = Workbook::new_blank();
+        let mut f = Filter::new(0, 0, 30, 2);
+        f.allows.insert(0, HashSet::from(["品1".into(), "a*b".into(), "".into()]));
+        f.allows.insert(2, HashSet::from(["".into()]));
+        f.date_groups.insert(
+            2,
+            vec![
+                DateGroupItem { year: 2026, month: Some(3), day: None },
+                DateGroupItem { year: 2026, month: Some(7), day: Some(7) },
+                DateGroupItem { year: 2025, month: None, day: None },
+            ],
+        );
+        wb.sheets[0].filter = Some(f.clone());
+        assert!(can_write(&wb));
+        let mut records = Vec::new();
+        encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| records.push((tag, body.to_vec())));
+        let tags: Vec<u16> = records.iter().map(|r| r.0).collect();
+        assert_eq!(
+            tags,
+            [0x9B, 0x9D, 0x9E, 0x87E, 0x87F, 0x87F, 0x87F, 0x9E, 0x87E, 0x87F, 0x87F, 0x87F, 0x87F]
+        );
+        let header = [1, 0, 0, 0, 0x1E, 0, 0, 0, 2, 0];
+        let with = |tag: u8, rest: &[u8]| [&[tag, 8][..], &header, rest].concat();
+        assert_eq!(records[3].1, with(0x7E, &[&[0; 14][..], &[3, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 255, 255, 255, 255], &[0; 16]].concat()));
+        assert_eq!(records[5].1, with(0x7F, &[6, 2, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xC1, 0x54, 0x31, 0]));
+        assert_eq!(records[6].1, with(0x7F, &[0x0C, 2, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(records[11].1, with(0x7F, &[0xEA, 7, 7, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]));
+
+        let stream = wrap_sheet_records(&records);
+        assert_eq!(decode_sheet_autofilter(&stream, Some((0, 0, 30, 2))), (Some(f), true));
+        // A list that breaks off is not taken for the whole filter.
+        let stream = wrap_sheet_records(&records[..5]);
+        assert!(!decode_sheet_autofilter(&stream, Some((0, 0, 30, 2))).1);
     }
 
     #[test]

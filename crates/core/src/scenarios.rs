@@ -1309,6 +1309,36 @@ mod tests {
         assert!(!sheet.scenarios_dirty);
     }
 
+    /// A scenario may replace a formula by a number. Results that depend on it follow,
+    /// whether the dependencies are built here or handed over by the caller.
+    #[test]
+    fn summary_rows_follow_inputs_that_replace_formulas() {
+        use crate::model::{Cell, Workbook};
+        let mut wb = Workbook::new_blank();
+        let sheet = &mut wb.sheets[0];
+        let formula = |text: &str| Cell { value: Value::Empty, formula: Some(text.into()) };
+        sheet.set(0, 0, formula("=2*3"));
+        sheet.set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+        sheet.set(0, 2, formula("=A1+B1"));
+        sheet.set(0, 3, formula("=SUM(A1:C1)"));
+        crate::formula::recalc_all(&mut wb);
+        let scenarios: Vec<_> = [("first", (0, 0)), ("second", (0, 1))]
+            .into_iter()
+            .map(|(name, key)| {
+                let mut scenario = Scenario::new(name);
+                scenario.cells.push((key, "1".into()));
+                scenario
+            })
+            .collect();
+        let expected = [[1.0, 11.0, 22.0], [6.0, 7.0, 14.0]].map(|row| row.map(Value::Number).to_vec());
+        let shared = Arc::new(crate::formula::deps::Deps::build(&wb));
+        for deps in [None, Some(shared)] {
+            let rows = evaluate_summary_rows(&wb, 0, &scenarios, &[(0, 0), (0, 2), (0, 3)], deps);
+            assert_eq!(rows, expected);
+        }
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(16.0));
+    }
+
     #[test]
     fn roundtrip_xml() {
         let mut sc = Scenario::new("好的 & 坏的");

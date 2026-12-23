@@ -220,6 +220,8 @@ mod tests {
     fn keeps_previous_version_before_overwrite() {
         let d = tmp_dir("book");
         let f = d.join("book.xlsx");
+        // History lives outside `d` and may be left over from a process with the same id.
+        let _ = std::fs::remove_dir_all(history_dir(&f));
         std::fs::write(&f, b"v1").unwrap();
         let saved = keep_previous(&f).unwrap().expect("应当留一份");
         assert!(saved.exists());
@@ -243,6 +245,7 @@ mod tests {
     fn prune_keeps_newest() {
         let d = tmp_dir("prune");
         let f = d.join("p.xlsx");
+        let _ = std::fs::remove_dir_all(history_dir(&f));
         std::fs::write(&f, b"x").unwrap();
         for i in 0..6 {
             std::fs::write(&f, format!("v{i}")).unwrap();

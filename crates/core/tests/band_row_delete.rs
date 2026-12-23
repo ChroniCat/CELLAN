@@ -264,7 +264,7 @@ fn visible_cells_delete_shrinks_filter_and_pivot_source_with_undo_and_reopen() {
 }
 
 /// `.xls` 的两种保存方式：整本重写要带上收缩后的筛选范围、隐藏行和跨表公式；
-/// 无 `INDEX` 索引的原包增量写回无法重写可变长筛选/公式记录，必须明确拒绝且不动磁盘文件。
+/// 原包增量写回同样如此（CELLAN 写出的表没有 `INDEX` 索引），并保留文件里的其他流。
 #[test]
 fn xls_round_trips_or_refuses_without_touching_the_file() {
     use std::io::Write;
@@ -317,13 +317,20 @@ fn xls_round_trips_or_refuses_without_touching_the_file() {
     sheetcore::xlsx::save(&plain, &wb).unwrap();
     check(&sheetcore::xlsx::load(&plain).unwrap(), &kept);
 
-    let on_disk = std::fs::read(&native).unwrap();
     let mut wb = sheetcore::xlsx::load(&native).unwrap();
     assert!(wb.biff8_source.is_some());
     delete(&mut wb, &visible).unwrap();
-    let error = sheetcore::xlsx::save(&native, &wb).unwrap_err().to_string();
-    assert!(error.contains("缺少 INDEX 索引"), "{error}");
-    assert_eq!(std::fs::read(&native).unwrap(), on_disk);
+    sheetcore::formula::recalc_all(&mut wb);
+    let kept: Vec<f64> = (0..20).map(|i| f64::from(i * 2 + 1)).collect();
+    check(&wb, &kept);
+    sheetcore::xlsx::save(&native, &wb).unwrap();
+    let mut back = sheetcore::xlsx::load(&native).unwrap();
+    sheetcore::formula::recalc_all_force(&mut back);
+    check(&back, &kept);
+    let mut stream = Vec::new();
+    let mut file = cfb::open(&native).unwrap();
+    std::io::Read::read_to_end(&mut file.open_stream("/MsoDataStore/Item1").unwrap(), &mut stream).unwrap();
+    assert_eq!(stream, b"keep");
 }
 
 #[test]

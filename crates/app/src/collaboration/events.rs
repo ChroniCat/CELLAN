@@ -3856,11 +3856,7 @@ impl SheetApp {
                                     continue;
                                 }
                                 let biff8_receipt = self.wb.biff8_source.map(|source| {
-                                    sheetcore::sync::Biff8SaveReceipt {
-                                        prev_source: Some(source),
-                                        new_source: source,
-                                        committed_row_ops: Vec::new(),
-                                    }
+                                    sheetcore::sync::Biff8SaveReceipt::new(Some(source), source, &[])
                                 });
                                 net.notify_saved_receipt_with_biff8(clk, cur, biff8_receipt);
                             }

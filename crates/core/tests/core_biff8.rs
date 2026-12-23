@@ -60,6 +60,8 @@ mod ui152_xls_protect;
 mod xls_af_read_save_fixes;
 #[path = "xls_defined_name_scope.rs"]
 mod xls_defined_name_scope;
+#[path = "xls_excel_acceptance_fixes.rs"]
+mod xls_excel_acceptance_fixes;
 #[path = "xls_formula_cache.rs"]
 mod xls_formula_cache;
 #[path = "xls_p0_data_safety.rs"]

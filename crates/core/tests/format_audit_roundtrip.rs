@@ -74,10 +74,15 @@ fn biff_macro_storage_preserves_existing_amounts_and_refuses_lossy_exports() {
         assert!(format!("{err:#}").contains("VBA"));
         assert!(!target.exists());
     }
-    // A new cell would require changing the record layout of the original.
+    // A new cell changes the record layout of the original. The macros stay.
     book.sheets[0].set(2, 0, num(1.50));
-    assert!(xlsx::save_atomic(&source, &book).is_err());
-    assert_eq!(std::fs::read(source).unwrap(), saved);
+    xlsx::save_atomic(&source, &book).unwrap();
+    assert_macros_kept(&source);
+    let extended = xlsx::load(&source).unwrap();
+    assert!(extended.has_vba);
+    for (at, value) in [((0, 0), 10.25), ((0, 1), 475.50), ((2, 0), 1.50)] {
+        assert_eq!(extended.sheets[0].value(at.0, at.1), Value::Number(value));
+    }
 }
 
 #[test]

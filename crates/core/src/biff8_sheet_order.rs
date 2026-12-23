@@ -133,18 +133,18 @@ impl SheetOrder {
                 wb.biff8_row_ops
                     .iter()
                     .all(|op| op.is_valid_for_sheets(wb.sheets.len())),
-                "整行操作工作表序号无效"
+                "整行、整列操作的工作表序号无效"
             );
             let shifts = crate::model::biff8_row_ops_to_pivot_shifts(&wb.sheets, &wb.biff8_row_ops);
+            let columns = wb.biff8_row_ops.iter().any(|op| op.is_column());
             ensure!(
                 shifts
                     .iter()
-                    .eq(wb.pivot_shifts.iter().filter(|s| s.1 == 0)),
-                "整行操作后的工作表位置发生变化，无法核验操作目标，请另存为 .xlsx"
+                    .eq(wb.pivot_shifts.iter().filter(|s| columns || s.1 == 0)),
+                "整行、整列操作后的工作表位置发生变化，无法核验操作目标，请另存为 .xlsx"
             );
             copy.biff8_row_ops.retain_mut(|op| {
-                let (BiffRowOp::InsertRows { sheet_idx, .. }
-                | BiffRowOp::DeleteRows { sheet_idx, .. }) = op;
+                let sheet_idx = op.sheet_index_mut();
                 *sheet_idx = to_disk[*sheet_idx];
                 *sheet_idx < self.original
             });

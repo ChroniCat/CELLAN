@@ -23,7 +23,8 @@ use std::ops::Range;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StructuralCellEdit {
     Constant(Value),
-    Formula { formula: String, cached: Value },
+    /// `array`: only correct when stored in an `ARRAY` record (see `xls_array`).
+    Formula { formula: String, array: bool, cached: Value },
 }
 
 // BIFF8 record IDs
@@ -2311,34 +2312,11 @@ fn shift_cf12_body_in_place(
     Ok(changed)
 }
 
-fn shift_cf12_body_in_place_seq(
-    body: &mut [u8],
-    globals: &GlobalsContext,
-    target_bof_idx: usize,
-    row_map: &CompiledRowMap,
-    own_sheet_is_target: bool,
-) -> Result<bool> {
+fn shift_cf12_body_with(body: &mut [u8], shift: RgceEdit) -> Result<bool> {
     let ranges = parse_cf12_formula_ranges(body)?;
     let mut changed = false;
-    for r in ranges.cf_formulas {
-        changed |= shift_rgce_in_place_seq(
-            &mut body[r],
-            None,
-            globals,
-            target_bof_idx,
-            row_map,
-            own_sheet_is_target,
-        )?;
-    }
-    for r in ranges.cfvo_formulas {
-        changed |= shift_rgce_in_place_seq(
-            &mut body[r],
-            None,
-            globals,
-            target_bof_idx,
-            row_map,
-            own_sheet_is_target,
-        )?;
+    for r in ranges.cf_formulas.into_iter().chain(ranges.cfvo_formulas) {
+        changed |= shift(&mut body[r], None)?;
     }
     Ok(changed)
 }
@@ -2502,6 +2480,15 @@ fn rewrite_hlink_text_mark(
     own_sheet_is_target: bool,
     shift: RowShift,
 ) -> Result<Option<Vec<u8>>> {
+    rewrite_hlink_text_mark_with(body, |loc| {
+        shift_hyperlink_location_str(loc, target_sheet_name, own_sheet_is_target, shift)
+    })
+}
+
+fn rewrite_hlink_text_mark_with(
+    body: &[u8],
+    edit: impl FnOnce(&str) -> Result<Option<String>>,
+) -> Result<Option<Vec<u8>>> {
     if body.len() < 32 || body.get(8..24) != Some(&HLINK_GUID[..]) {
         return Ok(None);
     }
@@ -2543,7 +2530,7 @@ fn rewrite_hlink_text_mark(
         .take_while(|&u| u != 0)
         .collect();
     let loc = String::from_utf16(&units)?;
-    let Some(new_loc) = shift_hyperlink_location_str(&loc, target_sheet_name, own_sheet_is_target, shift)? else {
+    let Some(new_loc) = edit(&loc)? else {
         return Ok(None);
     };
     let new_units: Vec<u16> = new_loc.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2700,6 +2687,36 @@ fn rewrite_non_target_substream_seq(
     target_sheet_name: &str,
     row_map: &CompiledRowMap,
 ) -> Result<SheetRewrite> {
+    rewrite_foreign_refs(
+        sheet_bytes,
+        dt,
+        &mut |rgce, rgcb| {
+            shift_rgce_in_place_seq(rgce, rgcb, globals, target_bof_idx, row_map, false)
+        },
+        &mut |body| {
+            let mut cur: Option<Vec<u8>> = None;
+            for &sh in &row_map.shifts {
+                let src = cur.as_deref().unwrap_or(body);
+                if let Some(next) = rewrite_hlink_text_mark(src, target_sheet_name, false, sh)? {
+                    cur = Some(next);
+                }
+            }
+            Ok(cur)
+        },
+    )
+}
+
+/// Changes the RPN tokens (and their trailing data) of one formula in place.
+type RgceEdit<'a> = &'a mut dyn FnMut(&mut [u8], Option<&mut [u8]>) -> Result<bool>;
+
+/// Apply one coordinate change to everything in another substream that can refer to the
+/// changed worksheet. `mark` rewrites the body of an `HLINK` with an internal location.
+fn rewrite_foreign_refs(
+    sheet_bytes: &[u8],
+    dt: u8,
+    shift: RgceEdit,
+    mark: &mut dyn FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<SheetRewrite> {
     let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut hlink_replacements: HashMap<usize, Vec<u8>> = HashMap::new();
 
@@ -2729,14 +2746,7 @@ fn rewrite_non_target_substream_seq(
                 if cce > 0 {
                     let mut rgce = body[8..8 + cce].to_vec();
                     let mut rgcb = body[8 + cce..].to_vec();
-                    let changed = shift_rgce_in_place_seq(
-                        &mut rgce,
-                        Some(&mut rgcb),
-                        globals,
-                        target_bof_idx,
-                        row_map,
-                        false,
-                    )?;
+                    let changed = shift(&mut rgce, Some(&mut rgcb))?;
                     if changed {
                         let mut patched = rgce;
                         patched.extend_from_slice(&rgcb);
@@ -2766,26 +2776,12 @@ fn rewrite_non_target_substream_seq(
                         } else if !rgce.is_empty() {
                             if has_cont {
                                 // Only need rgcb if PtgMemArea is present; pass None if no PtgMemArea
-                                let changed = shift_rgce_in_place_seq(
-                                    &mut rgce,
-                                    None,
-                                    globals,
-                                    target_bof_idx,
-                                    row_map,
-                                    false,
-                                )?;
+                                let changed = shift(&mut rgce, None)?;
                                 if changed {
                                     patches.push((body_range.start + 22, rgce));
                                 }
                             } else {
-                                let changed = shift_rgce_in_place_seq(
-                                    &mut rgce,
-                                    Some(&mut rgcb),
-                                    globals,
-                                    target_bof_idx,
-                                    row_map,
-                                    false,
-                                )?;
+                                let changed = shift(&mut rgce, Some(&mut rgcb))?;
                                 if changed {
                                     let mut patched = rgce;
                                     patched.extend_from_slice(&rgcb);
@@ -2805,14 +2801,7 @@ fn rewrite_non_target_substream_seq(
                     ensure!(10 + cce <= body.len(), "跨表 SHRFMLA 截断");
                     let mut rgce = body[10..10 + cce].to_vec();
                     let mut rgcb = body[10 + cce..].to_vec();
-                    let changed = shift_rgce_in_place_seq(
-                        &mut rgce,
-                        Some(&mut rgcb),
-                        globals,
-                        target_bof_idx,
-                        row_map,
-                        false,
-                    )?;
+                    let changed = shift(&mut rgce, Some(&mut rgcb))?;
                     if changed {
                         let mut patched = rgce;
                         patched.extend_from_slice(&rgcb);
@@ -2827,14 +2816,7 @@ fn rewrite_non_target_substream_seq(
                     ensure!(14 + cce <= body.len(), "跨表 ARRAY 截断");
                     let mut rgce = body[14..14 + cce].to_vec();
                     let mut rgcb = body[14 + cce..].to_vec();
-                    let changed = shift_rgce_in_place_seq(
-                        &mut rgce,
-                        Some(&mut rgcb),
-                        globals,
-                        target_bof_idx,
-                        row_map,
-                        false,
-                    )?;
+                    let changed = shift(&mut rgce, Some(&mut rgcb))?;
                     if changed {
                         let mut patched = rgce;
                         patched.extend_from_slice(&rgcb);
@@ -2847,13 +2829,13 @@ fn rewrite_non_target_substream_seq(
                 if let Ok((f1_r, f2_r)) = cf_formula_ranges(body) {
                     if !f1_r.is_empty() {
                         let mut f1 = body[f1_r.clone()].to_vec();
-                        if shift_rgce_in_place_seq(&mut f1, None, globals, target_bof_idx, row_map, false)? {
+                        if shift(&mut f1, None)? {
                             patches.push((body_range.start + f1_r.start, f1));
                         }
                     }
                     if !f2_r.is_empty() {
                         let mut f2 = body[f2_r.clone()].to_vec();
-                        if shift_rgce_in_place_seq(&mut f2, None, globals, target_bof_idx, row_map, false)? {
+                        if shift(&mut f2, None)? {
                             patches.push((body_range.start + f2_r.start, f2));
                         }
                     }
@@ -2874,13 +2856,7 @@ fn rewrite_non_target_substream_seq(
                         break;
                     }
                 }
-                let changed = shift_cf12_body_in_place_seq(
-                    &mut full_body,
-                    globals,
-                    target_bof_idx,
-                    row_map,
-                    false,
-                )?;
+                let changed = shift_cf12_body_with(&mut full_body, shift)?;
                 if changed {
                     let mut off = 0usize;
                     for (chunk_start, chunk_len) in chunks {
@@ -2897,13 +2873,13 @@ fn rewrite_non_target_substream_seq(
                 if let Ok((f1_r, f2_r, _)) = dv_section_offsets(body) {
                     if !f1_r.is_empty() {
                         let mut f1 = body[f1_r.clone()].to_vec();
-                        if shift_rgce_in_place_seq(&mut f1, None, globals, target_bof_idx, row_map, false)? {
+                        if shift(&mut f1, None)? {
                             patches.push((body_range.start + f1_r.start, f1));
                         }
                     }
                     if !f2_r.is_empty() {
                         let mut f2 = body[f2_r.clone()].to_vec();
-                        if shift_rgce_in_place_seq(&mut f2, None, globals, target_bof_idx, row_map, false)? {
+                        if shift(&mut f2, None)? {
                             patches.push((body_range.start + f2_r.start, f2));
                         }
                     }
@@ -2911,14 +2887,7 @@ fn rewrite_non_target_substream_seq(
             }
             HLINK => {
                 let body = &sheet_bytes[body_range.clone()];
-                let mut cur_owned: Option<Vec<u8>> = None;
-                for &sh in &row_map.shifts {
-                    let src = cur_owned.as_deref().unwrap_or(body);
-                    if let Some(nb) = rewrite_hlink_text_mark(src, target_sheet_name, false, sh)? {
-                        cur_owned = Some(nb);
-                    }
-                }
-                if let Some(new_body) = cur_owned
+                if let Some(new_body) = mark(body)?
                     && new_body.as_slice() != body
                 {
                     if new_body.len() == body.len() {
@@ -3825,11 +3794,13 @@ fn emit_mulrk_rec(out: &mut Vec<u8>, rw: u16, col_first: u16, entries: &[(u16, u
 
 /// Compile a `StructuralCellEdit::Formula` into a standalone `FormulaCell` without mutating
 /// Globals `SUPBOOK`/`EXTERNSHEET`/`NAME`.
+#[allow(clippy::too_many_arguments)]
 fn compile_standalone_formula_cell(
     rw: u16,
     col: u16,
     ixfe: u16,
     formula: &str,
+    array: bool,
     cached: &Value,
     globals: &GlobalsContext,
     cur_bof_idx: usize,
@@ -3846,10 +3817,14 @@ fn compile_standalone_formula_cell(
         books: &books,
         extra: Vec::new(),
     };
-    let rgce = compiler
-        .compile(&node)
-        .with_context(|| format!("BIFF8 公式 `{formula}` 编译失败"))?;
-    let rgcb = compiler.extra;
+    let mut rgce = Vec::new();
+    if array {
+        compiler.compile_array_into(&node, &mut rgce)
+    } else {
+        compiler.compile_into(&node, &mut rgce)
+    }
+    .with_context(|| format!("BIFF8 公式 `{formula}` 编译失败"))?;
+    let mut rgcb = compiler.extra;
 
     ensure!(
         externs.entries.len() == orig_externs_len && !externs.addin && names.future.is_empty(),
@@ -3874,6 +3849,23 @@ fn compile_standalone_formula_cell(
         }
     };
 
+    let hosted_array = if array {
+        let col = u8::try_from(col).context("数组公式超出 .xls 的 256 列")?;
+        Some(ArrayDef {
+            rw_first: rw,
+            rw_last: rw,
+            col_first: col,
+            col_last: col,
+            grbit_chn: [0; 6],
+            rgce: std::mem::replace(
+                &mut rgce,
+                crate::xls_array::exp_token(rw, u16::from(col)).to_vec(),
+            ),
+            rgcb: std::mem::take(&mut rgcb),
+        })
+    } else {
+        None
+    };
     Ok(FormulaCell {
         col,
         ixfe,
@@ -3885,8 +3877,8 @@ fn compile_standalone_formula_cell(
         string_recs,
         extra_aux_recs: Vec::new(),
         shr_id: None,
-        array_anchor: None,
-        hosted_array: None,
+        array_anchor: hosted_array.is_some().then_some((rw, col)),
+        hosted_array,
         old_row: rw,
     })
 }
@@ -4038,8 +4030,8 @@ fn preflight_target_sheet_for_row_ops(items: &[TopItem], row_map: &CompiledRowMa
             FEAT if body.len() >= 14 && u16le(body, 12)? == 2 => {
                 bail!("目标工作表含增强保护（FEAT isf=2），不支持 BIFF8 原包插删行");
             }
-            AUTOFILTER12 => {
-                bail!("目标工作表含现代筛选（AUTOFILTER12），不支持 BIFF8 原包插删行");
+            AUTOFILTER12 if !crate::xls_autofilter::is_modeled_filter_record(*id, body) => {
+                bail!("目标工作表含颜色、动态或表格筛选（AUTOFILTER12），不支持 BIFF8 原包插删行");
             }
             SCENARIO => {
                 bail!("目标工作表含方案（SCENARIO），不支持 BIFF8 原包插删行");
@@ -4058,9 +4050,13 @@ fn preflight_target_sheet_for_row_ops(items: &[TopItem], row_map: &CompiledRowMa
             ARRAY_REC if body.len() >= 6 => {
                 let mut r1 = u16le(body, 0)?;
                 let mut r2 = u16le(body, 2)?;
+                let one_cell = r1 == r2 && body[4] == body[5];
                 for &sh in &row_map.shifts {
                     if sh.delete {
                         if sh.intersects_deleted(r1, r2) {
+                            if one_cell {
+                                break; // The whole array leaves with its row.
+                            }
                             bail!("不能通过 BIFF8 原包删行删除与数组公式（ARRAY）重叠的行");
                         }
                     } else if u32::from(r1) < sh.at && sh.at <= u32::from(r2) {
@@ -4120,6 +4116,19 @@ fn preflight_target_sheet_for_row_ops(items: &[TopItem], row_map: &CompiledRowMa
 /// Rewrite Escher `MSODRAWING` (+ immediate `CONTINUE`) `ClientAnchor (0xF010)` records in-place
 /// across `items` (both pre-cell and post-cell top-level records) for a sequence of `RowShift`s.
 fn patch_sheet_msodrawings_seq(items: &mut [TopItem], shifts: &[RowShift]) -> Result<()> {
+    edit_sheet_drawings(items, &mut |anchor| {
+        for &sh in shifts {
+            shift_client_anchor(anchor, sh)?;
+        }
+        Ok(())
+    })
+}
+
+/// Visit the 18-byte `ClientAnchor` of every drawing object of a worksheet.
+fn edit_sheet_drawings(
+    items: &mut [TopItem],
+    visit: &mut impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<()> {
     let mut segs: Vec<(usize, Range<usize>)> = Vec::new();
     let mut escher_buf: Vec<u8> = Vec::new();
     let mut in_mso = false;
@@ -4147,12 +4156,7 @@ fn patch_sheet_msodrawings_seq(items: &mut [TopItem], shifts: &[RowShift]) -> Re
         return Ok(());
     }
 
-    walk_escher_client_anchors(&mut escher_buf, &mut |anchor| {
-        for &sh in shifts {
-            shift_client_anchor(anchor, sh)?;
-        }
-        Ok(())
-    })?;
+    walk_escher_client_anchors(&mut escher_buf, visit)?;
 
     for (idx, range) in segs {
         if let TopItem::Record { body, .. } = &mut items[idx] {
@@ -4375,6 +4379,7 @@ fn transform_target_non_cell_items(
 
     let mut out = Vec::with_capacity(items.len());
     let mut window_frozen = false;
+    let mut in_filter12 = false;
     let mut active_cf: Option<ActiveCf> = None;
     let mut active_cf12: Option<ActiveCf> = None;
     let mut condfmt_info_by_nid: HashMap<u16, Option<CondFmtRelocInfo>> = HashMap::new();
@@ -4419,7 +4424,21 @@ fn transform_target_non_cell_items(
             bail!("CONDFMT12/CFEx(fIsCF12!=0) 缺少对应的 CF12 记录");
         }
 
+        let continues_filter = std::mem::take(&mut in_filter12)
+            && matches!(&item, TopItem::Record { id, .. } if *id == CONTINUE_FRT12);
         match item {
+            // The filtered range is repeated in the header of every record.
+            TopItem::Record { id, mut body } if id == AUTOFILTER12 || continues_filter => {
+                ensure!(body.len() >= 12, "AUTOFILTER12 记录过短");
+                let (r1, r2) = (u16le(&body, 4)?, u16le(&body, 6)?);
+                let (r1, r2) = shift
+                    .map_row_range_pin_bottom(r1, r2)?
+                    .context("不能通过 BIFF8 原包删行清空筛选区")?;
+                write_u16le(&mut body, 4, r1);
+                write_u16le(&mut body, 6, r2);
+                in_filter12 = true;
+                out.push(TopItem::Record { id, body });
+            }
             TopItem::NestedSubstream { mut bytes } => {
                 // Shift any BRAI (0x1051) inside nested charts referencing target_bof_idx.
                 let mut q = 0usize;
@@ -5821,7 +5840,7 @@ fn rewrite_sheet_with_edits(
                     }
                     Ok(true)
                 }
-                StructuralCellEdit::Formula { formula, cached } => {
+                StructuralCellEdit::Formula { formula, array, cached } => {
                     if was_labelsst {
                         *sst_delta -= 1;
                     }
@@ -5830,6 +5849,7 @@ fn rewrite_sheet_with_edits(
                         col,
                         ixfe,
                         formula,
+                        *array,
                         cached,
                         globals,
                         cur_bof_idx,
@@ -6161,6 +6181,7 @@ fn apply_single_row_op(
                 pin_bottom_on_delete,
             },
         ),
+        BiffRowOp::InsertCols { .. } | BiffRowOp::DeleteCols { .. } => unreachable!(),
     };
     if shift.count == 0 {
         return Ok(stream.to_vec());
@@ -6349,9 +6370,7 @@ pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     let active_ops: Vec<BiffRowOp> = ops
         .iter()
         .copied()
-        .filter(|op| match *op {
-            BiffRowOp::InsertRows { count, .. } | BiffRowOp::DeleteRows { count, .. } => count > 0,
-        })
+        .filter(|op| op.span().2 > 0)
         .collect();
     let has_any_edits = sheet_edits.iter().any(|m| !m.is_empty());
     let has_any_style_origins = sheet_style_origins.iter().any(|m| !m.is_empty());
@@ -6406,33 +6425,14 @@ pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     // Group consecutive ops targeting the same sheet into coalesced runs.
     let mut sheet_runs: Vec<(usize, Vec<RowShift>)> = Vec::new();
     for op in active_ops {
-        let (sheet_idx, shift) = match op {
-            BiffRowOp::InsertRows {
-                sheet_idx,
-                at,
-                count,
-            } => (
-                sheet_idx,
-                RowShift {
-                    at,
-                    count,
-                    delete: false,
-                    pin_bottom_on_delete: false,
-                },
-            ),
-            BiffRowOp::DeleteRows {
-                sheet_idx,
-                at,
-                count,
-            } => (
-                sheet_idx,
-                RowShift {
-                    at,
-                    count,
-                    delete: true,
-                    pin_bottom_on_delete,
-                },
-            ),
+        ensure!(!op.is_column(), "整列操作应先于整行操作写回");
+        let (sheet_idx, at, count) = op.span();
+        let delete = op.is_delete();
+        let shift = RowShift {
+            at,
+            count,
+            delete,
+            pin_bottom_on_delete: delete && pin_bottom_on_delete,
         };
         ensure!(
             shift.at <= MAX_BIFF8_ROW && shift.count <= MAX_BIFF8_ROW + 1,
@@ -6599,6 +6599,9 @@ pub(crate) fn apply_row_ops_to_stream(
     )
 }
 
+#[path = "biff8_columns.rs"]
+pub(crate) mod columns;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6746,6 +6749,7 @@ mod tests {
         edits[0].insert(
             (10, 5),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=D11*E11".to_string(),
                 cached: Value::Number(14814.72),
             },
@@ -6753,6 +6757,7 @@ mod tests {
         edits[0].insert(
             (10, 6),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=VLOOKUP(C11,辅助参数!$A$2:$C$5,3,FALSE)".to_string(),
                 cached: Value::Number(0.13),
             },
@@ -6760,6 +6765,7 @@ mod tests {
         edits[0].insert(
             (10, 7),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=ROUND(F11*(1+G11),2)".to_string(),
                 cached: Value::Number(16740.63),
             },
@@ -6975,6 +6981,7 @@ mod tests {
         edits[3].insert(
             (4, 4),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=C5-D5".to_string(),
                 cached: Value::Number(380.0),
             },
@@ -7248,6 +7255,7 @@ mod tests {
         bad_edits[0].insert(
             (10, 5),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=XLOOKUP(A11,A5:A10,F5:F10)".to_string(),
                 cached: Value::Number(0.0),
             },
@@ -7428,6 +7436,7 @@ mod tests {
         edits[0].insert(
             (11, 5),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=ROUND(D12*E12*0.95,2)".to_string(),
                 cached: Value::Number(1000.0),
             },
@@ -7436,6 +7445,7 @@ mod tests {
         edits[0].insert(
             (10, 8),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=IF(D11>0,\"已核对\",\"待核对\")".to_string(),
                 cached: Value::Text("已核对".into()),
             },
@@ -7582,6 +7592,7 @@ mod tests {
         edits[3].insert(
             (4, 4),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=C5-D5".into(),
                 cached: Value::Number(480.0),
             },
@@ -8434,6 +8445,7 @@ mod tests {
         inv_edits[0].insert(
             (10, 5),
             StructuralCellEdit::Formula {
+                array: false,
                 formula: "=D11*E11".into(),
                 cached: Value::Number(3500.0),
             },

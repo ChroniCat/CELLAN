@@ -3943,7 +3943,7 @@ pub(super) fn write_with_style_receipt(
         |mut writer, tp| {
             writer.flush()?;
             drop(writer);
-            tp.persist(target)?;
+            crate::patch::persist_staged(tp, target)?;
             Ok(())
         },
     )

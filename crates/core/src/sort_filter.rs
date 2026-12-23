@@ -5244,6 +5244,17 @@ impl Filter {
             || self.multi_color_filters.values().any(|v| !v.is_empty())
     }
 
+    /// 该列是否带有任何筛选条件
+    pub(crate) fn has_active_on(&self, col: u32) -> bool {
+        self.allows.contains_key(&col)
+            || self.criteria.contains_key(&col)
+            || self.date_groups.contains_key(&col)
+            || self.color_filters.contains_key(&col)
+            || self.multi_color_filters.contains_key(&col)
+            || self.top_filters.contains_key(&col)
+            || self.dynamic_filters.contains_key(&col)
+    }
+
     /// 任意列是否存在活动筛选
     pub fn has_any_active(&self) -> bool {
         !self.allows.is_empty()

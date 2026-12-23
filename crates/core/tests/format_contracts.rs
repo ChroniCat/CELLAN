@@ -1746,7 +1746,7 @@ fn cat1_autofilter_xlsx_full_roundtrip_and_biff8_explicit_contract_s0_s1_s2_s3()
     assert!(wb.sheets[0].hidden_rows_user.contains(&6));
 
     // M2: BIFF8 natively supports 1-value `allows` + numeric `Ge` AutoFilter with zero warnings,
-    // while advanced OOXML-only filters (>2 allows) MUST still emit explicit compatibility warnings.
+    // while advanced OOXML-only filters (cell colours) MUST still emit explicit compatibility warnings.
     let warns = xls_write::compatibility_warnings(&wb);
     assert!(
         warns.is_empty(),
@@ -1754,12 +1754,8 @@ fn cat1_autofilter_xlsx_full_roundtrip_and_biff8_explicit_contract_s0_s1_s2_s3()
     );
     {
         let mut ooxml_only = wb.clone();
-        ooxml_only.sheets[0].filter.as_mut().unwrap().allows.insert(
-            0,
-            ["华东".to_owned(), "华北".to_owned(), "华南".to_owned()]
-                .into_iter()
-                .collect(),
-        );
+        ooxml_only.sheets[0].filter.as_mut().unwrap().color_filters
+            .insert(0, ColorFilter::Fill(Some([255, 0, 0])));
         let warns_ooxml = xls_write::compatibility_warnings(&ooxml_only);
         assert!(
             warns_ooxml.iter().any(|w| w.contains("筛选")),
@@ -3088,10 +3084,10 @@ fn cat3_biff8_grid_text_note_formula_and_protection_limits_preserve_original_byt
         assert_rejected_and_intact(&wb, "text_32768_formula_cache", "32767");
     }
 
-    // 5. Unrepresentable BIFF8 formula syntax (`@` implicit intersection, `#` dynamic spill ref)
+    // 5. Unrepresentable BIFF8 formula syntax (`#` dynamic spill ref)
     {
         for (label, formula) in [
-            ("formula_implicit_at", "=@A1"),
+            ("formula_implicit_spill", "=@A1#"),
             ("formula_spill_hash", "=SUM(A1#)"),
         ] {
             let mut wb = baseline.clone();
@@ -3212,12 +3208,7 @@ fn cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_origi
                 "autofilter",
                 Box::new(|w| {
                     let mut f = Filter::new(0, 0, 2, 0);
-                    f.allows.insert(
-                        0,
-                        ["A".to_owned(), "B".to_owned(), "C".to_owned()]
-                            .into_iter()
-                            .collect(),
-                    );
+                    f.color_filters.insert(0, ColorFilter::Fill(Some([255, 0, 0])));
                     w.sheets[0].filter = Some(f);
                 }),
             ),

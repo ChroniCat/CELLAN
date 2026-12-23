@@ -1467,21 +1467,6 @@ pub(crate) fn apply_local_structural(
         ctx.status
             .push_str(&format!("；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"));
     }
-    if ctx.net.is_none()
-        && ctx.wb.biff8_source.is_some()
-        && matches!(op, Structural::InsertCols { .. } | Structural::DeleteCols { .. })
-    {
-        let reason = match op {
-            Structural::InsertCols { .. } => "插入列",
-            _ => "删除列",
-        };
-        let (tail, _) = crate::doc_io::xls_bounds_guard::biff8_structural_ceiling_notice(
-            ctx.wb,
-            ctx.doc_uid,
-            reason,
-        );
-        ctx.status.push_str(&tail);
-    }
     if effects.detached_sources {
         ctx.status
             .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");

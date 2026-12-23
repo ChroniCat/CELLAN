@@ -74,6 +74,7 @@ const BLANK: u16 = 0x0201;
 const BOOLERR: u16 = 0x0205;
 const MERGEDCELLS: u16 = 0x00E5;
 const FORMULA: u16 = 0x0006;
+const ARRAY_REC: u16 = 0x0221;
 const STRING: u16 = 0x0207;
 const SUPBOOK: u16 = 0x01AE;
 const EXTERNSHEET: u16 = 0x0017;
@@ -655,6 +656,26 @@ struct XfKey {
     hidden: bool,
 }
 
+fn push_formula_rec(
+    out: &mut Vec<u8>,
+    (row, col, xf): (u16, u16, u16),
+    cached: &[u8; 8],
+    rgce: &[u8],
+    rgcb: &[u8],
+) {
+    let s = begin_rec(out, FORMULA);
+    push_u16(out, row);
+    push_u16(out, col);
+    push_u16(out, xf);
+    out.extend_from_slice(cached);
+    push_u16(out, 0); // grbit
+    push_u32(out, 0); // chn
+    push_u16(out, rgce.len() as u16);
+    out.extend_from_slice(rgce);
+    out.extend_from_slice(rgcb);
+    end_rec(out, s);
+}
+
 /// FORMULA 记录里的 8 字节缓存值（MS-XLS Xnum）；文本还要跟一条 STRING 记录。
 ///
 /// 布局：非数值结果把 **num[6..8] 写成 0xFFFF**，num[0] = 类型（0 串/1 布尔/2 错误/3 空），
@@ -1039,6 +1060,7 @@ fn sheet_stream(
     calc_manual: bool,
     next_table_id: &mut u32,
     seen_table_names: &mut std::collections::HashSet<String>,
+    array_cells: &HashMap<(u32, u32), crate::xls_array::ArrayCell>,
 ) -> Result<Vec<u8>> {
     let mut cf_tail = Vec::new();
     if !sheet.cf.blocks.is_empty() {
@@ -1108,6 +1130,7 @@ fn sheet_stream(
             calc_manual,
             &cf_tail,
             &table_tail,
+            array_cells,
         );
     }
 
@@ -1135,6 +1158,7 @@ fn sheet_stream(
         calc_manual,
         &cf_tail,
         &table_tail,
+        array_cells,
     )
 }
 
@@ -1349,6 +1373,7 @@ fn sheet_stream_with_xf(
     calc_manual: bool,
     cf_tail: &[u8],
     table_tail: &[u8],
+    array_cells: &HashMap<(u32, u32), crate::xls_array::ArrayCell>,
 ) -> Result<Vec<u8>> {
     let use_parallel_bands = !sheet.has_formulas()
         && ro_xf_table.is_some()
@@ -1433,9 +1458,15 @@ fn sheet_stream_with_xf(
         push_u16(&mut out, c as u16);
         // 像素 → 字符数（内部 px 含 5px 内边距：BIFF 只存字符数）
         let chars = ((w - 5.0) / 8.0).max(0.0);
-        push_u16(&mut out, (chars * 256.0).round().min(65535.0) as u16);
+        let custom = sheet.cols.custom_size_at(c).is_some() || w != crate::layout::DEFAULT_COL_W;
+        push_u16(&mut out, if custom {
+            (chars * 256.0).round().min(65535.0) as u16
+        } else {
+            crate::xls_layout::DEFAULT_COLDX
+        });
         push_u16(&mut out, sheet.col_styles.get(&c).copied().map(&mut *cell_xf).unwrap_or(0x0F));
-        push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)));
+        let user_set = if custom { crate::xls_layout::COL_USER_SET } else { 0 };
+        push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)) | user_set);
         push_u16(&mut out, 0);
         end_rec(&mut out, s);
     }
@@ -1877,11 +1908,26 @@ fn sheet_stream_with_xf(
             end_rec(&mut out, s);
             continue;
         };
+        let array_cell = if array_cells.is_empty() { None } else { array_cells.get(&(r, c)) };
+        if let Some(&crate::xls_array::ArrayCell::Member(anchor_row, anchor_col)) = array_cell {
+            flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
+            let (cached, follow) = cached_value(cell.value().as_ref());
+            let token = crate::xls_array::exp_token(anchor_row as u16, anchor_col as u16);
+            push_formula_rec(&mut out, (r as u16, c as u16, xf), &cached, &token, &[]);
+            if let Some(sr) = follow {
+                write_biff_string_rec(&mut out, &sr);
+            }
+            continue;
+        }
         if let Some(text) = cell.formula() {
             flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
             extra_buf.clear();
+            let array_rect = match array_cell {
+                Some(&crate::xls_array::ArrayCell::Anchor(rect)) => Some(rect),
+                _ => None,
+            };
             let cidx = c as usize;
-            let cache_hit = col_formula_cache
+            let cache_hit = array_rect.is_none() && col_formula_cache
                 .get(cidx)
                 .and_then(|slot| slot.as_ref())
                 .is_some_and(|tmpl| {
@@ -1911,7 +1957,13 @@ fn sheet_stream_with_xf(
                     books,
                     extra: std::mem::take(&mut extra_buf),
                 };
-                comp.compile_into(&node, &mut tokens_buf).map_err(|e| {
+                let compiled = if array_rect.is_some() {
+                    tokens_buf.clear();
+                    comp.compile_array_into(&node, &mut tokens_buf)
+                } else {
+                    comp.compile_into(&node, &mut tokens_buf)
+                };
+                compiled.map_err(|e| {
                     anyhow::anyhow!(
                         "{}!{} 的公式 {text} 写不进 .xls：{e}",
                         sheet.name,
@@ -1919,7 +1971,7 @@ fn sheet_stream_with_xf(
                     )
                 })?;
                 extra_buf = comp.extra;
-                if extra_buf.is_empty() && cidx < 256 {
+                if array_rect.is_none() && extra_buf.is_empty() && cidx < 256 {
                     if let Some(rel_rows) = crate::xls_formula::extract_rel_row_slots(&tokens_buf) {
                         if col_formula_cache.len() <= cidx {
                             col_formula_cache.resize_with(cidx + 1, || None);
@@ -1934,18 +1986,17 @@ fn sheet_stream_with_xf(
             }
             let val = cell.value();
             let (cached, follow) = cached_value(val.as_ref());
-            let s = begin_rec(&mut out, FORMULA);
-            push_u16(&mut out, r as u16);
-            push_u16(&mut out, c as u16);
-            push_u16(&mut out, xf);
-            out.extend_from_slice(&cached);
-            push_u16(&mut out, 0); // grbit
-            push_u32(&mut out, 0); // chn
-            push_u16(&mut out, tokens_buf.len() as u16);
-            out.extend_from_slice(&tokens_buf);
-            // 数组常量的值跟在记号流后面（rgcb）
-            out.extend_from_slice(&extra_buf);
-            end_rec(&mut out, s);
+            let at = (r as u16, c as u16, xf);
+            if let Some((r1, c1, r2, c2)) = array_rect {
+                let token = crate::xls_array::exp_token(r as u16, c as u16);
+                push_formula_rec(&mut out, at, &cached, &token, &[]);
+                let rect = (r1 as u16, c1 as u8, r2 as u16, c2 as u8);
+                let body = crate::xls_array::array_record(rect, &tokens_buf, &extra_buf)?;
+                rec(&mut out, ARRAY_REC, &body);
+            } else {
+                // 数组常量的值跟在记号流后面（rgcb）
+                push_formula_rec(&mut out, at, &cached, &tokens_buf, &extra_buf);
+            }
             if let Some(sr) = follow {
                 write_biff_string_rec(&mut out, &sr);
             }
@@ -2189,7 +2240,7 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     let mut has_tbs = false;
     let mut has_threads = false;
     let mut has_spills = false;
-    let mut has_arrays = false;
+    let mut has_unstorable_arrays = false;
     let mut has_scenarios = false;
     let mut has_diff_hf = false;
     let mut has_watermark = false;
@@ -2218,8 +2269,8 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
         has_pics |= !sh.pictures.is_empty();
         has_tbs |= !sh.textboxes.is_empty();
         has_threads |= !sh.threads.is_empty();
-        has_spills |= !sh.spilled.is_empty();
-        has_arrays |= !sh.arrays.is_empty();
+        has_spills |= crate::xls_array::has_dynamic_spill(sh);
+        has_unstorable_arrays |= !crate::xls_array::arrays_storable(sh);
         has_scenarios |= !sh.scenarios.is_empty();
         has_diff_hf |= sh.page.different_first_page
             || sh.page.different_odd_even
@@ -2241,7 +2292,7 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
         warns.push("嵌入式单元格图片（DISPIMG）在旧版 .xls 中不会被保留".into());
     }
     if !crate::xls_autofilter::can_write(wb) {
-        warns.push("部分高级筛选条件（多于 2 项勾选、颜色/日期分组/动态筛选等）无法写入旧版 .xls，隐藏的行仍保留".into());
+        warns.push("部分高级筛选条件（按颜色筛选、高于平均值等动态筛选，或勾选超过 10000 项）无法写入旧版 .xls，隐藏的行仍保留".into());
     }
     if wb.sheets.iter().any(|s|s.hyperlinks.iter().any(|(&(r,c),h)|crate::xls_hyperlink::encode(r,c,h).is_none())) {
         warns.push("部分超链接及其提示文本无法写入旧版 .xls".into());
@@ -2277,8 +2328,11 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     if has_sparks {
         warns.push("迷你图（Sparklines）在旧版 .xls 中不支持，将被丢弃".into());
     }
-    if has_spills || has_arrays {
-        warns.push("动态数组溢出、旧式数组与模拟运算表在 .xls 中仅保留当前计算结果".into());
+    if has_spills {
+        warns.push("动态数组溢出在 .xls 中会改存为固定区域的数组公式，以后不会随结果自动增减行列".into());
+    }
+    if has_unstorable_arrays {
+        warns.push("模拟运算表和无法改写的数组区域在 .xls 中仅保留当前计算结果".into());
     }
     if has_scenarios {
         warns.push("方案管理器（Scenarios）在旧版 .xls 写入器中不会被保留".into());
@@ -2400,6 +2454,8 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
 }
 
 fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
+    let trimmed=crate::xls_layout::within_xls_columns(wb);
+    let wb=trimmed.as_ref().unwrap_or(wb);
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
     if has_modern_protection_for_xls(wb) {
         bail!("旧版 XLS 无法保留此工作簿的现代密码或允许编辑的区域，请另存为 XLSX");
@@ -2580,6 +2636,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
 
     let note_drawings = notes::NoteDrawings::new(wb)?;
     let sst = XlsSst::from_workbook(wb, &mut tables)?;
+    let range_names = crate::xls_array::RangeNames::new(wb);
     let mut next_table_id = 1u32;
     let mut seen_table_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let parallel_indices: Vec<usize> = wb
@@ -2661,6 +2718,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                 wb.calc_manual,
                 &[],
                 &[],
+                &HashMap::new(),
             );
             *par_out[pos].lock().unwrap() = Some(res);
         });
@@ -2701,6 +2759,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                 wb.calc_manual,
                 &mut next_table_id,
                 &mut seen_table_names,
+                &crate::xls_array::plan(wb, &range_names, i),
             )
             .with_context(|| {
                 format!(
@@ -2730,6 +2789,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                 wb.calc_manual,
                 &mut next_table_id,
                 &mut seen_table_names,
+                &crate::xls_array::plan(wb, &range_names, i),
             )
             .with_context(|| {
                 format!(
@@ -2804,6 +2864,12 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     g.extend_from_slice(TPL_FONTS_XFS);
 
     let base_xfs = tables.base_xfs;
+    anyhow::ensure!(
+        tables.formats.len() <= crate::xls_style::MAX_CUSTOM_FORMATS,
+        "工作簿用了 {} 种自定义数字格式，.xls 最多保存 {} 种，超出后 Excel 会丢失格式或打不开文件。请合并相近的格式，或另存为 .xlsx",
+        tables.formats.len(),
+        crate::xls_style::MAX_CUSTOM_FORMATS
+    );
     for (id, code) in &tables.formats {
         let mut b = Vec::with_capacity(5 + code.len() * 2);
         b.extend_from_slice(&w16(*id));
@@ -3221,21 +3287,21 @@ mod tests {
         wb.sheets[0].name = "Data".into();
         wb.sheets[0].set(0, 0, crate::model::Cell {
             value: Value::Number(7.0),
-            formula: Some("=@A1".into()),
+            formula: Some("=SUM(A1#)".into()),
         });
-        let err = write(&target, &wb).expect_err("隐式交集不能写 .xls");
+        let err = write(&target, &wb).expect_err("溢出引用不能写 .xls");
         let text = format!("{err:#}");
         assert!(text.contains("兼容提示"), "应给兼容提示：{text}");
         assert!(text.contains("Data!A1"), "应指出单元格：{text}");
         assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL", "失败不得覆盖目标");
-        assert_eq!(wb.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=@A1"));
+        assert_eq!(wb.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=SUM(A1#)"));
         assert_eq!(wb.sheets[0].value(0, 0), Value::Number(7.0));
 
         // 同一工作簿用 xlsx 保存仍保留公式和缓存，不是只在内存里假装。
         let xlsx = dir.join("keep.xlsx");
         crate::xlsx::save(&xlsx, &wb).unwrap();
         let back = crate::xlsx::load(&xlsx).unwrap();
-        assert_eq!(back.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=@A1"));
+        assert_eq!(back.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=SUM(A1#)"));
         assert_eq!(back.sheets[0].value(0, 0), Value::Number(7.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3672,6 +3738,7 @@ mod tests {
             false,
             &[],
             &[],
+            &HashMap::new(),
         )
         .expect("parallel styled sheet_stream must succeed");
 
@@ -3693,6 +3760,7 @@ mod tests {
             false,
             &mut next_table_id,
             &mut seen_table_names,
+            &HashMap::new(),
         )
         .expect("sheet_stream must succeed");
         // Also compare directly against forced-sequential `ro_xf_table: None`.
@@ -3711,6 +3779,7 @@ mod tests {
             false,
             &[],
             &[],
+            &HashMap::new(),
         )
         .expect("forced sequential sheet_stream_with_xf must succeed");
         assert_eq!(par_bytes, forced_seq_bytes, "styled parallel banding must match sequential BIFF8 stream byte-for-byte");

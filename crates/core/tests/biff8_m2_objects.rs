@@ -250,12 +250,17 @@ fn m2_autofilter_native_roundtrip_hidden_rows_and_wps_fixture() {
     );
     assert!(!recon.sheets[0].hidden_rows.is_empty());
 
-    // Unmodeled AutoFilter features MUST honestly warn
+    // Any number of ticked values can be stored; a value over 255 characters cannot.
     let mut bad_wb = Workbook::new_blank();
     let mut f_many = Filter::new(0, 0, 5, 1);
     f_many
         .allows
         .insert(0, HashSet::from(["A".into(), "B".into(), "C".into()]));
+    bad_wb.sheets[0].filter = Some(f_many.clone());
+    assert!(xls_write::compatibility_warnings(&bad_wb).is_empty());
+
+    // Unmodeled AutoFilter features MUST honestly warn
+    f_many.allows.get_mut(&0).unwrap().insert("长".repeat(256));
     bad_wb.sheets[0].filter = Some(f_many);
     assert!(xls_write::compatibility_warnings(&bad_wb).iter().any(|w| w.contains("筛选")));
 
@@ -269,6 +274,9 @@ fn m2_autofilter_native_roundtrip_hidden_rows_and_wps_fixture() {
         0,
         vec![DateGroupItem { year: 2026, month: Some(4), day: None }],
     );
+    bad_wb.sheets[0].filter = Some(f_dg.clone());
+    assert!(xls_write::compatibility_warnings(&bad_wb).is_empty());
+    f_dg.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: None, day: Some(4) }]);
     bad_wb.sheets[0].filter = Some(f_dg);
     assert!(xls_write::compatibility_warnings(&bad_wb).iter().any(|w| w.contains("筛选")));
 

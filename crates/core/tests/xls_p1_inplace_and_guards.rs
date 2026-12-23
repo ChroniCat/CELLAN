@@ -356,13 +356,12 @@ fn biff8_external_links_runtime_abs_and_itemized_metadata_drift_errors() {
     let clean_bytes = std::fs::read(&path).unwrap();
 
     // Verify itemized attribution for high-frequency unsupported metadata edits
-    // (BIFF8-incompatible >2 checkbox AutoFilter, unsupported FileMoniker URI hyperlink, DV, and defined names).
+    // (BIFF8-incompatible colour AutoFilter, unsupported FileMoniker URI hyperlink, DV, and defined names).
     let mut with_filter = wb.clone();
     let mut unsupported_filter = Filter::new(0, 0, 5, 1);
-    unsupported_filter.allows.insert(
-        0,
-        std::collections::HashSet::from(["A".into(), "B".into(), "C".into()]),
-    );
+    unsupported_filter
+        .color_filters
+        .insert(0, sheetcore::sort_filter::ColorFilter::Fill(Some([255, 0, 0])));
     with_filter.sheets[0].filter = Some(unsupported_filter);
     let err_filter = format!("{:#}", xlsx::save_atomic(&path, &with_filter).unwrap_err());
     assert!(err_filter.contains("自动筛选"), "got: {err_filter}");

@@ -101,6 +101,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         protect_dirty,
         protected_ranges_dirty,
         rich_dirty,
+        biff8_source_rich,
         hyperlinks_dirty,
         sparklines_dirty,
         textboxes_dirty,
@@ -205,6 +206,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(protect_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(protected_ranges_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(rich_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(biff8_source_rich, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(hyperlinks_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(sparklines_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(textboxes_dirty, FieldCoordPolicy::DerivedOrDirty);

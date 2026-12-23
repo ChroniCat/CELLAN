@@ -352,6 +352,7 @@ pub(crate) fn append(
     let mut sst = SstAppender::from_stream(&staged, &layout)?;
     let mut rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
     let mut new_filter_dbs: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
+    let range_names = crate::xls_array::RangeNames::new(wb);
     for (si, sheet) in wb.sheets.iter().enumerate().skip(first_new) {
         let autofilter = sheet.filter.as_ref().map(|f| {
             new_filter_dbs.push((si, f.range));
@@ -395,11 +396,17 @@ pub(crate) fn append(
                 None => CellValuePatch::KeepValue,
                 Some(cell) => match cell.formula() {
                     Some(f) => {
-                        let (rgce, rgcb) = formulas.compile_formula(si, f)?;
+                        let cached = cell.value().into_owned();
+                        let at = (pos.row, pos.col);
+                        let array = crate::xls_array::scalar_needs_array(
+                            wb, &range_names, si, at, f, &cached,
+                        );
+                        let (rgce, rgcb) = formulas.compile_formula(si, f, array)?;
                         CellValuePatch::Formula {
                             rgce,
                             rgcb,
-                            cached: cell.value().into_owned(),
+                            array,
+                            cached,
                         }
                     }
                     None => CellValuePatch::Constant(cell.value().into_owned()),

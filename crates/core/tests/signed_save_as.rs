@@ -62,7 +62,10 @@ fn a_separately_named_copy_keeps_edits_and_only_the_original_keeps_its_signature
     wb.file_sharing = None;
     let mut changed = std::fs::read(&copy).unwrap();
     changed.extend_from_slice(b"external version");
-    std::fs::write(&copy, &changed).unwrap();
+    // Other programs replace the file as well, and a scanner may still have the old one mapped.
+    let staged = dir.path().join("staged.xlsx");
+    std::fs::write(&staged, &changed).unwrap();
+    std::fs::rename(&staged, &copy).unwrap();
     assert!(xlsx::save_atomic(&copy, &wb).unwrap_err().to_string().contains("其他进程"));
     assert_eq!(std::fs::read(&copy).unwrap(), changed);
 }

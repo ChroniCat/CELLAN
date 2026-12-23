@@ -108,6 +108,8 @@ pub mod clipboard_xmlss;
 pub mod revision;
 pub mod audit;
 pub mod xlinks;
+pub(crate) mod implicit_cells;
+pub(crate) mod xls_array;
 pub mod xls_layout;
 mod xls_hyperlink;
 pub mod xls_style;
@@ -130,6 +132,7 @@ pub(crate) use xlsx::biff8_rowblock;
 pub(crate) mod biff8_cfb;
 pub(crate) mod biff8_added_sheets;
 pub(crate) mod biff8_note_add;
+pub(crate) mod biff8_results;
 pub(crate) mod biff8_pivot;
 pub(crate) mod biff8_pivot_read;
 pub(crate) mod biff8_pivot_extra;
@@ -821,6 +824,9 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return std::borrow::Cow::Borrowed(text);
+    }
+    if let std::borrow::Cow::Owned(stored) = crate::implicit_cells::ooxml_text(text) {
+        return std::borrow::Cow::Owned(add_fn_prefixes_with_names(&stored, formula_names));
     }
 
     #[inline]
@@ -1860,7 +1866,7 @@ fn parse_whole_row_range_at(bytes: &[u8], start: usize) -> Option<(usize, bool)>
 /// whitespace (intersection operator) while collapsing cell coordinates, sheet qualifiers,
 /// and string literal contents. Returns `false` on exotic constructs so the caller runs
 /// exact parsing directly.
-fn canonicalize_dynamic_meta_shape(body: &str, out: &mut String) -> bool {
+pub(crate) fn canonicalize_dynamic_meta_shape(body: &str, out: &mut String) -> bool {
     out.clear();
     if body.len() > 256 {
         return false;
@@ -2021,6 +2027,11 @@ fn formula_needs_dynamic_meta_exact(body: &str) -> bool {
     let Ok(node) = crate::formula::parse(&shaped) else {
         return false;
     };
+    if crate::implicit_cells::has_implicit(&node)
+        && crate::implicit_cells::ordinary_form(&node).is_some()
+    {
+        return false; // `=@ROW(A1:A5)`: stored without `@` as an ordinary formula.
+    }
     fn arg_accepts_range(up: &str, idx: usize) -> bool {
         match up {
             "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "COUNTBLANK" | "MAX" | "MAXA"

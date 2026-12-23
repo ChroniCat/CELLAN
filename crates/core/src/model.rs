@@ -1826,6 +1826,8 @@ pub struct Sheet {
     pub rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     /// 富文本被改过
     pub rich_dirty: bool,
+    /// 原 .xls 里的富文本（读入或保存后更新）。改写格子只会去掉其中的条目，仍可原包写回。
+    pub(crate) biff8_source_rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     /// 单元格超链接
     pub hyperlinks: CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>,
     pub hyperlinks_dirty: bool,
@@ -2034,6 +2036,7 @@ impl Sheet {
             protected_ranges_dirty: false,
             rich: Default::default(),
             rich_dirty: false,
+            biff8_source_rich: Default::default(),
             hyperlinks: Default::default(),
             hyperlinks_dirty: false,
             sparklines: Vec::new(),
@@ -5716,18 +5719,78 @@ impl PackageRevision {
     }
 }
 
-/// Whole-row structural operation recorded against an active `biff8_source` baseline
-/// so `biff8_native` can replay row shifts + post-structural edits in pure Rust.
+/// Whole-row or whole-column structural operation recorded against an active `biff8_source`
+/// baseline so `biff8_native` can replay the shifts + post-structural edits in pure Rust.
+///
+/// Collaboration messages carry column operations in a field of their own (see
+/// [`split_axis_ops`]): clients which only know rows would reject the whole message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BiffRowOp {
     InsertRows { sheet_idx: usize, at: u32, count: u32 },
     DeleteRows { sheet_idx: usize, at: u32, count: u32 },
+    InsertCols { sheet_idx: usize, at: u32, count: u32 },
+    DeleteCols { sheet_idx: usize, at: u32, count: u32 },
+}
+
+/// Separate the column operations, each with its position in the journal.
+pub fn split_axis_ops(ops: &[BiffRowOp]) -> (Vec<BiffRowOp>, Vec<(u32, BiffRowOp)>) {
+    let mut cols = Vec::new();
+    let rows = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            if op.is_column() {
+                cols.push((i as u32, *op));
+                return None;
+            }
+            Some(*op)
+        })
+        .collect();
+    (rows, cols)
+}
+
+/// Restore the journal taken apart by [`split_axis_ops`].
+pub fn join_axis_ops(rows: &[BiffRowOp], cols: &[(u32, BiffRowOp)]) -> Vec<BiffRowOp> {
+    let mut out = rows.to_vec();
+    for &(at, op) in cols {
+        out.insert((at as usize).min(out.len()), op);
+    }
+    out
+}
+
+/// Column operations received from another client: columns only, in journal order.
+pub(crate) fn valid_col_ops(cols: &[(u32, BiffRowOp)]) -> bool {
+    cols.iter().all(|(_, op)| op.is_column() && op.is_valid()) && cols.is_sorted_by(|a, b| a.0 < b.0)
 }
 
 impl BiffRowOp {
+    /// `(sheet_idx, at, count)`
+    #[inline]
+    pub const fn span(self) -> (usize, u32, u32) {
+        match self {
+            Self::InsertRows { sheet_idx, at, count }
+            | Self::DeleteRows { sheet_idx, at, count }
+            | Self::InsertCols { sheet_idx, at, count }
+            | Self::DeleteCols { sheet_idx, at, count } => (sheet_idx, at, count),
+        }
+    }
+
+    #[inline]
+    pub const fn is_column(self) -> bool {
+        matches!(self, Self::InsertCols { .. } | Self::DeleteCols { .. })
+    }
+
+    #[inline]
+    pub const fn is_delete(self) -> bool {
+        matches!(self, Self::DeleteRows { .. } | Self::DeleteCols { .. })
+    }
+
     pub(crate) fn sheet_index_mut(&mut self) -> &mut usize {
         match self {
-            Self::InsertRows { sheet_idx, .. } | Self::DeleteRows { sheet_idx, .. } => sheet_idx,
+            Self::InsertRows { sheet_idx, .. }
+            | Self::DeleteRows { sheet_idx, .. }
+            | Self::InsertCols { sheet_idx, .. }
+            | Self::DeleteCols { sheet_idx, .. } => sheet_idx,
         }
     }
 
@@ -5752,35 +5815,24 @@ impl BiffRowOp {
                 at,
                 count,
             },
+            Self::InsertCols { sheet_idx, at, count } => Self::DeleteCols { sheet_idx, at, count },
+            Self::DeleteCols { sheet_idx, at, count } => Self::InsertCols { sheet_idx, at, count },
         }
     }
 
     #[inline]
     pub fn is_valid(&self) -> bool {
-        let (sheet_idx, at, count) = match *self {
-            Self::InsertRows {
-                sheet_idx,
-                at,
-                count,
-            }
-            | Self::DeleteRows {
-                sheet_idx,
-                at,
-                count,
-            } => (sheet_idx, at, count),
-        };
+        let (sheet_idx, at, count) = self.span();
+        let limit = if self.is_column() { crate::sync::MAX_COLS } else { crate::sync::MAX_ROWS };
         sheet_idx < crate::sync::MAX_SHEET_INDEX
             && count >= 1
-            && at < crate::sync::MAX_ROWS
-            && (u64::from(at) + u64::from(count)) <= u64::from(crate::sync::MAX_ROWS)
+            && at < limit
+            && (u64::from(at) + u64::from(count)) <= u64::from(limit)
     }
 
     #[inline]
     pub fn is_valid_for_sheets(&self, sheet_count: usize) -> bool {
-        let sheet_idx = match *self {
-            Self::InsertRows { sheet_idx, .. } | Self::DeleteRows { sheet_idx, .. } => sheet_idx,
-        };
-        sheet_idx < sheet_count && self.is_valid()
+        self.span().0 < sheet_count && self.is_valid()
     }
 }
 
@@ -5808,36 +5860,19 @@ pub fn rebase_biff8_row_ops(live: &mut Vec<BiffRowOp>, committed: &[BiffRowOp]) 
     }
 }
 
-/// Project committed BIFF8 row operations to their corresponding `Workbook::pivot_shifts`
-/// tuples `(sheet_name, axis=0, at, count, is_delete)`.
+/// Project committed BIFF8 row and column operations to their corresponding
+/// `Workbook::pivot_shifts` tuples `(sheet_name, axis, at, count, is_delete)`.
 pub fn biff8_row_ops_to_pivot_shifts(
     sheets: &[Sheet],
     ops: &[BiffRowOp],
 ) -> Vec<(String, u8, u32, u32, bool)> {
-    let mut out = Vec::with_capacity(ops.len());
-    for &op in ops {
-        match op {
-            BiffRowOp::InsertRows {
-                sheet_idx,
-                at,
-                count,
-            } => {
-                if let Some(sh) = sheets.get(sheet_idx) {
-                    out.push((sh.name.clone(), 0u8, at, count, false));
-                }
-            }
-            BiffRowOp::DeleteRows {
-                sheet_idx,
-                at,
-                count,
-            } => {
-                if let Some(sh) = sheets.get(sheet_idx) {
-                    out.push((sh.name.clone(), 0u8, at, count, true));
-                }
-            }
-        }
-    }
-    out
+    ops.iter()
+        .filter_map(|op| {
+            let (sheet_idx, at, count) = op.span();
+            let sh = sheets.get(sheet_idx)?;
+            Some((sh.name.clone(), u8::from(op.is_column()), at, count, op.is_delete()))
+        })
+        .collect()
 }
 
 /// Rebase `live` `Workbook::pivot_shifts` relative to a newly saved disk baseline that

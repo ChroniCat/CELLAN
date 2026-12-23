@@ -277,6 +277,8 @@ fn builtin_format_code_by_id(id: u32) -> Option<&'static str> {
         20 => Some("h:mm"),
         21 => Some("h:mm:ss"),
         22 => Some("m/d/yy h:mm"),
+        // Simplified Chinese date/time ids: Excel stores only the number.
+        27..=36 | 50..=58 => crate::xls_style::biff8_builtin_format(id as u16),
         37 => Some("#,##0 ;(#,##0)"),
         38 => Some("#,##0 ;[Red](#,##0)"),
         39 => Some("#,##0.00;(#,##0.00)"),

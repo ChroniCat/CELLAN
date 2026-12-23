@@ -751,7 +751,7 @@ fn unsupported_xls_save_keeps_formula_and_shows_compatibility_warning() {
         0,
         Cell {
             value: Value::Number(7.0),
-            formula: Some("=@A1".into()),
+            formula: Some("=SUM(A1#)".into()),
         },
     );
     app.wb.path = Some(target.clone());
@@ -763,7 +763,7 @@ fn unsupported_xls_save_keeps_formula_and_shows_compatibility_warning() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!app.has_pending_save(), "保存线程未结束");
-    assert_eq!(app.wb.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=@A1"));
+    assert_eq!(app.wb.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=SUM(A1#)"));
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(7.0));
     assert!(app.wb.dirty, "保存失败必须保持脏位");
     assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL", "失败不得改写目标");
@@ -3566,6 +3566,8 @@ fn local_single_file_share_preserves_non_default_sheets_merges_layout_and_stays_
     wb.sheets[0].pictures.push(sheetcore::pic::Picture {
         rect: (5, 2, 1, 0), // 故意倒置的锚点矩形
         part: "xl/media/logo.png".into(),
+        ext: "png".into(),
+        data: Some(std::sync::Arc::new(crate::perf_blindspot_tests::make_distinct_test_png(1, 24, 16))),
         ..Default::default()
     });
     let mut sheet2 = sheetcore::Sheet::new("填表说明");

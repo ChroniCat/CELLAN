@@ -275,6 +275,9 @@ pub(crate) struct WorkbookLayout {
     pub(crate) extsst_range: Option<Range<usize>>,
     /// Byte range of the 4-byte engine version field in `RECALCID` (`0x01C1`), if present and valid.
     pub(crate) recalc_field: Option<Range<usize>>,
+    /// Globals has a `RECALCID` this module cannot reset. Without any such record nothing needs
+    /// resetting: Excel recalculates the workbook whenever it opens it.
+    pub(crate) recalc_malformed: bool,
     /// Per-XF `fLocked` bit (`body[4] & 1 != 0`) from Globals `XF` (`0x00E0`) records.
     pub(crate) xf_locked: Vec<bool>,
     /// Physical count of `FONT` (`0x0031`) records in Globals.
@@ -334,6 +337,7 @@ impl WorkbookLayout {
         let mut sst_range: Option<Range<usize>> = None;
         let mut extsst_range: Option<Range<usize>> = None;
         let mut recalc_field: Option<Range<usize>> = None;
+        let mut recalc_malformed = false;
         let mut xf_locked = Vec::new();
         let mut font_count_phys = 0usize;
         let mut first_format_start: Option<usize> = None;
@@ -497,8 +501,10 @@ impl WorkbookLayout {
                     }
                 }
                 RECALCID if b.len() == 8 && word(b, 0)? == RECALCID => {
+                    recalc_malformed |= recalc_field.is_some();
                     recalc_field = Some(body_range.start + 4..body_range.end);
                 }
+                RECALCID => recalc_malformed = true,
                 MSODRAWINGGROUP => {
                     // Collect contiguous MSODRAWINGGROUP (0x00EB) + CONTINUE (0x003C) payload
                     let mut dg = b.to_vec();
@@ -568,6 +574,7 @@ impl WorkbookLayout {
             sst_range,
             extsst_range,
             recalc_field,
+            recalc_malformed,
             xf_locked,
             font_count_phys,
             first_format_start,
@@ -598,6 +605,17 @@ impl WorkbookLayout {
             bail!("{issue}");
         }
         Ok(())
+    }
+
+    /// True when the file already carries `ExtSST` bucket pointers that miss their strings (WPS
+    /// leaves such files behind). Rebuilding the `SST` block repairs them.
+    pub(crate) fn has_stale_extsst(&self, data: &[u8]) -> bool {
+        match (&self.sst_range, &self.extsst_range) {
+            (Some(sst), Some(ext)) => {
+                validate_extsst(data, sst, &data[ext.start + 4..ext.end]).is_err()
+            }
+            _ => false,
+        }
     }
 
     /// Returns the combined byte range of `SST` + `CONTINUE`s + optional `EXTSST`, if present.
@@ -2473,11 +2491,9 @@ impl WorkbookLayout {
         }
 
         // Optional RECALCID reset in Globals
-        if opts.reset_recalc_id {
-            let recalc = self
-                .recalc_field
-                .as_ref()
-                .context("缺少可验证的自动重算记录")?;
+        if opts.reset_recalc_id
+            && let Some(recalc) = &self.recalc_field
+        {
             let new_start = map_global_offset(recalc.start)?;
             ensure!(recalc.len() == 4, "RECALCID 长度无效");
             out[new_start..new_start + 4].copy_from_slice(&[0u8; 4]);
@@ -2569,7 +2585,11 @@ impl WorkbookLayout {
         verify
             .ensure_relocatable()
             .context("重定位后的工作簿流指针自检失败")?;
-        if let (Some(sr), Some(er)) = (&verify.sst_range, &verify.extsst_range) {
+        // `ExtSST` is an advisory lookup index. A block copied verbatim keeps whatever pointers the
+        // file already had, so only hold it to the strict check when it was rebuilt or was valid.
+        if let (Some(sr), Some(er)) = (&verify.sst_range, &verify.extsst_range)
+            && (sst_payload.is_some() || !self.has_stale_extsst(data))
+        {
             validate_extsst(&out, sr, &out[er.start + 4..er.end])
                 .context("重定位后的 ExtSST 指针自检失败")?;
         }
@@ -2959,7 +2979,7 @@ impl StyleAppender {
         let mut format_map: HashMap<String, u16> = HashMap::new();
         for id in [0u16, 1, 2, 3, 4, 9, 10, 11, 14, 15, 20, 21, 22, 49] {
             if !explicit_formats.contains_key(&id)
-                && let Some(code) = crate::xls_style::builtin_format(id)
+                && let Some(code) = crate::xls_style::biff8_builtin_format(id)
             {
                 format_map.entry(code.to_string()).or_insert(id);
             }
@@ -3213,6 +3233,12 @@ impl StyleAppender {
         }
         let id = self.next_custom_format_id;
         ensure!(id < u16::MAX, "自定义数字格式编号超出 BIFF8 u16 上限");
+        ensure!(
+            self.explicit_formats.keys().filter(|&&id| id >= 164).count()
+                < crate::xls_style::MAX_CUSTOM_FORMATS,
+            "工作簿的自定义数字格式已达到 .xls 上限 {} 种，再新增会让 Excel 丢失格式或打不开文件。请改用已有格式，或另存为 .xlsx",
+            crate::xls_style::MAX_CUSTOM_FORMATS
+        );
         self.next_custom_format_id = id + 1;
         let body = encode_format_body(id, code)?;
         self.new_formats.push(body);
@@ -3473,7 +3499,7 @@ fn validate_biff8_formula_ast(node: &crate::formula::Node) -> Result<()> {
         | Node::Range(_, _)
         | Node::Array(_, _, _) => Ok(()),
         Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls 原包"),
-        Node::Implicit(_) => bail!("隐式交集运算符 @ 不能写入 .xls 原包"),
+        Node::Implicit(inner) => validate_biff8_formula_ast(inner),
         Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls 原包"),
         Node::DynRange(a, b) | Node::Intersect(a, b) | Node::Binary(_, a, b) => {
             validate_biff8_formula_ast(a)?;
@@ -4010,12 +4036,13 @@ impl FormulaGlobalsAppender {
     }
 
     /// Compile `formula` (with or without leading `=`) for worksheet at `BOUNDSHEET` index
-    /// `cur_bof_idx`, returning `(rgce, rgcb)`. Transactional: if compilation fails, no Globals
+    /// `cur_bof_idx` (as the body of an `ARRAY` record when `array`), returning `(rgce, rgcb)`. Transactional: if compilation fails, no Globals
     /// entries are mutated.
     pub(crate) fn compile_formula(
         &mut self,
         cur_bof_idx: usize,
         formula: &str,
+        array: bool,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         use crate::xls_formula::{
             BookSheets, Compiler, DecodedExternSheet, DecodedName, DecodedSupBook, Externs,
@@ -4105,9 +4132,13 @@ impl FormulaGlobalsAppender {
             books: &books,
             extra: Vec::new(),
         };
-        let mut rgce = compiler
-            .compile(&node)
-            .with_context(|| format!("BIFF8 公式 `{formula}` 编译失败"))?;
+        let mut rgce = Vec::new();
+        if array {
+            compiler.compile_array_into(&node, &mut rgce)
+        } else {
+            compiler.compile_into(&node, &mut rgce)
+        }
+        .with_context(|| format!("BIFF8 公式 `{formula}` 编译失败"))?;
         let rgcb = compiler.extra;
 
         ensure!(
@@ -4733,15 +4764,15 @@ mod tests {
         let orig_xtis_len = fga.all_extern_sheets.len();
 
         // Modern dynamic array function rejected cleanly without mutating state.
-        assert!(fga.compile_formula(0, "=LAMBDA(x,x+1)(5)").is_err());
-        assert!(fga.compile_formula(0, "=A1#").is_err());
+        assert!(fga.compile_formula(0, "=LAMBDA(x,x+1)(5)", false).is_err());
+        assert!(fga.compile_formula(0, "=A1#", false).is_err());
         assert_eq!(fga.all_names.len(), orig_names_len);
         assert_eq!(fga.all_extern_sheets.len(), orig_xtis_len);
 
         // Supported Excel 2007+ _xlfn function + cross-sheet reference succeed and append!
         let sheet_b = layout0.bof_sheet_names.last().unwrap().clone();
         let f_expr = format!("=IFERROR(SUM('{sheet_b}'!A1:A5), 0)");
-        let (rgce, _rgcb) = fga.compile_formula(0, &f_expr).unwrap();
+        let (rgce, _rgcb) = fga.compile_formula(0, &f_expr, false).unwrap();
         assert!(!rgce.is_empty());
 
         let mut ga = GlobalsAppend::default();

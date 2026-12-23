@@ -997,15 +997,18 @@ fn m3_biff8_native_structural_safety_guards_and_undo_leave_original_untouched() 
         apply_structural_wb(wb, 0, &Structural::DeleteRows { at: 4, n: 1 });
     });
 
-    // 4. Column structural op (InsertCols)
-    assert_rejected_untouched(&inv_fixture, "guard_insert_cols.xls", |wb| {
-        apply_structural_wb(wb, 0, &Structural::InsertCols { at: 2, n: 1 });
+    // 4. Columns of a protected sheet, and of the sheet holding the pivot table
+    assert_rejected_untouched(&recon_fixture, "guard_insert_cols.xls", |wb| {
+        apply_structural_wb(wb, 1, &Structural::InsertCols { at: 2, n: 1 });
+    });
+    assert_rejected_untouched(&inv_fixture, "guard_pivot_cols.xls", |wb| {
+        apply_structural_wb(wb, 1, &Structural::InsertCols { at: 0, n: 1 });
     });
 
-    // 5. Row op mixed with unsupported Col op
-    assert_rejected_untouched(&inv_fixture, "guard_row_plus_col.xls", |wb| {
+    // 5. Row op mixed with a column op that cuts through a table
+    assert_rejected_untouched(&recon_fixture, "guard_row_plus_col.xls", |wb| {
         apply_structural_wb(wb, 0, &Structural::InsertRows { at: 10, n: 1 });
-        apply_structural_wb(wb, 0, &Structural::InsertCols { at: 2, n: 1 });
+        apply_structural_wb(wb, 3, &Structural::InsertCols { at: 2, n: 1 });
     });
 
     // 6. Single Undo -> scalar edit -> Save succeeds cleanly via scalar path!
