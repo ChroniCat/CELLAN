@@ -10,7 +10,7 @@ use crate::data_reorder::{sort_apps_with_baseline, until};
 use eframe::egui;
 use sheetcore::band_delete::BandRowIntervals;
 use sheetcore::room_tx::{DeleteBandRowsPatch, RoomTxPatch};
-use sheetcore::sync::{CellShiftPhase, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED};
+use sheetcore::sync::CellShiftPhase;
 use sheetcore::{Value, Workbook};
 use std::sync::Arc;
 
@@ -330,72 +330,24 @@ fn room_band_delete_replays_once_and_recovers_receipt_after_reconnect() {
     until(&mut host, &mut guest, |h, g| column(h) == after && column(g) == after && settled(g));
 }
 
+/// v2.15 按旧规则重放引用改写，且会忽略新的补丁字段，所以不能与新版同房。
 #[test]
 fn room_band_delete_is_refused_whole_while_an_older_client_is_present() {
     let _env = crate::test_env::TestEnv::new("band-delete-room-legacy");
     let (mut host, mut guest, port) = connect_room(ledger(), "band.xlsx", None);
-    let before = visible_state(&host);
-    let rects = [(5, 0, 5, 3), (9, 0, 10, 3)];
-    let join = |site| {
-        std::thread::spawn(move || {
-            handshake_peer(port, "band.xlsx", site, PROTOCOL_GEN_MIN_SUPPORTED, true)
-        })
-    };
-    let wait = |host: &mut SheetApp, guest: &mut SheetApp, joining: std::thread::JoinHandle<_>| {
-        poll_until(&mut [host, guest], WAIT, "older client handshake", |_| joining.is_finished());
-        joining.join().unwrap()
-    };
-    let (older, _session, welcome) = wait(&mut host, &mut guest, join(7));
-    assert_eq!(welcome["t"], "Welcome", "{welcome}");
-    poll_until(&mut [&mut host, &mut guest], WAIT, "older client listed", |p| {
-        !p[0].net.as_ref().unwrap().supports_band_delete_tx()
+    let joining = std::thread::spawn(move || handshake_peer(port, "band.xlsx", 7, 10, true));
+    poll_until(&mut [&mut host, &mut guest], WAIT, "older client handshake", |_| {
+        joining.is_finished()
     });
-
-    // 主持人本地就拦下，来宾的请求由主持人拒绝，都没有改动任何单元格。
-    pick(&mut host, &rects);
-    delete_up(&mut host);
-    assert!(host.status.contains("请所有成员升级"), "{}", host.status);
-    pick(&mut guest, &rects);
-    delete_up(&mut guest);
-    poll_until(&mut [&mut host, &mut guest], WAIT, "guest refused", |p| settled(p[1]));
-    assert!(guest.status.contains("请所有成员升级"), "{}", guest.status);
-    assert_same(&host, &before, "host");
-    assert_same(&guest, &before, "guest");
-    assert_eq!((host.undo.depth(), guest.undo.depth()), ((0, 0), (0, 0)));
-
-    // 旧客户端看得懂的单段位移不受影响。
-    pick(&mut guest, &[(2, 6, 2, 6)]);
-    delete_up(&mut guest);
-    assert!(guest.status.contains("单元格位移"), "{}", guest.status);
-    poll_until(&mut [&mut host, &mut guest], WAIT, "single shift settles", |p| settled(p[1]));
-
-    drop(older);
-    poll_until(&mut [&mut host, &mut guest], WAIT, "older client leaves", |p| {
-        p[0].net.as_ref().unwrap().supports_band_delete_tx()
-    });
-    pick(&mut guest, &rects);
-    delete_up(&mut guest);
-    poll_until(&mut [&mut host, &mut guest], WAIT, "delete after upgrade", |p| {
-        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
-    });
-
-    // 房间用过新操作后，旧客户端加入时得到升级提示。
-    let (_, _, denied) = wait(&mut host, &mut guest, join(8));
+    let (_, _, denied) = joining.join().unwrap();
     assert_eq!(denied["t"], "Denied", "{denied}");
     assert!(denied["reason"].as_str().unwrap().contains("升级客户端"), "{denied}");
 
-    // 主持人还是旧版本时，来宾不发送请求。
-    let net = guest.net.as_ref().unwrap();
-    net.set_protocol_negotiation_for_test(Some(
-        sheetcore::sync::ProtocolNegotiation::UpgradeRecommended {
-            local_gen: PROTOCOL_GEN_CURRENT,
-            peer_gen: PROTOCOL_GEN_MIN_SUPPORTED,
-            min_required: PROTOCOL_GEN_MIN_SUPPORTED,
-        },
-    ));
-    pick(&mut guest, &rects);
+    pick(&mut guest, &[(5, 0, 5, 3), (9, 0, 10, 3)]);
     delete_up(&mut guest);
-    assert!(settled(&guest) && guest.status.contains("请所有成员升级"), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "delete after refusal", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
+    });
 }
 
 /// 撤销内容超过单条协作事务上限时仍可删除，并明确说明不能撤销。

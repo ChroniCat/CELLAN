@@ -577,7 +577,7 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         if slice.is_empty() {
             return;
         }
-        // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 guarantees every compact_v3 peer
+        // F12: PROTOCOL_GEN_MIN_SUPPORTED >= 9 guarantees every compact_v3 peer
         // supports Gen 8 compact + LZ4 (`uses_compact_v8() == is_compact_v3()`);
         // dead `v7_compact` encoding branch removed.
         let any_compact = peers.iter().any(LiveSender::is_compact_v3);
@@ -1854,7 +1854,7 @@ fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
         }
         return;
     }
-    // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 ensures compact_v3 peers always use
+    // F12: PROTOCOL_GEN_MIN_SUPPORTED >= 9 ensures compact_v3 peers always use
     // Gen 8 compact + LZ4; dead `v7_compact` encoding branch removed.
     let any_compact = peers.iter().any(LiveSender::is_compact_v3);
     let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
@@ -25569,7 +25569,7 @@ mod integrity_tests {
 
     #[test]
     fn guest_axis_styles_fall_back_to_legacy_gen9_host() {
-        let _env = crate::test_env::TestEnv::new("legacy-gen9-host-axis-style-wire");
+        let _env = crate::test_env::TestEnv::new("previous-gen-host-axis-style-wire");
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -25584,8 +25584,8 @@ mod integrity_tests {
                 nonce: 77,
                 salt: sheetcore::wire::b64_encode(&salt),
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
-                protocol_gen: 9,
-                min_protocol_gen: 8,
+                protocol_gen: 11,
+                min_protocol_gen: 10,
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
             let mut session = sheetcore::wire::Session::host_side(&rk, &salt);
@@ -25593,7 +25593,7 @@ mod integrity_tests {
             let hello: Msg = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
             assert!(hello.effective_capabilities().unwrap().supports_axis_spans());
             // Literal old Welcome deliberately has no knowledge of the new field.
-            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":9,"min_protocol_gen":8}"#;
+            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":11,"min_protocol_gen":10}"#;
             write_line(&mut w, &session.seal(welcome)).unwrap();
             write_line(&mut w, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
             let mut cols = 0;

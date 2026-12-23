@@ -794,7 +794,7 @@ fn inserted_borders_gate_legacy_gen9_before_commit_and_on_late_join() {
         AxisStructuralPatch::prepare_with_inserted_borders(&wb, 0, Structural::InsertRows { at: 1, n: 1 }).unwrap()
     ));
     assert!(patch.needs_inserted_border_sync());
-    let (r, w, _, welcome) = handshake_room_with_gen(port, 2, 9, true, true, true);
+    let (r, w, _, welcome) = handshake_room_with_gen(port, 2, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, true, true, true);
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
     assert!(!host.supports_inserted_borders());
@@ -822,7 +822,7 @@ fn inserted_borders_gate_legacy_gen9_before_commit_and_on_late_join() {
     reply.send(Ok(patch)).unwrap();
     wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 111, .. }));
     host.finish_structure();
-    let (_, _, _, denied) = handshake_room_with_gen(port, 3, 9, true, true, true);
+    let (_, _, _, denied) = handshake_room_with_gen(port, 3, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, true, true, true);
     assert_eq!(denied["t"], "Denied", "{denied}");
     assert!(denied["reason"].as_str().unwrap().contains("插入边框"), "{denied}");
 }
