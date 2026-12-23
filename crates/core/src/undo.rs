@@ -14005,6 +14005,13 @@ impl UndoStack {
                         }
                     }
                 }
+                TxDelta::BreakLink(edit) => {
+                    // Same rule as breaking the link: every rewritten formula and frozen
+                    // spill tail must be writable on its own sheet.
+                    for (si, r, c) in edit.touched_coords() {
+                        check_locked_cell(si, r, c, "编辑锁定单元格")?;
+                    }
+                }
                 TxDelta::RoomPatch { .. } | TxDelta::CowBatch(_) => {}
             },
         }
@@ -14349,6 +14356,10 @@ impl UndoStack {
                     }
                     None
                 }
+                TxDelta::BreakLink(edit) => edit
+                    .touched_coords()
+                    .into_iter()
+                    .find(|&(si, r, c)| cell_locked(si, r, c)),
                 TxDelta::Structure(_)
                 | TxDelta::SheetTab { .. }
                 | TxDelta::Chart(_)
@@ -21023,5 +21034,45 @@ mod array_edit_tests {
         assert!(!undo2.next_needs_filter_recalc(false));
         undo2.tag_recalc_filter_on_undo();
         assert!(undo2.next_needs_filter_recalc(false));
+    }
+
+    #[test]
+    fn break_link_undo_respects_sheet_protection_and_transient_locks() {
+        let mut wb = Workbook::new_blank();
+        let mut link = crate::xlinks::ExternalBook {
+            index: 1,
+            target: "A.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link.cache.insert((0, 0, 0), Value::Number(7.0));
+        wb.links = vec![link];
+        wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell { value: Value::Number(7.0), formula: Some("=[1]Sheet1!A1".into()) },
+        );
+        let mut history = UndoStack::new();
+        let commit = crate::tx::WorkbookTx::execute(
+            &mut wb,
+            crate::tx::TxIntent::BreakLink { link_idx: 0 },
+            (0, 0, 0),
+        )
+        .expect("break link");
+        history.push_tx(commit);
+        assert!(wb.links.is_empty());
+        assert_eq!(
+            history.next_transient_lock_conflict(false, |s, r, c| (s, r, c) == (0, 2, 1), |_, _| None),
+            Some((0, 2, 1))
+        );
+        wb.sheet_mut(0).protection = Some(crate::protection::SheetProtection::default());
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert!(wb.links.is_empty());
+        assert_eq!(wb.sheet(0).formula_of(2, 1), None);
+        // The refused entry stays on the stack and works once protection is removed.
+        wb.sheet_mut(0).protection = None;
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.links.len(), 1);
+        assert_eq!(wb.sheet(0).formula_of(2, 1), Some("=[1]Sheet1!A1"));
     }
 }
