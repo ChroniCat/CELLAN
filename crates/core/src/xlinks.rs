@@ -4453,6 +4453,24 @@ pub fn rebase_links_between_paths(
     changed
 }
 
+/// 把相对链接改成绝对链接，供脱离原路径的副本使用。副本没有路径，另存时无从换算相对目标。
+/// 相对目标存在时以它为准，否则采用文件里记录的绝对地址。
+pub(crate) fn detach_links_from_path(links: &mut [ExternalBook], wb_path: &Path) {
+    let Some(parent) = abs_parent_dir(wb_path) else { return };
+    for link in links.iter_mut().filter(|l| is_relative_link_target(&l.target)) {
+        let local = target_to_path(&link.target, Some(&parent))
+            .map(|p| normalize_path_lexical_core(&strip_verbatim_path_buf(&p)));
+        let recorded = link.abs.as_deref().map(str::trim).filter(|a| !a.is_empty());
+        let target = match (&local, recorded) {
+            (Some(p), Some(abs)) if !p.exists() => abs.to_owned(),
+            (Some(p), _) => path_to_file_url(p),
+            (None, Some(abs)) => abs.to_owned(),
+            (None, None) => continue,
+        };
+        link.target = target;
+    }
+}
+
 /// 纯词法解析外部链接的目标路径（不访问磁盘），正确对相对/绝对目标进行百分号解码与 NFC 归一化。
 pub fn resolve_link_target_lexical(link: &ExternalBook, wb_path: Option<&Path>) -> Option<PathBuf> {
     let base = wb_path.and_then(Path::parent);

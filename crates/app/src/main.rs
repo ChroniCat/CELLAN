@@ -137,6 +137,7 @@ mod wps_chrome;
 mod wps_dialogs;
 mod format_borders;
 mod wps_tools;
+mod my_templates;
 mod wps_data_tools;
 mod cell_images;
 mod excel_multiselect_addin;
@@ -2762,6 +2763,7 @@ impl SheetApp {
                 recovery_open: None,
                 version_history: Default::default(),
                 backup_center: Default::default(),
+                my_templates: Default::default(),
                 xlink_last_check: None,
                 xlink_stamps: std::collections::HashMap::new(),
                 xlink_resolved: std::collections::HashMap::new(),
@@ -13042,6 +13044,12 @@ impl SheetApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|_| self.wb.title());
+        let my_templates = if page == 1 {
+            self.app.my_templates.ensure_listed(ctx);
+            self.app.my_templates.items().to_vec()
+        } else {
+            Vec::new()
+        };
         let bs = backstage_ui::BackstageCtx {
             page,
             wb_path,
@@ -13053,6 +13061,7 @@ impl SheetApp {
             has_encryption: self.wb.encryption.is_some(),
             recent_entries,
             share,
+            my_templates,
         };
         let actions = backstage_ui::show_backstage(ctx, &bs, |ui, close| {
             self.draw_backstage_audit_section(ui, close);
@@ -13123,6 +13132,23 @@ impl SheetApp {
                 }
                 backstage_ui::BackstageAction::CreateFromTemplate(ti) => {
                     self.create_from_template(ti);
+                }
+                backstage_ui::BackstageAction::UseMyTemplate(file) => {
+                    self.app.my_templates.create(ctx, &file);
+                }
+                backstage_ui::BackstageAction::ManageTemplates => {
+                    if self.finish_pending_edit() {
+                        home_page::show_templates(ctx);
+                        self.workspace.show_start = true;
+                    }
+                }
+                backstage_ui::BackstageAction::SaveAsTemplate => {
+                    if self.tasks.awaiting_open_workbook() {
+                        self.set_status_warn(i18n::pick("文件还在打开，请稍后再存为模板", "The file is still opening. Try again shortly"));
+                    } else {
+                        let name = self.wb.save_file_stem().to_owned();
+                        self.app.my_templates.ask_save(ctx, self.doc_uid, &name);
+                    }
                 }
                 backstage_ui::BackstageAction::BrowseOpen => self.open(),
                 backstage_ui::BackstageAction::OpenRecent(path) => self.open_any(path),
@@ -14921,6 +14947,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         use i18n::pick;
         use ui_kit::ToastLevel;
         let renaming = recent_rename::is_open(ui.ctx());
+        self.app.my_templates.ensure_listed(ui.ctx());
         let _ = self.ensure_recent_cache();
         let actions = {
             // 与标题栏共用协作判定。未连接的共享盘文件没有会话，不能只凭路径推断。
@@ -14960,6 +14987,8 @@ fn elide(s: &str, max_chars: usize) -> String {
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
                 thumb_worker: self.app.recent_metadata.thumbnail_worker_mut(),
+                my_templates: self.app.my_templates.items(),
+                templates_busy: self.app.my_templates.busy(),
             };
             home_page::show_home_page(ui, &mut hctx)
         };
@@ -15070,10 +15099,42 @@ fn elide(s: &str, max_chars: usize) -> String {
                 home_page::HomePageAction::CreateFromTemplate(k) => {
                     self.create_from_template(k);
                 }
+                home_page::HomePageAction::MyTemplate(event) => match event {
+                    my_templates::Event::Use(file) => self.app.my_templates.create(ctx, &file),
+                    my_templates::Event::Rename(file) => self.app.my_templates.ask_rename(&file),
+                    my_templates::Event::Delete(file) => self.app.my_templates.ask_delete(&file),
+                },
+                home_page::HomePageAction::AddTemplateFiles => {
+                    let picked = rfd::FileDialog::new()
+                        .add_filter(pick("Excel 或 WPS 表格", "Excel or WPS workbooks"), my_templates::store::EXTENSIONS)
+                        .pick_files();
+                    self.app.my_templates.add_files(ctx, picked.unwrap_or_default());
+                }
                 home_page::HomePageAction::OpenDialog => {
                     self.open_dialog();
                 }
             }
+        }
+    }
+
+    /// 「我的模板」的弹窗与后台结果。新建的副本等当前编辑和弹窗结束后再打开。
+    fn show_my_templates(&mut self, ctx: &egui::Context) {
+        if let Some(request) = self.app.my_templates.show_dialog(ctx, self.doc_uid)
+            && self.finish_pending_edit()
+        {
+            let book = self.wb.clone();
+            self.app.my_templates.save(ctx, book, request);
+        }
+        let can_open = !doc_io::DocIoHost::is_modal_blocking_open(self)
+            && !self.app.my_templates.dialog_open()
+            && (self.editing.is_none() || self.workspace.show_start);
+        if let Some(opened) = self.app.my_templates.poll(ctx, can_open) {
+            let status = if i18n::is_en() {
+                format!("Created from template \"{}\"", opened.name)
+            } else {
+                format!("已从模板「{}」新建", opened.name)
+            };
+            doc_io::tabs::open_detached_workbook_in_new_tab(self, *opened.book, status, None);
         }
     }
 
@@ -16345,6 +16406,7 @@ impl SheetApp {
             || self.chart_studio.wizard.is_some()
             || self.chart_studio.active_popover.is_some()
             || self.chart_studio.template_save_modal.is_some()
+            || self.app.my_templates.dialog_open()
             || self.interaction.chart_ctx_menu.is_some()
             || self.dialogs.collab_chart_app.chart_edit.is_some()
             || self.dialogs.collab_chart_app.chart_mgr
@@ -16878,6 +16940,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
         self.draw_chart_template_save_modal(ctx);
+        self.show_my_templates(ctx);
         self.draw_chart_popover(ctx);
         small_dialogs::workspace_info::poll_compare_load(
             &mut self.doc.compare,

@@ -1503,7 +1503,7 @@ fn resolve_saved_file_name(old_path: &std::path::Path, raw_input: &str) -> Resul
 }
 
 #[cfg(windows)]
-fn rename_file_no_overwrite(
+pub(crate) fn rename_file_no_overwrite(
     old_path: &std::path::Path,
     new_path: &std::path::Path,
     same_file_case_only: bool,
@@ -1573,7 +1573,7 @@ fn rename_file_no_overwrite(
 }
 
 #[cfg(not(windows))]
-fn rename_file_no_overwrite(
+pub(crate) fn rename_file_no_overwrite(
     old_path: &std::path::Path,
     new_path: &std::path::Path,
     same_file_case_only: bool,

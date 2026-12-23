@@ -14,7 +14,7 @@ use crate::collab_session::TabCollabBadge;
 use crate::i18n::pick;
 use crate::recent;
 use crate::ui_icons::{self, Icon};
-use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, update};
+use crate::{HomeRecentEntry, my_templates, paint_fitted_label, templates, theme, ui_kit, update};
 
 mod recent_menu;
 use recent_menu::RecentMenu;
@@ -40,6 +40,8 @@ pub(crate) enum HomePageAction {
     SearchBackups(PathBuf),
     RelinkRecent(PathBuf),
     CreateFromTemplate(usize),
+    MyTemplate(my_templates::Event),
+    AddTemplateFiles,
     OpenDialog,
 }
 
@@ -60,6 +62,19 @@ pub(crate) struct HomePageCtx<'a> {
     pub(crate) recent_entries: &'a [HomeRecentEntry],
     pub(crate) home_thumbs: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
     pub(crate) thumb_worker: &'a mut recent::ThumbnailWorker,
+    /// 用户自己的模板，最近用过的在前。
+    pub(crate) my_templates: &'a [my_templates::Item],
+    /// 正在后台添加或改动模板。
+    pub(crate) templates_busy: bool,
+}
+
+fn view_mode_id() -> egui::Id {
+    egui::Id::new("home_page_view_mode")
+}
+
+/// 下次显示首页时直接进入模板库。
+pub(crate) fn show_templates(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(view_mode_id(), 1u8));
 }
 
 pub(crate) fn home_rail_width(window_width: f32) -> f32 {
@@ -117,7 +132,7 @@ fn draw_home_page(
     let mut action = None;
     let mut new_template: Option<usize> = None;
 
-    let view_id = egui::Id::new("home_page_view_mode");
+    let view_id = view_mode_id();
     let mut view_mode: u8 = ui.ctx().data(|d| d.get_temp::<u8>(view_id).unwrap_or(0));
 
     if ctx.home_query.is_empty() {
@@ -129,7 +144,10 @@ fn draw_home_page(
     }
     let search_id = egui::Id::new("home_search");
     let mut menu = RecentMenu::take(ui.ctx());
-    if menu.is_none() && !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    // 卡片菜单打开时，Esc 只关菜单。
+    let card_menu = view_mode == 1 && (ui.memory(|m| m.any_popup_open()) || ui.ctx().is_context_menu_open());
+    if menu.is_none() && !card_menu && !ctx.modal_blocking_escape
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
         && !ui_kit::text_edit_ime_busy(ui.ctx(), search_id)
         && !ui_kit::text_edit_context_menu_open(ui.ctx(), search_id)
     {
@@ -500,16 +518,20 @@ fn draw_home_page(
             egui::pos2(left, top),
             egui::pos2(left + content_w, (rect.bottom() - margin).max(top + 80.0)),
         );
-        if let Some(ti) = draw_home_templates_gallery(ui, gallery_rect, pal, &mut view_mode) {
-            new_template = Some(ti);
+        let picked = draw_home_templates_gallery(ui, gallery_rect, pal, &mut view_mode, ctx);
+        if matches!(
+            picked,
+            Some(HomePageAction::CreateFromTemplate(_) | HomePageAction::MyTemplate(my_templates::Event::Use(_)))
+        ) {
             view_mode = 0;
         }
+        action = action.or(picked);
     } else {
         let content = Rect::from_min_max(
             egui::pos2(left, top),
             egui::pos2(left + content_w, main.bottom() - margin),
         );
-        action = action.or(draw_home_files(ui, content, pal, ctx, &mut menu));
+        action = action.or(draw_home_files(ui, content, pal, ctx, &mut menu, &mut view_mode));
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(view_id, view_mode));
@@ -590,6 +612,7 @@ fn draw_home_files(
     pal: theme::ThemePalette,
     ctx: &mut HomePageCtx<'_>,
     menu: &mut Option<RecentMenu>,
+    view_mode: &mut u8,
 ) -> Option<HomePageAction> {
     let roomy = rect.height() >= 430.0;
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 36.0));
@@ -680,6 +703,21 @@ fn draw_home_files(
                 }
             });
         top = notice.bottom() + 6.0;
+    }
+    // 只有存过模板的人才看到这一行，矮窗口和搜索时把位置留给文件。
+    if roomy && !ctx.my_templates.is_empty() && ctx.home_query.is_empty() {
+        let row = Rect::from_min_size(
+            egui::pos2(rect.left(), top),
+            Vec2::new(rect.width(), my_templates::HOME_ROW_H),
+        );
+        match my_templates::home_row(ui, row, ctx.my_templates) {
+            Some(my_templates::HomeEvent::Use(file)) => {
+                action = Some(HomePageAction::MyTemplate(my_templates::Event::Use(file)));
+            }
+            Some(my_templates::HomeEvent::All) => *view_mode = 1,
+            None => {}
+        }
+        top = row.bottom() + 6.0;
     }
     let content = Rect::from_min_max(egui::pos2(rect.left(), top), rect.max);
     if empty {
@@ -1247,8 +1285,9 @@ fn draw_home_templates_gallery(
     rect: Rect,
     pal: theme::ThemePalette,
     view_mode: &mut u8,
-) -> Option<usize> {
-    let mut picked: Option<usize> = None;
+    ctx: &HomePageCtx<'_>,
+) -> Option<HomePageAction> {
+    let mut picked: Option<HomePageAction> = None;
     let previews = templates::previews();
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -1270,18 +1309,26 @@ fn draw_home_templates_gallery(
                     {
                         *view_mode = 0;
                     }
+                    let (label, enabled) = if ctx.templates_busy {
+                        (pick("正在处理…", "Working…"), false)
+                    } else {
+                        (pick("添加文件…", "Add File…"), true)
+                    };
+                    if ui.add_enabled_ui(enabled, |ui| ui_kit::primary_button(ui, label)).inner.clicked() {
+                        picked = Some(HomePageAction::AddTemplateFiles);
+                    }
                 });
             });
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(crate::i18n::pick(
-                    "内置真实公式与财务格式的即用模板，点击卡片直接创建工作簿。",
-                    "Ready-to-use spreadsheets with live formulas and financial formatting.",
+                    "点击卡片新建一份工作簿，不会改动模板。",
+                    "Click a card to create a workbook. The template stays unchanged.",
                 ))
                 .size(12.0)
                 .color(pal.text_weak),
             );
-            ui.add_space(12.0);
+            ui.add_space(18.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("home_templates_gallery_scroll")
@@ -1300,6 +1347,29 @@ fn draw_home_templates_gallery(
                     let gap = if cols <= 2 { 10.0 } else { 14.0 };
                     let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(160.0);
                     let card_h = if avail_w < 520.0 { 132.0 } else { 144.0 };
+
+                    ui.label(
+                        egui::RichText::new(pick("我的模板", "My Templates"))
+                            .font(ui_kit::medium_in(ui.ctx(), 13.0))
+                            .color(pal.text),
+                    );
+                    ui.add_space(8.0);
+                    if ctx.my_templates.is_empty() {
+                        ui.label(
+                            egui::RichText::new(pick(
+                                "还没有自己的模板。点「添加文件」选择常用表格，或在编辑时用「文件 → 信息 → 存为模板」。",
+                                "No templates yet. Use Add File, or File → Info → Save as Template while editing.",
+                            ))
+                            .size(12.0)
+                            .color(pal.text_weak),
+                        );
+                        ui.add_space(gap);
+                    } else if let Some(event) =
+                        my_templates::cards(ui, ctx.my_templates, cols, Vec2::new(card_w, card_h), gap, true)
+                    {
+                        picked = Some(HomePageAction::MyTemplate(event));
+                    }
+                    ui.add_space(6.0);
 
                     let mut render_section =
                         |ui: &mut egui::Ui, heading: &str, indices: &[usize]| {
@@ -1338,7 +1408,7 @@ fn draw_home_templates_gallery(
                                         ui_kit::focus_ring(ui, &resp, card_r, 10.0);
                                         let resp = resp.on_hover_text(tpl.subtitle());
                                         if resp.clicked() {
-                                            picked = Some(ti);
+                                            picked = Some(HomePageAction::CreateFromTemplate(ti));
                                         }
                                     }
                                 });
@@ -1523,6 +1593,25 @@ pub(crate) fn paint_template_card_animated(
         paint_blank_template(p, card, t.display_name(), hover_t);
         return;
     }
+    let badge = (t.category() == templates::TemplateCategory::Finance).then(|| t.category_badge());
+    let face = CardFace { title: t.display_name(), badge, preview: Some(prev), totals: true, trailing: 0.0 };
+    paint_sheet_card(p, card, &face, hover_t);
+}
+
+/// 带表格缩略图的模板卡片内容，内置模板和「我的模板」共用。
+pub(crate) struct CardFace<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) badge: Option<&'a str>,
+    /// 没有缩略图时显示表格图标。
+    pub(crate) preview: Option<&'a templates::Preview>,
+    /// 底部显示汇总行。
+    pub(crate) totals: bool,
+    /// 标题右侧留给按钮的宽度。
+    pub(crate) trailing: f32,
+}
+
+pub(crate) fn paint_sheet_card(p: &egui::Painter, card: Rect, face: &CardFace<'_>, hover_t: f32) {
+    let hover_t = hover_t.clamp(0.0, 1.0);
     let pal = theme::palette();
     let resolved_theme = pal.theme.resolve();
     let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
@@ -1551,9 +1640,14 @@ pub(crate) fn paint_template_card_animated(
         theme::AppTheme::HighContrast => pal.grid_bg,
     };
     pv_clip.rect_filled(pv, 6.0, pv_paper);
-    let rows_n = prev.cells.len().max(3);
-    let cols_n = prev.cells.first().map(|r| r.len()).unwrap_or(4).max(3);
-    let row_h = pv.height() / (rows_n as f32 + 1.0);
+    let cells = face.preview.map_or(&[][..], |prev| &prev.cells);
+    if face.preview.is_none() {
+        let icon = Rect::from_center_size(pv.center(), Vec2::splat(26.0));
+        ui_icons::draw_mono(&pv_clip, icon, Icon::Sheet, pal.accent);
+    }
+    let rows_n = cells.len().max(3);
+    let cols_n = cells.first().map_or(4, Vec::len).max(if face.totals { 3 } else { 1 });
+    let row_h = pv.height() / (rows_n as f32 + if face.totals { 1.0 } else { 0.0 });
     let col_w = pv.width() / cols_n as f32;
     let grid_st = Stroke::new(0.8_f32, pal.grid_line);
     let tabular_reg = crate::system_fonts::tabular_family_in(
@@ -1662,7 +1756,7 @@ pub(crate) fn paint_template_card_animated(
         }
     };
 
-    for (ri, row) in prev.cells.iter().enumerate() {
+    for (ri, row) in cells.iter().enumerate() {
         let y0 = pv.top() + ri as f32 * row_h;
         let y1 = y0 + row_h;
         for (ci, cell) in row.iter().enumerate() {
@@ -1673,7 +1767,10 @@ pub(crate) fn paint_template_card_animated(
     }
     // 末行汇总带：渲染模板真实格式化汇总数值（主题感知）
     let bot_y = pv.top() + rows_n as f32 * row_h;
-    if prev.total_row.is_empty() {
+    let total_row = face.preview.map_or(&[][..], |prev| &prev.total_row);
+    if !face.totals {
+        // 「我的模板」只显示表头和前几行。
+    } else if total_row.is_empty() {
         let bot_r = Rect::from_min_max(egui::pos2(pv.left(), bot_y), pv.max);
         pv_clip.rect_filled(bot_r, 0.0, pal.header_bg);
         for ci in 0..cols_n {
@@ -1686,7 +1783,7 @@ pub(crate) fn paint_template_card_animated(
             );
         }
     } else {
-        for (ci, cell) in prev.total_row.iter().take(cols_n).enumerate() {
+        for (ci, cell) in total_row.iter().take(cols_n).enumerate() {
             let x0 = pv.left() + ci as f32 * col_w;
             let cr = Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x0 + col_w, pv.bottom()));
             paint_mini_cell(cr, cell, false, true);
@@ -1699,7 +1796,8 @@ pub(crate) fn paint_template_card_animated(
         egui::StrokeKind::Inside,
     );
     let label_y = pv.bottom() + (draw_card.bottom() - pv.bottom()) * 0.5;
-    let show_badge = t.category() == templates::TemplateCategory::Finance && draw_card.width() >= 170.0;
+    let badge = face.badge.filter(|_| draw_card.width() >= 170.0);
+    let show_badge = badge.is_some();
     let badge_w = if show_badge {
         if crate::i18n::is_en() { 46.0 } else { 34.0 }
     } else {
@@ -1707,16 +1805,16 @@ pub(crate) fn paint_template_card_animated(
     };
     let title_rect = Rect::from_min_max(
         egui::pos2(draw_card.left() + 14.0, pv.bottom() + 2.0),
-        egui::pos2(draw_card.right() - 12.0 - if show_badge { badge_w + 6.0 } else { 0.0 }, draw_card.bottom() - 2.0),
+        egui::pos2(draw_card.right() - 12.0 - face.trailing - if show_badge { badge_w + 6.0 } else { 0.0 }, draw_card.bottom() - 2.0),
     );
     paint_fitted_label(
         p,
         title_rect,
-        t.display_name(),
+        face.title,
         ui_kit::medium_in(p.ctx(), 13.0),
         pal.text,
     );
-    if show_badge {
+    if let Some(badge) = badge {
         let badge_r = Rect::from_center_size(
             egui::pos2(draw_card.right() - 12.0 - badge_w * 0.5, label_y),
             Vec2::new(badge_w, 18.0),
@@ -1725,7 +1823,7 @@ pub(crate) fn paint_template_card_animated(
         p.text(
             badge_r.center(),
             Align2::CENTER_CENTER,
-            t.category_badge(),
+            badge,
             ui_kit::medium_in(p.ctx(), 10.0),
             pal.accent,
         );
@@ -1792,6 +1890,8 @@ mod tests {
                             recent_entries: &self.entries,
                             home_thumbs: &mut self.thumbs,
                             thumb_worker: &mut self.thumb_worker,
+                            my_templates: &[],
+                            templates_busy: false,
                         },
                     );
                 });
@@ -2033,6 +2133,8 @@ mod tests {
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
                     thumb_worker: &mut thumb_worker,
+                    my_templates: &[],
+                    templates_busy: false,
                 };
                 emitted = show_home_page(ui, &mut hctx);
             });
@@ -2071,6 +2173,8 @@ mod tests {
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
                     thumb_worker: &mut thumb_worker,
+                    my_templates: &[],
+                    templates_busy: false,
                 };
                 let _ = show_home_page(ui, &mut hctx);
             });
@@ -2133,6 +2237,8 @@ mod tests {
                             recent_entries: &[],
                             home_thumbs: &mut thumbs,
                             thumb_worker: &mut thumb_worker,
+                            my_templates: &[],
+                            templates_busy: false,
                         };
                         let _ = show_home_page(ui, &mut hctx);
                     });
@@ -2242,6 +2348,8 @@ mod tests {
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
                                 thumb_worker: &mut thumb_worker,
+                                my_templates: &[],
+                                templates_busy: false,
                             };
                             emitted = show_home_page(ui, &mut hctx);
                         });
@@ -2438,6 +2546,8 @@ mod tests {
                                 recent_entries: &[],
                                 home_thumbs: &mut thumbs,
                                 thumb_worker: &mut thumb_worker,
+                                my_templates: &[],
+                                templates_busy: false,
                             };
                             let _ = show_home_page(ui, &mut hctx);
                         });
@@ -2515,6 +2625,8 @@ mod tests {
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
                                 thumb_worker: &mut thumb_worker,
+                                my_templates: &[],
+                                templates_busy: false,
                             };
                             acts = show_home_page(ui, &mut hctx);
                         });
