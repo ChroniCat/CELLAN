@@ -52,7 +52,9 @@ pub(crate) enum BackstageAction {
     OpenRecovery,
     SaveAs,
     ExportPdf,
+    ExportImage,
     ExportCleanCopy,
+    WorkbookSlimmer,
     ProtectSheet,
     #[allow(dead_code)]
     CheckUpdate,
@@ -611,6 +613,19 @@ pub(crate) fn show_backstage(
                             ui.horizontal_wrapped(|ui| {
                                 if ui_kit::primary_button(ui, pick("创建 PDF", "Create PDF")).clicked() {
                                     actions.push(BackstageAction::ExportPdf);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(ui, pick("导出高清图片…", "Export HD Image…")).clicked() {
+                                    actions.push(BackstageAction::ExportImage);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    pick("工作簿瘦身…", "Workbook Slimmer…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(BackstageAction::WorkbookSlimmer);
                                     close = true;
                                 }
                                 if ui_kit::secondary_button(

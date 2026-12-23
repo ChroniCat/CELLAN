@@ -47,7 +47,7 @@ struct DvPopupHeightCache {
     height: f32,
 }
 
-fn dv_search_id() -> egui::Id {
+pub(crate) fn dv_search_id() -> egui::Id {
     egui::Id::new("dv_list_search")
 }
 
@@ -1152,8 +1152,14 @@ impl SheetApp {
                 } else {
                     (pre_count as f32 * (row_h_est + 2.0)).min(260.0)
                 };
-                let est_hdr_h = if stale && pre_count > 0 { 92.0 } else { 66.0 };
-                let height_key = (pre_count.min(12), stale && pre_count > 0);
+                let est_hdr_h = if multi_select {
+                    if stale && pre_count > 0 { 122.0 } else { 96.0 }
+                } else if stale && pre_count > 0 {
+                    92.0
+                } else {
+                    66.0
+                };
+                let height_key = (pre_count.min(12), (stale && pre_count > 0) || multi_select);
                 let popup_h = ctx
                     .data(|d| d.get_temp::<Option<DvPopupHeightCache>>(dv_height_id).flatten())
                     .filter(|c| c.key == height_key)
@@ -1183,9 +1189,31 @@ impl SheetApp {
                 });
 
                 let mut replace_stale = false;
+                let mut select_all_matched = false;
+                let mut clear_multi = false;
+                let pill_style = active_dv
+                    .as_ref()
+                    .is_some_and(|d| d.kind == sheetcore::dv::DvKind::List && d.pill_style);
+                let allow_blank = active_dv.as_ref().is_none_or(|d| d.allow_blank);
                 // 文本菜单是独立浮层，点击时可能位于序列面板外。要在绘制前记录，
                 // 因为菜单执行剪切/粘贴后会在松开鼠标的同一帧关闭。
                 let search_menu_was_open = ui_kit::text_edit_context_menu_open(ctx, dv_search_id());
+                let had_search_focus = ctx.memory(|m| m.has_focus(dv_search_id()));
+                let (esc_pre, down_pre, up_pre, enter_pre) =
+                    if had_search_focus && !search_menu_was_open {
+                        ctx.input(|i| {
+                            let plain = !i.modifiers.any();
+                            (
+                                plain && i.key_pressed(egui::Key::Escape),
+                                plain && i.key_pressed(egui::Key::ArrowDown),
+                                plain && i.key_pressed(egui::Key::ArrowUp),
+                                plain && i.key_pressed(egui::Key::Enter),
+                            )
+                        })
+                    } else {
+                        (false, false, false, false)
+                    };
+                let mut closed_by_esc = false;
                 let popup = egui::Area::new(egui::Id::new("dv_list"))
                     .fixed_pos(pos)
                     .order(egui::Order::Foreground)
@@ -1194,21 +1222,134 @@ impl SheetApp {
                             let pal = theme::palette();
                             ui.set_min_width(popup_w - 12.0);
                             ui.set_max_width(popup_w);
-                            let te = ui_kit::singleline_edit_with_id(
-                                ui, dv_search_id(), &mut self.interaction.dv_query,
-                                |edit| edit.desired_width(f32::INFINITY).hint_text("搜索序列项"),
-                            );
+                            let has_query = !self.interaction.dv_query.is_empty();
+                            let te = ui
+                                .horizontal(|ui| {
+                                    let edit_w = if has_query {
+                                        (ui.available_width() - 26.0).max(100.0)
+                                    } else {
+                                        ui.available_width().max(120.0)
+                                    };
+                                    let resp = ui_kit::singleline_edit_with_id(
+                                        ui,
+                                        dv_search_id(),
+                                        &mut self.interaction.dv_query,
+                                        |edit| edit.desired_width(edit_w).hint_text("搜索序列项（支持模糊筛选）"),
+                                    );
+                                    if has_query
+                                        && ui_kit::close_icon_button(ui, "清空搜索").clicked()
+                                    {
+                                        self.interaction.dv_query.clear();
+                                        self.interaction.dv_hilite = 0;
+                                        hilite_changed = true;
+                                    }
+                                    resp
+                                })
+                                .inner;
+                            if open_list {
+                                te.request_focus();
+                            }
                             if te.changed() {
                                 self.interaction.dv_hilite = 0;
                                 hilite_changed = true;
                             }
                             self.refresh_dv_filter();
                             let count = self.dv_item_count();
+                            // When the search TextEdit held focus, `handle_keys` yielded to the
+                            // focused widget before reaching `dv_open`, and singleline `TextEdit`
+                            // surrenders focus on Enter/Escape. Check the pre-recorded plain keys
+                            // here AFTER `ui_kit::singleline_edit_with_id` has run its IME guard!
+                            if had_search_focus
+                                && (te.has_focus() || te.lost_focus())
+                                && !ui_kit::text_edit_ime_busy(ctx, dv_search_id())
+                                && !ui_kit::ime_event_in_frame(ctx)
+                                && !search_menu_was_open
+                            {
+                                if esc_pre {
+                                    ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                                    });
+                                    close = true;
+                                    closed_by_esc = true;
+                                } else if count > 0 && down_pre {
+                                    ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                                    });
+                                    self.interaction.dv_hilite = (self.interaction.dv_hilite + 1) % count;
+                                    hilite_changed = true;
+                                } else if count > 0 && up_pre {
+                                    ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                                    });
+                                    self.interaction.dv_hilite = (self.interaction.dv_hilite + count - 1) % count;
+                                    hilite_changed = true;
+                                } else if count > 0 && enter_pre {
+                                    ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                                    });
+                                    let idx = self.interaction.dv_hilite.min(count - 1);
+                                    picked = Some((idx, self.dv_item_at(idx).clone()));
+                                    if multi_select {
+                                        te.request_focus();
+                                    }
+                                }
+                            }
+                            // Lock Escape and vertical arrows onto `dv_search_id` while it owns
+                            // focus (and no context menu is active) so egui's `Focus::begin_pass`
+                            // does not drop focus on IME Escape or Tab-cycle away on ↑/↓!
+                            if !close
+                                && !search_menu_was_open
+                                && (te.has_focus() || ctx.memory(|m| m.has_focus(dv_search_id())))
+                            {
+                                ctx.memory_mut(|m| {
+                                    m.set_focus_lock_filter(
+                                        dv_search_id(),
+                                        egui::EventFilter {
+                                            tab: false,
+                                            horizontal_arrows: true,
+                                            vertical_arrows: true,
+                                            escape: true,
+                                        },
+                                    );
+                                });
+                            }
+                            let summary = if multi_select {
+                                format!("匹配 {count}/{all_count} 项 · 已选 {} 项", selection.len())
+                            } else {
+                                format!("匹配 {count}/{all_count} 项")
+                            };
                             ui.label(
-                                egui::RichText::new(format!("{count}/{all_count} 项"))
+                                egui::RichText::new(summary)
                                     .size(11.0)
                                     .color(pal.text_weak),
                             );
+                            if multi_select {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled_ui(count > 0, |ui| {
+                                            ui_kit::compact_button(ui, "全选匹配项")
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        select_all_matched = true;
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!selection.is_empty() && allow_blank, |ui| {
+                                            ui_kit::compact_button(ui, "清空")
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text(if !allow_blank {
+                                            "此列表不允许为空"
+                                        } else {
+                                            "当前未选中任何项"
+                                        })
+                                        .clicked()
+                                    {
+                                        clear_multi = true;
+                                    }
+                                });
+                            }
                             if stale && count > 0 {
                                 let index = self.interaction.dv_hilite.min(count - 1);
                                 let choice = self.dv_item_at(index).clone();
@@ -1219,7 +1360,7 @@ impl SheetApp {
                             }
                             if count == 0 {
                                 ui.label(
-                                    egui::RichText::new("无匹配项（退格清除搜索）")
+                                    egui::RichText::new("无匹配项（点击 × 或退格清除搜索）")
                                         .size(12.0)
                                         .color(pal.text_muted),
                                 );
@@ -1227,7 +1368,7 @@ impl SheetApp {
                             }
                             let cur_hilite = self.interaction.dv_hilite.min(count - 1);
                             // 长序列只画可视行，10 万项也不会卡住；滚动条样式隔离在 scope 内，且仅键盘移动高亮时才自动定位。
-                            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(22.0);
+                            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
                             ui.scope(|ui| {
                                 ui_kit::style_list_scrollbar(ui);
                                 let spacing_y = ui.spacing().item_spacing.y;
@@ -1314,22 +1455,36 @@ impl SheetApp {
                                                 egui::pos2((row_rect.right() - 6.0).max(text_left), row_rect.bottom()),
                                             )
                                             .intersect(ui.clip_rect());
-                                            let fg = if is_hilite {
-                                                if pal.theme == theme::AppTheme::HighContrast {
-                                                    pal.text
-                                                } else {
-                                                    pal.accent
-                                                }
+                                            if pill_style && let Some(ref dv) = active_dv {
+                                                let accent = crate::option_pills::option_accent_rgb(dv, &it);
+                                                crate::option_pills::paint_dropdown_pill(
+                                                    ui.painter(),
+                                                    egui::pos2(text_left, row_rect.center().y),
+                                                    (row_rect.right() - 8.0 - text_left).max(24.0),
+                                                    row_h,
+                                                    &it,
+                                                    accent,
+                                                    pal,
+                                                    tclip,
+                                                );
                                             } else {
-                                                pal.text
-                                            };
-                                            ui.painter().with_clip_rect(tclip).text(
-                                                egui::pos2(text_left, row_rect.center().y),
-                                                Align2::LEFT_CENTER,
-                                                &it,
-                                                FontId::proportional(12.0),
-                                                fg,
-                                            );
+                                                let fg = if is_hilite {
+                                                    if pal.theme == theme::AppTheme::HighContrast {
+                                                        pal.text
+                                                    } else {
+                                                        pal.accent
+                                                    }
+                                                } else {
+                                                    pal.text
+                                                };
+                                                ui.painter().with_clip_rect(tclip).text(
+                                                    egui::pos2(text_left, row_rect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    &it,
+                                                    FontId::proportional(12.0),
+                                                    fg,
+                                                );
+                                            }
                                             if hilite_changed && is_hilite {
                                                 resp.scroll_to_me(Some(egui::Align::Center));
                                             }
@@ -1358,7 +1513,11 @@ impl SheetApp {
                         }),
                     );
                 });
-                if let Some((i, v)) = picked {
+                if select_all_matched {
+                    let _ = self.dv_apply_multi_select_matched(dr, dc);
+                } else if clear_multi {
+                    let _ = self.dv_apply_multi_select_clear(dr, dc);
+                } else if let Some((i, v)) = picked {
                     self.interaction.dv_hilite = i;
                     if self.dv_apply_choice(dr, dc, &v, replace_stale) {
                         close = !multi_select;
@@ -1369,6 +1528,13 @@ impl SheetApp {
                 }
                 if close {
                     self.interaction.dv_open = None;
+                    if closed_by_esc {
+                        self.status = "已关闭序列下拉（未写入）".into();
+                    }
+                    if ctx.memory(|m| m.has_focus(dv_search_id())) {
+                        ctx.memory_mut(|m| m.surrender_focus(dv_search_id()));
+                    }
+                    ui_kit::reset_text_edit_ime_state(ctx, dv_search_id());
                     ctx.data_mut(|d| {
                         d.insert_temp(dv_track_id, None::<DvHiliteTrack>);
                     });

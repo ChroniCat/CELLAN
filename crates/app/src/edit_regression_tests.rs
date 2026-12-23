@@ -20589,6 +20589,9 @@ fn formula_commit_balances_parens_before_dv_and_ignores_quoted_sheet_parens() {
         error_title: String::new(),
         error_msg: "必须大于 0".into(),
         multi_select: false,
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     });
     app.sel = (0, 1);
     app.sel_end = (0, 1);

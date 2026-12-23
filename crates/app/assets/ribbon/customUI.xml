@@ -23,11 +23,21 @@
           <button id="OpenBackupCenter" label="备份中心" size="large" imageMso="Revision" screentip="打开本地备份中心：查看历史快照、异常恢复与备份策略" onAction="OpenBackupCenter"/>
           <button id="BackupNow" label="立即备份" size="large" imageMso="Save" screentip="立即为当前工作簿创建一条本地增量快照" onAction="BackupNow"/>
         </group>
+        <group id="GroupOptimize" label="优化">
+          <button id="WorkbookSlimmer" label="工作簿瘦身" size="large" imageMso="ClearFmt" screentip="检测并清理幽灵空行残留样式、冗余定义名称与样式，批量压缩工作簿图片体积" onAction="WorkbookSlimmer"/>
+        </group>
         <group id="GroupPrint" label="打印">
           <button id="FilePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <box boxStyle="vertical">
             <button id="ExportPdf" label="导出 PDF" imageMso="PdfExport" screentip="把当前表导出成 PDF" onAction="ExportPdf" sizeString="90"/>
             <button id="ExportCsv" label="导出 CSV" imageMso="ImportCsv" screentip="导出当前表为 CSV/TSV（支持 UTF-8 BOM / GB18030 / 自定义分隔符）" onAction="ExportCsv" sizeString="90"/>
+            <menu id="ExportImageMenu" label="导出图片" imageMso="PastePic" screentip="导出整表/选区高清长图或按打印分页批量导出 PNG/JPG" sizeString="90">
+              <button id="FileExportSheetLongImage" label="导出整表高清长图…" imageMso="PastePic" screentip="将当前工作表使用区域无缝导出为高清长图 PNG/JPG" onAction="ExportSheetLongImage"/>
+              <button id="FileExportSelectionImage" label="导出选区高清图…" imageMso="PastePic" screentip="将当前所选区域导出为高清图片 PNG/JPG" onAction="ExportSelectionImage"/>
+              <button id="FileCopySelectionAsImage" label="复制选区高清图" imageMso="Copy" screentip="将当前选区高清渲染并直接复制到系统剪贴板" onAction="CopySelectionAsImage"/>
+              <menuSeparator id="FileExportImgSep1"/>
+              <button id="FileExportAllPagesImages" label="全部页批量导出 PNG/JPG…" imageMso="FolderPlus" screentip="按打印分页将当前表或整本工作簿批量导出为 PNG/JPG 图片" onAction="ExportAllPagesImages"/>
+            </menu>
           </box>
         </group>
         <group id="GroupUndo" label="编辑">
@@ -612,6 +622,11 @@
           <button id="InsertPicture" label="图片" size="large" imageMso="Image" onAction="InsertPicture" keytip="P"/>
           <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="InsertPictureInCell" label="嵌入单元格" imageMso="Image" screentip="把本地图片嵌入当前单元格内部" onAction="InsertCellImage" sizeString="96"/>
+            <menu id="CellImageBatchMenu" label="图片批处理" imageMso="Image" screentip="按列匹配批量插图、浮动与嵌入图片互转、按列命名批量导出表内图片" sizeString="96">
+              <button id="BatchInsertCellImages" label="按列批量匹配插图…" imageMso="Image" screentip="根据指定列的文件名或编号，从本地文件夹自动匹配并批量插入单元格图片" onAction="BatchInsertCellImages"/>
+              <button id="ConvertSheetImages" label="浮动/嵌入图片互转…" imageMso="PastePic" screentip="一键将工作表中的浮动图片与单元格内嵌图片相互转换" onAction="ConvertSheetImages"/>
+              <button id="ExportSheetImages" label="批量导出表内图片…" imageMso="FolderPlus" screentip="一键导出单元格内嵌或浮动图片，并按指定列内容自动命名" onAction="ExportSheetImages"/>
+            </menu>
           </box>
         </group>
         <group id="GroupTables" label="表格">
@@ -736,6 +751,13 @@
         <group id="GroupPrintPage" label="打印">
           <button id="PagePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <button id="PageExportWorkbookPdf" label="整簿 PDF" size="large" imageMso="PdfExport" screentip="导出整本工作簿（含各表侧边栏书签目录）为 PDF" onAction="ExportWorkbookPdf"/>
+          <menu id="PageExportImageMenu" label="导出图片" size="large" imageMso="PastePic" screentip="导出整表/选区高清长图或按打印分页批量导出 PNG/JPG">
+            <button id="PageExportSheetLongImage" label="导出整表高清长图…" imageMso="PastePic" screentip="将当前工作表使用区域无缝导出为高清长图 PNG/JPG" onAction="ExportSheetLongImage"/>
+            <button id="PageExportSelectionImage" label="导出选区高清图…" imageMso="PastePic" screentip="将当前所选区域导出为高清图片 PNG/JPG" onAction="ExportSelectionImage"/>
+            <button id="PageCopySelectionAsImage" label="复制选区高清图" imageMso="Copy" screentip="将当前选区高清渲染并直接复制到系统剪贴板" onAction="CopySelectionAsImage"/>
+            <menuSeparator id="PageExportImgSep1"/>
+            <button id="PageExportAllPagesImages" label="全部页批量导出 PNG/JPG…" imageMso="FolderPlus" screentip="按打印分页将当前表或整本工作簿批量导出为 PNG/JPG 图片" onAction="ExportAllPagesImages"/>
+          </menu>
         </group>
       </tab>
 
@@ -901,6 +923,7 @@
               <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="94"/>
               <menu id="DataValidationMenu">
                 <button id="DvMenuOpen" label="数据验证…" imageMso="Validation" onAction="DataValidation"/>
+                <button id="DvMenuCascadeWizard" label="多级联动下拉向导…" imageMso="Validation" screentip="可视化配置二级/三级联动下拉列表，自动生成数据源、定义名称与 INDIRECT 规则" onAction="CascadeDropdownWizard"/>
                 <button id="DvMenuCircle" label="圈释无效数据" imageMso="ValidationCircleInvalid" onAction="DvCircleInvalid"/>
                 <button id="DvMenuClearCircle" label="清除无效数据圈释" onAction="DvClearCircles"/>
                 <menuSeparator id="DvMenuSep1"/>

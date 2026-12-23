@@ -3389,6 +3389,93 @@ impl SheetApp {
         Ok(true)
     }
 
+    /// Execute an atomic offline cell/floating image batch transaction via [`Self::execute_local_tx`].
+    pub(crate) fn execute_image_batch_tx(
+        &mut self,
+        intent: sheetcore::image_batch::ImageBatchIntent,
+        focus: (usize, u32, u32),
+    ) -> Result<TxBatchOutcome, TxError> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err(TxError::CollabRejected);
+        }
+        let label = intent.label.clone();
+        let (entry_id, effects) = self.execute_local_tx(
+            TxIntent::ImageBatch(Box::new(intent)),
+            Some(label),
+            focus,
+        )?;
+        if entry_id != 0 {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
+        Ok(TxBatchOutcome {
+            entry_id,
+            delivery: self.local_tx_delivery_state(),
+            effects,
+            deferred_recalc_cells: Vec::new(),
+            collab_sync: TxCollabSync::default(),
+        })
+    }
+
+    /// Submit a collaborative embedded cell-image batch through the existing
+    /// conditional-paste RoomTx pipeline so peers receive matching image bytes atomically.
+    pub(crate) fn submit_cell_image_batch_in_room(
+        &mut self,
+        sheet: usize,
+        writes: Vec<CellWrite>,
+        images: sheetcore::cell_images::Assets,
+    ) -> Result<Option<u64>, String> {
+        let prepared = self
+            .prepare_cell_batch_tx(CellBatchIntent::new(sheet, writes), "批量匹配插图", None)
+            .map_err(|e| e.message().to_owned())?;
+        let styles = self.wb.styles.clone();
+        let widths = std::collections::BTreeMap::new();
+        self.submit_sandbox_image_batches(vec![prepared], images, sheet, styles, &widths)
+    }
+
+    /// Execute an atomic offline workbook slimming transaction via [`Self::execute_local_tx`].
+    pub(crate) fn execute_workbook_slim_tx(
+        &mut self,
+        intent: sheetcore::workbook_slim::WorkbookSlimIntent,
+        expected_doc_uid: u64,
+        expected_wb_epoch: u64,
+    ) -> Result<sheetcore::workbook_slim::SlimExecutionSummary, TxError> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err(TxError::CollabRejected);
+        }
+        if self.doc_uid != expected_doc_uid || self.workspace.wb_epoch != expected_wb_epoch {
+            return Err(TxError::InvalidSheet);
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let (entry_id, _) = self.execute_local_tx(
+            TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("工作簿瘦身".into()),
+            focus,
+        )?;
+        if entry_id == 0 {
+            return Ok(sheetcore::workbook_slim::SlimExecutionSummary::default());
+        }
+        self.caches.img_cache.forget_document(self.doc_uid);
+        Ok(self.undo.last_workbook_slim_summary().unwrap_or_default())
+    }
+
+    /// Execute an atomic multi-level cascading dropdown configuration via [`Self::execute_local_tx`].
+    pub(crate) fn execute_cascade_validation_tx(
+        &mut self,
+        intent: sheetcore::cascade_dv::CascadeValidationIntent,
+    ) -> Result<(), String> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err("多级联动向导暂不支持在实时协作房间内应用，请退出协作后重试".into());
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.execute_local_tx(
+            TxIntent::CascadeValidation(Box::new(intent)),
+            Some("设置多级联动下拉".into()),
+            focus,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message().to_owned())
+    }
+
     /// Shared images travel in the existing conditional paste protocol. Never publish
     /// a standalone DISPIMG formula before peers have the matching image bytes.
     pub(crate) fn submit_sandbox_image_batches(

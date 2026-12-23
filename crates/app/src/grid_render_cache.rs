@@ -949,6 +949,8 @@ pub(crate) enum PreparedText {
         text_w: f32,
         text_h: f32,
     },
+    /// Option colored capsule pills for list DataValidation cells with `pill_style = true`.
+    Pills(Arc<[crate::option_pills::PreparedPill]>),
 }
 
 #[derive(Clone)]
@@ -1440,6 +1442,8 @@ pub(crate) struct RetainedGridCache {
     /// 拆分窗格单帧绘制期间暂缓 `prune_distant_rows`，待全部可见象限绘制完成后按行带并集统一淘汰。
     defer_prune: bool,
     deferred_prune_bands: Vec<(u32, u32, u32)>,
+    /// 选项胶囊标签数据验证规则指纹（无 `pill_style` 规则时恒为 0，零额外开销）。
+    pub(crate) dv_pill_fp: u64,
 }
 
 impl RetainedGridCache {
@@ -1632,6 +1636,13 @@ impl RetainedGridCache {
     }
 
     pub fn ensure_epoch_with_sheet(&mut self, epoch: &CellCacheEpoch, sheet: Option<&Sheet>) {
+        let cur_pill_fp = sheet.map_or(0, |s| crate::option_pills::dv_pill_fingerprint(&s.dv));
+        if self.dv_pill_fp != cur_pill_fp {
+            self.dv_pill_fp = cur_pill_fp;
+            self.cells.clear();
+            self.rich_fps.clear();
+            self.invalidate_viewport();
+        }
         if self.epoch.as_ref() == Some(epoch) {
             if !self.pending_dirty_rows.is_empty() || self.pending_dirty_overflow {
                 let pending_rows = std::mem::take(&mut self.pending_dirty_rows);

@@ -1,0 +1,1999 @@
+//! Cohesive 3-tab `ui_kit` dialog for Batch Cell Image Companion Tools:
+//! 1. 按列批量匹配插图 (Match & Insert from folder by key column)
+//! 2. 浮动图片 ↔ 单元格内嵌图片一键互转 (Atomic Floating <-> Embedded converter)
+//! 3. 一键批量导出表内图片并按指定列命名 (Batch Export named by column(s))
+//!
+//! Narrow-interface module: strictly zero references to `SheetApp`, `&mut Workbook`,
+//! `&mut Sheet`, `&mut UndoStack`, or `&mut Net`.
+
+use std::path::PathBuf;
+
+use eframe::egui;
+use sheetcore::image_batch::{
+    AnchorPolicy, BatchInsertMode, ConflictPolicy, ConvertDirection, ConvertItemStatus,
+    ConvertOptions, ConvertPlan, EmbeddedConvertScope, ExportFormat, ExportImageSource,
+    ExportOptions, ExportPlan, ExportScope, ExportSourceFilter, FloatingConvertScope,
+    MAX_ROW_HEIGHT_PX, MIN_ROW_HEIGHT_PX, MatchInsertOptions, MatchMode, MatchPlan,
+    MatchRowStatus, detect_sheet_columns, plan_embedded_to_floating, plan_floating_to_embedded,
+};
+use sheetcore::model::{Workbook, cell_name, col_label};
+use sheetcore::sheet_split::{SplitColumn, SplitLayout};
+
+use super::worker::{
+    BgJob, ExportReport, PreparedConvertCommit, PreparedMatchCommit, SheetCommitStamp, WORKER_POLL,
+    spawn_convert_prepare_job, spawn_export_preview_job, spawn_export_run_job,
+    spawn_match_decode_job, spawn_match_preview_job,
+};
+use crate::i18n::{is_en, pick};
+use crate::ui_kit;
+
+/// Active tool tab inside [`BatchImageToolsDialog`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BatchImageTab {
+    #[default]
+    MatchInsert = 0,
+    Convert = 1,
+    Export = 2,
+}
+
+impl BatchImageTab {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Convert,
+            2 => Self::Export,
+            _ => Self::MatchInsert,
+        }
+    }
+}
+
+/// Read-only snapshot passed by the host each frame.
+pub(crate) struct BatchImageView<'a> {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) book: &'a Workbook,
+    pub(crate) sheet: usize,
+    pub(crate) active: (u32, u32),
+    pub(crate) sel_rects: &'a [(u32, u32, u32, u32)],
+    pub(crate) selected_pics: &'a [usize],
+    pub(crate) finish_pending_calc: bool,
+    pub(crate) in_collab: bool,
+    pub(crate) room_lost: bool,
+}
+
+/// Actions emitted by [`BatchImageToolsDialog::show`] for the host to execute.
+pub(crate) enum BatchImageEvent {
+    None,
+    Close,
+    PickMatchFolder,
+    PickExportFolder,
+    OpenFolder(PathBuf),
+    CommitMatch(PreparedMatchCommit),
+    CommitConvert(PreparedConvertCommit),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MatchPreviewFilter {
+    #[default]
+    All,
+    Matched,
+    Missing,
+    Ambiguous,
+    Skipped,
+}
+
+#[derive(Clone, PartialEq)]
+struct MatchPreviewKey {
+    sheet_id: u64,
+    cell_rev: u64,
+    hidden_rev: u64,
+    hidden_user_rev: u64,
+    opts: MatchInsertOptions,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConvertCacheKey {
+    sheet_id: u64,
+    cell_rev: u64,
+    pic_count: usize,
+    sel_rects: Vec<(u32, u32, u32, u32)>,
+    selected_pics: Vec<usize>,
+    opts: ConvertOptions,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ExportPreviewKey {
+    sheet_id: u64,
+    sheet_count: usize,
+    cell_rev: u64,
+    pic_count: usize,
+    sel_rects: Vec<(u32, u32, u32, u32)>,
+    opts: ExportOptions,
+}
+
+struct CachedSheetCols {
+    stamp: (u64, u64, Option<Option<u32>>),
+    layout: Option<SplitLayout>,
+    cols: Vec<SplitColumn>,
+}
+
+/// Self-contained modal dialog state for all 3 Batch Cell Image Companion Tools.
+/// Dropping cancels any running background scan/decode/export thread immediately.
+pub(crate) struct BatchImageToolsDialog {
+    pub(crate) tab: u8,
+    pub(crate) doc_uid: u64,
+    sheet_cols: Option<CachedSheetCols>,
+
+    // --- Tab 0: Match & Insert ---
+    pub(crate) match_opts: MatchInsertOptions,
+    header_override: Option<Option<u32>>,
+    match_filter: MatchPreviewFilter,
+    match_preview: Option<(MatchPreviewKey, Result<MatchPlan, String>)>,
+    match_preview_job: Option<(MatchPreviewKey, BgJob<MatchPlan>)>,
+    match_decode_job: Option<BgJob<PreparedMatchCommit>>,
+    match_error: String,
+    match_notice: String,
+
+    // --- Tab 1: Floating <-> Embedded Convert ---
+    pub(crate) convert_opts: ConvertOptions,
+    convert_cache: Option<(ConvertCacheKey, ConvertPlan)>,
+    convert_job: Option<BgJob<PreparedConvertCommit>>,
+    convert_error: String,
+    convert_notice: String,
+
+    // --- Tab 2: Batch Export ---
+    pub(crate) export_opts: ExportOptions,
+    export_preview: Option<(ExportPreviewKey, Result<ExportPlan, String>)>,
+    export_preview_job: Option<(ExportPreviewKey, BgJob<ExportPlan>)>,
+    export_run_job: Option<BgJob<ExportReport>>,
+    export_report: Option<ExportReport>,
+    export_error: String,
+}
+
+impl BatchImageToolsDialog {
+    pub(crate) fn new(tab: BatchImageTab, view: &BatchImageView<'_>) -> Self {
+        let mut match_opts = MatchInsertOptions::default();
+        let mut convert_opts = ConvertOptions::default();
+        let mut export_opts = ExportOptions::default();
+
+        if let Some(dir) = view.book.path.as_deref().and_then(|p| p.parent()) {
+            export_opts.output_dir = dir.join("导出图片");
+        }
+        if !view.selected_pics.is_empty() {
+            convert_opts.direction = ConvertDirection::FloatingToEmbedded;
+            convert_opts.floating_scope = FloatingConvertScope::SelectedPictures;
+        }
+        if let Some((layout, cols)) =
+            detect_sheet_columns(view.book, view.sheet, view.active, None)
+        {
+            match_opts.header_row = layout.header;
+            match_opts.skip_header = layout.header.is_some();
+            if let Some(first_col) = cols.first() {
+                match_opts.key_col = first_col.col;
+                match_opts.target_col = suggest_target_col(&cols, first_col.col);
+                export_opts.naming_cols = vec![first_col.col];
+            }
+        } else {
+            match_opts.key_col = view.active.1;
+            match_opts.target_col = view.active.1.saturating_add(1).min(16_383);
+        }
+
+        let mut dlg = Self {
+            tab: tab as u8,
+            doc_uid: view.doc_uid,
+            sheet_cols: None,
+            match_opts,
+            header_override: None,
+            match_filter: MatchPreviewFilter::All,
+            match_preview: None,
+            match_preview_job: None,
+            match_decode_job: None,
+            match_error: String::new(),
+            match_notice: String::new(),
+            convert_opts,
+            convert_cache: None,
+            convert_job: None,
+            convert_error: String::new(),
+            convert_notice: String::new(),
+            export_opts,
+            export_preview: None,
+            export_preview_job: None,
+            export_run_job: None,
+            export_report: None,
+            export_error: String::new(),
+        };
+        dlg.refresh_sheet_cols(view);
+        dlg
+    }
+
+    pub(crate) fn switch_tab(&mut self, tab: BatchImageTab, view: &BatchImageView<'_>) {
+        self.tab = tab as u8;
+        if tab == BatchImageTab::Convert && !view.selected_pics.is_empty() {
+            self.convert_opts.direction = ConvertDirection::FloatingToEmbedded;
+            self.convert_opts.floating_scope = FloatingConvertScope::SelectedPictures;
+        }
+        self.refresh_sheet_cols(view);
+    }
+
+    pub(crate) fn set_match_folder(&mut self, folder: PathBuf) {
+        self.match_opts.folder = folder;
+        self.match_preview = None;
+        self.match_preview_job = None;
+        self.match_error.clear();
+        self.match_notice.clear();
+    }
+
+    pub(crate) fn set_export_folder(&mut self, folder: PathBuf) {
+        self.export_opts.output_dir = folder;
+        self.export_preview = None;
+        self.export_preview_job = None;
+        self.export_report = None;
+        self.export_error.clear();
+    }
+
+    pub(crate) fn set_commit_error(&mut self, msg: String) {
+        match BatchImageTab::from_u8(self.tab) {
+            BatchImageTab::MatchInsert => {
+                self.match_error = msg;
+                self.match_notice.clear();
+            }
+            BatchImageTab::Convert => {
+                self.convert_error = msg;
+                self.convert_notice.clear();
+            }
+            BatchImageTab::Export => {
+                self.export_error = msg;
+            }
+        }
+    }
+
+    pub(crate) fn set_commit_success(&mut self, msg: String) {
+        match BatchImageTab::from_u8(self.tab) {
+            BatchImageTab::MatchInsert => {
+                self.match_error.clear();
+                self.match_notice = msg;
+                self.match_preview = None;
+            }
+            BatchImageTab::Convert => {
+                self.convert_error.clear();
+                self.convert_notice = msg;
+                self.convert_cache = None;
+            }
+            BatchImageTab::Export => {
+                self.export_error.clear();
+            }
+        }
+    }
+
+    fn has_active_worker(&self) -> bool {
+        self.match_preview_job.is_some()
+            || self.match_decode_job.is_some()
+            || self.convert_job.is_some()
+            || self.export_preview_job.is_some()
+            || self.export_run_job.is_some()
+    }
+
+    fn refresh_sheet_cols(&mut self, view: &BatchImageView<'_>) {
+        let Some(sh) = view.book.sheets.get(view.sheet) else {
+            self.sheet_cols = None;
+            return;
+        };
+        let stamp = (sh.identity, sh.cell_revision(), self.header_override);
+        if self.sheet_cols.as_ref().is_some_and(|c| c.stamp == stamp) {
+            return;
+        }
+        let detected = detect_sheet_columns(view.book, view.sheet, view.active, self.header_override);
+        let (layout, cols) = match detected {
+            Some((l, c)) => (Some(l), c),
+            None => (None, Vec::new()),
+        };
+        if self.header_override.is_none()
+            && let Some(l) = layout
+        {
+            self.match_opts.header_row = l.header;
+        }
+        self.sheet_cols = Some(CachedSheetCols { stamp, layout, cols });
+    }
+
+    fn poll_jobs(&mut self, view: &BatchImageView<'_>) -> BatchImageEvent {
+        // 1. Match decode job
+        if let Some(job) = &self.match_decode_job
+            && let Some(res) = job.poll()
+        {
+            self.match_decode_job = None;
+            match res {
+                Ok(prepared) => return BatchImageEvent::CommitMatch(prepared),
+                Err(err) => {
+                    self.match_error = err;
+                    self.match_notice.clear();
+                }
+            }
+        }
+
+        // 2. Convert prepare job
+        if let Some(job) = &self.convert_job
+            && let Some(res) = job.poll()
+        {
+            self.convert_job = None;
+            match res {
+                Ok(prepared) => return BatchImageEvent::CommitConvert(prepared),
+                Err(err) => {
+                    self.convert_error = err;
+                    self.convert_notice.clear();
+                }
+            }
+        }
+
+        // 3. Export run job
+        if let Some(job) = &self.export_run_job
+            && let Some(res) = job.poll()
+        {
+            self.export_run_job = None;
+            match res {
+                Ok(report) => {
+                    self.export_error.clear();
+                    self.export_report = Some(report);
+                    self.export_preview = None;
+                }
+                Err(err) => {
+                    self.export_error = err;
+                }
+            }
+        }
+
+        // 4. Refresh active tab previews lazily.
+        match BatchImageTab::from_u8(self.tab) {
+            BatchImageTab::MatchInsert => self.refresh_match_preview(view),
+            BatchImageTab::Convert => self.refresh_convert_plan(view),
+            BatchImageTab::Export => self.refresh_export_preview(view),
+        }
+
+        BatchImageEvent::None
+    }
+
+    fn match_preview_key(&self, view: &BatchImageView<'_>) -> Option<MatchPreviewKey> {
+        let sh = view.book.sheets.get(view.sheet)?;
+        if self.match_opts.folder.as_os_str().is_empty() {
+            return None;
+        }
+        Some(MatchPreviewKey {
+            sheet_id: sh.identity,
+            cell_rev: sh.cell_revision(),
+            hidden_rev: sh.hidden_rows.revision(),
+            hidden_user_rev: sh.hidden_rows_user.revision(),
+            opts: self.match_opts.clone(),
+        })
+    }
+
+    fn refresh_match_preview(&mut self, view: &BatchImageView<'_>) {
+        let wanted = self.match_preview_key(view);
+        if let Some((key, job)) = &self.match_preview_job {
+            if let Some(res) = job.poll() {
+                let done_key = key.clone();
+                self.match_preview_job = None;
+                if Some(&done_key) == wanted.as_ref() {
+                    self.match_preview = Some((done_key, res));
+                }
+            } else {
+                if Some(key) != wanted.as_ref() {
+                    job.cancel();
+                }
+                return;
+            }
+        }
+        let Some(key) = wanted else {
+            self.match_preview = None;
+            return;
+        };
+        if self.match_preview.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let job = spawn_match_preview_job(
+            view.book,
+            view.finish_pending_calc,
+            view.sheet,
+            key.opts.clone(),
+        );
+        self.match_preview_job = Some((key, job));
+    }
+
+    fn refresh_convert_plan(&mut self, view: &BatchImageView<'_>) {
+        let Some(sh) = view.book.sheets.get(view.sheet) else {
+            self.convert_cache = None;
+            return;
+        };
+        let key = ConvertCacheKey {
+            sheet_id: sh.identity,
+            cell_rev: sh.cell_revision(),
+            pic_count: sh.pictures.len(),
+            sel_rects: view.sel_rects.to_vec(),
+            selected_pics: view.selected_pics.to_vec(),
+            opts: self.convert_opts.clone(),
+        };
+        if self.convert_cache.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let plan = match self.convert_opts.direction {
+            ConvertDirection::FloatingToEmbedded => plan_floating_to_embedded(
+                view.book,
+                view.sheet,
+                view.selected_pics,
+                view.sel_rects,
+                &self.convert_opts,
+            ),
+            ConvertDirection::EmbeddedToFloating => {
+                plan_embedded_to_floating(view.book, view.sheet, view.sel_rects, &self.convert_opts)
+            }
+        };
+        self.convert_cache = Some((key, plan));
+    }
+
+    fn export_preview_key(&self, view: &BatchImageView<'_>) -> Option<ExportPreviewKey> {
+        let sh = view.book.sheets.get(view.sheet)?;
+        Some(ExportPreviewKey {
+            sheet_id: sh.identity,
+            sheet_count: view.book.sheets.len(),
+            cell_rev: sh.cell_revision(),
+            pic_count: sh.pictures.len(),
+            sel_rects: view.sel_rects.to_vec(),
+            opts: self.export_opts.clone(),
+        })
+    }
+
+    fn refresh_export_preview(&mut self, view: &BatchImageView<'_>) {
+        let wanted = self.export_preview_key(view);
+        if let Some((key, job)) = &self.export_preview_job {
+            if let Some(res) = job.poll() {
+                let done_key = key.clone();
+                self.export_preview_job = None;
+                if Some(&done_key) == wanted.as_ref() {
+                    self.export_preview = Some((done_key, res));
+                }
+            } else {
+                if Some(key) != wanted.as_ref() {
+                    job.cancel();
+                }
+                return;
+            }
+        }
+        let Some(key) = wanted else {
+            self.export_preview = None;
+            return;
+        };
+        if self.export_preview.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let job = spawn_export_preview_job(
+            view.book,
+            view.finish_pending_calc,
+            view.sheet,
+            view.sel_rects.to_vec(),
+            key.opts.clone(),
+        );
+        self.export_preview_job = Some((key, job));
+    }
+
+    /// Render the modal dialog and return any host event triggered this frame.
+    pub(crate) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        view: &BatchImageView<'_>,
+    ) -> BatchImageEvent {
+        self.refresh_sheet_cols(view);
+        let polled = self.poll_jobs(view);
+        if !matches!(polled, BatchImageEvent::None) {
+            return polled;
+        }
+        if self.has_active_worker() {
+            ctx.request_repaint_after(WORKER_POLL);
+        }
+
+        let mut open = true;
+        let mut event = BatchImageEvent::None;
+        let title = pick("单元格图片批处理工具", "Batch Cell Image Tools");
+
+        ui_kit::window(ctx, title, 700.0)
+            .id_salt("batch_cell_image_tools")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_tabs(
+                    ui,
+                    &mut self.tab,
+                    &[
+                        pick("按列匹配插图", "Match & Insert"),
+                        pick("浮图/嵌图互转", "Floating ↔ Cell"),
+                        pick("批量导出图片", "Batch Export"),
+                    ],
+                );
+                ui.add_space(4.0);
+                event = match BatchImageTab::from_u8(self.tab) {
+                    BatchImageTab::MatchInsert => self.draw_match_tab(ui, view),
+                    BatchImageTab::Convert => self.draw_convert_tab(ui, view),
+                    BatchImageTab::Export => self.draw_export_tab(ui, view),
+                };
+            });
+
+        if !open {
+            BatchImageEvent::Close
+        } else {
+            event
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 0: Batch Match & Insert
+    // ------------------------------------------------------------------------
+
+    fn draw_match_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &BatchImageView<'_>,
+    ) -> BatchImageEvent {
+        let mut event = BatchImageEvent::None;
+        let pal = crate::theme::palette();
+        let busy = self.match_decode_job.is_some();
+
+        ui.add_enabled_ui(!busy, |ui| {
+            // 1. Folder selection
+            ui_kit::field(ui, pick("图片文件夹", "Image Folder"), |ui| {
+                let path_text = if self.match_opts.folder.as_os_str().is_empty() {
+                    pick("尚未选择图片文件夹…", "No folder selected…").to_owned()
+                } else {
+                    self.match_opts.folder.display().to_string()
+                };
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, pick("选择文件夹…", "Browse…")).clicked() {
+                        event = BatchImageEvent::PickMatchFolder;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&path_text)
+                                .size(ui_kit::T_SMALL)
+                                .color(if self.match_opts.folder.as_os_str().is_empty() {
+                                    pal.text_weak
+                                } else {
+                                    pal.text
+                                }),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path_text);
+                });
+            });
+
+            ui_kit::field(ui, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.match_opts.recursive,
+                        pick("包含子文件夹（递归扫描）", "Include subfolders"),
+                    );
+                    ui.add_space(12.0);
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.match_opts.case_insensitive,
+                        pick("忽略大小写", "Case-insensitive"),
+                    );
+                });
+            });
+
+            // 2. Column & header config
+            let cols = self
+                .sheet_cols
+                .as_ref()
+                .map(|c| c.cols.as_slice())
+                .unwrap_or(&[]);
+            ui_kit::field(ui, pick("匹配依据列", "Key Column"), |ui| {
+                ui.horizontal(|ui| {
+                    col_selector_combo(
+                        ui,
+                        "img_match_key_col",
+                        &mut self.match_opts.key_col,
+                        cols,
+                        180.0,
+                    );
+                    ui.add_space(10.0);
+                    ui.label(pick("目标插图列", "Target Col"));
+                    col_selector_combo(
+                        ui,
+                        "img_match_target_col",
+                        &mut self.match_opts.target_col,
+                        cols,
+                        180.0,
+                    );
+                });
+            });
+
+            ui_kit::field(ui, pick("表头与行过滤", "Rows"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut header_on = self.match_opts.header_row.is_some();
+                    if ui_kit::checkbox(ui, &mut header_on, pick("跳过表头行", "Skip header"))
+                        .changed()
+                    {
+                        self.match_opts.skip_header = header_on;
+                        if header_on {
+                            let auto_row = self
+                                .sheet_cols
+                                .as_ref()
+                                .and_then(|c| c.layout)
+                                .and_then(|l| l.header)
+                                .unwrap_or(0);
+                            self.match_opts.header_row = Some(auto_row);
+                            self.header_override = Some(Some(auto_row));
+                        } else {
+                            self.match_opts.header_row = None;
+                            self.header_override = Some(None);
+                        }
+                    }
+                    if let Some(h) = self.match_opts.header_row {
+                        let mut row_1based = (h + 1) as f64;
+                        ui.label(pick("第", "Row"));
+                        if ui_kit::spin(ui, &mut row_1based, 1.0, 200.0, 1.0, 62.0) {
+                            let next = (row_1based as u32).saturating_sub(1);
+                            self.match_opts.header_row = Some(next);
+                            self.header_override = Some(Some(next));
+                        }
+                        ui.label(pick("行", ""));
+                    }
+                    ui.add_space(8.0);
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.match_opts.skip_hidden,
+                        pick("跳过隐藏/筛选行", "Skip hidden rows"),
+                    );
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.match_opts.skip_totals,
+                        pick("跳过合计行", "Skip totals"),
+                    );
+                });
+            });
+
+            // 3. Matching rule & overwrite policy
+            ui_kit::field(ui, pick("匹配规则", "Match Rule"), |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(m) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.match_opts.match_mode),
+                        &[
+                            (MatchMode::ExactStem, pick("精确文件名", "Exact Stem")),
+                            (MatchMode::Prefix, pick("前缀匹配", "Prefix")),
+                            (MatchMode::Contains, pick("包含匹配", "Contains")),
+                        ],
+                    ) {
+                        self.match_opts.match_mode = m;
+                    }
+                    ui.add_space(10.0);
+                    if let Some(ov) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.match_opts.overwrite),
+                        &[
+                            (false, pick("仅填空白", "Blanks only")),
+                            (true, pick("覆盖已有", "Overwrite")),
+                        ],
+                    ) {
+                        self.match_opts.overwrite = ov;
+                    }
+                });
+            });
+
+            // 4. Insert mode, row height & downscale cap
+            ui_kit::field(ui, pick("插入方式", "Insert Mode"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(im) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.match_opts.insert_mode),
+                        &[
+                            (
+                                BatchInsertMode::Embedded,
+                                pick("嵌入单元格（推荐）", "In-Cell (DISPIMG)"),
+                            ),
+                            (BatchInsertMode::Floating, pick("浮动图片", "Floating")),
+                        ],
+                    ) {
+                        self.match_opts.insert_mode = im;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(pick("像素上限", "Max px"));
+                    let mut cap_choice = self.match_opts.max_dim_px.unwrap_or(0);
+                    if ui_kit::combo_box(
+                        ui,
+                        "img_match_max_dim",
+                        &mut cap_choice,
+                        &[
+                            (0, pick("保持原图", "Original")),
+                            (1600, "1600 px"),
+                            (1200, "1200 px"),
+                            (800, "800 px"),
+                        ],
+                        104.0,
+                    ) {
+                        self.match_opts.max_dim_px = (cap_choice > 0).then_some(cap_choice);
+                    }
+                });
+            });
+
+            if self.match_opts.insert_mode == BatchInsertMode::Embedded {
+                ui_kit::field(ui, pick("行高适配", "Row Height"), |ui| {
+                    ui.horizontal(|ui| {
+                        let allow_rh = !view.in_collab;
+                        if !allow_rh && self.match_opts.auto_fit_row_height {
+                            self.match_opts.auto_fit_row_height = false;
+                        }
+                        ui.add_enabled_ui(allow_rh, |ui| {
+                            ui_kit::checkbox(
+                                ui,
+                                &mut self.match_opts.auto_fit_row_height,
+                                pick("自动增高匹配行", "Auto-fit row height"),
+                            );
+                            if self.match_opts.auto_fit_row_height {
+                                let mut h = self.match_opts.target_row_height_px as f64;
+                                if ui_kit::spin(
+                                    ui,
+                                    &mut h,
+                                    MIN_ROW_HEIGHT_PX as f64,
+                                    MAX_ROW_HEIGHT_PX as f64,
+                                    8.0,
+                                    72.0,
+                                ) {
+                                    self.match_opts.target_row_height_px = h as f32;
+                                }
+                                ui.label("px");
+                            }
+                        });
+                        if !allow_rh {
+                            ui.label(
+                                egui::RichText::new(pick(
+                                    "（协作模式下插图不联动改行高）",
+                                    "(Disabled in collab rooms)",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        }
+                    });
+                });
+            }
+        });
+
+        // 5. Decode progress bar OR preview summary + table
+        if let Some(job) = &self.match_decode_job {
+            let (done, total) = job.progress();
+            let frac = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            let lbl = if is_en() {
+                format!("Preparing images {done} / {total}…")
+            } else {
+                format!("正在解码与缩放图片 {done} / {total}…")
+            };
+            ui_kit::progress_bar(ui, frac, &lbl);
+        } else {
+            self.draw_match_preview_section(ui, pal);
+        }
+
+        if !self.match_error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("操作未执行", "Not Applied"),
+                &self.match_error,
+            );
+        } else if !self.match_notice.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                pick("操作完成", "Completed"),
+                &self.match_notice,
+            );
+        }
+
+        // 6. Footer
+        let ready_count = self
+            .match_preview
+            .as_ref()
+            .and_then(|(_, r)| r.as_ref().ok())
+            .map_or(0, |p| p.matched_count);
+        let can_commit = !busy
+            && self.match_preview_job.is_none()
+            && ready_count > 0
+            && !view.room_lost;
+
+        if busy {
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(pick("支持随时取消，取消前不会修改工作表", "Cancel anytime before commit"))
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.text_weak),
+                    );
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, pick("取消解码", "Cancel")).clicked()
+                        && let Some(job) = &self.match_decode_job
+                    {
+                        job.cancel();
+                    }
+                },
+            );
+        } else {
+            let ok_label = if ready_count > 0 {
+                if is_en() {
+                    format!("Insert {ready_count} Images")
+                } else {
+                    format!("插入 {ready_count} 张图片")
+                }
+            } else {
+                pick("开始插图", "Insert").to_owned()
+            };
+            let (ok, cancel) =
+                ui_kit::footer_ok_cancel(ui, &ok_label, can_commit, pick("关闭", "Close"));
+            if cancel {
+                return BatchImageEvent::Close;
+            }
+            if ok
+                && let Some((_, Ok(plan))) = &self.match_preview
+                && let Some(stamp) =
+                    SheetCommitStamp::capture(view.doc_uid, view.wb_epoch, view.book, view.sheet)
+            {
+                self.match_error.clear();
+                self.match_notice.clear();
+                self.match_decode_job = Some(spawn_match_decode_job(
+                    view.book,
+                    stamp,
+                    plan,
+                    self.match_opts.clone(),
+                    view.in_collab,
+                ));
+            }
+        }
+
+        event
+    }
+
+    fn draw_match_preview_section(&mut self, ui: &mut egui::Ui, pal: crate::theme::ThemePalette) {
+        if self.match_opts.folder.as_os_str().is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Empty,
+                pick("请选择图片文件夹", "Choose an Image Folder"),
+                pick(
+                    "将按所选列的值匹配文件夹内图片（保留 001 前导零，歧义冲突绝不静默猜测），预览确认后再单步写入。",
+                    "Matches files against the key column (preserving leading zeros like 001; ambiguous items are flagged, never guessed).",
+                ),
+            );
+            return;
+        }
+        if let Some((_, job)) = &self.match_preview_job {
+            if job.slow() {
+                ui_kit::progress_bar(ui, 0.35, pick("正在扫描目录并匹配预览…", "Scanning folder…"));
+            } else {
+                ui.label(
+                    egui::RichText::new(pick("正在匹配预览…", "Matching…"))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
+                );
+            }
+            return;
+        }
+        let Some((_, result)) = &self.match_preview else {
+            return;
+        };
+        let plan = match result {
+            Ok(p) => p,
+            Err(e) => {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Error,
+                    pick("预览扫描失败", "Scan Failed"),
+                    e,
+                );
+                return;
+            }
+        };
+
+        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let summary = format!(
+                    "{} {} · {} {} · {} {} · {} {} ({} {})",
+                    pick("已扫描图片", "Files"),
+                    plan.files.len(),
+                    pick("匹配成功", "Matched"),
+                    plan.matched_count,
+                    pick("未找到", "Missing"),
+                    plan.missing_count,
+                    pick("歧义冲突", "Ambiguous"),
+                    plan.ambiguous_count,
+                    pick("跳过", "Skipped"),
+                    plan.skipped_non_empty
+                        + plan.skipped_blocked
+                        + plan.skipped_hidden
+                        + plan.skipped_totals,
+                );
+                ui.label(egui::RichText::new(summary).size(ui_kit::T_SMALL).color(pal.text));
+            });
+            if plan.ambiguous_count > 0 {
+                ui.label(
+                    egui::RichText::new(pick(
+                        "存在多个同名/模糊候选的图片已标为「歧义冲突」，不会自动猜配，请检查后重命名文件或改用精确匹配。",
+                        "Ambiguous matches with multiple candidate files are excluded automatically.",
+                    ))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.warn_fg),
+                );
+            }
+            ui.add_space(4.0);
+            if let Some(f) = ui_kit::dialog_segmented_pills(
+                ui,
+                Some(self.match_filter),
+                &[
+                    (MatchPreviewFilter::All, pick("全部", "All")),
+                    (MatchPreviewFilter::Matched, pick("匹配成功", "Matched")),
+                    (MatchPreviewFilter::Missing, pick("未找到", "Missing")),
+                    (MatchPreviewFilter::Ambiguous, pick("歧义冲突", "Ambiguous")),
+                    (MatchPreviewFilter::Skipped, pick("跳过/受阻", "Skipped")),
+                ],
+            ) {
+                self.match_filter = f;
+            }
+            ui.add_space(4.0);
+            ui_kit::style_list_scrollbar(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("img_match_preview_scroll")
+                .max_height(185.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for row in &plan.rows {
+                        let visible = match self.match_filter {
+                            MatchPreviewFilter::All => true,
+                            MatchPreviewFilter::Matched => {
+                                matches!(row.status, MatchRowStatus::Matched { .. })
+                            }
+                            MatchPreviewFilter::Missing => matches!(row.status, MatchRowStatus::Missing),
+                            MatchPreviewFilter::Ambiguous => {
+                                matches!(row.status, MatchRowStatus::Ambiguous { .. })
+                            }
+                            MatchPreviewFilter::Skipped => matches!(
+                                row.status,
+                                MatchRowStatus::SkippedNonEmpty
+                                    | MatchRowStatus::SkippedBlocked { .. }
+                                    | MatchRowStatus::SkippedDuplicateTarget { .. }
+                            ),
+                        };
+                        if !visible {
+                            continue;
+                        }
+                        if shown >= 200 {
+                            ui.label(
+                                egui::RichText::new(pick(
+                                    "仅展示前 200 条预览记录，提交将处理全部匹配项。",
+                                    "Showing first 200 preview rows; commit processes all matches.",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                            break;
+                        }
+                        shown += 1;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "#{} → {}",
+                                    row.row + 1,
+                                    cell_name(row.target_coord.0, row.target_coord.1)
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                            ui.label(
+                                egui::RichText::new(&row.key_text)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text),
+                            );
+                            match &row.status {
+                                MatchRowStatus::Matched { file_idx } => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("匹配", "OK"),
+                                        pal.accent_tint,
+                                        pal.accent,
+                                        pal.accent,
+                                        true,
+                                    )
+                                    .show(ui);
+                                    if let Some(f) = plan.files.get(*file_idx) {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&f.file_name)
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                }
+                                MatchRowStatus::Missing => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("未找到", "Missing"),
+                                        pal.surface_subtle(),
+                                        pal.card_border,
+                                        pal.text_weak,
+                                        true,
+                                    )
+                                    .show(ui);
+                                }
+                                MatchRowStatus::Ambiguous { candidate_names } => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("歧义", "Ambiguous"),
+                                        pal.warn_bg,
+                                        pal.warn_fg,
+                                        pal.warn_fg,
+                                        true,
+                                    )
+                                    .show(ui);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(candidate_names.join(" / "))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.warn_fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                                MatchRowStatus::SkippedNonEmpty => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("已有内容跳过", "Non-empty"),
+                                        pal.surface_subtle(),
+                                        pal.card_border,
+                                        pal.text_weak,
+                                        true,
+                                    )
+                                    .show(ui);
+                                }
+                                MatchRowStatus::SkippedBlocked { reason } => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("受阻", "Blocked"),
+                                        pal.err_bg,
+                                        pal.err_fg,
+                                        pal.err_fg,
+                                        true,
+                                    )
+                                    .show(ui);
+                                    ui.label(
+                                        egui::RichText::new(*reason)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.err_fg),
+                                    );
+                                }
+                                MatchRowStatus::SkippedDuplicateTarget { first_row } => {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("合并重复", "Dup merge"),
+                                        pal.warn_bg,
+                                        pal.warn_fg,
+                                        pal.warn_fg,
+                                        true,
+                                    )
+                                    .show(ui);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} #{}",
+                                            pick("同目标已在行", "Same target at row"),
+                                            first_row + 1
+                                        ))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                    );
+                                }
+                                MatchRowStatus::SkippedBlankKey => {}
+                            }
+                        });
+                    }
+                    if shown == 0 {
+                        ui.label(
+                            egui::RichText::new(pick("当前筛选下无记录", "No rows in this filter"))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                        );
+                    }
+                });
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 1: Floating <-> Embedded Converter
+    // ------------------------------------------------------------------------
+
+    fn draw_convert_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &BatchImageView<'_>,
+    ) -> BatchImageEvent {
+        let pal = crate::theme::palette();
+        let busy = self.convert_job.is_some();
+
+        ui.add_enabled_ui(!busy, |ui| {
+            ui_kit::field(ui, pick("转换方向", "Direction"), |ui| {
+                if let Some(dir) = ui_kit::dialog_segmented_pills(
+                    ui,
+                    Some(self.convert_opts.direction),
+                    &[
+                        (
+                            ConvertDirection::FloatingToEmbedded,
+                            pick("浮动图片 → 嵌入单元格", "Floating → In-Cell"),
+                        ),
+                        (
+                            ConvertDirection::EmbeddedToFloating,
+                            pick("嵌入单元格 → 浮动图片", "In-Cell → Floating"),
+                        ),
+                    ],
+                ) {
+                    self.convert_opts.direction = dir;
+                    self.convert_error.clear();
+                    self.convert_notice.clear();
+                }
+            });
+
+            match self.convert_opts.direction {
+                ConvertDirection::FloatingToEmbedded => {
+                    ui_kit::field(ui, pick("处理范围", "Scope"), |ui| {
+                        if let Some(sc) = ui_kit::dialog_segmented_pills(
+                            ui,
+                            Some(self.convert_opts.floating_scope),
+                            &[
+                                (
+                                    FloatingConvertScope::SelectedPictures,
+                                    pick("当前选中浮图", "Selected Pics"),
+                                ),
+                                (
+                                    FloatingConvertScope::SelectionRects,
+                                    pick("当前单元格选区", "Selection"),
+                                ),
+                                (
+                                    FloatingConvertScope::EntireSheet,
+                                    pick("整个当前工作表", "Entire Sheet"),
+                                ),
+                            ],
+                        ) {
+                            self.convert_opts.floating_scope = sc;
+                        }
+                    });
+                    ui_kit::field(ui, pick("归属定位", "Anchor"), |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(a) = ui_kit::dialog_segmented_pills(
+                                ui,
+                                Some(self.convert_opts.anchor_policy),
+                                &[
+                                    (AnchorPolicy::TopLeft, pick("按左上角单元格", "Top-Left Cell")),
+                                    (AnchorPolicy::Center, pick("按中心点单元格", "Center Cell")),
+                                ],
+                            ) {
+                                self.convert_opts.anchor_policy = a;
+                            }
+                            ui.add_space(10.0);
+                            if let Some(c) = ui_kit::dialog_segmented_pills(
+                                ui,
+                                Some(self.convert_opts.conflict_policy),
+                                &[
+                                    (ConflictPolicy::SkipNonEmpty, pick("非空跳过", "Skip Non-Empty")),
+                                    (ConflictPolicy::Overwrite, pick("覆盖目标格", "Overwrite")),
+                                ],
+                            ) {
+                                self.convert_opts.conflict_policy = c;
+                            }
+                        });
+                    });
+                    ui_kit::field(ui, "", |ui| {
+                        ui_kit::checkbox(
+                            ui,
+                            &mut self.convert_opts.bake_transform,
+                            pick("保留原浮图的裁剪与旋转效果", "Bake existing crop & rotation"),
+                        );
+                    });
+                }
+                ConvertDirection::EmbeddedToFloating => {
+                    ui_kit::field(ui, pick("处理范围", "Scope"), |ui| {
+                        if let Some(sc) = ui_kit::dialog_segmented_pills(
+                            ui,
+                            Some(self.convert_opts.embedded_scope),
+                            &[
+                                (
+                                    EmbeddedConvertScope::SelectionRects,
+                                    pick("当前选区", "Selection"),
+                                ),
+                                (
+                                    EmbeddedConvertScope::EntireSheet,
+                                    pick("整个当前工作表", "Entire Sheet"),
+                                ),
+                            ],
+                        ) {
+                            self.convert_opts.embedded_scope = sc;
+                        }
+                    });
+                    ui_kit::field(ui, pick("原单元格", "Source Cell"), |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(clear) = ui_kit::dialog_segmented_pills(
+                                ui,
+                                Some(self.convert_opts.clear_source_cell),
+                                &[
+                                    (true, pick("清除原格内嵌图", "Clear Source Cell")),
+                                    (false, pick("保留原格内嵌图", "Keep Source Cell")),
+                                ],
+                            ) {
+                                self.convert_opts.clear_source_cell = clear;
+                            }
+                            ui.add_space(10.0);
+                            ui_kit::checkbox(
+                                ui,
+                                &mut self.convert_opts.fit_to_cell_bounds,
+                                pick("等比贴合单元格边界", "Fit to cell bounds"),
+                            );
+                        });
+                    });
+                }
+            }
+        });
+
+        let ready_count = self
+            .convert_cache
+            .as_ref()
+            .map_or(0, |(_, p)| p.ready_count);
+
+        // Collab M10 explicit guidance (Choice B):
+        let collab_blocked_reason: Option<&'static str> = if view.in_collab {
+            match self.convert_opts.direction {
+                ConvertDirection::FloatingToEmbedded if ready_count > 1 => Some(pick(
+                    "协作模式下暂仅支持单张浮图嵌入单元格；批量互转请先退出协作后再执行，以确保协作成员一致。",
+                    "Batch multi-picture Floating→Cell conversion is disabled in live collaboration; convert 1 picture or leave the room first.",
+                )),
+                ConvertDirection::EmbeddedToFloating if self.convert_opts.clear_source_cell => {
+                    Some(pick(
+                        "协作模式下「嵌图转浮图」请切换为「保留原格内嵌图」，或退出协作后再执行清除原格转换。",
+                        "In live collaboration, choose 'Keep Source Cell' for Cell→Floating or leave the room before clearing source cells.",
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(job) = &self.convert_job {
+            let (done, total) = job.progress();
+            let frac = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            ui_kit::progress_bar(
+                ui,
+                frac,
+                &format!("{} {done} / {total}…", pick("正在准备图片转换", "Preparing")),
+            );
+        } else if let Some((_, plan)) = &self.convert_cache {
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} · {} {} · {} {}",
+                        pick("可转换", "Ready"),
+                        plan.ready_count,
+                        pick("跳过", "Skipped"),
+                        plan.skipped_count,
+                        pick("受阻", "Blocked"),
+                        plan.blocked_count
+                    ))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text),
+                );
+                ui.add_space(4.0);
+                ui_kit::style_list_scrollbar(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("img_convert_preview_scroll")
+                    .max_height(190.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if plan.items.is_empty() {
+                            ui.label(
+                                egui::RichText::new(pick(
+                                    "当前范围内未检测到可转换的图片",
+                                    "No convertible images found in the selected scope",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        }
+                        for item in plan.items.iter().take(200) {
+                            ui.horizontal(|ui| {
+                                let target_lbl = cell_name(item.cell_coord.0, item.cell_coord.1);
+                                let arrow = match plan.direction {
+                                    ConvertDirection::FloatingToEmbedded => {
+                                        format!("{} ({}) → {}", item.label, item.orig_span, target_lbl)
+                                    }
+                                    ConvertDirection::EmbeddedToFloating => {
+                                        format!("{} ({}) → {}", item.orig_span, item.label, pick("浮图", "Floating"))
+                                    }
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(arrow)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                                match &item.status {
+                                    ConvertItemStatus::Ready => {
+                                        ui_kit::StatusBadge::new(
+                                            ui,
+                                            pick("可转换", "Ready"),
+                                            pal.accent_tint,
+                                            pal.accent,
+                                            pal.accent,
+                                            true,
+                                        )
+                                        .show(ui);
+                                    }
+                                    ConvertItemStatus::SkippedNonEmpty => {
+                                        ui_kit::StatusBadge::new(
+                                            ui,
+                                            pick("非空跳过", "Non-empty"),
+                                            pal.surface_subtle(),
+                                            pal.card_border,
+                                            pal.text_weak,
+                                            true,
+                                        )
+                                        .show(ui);
+                                    }
+                                    ConvertItemStatus::SkippedSameCellCollision { first_source } => {
+                                        ui_kit::StatusBadge::new(
+                                            ui,
+                                            pick("同格冲突", "Collision"),
+                                            pal.warn_bg,
+                                            pal.warn_fg,
+                                            pal.warn_fg,
+                                            true,
+                                        )
+                                        .show(ui);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {first_source}",
+                                                pick("与以下图同格:", "Same cell as")
+                                            ))
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.warn_fg),
+                                        );
+                                    }
+                                    ConvertItemStatus::SkippedBlocked { reason } => {
+                                        ui_kit::StatusBadge::new(
+                                            ui,
+                                            pick("受阻", "Blocked"),
+                                            pal.err_bg,
+                                            pal.err_fg,
+                                            pal.err_fg,
+                                            true,
+                                        )
+                                        .show(ui);
+                                        ui.label(
+                                            egui::RichText::new(*reason)
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.err_fg),
+                                        );
+                                    }
+                                    ConvertItemStatus::SkippedRemoteOrMissing => {
+                                        ui_kit::StatusBadge::new(
+                                            ui,
+                                            pick("远程/缺失跳过", "Remote/Missing"),
+                                            pal.surface_subtle(),
+                                            pal.card_border,
+                                            pal.text_weak,
+                                            true,
+                                        )
+                                        .show(ui);
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+        }
+
+        if let Some(reason) = collab_blocked_reason {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Warn,
+                pick("协作一致性提示", "Collaboration Limit"),
+                reason,
+            );
+        }
+        if !self.convert_error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("未执行转换", "Conversion Not Applied"),
+                &self.convert_error,
+            );
+        } else if !self.convert_notice.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                pick("转换完成", "Converted"),
+                &self.convert_notice,
+            );
+        }
+
+        let can_commit =
+            !busy && ready_count > 0 && collab_blocked_reason.is_none() && !view.room_lost;
+        if busy {
+            ui_kit::footer_split(
+                ui,
+                |_| {},
+                |ui| {
+                    if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked()
+                        && let Some(job) = &self.convert_job
+                    {
+                        job.cancel();
+                    }
+                },
+            );
+        } else {
+            let ok_lbl = if ready_count > 0 {
+                if is_en() {
+                    format!("Convert {ready_count} Images")
+                } else {
+                    format!("一键转换 {ready_count} 张图片")
+                }
+            } else {
+                pick("一键转换", "Convert").to_owned()
+            };
+            let (ok, cancel) =
+                ui_kit::footer_ok_cancel(ui, &ok_lbl, can_commit, pick("关闭", "Close"));
+            if cancel {
+                return BatchImageEvent::Close;
+            }
+            if ok
+                && let Some((_, plan)) = &self.convert_cache
+                && let Some(stamp) =
+                    SheetCommitStamp::capture(view.doc_uid, view.wb_epoch, view.book, view.sheet)
+            {
+                self.convert_error.clear();
+                self.convert_notice.clear();
+                self.convert_job = Some(spawn_convert_prepare_job(
+                    view.book,
+                    stamp,
+                    plan,
+                    self.convert_opts.clone(),
+                ));
+            }
+        }
+
+        BatchImageEvent::None
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 2: Batch Export Images & Name by Column
+    // ------------------------------------------------------------------------
+
+    fn draw_export_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &BatchImageView<'_>,
+    ) -> BatchImageEvent {
+        let mut event = BatchImageEvent::None;
+        let pal = crate::theme::palette();
+        let busy = self.export_run_job.is_some();
+
+        ui.add_enabled_ui(!busy, |ui| {
+            ui_kit::field(ui, pick("导出范围", "Scope"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(sc) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.export_opts.scope),
+                        &[
+                            (ExportScope::Selection, pick("当前选区", "Selection")),
+                            (ExportScope::CurrentSheet, pick("当前工作表", "Current Sheet")),
+                            (ExportScope::EntireWorkbook, pick("整个工作簿", "Whole Workbook")),
+                        ],
+                    ) {
+                        self.export_opts.scope = sc;
+                        self.export_report = None;
+                    }
+                    ui.add_space(8.0);
+                    if let Some(sf) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.export_opts.source_filter),
+                        &[
+                            (ExportSourceFilter::Both, pick("全部图片", "Both")),
+                            (ExportSourceFilter::EmbeddedOnly, pick("仅内嵌图", "In-Cell")),
+                            (ExportSourceFilter::FloatingOnly, pick("仅浮图", "Floating")),
+                        ],
+                    ) {
+                        self.export_opts.source_filter = sf;
+                        self.export_report = None;
+                    }
+                });
+            });
+
+            let cols = self
+                .sheet_cols
+                .as_ref()
+                .map(|c| c.cols.as_slice())
+                .unwrap_or(&[]);
+            ui_kit::field(ui, pick("按列命名", "Naming Cols"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut col1: Option<u32> = self.export_opts.naming_cols.first().copied();
+                    let mut col2: Option<u32> = self.export_opts.naming_cols.get(1).copied();
+                    let mut col3: Option<u32> = self.export_opts.naming_cols.get(2).copied();
+                    let c1_chg = opt_col_selector_combo(
+                        ui,
+                        "img_exp_col1",
+                        &mut col1,
+                        cols,
+                        pick("无（用表名_坐标）", "None (Sheet_Coord)"),
+                        150.0,
+                    );
+                    let mut c2_chg = false;
+                    let mut c3_chg = false;
+                    if col1.is_some() {
+                        ui.label("+");
+                        c2_chg = opt_col_selector_combo(
+                            ui,
+                            "img_exp_col2",
+                            &mut col2,
+                            cols,
+                            pick("可选第二列", "Optional 2nd"),
+                            130.0,
+                        );
+                    } else {
+                        col2 = None;
+                        col3 = None;
+                    }
+                    if col2.is_some() {
+                        ui.label("+");
+                        c3_chg = opt_col_selector_combo(
+                            ui,
+                            "img_exp_col3",
+                            &mut col3,
+                            cols,
+                            pick("可选第三列", "Optional 3rd"),
+                            130.0,
+                        );
+                    } else {
+                        col3 = None;
+                    }
+                    if c1_chg || c2_chg || c3_chg {
+                        let mut next = Vec::new();
+                        if let Some(a) = col1 {
+                            next.push(a);
+                        }
+                        if let Some(b) = col2 {
+                            next.push(b);
+                        }
+                        if let Some(c) = col3 {
+                            next.push(c);
+                        }
+                        self.export_opts.naming_cols = next;
+                        self.export_report = None;
+                    }
+                });
+            });
+
+            ui_kit::field(ui, pick("格式与连接", "Format"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(fmt) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(self.export_opts.format),
+                        &[
+                            (ExportFormat::Original, pick("保留原格式", "Original")),
+                            (ExportFormat::Png, "PNG"),
+                            (ExportFormat::Jpeg, "JPG"),
+                        ],
+                    ) {
+                        self.export_opts.format = fmt;
+                        self.export_report = None;
+                    }
+                    if self.export_opts.format == ExportFormat::Jpeg {
+                        ui.add_space(6.0);
+                        ui.label(pick("质量", "Quality"));
+                        let mut q = self.export_opts.jpeg_quality as f64;
+                        if ui_kit::spin(ui, &mut q, 60.0, 100.0, 5.0, 62.0) {
+                            self.export_opts.jpeg_quality = q as u8;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(pick("分隔符", "Sep"));
+                    let mut sep_idx: u8 = if self.export_opts.separator == "-" { 1 } else { 0 };
+                    if ui_kit::combo_box(
+                        ui,
+                        "img_exp_sep",
+                        &mut sep_idx,
+                        &[(0, "_"), (1, "-")],
+                        54.0,
+                    ) {
+                        self.export_opts.separator =
+                            if sep_idx == 1 { "-".into() } else { "_".into() };
+                    }
+                    ui.add_space(6.0);
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.export_opts.avoid_existing_overwrite,
+                        pick("重名自动追加序号", "Auto-suffix collisions"),
+                    );
+                });
+            });
+
+            ui_kit::field(ui, pick("导出文件夹", "Output Folder"), |ui| {
+                let path_text = if self.export_opts.output_dir.as_os_str().is_empty() {
+                    pick("尚未选择导出文件夹…", "No output folder selected…").to_owned()
+                } else {
+                    self.export_opts.output_dir.display().to_string()
+                };
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, pick("选择文件夹…", "Browse…")).clicked() {
+                        event = BatchImageEvent::PickExportFolder;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&path_text)
+                                .size(ui_kit::T_SMALL)
+                                .color(if self.export_opts.output_dir.as_os_str().is_empty() {
+                                    pal.text_weak
+                                } else {
+                                    pal.text
+                                }),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path_text);
+                });
+            });
+        });
+
+        // Progress or Preview
+        if let Some(job) = &self.export_run_job {
+            let (done, total) = job.progress();
+            let frac = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            ui_kit::progress_bar(
+                ui,
+                frac,
+                &format!("{} {done} / {total}…", pick("正在原子导出图片", "Exporting")),
+            );
+        } else if let Some(report) = &self.export_report {
+            let kind = if report.cancelled {
+                ui_kit::StateKind::Warn
+            } else if !report.failed_items.is_empty() {
+                ui_kit::StateKind::Warn
+            } else {
+                ui_kit::StateKind::Info
+            };
+            let title = if report.cancelled {
+                pick("导出已取消", "Export Cancelled")
+            } else {
+                pick("导出完成", "Export Complete")
+            };
+            let detail = format!(
+                "{} {} 张，{} {} 张，目录：{}",
+                pick("成功导出", "Exported"),
+                report.exported_count,
+                pick("跳过/失败", "Skipped/Failed"),
+                report.skipped_count + report.failed_items.len(),
+                report.output_dir.display()
+            );
+            ui_kit::state_banner(ui, kind, title, &detail);
+            ui.horizontal(|ui| {
+                if ui_kit::secondary_button(ui, pick("打开导出文件夹", "Open Output Folder"))
+                    .clicked()
+                {
+                    event = BatchImageEvent::OpenFolder(report.output_dir.clone());
+                }
+            });
+        } else if let Some((_, Ok(plan))) = &self.export_preview {
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}（{} {} · {} {}）· {} {} · {} {}",
+                        pick("共检测到图片", "Found"),
+                        plan.items.len(),
+                        pick("内嵌", "In-Cell"),
+                        plan.embedded_count,
+                        pick("浮图", "Floating"),
+                        plan.floating_count,
+                        pick("重名去重", "Deduped"),
+                        plan.dedup_count,
+                        pick("默认坐标名", "Fallback"),
+                        plan.fallback_count
+                    ))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text),
+                );
+                ui.add_space(4.0);
+                ui_kit::style_list_scrollbar(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("img_export_preview_scroll")
+                    .max_height(185.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if plan.items.is_empty() {
+                            ui.label(
+                                egui::RichText::new(pick(
+                                    "当前范围内未检测到可导出的图片",
+                                    "No exportable images found in scope",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        }
+                        for item in plan.items.iter().take(200) {
+                            ui.horizontal(|ui| {
+                                let kind_lbl = match item.source {
+                                    ExportImageSource::Embedded { .. } => pick("内嵌", "Cell"),
+                                    ExportImageSource::Floating { .. } => pick("浮图", "Float"),
+                                };
+                                ui_kit::StatusBadge::new(
+                                    ui,
+                                    kind_lbl,
+                                    pal.accent_tint,
+                                    pal.accent,
+                                    pal.accent,
+                                    true,
+                                )
+                                .show(ui);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}!{}",
+                                        item.sheet_name,
+                                        cell_name(item.coord.0, item.coord.1)
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                                ui.label("→");
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.file_name)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(if item.media_missing {
+                                                pal.err_fg
+                                            } else {
+                                                pal.text
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                                if item.deduplicated {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("去重", "Dedup"),
+                                        pal.warn_bg,
+                                        pal.warn_fg,
+                                        pal.warn_fg,
+                                        true,
+                                    )
+                                    .show(ui);
+                                }
+                                if item.media_missing {
+                                    ui_kit::StatusBadge::new(
+                                        ui,
+                                        pick("资源缺失", "Missing"),
+                                        pal.err_bg,
+                                        pal.err_fg,
+                                        pal.err_fg,
+                                        true,
+                                    )
+                                    .show(ui);
+                                }
+                            });
+                        }
+                    });
+            });
+        } else if self.export_preview_job.is_some() {
+            ui.label(
+                egui::RichText::new(pick("正在扫描表内图片…", "Scanning workbook images…"))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
+            );
+        }
+
+        if !self.export_error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("导出失败", "Export Failed"),
+                &self.export_error,
+            );
+        }
+
+        let export_count = self
+            .export_preview
+            .as_ref()
+            .and_then(|(_, r)| r.as_ref().ok())
+            .map_or(0, |p| p.items.len());
+        let can_export = !busy
+            && export_count > 0
+            && !self.export_opts.output_dir.as_os_str().is_empty();
+
+        if busy {
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(pick(
+                            "采用原子写入，取消不会残留损坏文件",
+                            "Atomic file writes; cancelling leaves no partial files",
+                        ))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
+                    );
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, pick("取消导出", "Cancel Export")).clicked()
+                        && let Some(job) = &self.export_run_job
+                    {
+                        job.cancel();
+                    }
+                },
+            );
+        } else {
+            let ok_lbl = if export_count > 0 {
+                if is_en() {
+                    format!("Export {export_count} Images")
+                } else {
+                    format!("导出 {export_count} 张图片")
+                }
+            } else {
+                pick("开始导出", "Export").to_owned()
+            };
+            let (ok, cancel) =
+                ui_kit::footer_ok_cancel(ui, &ok_lbl, can_export, pick("关闭", "Close"));
+            if cancel {
+                return BatchImageEvent::Close;
+            }
+            if ok
+                && let Some((_, Ok(plan))) = &self.export_preview
+            {
+                self.export_error.clear();
+                self.export_report = None;
+                self.export_run_job = Some(spawn_export_run_job(
+                    view.book,
+                    plan.clone(),
+                    self.export_opts.clone(),
+                ));
+            }
+        }
+
+        event
+    }
+}
+
+// ============================================================================
+// Pure UI Helpers
+// ============================================================================
+
+fn suggest_target_col(cols: &[SplitColumn], key_col: u32) -> u32 {
+    if let Some(photo) = cols.iter().find(|c| {
+        c.col != key_col
+            && (c.title.contains("图")
+                || c.title.contains("照")
+                || c.title.to_ascii_lowercase().contains("img")
+                || c.title.to_ascii_lowercase().contains("photo"))
+    }) {
+        return photo.col;
+    }
+    cols.iter()
+        .find(|c| c.col > key_col)
+        .map_or_else(|| key_col.saturating_add(1).min(16_383), |c| c.col)
+}
+
+fn format_col_caption(col: u32, cols: &[SplitColumn]) -> String {
+    let letter = col_label(col);
+    if let Some(found) = cols.iter().find(|c| c.col == col)
+        && !found.title.is_empty()
+    {
+        return format!("{letter} · {}", found.title);
+    }
+    if is_en() {
+        format!("Col {letter}")
+    } else {
+        format!("{letter} 列")
+    }
+}
+
+fn col_selector_combo(
+    ui: &mut egui::Ui,
+    salt: &str,
+    selected: &mut u32,
+    cols: &[SplitColumn],
+    width: f32,
+) {
+    let text = format_col_caption(*selected, cols);
+    let max_col = cols
+        .iter()
+        .map(|c| c.col)
+        .max()
+        .unwrap_or(0)
+        .max(*selected)
+        .saturating_add(2)
+        .min(255);
+    let _ = ui_kit::combo_box_custom(ui, salt, &text, width, |ui, close| {
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt((salt, "scroll"))
+            .max_height(240.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for c in 0..=max_col {
+                    let cap = format_col_caption(c, cols);
+                    if ui_kit::combo_option_row(ui, &cap, *selected == c, width - 16.0).clicked() {
+                        *selected = c;
+                        *close = true;
+                    }
+                }
+            });
+    });
+}
+
+fn opt_col_selector_combo(
+    ui: &mut egui::Ui,
+    salt: &str,
+    selected: &mut Option<u32>,
+    cols: &[SplitColumn],
+    none_label: &str,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    let text = match *selected {
+        Some(c) => format_col_caption(c, cols),
+        None => none_label.to_owned(),
+    };
+    let max_col = cols
+        .iter()
+        .map(|c| c.col)
+        .max()
+        .unwrap_or(0)
+        .max(selected.unwrap_or(0))
+        .saturating_add(1)
+        .min(255);
+    let _ = ui_kit::combo_box_custom(ui, salt, &text, width, |ui, close| {
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt((salt, "scroll"))
+            .max_height(240.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if ui_kit::combo_option_row(ui, none_label, selected.is_none(), width - 16.0)
+                    .clicked()
+                {
+                    if selected.is_some() {
+                        *selected = None;
+                        changed = true;
+                    }
+                    *close = true;
+                }
+                for c in 0..=max_col {
+                    let cap = format_col_caption(c, cols);
+                    if ui_kit::combo_option_row(ui, &cap, *selected == Some(c), width - 16.0)
+                        .clicked()
+                    {
+                        if *selected != Some(c) {
+                            *selected = Some(c);
+                            changed = true;
+                        }
+                        *close = true;
+                    }
+                }
+            });
+    });
+    changed
+}

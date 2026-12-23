@@ -1377,6 +1377,8 @@ fn load_rust_inner_opts<'a>(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -2726,6 +2728,8 @@ pub struct SaveReceipt {
     pub committed_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
     /// 本次落盘的目标格式不支持或主动剥离了审计日志（如另存为旧版 `.xls`），回写时须清空内存审计态
     pub cleared_audit: bool,
+    ooxml_committed_compaction: crate::workbook_slim::SaveCompactionFlags,
+    ooxml_committed_cell_images_dirty: bool,
 }
 
 #[derive(Debug)]
@@ -3269,6 +3273,20 @@ impl SaveReceipt {
         }
         if any_charts_still_dirty || any_pivots_still_dirty {
             wb.dirty = true;
+        }
+        if self.biff8_source.is_none() && self.xlsb_source.is_none() && !self.sheets.is_empty() {
+            if self.ooxml_committed_compaction.styles {
+                wb.save_compaction.styles = false;
+            }
+            if self.ooxml_committed_compaction.media {
+                wb.save_compaction.media = false;
+            }
+            if self.ooxml_committed_compaction.sheets {
+                wb.save_compaction.sheets = false;
+            }
+            if self.ooxml_committed_cell_images_dirty {
+                wb.cell_images_dirty = false;
+            }
         }
         (package_template, package_current, displaced_xlsb_baseline)
     }
@@ -3950,6 +3968,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
+        ooxml_committed_compaction: wb.save_compaction,
+        ooxml_committed_cell_images_dirty: wb.cell_images_dirty,
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
             let charts = sheet.charts.iter().enumerate().map(|(i, chart)| {
                 let created = write.created_charts.get(&(sheet.identity, i)).map(|(part, drawing)| (chart.clone(), part.clone(), drawing.clone()));
@@ -6694,6 +6714,8 @@ fn try_save_encrypted_delta_in_memory(
         || wb.audit.has_anomaly()
         || !wb.cell_images.is_empty()
         || !wb.retired_cell_images.is_empty()
+        || wb.cell_images_dirty
+        || !wb.save_compaction.is_empty()
         || wb.precision_as_displayed
         || rich_errors::workbook_has_modern_errors(wb)
     {
@@ -6723,7 +6745,9 @@ fn try_save_encrypted_delta_in_memory(
                 && !s.very_hidden
                 && !s.cf_dirty
                 && !s.dv_dirty
-                && s.dv.iter().all(|v| !v.multi_select)
+                && s.dv.iter().all(|v| {
+                    !v.multi_select && !v.pill_style && v.option_colors.is_empty() && !v.cascade_clear
+                })
                 && !s.charts_dirty
                 && s.deleted_charts.is_empty()
                 && s.charts.iter().all(|c| {
@@ -7203,6 +7227,8 @@ fn try_load_ooxml_from_memory(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -8499,10 +8525,17 @@ fn save_plain_at(
     if fresh_base && fresh::can_write_direct(wb, wants_macro) {
         let mut fresh_res = fresh::write_direct(path, wb)?;
         crate::excel_multiselect::sync(path, wb)?;
-        if !wb.cell_images.is_empty() || !wb.retired_cell_images.is_empty() {
+        if !wb.cell_images.is_empty()
+            || !wb.retired_cell_images.is_empty()
+            || wb.cell_images_dirty
+            || wb.save_compaction.media
+        {
             let mut empty_shells = std::collections::HashMap::new();
             crate::patch::begin_stage_for(path);
             crate::cell_images::write_workbook(path, wb)?;
+            if wb.save_compaction.media {
+                let _ = crate::fixups::prune_orphan_media_staged(path)?;
+            }
             commit_stage_fast(
                 path,
                 None,
@@ -8556,7 +8589,9 @@ fn save_plain_at(
             || s.rich_dirty
             || !s.style_edits.is_empty()
     };
-    let reusable_package = !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok;
+    let force_rebuild_compaction = !wb.save_compaction.is_empty() || wb.cell_images_dirty;
+    let reusable_package =
+        !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok && !force_rebuild_compaction;
 
     let t_write = std::time::Instant::now();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -8639,6 +8674,8 @@ fn save_plain_at(
         && wb.external_pivots.is_empty()
         && wb.pivot_shifts.is_empty()
         && !wb.names_dirty
+        && wb.save_compaction.is_empty()
+        && !wb.cell_images_dirty
         && !any_chart_edits
         && !wb.links_removed
         && wb.links.is_empty()
@@ -8657,7 +8694,9 @@ fn save_plain_at(
                 || s.notes_dirty
                 || s.threads_dirty
                 || s.tables_dirty
-                || s.dv.iter().any(|v| v.multi_select)
+                || s.dv.iter().any(|v| {
+                    v.multi_select || v.pill_style || !v.option_colors.is_empty() || v.cascade_clear
+                })
         });
     let mut trusted_parts = if patched {
         delta_summary.trusted_parts
@@ -9327,6 +9366,12 @@ fn save_plain_at(
     }
     // 单元格图片（DISPIMG）并入同一 Stage 3 暂存窗口，避免在收尾落盘后再多写一整遍 350+ MiB ZIP。
     crate::cell_images::write_workbook(path, wb)?;
+    if wb.save_compaction.media {
+        must_save!(
+            "prune-orphan-media",
+            crate::fixups::prune_orphan_media_staged(path)
+        );
+    }
     let stage3_has_pending = !crate::patch::staged_names_at(path).is_empty()
         || !crate::patch::staged_deleted_at(path).is_empty();
     let skip_noop_final_ct = can_bypass

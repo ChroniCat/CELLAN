@@ -490,6 +490,12 @@ pub enum TxIntent {
     /// Commit a locally prepared multi-sheet [`SheetTabPatch`] atomically in a single
     /// transaction and 1-step Undo/Redo entry (offline batch sheet insert / duplicate / rename).
     SheetTabPatchLocal(Arc<SheetTabPatch>),
+    /// Atomic single-sheet batch cell/floating image insert or Floating<->Embedded conversion.
+    ImageBatch(Box<crate::image_batch::ImageBatchIntent>),
+    /// Atomic workbook slimming (ghost styles/rows/cols, redundant names/styles, image compression/dedup).
+    WorkbookSlim(Box<crate::workbook_slim::WorkbookSlimIntent>),
+    /// Atomic cascading dropdown wizard apply (helper sheet/area + defined names + data validations).
+    CascadeValidation(Box<crate::cascade_dv::CascadeValidationIntent>),
 }
 
 impl From<SubtotalIntent> for TxIntent {
@@ -737,6 +743,15 @@ impl TxIntent {
             Self::ApplySubtotalPatch { patch, .. } => patch.label().into(),
             Self::ApplyDeleteBandRowsPatch { patch, .. } => patch.label().into(),
             Self::SheetTabPatchLocal(patch) => patch.label().into(),
+            Self::ImageBatch(intent) => {
+                if intent.label.is_empty() {
+                    "单元格图片批处理".into()
+                } else {
+                    intent.label.clone()
+                }
+            }
+            Self::WorkbookSlim(_) => "工作簿瘦身".into(),
+            Self::CascadeValidation(_) => "设置多级联动下拉".into(),
         }
     }
 }
@@ -1339,7 +1354,10 @@ impl TxPatch {
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
             | TxIntent::DataTable { .. }
-            | TxIntent::DeleteColIntervals { .. } => None,
+            | TxIntent::DeleteColIntervals { .. }
+            | TxIntent::ImageBatch(_)
+            | TxIntent::WorkbookSlim(_)
+            | TxIntent::CascadeValidation(_) => None,
         }
     }
 
@@ -1749,6 +1767,12 @@ pub enum TxDelta {
     /// Page-level CoW snapshot diff produced by compound single-sheet paste transactions;
     /// `UndoStack::push_tx` installs it directly as `Entry::CowBatch`.
     CowBatch(Box<crate::undo::PreparedCowBatch>),
+    /// Reversible single-sheet batch image insert / Floating<->Embedded conversion delta.
+    ImageBatch(Box<crate::image_batch::ImageBatchUndoDelta>),
+    /// Reversible single-step workbook slimming delta.
+    WorkbookSlim(Box<crate::workbook_slim::WorkbookSlimUndo>),
+    /// Reversible single-step cascading dropdown wizard delta.
+    CascadeValidation(Box<crate::cascade_dv::CascadeValidationDelta>),
 }
 
 impl TxDelta {
@@ -1771,6 +1795,9 @@ impl TxDelta {
             | Self::Chart(_)
             | Self::Pivot(_) => false,
             Self::Canvas(edit) => edit.is_empty(),
+            Self::ImageBatch(edit) => edit.is_empty(),
+            Self::WorkbookSlim(edit) => edit.is_empty(),
+            Self::CascadeValidation(edit) => edit.is_empty(),
         }
     }
 
@@ -1784,6 +1811,9 @@ impl TxDelta {
                 | Self::Chart(_)
                 | Self::Canvas(_)
                 | Self::Pivot(_)
+                | Self::ImageBatch(_)
+                | Self::WorkbookSlim(_)
+                | Self::CascadeValidation(_)
         )
     }
 }
@@ -2380,11 +2410,28 @@ impl Workbook {
         images: crate::cell_images::Assets,
         focus: (usize, u32, u32),
     ) -> Result<(TxCommit, crate::cell_images::Assets), TxError> {
+        self.apply_cell_image_batches_with_label(
+            batches,
+            images,
+            "AI Python 插入单元格图片",
+            focus,
+        )
+    }
+
+    /// Apply final DISPIMG writes through the ordinary multi-sheet transaction with an
+    /// explicit user-facing undo label, retaining only newly introduced assets.
+    pub fn apply_cell_image_batches_with_label(
+        &mut self,
+        batches: Vec<CellBatchIntent>,
+        images: crate::cell_images::Assets,
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+    ) -> Result<(TxCommit, crate::cell_images::Assets), TxError> {
         if images.iter().any(|(id, asset)| self.cell_images.get(id).is_some_and(|live| live.data != asset.data)) {
             return Err(TxError::WriteBlocked);
         }
         let commit = WorkbookTx::execute_cell_batches(
-            self, batches, "AI Python 插入单元格图片".into(), focus,
+            self, batches, label.into(), focus,
         )?;
         let mut added = crate::cell_images::Assets::new();
         if !commit.is_noop() {
@@ -3687,6 +3734,9 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::ImageBatch(intent) => intent.preflight(wb),
+            TxIntent::WorkbookSlim(intent) => crate::workbook_slim::preflight_slim(wb, intent),
+            TxIntent::CascadeValidation(intent) => intent.preflight(wb),
         }
     }
 
@@ -3949,6 +3999,66 @@ impl WorkbookTx {
             }
             TxIntent::SheetTabPatchLocal(patch) => {
                 Self::execute_local_sheet_tab_patch(wb, patch, label, focus)
+            }
+            TxIntent::ImageBatch(intent) => {
+                let sheet = intent.sheet;
+                let sheet_id = wb.sheets.get(sheet).map_or(0, |s| s.identity);
+                let Some((delta, effects)) = intent.execute(wb)? else {
+                    return Ok(TxCommit {
+                        label,
+                        focus,
+                        delta: TxDelta::ImageBatch(Box::new(
+                            crate::image_batch::ImageBatchUndoDelta {
+                                sheet,
+                                sheet_id,
+                                cell_deltas: Vec::new(),
+                                rich_deltas: Vec::new(),
+                                added_images: Default::default(),
+                                retired_images: Default::default(),
+                                pictures: None,
+                                row_heights: Vec::new(),
+                            },
+                        )),
+                        changes: TxChangeSet::default(),
+                        collab_sync: TxCollabSync::default(),
+                        effects: TxEffects::default(),
+                        delivery: TxDeliveryState::LocalCommitted,
+                        by_site: 0,
+                    });
+                };
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::ImageBatch(Box::new(delta)),
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
+                    effects,
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            TxIntent::WorkbookSlim(intent) => {
+                crate::workbook_slim::execute_slim(wb, *intent, label, focus)
+            }
+            TxIntent::CascadeValidation(intent) => {
+                let (delta, effects) = intent.apply(wb)?;
+                let defined_names_changed = delta.names_before != delta.names_after;
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::CascadeValidation(Box::new(delta)),
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            defined_names_changed,
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync::default(),
+                    effects,
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
             }
         }
     }

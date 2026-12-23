@@ -1425,4 +1425,323 @@ impl SheetApp {
             wake.request_repaint();
         });
     }
+
+    // =========================================================================
+    // Multi-Level Cascading Dropdown Wizard, Fuzzy Search & Stale-Child Clear
+    // =========================================================================
+
+    pub(crate) fn open_cascade_dv_wizard(&mut self) {
+        self.interaction.dv_open = None;
+        self.dialogs.data.dv_edit = None;
+        let rect = self.sel_rect();
+        self.dialogs.data.cascade_dv_wizard = Some(crate::cascade_dv_ui::open_state(
+            &self.wb,
+            self.doc_uid,
+            self.sheet_idx,
+            rect,
+        ));
+    }
+
+    pub(crate) fn draw_cascade_dv_wizard(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.dialogs.data.cascade_dv_wizard.take() else {
+            return;
+        };
+        if state.doc_uid != self.doc_uid {
+            return;
+        }
+        let in_collab = self.net.is_some() || self.doc.collab.room_lost;
+        let action = crate::cascade_dv_ui::show_wizard_window(ctx, &mut state, &self.wb, in_collab);
+        match action {
+            crate::cascade_dv_ui::CascadeWizardAction::None => {
+                self.dialogs.data.cascade_dv_wizard = Some(state);
+            }
+            crate::cascade_dv_ui::CascadeWizardAction::Close => {}
+            crate::cascade_dv_ui::CascadeWizardAction::Apply { intent, preview } => {
+                if self.net.is_some() || self.doc.collab.room_lost {
+                    state.submit_error = Some(
+                        "多级联动向导暂不支持在实时协作房间内应用，请退出协作后重试".into(),
+                    );
+                    self.status = "多级联动向导暂不支持在实时协作房间内应用".into();
+                    self.dialogs.data.cascade_dv_wizard = Some(state);
+                    return;
+                }
+                match self.execute_cascade_validation_tx(intent) {
+                    Ok(()) => {
+                        self.editor.last_fill = None;
+                        self.caches.invalid_gen = u64::MAX;
+                        self.invalidate_render_caches_with(
+                            crate::grid_render_cache::RenderCacheInvalidation::DV,
+                        );
+                        let levels = if preview.level3_formula.is_some() { 3 } else { 2 };
+                        self.status = format!(
+                            "已应用 {levels} 级联动下拉（生成 {} 个定义名称）",
+                            preview.defined_name_count
+                        );
+                    }
+                    Err(err) => {
+                        state.submit_error = Some(err.clone());
+                        self.status = err;
+                        self.dialogs.data.cascade_dv_wizard = Some(state);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return a friendly hint when opening a cascade dropdown whose upstream parent is empty.
+    pub(crate) fn dv_open_blank_parent_hint(&self, r: u32, c: u32) -> Option<&'static str> {
+        let sh = self.wb.sheet(self.sheet_idx);
+        let dv = dv::find(&sh.dv, r, c)?;
+        sheetcore::cascade_dv::is_cascade_blank_parent(&self.wb, self.sheet_idx, dv, r, c)
+            .then_some("请先选择上级下拉选项")
+    }
+
+    /// Commit a single cell edit together with auto-clearing any stale downstream cascade cells
+    /// in ONE atomic single-step transaction (preserving sheet protection & collab locks).
+    /// Returns `Ok((cleared_count, skipped_locked_count))` on commit.
+    pub(crate) fn commit_single_cell_with_cascade_clear(
+        &mut self,
+        r: u32,
+        c: u32,
+        cell: sheetcore::Cell,
+        style: Option<u16>,
+        label: &str,
+    ) -> Result<(usize, usize), ()> {
+        let si = self.sheet_idx;
+        let stale = sheetcore::cascade_dv::preview_cell_value_for_cascade(&self.wb, si, r, c, &cell)
+            .map(|v| sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &[(r, c, v)]))
+            .unwrap_or_default();
+        let mut writes = vec![sheetcore::tx::CellWrite {
+            row: r,
+            col: c,
+            cell: Some(cell),
+            style,
+        }];
+        let mut cleared = 0usize;
+        let mut skipped_locked = 0usize;
+        for (sr, sc) in stale {
+            let saved_status = self.status.clone();
+            let req = crate::tx_exec::AccessRequirements::for_sheet(si)
+                .with_content_rect((sr, sc, sr, sc));
+            let ok = self.preflight_access(&req, label).is_ok();
+            self.status = saved_status;
+            if ok {
+                writes.push(sheetcore::tx::CellWrite::cell(
+                    sr,
+                    sc,
+                    sheetcore::Cell::default(),
+                ));
+                cleared += 1;
+            } else {
+                skipped_locked += 1;
+            }
+        }
+        let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
+        match self.execute_cell_batch_edit(intent, label, (si, r, c)) {
+            Ok(_) => Ok((cleared, skipped_locked)),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Commit multiple cleared cells (e.g. Delete key) plus any transitively invalidated cascade
+    /// child cells in ONE atomic single-step transaction.
+    pub(crate) fn clear_cells_with_cascade_clear(&mut self, coords: &[(u32, u32)]) -> bool {
+        let si = self.sheet_idx;
+        if coords.is_empty()
+            || !self
+                .wb
+                .sheet(si)
+                .dv
+                .iter()
+                .any(|d| d.cascade_clear && d.kind == dv::DvKind::List)
+        {
+            return false;
+        }
+        let proposed: Vec<(u32, u32, Value)> = coords
+            .iter()
+            .map(|&(r, c)| (r, c, Value::Empty))
+            .collect();
+        let stale = sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &proposed);
+        if stale.is_empty() {
+            return false;
+        }
+        let mut writes: Vec<sheetcore::tx::CellWrite> = coords
+            .iter()
+            .map(|&(r, c)| sheetcore::tx::CellWrite::cell(r, c, sheetcore::Cell::default()))
+            .collect();
+        let mut cleared_children = 0usize;
+        let mut skipped_locked = 0usize;
+        for (sr, sc) in stale {
+            let saved_status = self.status.clone();
+            let req = crate::tx_exec::AccessRequirements::for_sheet(si)
+                .with_content_rect((sr, sc, sr, sc));
+            let ok = self.preflight_access(&req, "清除单元格").is_ok();
+            self.status = saved_status;
+            if ok {
+                writes.push(sheetcore::tx::CellWrite::cell(
+                    sr,
+                    sc,
+                    sheetcore::Cell::default(),
+                ));
+                cleared_children += 1;
+            } else {
+                skipped_locked += 1;
+            }
+        }
+        let anchor = coords[0];
+        let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
+        if self
+            .execute_cell_batch_edit(intent, "清除内容", (si, anchor.0, anchor.1))
+            .is_ok()
+        {
+            if skipped_locked > 0 {
+                self.status = format!(
+                    "已清除所选内容并自动清空 {cleared_children} 个失效下级（另有 {skipped_locked} 个下级受保护或被他人锁定未清空）"
+                );
+            } else if cleared_children > 0 {
+                self.status = format!("已清除所选内容并自动清空 {cleared_children} 个失效下级");
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Multi-select dropdown toolbar: select all currently filtered visible items while preserving
+    /// any already-checked items that are temporarily hidden by the active search filter.
+    pub(crate) fn dv_apply_multi_select_matched(&mut self, dr: u32, dc: u32) -> bool {
+        let si = self.sheet_idx;
+        let Some(rule) = dv::find(&self.wb.sheet(si).dv, dr, dc).cloned() else {
+            return false;
+        };
+        if rule.kind != dv::DvKind::List || !rule.multi_select {
+            return false;
+        }
+        let Some(source) = dv::cached_list_set_wb(&self.wb, si, &rule, dr, dc) else {
+            self.status = "列表来源已失效，请检查数据验证规则".into();
+            return false;
+        };
+        let old = self.wb.display_cell(si, dr, dc);
+        let mut items = dv::selected_items(&old);
+        if !items.is_empty() && !dv::valid_selected_items(&items, |s| source.contains(s)) {
+            let mut seen = std::collections::HashSet::new();
+            items.retain(|s| !s.is_empty() && source.contains(s) && seen.insert(s.clone()));
+        }
+        let count = self.dv_item_count();
+        let mut added = 0usize;
+        for idx in 0..count {
+            let candidate = self.dv_item_at(idx).clone();
+            if source.contains(&candidate) && !items.iter().any(|s| s == &candidate) {
+                items.push(candidate);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.status = "当前匹配项已全部选中".into();
+            return false;
+        }
+        let encoded = dv::encode_selected(items);
+        let cell = sheetcore::Cell {
+            value: if encoded.is_empty() {
+                Value::Empty
+            } else {
+                Value::Text(encoded.into())
+            },
+            formula: None,
+        };
+        match self.commit_single_cell_with_cascade_clear(dr, dc, cell, None, "多选全选匹配项") {
+            Ok((cleared, _)) => {
+                self.status = if cleared > 0 {
+                    format!("已追加勾选 {added} 个匹配项（自动清空 {cleared} 个失效下级）")
+                } else {
+                    format!("已追加勾选 {added} 个匹配项")
+                };
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    /// Multi-select dropdown toolbar: clear all checked items (respecting `allow_blank`).
+    pub(crate) fn dv_apply_multi_select_clear(&mut self, dr: u32, dc: u32) -> bool {
+        let si = self.sheet_idx;
+        let Some(rule) = dv::find(&self.wb.sheet(si).dv, dr, dc).cloned() else {
+            return false;
+        };
+        if rule.kind != dv::DvKind::List || !rule.multi_select {
+            return false;
+        }
+        if !rule.allow_blank {
+            self.status = "此列表至少需要选中一项".into();
+            return false;
+        }
+        if self.wb.display_cell(si, dr, dc).is_empty() {
+            return false;
+        }
+        match self.commit_single_cell_with_cascade_clear(
+            dr,
+            dc,
+            sheetcore::Cell::default(),
+            None,
+            "清空多选值",
+        ) {
+            Ok((cleared, _)) => {
+                self.status = if cleared > 0 {
+                    format!("已清空多选内容并自动清空 {cleared} 个失效下级")
+                } else {
+                    "已清空多选内容".into()
+                };
+                true
+            }
+            Err(()) => false,
+        }
+    }
+}
+
+/// Ranked case-insensitive dropdown search (Tier 1 exact/prefix -> Tier 2 substring ->
+/// Tier 3 space-separated multi-token AND / ordered subsequence fuzzy match).
+pub(crate) fn dv_fuzzy_matching_indices(items: &[String], query: &str) -> Vec<usize> {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let q_lower = q_trim.to_lowercase();
+    let tokens: Vec<&str> = q_lower.split_whitespace().collect();
+    let q_chars: Vec<char> = q_lower.chars().filter(|c| !c.is_whitespace()).collect();
+
+    let mut tier1_prefix = Vec::new();
+    let mut tier2_substr = Vec::new();
+    let mut tier3_fuzzy = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let lower = item.to_lowercase();
+        if lower.starts_with(&q_lower) {
+            tier1_prefix.push(idx);
+        } else if lower.contains(&q_lower) {
+            tier2_substr.push(idx);
+        } else if tokens.len() > 1 && tokens.iter().all(|tok| lower.contains(tok)) {
+            tier3_fuzzy.push(idx);
+        } else if q_chars.len() >= 2 && is_subsequence(&lower, &q_chars) {
+            tier3_fuzzy.push(idx);
+        }
+    }
+
+    let mut out =
+        Vec::with_capacity(tier1_prefix.len() + tier2_substr.len() + tier3_fuzzy.len());
+    out.extend(tier1_prefix);
+    out.extend(tier2_substr);
+    out.extend(tier3_fuzzy);
+    out
+}
+
+fn is_subsequence(haystack: &str, needle: &[char]) -> bool {
+    let mut ni = 0usize;
+    for ch in haystack.chars() {
+        if ch == needle[ni] {
+            ni += 1;
+            if ni == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
 }

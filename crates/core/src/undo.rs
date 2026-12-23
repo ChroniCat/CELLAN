@@ -4890,6 +4890,76 @@ impl TxAction {
                     needs_recalc,
                 ))
             }
+            TxDelta::ImageBatch(edit) => {
+                let res = edit.apply(wb, redo)?;
+                let total_touched = res.touched.len();
+                Some((
+                    Applied {
+                        touched: res.touched,
+                        style_changes: res.style_changes,
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    res.needs_recalc,
+                ))
+            }
+            TxDelta::WorkbookSlim(edit) => {
+                let res = crate::workbook_slim::replay_slim(edit, wb, redo)?;
+                Some((
+                    Applied {
+                        touched: Vec::new(),
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: res.style_only,
+                    },
+                    res.names_changed,
+                ))
+            }
+            TxDelta::CascadeValidation(edit) => {
+                let fx = edit.replay(wb, redo).ok()?;
+                let touched: Vec<(usize, u32, u32)> = fx
+                    .revision_deltas
+                    .iter()
+                    .map(|d| (d.sheet, d.row, d.col))
+                    .collect();
+                let total_touched = touched.len();
+                Some((
+                    Applied {
+                        touched,
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: fx.structural,
+                        coord_changed: fx.coord_changed,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    true,
+                ))
+            }
             TxDelta::SparseShift { .. }
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
@@ -10678,6 +10748,9 @@ impl UndoStack {
                 })
                 .sum(),
             TxDelta::Table { patch, .. } => estimate_table_patch_bytes(patch),
+            TxDelta::ImageBatch(edit) => edit.payload_bytes(),
+            TxDelta::WorkbookSlim(edit) => crate::workbook_slim::slim_undo_payload_bytes(edit),
+            TxDelta::CascadeValidation(edit) => edit.payload_bytes(),
         }
     }
 
@@ -11405,6 +11478,37 @@ impl UndoStack {
     /// 当前撤销栈顶条目的全局唯一 ID（用于审计未提交结构/格式事件与 Ctrl+Z/Ctrl+Y 精确同步）
     pub fn top_undo_id(&self) -> Option<u64> {
         self.done.last().map(Entry::id)
+    }
+
+    /// If the latest committed undo entry is a `WorkbookSlim` transaction, return its summary.
+    pub fn last_workbook_slim_summary(
+        &self,
+    ) -> Option<crate::workbook_slim::SlimExecutionSummary> {
+        let Entry::Tx(_, tx) = self.done.last()? else {
+            return None;
+        };
+        match &tx.delta {
+            crate::tx::TxDelta::WorkbookSlim(u) => Some(u.summary.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns true if the next undo (`redo == false`) or redo (`redo == true`) entry
+    /// mutates workbook picture/cell-image payloads and should invalidate GPU image caches.
+    pub fn next_touches_media(&self, redo: bool) -> bool {
+        let top = if redo {
+            self.undone.last()
+        } else {
+            self.done.last()
+        };
+        matches!(
+            top,
+            Some(Entry::Tx(_, tx))
+                if matches!(
+                    tx.delta,
+                    crate::tx::TxDelta::WorkbookSlim(_) | crate::tx::TxDelta::ImageBatch(_)
+                )
+        )
     }
 
     /// If the top undo entry is a CoW batch with at most `max_keys` cell changes,
@@ -16134,6 +16238,9 @@ mod array_edit_tests {
             allow_blank: true,
             show_dropdown: true,
             multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
             error_style: crate::dv::DvStyle::Stop,
             show_error: true,
             show_prompt: false,

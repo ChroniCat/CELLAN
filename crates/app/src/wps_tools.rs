@@ -1030,6 +1030,9 @@ impl SheetApp {
             error_msg: "当前区域已启用「拒绝录入重复项」，该值已存在。".into(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         };
         if self.replace_validation_rule_labeled((r1, c1, r2, c2), Some(rule), "拒绝录入重复项") {
             self.status = format!("已设置 {range_label} 拒绝录入重复值");

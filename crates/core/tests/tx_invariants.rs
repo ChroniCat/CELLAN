@@ -1082,6 +1082,9 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             error_msg: String::new(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         });
 
         // 6. IgnoredErrors
@@ -1248,6 +1251,9 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
         error_msg: String::new(),
         prompt_title: String::new(),
         prompt_msg: String::new(),
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     });
     report.charts.push(Chart {
         kind: ChartKind::Line,
@@ -3054,6 +3060,9 @@ fn invariant_4_physical_vs_reference_coordinate_boundary_consistency() {
             error_msg: String::new(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         });
 
         // Verify full-axis CF/DV alone does NOT falsely reject whole-row / whole-col insert!
@@ -3529,6 +3538,9 @@ fn invariant_5_coord_participant_lifecycle_matrix_completeness() {
                     error_msg: String::new(),
                     prompt_title: String::new(),
                     prompt_msg: String::new(),
+                    pill_style: false,
+                    option_colors: Vec::new(),
+                    cascade_clear: false,
                 });
                 (TxIntent::from_axis_permute(0, Axis::Row, 0, 2, 3).unwrap(), true)
             }

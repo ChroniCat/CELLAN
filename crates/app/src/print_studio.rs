@@ -191,6 +191,8 @@ pub(crate) struct PrintStudioState {
     pub drag_margins: Option<((u64, u64, u64), [f32; 4])>,
     /// 水印滑杆/文本实时拖拽草稿 `((doc_uid, wb_epoch, sheet_id), WatermarkConfig)`（拖拽中画布即时预览，松手/失焦提交一次 `set_page`）
     pub watermark_draft: Option<((u64, u64, u64), sheetcore::page::WatermarkConfig)>,
+    /// 高清长图 / 选区图 / 全部页批量导出工作台及后台任务状态（堆上分配，仅占 1 指针）
+    pub image_export: Option<Box<crate::image_export::ImageExportState>>,
     #[cfg(test)]
     pub last_paper_rect: Option<Rect>,
     #[cfg(test)]
@@ -219,6 +221,7 @@ impl Default for PrintStudioState {
             hf_draft: None,
             drag_margins: None,
             watermark_draft: None,
+            image_export: None,
             #[cfg(test)]
             last_paper_rect: None,
             #[cfg(test)]
@@ -991,15 +994,29 @@ impl PrintStudioState {
         self.hf_draft = None;
     }
 
-    /// 切换文档 / 原位恢复 / 关闭活动标签时统一释放预览 GPU 纹理与全部未提交草稿。
+    #[inline]
+    pub(crate) fn has_open_image_export_dialog(&self) -> bool {
+        self.image_export
+            .as_ref()
+            .is_some_and(|st| st.has_open_dialog())
+    }
+
+    /// 切换文档 / 原位恢复 / 关闭活动标签时统一释放预览 GPU 纹理与全部未提交草稿，
+    /// 并将当前图片导出弹窗中仍在运行的任务平滑托管至后台队列（按 `doc_uid` 隔离）。
     pub(crate) fn on_doc_switch_reset(&mut self) {
         self.clear_sheet_drafts();
         self.preview_textures.clear();
+        if let Some(st) = self.image_export.as_mut() {
+            st.on_doc_switch_reset();
+        }
     }
 
-    /// 关闭标签页时精准释放归属于 `doc_uid` 的预览 GPU 纹理与草稿，不误伤其他活动文档。
+    /// 关闭标签页时精准释放归属于 `doc_uid` 的预览 GPU 纹理、草稿与后台图片导出任务，不误伤其他活动文档。
     pub(crate) fn forget_document(&mut self, doc_uid: u64) {
         self.preview_textures.forget_document(doc_uid);
+        if let Some(st) = self.image_export.as_mut() {
+            st.forget_document(doc_uid);
+        }
         if self.drag_margins.is_some_and(|((uid, _, _), _)| uid == doc_uid) {
             self.drag_margins = None;
         }
@@ -1543,6 +1560,311 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn image_export_view(&self) -> crate::image_export::ImageExportView<'_> {
+        crate::image_export::ImageExportView {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            wb: &self.wb,
+            sheet_idx: self.sheet_idx,
+            sel_rects: self.sel_rects(),
+            needs_formula_refresh: !self.wb.calc_manual
+                && (self.wb.calc_pending || self.tasks.has_pending_calculation(false)),
+            default_folder: self
+                .wb
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        }
+    }
+
+    /// 打开「导出高清图片」工作台（整表高清长图 / 选区高清图 / 全部页批量导出 PNG & JPG）。
+    pub(crate) fn open_image_export_dialog(
+        &mut self,
+        mode: Option<crate::image_export::ImageExportMode>,
+    ) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        self.flush_watermark_draft();
+        let target_mode = mode.unwrap_or(crate::image_export::ImageExportMode::SheetLongImage);
+        let doc_uid = self.doc_uid;
+        let wb_epoch = self.workspace.wb_epoch;
+        if let Some(panel) = self
+            .print_studio
+            .image_export
+            .as_mut()
+            .and_then(|st| st.panel.as_mut())
+            && panel.matches_doc(doc_uid, wb_epoch)
+        {
+            if let Some(m) = mode
+                && panel.job.is_none()
+            {
+                panel.config.mode = m;
+                panel.error.clear();
+                panel.last_result = None;
+            }
+            return;
+        }
+        let panel = {
+            let view = self.image_export_view();
+            crate::image_export::ImageExportPanel::new(&view, target_mode)
+        };
+        let state = self.print_studio.image_export.get_or_insert_with(Box::default);
+        state.panel = Some(panel);
+    }
+
+    /// 一键将当前选区复制为高清图片到剪贴板（2x 高清白底，后台非阻塞执行）。
+    pub(crate) fn copy_selection_as_image_quick(&mut self) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        self.flush_watermark_draft();
+        let doc_uid = self.doc_uid;
+        if self
+            .print_studio
+            .image_export
+            .as_ref()
+            .is_some_and(|st| st.has_active_job_for(doc_uid))
+        {
+            self.status = crate::i18n::pick(
+                "当前工作簿已有图片导出任务正在进行中…",
+                "An image export task is already running for this workbook…",
+            )
+            .into();
+            return;
+        }
+        let sel_rects = self.sel_rects();
+        let needs_formula_refresh = !self.wb.calc_manual
+            && (self.wb.calc_pending || self.tasks.has_pending_calculation(false));
+        let sh = self.wb.sheet(self.sheet_idx);
+        let mut cfg = crate::image_export::ImageExportConfig::from_sheet(
+            sh,
+            crate::image_export::ImageExportMode::SelectionImage,
+        );
+        cfg.clarity = crate::image_export::ClarityTier::X2;
+        cfg.transparent_bg = false;
+        let est = crate::image_export::compute_export_estimate(
+            &self.wb,
+            self.sheet_idx,
+            &sel_rects,
+            &cfg,
+            None,
+        );
+        if let Some(reason) = est.blocker {
+            self.status = reason;
+            return;
+        }
+        if est.over_clipboard_cap {
+            self.status = crate::i18n::pick(
+                "选区像素超过剪贴板安全上限，请打开「导出选区高清图」降低倍率或保存为文件",
+                "Selection exceeds clipboard safety limit; open Export Selection to lower clarity or save to file",
+            )
+            .into();
+            return;
+        }
+        let job = crate::image_export::spawn_image_export(crate::image_export::ImageExportRequest {
+            doc_uid,
+            book: self.wb.clone(),
+            sheet_idx: self.sheet_idx,
+            sel_rects,
+            needs_formula_refresh,
+            config: cfg,
+            dest: crate::image_export::ExportDestination::Clipboard,
+            #[cfg(test)]
+            test_on_step: None,
+        });
+        let state = self.print_studio.image_export.get_or_insert_with(Box::default);
+        state.bg_jobs.insert(doc_uid, job);
+        self.status = crate::i18n::pick(
+            "正在后台生成选区高清图并复制到剪贴板…",
+            "Rendering selection HD image to clipboard in background…",
+        )
+        .into();
+    }
+
+    fn apply_bg_image_export_result(
+        &mut self,
+        owner_uid: u64,
+        res: Result<crate::image_export::ImageExportOutcome, String>,
+    ) {
+        if owner_uid == self.doc_uid {
+            match res {
+                Ok(outcome) => {
+                    self.status = outcome.summary_message();
+                }
+                Err(err) => {
+                    self.status = if crate::i18n::is_en() {
+                        format!("Image export failed: {err}")
+                    } else {
+                        format!("图片导出失败：{err}")
+                    };
+                    self.doc.load.notice = Some(crate::NoticeBanner {
+                        level: crate::NoticeLevel::Error,
+                        title: crate::i18n::pick("图片导出失败", "Image export failed").into(),
+                        detail: err,
+                        actions: Vec::new(),
+                        tag: Some("image_export_err"),
+                        target_doc_uid: Some(owner_uid),
+                    });
+                }
+            }
+            return;
+        }
+        for tab in &mut self.workspace.tabs {
+            if let crate::doc_session::TabSlot::Parked(doc) = tab
+                && doc.core.doc_uid == owner_uid
+            {
+                match res {
+                    Ok(crate::image_export::ImageExportOutcome::Cancelled) => {}
+                    Ok(outcome) => {
+                        doc.state.load.notice = Some(crate::NoticeBanner {
+                            level: crate::NoticeLevel::Info,
+                            title: crate::i18n::pick("后台图片导出已完成", "Background image export finished")
+                                .into(),
+                            detail: outcome.summary_message(),
+                            actions: Vec::new(),
+                            tag: Some("image_export_done"),
+                            target_doc_uid: Some(owner_uid),
+                        });
+                    }
+                    Err(err) => {
+                        doc.state.load.notice = Some(crate::NoticeBanner {
+                            level: crate::NoticeLevel::Error,
+                            title: crate::i18n::pick("图片导出失败", "Image export failed").into(),
+                            detail: err,
+                            actions: Vec::new(),
+                            tag: Some("image_export_err"),
+                            target_doc_uid: Some(owner_uid),
+                        });
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    /// 每帧轮询所有标签的后台图片导出任务，并在弹窗打开时绘制「导出高清图片」工作台。
+    pub(crate) fn poll_and_draw_image_export(&mut self, ctx: &egui::Context) {
+        let finished = self
+            .print_studio
+            .image_export
+            .as_mut()
+            .map(|st| st.poll_bg_jobs(ctx))
+            .unwrap_or_default();
+        for (uid, res) in finished {
+            self.apply_bg_image_export_result(uid, res);
+        }
+
+        let Some(mut panel) = self
+            .print_studio
+            .image_export
+            .as_mut()
+            .and_then(|st| st.panel.take())
+        else {
+            return;
+        };
+        if !panel.matches_doc(self.doc_uid, self.workspace.wb_epoch) {
+            if let Some(job) = panel.job.take()
+                && let Some(st) = self.print_studio.image_export.as_mut()
+            {
+                st.bg_jobs.insert(job.doc_uid, job);
+            }
+            return;
+        }
+
+        let (event, finished_status) = {
+            let view = self.image_export_view();
+            panel.show(ctx, &view)
+        };
+        if let Some(msg) = finished_status {
+            self.status = msg;
+        }
+
+        match event {
+            crate::image_export::ImageExportEvent::None => {}
+            crate::image_export::ImageExportEvent::Close => {
+                return;
+            }
+            crate::image_export::ImageExportEvent::RunInBackground => {
+                if let Some(job) = panel.job.take()
+                    && let Some(st) = self.print_studio.image_export.as_mut()
+                {
+                    st.bg_jobs.insert(job.doc_uid, job);
+                }
+                self.status = crate::i18n::pick(
+                    "图片导出已转入后台运行，完成后将自动提示",
+                    "Image export moved to background",
+                )
+                .into();
+                return;
+            }
+            crate::image_export::ImageExportEvent::PickBatchFolder => {
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(dir) = &panel.batch_folder {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(folder) = dlg.pick_folder() {
+                    panel.batch_folder = Some(folder);
+                    panel.error.clear();
+                }
+            }
+            crate::image_export::ImageExportEvent::StartSingleSave => {
+                let en = crate::i18n::is_en();
+                let default_name = crate::image_export::default_single_filename(
+                    &self.wb,
+                    self.sheet_idx,
+                    &panel.config,
+                );
+                let (filter_name, exts): (&str, &[&str]) = match panel.config.format {
+                    crate::image_export::ImageFormat::Png => (
+                        if en { "PNG Image" } else { "PNG 高清图片" },
+                        &["png"],
+                    ),
+                    crate::image_export::ImageFormat::Jpeg => (
+                        if en { "JPEG Image" } else { "JPEG 图片" },
+                        &["jpg", "jpeg"],
+                    ),
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&default_name)
+                    .add_filter(filter_name, exts)
+                    .save_file()
+                {
+                    if let Some(target) = self.selected_export_target(&path) {
+                        let view = self.image_export_view();
+                        panel.start_single_file(&view, target);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            crate::image_export::ImageExportEvent::StartClipboardCopy => {
+                let view = self.image_export_view();
+                panel.start_clipboard(&view);
+                ctx.request_repaint();
+            }
+            crate::image_export::ImageExportEvent::StartBatchFolder => {
+                let view = self.image_export_view();
+                panel.start_batch_folder(&view);
+                ctx.request_repaint();
+            }
+            crate::image_export::ImageExportEvent::OpenFile(path) => {
+                if let Err(err) = crate::image_export::open_file_in_shell(&path) {
+                    panel.error = err;
+                }
+            }
+            crate::image_export::ImageExportEvent::RevealPath(path) => {
+                if let Err(err) = crate::image_export::reveal_in_explorer(&path) {
+                    panel.error = err;
+                }
+            }
+        }
+
+        if let Some(st) = self.print_studio.image_export.as_mut() {
+            st.panel = Some(panel);
+        }
+    }
+
     /// 超越 Excel / WPS 的一体化打印与出版工作室 (`Ctrl+P`)
     pub(crate) fn draw_print_studio(&mut self, ctx: &egui::Context) {
         if !self.dialogs.page_setup.print_preview {
@@ -1551,6 +1873,7 @@ impl SheetApp {
             if !self.print_studio.preview_textures.is_empty() {
                 self.print_studio.preview_textures.clear();
             }
+            self.poll_and_draw_image_export(ctx);
             return;
         }
         // 页面设置进入表格区域拾取模式时暂隐打印预览外壳（保留状态与纹理缓存），拾取完成立即恢复。
@@ -1576,12 +1899,14 @@ impl SheetApp {
         {
             self.print_studio.watermark_draft = None;
         }
-        let child_modal_open =
-            self.dialogs.page_setup.page_setup_open || self.dialogs.page_setup.hf_dlg;
+        let child_modal_open = self.dialogs.page_setup.page_setup_open
+            || self.dialogs.page_setup.hf_dlg
+            || self.print_studio.has_open_image_export_dialog();
         let mut open = true;
         let mut do_print = false;
         let mut do_export_pdf = false;
         let mut do_export_png = false;
+        let mut do_open_image_export = false;
         let mut do_page_setup_tab: Option<u8> = None;
         let mut do_refresh_printers = false;
         let mut do_system_print = false;
@@ -1666,8 +1991,8 @@ impl SheetApp {
                             }
                         });
 
-                        // WPS 风格常驻直达栏（无需滚到底部即可一键进入页面设置、页眉页脚与打印标题）
-                        ui.horizontal(|ui| {
+                        // WPS 风格常驻直达栏（无需滚到底部即可一键进入页面设置、页眉页脚、打印标题与高清图片导出）
+                        ui.horizontal_wrapped(|ui| {
                             let ps_btn_resp = ui_kit::compact_button(
                                 ui,
                                 tr("页面设置…", "Page Setup…"),
@@ -1701,6 +2026,15 @@ impl SheetApp {
                                 .clicked()
                             {
                                 do_page_setup_tab = Some(3);
+                            }
+                            if ui_kit::compact_button(ui, tr("长图/批量图…", "HD Images…"))
+                                .on_hover_text(tr(
+                                    "导出整表高清长图、选区图片或全部页批量 PNG/JPG",
+                                    "Export sheet long image, selection image, or batch PNG/JPG pages",
+                                ))
+                                .clicked()
+                            {
+                                do_open_image_export = true;
                             }
                         });
 
@@ -3564,6 +3898,7 @@ impl SheetApp {
             || do_system_print
             || do_export_pdf
             || do_export_png
+            || do_open_image_export
             || do_page_setup_tab.is_some()
             || !open
         {
@@ -3581,6 +3916,14 @@ impl SheetApp {
         if do_export_png {
             self.export_current_page_png_dialog();
         }
+        if do_open_image_export {
+            let init_mode = match self.print_studio.scope {
+                2 => crate::image_export::ImageExportMode::SelectionImage,
+                1 => crate::image_export::ImageExportMode::BatchPages,
+                _ => crate::image_export::ImageExportMode::SheetLongImage,
+            };
+            self.open_image_export_dialog(Some(init_mode));
+        }
         if let Some(tab) = do_page_setup_tab {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("page_setup_active_tab"), tab));
             self.open_page_setup();
@@ -3590,6 +3933,7 @@ impl SheetApp {
             self.print_studio.preview_textures.clear();
         }
         self.dialogs.page_setup.print_preview = open;
+        self.poll_and_draw_image_export(ctx);
     }
 
     /// 可视化三区页眉与页脚设计器（左 / 中 / 右独立输入 + 一键令牌芯片 + 首页/奇偶页差异 + 实时预览）

@@ -749,6 +749,167 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     }
 }
 
+/// 统计区间 `[r1..=r2]` 内被筛选隐藏（`hidden_rows`）或手动隐藏（`hidden_rows_user`）的去重总行数（O(intervals)）。
+pub fn count_hidden_rows_in_range(sheet: &Sheet, r1: u32, r2: u32) -> u32 {
+    if r1 > r2 {
+        return 0;
+    }
+    let mut clipped: Vec<(u32, u32)> = Vec::new();
+    for intervals in [sheet.hidden_rows.intervals(), sheet.hidden_rows_user.intervals()] {
+        for &(lo, hi) in intervals {
+            if hi < r1 {
+                continue;
+            }
+            if lo > r2 {
+                break;
+            }
+            clipped.push((lo.max(r1), hi.min(r2)));
+        }
+    }
+    if clipped.is_empty() {
+        return 0;
+    }
+    clipped.sort_unstable();
+    let mut total = 0u32;
+    let (mut cur_lo, mut cur_hi) = clipped[0];
+    for &(lo, hi) in &clipped[1..] {
+        if lo <= cur_hi.saturating_add(1) {
+            cur_hi = cur_hi.max(hi);
+        } else {
+            total = total.saturating_add(cur_hi - cur_lo + 1);
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    total.saturating_add(cur_hi - cur_lo + 1)
+}
+
+/// 将矩形边界 `(r1, c1, r2, c2)` 扩展至完整包裹与其相交的合并单元格，避免图片导出在边界处半切合并格。
+pub fn expand_bounds_for_merges(
+    sheet: &Sheet,
+    bounds: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let mut cur = (
+        bounds.0.min(bounds.2),
+        bounds.1.min(bounds.3),
+        bounds.0.max(bounds.2),
+        bounds.1.max(bounds.3),
+    );
+    if sheet.merges.is_empty() {
+        return cur;
+    }
+    for _ in 0..4 {
+        let mut expanded = cur;
+        for &(mr1, mc1, mr2, mc2) in &sheet.merges {
+            if rects_overlap(expanded, (mr1, mc1, mr2, mc2)) {
+                expanded.0 = expanded.0.min(mr1);
+                expanded.1 = expanded.1.min(mc1);
+                expanded.2 = expanded.2.max(mr2);
+                expanded.3 = expanded.3.max(mc2);
+            }
+        }
+        if expanded == cur {
+            break;
+        }
+        cur = expanded;
+    }
+    cur
+}
+
+/// 计算工作表用于无缝长图导出的真实内容边界（`visual_used_bounds()` ∪ 图片/图表/文本框/迷你图，并扩展包裹跨界合并格）。
+pub fn sheet_visual_export_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)> {
+    let mut acc = sheet.visual_used_bounds();
+    let mut include_rect = |r1: u32, c1: u32, r2: u32, c2: u32| {
+        let (ra, rb) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+        let (ca, cb) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
+        acc = Some(match acc {
+            Some((a, b, c, d)) => (a.min(ra), b.min(ca), c.max(rb), d.max(cb)),
+            None => (ra, ca, rb, cb),
+        });
+    };
+    for pic in &sheet.pictures {
+        include_rect(pic.rect.0, pic.rect.1, pic.rect.2, pic.rect.3);
+    }
+    for ch in &sheet.charts {
+        let b = ch.bounding_cells_on_sheet(sheet);
+        include_rect(b.0, b.1, b.2, b.3);
+    }
+    for tb in &sheet.textboxes {
+        include_rect(tb.from.2, tb.from.0, tb.to.2, tb.to.0);
+    }
+    for sp in &sheet.sparklines {
+        include_rect(sp.r, sp.c, sp.r, sp.c);
+    }
+    acc.map(|b| expand_bounds_for_merges(sheet, b))
+}
+
+/// 构造无缝单画布导出布局（整表高清长图 / 选区高清图共用）：
+/// 100% 复用 `SheetPageRenderer` / `render_page` 管线（边框、条件格式、迷你图、单元格内嵌图、
+/// 浮动图片/图表/形状、网格线、行号列标、矢量水印及自动跳过隐藏/筛选行列），不按纸型强行分页截断。
+pub fn continuous_layout(
+    sheet: &Sheet,
+    setup: &PageSetup,
+    bounds: (u32, u32, u32, u32),
+    padding_pt: f32,
+) -> Layout {
+    let r1 = bounds.0.min(bounds.2);
+    let c1 = bounds.1.min(bounds.3);
+    let r2 = bounds.0.max(bounds.2);
+    let c2 = bounds.1.max(bounds.3);
+    let pad = padding_pt.max(0.0);
+    let pad_in = pad / 72.0;
+
+    let mut eff = setup.clone();
+    eff.fit_to_page = false;
+    eff.scale = 100;
+    eff.center_h = false;
+    eff.center_v = false;
+    eff.title_rows = None;
+    eff.title_cols = None;
+    eff.row_breaks.clear();
+    eff.col_breaks.clear();
+    eff.header.clear();
+    eff.footer.clear();
+    eff.first_header.clear();
+    eff.first_footer.clear();
+    eff.even_header.clear();
+    eff.even_footer.clear();
+    eff.margins = [pad_in, pad_in, pad_in, pad_in, 0.0, 0.0];
+    eff.print_area = Some((r1, c1, r2, c2));
+
+    let hr1 = sheet.hidden_rows.intervals();
+    let hr2 = sheet.hidden_rows_user.intervals();
+    let hc = sheet.hidden_cols.intervals();
+    let scale = 1.0_f32;
+    let px = scale * 0.75;
+    let (hdr_w, hdr_h) = headings_reserve(&eff, scale);
+    let body_w = sum_axis_px(&sheet.cols, hc, &[], c1, c2) * px;
+    let body_h = sum_axis_px(&sheet.rows, hr1, hr2, r1, r2) * px;
+    let content_w = (hdr_w + body_w).max(1.0);
+    let content_h = (hdr_h + body_h).max(1.0);
+    let page_w = (content_w + pad * 2.0).max(16.0);
+    let page_h = (content_h + pad * 2.0).max(16.0);
+
+    Layout {
+        setup: eff,
+        pages: vec![PageSpan {
+            rows: (r1, r2),
+            cols: (c1, c2),
+        }],
+        scale,
+        printable: (content_w, content_h),
+        page_size: (page_w, page_h),
+    }
+}
+
+/// 后台图片/文档导出快照预热：若存在待算公式且非手动计算模式，在独立克隆快照上补齐公式结果。
+pub fn prepare_export_snapshot(mut wb: Workbook, refresh_formulas: bool) -> Workbook {
+    if refresh_formulas && !wb.calc_manual {
+        crate::formula::recalc_all(&mut wb);
+    }
+    wb
+}
+
 /// 页眉页脚展开上下文（供 `&D / &T / &F / &A / &Z` 动态字段替换）
 #[derive(Clone, Debug, Default)]
 pub struct HeaderContext {
@@ -6336,5 +6497,49 @@ mod wave5_print_tests {
             pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF"),
             "PDF must terminate with %%EOF"
         );
+    }
+
+    #[test]
+    fn continuous_layout_and_visual_bounds_skip_hidden_rows_and_expand_merges() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(
+                1,
+                1,
+                crate::model::Cell {
+                    value: crate::model::Value::Text("标题".into()),
+                    formula: None,
+                },
+            );
+            sh.merges.push((1, 1, 1, 4));
+            sh.set(
+                20,
+                2,
+                crate::model::Cell {
+                    value: crate::model::Value::Number(100.0),
+                    formula: None,
+                },
+            );
+            sh.hidden_rows.insert_range(5, 9);
+            sh.hidden_rows_user.insert_range(8, 12);
+        }
+        let sh = wb.sheet(0);
+        // 5..=9 (5 行) ∪ 8..=12 (5 行) = 5..=12 (共 8 行去重隐藏)
+        assert_eq!(count_hidden_rows_in_range(sh, 1, 20), 8);
+        assert_eq!(sheet_visual_export_bounds(sh), Some((1, 1, 20, 4)));
+        assert_eq!(expand_bounds_for_merges(sh, (1, 1, 5, 2)), (1, 1, 5, 4));
+
+        let mut setup = sh.page.clone();
+        setup.gridlines = true;
+        setup.headings = true;
+        let layout = continuous_layout(sh, &setup, (1, 1, 20, 4), 18.0);
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(layout.pages[0].rows, (1, 20));
+        assert_eq!(layout.pages[0].cols, (1, 4));
+        assert!(layout.page_size.0 > 100.0 && layout.page_size.1 > 100.0);
+        let out = page_ops(&wb, 0, &layout, 0);
+        assert!(!out.texts.is_empty());
+        assert!(!out.lines.is_empty());
     }
 }
