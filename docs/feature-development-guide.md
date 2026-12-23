@@ -207,6 +207,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | 紧凑操作、选项、链接 | `compact_button`、`compact_primary_button`、`compact_toggle_button`、`small_action`、`action_chip`、`dialog_chip`、`selectable_item`、`link_button` | 用 `ui.add_enabled_ui` 表达禁用。关闭和清空按钮复用 `close_icon_button`，翻页使用 `nav_button`，状态标签使用 `StatusBadge`。 |
 | 输入、搜索、口令 | `text_input`、`password_input`、`singleline_edit_with_id`、`multiline_edit_with_id`、`EditField` | 定制尺寸或富文本仍走同一编辑器。保持焦点 ID 稳定。用 `text_edit_enter_submitted` 确认，查找方向用 `search_enter_backwards`。输入法或剪贴菜单占用键盘时，外层不能误提交或关闭。 |
 | 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
+| 对话框多列列表 | `list_table`、`list_above`、`list_table_height` | 表头固定，表头与各行共用列宽，只绘制可见行。外层窗口设 `.scrollable(false)`，列表下方的表单和按钮放进 `list_above`。 |
 | 步进、滑杆、进度 | `spin`、`VectorSlider`、`slider_edit_finished`、`progress_bar` | 缩放比例使用 `vector_zoom_slider`。需要确认的弹窗跨帧保存草稿，确认后才走既有提交入口。 |
 | 标签和侧栏 | `dialog_tabs`、`side_panel_card(...).with_header()`、`side_panel_header`、`side_panel_body` | 复用页签、外框、留白与裁剪。专有画布和图标可以定制绘制，沿用已有调色板与交互。 |
 

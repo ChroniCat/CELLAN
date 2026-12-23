@@ -19,6 +19,8 @@ pub(crate) use slider::{slider_edit_finished, vector_zoom_slider, VectorSlider};
 mod checkmark;
 pub(crate) use checkmark::{checkbox, checkbox_enabled, paint_tristate_check};
 mod actions;
+mod list_table;
+pub(crate) use list_table::*;
 pub(crate) use actions::*;
 pub(crate) mod workspace_panels;
 
@@ -5014,6 +5016,15 @@ pub struct Dlg {
 const COMPANION_TOP: f32 = 188.0;
 const COMPANION_RIGHT: f32 = 28.0;
 
+/// 靠右停放、让开功能区与编辑栏的窗口左上角位置。
+pub(crate) fn beside_grid_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
+    let screen = ctx.screen_rect();
+    egui::pos2(
+        screen.right() - dialog_width(width, screen) - COMPANION_RIGHT,
+        screen.top() + COMPANION_TOP,
+    )
+}
+
 /// UI-13.3：窗口宽度不超过可用屏幕（左右各留 8px），避免小窗口下对话框被裁掉。
 pub fn dialog_width(width: f32, screen: egui::Rect) -> f32 {
     width.clamp(200.0, (screen.width() - 16.0).max(200.0))
@@ -5233,11 +5244,8 @@ impl Dlg {
                 ).min(screen.height() - 8.0);
                 if self.companion && self.anchor.is_none() {
                     // 让开功能区与编辑栏，靠右停放，左侧数据保持可见；矮屏则上移以免底部按钮出界。
-                    let y = (screen.top() + COMPANION_TOP).min(screen.bottom() - est_h - 8.0);
-                    return egui::pos2(
-                        screen.right() - dialog_width(self.width, screen) - COMPANION_RIGHT,
-                        y,
-                    );
+                    let dock = beside_grid_pos(ctx, self.width);
+                    return egui::pos2(dock.x, dock.y.min(screen.bottom() - est_h - 8.0));
                 }
                 let p = a.align_size_within_rect(
                     egui::vec2(dialog_width(self.width, screen), est_h),

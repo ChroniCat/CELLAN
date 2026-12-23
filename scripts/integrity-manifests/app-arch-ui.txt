@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-arch-ui.txt (187 required regressions)
+# Domain data-integrity manifest: app-arch-ui.txt (191 required regressions)
 app-bin grid_render_cache::tests::cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent
 app-bin grid_render_cache::tests::allow_dup_fallback_disabled_for_large_stat_area
 app-bin grid_render_cache::tests::cf_worker_forget_respects_queue_order_and_rejects_late_results
@@ -184,5 +184,9 @@ app-bin companion_window_tests::validation_window_keeps_its_target_when_selectio
 app-bin companion_window_tests::validation_window_refuses_a_target_shifted_by_row_changes
 app-bin companion_window_tests::options_window_uses_side_categories_and_keeps_its_size
 app-bin companion_window_tests::chart_tab_changes_type_theme_and_elements_with_undo
+app-bin companion_window_tests::name_manager_fits_its_rows_and_keeps_header_and_close_visible
+app-bin companion_window_tests::name_manager_asks_before_deleting_and_keeps_the_edited_entry
+app-bin companion_window_tests::watch_window_columns_line_up_and_scroll_under_a_fixed_header
+app-bin companion_window_tests::accessibility_checker_stays_open_beside_a_usable_grid
 app-bin ribbon::tests::chart_type_and_theme_menus_match_the_design_pane
 app-bin action_feedback::tests::refused_shortcut_shows_toast_even_though_its_key_was_consumed

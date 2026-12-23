@@ -8,6 +8,7 @@ struct Harness {
     app: Box<SheetApp>,
     frame: eframe::Frame,
     time: f64,
+    screen: Vec2,
 }
 
 impl Harness {
@@ -19,17 +20,17 @@ impl Harness {
         crate::install_fonts(&ctx);
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.workspace.show_start = false;
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 1.0 };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 1.0, screen: Vec2::new(1440.0, 900.0) };
         h.settle();
         h
     }
 
     fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.time += 0.2;
-        let Self { ctx, app, frame, time } = self;
+        let Self { ctx, app, frame, time, screen } = self;
         ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, *screen)),
                 time: Some(*time),
                 events,
                 ..Default::default()
@@ -287,4 +288,206 @@ fn chart_tab_changes_type_theme_and_elements_with_undo() {
     for id in ["ChartTypeMenu", "ChartThemeMenu", "ChartToggleTitle", "ChartToggleLegend"] {
         assert!(!h.app.ctl_state(id).enabled, "只读图表应置灰 {id}");
     }
+}
+
+/// 与 `text` 完全相同的可见文字的左上角；被裁掉的不算。
+fn text_at(out: &egui::FullOutput, text: &str) -> Vec<Pos2> {
+    fn visit(shape: &egui::Shape, clip: Rect, text: &str, found: &mut Vec<Pos2>) {
+        match shape {
+            egui::Shape::Text(t)
+                if t.galley.text() == text && clip.contains_rect(t.visual_bounding_rect().shrink(1.0)) =>
+            {
+                found.push(t.pos);
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, clip, text, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    out.shapes.iter().for_each(|s| visit(&s.shape, s.clip_rect, text, &mut found));
+    found
+}
+
+/// 列表里的单元格链接。egui 把可选中的链接登记为文字角色。
+fn cell_link(out: &egui::FullOutput, cell: &str) -> Rect {
+    node(out, Role::Label, cell).unwrap_or_else(|| panic!("找不到链接 {cell}")).0
+}
+
+/// 列表第一行里的按钮（功能区也有同名的“删除”，按表头以下取最靠上的一个）。
+fn first_row_button(out: &egui::FullOutput, label: &str) -> Pos2 {
+    let header = text_at(out, "引用位置")[0];
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    tree.nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+        .filter_map(|(_, n)| n.bounds())
+        .map(|b| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))
+        .filter(|p| p.y > header.y && p.x > header.x)
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| panic!("列表里找不到 {label}"))
+}
+
+fn name(i: usize) -> (String, Option<usize>, String) {
+    (format!("名称_{i:02}"), None, format!("Sheet1!$A${}", i + 1))
+}
+
+#[test]
+fn name_manager_fits_its_rows_and_keeps_header_and_close_visible() {
+    let _env = TestEnv::new("list-name-manager-layout");
+    let mut window_heights = Vec::new();
+    for (rows, screen) in [
+        (4, Vec2::new(1440.0, 900.0)),
+        (60, Vec2::new(1440.0, 900.0)),
+        (60, Vec2::new(1024.0, 600.0)),
+    ] {
+        let mut h = Harness::new();
+        h.screen = screen;
+        h.app.wb.names = (0..rows).map(name).collect();
+        h.app.ribbon_action("NameManager", &h.ctx.clone());
+        let out = h.settle();
+        let header = text_at(&out, "引用位置");
+        assert_eq!(header.len(), 1, "{rows} 行、{screen:?}：表头须可见");
+        let first = text_at(&out, "Sheet1!$A$1");
+        assert_eq!(first.len(), 1, "第一行须可见");
+        assert_eq!(first[0].x, header[0].x, "表头与内容左对齐");
+        assert_eq!(text_at(&out, "名称_01")[0].x, text_at(&out, "名称")[0].x);
+        let close = node(&out, Role::Button, "关闭").unwrap().0;
+        assert!(close.bottom() + 12.0 <= screen.y, "关闭按钮须完整可见：{close:?}");
+        window_heights.push(close.bottom() - header[0].y);
+
+        if rows > 10 {
+            // 滚动列表时表头和关闭按钮都不动。
+            let _ = h.run(vec![egui::Event::PointerMoved(first[0] + Vec2::new(10.0, 5.0))]);
+            for _ in 0..12 {
+                let _ = h.run(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -400.0),
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let out = h.settle();
+            assert_eq!(text_at(&out, "名称_59").len(), 1, "应能滚到最后一行");
+            assert_eq!(text_at(&out, "引用位置"), header);
+            assert_eq!(node(&out, Role::Button, "关闭").unwrap().0, close);
+        }
+    }
+    assert!(window_heights[0] < 520.0, "名称少时窗口应紧凑：{window_heights:?}");
+}
+
+#[test]
+fn name_manager_asks_before_deleting_and_keeps_the_edited_entry() {
+    let _env = TestEnv::new("list-name-manager-delete");
+    let mut h = Harness::new();
+    h.app.wb.names = (0..3).map(name).collect();
+    h.app.ribbon_action("NameManager", &h.ctx.clone());
+    let out = h.settle();
+    let out = h.click(first_row_button(&out, "删除"));
+    assert_eq!(h.app.wb.names.len(), 3, "第一次点击只要求确认");
+    let out = h.click(button(&out, "取消"));
+    assert!(node(&out, Role::Button, "确认删除").is_none());
+    assert_eq!(h.app.wb.names.len(), 3);
+
+    // 关闭窗口后不保留待确认状态。
+    let _ = h.click(first_row_button(&out, "删除"));
+    let _ = h.key(Key::Escape);
+    assert!(!h.app.dialogs.formula.name_mgr);
+    h.app.ribbon_action("NameManager", &h.ctx.clone());
+    let out = h.settle();
+    assert!(node(&out, Role::Button, "确认删除").is_none(), "重新打开须重新确认");
+
+    // 正在编辑第三个名称时删除第一个，编辑对象不得错位。
+    h.app.dialogs.formula.name_edit_idx = Some(2);
+    h.app.dialogs.formula.name_new = "名称_02".into();
+    h.app.dialogs.formula.name_refers = "Sheet1!$C$9".into();
+    let out = h.click(first_row_button(&out, "删除"));
+    let _ = h.click(button(&out, "确认删除"));
+    let left: Vec<_> = h.app.wb.names.iter().map(|n| n.0.as_str()).collect();
+    assert_eq!(left, ["名称_01", "名称_02"]);
+    assert_eq!(h.app.dialogs.formula.name_edit_idx, Some(1));
+    h.app.do_undo(false);
+    assert_eq!(h.app.wb.names.len(), 3, "删除可撤销");
+}
+
+#[test]
+fn watch_window_columns_line_up_and_scroll_under_a_fixed_header() {
+    let _env = TestEnv::new("list-watch-window");
+    let mut h = Harness::new();
+    for r in 0..80u32 {
+        let cell = sheetcore::Cell {
+            value: sheetcore::Value::Number(f64::from(r) + 1000.0),
+            formula: Some(format!("={r}+1000").into()),
+        };
+        h.app.wb.sheet_mut(0).set(r, 25, cell);
+    }
+    h.app.ribbon_action("WatchWindow", &h.ctx.clone());
+    let out = h.settle();
+    assert!(!crate::ui_kit::is_dialog_blocking(&h.ctx));
+    let (formula, value) = (text_at(&out, "公式"), text_at(&out, "值"));
+    // “公式”也是功能区页签名，取窗口里最靠下的一处。
+    let formula = formula.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    for (f, v) in [("=0+1000", "1000"), ("=3+1000", "1003")] {
+        assert_eq!(text_at(&out, f)[0].x, formula.x, "公式列 {f}");
+        assert_eq!(text_at(&out, v)[0].x, value[0].x, "值列 {v}");
+    }
+    let _ = h.run(vec![egui::Event::PointerMoved(text_at(&out, "=3+1000")[0])]);
+    for _ in 0..12 {
+        let _ = h.run(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -400.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let out = h.settle();
+    assert_eq!(text_at(&out, "=79+1000").len(), 1, "应能滚到最后一行");
+    // 半行内容只能露在表头下方。
+    let header_bottom = value[0].y + 14.0;
+    for s in &out.shapes {
+        if let egui::Shape::Text(t) = &s.shape
+            && t.galley.text().ends_with("+1000")
+            && t.pos.x == formula.x
+        {
+            assert!(s.clip_rect.top() >= header_bottom, "{:?}", s.clip_rect);
+        }
+    }
+    assert_eq!(text_at(&out, "值"), value);
+    let _ = h.click(cell_link(&out, "Z80").center());
+    assert_eq!(h.app.sel, (79, 25));
+    assert!(h.app.dialogs.formula.watch_open, "跳转后窗口保持打开");
+}
+
+#[test]
+fn accessibility_checker_stays_open_beside_a_usable_grid() {
+    let _env = TestEnv::new("list-a11y-window");
+    let mut h = Harness::new();
+    h.app.wb.sheets.push(sheetcore::Sheet::new("明细"));
+    h.app.wb.sheet_mut(1).merges.push((4, 1, 5, 2));
+    h.app.ribbon_action("A11yChecker", &h.ctx.clone());
+    let out = h.settle();
+    assert!(!crate::ui_kit::is_dialog_blocking(&h.ctx), "检查器不应锁住表格");
+    let header = text_at(&out, "建议");
+    assert_eq!(header.len(), 1);
+    let link = cell_link(&out, "B5");
+    assert!(link.left() > 720.0, "应靠右停放：{link:?}");
+
+    let before = h.app.sel;
+    let _ = h.click(GRID);
+    assert_ne!(h.app.sel, before, "检查器打开时可点选单元格");
+    let _ = h.click(link.center());
+    assert_eq!((h.app.sheet_idx, h.app.sel), (1, (4, 1)), "点位置跳到对应工作表");
+    assert!(h.app.dialogs.review.a11y_open);
+
+    // 增删行后提醒位置可能不准，重新检查后更新。
+    h.app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 2 });
+    let out = h.settle();
+    assert!(has_text(&out, "请重新检查"));
+    let out = h.click(button(&out, "重新检查"));
+    assert!(!has_text(&out, "请重新检查"));
+    let link = cell_link(&out, "B7");
+
+    // 工作表不在了就说明原因，不跳到别的表。
+    h.app.wb.sheet_mut(1).name = "改名".into();
+    let sel = h.app.sel;
+    let _ = h.click(link.center());
+    assert_eq!(h.app.sel, sel);
+    assert!(h.app.status.contains("已不存在"), "{}", h.app.status);
 }
