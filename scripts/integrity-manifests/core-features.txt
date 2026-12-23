@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-features.txt (219 required regressions)
+# Domain data-integrity manifest: core-features.txt (228 required regressions)
 core-lib parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations
 core-lib parallel_budget::tests::nested_formula_and_data_pools_process_each_chunk_once
 core-lib parallel_budget::tests::reserves_ui_and_caller_without_penalizing_a_single_job

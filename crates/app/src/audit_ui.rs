@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::audit_view::{self, AuditTimeRange};
+
 /// 未落盘的样式/保护/恢复缺口等批量摘要事件（带单调序号与可选撤销 ID，确保保存并发安全且支持 Ctrl+Z 还原）
 #[derive(Clone)]
 pub(crate) struct PendingBulkOp {
@@ -38,6 +40,8 @@ pub(crate) struct PendingStep {
     pub sheet_id: u64,
     /// 已被撤销抵消（含撤销动作本身）：照常记录，但不单独促成一次提交
     pub cancelled: bool,
+    /// 对应的编辑记录（绝对序号，首尾），供面板提供「撤回」
+    pub revisions: Option<(usize, usize)>,
     pub step: sheetcore::audit_ops::OpStep,
 }
 
@@ -577,6 +581,7 @@ struct AuditRowsCacheKey {
     rev_len: usize,
     rev_count_at_last_save: usize,
     archives_version: u64,
+    view_sig: (bool, usize, u64, u64),
     rev_first_ts: Option<u64>,
     rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
     log_sig: Option<(String, usize, Option<u64>, String, bool, usize)>,
@@ -594,6 +599,7 @@ impl AuditRowsCacheKey {
         rev_len: usize,
         rev_count_at_last_save: usize,
         archives_version: u64,
+        view_sig: (bool, usize, u64, u64),
         rev_first_ts: Option<u64>,
         rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
         log: Option<&AuditLog>,
@@ -606,6 +612,7 @@ impl AuditRowsCacheKey {
             || self.rev_len != rev_len
             || self.rev_count_at_last_save != rev_count_at_last_save
             || self.archives_version != archives_version
+            || self.view_sig != view_sig
             || self.rev_first_ts != rev_first_ts
             || self.rev_last_sig != rev_last_sig
             || self.auto_enable_active != auto_enable_active
@@ -639,6 +646,7 @@ impl AuditRowsCacheKey {
         rev_len: usize,
         rev_count_at_last_save: usize,
         archives_version: u64,
+        view_sig: (bool, usize, u64, u64),
         rev_first_ts: Option<u64>,
         rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
         log: Option<&AuditLog>,
@@ -652,6 +660,7 @@ impl AuditRowsCacheKey {
             rev_len,
             rev_count_at_last_save,
             archives_version,
+            view_sig,
             rev_first_ts,
             rev_last_sig,
             log_sig: log.map(|l| {
@@ -680,6 +689,10 @@ pub(crate) struct UnifiedAuditPanelCache {
     rows_version: u64,
     all_rows: Arc<Vec<UnifiedAuditRow>>,
     user_counts: Arc<Vec<(String, usize)>>,
+    sheet_counts: Arc<Vec<(String, usize)>>,
+    action_counts: Arc<Vec<(String, usize)>>,
+    children: Option<(crate::audit_view::OpRef, Arc<Vec<UnifiedAuditRow>>)>,
+    filter_view: (u64, String, String),
     filter_valid: bool,
     filter_rows_version: u64,
     filter_who: String,
@@ -1543,12 +1556,22 @@ impl DocAuditState {
                     step.detail = step.summary();
                     step.area = None;
                     step.merged = 1;
-                    PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, step }
+                    PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, revisions: None, step }
                 }),
             );
         }
         let seq = self.alloc_seq();
-        self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, step });
+        self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, revisions: None, step });
+    }
+
+    /// 把刚写入的编辑记录与对应步骤关联。`rev_len` 为写入后的记录条数。
+    pub(crate) fn link_last_revision(&mut self, undo_id: Option<u64>, rev_len: usize) {
+        let at = self.rev_dropped + rev_len.saturating_sub(1);
+        if undo_id.is_some()
+            && let Some(s) = self.pending_steps.last_mut().filter(|s| s.undo_id == undo_id)
+        {
+            s.revisions = Some((s.revisions.map_or(at, |(a, _)| a), at));
+        }
     }
 
     fn with_structural_before(&self, s: &PendingStep) -> sheetcore::audit_ops::OpStep {
@@ -4285,6 +4308,126 @@ impl SheetApp {
     // 统一面板数据模型与 UI 渲染：状态栏徽章、Backstage、单页融合记录窗口、Blame 溯源弹窗
     // -----------------------------------------------------------------------
 
+    /// 「操作记录」视图的全部行（最新在前）。
+    pub(crate) fn build_operation_rows(&self) -> Vec<UnifiedAuditRow> {
+        let state = &self.doc.audit.audit_state;
+        let tracking = state.tracking_active(&self.wb);
+        let saved = state.rev_count_at_last_save.min(self.doc.audit.rev.len());
+        let first = if self.wb.audit.log.is_some() { saved } else { 0 };
+        let mut linked: std::collections::HashSet<usize> = Default::default();
+        let mut rows: Vec<UnifiedAuditRow> = Vec::new();
+        for s in state.pending_steps.iter().rev() {
+            // 记录超过上限被丢弃后，绝对序号可能已不在列表中。
+            let local = |at: usize| at.checked_sub(state.rev_dropped);
+            if let Some((a, b)) = s.revisions
+                && let Some(end) = local(b)
+            {
+                linked.extend(local(a).unwrap_or(0)..=end);
+            }
+            // 一步对应多条记录时只撤其中一条不完整，请用逐格明细或撤销。
+            let revertible = s.revisions.filter(|(a, b)| a == b && !s.cancelled).and_then(|(a, _)| local(a));
+            let revertible = revertible.filter(|&i| {
+                self.doc.audit.rev.get(i).is_some_and(|e| !e.remote && !e.cells.is_empty())
+            });
+            let sheet = self.wb.sheets.iter().find(|sh| sh.identity == s.sheet_id);
+            let sheet = sheet.map_or(s.step.sheet_name.as_str(), |sh| sh.name.as_str());
+            rows.push(audit_view::pending_step_row(s, sheet, revertible));
+        }
+        for idx in (first..self.doc.audit.rev.len()).rev() {
+            // 已登记为操作步骤的不重复列出。
+            if tracking && idx >= saved && (linked.contains(&idx) || self.doc.audit.rev[idx].remote) {
+                continue;
+            }
+            rows.push(self.revision_row(idx, saved));
+        }
+        rows.sort_by(|a, b| b.pending.cmp(&a.pending).then(b.ts_ms.cmp(&a.ts_ms)));
+
+        if let Some(log) = self.wb.audit.log.as_ref() {
+            audit_view::committed_operation_rows(&mut rows, log, &state.local_archives.loaded.archives);
+        }
+        rows
+    }
+
+    /// 展开一条操作时显示的明细行。
+    pub(crate) fn audit_operation_children(&self, op: audit_view::OpRef) -> Vec<UnifiedAuditRow> {
+        let archives = &self.doc.audit.audit_state.local_archives.loaded.archives;
+        self.wb
+            .audit
+            .log
+            .as_ref()
+            .map_or_else(Vec::new, |log| audit_view::operation_children(log, archives, op))
+    }
+
+    /// 本机编辑记录（尚未签名，或没有审计链时的历史）展开为面板行。
+    pub(crate) fn revision_row(&self, idx: usize, saved: usize) -> UnifiedAuditRow {
+        let will_sign =
+            self.wb.audit.log.is_some() || self.doc.audit.audit_state.auto_enable_active(&self.wb);
+        let pending = idx >= saved;
+        let e = &self.doc.audit.rev[idx];
+        let user_name = normalize_user_name(&e.who);
+        let loc = if e.sheet.is_empty() {
+            "(工作簿)".to_string()
+        } else {
+            format!("{}!{}", e.sheet, e.range())
+        };
+        let jump = e
+            .cells
+            .first()
+            .map(|ch| (e.sheet.clone(), ch.r, ch.c));
+        let detail = e.delta_text();
+        let action = if pending && will_sign {
+            format!("待保存·{}", e.label)
+        } else {
+            e.label.clone()
+        };
+        let hover_tip: Arc<str> = if !pending {
+            "本机编辑记录：只保存在这台电脑上，没有写入文件，其他人看不到。".to_string()
+        } else if will_sign {
+            "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并写入防篡改编辑审计记录。".to_string()
+        } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+            "本次会话编辑记录（当前文件格式不支持内嵌审计签名链）".to_string()
+        } else {
+            "本次会话编辑记录（尚未开启内嵌审计；如需持久化记录可在上方开启编辑审计）".to_string()
+        }
+        .into();
+        let search_haystack = format!(
+            "{} {} {} {} {}",
+            action, loc, detail, user_name, e.note
+        )
+        .to_lowercase();
+        UnifiedAuditRow {
+            ts_ms: e.ts,
+            kind: e.label.clone(),
+            sheet: e.sheet.clone(),
+            change: match e.cells.as_slice() {
+                [only] => Some((only.before.summary(), only.after.summary())),
+                _ => None,
+            },
+            pending,
+            commit_seq: None,
+            sheet_slot: None,
+            user_name,
+            author: (!e.remote)
+                .then(|| self.app.audit_keypair.as_ref())
+                .flatten()
+                .filter(|_| self.wb.audit.log.is_some())
+                .map(|kp| AuditAuthor {
+                    display_name: e.who.clone(),
+                    ..audit_store::current_author(&self.app.my_name, kp)
+                }),
+            action,
+            location: loc,
+            jump,
+            detail,
+            hover_tip,
+            revert_rev_idx: (!e.remote && !e.cells.is_empty()).then_some(idx),
+            badge_text: Some(if pending { "待保存" } else { "本机记录" }.into()),
+            badge_is_warn: false,
+            search_haystack,
+            ..UnifiedAuditRow::default()
+        }
+    }
+
     /// 组装统一「编辑与防篡改记录」面板的展示行（最新在前）：
     /// 1. 尚未保存落盘的本次编辑（`self.rev[rev_count_at_last_save..]`，标记为待保存，本地格改支持「撤回」）；
     /// 2. 已签名落盘的防篡改审计提交明细（单元格净变更、批量/结构/样式/恢复缺口摘要、非创世状态变更）。
@@ -4296,261 +4439,23 @@ impl SheetApp {
         // 已签名的历史由审计链展示；没有审计链时，已保存的历史仍列出并标为本机记录。
         let saved = self.doc.audit.audit_state.rev_count_at_last_save.min(self.doc.audit.rev.len());
         let first = if self.wb.audit.log.is_some() { saved } else { 0 };
-        let will_sign =
-            self.wb.audit.log.is_some() || self.doc.audit.audit_state.auto_enable_active(&self.wb);
         for idx in (first..self.doc.audit.rev.len()).rev() {
-            let pending = idx >= saved;
-            let e = &self.doc.audit.rev[idx];
-            let user_name = normalize_user_name(&e.who);
-            let loc = if e.sheet.is_empty() {
-                "(工作簿)".to_string()
-            } else {
-                format!("{}!{}", e.sheet, e.range())
-            };
-            let jump = e
-                .cells
-                .first()
-                .map(|ch| (e.sheet.clone(), ch.r, ch.c));
-            let detail = e.delta_text();
-            let action = if pending && will_sign {
-                format!("待保存·{}", e.label)
-            } else {
-                e.label.clone()
-            };
-            let hover_tip: Arc<str> = if !pending {
-                "本机编辑记录：只保存在这台电脑上，没有写入文件，其他人看不到。".to_string()
-            } else if will_sign {
-                "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并写入防篡改编辑审计记录。".to_string()
-            } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
-                "本次会话编辑记录（当前文件格式不支持内嵌审计签名链）".to_string()
-            } else {
-                "本次会话编辑记录（尚未开启内嵌审计；如需持久化记录可在上方开启编辑审计）".to_string()
-            }
-            .into();
-            let search_haystack = format!(
-                "{} {} {} {} {}",
-                action, loc, detail, user_name, e.note
-            )
-            .to_lowercase();
-            rows.push(UnifiedAuditRow {
-                ts_ms: e.ts,
-                pending,
-                commit_seq: None,
-                sheet_slot: None,
-                user_name,
-                author: None,
-                action,
-                location: loc,
-                jump,
-                detail,
-                hover_tip,
-                revert_rev_idx: (!e.remote && !e.cells.is_empty()).then_some(idx),
-                badge_text: Some(if pending { "待保存" } else { "本机记录" }.into()),
-                badge_is_warn: false,
-                search_haystack,
-            });
+            rows.push(self.revision_row(idx, saved));
         }
 
         // 2. 已签名落盘的不可篡改审计链提交（最新在前）
         if let Some(log) = self.wb.audit.log.as_ref() {
             for commit in log.commits.iter().rev() {
-                Self::push_commit_rows(&mut rows, log, commit, &log.author_dict, false);
+                push_commit_rows(&mut rows, log, commit, &log.author_dict, false);
             }
             for a in self.doc.audit.audit_state.local_archives.loaded.archives.iter().rev() {
                 for commit in a.commits.iter().rev() {
-                    Self::push_commit_rows(&mut rows, log, commit, &a.author_dict, true);
+                    push_commit_rows(&mut rows, log, commit, &a.author_dict, true);
                 }
             }
         }
 
         rows
-    }
-
-    /// 把一次已签名提交展开为面板行。`authors` 为该提交所属的作者字典（归档包自带一份）。
-    fn push_commit_rows(
-        rows: &mut Vec<UnifiedAuditRow>,
-        log: &AuditLog,
-        commit: &sheetcore::audit::AuditCommit,
-        authors: &[AuditAuthor],
-        archived: bool,
-    ) {
-        // 纯创世基线提交（#1 仅含「启用审计」初始化记录、无任何格改与缺口）由顶部核验横幅展示，
-        // 不计入用户修改记录条数，保证「动态用户筛选下拉」仅显示实际编辑修改过的用户及准确条数。
-        let is_pure_genesis = commit.seq == 1
-            && commit.cells.is_empty()
-            && commit.external_gap_hash.is_none()
-            && commit.bulk_ops.iter().all(|b| b.kind == "启用审计");
-        if is_pure_genesis {
-            return;
-        }
-        let author_of = |idx: u16| authors.get(idx as usize);
-        let committer = author_of(commit.committer_idx);
-        let committer_name = committer
-            .map(|a| normalize_user_name(&a.display_name))
-            .unwrap_or_else(|| "未知用户".into());
-
-        let mut tip_lines = vec![
-            format!(
-                "防篡改提交 #{} · 时间：{}",
-                commit.seq,
-                sheetcore::audit::format_local_ms(commit.ts_ms)
-            ),
-            format!(
-                "提交签名人：{}",
-                committer
-                    .map(|a| format!("{}（指纹 {}）", a.short_label(), a.fingerprint()))
-                    .unwrap_or_else(|| committer_name.clone())
-            ),
-            format!(
-                "提交哈希：{}…  |  状态根：{}…",
-                &commit.commit_hash[..commit.commit_hash.len().min(16)],
-                &commit.state_hash[..commit.state_hash.len().min(16)],
-            ),
-        ];
-        for co in &commit.co_signers {
-            let cname = author_of(co.author_idx)
-                .map(|a| a.short_label())
-                .unwrap_or_else(|| "未知".into());
-            let ctag = if co.attested_by_peer {
-                "已验签：协作者独立私钥联署"
-            } else {
-                "主持人代签"
-            };
-            tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
-        }
-        let strict_mode = log.is_strict_tamper_alert();
-        if commit.external_gap_hash.is_some() {
-            if strict_mode {
-                tip_lines.push("警告：本次提交记录了绕过严格防篡改审计的外部修改/恢复状态缺口".into());
-            } else {
-                tip_lines.push("说明：此版本前文件曾被外部软件（如 WPS/Excel）修改，本次保存已自动衔接记录".into());
-            }
-        }
-        if archived {
-            tip_lines.push("此版本明细已从文件折叠，来自本机归档并通过签名核验".into());
-        }
-        let hover_tip: Arc<str> = tip_lines.join("\n").into();
-
-        let (badge_text, badge_is_warn) = if commit.external_gap_hash.is_some() {
-            if strict_mode {
-                (Some("缺口".into()), true)
-            } else {
-                (Some("外部衔接".into()), false)
-            }
-        } else if !commit.co_signers.is_empty() {
-            let attested = commit.co_signers.iter().filter(|c| c.attested_by_peer).count();
-            (Some(format!("联署{attested}/{}", commit.co_signers.len())), false)
-        } else {
-            (Some(if archived { "本机归档" } else { "已签名" }.into()), false)
-        };
-
-        // 2a. 逐格净变更明细
-        for ch in &commit.cells {
-            let sh = log.sheet_of(ch.sheet_idx);
-            let loc = format!("{sh}!{}", sheetcore::model::cell_name(ch.row, ch.col));
-            let ch_author = author_of(ch.author_idx).or(committer).cloned();
-            let user_name = ch_author
-                .as_ref()
-                .map(|a| normalize_user_name(&a.display_name))
-                .unwrap_or_else(|| committer_name.clone());
-            let action = format!("#{} {}", commit.seq, commit.action);
-            let detail = format!("{} → {}", ch.before.summary(), ch.after.summary());
-            let search_haystack = format!(
-                "#{} {} {} {} {}",
-                commit.seq, action, loc, detail, user_name
-            )
-            .to_lowercase();
-            rows.push(UnifiedAuditRow {
-                ts_ms: commit.ts_ms,
-                pending: false,
-                commit_seq: Some(commit.seq),
-                sheet_slot: Some(ch.sheet_idx),
-                user_name,
-                author: ch_author,
-                action,
-                location: loc,
-                jump: Some((sh.to_string(), ch.row, ch.col)),
-                detail,
-                hover_tip: hover_tip.clone(),
-                revert_rev_idx: None,
-                badge_text: badge_text.clone(),
-                badge_is_warn,
-                search_haystack,
-            });
-        }
-
-        // 2b. 批量/结构/样式/合并/恢复缺口摘要
-        // 操作步骤与净变更描述的是同一批改动，由「操作记录」视图展示。
-        for bo in commit.bulk_ops.iter().filter(|b| !sheetcore::audit_ops::is_step(&b.range_digest)) {
-            let sh = log.sheet_of(bo.sheet_idx).to_string();
-            let bo_author = author_of(bo.author_idx).or(committer).cloned();
-            let user_name = bo_author
-                .as_ref()
-                .map(|a| normalize_user_name(&a.display_name))
-                .unwrap_or_else(|| committer_name.clone());
-            let action = format!("#{} {}", commit.seq, bo.kind);
-            let detail = bo.summary.clone();
-            let search_haystack = format!(
-                "#{} {} {} {} {} {}",
-                commit.seq, action, sh, detail, user_name, commit.action
-            )
-            .to_lowercase();
-            rows.push(UnifiedAuditRow {
-                ts_ms: commit.ts_ms,
-                pending: false,
-                commit_seq: Some(commit.seq),
-                sheet_slot: Some(bo.sheet_idx),
-                user_name,
-                author: bo_author,
-                action,
-                location: sh,
-                jump: None,
-                detail,
-                hover_tip: hover_tip.clone(),
-                revert_rev_idx: None,
-                badge_text: badge_text.clone(),
-                badge_is_warn: badge_is_warn || bo.kind.contains("缺口"),
-                search_haystack,
-            });
-        }
-
-        // 2c. 工作簿级变更（例如公式名称/表属性改动或带缺口提交，无逐格与批量摘要时保底展示）
-        if commit.cells.is_empty()
-            && commit.bulk_ops.iter().all(|b| sheetcore::audit_ops::is_step(&b.range_digest))
-        {
-            let action = format!("#{} {}", commit.seq, commit.action);
-            let detail = if commit.external_gap_hash.is_some() {
-                "检测到绕过审计的外部修改/恢复状态缺口".to_string()
-            } else if commit.total_cell_changes > 0 {
-                format!("{} 格改动（明细已折叠）", commit.total_cell_changes)
-            } else if !commit.bulk_ops.is_empty() {
-                "没有单元格净变化，每步经过见「操作记录」".to_string()
-            } else {
-                "工作簿结构/名称或元数据变更".to_string()
-            };
-            let search_haystack = format!(
-                "#{} {} {} {}",
-                commit.seq, action, detail, committer_name
-            )
-            .to_lowercase();
-            rows.push(UnifiedAuditRow {
-                ts_ms: commit.ts_ms,
-                pending: false,
-                commit_seq: Some(commit.seq),
-                sheet_slot: None,
-                user_name: committer_name,
-                author: committer.cloned(),
-                action,
-                location: "(工作簿)".into(),
-                jump: None,
-                detail,
-                hover_tip,
-                revert_rev_idx: None,
-                badge_text,
-                badge_is_warn,
-                search_haystack,
-            });
-        }
     }
 
     /// 把一条已签名记录当时的位置换算到当前工作簿：之后的插删行列会让数据换位。
@@ -4598,6 +4503,11 @@ impl SheetApp {
         let rev_len = self.doc.audit.rev.len();
         let rev_count_at_last_save = self.doc.audit.audit_state.rev_count_at_last_save;
         let archives_version = self.doc.audit.audit_state.local_archives.version;
+        let net_detail = self.dialogs.review.rev_filter.net_detail;
+        let steps = &self.doc.audit.audit_state.pending_steps;
+        let view_sig = steps.last().map_or((net_detail, 0, 0, 0), |s| {
+            (net_detail, steps.len(), s.seq, s.step.cells)
+        });
         let rev_first_ts = self.doc.audit.rev.first().map(|e| e.ts);
         let rev_last_sig = self
             .doc
@@ -4622,6 +4532,7 @@ impl SheetApp {
                     rev_len,
                     rev_count_at_last_save,
                     archives_version,
+                    view_sig,
                     rev_first_ts,
                     rev_last_sig,
                     self.wb.audit.log.as_deref(),
@@ -4631,7 +4542,16 @@ impl SheetApp {
             });
 
         if !rows_hit {
-            let built_rows = self.build_unified_audit_rows();
+            let mut built_rows = if net_detail {
+                self.build_unified_audit_rows()
+            } else {
+                self.build_operation_rows()
+            };
+            crate::audit_view::resolve_user_labels(&mut built_rows);
+            let sheets = crate::audit_view::count_values(built_rows.iter().map(|r| r.sheet.as_str()));
+            let actions = crate::audit_view::count_values(
+                built_rows.iter().map(|r| crate::audit_view::action_group(&r.kind)),
+            );
             let built_counts = collect_user_filter_counts(&built_rows);
             let new_key = AuditRowsCacheKey::from_state(
                 doc_uid,
@@ -4640,6 +4560,7 @@ impl SheetApp {
                 rev_len,
                 rev_count_at_last_save,
                 archives_version,
+                view_sig,
                 rev_first_ts,
                 rev_last_sig,
                 self.wb.audit.log.as_deref(),
@@ -4651,6 +4572,9 @@ impl SheetApp {
             cache.rows_version = cache.rows_version.wrapping_add(1);
             cache.all_rows = Arc::new(built_rows);
             cache.user_counts = Arc::new(built_counts);
+            cache.sheet_counts = Arc::new(sheets);
+            cache.action_counts = Arc::new(actions);
+            cache.children = None;
             cache.filter_valid = false;
             cache.rows_builds = cache.rows_builds.saturating_add(1);
         }
@@ -4669,7 +4593,20 @@ impl SheetApp {
         }
 
         let cache = &mut self.doc.audit.audit_state.panel_cache;
+        let filter = &mut self.dialogs.review.rev_filter;
+        for (value, options) in
+            [(&mut filter.sheet, &cache.sheet_counts), (&mut filter.action, &cache.action_counts)]
+        {
+            if !value.is_empty() && !options.iter().any(|(v, _)| v == value) {
+                value.clear();
+            }
+        }
+        let since = filter.range.since(sheetcore::revision::now_ms());
+        let (only_sheet, only_action) = (filter.sheet.as_str(), filter.action.as_str());
         let filter_hit = cache.filter_valid
+            && cache.filter_view.0 == since
+            && cache.filter_view.1 == only_sheet
+            && cache.filter_view.2 == only_action
             && cache.filter_rows_version == cache.rows_version
             && cache.filter_who == self.dialogs.review.rev_filter_who
             && cache.filter_kw == self.dialogs.review.rev_filter_kw;
@@ -4685,6 +4622,13 @@ impl SheetApp {
                     if !who.is_empty() && r.user_name != who {
                         return false;
                     }
+                    if r.ts_ms < since
+                        || (!only_sheet.is_empty() && r.sheet != only_sheet)
+                        || (!only_action.is_empty()
+                            && crate::audit_view::action_group(&r.kind) != only_action)
+                    {
+                        return false;
+                    }
                     if !kw_q.is_empty() && !r.search_haystack.contains(&kw_q) {
                         return false;
                     }
@@ -4694,6 +4638,7 @@ impl SheetApp {
                 .collect();
             cache.filtered_indices = Arc::new(filtered);
             cache.filter_rows_version = cache.rows_version;
+            cache.filter_view = (since, only_sheet.to_string(), only_action.to_string());
             cache.filter_who.clear();
             cache.filter_who.push_str(&self.dialogs.review.rev_filter_who);
             cache.filter_kw.clear();
@@ -5379,6 +5324,29 @@ impl SheetApp {
         self.doc.audit.audit_state.local_archives.poll(self.wb.audit.log.as_ref(), ui.ctx());
         let (all_rows, user_counts, filtered_indices) = self.refresh_unified_audit_panel_cache();
 
+        let sheet_counts = Arc::clone(&self.doc.audit.audit_state.panel_cache.sheet_counts);
+        let action_counts = Arc::clone(&self.doc.audit.audit_state.panel_cache.action_counts);
+        // 展开的操作：明细行紧跟其后。同时只展开一条，虚拟化行号可直接换算。
+        let expanded = self.dialogs.review.rev_filter.expanded.and_then(|op| {
+            let pos = filtered_indices.iter().position(|&i| all_rows[i].op == Some(op))?;
+            let cached = self.doc.audit.audit_state.panel_cache.children.clone();
+            let children = cached.filter(|(o, _)| *o == op).map(|(_, c)| c).unwrap_or_else(|| {
+                let built = Arc::new(self.audit_operation_children(op));
+                self.doc.audit.audit_state.panel_cache.children = Some((op, Arc::clone(&built)));
+                built
+            });
+            Some((pos, children))
+        });
+        let line_at = |pos: usize| -> (&UnifiedAuditRow, bool) {
+            match &expanded {
+                Some((p, kids)) if pos > *p && pos <= p + kids.len() => (&kids[pos - p - 1], true),
+                Some((p, kids)) if pos > *p => (&all_rows[filtered_indices[pos - kids.len()]], false),
+                _ => (&all_rows[filtered_indices[pos]], false),
+            }
+        };
+        let expanded_op = self.dialogs.review.rev_filter.expanded;
+        let line_count = filtered_indices.len() + expanded.as_ref().map_or(0, |(_, k)| k.len());
+
         // 3. 统一筛选与导出工具栏（动态用户下拉框 + 关键词搜索 + 导出功能）
         let all_users_label = format_all_users_filter_label(user_counts.len());
         let selected_user_text = if self.dialogs.review.rev_filter_who.is_empty() {
@@ -5397,6 +5365,18 @@ impl SheetApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    let view = self.dialogs.review.rev_filter.net_detail;
+                    if let Some(picked) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(view),
+                        &[(false, "操作记录"), (true, "净变更明细")],
+                    ) && picked != view
+                    {
+                        self.dialogs.review.rev_filter.net_detail = picked;
+                        self.dialogs.review.rev_filter.action.clear();
+                        self.dialogs.review.rev_filter.expanded = None;
+                        ui.ctx().request_repaint();
+                    }
                     ui.label(
                         RichText::new(format!(
                             "显示 {} / {} 条",
@@ -5442,6 +5422,23 @@ impl SheetApp {
                             }
                         },
                     );
+                    let filter = &mut self.dialogs.review.rev_filter;
+                    ui_kit::combo_box_custom(
+                        ui,
+                        "audit_time_filter_combo",
+                        filter.range.label(),
+                        96.0,
+                        |ui, close| {
+                            for (range, label) in AuditTimeRange::ALL {
+                                if ui_kit::combo_option_row(ui, label, filter.range == range, 116.0).clicked() {
+                                    filter.range = range;
+                                    *close = true;
+                                }
+                            }
+                        },
+                    );
+                    audit_value_combo(ui, "audit_sheet_filter_combo", "全部工作表", &mut filter.sheet, &sheet_counts);
+                    audit_value_combo(ui, "audit_action_filter_combo", "全部操作", &mut filter.action, &action_counts);
                     let _ = ui_kit::singleline_input(
                         ui,
                         &mut self.dialogs.review.rev_filter_kw,
@@ -5499,7 +5496,7 @@ impl SheetApp {
         // 4. 响应式列宽计算（「改动」列随剩余宽度自适应，窄屏通过双向滚动兜底）
         let ts_w = 136.0;
         let user_w = 108.0;
-        let action_w = 104.0;
+        let action_w = 124.0;
         let loc_w = 116.0;
         let status_w = 72.0;
         let spacing_w = ui.spacing().item_spacing.x * 5.0;
@@ -5515,6 +5512,7 @@ impl SheetApp {
         let has_rollups = log_opt.as_ref().is_some_and(|l| !l.rollups.is_empty());
         let mut rendered_rows = 0usize;
         let mut jump_row: Option<usize> = None;
+        let mut toggle_op = None;
         ui_kit::dialog_list_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let base_widgets = ui.visuals().widgets.clone();
@@ -5573,12 +5571,11 @@ impl SheetApp {
                                 .id_salt("unified_audit_scroll")
                                 .max_height(rows_max_h)
                                 .auto_shrink([false, false])
-                                .show_rows(ui, AUDIT_ROW_H, filtered_indices.len(), |ui, row_range| {
+                                .show_rows(ui, AUDIT_ROW_H, line_count, |ui, row_range| {
                                     ui.visuals_mut().widgets = row_widgets;
                                     rendered_rows = row_range.len();
                                     for pos in row_range {
-                                        let idx = filtered_indices[pos];
-                                        let row = &all_rows[idx];
+                                        let (row, is_child) = line_at(pos);
                                         ui.push_id(pos, |ui| {
                                             let row_bg_rect = egui::Rect::from_min_size(
                                                 ui.cursor().min,
@@ -5601,7 +5598,9 @@ impl SheetApp {
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
                                                     crate::dlg_col(ui, ts_w, |ui| {
-                                                        let ts_txt = if row.ts_ms == 0 {
+                                                        let ts_txt = if is_child {
+                                                            String::new()
+                                                        } else if row.ts_ms == 0 {
                                                             "-".to_string()
                                                         } else {
                                                             sheetcore::audit::format_local_ms(row.ts_ms)
@@ -5652,6 +5651,10 @@ impl SheetApp {
                                                                 if au.machine.is_empty() { "-" } else { &au.machine },
                                                                 au.fingerprint(),
                                                             );
+                                                            if let Some(aka) = &row.aka {
+                                                                author_tip.push('\n');
+                                                                author_tip.push_str(aka);
+                                                            }
                                                         }
                                                         if key_changed {
                                                             let (irect, _) = ui.allocate_exact_size(
@@ -5677,6 +5680,19 @@ impl SheetApp {
                                                         }
                                                     });
                                                     crate::dlg_col(ui, action_w, |ui| {
+                                                        if let Some(op) = row.op {
+                                                            let mut open = expanded_op == Some(op);
+                                                            let short = clip_label(&row.action, 7);
+                                                            let resp = ui_kit::disclosure_header(ui, &mut open, &short);
+                                                            if resp.clicked() {
+                                                                toggle_op = Some(op);
+                                                            }
+                                                            resp.on_hover_text(format!(
+                                                                "{} · 点击查看涉及的单元格\n\n{}",
+                                                                row.action, row.hover_tip
+                                                            ));
+                                                            return;
+                                                        }
                                                         let rt = if row.pending {
                                                             RichText::new(&row.action)
                                                                 .size(11.0)
@@ -5707,7 +5723,7 @@ impl SheetApp {
                                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                             }
                                                             if resp.on_hover_text(&row.location).clicked() {
-                                                                jump_row = Some(idx);
+                                                                jump_row = Some(pos);
                                                             }
                                                         } else {
                                                             ui.add(
@@ -5913,12 +5929,18 @@ impl SheetApp {
                 });
         });
         self.doc.audit.audit_state.panel_cache.last_visible_rows = rendered_rows;
-        if let Some(idx) = jump_row {
-            *jump = self.resolve_audit_jump(&all_rows[idx]);
+        if let Some(toggled) = toggle_op {
+            let current = &mut self.dialogs.review.rev_filter.expanded;
+            *current = (*current != Some(toggled)).then_some(toggled);
+            ui.ctx().request_repaint();
+        }
+        if let Some(pos) = jump_row {
+            let (row, _) = line_at(pos);
+            *jump = self.resolve_audit_jump(row);
             if jump.is_none() {
                 self.dialogs.review.audit_archive_msg = Some((
                     false,
-                    format!("{} 所在的行、列或工作表后来已被删除，无法跳转", all_rows[idx].location),
+                    format!("{} 所在的行、列或工作表后来已被删除，无法跳转", row.location),
                 ));
             }
         }
@@ -5942,7 +5964,7 @@ impl SheetApp {
                 .save_file()
             {
                 let Some(target) = self.selected_export_target(&dest) else { return };
-                match target.write_export(|stage| Ok(std::fs::write(stage, export_unified_rows_csv(&rows_to_export))?)) {
+                match target.write_export(|stage| Ok(std::fs::write(stage, crate::audit_view::export_audit_csv(&rows_to_export))?)) {
                     Ok(_) => {
                         self.dialogs.review.audit_archive_msg = Some((
                             true,
@@ -6326,6 +6348,264 @@ impl SheetApp {
     }
 }
 
+fn clip_label(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]).into(),
+        None => s.into(),
+    }
+}
+
+/// 按取值筛选的下拉框（工作表、操作类型），选项附条数。
+fn audit_value_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    all_label: &str,
+    value: &mut String,
+    options: &[(String, usize)],
+) {
+    let current = if value.is_empty() { all_label } else { value.as_str() }.to_string();
+    ui_kit::combo_box_custom(ui, id, &current, 116.0, |ui, close| {
+        if ui_kit::combo_option_row(ui, all_label, value.is_empty(), 152.0).clicked() {
+            value.clear();
+            *close = true;
+        }
+        for (v, n) in options {
+            if ui_kit::combo_option_row(ui, &format!("{v} ({n}条)"), value == v, 152.0).clicked() {
+                value.clone_from(v);
+                *close = true;
+            }
+        }
+    });
+}
+
+/// 一次已签名提交的签名人、提示与状态标记；仅含初始化记录的创世提交返回 `None`。
+pub(crate) fn audit_commit_context(
+    log: &AuditLog,
+    commit: &sheetcore::audit::AuditCommit,
+    authors: &[AuditAuthor],
+    archived: bool,
+) -> Option<AuditCommitContext> {
+    // 纯创世基线提交（#1 仅含「启用审计」初始化记录、无任何格改与缺口）由顶部核验横幅展示，
+    // 不计入用户修改记录条数，保证「动态用户筛选下拉」仅显示实际编辑修改过的用户及准确条数。
+    let is_pure_genesis = commit.seq == 1
+        && commit.cells.is_empty()
+        && commit.external_gap_hash.is_none()
+        && commit.bulk_ops.iter().all(|b| b.kind == "启用审计");
+    if is_pure_genesis {
+        return None;
+    }
+    let author_of = |idx: u16| authors.get(idx as usize);
+    let committer = author_of(commit.committer_idx);
+    let committer_name = committer
+        .map(|a| normalize_user_name(&a.display_name))
+        .unwrap_or_else(|| "未知用户".into());
+
+    let mut tip_lines = vec![
+        format!(
+            "防篡改提交 #{} · 时间：{}",
+            commit.seq,
+            sheetcore::audit::format_local_ms(commit.ts_ms)
+        ),
+        format!(
+            "提交签名人：{}",
+            committer
+                .map(|a| format!("{}（指纹 {}）", a.short_label(), a.fingerprint()))
+                .unwrap_or_else(|| committer_name.clone())
+        ),
+        format!(
+            "提交哈希：{}…  |  状态根：{}…",
+            &commit.commit_hash[..commit.commit_hash.len().min(16)],
+            &commit.state_hash[..commit.state_hash.len().min(16)],
+        ),
+    ];
+    for co in &commit.co_signers {
+        let cname = author_of(co.author_idx)
+            .map(|a| a.short_label())
+            .unwrap_or_else(|| "未知".into());
+        let ctag = if co.attested_by_peer {
+            "已验签：协作者独立私钥联署"
+        } else {
+            "主持人代签"
+        };
+        tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
+    }
+    let strict_mode = log.is_strict_tamper_alert();
+    if commit.external_gap_hash.is_some() {
+        if strict_mode {
+            tip_lines.push("警告：本次提交记录了绕过严格防篡改审计的外部修改/恢复状态缺口".into());
+        } else {
+            tip_lines.push("说明：此版本前文件曾被外部软件（如 WPS/Excel）修改，本次保存已自动衔接记录".into());
+        }
+    }
+    if archived {
+        tip_lines.push("此版本明细已从文件折叠，来自本机归档并通过签名核验".into());
+    }
+    let hover_tip: Arc<str> = tip_lines.join("\n").into();
+
+    let (badge_text, badge_is_warn) = if commit.external_gap_hash.is_some() {
+        if strict_mode {
+            (Some("缺口".into()), true)
+        } else {
+            (Some("外部衔接".into()), false)
+        }
+    } else if !commit.co_signers.is_empty() {
+        let attested = commit.co_signers.iter().filter(|c| c.attested_by_peer).count();
+        (Some(format!("联署{attested}/{}", commit.co_signers.len())), false)
+    } else {
+        (Some(if archived { "本机归档" } else { "已签名" }.into()), false)
+    };
+    Some(AuditCommitContext {
+        committer: committer.cloned(),
+        committer_name,
+        hover_tip,
+        badge_text,
+        badge_is_warn,
+    })
+}
+
+/// 把一次已签名提交展开为面板行。`authors` 为该提交所属的作者字典（归档包自带一份）。
+pub(crate) fn push_commit_rows(
+    rows: &mut Vec<UnifiedAuditRow>,
+    log: &AuditLog,
+    commit: &sheetcore::audit::AuditCommit,
+    authors: &[AuditAuthor],
+    archived: bool,
+) {
+    let Some(AuditCommitContext { committer, committer_name, hover_tip, badge_text, badge_is_warn }) =
+        audit_commit_context(log, commit, authors, archived)
+    else {
+        return;
+    };
+    let committer = committer.as_ref();
+    let author_of = |idx: u16| authors.get(idx as usize);
+
+    // 2a. 逐格净变更明细
+    for ch in &commit.cells {
+        let sh = log.sheet_of(ch.sheet_idx);
+        let loc = format!("{sh}!{}", sheetcore::model::cell_name(ch.row, ch.col));
+        let ch_author = author_of(ch.author_idx).or(committer).cloned();
+        let user_name = ch_author
+            .as_ref()
+            .map(|a| normalize_user_name(&a.display_name))
+            .unwrap_or_else(|| committer_name.clone());
+        let action = format!("#{} {}", commit.seq, commit.action);
+        let detail = format!("{} → {}", ch.before.summary(), ch.after.summary());
+        let search_haystack = format!(
+            "#{} {} {} {} {}",
+            commit.seq, action, loc, detail, user_name
+        )
+        .to_lowercase();
+        rows.push(UnifiedAuditRow {
+            ts_ms: commit.ts_ms,
+            pending: false,
+            commit_seq: Some(commit.seq),
+            sheet_slot: Some(ch.sheet_idx),
+            user_name,
+            author: ch_author,
+            action,
+            location: loc,
+            jump: Some((sh.to_string(), ch.row, ch.col)),
+            detail,
+            hover_tip: hover_tip.clone(),
+            revert_rev_idx: None,
+            badge_text: badge_text.clone(),
+            badge_is_warn,
+            search_haystack,
+            kind: commit.action.clone(),
+            sheet: sh.to_string(),
+            change: Some((ch.before.summary(), ch.after.summary())),
+            ..UnifiedAuditRow::default()
+        });
+    }
+
+    // 2b. 批量/结构/样式/合并/恢复缺口摘要
+    // 操作步骤与净变更描述的是同一批改动，由「操作记录」视图展示。
+    for bo in commit.bulk_ops.iter().filter(|b| !sheetcore::audit_ops::is_step(&b.range_digest)) {
+        let sh = log.sheet_of(bo.sheet_idx).to_string();
+        let bo_author = author_of(bo.author_idx).or(committer).cloned();
+        let user_name = bo_author
+            .as_ref()
+            .map(|a| normalize_user_name(&a.display_name))
+            .unwrap_or_else(|| committer_name.clone());
+        let action = format!("#{} {}", commit.seq, bo.kind);
+        let detail = bo.summary.clone();
+        let search_haystack = format!(
+            "#{} {} {} {} {} {}",
+            commit.seq, action, sh, detail, user_name, commit.action
+        )
+        .to_lowercase();
+        rows.push(UnifiedAuditRow {
+            ts_ms: commit.ts_ms,
+            pending: false,
+            commit_seq: Some(commit.seq),
+            sheet_slot: Some(bo.sheet_idx),
+            user_name,
+            author: bo_author,
+            action,
+            location: sh,
+            jump: None,
+            detail,
+            hover_tip: hover_tip.clone(),
+            revert_rev_idx: None,
+            badge_text: badge_text.clone(),
+            badge_is_warn: badge_is_warn || bo.kind.contains("缺口"),
+            search_haystack,
+            kind: bo.kind.clone(),
+            sheet: log.sheet_of(bo.sheet_idx).to_string(),
+            ..UnifiedAuditRow::default()
+        });
+    }
+
+    // 2c. 工作簿级变更（例如公式名称/表属性改动或带缺口提交，无逐格与批量摘要时保底展示）
+    if commit.cells.is_empty()
+        && commit.bulk_ops.iter().all(|b| sheetcore::audit_ops::is_step(&b.range_digest))
+    {
+        let action = format!("#{} {}", commit.seq, commit.action);
+        let detail = if commit.external_gap_hash.is_some() {
+            "检测到绕过审计的外部修改/恢复状态缺口".to_string()
+        } else if commit.total_cell_changes > 0 {
+            format!("{} 格改动（明细已折叠）", commit.total_cell_changes)
+        } else if !commit.bulk_ops.is_empty() {
+            "没有单元格净变化，每步经过见「操作记录」".to_string()
+        } else {
+            "工作簿结构/名称或元数据变更".to_string()
+        };
+        let search_haystack = format!(
+            "#{} {} {} {}",
+            commit.seq, action, detail, committer_name
+        )
+        .to_lowercase();
+        rows.push(UnifiedAuditRow {
+            ts_ms: commit.ts_ms,
+            pending: false,
+            commit_seq: Some(commit.seq),
+            sheet_slot: None,
+            user_name: committer_name,
+            author: committer.cloned(),
+            action,
+            location: "(工作簿)".into(),
+            jump: None,
+            detail,
+            hover_tip,
+            revert_rev_idx: None,
+            badge_text,
+            badge_is_warn,
+            search_haystack,
+            kind: commit.action.clone(),
+            ..UnifiedAuditRow::default()
+        });
+    }
+}
+
+/// 一次提交内各行共用的展示信息
+pub(crate) struct AuditCommitContext {
+    pub committer: Option<AuditAuthor>,
+    pub committer_name: String,
+    pub hover_tip: Arc<str>,
+    pub badge_text: Option<String>,
+    pub badge_is_warn: bool,
+}
+
 /// 统一「编辑与防篡改记录」面板的单行展示结构
 #[derive(Clone, Debug)]
 pub(crate) struct UnifiedAuditRow {
@@ -6345,9 +6625,45 @@ pub(crate) struct UnifiedAuditRow {
     pub badge_text: Option<String>,
     pub badge_is_warn: bool,
     pub search_haystack: String,
+    /// 不带版本号的动作名，用于筛选与导出
+    pub kind: String,
+    pub sheet: String,
+    /// 单格改动的原值与新值
+    pub change: Option<(String, String)>,
+    /// 可展开查看明细的操作
+    pub op: Option<crate::audit_view::OpRef>,
+    /// 该用户用过的其他名字
+    pub aka: Option<Arc<str>>,
 }
 
-fn normalize_user_name(raw: &str) -> String {
+impl Default for UnifiedAuditRow {
+    fn default() -> Self {
+        Self {
+            ts_ms: 0,
+            pending: false,
+            commit_seq: None,
+            sheet_slot: None,
+            user_name: String::new(),
+            author: None,
+            action: String::new(),
+            location: String::new(),
+            jump: None,
+            detail: String::new(),
+            hover_tip: "".into(),
+            revert_rev_idx: None,
+            badge_text: None,
+            badge_is_warn: false,
+            search_haystack: String::new(),
+            kind: String::new(),
+            sheet: String::new(),
+            change: None,
+            op: None,
+            aka: None,
+        }
+    }
+}
+
+pub(crate) fn normalize_user_name(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
         "未知用户".to_string()
@@ -6375,30 +6691,6 @@ pub(crate) fn format_all_users_filter_label(user_count: usize) -> String {
 /// 格式化单用户筛选下拉选项：明确标注该用户的修改记录条数
 pub(crate) fn format_user_filter_option(user_name: &str, record_count: usize) -> String {
     format!("{user_name} ({record_count}条)")
-}
-
-pub(crate) fn export_unified_rows_csv(rows: &[&UnifiedAuditRow]) -> String {
-    use sheetcore::audit_ops::csv_field;
-    let mut out = String::from("\u{FEFF}状态,版本,时间,用户,动作,位置,改动\r\n");
-    for r in rows {
-        let status = r.badge_text.as_deref().unwrap_or("");
-        let seq = r
-            .commit_seq
-            .map(|s| format!("#{s}"))
-            .unwrap_or_else(|| "-".into());
-        let ts = sheetcore::audit::format_local_ms(r.ts_ms);
-        out.push_str(&format!(
-            "{},{},{},{},{},{},{}\r\n",
-            csv_field(status),
-            csv_field(&seq),
-            csv_field(&ts),
-            csv_field(&r.user_name),
-            csv_field(&r.action),
-            csv_field(&r.location),
-            csv_field(&r.detail),
-        ));
-    }
-    out
 }
 
 #[cfg(test)]

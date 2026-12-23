@@ -2759,6 +2759,7 @@ mod tests {
                     rev_msg: String::new(),
                     rev_filter_who: String::new(),
                     rev_filter_kw: String::new(),
+                    rev_filter: Default::default(),
                     audit_blame_popup: None,
                     audit_archive_msg: None,
                     zh_preview_dlg: false,

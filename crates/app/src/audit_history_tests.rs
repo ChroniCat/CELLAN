@@ -338,3 +338,233 @@ fn a_long_unsaved_session_stays_bounded_in_memory_and_in_the_file() {
     assert!(got.iter().any(|(a, s)| a == "其余操作" && s.contains("未逐条列出")));
     assert_eq!(got.last().unwrap().1, "A1：1 → 7");
 }
+
+mod view {
+    use super::*;
+    use crate::audit_ui::UnifiedAuditRow;
+    use crate::audit_view::{action_group, export_audit_csv, resolve_user_labels, AuditTimeRange};
+    use sheetcore::audit::AuditAuthor;
+
+    fn visible(app: &mut SheetApp) -> Vec<UnifiedAuditRow> {
+        let (rows, _, idx) = app.refresh_unified_audit_panel_cache();
+        idx.iter().map(|&i| rows[i].clone()).collect()
+    }
+
+    fn brief(rows: &[UnifiedAuditRow]) -> Vec<String> {
+        rows.iter().map(|r| format!("{}|{}|{}", r.kind, r.location, r.detail)).collect()
+    }
+
+    #[test]
+    fn operations_view_lists_one_row_per_step_and_expands_to_net_changes() {
+        let env = crate::test_env::TestEnv::new("audit-view-ops");
+        let mut app = audited(&env, "ops.xlsx", 6);
+        type_in(&mut app, 1, 0, "20");
+        app.sel = (3, 0);
+        app.sel_end = (5, 0);
+        app.clear_selection();
+        let pending = visible(&mut app);
+        assert_eq!(pending.len(), 2, "{:?}", brief(&pending));
+        assert!(pending.iter().all(|r| r.pending && r.revert_rev_idx.is_some()), "未保存的步骤可撤回");
+        app.apply_local_structural(0, Structural::DeleteRows { at: 0, n: 1 });
+        save(&mut app);
+
+        let rows = visible(&mut app);
+        assert_eq!(rows.len(), 3, "{:?}", brief(&rows));
+        assert!(rows.iter().all(|r| !r.pending));
+        assert_eq!(rows[0].detail, "删除 1 行（第 1 行起）");
+        assert_eq!((rows[1].location.as_str(), rows[1].detail.as_str()), ("Sheet1!A4:A6", "共 3 格"));
+        assert_eq!((rows[2].location.as_str(), rows[2].detail.as_str()), ("Sheet1!A2", "2 → 20"));
+        assert_eq!(app.resolve_audit_jump(&rows[2]), Some(("Sheet1".into(), 0, 0)), "跳到删行后的位置");
+
+        let kids = app.audit_operation_children(rows[1].op.expect("多格操作可展开"));
+        let got: Vec<_> = kids.iter().map(|k| (k.location.as_str(), k.detail.as_str())).collect();
+        assert_eq!(got, [("Sheet1!A3", "4 → (空)"), ("Sheet1!A4", "5 → (空)"), ("Sheet1!A5", "6 → (空)")]);
+        let kids = app.audit_operation_children(rows[0].op.unwrap());
+        assert_eq!(kids[0].detail, "删除内容：A1=1");
+        assert!(rows[2].op.is_none(), "单格操作本身已写明前后内容");
+
+        // 逐格视图仍列净变更，不重复显示步骤。
+        app.dialogs.review.rev_filter.net_detail = true;
+        let net = visible(&mut app);
+        assert_eq!(net.iter().filter(|r| r.change.is_some()).count(), 4);
+        assert_eq!(net.len(), 5, "{:?}", brief(&net));
+    }
+
+    #[test]
+    fn revert_never_points_at_another_record_after_old_ones_are_dropped() {
+        let env = crate::test_env::TestEnv::new("audit-view-revert-drop");
+        let mut app = audited(&env, "drop.xlsx", 2);
+        for r in 0..505 {
+            type_in(&mut app, r, 1, "7");
+        }
+        let rows = visible(&mut app);
+        assert_eq!(rows.len(), 505, "每步只列一次");
+        let mut revertible = 0;
+        for row in &rows {
+            let (_, r, c) = row.jump.clone().unwrap();
+            if let Some(i) = row.revert_rev_idx {
+                let ch = &app.doc.audit.rev[i].cells[0];
+                assert_eq!((ch.r, ch.c), (r, c), "撤回须指向同一格");
+                revertible += 1;
+            } else {
+                assert!(r < 5, "只有已丢弃的最早记录不能撤回");
+            }
+        }
+        assert_eq!(revertible, 500);
+    }
+
+    #[test]
+    fn records_from_older_versions_are_grouped_per_person_and_sheet() {
+        let env = crate::test_env::TestEnv::new("audit-view-legacy");
+        let mut app = audited(&env, "legacy.xlsx", 5);
+        for r in 0..4 {
+            type_in(&mut app, r, 0, "9");
+        }
+        app.doc.audit.audit_state.pending_steps.clear();
+        save(&mut app);
+        let rows = visible(&mut app);
+        assert_eq!(rows.len(), 1, "{:?}", brief(&rows));
+        assert_eq!((rows[0].location.as_str(), rows[0].detail.as_str()), ("Sheet1!A1:A4", "修改 4 格"));
+        assert_eq!(app.audit_operation_children(rows[0].op.unwrap()).len(), 4);
+    }
+
+    #[test]
+    fn time_sheet_and_action_filters_combine_and_reset_when_stale() {
+        let env = crate::test_env::TestEnv::new("audit-view-filters");
+        let mut app = audited(&env, "filters.xlsx", 5);
+        type_in(&mut app, 0, 0, "20");
+        type_in(&mut app, 1, 0, "30");
+        app.sel = (2, 0);
+        app.sel_end = (4, 0);
+        app.clear_selection();
+        assert!(app.apply_undo(false));
+        app.doc.audit.audit_state.pending_steps[0].step.ts_ms -= 3 * 86_400_000;
+        save(&mut app);
+        let all = visible(&mut app);
+        assert_eq!(all.len(), 4, "{:?}", brief(&all));
+        app.dialogs.review.rev_filter.range = AuditTimeRange::Today;
+        assert_eq!(visible(&mut app).len(), 3);
+        app.dialogs.review.rev_filter.range = AuditTimeRange::Week;
+        assert_eq!(visible(&mut app).len(), 4);
+        app.dialogs.review.rev_filter.action = "撤销".into();
+        assert_eq!(visible(&mut app).len(), 1);
+        app.dialogs.review.rev_filter.sheet = "Sheet1".into();
+        assert_eq!(visible(&mut app).len(), 1);
+        app.dialogs.review.rev_filter.sheet = "不存在的表".into();
+        assert_eq!(visible(&mut app).len(), 1, "失效的筛选值自动清除");
+        assert!(app.dialogs.review.rev_filter.sheet.is_empty());
+        assert_eq!(action_group("撤销清除内容"), "撤销");
+
+        let now = 1_766_480_000_000;
+        let midnight = AuditTimeRange::Today.since(now);
+        assert!(midnight <= now && now - midnight < 86_400_000);
+        assert!(sheetcore::audit::format_local_ms(midnight).ends_with("00:00:00"));
+        assert_eq!(AuditTimeRange::Today.since(now + 1000), midnight, "同一天内缓存键不变");
+    }
+
+    #[test]
+    fn users_are_told_apart_by_device_and_renames_are_joined() {
+        let row = |name: &str, key: &str, machine: &str| UnifiedAuditRow {
+            user_name: name.into(),
+            author: (!key.is_empty()).then(|| AuditAuthor {
+                display_name: name.into(),
+                os_user: String::new(),
+                machine: machine.into(),
+                pubkey_hex: key.repeat(64),
+            }),
+            ..Default::default()
+        };
+        let mut rows = [
+            row("张三", "aa", "财务-01"),
+            row("张三", "bb", "仓库-02"),
+            row("李四", "cc", "PC-3"),
+            row("小李", "cc", "PC-3"),
+            row("小李", "", ""),
+            row("张三", "", ""),
+            row("王五", "", ""),
+        ];
+        resolve_user_labels(&mut rows);
+        let names: Vec<_> = rows.iter().map(|r| r.user_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["张三 (财务-01)", "张三 (仓库-02)", "李四", "李四", "李四", "张三 (设备未知)", "王五"]
+        );
+        assert_eq!(rows[2].aka.as_deref(), Some("曾用名：小李"));
+        let mut twins = [row("张三", "aa", "PC"), row("张三", "bb", "PC")];
+        resolve_user_labels(&mut twins);
+        assert_ne!(twins[0].user_name, twins[1].user_name, "设备名也相同时用指纹区分");
+    }
+
+    #[test]
+    fn csv_has_separate_value_columns_and_no_live_formulas() {
+        let row = UnifiedAuditRow {
+            kind: "编辑".into(),
+            sheet: "Sheet1".into(),
+            location: "Sheet1!B2".into(),
+            change: Some(("=1+1".into(), "-5".into())),
+            detail: "=1+1 → -5".into(),
+            badge_text: Some("已签名".into()),
+            commit_seq: Some(3),
+            user_name: "张三".into(),
+            ..Default::default()
+        };
+        let csv = export_audit_csv(&[&row]);
+        let mut lines = csv.trim_start_matches('\u{FEFF}').lines();
+        assert_eq!(lines.next().unwrap(), "状态,版本,时间,用户,设备,动作,工作表,位置,原值,新值,说明");
+        let line = lines.next().unwrap();
+        assert!(line.starts_with("已签名,#3,") && line.ends_with("张三,,编辑,Sheet1,B2,'=1+1,-5,"), "{line}");
+    }
+
+    #[test]
+    fn clicking_an_operation_unfolds_its_cells_in_the_panel() {
+        let env = crate::test_env::TestEnv::new("audit-view-click");
+        let mut app = audited(&env, "click.xlsx", 5);
+        app.sel = (0, 0);
+        app.sel_end = (2, 0);
+        app.clear_selection();
+        save(&mut app);
+        let action = visible(&mut app)[0].action.clone();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let (mut jump, mut revert) = (None, None);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_unified_audit_panel(ui, &mut jump, &mut revert));
+            });
+            let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match s {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+            texts
+        };
+        frame(&mut app, vec![]);
+        let texts = frame(&mut app, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t == "Sheet1!A2"));
+        let head: String = action.chars().take(4).collect();
+        let at = texts.iter().rfind(|(t, _)| t.starts_with(&head)).expect("操作行").1;
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+        let texts = frame(&mut app, vec![]);
+        for cell in ["Sheet1!A1", "Sheet1!A2", "Sheet1!A3"] {
+            assert!(texts.iter().any(|(t, _)| t == cell), "展开后应列出 {cell}");
+        }
+        assert!(texts.iter().any(|(t, _)| t == "2 → (空)"));
+    }
+}

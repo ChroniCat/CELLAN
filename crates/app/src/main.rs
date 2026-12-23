@@ -154,6 +154,7 @@ mod layout_drag;
 mod print_studio;
 mod audit_store;
 mod audit_ui;
+mod audit_view;
 mod home_page;
 mod backstage_ui;
 mod headless_probes;
@@ -3169,6 +3170,7 @@ impl SheetApp {
                     rev_msg: String::new(),
                     rev_filter_who: String::new(),
                     rev_filter_kw: String::new(),
+                    rev_filter: Default::default(),
                     audit_blame_popup: None,
                     audit_archive_msg: None,
                     zh_preview_dlg: false,
@@ -5444,6 +5446,8 @@ impl SheetApp {
             e.note = format!("共 {total} 格，只记前 {} 格", sheetcore::revision::MAX_CELLS);
         }
         self.add_revision(&path, e);
+        let top = self.undo.top_undo_id();
+        self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len());
     }
 
     fn ensure_deps_ready_or_bg(&mut self) {

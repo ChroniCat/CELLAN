@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-arch-ui.txt (173 required regressions)
+# Domain data-integrity manifest: app-arch-ui.txt (191 required regressions)
 app-bin grid_render_cache::tests::cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent
 app-bin grid_render_cache::tests::allow_dup_fallback_disabled_for_large_stat_area
 app-bin grid_render_cache::tests::cf_worker_forget_respects_queue_order_and_rejects_late_results
@@ -183,3 +183,10 @@ app-bin audit_history_tests::jumping_from_an_old_record_follows_later_row_change
 app-bin audit_history_tests::every_step_is_signed_with_its_own_time_range_and_values
 app-bin audit_history_tests::retyped_back_values_are_recorded_but_plain_undo_is_not_a_commit
 app-bin audit_history_tests::a_long_unsaved_session_stays_bounded_in_memory_and_in_the_file
+app-bin audit_history_tests::view::operations_view_lists_one_row_per_step_and_expands_to_net_changes
+app-bin audit_history_tests::view::records_from_older_versions_are_grouped_per_person_and_sheet
+app-bin audit_history_tests::view::time_sheet_and_action_filters_combine_and_reset_when_stale
+app-bin audit_history_tests::view::users_are_told_apart_by_device_and_renames_are_joined
+app-bin audit_history_tests::view::csv_has_separate_value_columns_and_no_live_formulas
+app-bin audit_history_tests::view::clicking_an_operation_unfolds_its_cells_in_the_panel
+app-bin audit_history_tests::view::revert_never_points_at_another_record_after_old_ones_are_dropped
