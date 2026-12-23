@@ -36,10 +36,18 @@ pub(crate) fn calculate_open_snapshot(
         ),
         None => sheetcore::formula::recalc_all_force_impl(&mut snapshot, Some(cancel), None),
     };
+    let runtime_cycles = sheetcore::formula::take_cycle_cells();
     if !completed || cancel.load(Ordering::Relaxed) { return None; }
     if let Some(links) = live_links {
         snapshot.links = links;
     }
+    crate::diagnostic_cache::stage_workbook_calc_cycles(
+        &snapshot,
+        dirty.is_none(),
+        None,
+        dirty.map(|(_, seeds)| seeds.to_vec()).unwrap_or_default(),
+        runtime_cycles,
+    );
     Some(snapshot)
 }
 
@@ -498,6 +506,7 @@ pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
 
 /// 将后台全量/单表重算完成的工作簿结果合入当前活工作簿，保留未改写的表元数据与保存状态。
 pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Workbook) {
+    let staged_cycles = crate::diagnostic_cache::take_staged_workbook_calc_cycles(&calculated);
     // The callers have checked the document generation. A save can still
     // acknowledge sheet edits and adopt a new path during that generation.
     for (live, result) in wb.sheets.iter_mut().zip(&mut calculated.sheets) {
@@ -512,6 +521,9 @@ pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Wor
     wb.links = calculated.links;
     wb.calc_pending = calculated.calc_pending;
     wb.calc_pending_sheets = calculated.calc_pending_sheets;
+    if let Some(staged) = staged_cycles {
+        crate::diagnostic_cache::adopt_workbook_calc_cycles(wb, staged);
+    }
     drop_large_sheets_and_collect(old_sheets);
     collect_current_thread_heap_light();
 }
@@ -583,11 +595,19 @@ pub(crate) fn recalc_async(host: &mut impl RecalcSchedHost, sheet: Option<usize>
                     Some((&done, &total)),
                 ),
             };
+            let runtime_cycles = sheetcore::formula::take_cycle_cells();
             if !finished_all || cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(OpenMsg::RecalcCancelled);
                 return;
             }
             wb.calc_manual = manual;
+            crate::diagnostic_cache::stage_workbook_calc_cycles(
+                &wb,
+                sheet.is_none(),
+                sheet,
+                Vec::new(),
+                runtime_cycles,
+            );
             // 单表重算只清该表；全量重算由 recalc_all_force 清空（两者均支持 Esc 取消，避免取消后空等建图）。
             let Some(deps) = (if sheet.is_none() {
                 Deps::build_after_recalc_cancellable(&wb, &cancel)
@@ -895,6 +915,79 @@ pub(crate) fn cancel_document_recalc(calc: &mut DocCalcState) {
     }
 }
 
+/// O(1) `Arc`-cloned snapshot of per-sheet `spill_shapes` taken immediately before incremental
+/// evaluation or snapshot adoption so `Deps` spill watches can be refreshed for anchors whose
+/// materialized shape or `#SPILL!` status changed.
+#[inline]
+fn capture_spill_shapes(
+    wb: &Workbook,
+) -> Vec<sheetcore::model::CellMetadata<CellRef, (u32, u32)>> {
+    wb.sheets.iter().map(|s| s.spill_shapes.clone()).collect()
+}
+
+fn collect_changed_spill_anchors(
+    before: &[sheetcore::model::CellMetadata<CellRef, (u32, u32)>],
+    wb: &Workbook,
+    extra_candidates: &[CellKey],
+) -> Vec<CellKey> {
+    let mut changed = Vec::new();
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        let Some(prev) = before.get(si) else {
+            for (&anchor, _) in &sh.spill_shapes {
+                changed.push((si, anchor.row, anchor.col));
+            }
+            continue;
+        };
+        if prev.ptr_eq(&sh.spill_shapes) {
+            continue;
+        }
+        for (&anchor, &shape) in &sh.spill_shapes {
+            if prev.get(&anchor) != Some(&shape) || shape == (0, 0) {
+                changed.push((si, anchor.row, anchor.col));
+            }
+        }
+        for (&anchor, _) in prev {
+            if !sh.spill_shapes.contains_key(&anchor) {
+                changed.push((si, anchor.row, anchor.col));
+            }
+        }
+    }
+    for &key in extra_candidates {
+        if let Some(sh) = wb.sheets.get(key.0) {
+            let anchor = CellRef::new(key.1, key.2);
+            if sh.spill_shapes.get(&anchor) == Some(&(0, 0)) {
+                changed.push(key);
+            }
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
+fn refresh_changed_spill_watches(
+    calc: &mut DocCalcState,
+    wb: &Workbook,
+    before: &[sheetcore::model::CellMetadata<CellRef, (u32, u32)>],
+    extra_candidates: &[CellKey],
+) {
+    if !calc.deps_built {
+        return;
+    }
+    let changed = collect_changed_spill_anchors(before, wb, extra_candidates);
+    if changed.is_empty() {
+        return;
+    }
+    if Arc::strong_count(&calc.deps) > 1 {
+        calc.pending_dep_updates.extend(changed);
+    } else {
+        let deps = Arc::make_mut(&mut calc.deps);
+        for key in changed {
+            deps.refresh_spill_watch(wb, key);
+        }
+    }
+}
+
 /// Visible cell window to prioritize during interactive recalculation: uses the exact viewport
 /// painted by `grid/mod.rs` when it matches the active sheet, or a screen-sized window around
 /// the active selection before the first paint frame / immediately after switching sheets.
@@ -981,6 +1074,8 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let Some(((uid, epoch, gen_at, calculated, d), concurrent)) = recv_recalc else {
         return;
     };
+    let staged_worker_cycles =
+        crate::diagnostic_cache::take_staged_bg_worker_cycles(uid, epoch, gen_at);
 
     enum RecalcFollowup {
         None,
@@ -1006,6 +1101,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                     .iter()
                     .zip(&ctx.tasks.save_tracked_revs)
                     .all(|(sh, &rev)| sh.cell_revision() == rev);
+            let spill_before_apply = was_incremental.then(|| capture_spill_shapes(ctx.wb));
             let graph_ref = d
                 .as_deref()
                 .or_else(|| ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()));
@@ -1015,6 +1111,8 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 catch_up_graph(&mut d, ctx.wb, concurrent.iter().copied().chain(pending));
                 replace_deps(&mut ctx.calc.deps, d.into());
                 ctx.calc.deps_built = true;
+            } else if let Some(before) = spill_before_apply {
+                refresh_changed_spill_watches(ctx.calc, ctx.wb, &before, &[]);
             }
             (Some(outcome), true, post_recalc_save_inflight, clean_pre_save_match)
         } else {
@@ -1054,6 +1152,24 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 ctx.tasks.dirty_recalc_seeds.clear();
                 ctx.calc.bg_recalc_first_dirty = None;
                 ctx.calc.deps_built = true;
+                if let Some((is_full, worker_seeds, worker_cycles)) = staged_worker_cycles {
+                    if is_full {
+                        crate::diagnostic_cache::record_runtime_cycles_full(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            worker_cycles,
+                        );
+                    } else {
+                        crate::diagnostic_cache::record_runtime_cycles_incremental(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()),
+                            &worker_seeds,
+                            true,
+                            worker_cycles,
+                        );
+                    }
+                }
                 // No forced CF invalidation: adopting results changes the active sheet's
                 // `cell_version` only when its values changed, which conditional formatting
                 // already detects (`Rules::refresh_responsive`); cross-sheet CF formulas follow
@@ -1062,7 +1178,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 RecalcFollowup::None
             }
             ApplyOutcome::PartialUntaintedAdopted
-                if !concurrent.is_empty() && ctx.calc.deps_built =>
+                if !concurrent.is_empty() && ctx.calc.deps_built && !ctx.tasks.needs_full =>
             {
                 // 其余工作表与无关单元格已完成写回，仅对并发编辑过的种子运行带时间预算的
                 // `recalc_interactive_plan`；超预算或闭包过大时立刻派发后台增量重算，绝不在 UI 线程卡死。
@@ -1073,6 +1189,24 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 seeds.extend(crate::document_tasks::take_partial_spill_reseeds());
                 seeds.sort_unstable();
                 seeds.dedup();
+                if let Some((is_full, worker_seeds, worker_cycles)) = staged_worker_cycles {
+                    if is_full {
+                        crate::diagnostic_cache::record_runtime_cycles_full(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            worker_cycles,
+                        );
+                    } else {
+                        crate::diagnostic_cache::record_runtime_cycles_incremental(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()),
+                            &worker_seeds,
+                            false,
+                            worker_cycles,
+                        );
+                    }
+                }
                 let mut follow = RecalcFollowup::None;
                 if ctx.calc.manual_calc || ctx.wb.calc_manual {
                     ctx.wb.calc_manual = true;
@@ -1087,18 +1221,22 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                         ctx.wb.calc_pending_sheets.extend(0..ctx.wb.sheets.len());
                     }
                 } else {
-                    let plan = if deps_fresh {
+                    let (plan, interactive_cycles) = if deps_fresh {
                         let viewport = active_viewport_hint(&ctx);
-                        sheetcore::formula::recalc_interactive_plan_with_viewport(
+                        let spill_before = capture_spill_shapes(ctx.wb);
+                        let plan = sheetcore::formula::recalc_interactive_plan_with_viewport(
                             ctx.wb,
                             &ctx.calc.deps,
                             &seeds,
                             true,
                             None,
                             viewport,
-                        )
+                        );
+                        let cyc = sheetcore::formula::take_cycle_cells();
+                        refresh_changed_spill_watches(ctx.calc, ctx.wb, &spill_before, &seeds);
+                        (plan, Some(cyc))
                     } else {
-                        sheetcore::formula::InteractiveRecalc::BackgroundDirty
+                        (sheetcore::formula::InteractiveRecalc::BackgroundDirty, None)
                     };
                     match plan {
                         sheetcore::formula::InteractiveRecalc::Complete => {
@@ -1113,7 +1251,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                         sheetcore::formula::InteractiveRecalc::BackgroundDirty => {
                             ctx.tasks.needs_full = false;
                             ctx.tasks.structural_recalc = None;
-                            ctx.tasks.dirty_recalc_seeds.extend(seeds);
+                            ctx.tasks.dirty_recalc_seeds.extend(seeds.iter().copied());
                             ctx.wb.calc_pending = true;
                             ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                             if ctx.calc.bg_recalc_rx.is_none()
@@ -1140,6 +1278,16 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                                 follow = RecalcFollowup::SpawnWorker(ctx.calc.bg_recalc_wake.clone());
                             }
                         }
+                    }
+                    if let Some(cyc) = interactive_cycles {
+                        crate::diagnostic_cache::record_runtime_cycles_incremental(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()),
+                            &seeds,
+                            matches!(plan, sheetcore::formula::InteractiveRecalc::Complete),
+                            cyc,
+                        );
                     }
                 }
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
@@ -1290,11 +1438,15 @@ pub(crate) fn spawn_silent_recalc_worker(
         let _permit = permit;
         if cancel.load(Ordering::Relaxed) { return; }
         let mut wb2 = wb_now;
+        let mut worker_is_full = true;
+        let mut worker_seeds: Vec<CellKey> = Vec::new();
         let rebuilt = if let Some((deps, mut deferred_deps, seeds)) = incremental {
             if deferred_deps.is_empty() {
                 if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
                     return;
                 }
+                worker_is_full = false;
+                worker_seeds = seeds;
                 None
             } else {
                 let mut deps_owned = (*deps).clone();
@@ -1336,6 +1488,7 @@ pub(crate) fn spawn_silent_recalc_worker(
                     };
                     Some(Box::new(graph))
                 } else {
+                    let spill_before = capture_spill_shapes(&wb2);
                     if !sheetcore::formula::recalc_dirty_cancelable(
                         &mut wb2,
                         &deps_owned,
@@ -1344,6 +1497,12 @@ pub(crate) fn spawn_silent_recalc_worker(
                     ) {
                         return;
                     }
+                    let changed_spills = collect_changed_spill_anchors(&spill_before, &wb2, &seeds);
+                    for key in changed_spills {
+                        deps_owned.refresh_spill_watch(&wb2, key);
+                    }
+                    worker_is_full = false;
+                    worker_seeds = seeds;
                     Some(Box::new(deps_owned))
                 }
             }
@@ -1382,7 +1541,16 @@ pub(crate) fn spawn_silent_recalc_worker(
             };
             Some(Box::new(graph))
         };
+        let worker_cycles = sheetcore::formula::take_cycle_cells();
         if !cancel.load(Ordering::Relaxed) {
+            crate::diagnostic_cache::stage_bg_worker_cycles(
+                uid,
+                epoch,
+                doc_gen,
+                worker_is_full,
+                worker_seeds,
+                worker_cycles,
+            );
             let _ = tx.send((
                 uid,
                 epoch,
@@ -1797,6 +1965,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         let today_serial = (ctx.calc.deps_built && ctx.calc.deps.today_refresh_due(ctx.wb))
             .then(|| Deps::today_clock_serial(ctx.wb));
         let viewport = active_viewport_hint(&ctx);
+        let spill_before = capture_spill_shapes(ctx.wb);
         let plan = sheetcore::formula::recalc_interactive_plan_with_deadline_and_viewport(
             ctx.wb,
             &ctx.calc.deps,
@@ -1806,6 +1975,8 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             seeds_already_evaluated,
             viewport,
         );
+        let interactive_cycles = sheetcore::formula::take_cycle_cells();
+        refresh_changed_spill_watches(ctx.calc, ctx.wb, &spill_before, keys);
         // Refresh tracked save revisions after interactive formula evaluation so formula-cache
         // updates produced by this tracked edit (same-sheet or cross-sheet) do not invalidate
         // `tracked_revs_ok` or trigger false overflow on subsequent edits during the save.
@@ -1819,6 +1990,14 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             }
         }
         use sheetcore::formula::InteractiveRecalc;
+        crate::diagnostic_cache::record_runtime_cycles_incremental(
+            Some(ctx.doc_uid),
+            ctx.wb,
+            ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()),
+            keys,
+            matches!(plan, InteractiveRecalc::Complete),
+            interactive_cycles,
+        );
         match plan {
             InteractiveRecalc::BackgroundFull => {
                 mark_save_concurrent_overflow(ctx.tasks);
@@ -1834,7 +2013,13 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                     ctx.tasks.dirty_recalc_seeds.clear();
                     note_bg_recalc_edit_activity(ctx.tasks);
                     PlanAction::CancelSilent
-                } else if ctx.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
+                } else if ctx.calc.bg_recalc_rx.is_none()
+                    || keys.len() > 64
+                    || !ctx.tasks.needs_full
+                {
+                    // If an incremental worker (`!needs_full`) was in flight, cancel it and
+                    // schedule a full background recalculation so it can never return and
+                    // overwrite/downgrade `needs_full` while Hop 3+ dependents remain stale.
                     PlanAction::RequestSilentBg
                 } else {
                     ctx.tasks.needs_full = true;
@@ -1935,6 +2120,15 @@ pub(crate) fn recalc_after_structural(
                     }
                 };
                 if let Some(graph) = maybe_graph {
+                    let cyc = sheetcore::formula::take_cycle_cells();
+                    {
+                        let ctx = host.ctx_mut();
+                        crate::diagnostic_cache::record_runtime_cycles_full(
+                            Some(ctx.doc_uid),
+                            ctx.wb,
+                            cyc,
+                        );
+                    }
                     set_deps(host, graph.into());
                     return;
                 }
@@ -1972,7 +2166,10 @@ pub(crate) fn recalc_after_structural(
             }
             false
         } else if deps_fresh && ctx.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 2_000 {
+            let spill_before = capture_spill_shapes(ctx.wb);
             sheetcore::formula::recalc_dirty(ctx.wb, &ctx.calc.deps, &keys);
+            let cyc = sheetcore::formula::take_cycle_cells();
+            refresh_changed_spill_watches(ctx.calc, ctx.wb, &spill_before, &keys);
             for &key in &keys {
                 let has_spill = ctx
                     .wb
@@ -1988,6 +2185,14 @@ pub(crate) fn recalc_after_structural(
                 }
             }
             ctx.wb.mark_recalc_synced();
+            crate::diagnostic_cache::record_runtime_cycles_incremental(
+                Some(ctx.doc_uid),
+                ctx.wb,
+                Some(ctx.calc.deps.as_ref()),
+                &keys,
+                true,
+                cyc,
+            );
             false
         } else {
             ctx.tasks.dirty_recalc_seeds.extend(keys);
@@ -2036,10 +2241,24 @@ pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
             replace_deps(&mut ctx.calc.deps, Default::default());
             ctx.calc.pending_dep_updates.clear();
             ctx.calc.deps_built = true;
+            crate::diagnostic_cache::record_runtime_cycles_full(
+                Some(ctx.doc_uid),
+                ctx.wb,
+                HashSet::new(),
+            );
             return;
         }
         if ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= SYNC_RECALC_CELL_THRESHOLD {
+            let was_manual = ctx.wb.calc_manual;
             sheetcore::formula::recalc_all(ctx.wb);
+            let cyc = sheetcore::formula::take_cycle_cells();
+            if !was_manual {
+                crate::diagnostic_cache::record_runtime_cycles_full(
+                    Some(ctx.doc_uid),
+                    ctx.wb,
+                    cyc,
+                );
+            }
             let rebuilt: Arc<Deps> = Deps::build_after_recalc(ctx.wb).into();
             replace_deps(&mut ctx.calc.deps, rebuilt);
             ctx.calc.pending_dep_updates.clear();
@@ -2166,7 +2385,18 @@ pub(crate) fn recalc_after_filter_visibility_change(
                 VisAction::None
             }
             Some(seeds) if ctx.wb.sheets.iter().map(|sheet| sheet.len()).sum::<usize>() <= 2_000 => {
+                let spill_before = capture_spill_shapes(ctx.wb);
                 sheetcore::formula::recalc_dirty(ctx.wb, &ctx.calc.deps, &seeds);
+                let cyc = sheetcore::formula::take_cycle_cells();
+                refresh_changed_spill_watches(ctx.calc, ctx.wb, &spill_before, &seeds);
+                crate::diagnostic_cache::record_runtime_cycles_incremental(
+                    Some(ctx.doc_uid),
+                    ctx.wb,
+                    Some(ctx.calc.deps.as_ref()),
+                    &seeds,
+                    true,
+                    cyc,
+                );
                 VisAction::None
             }
             Some(seeds) if !ctx.tasks.needs_full => {
@@ -4549,6 +4779,244 @@ mod tests {
             host.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
             Some("keep-me"),
             "live workbook presentation metadata must remain intact after bg recalc adoption"
+        );
+    }
+
+    #[test]
+    fn c1_inflight_incremental_worker_and_concurrent_background_full_never_downgrades_needs_full() {
+        let _env = crate::test_env::TestEnv::new("c1-bg-full-no-downgrade");
+        let mut host = MockRecalcHost::new();
+
+        // Build a >1,200-cell workbook with a 3-hop dynamic-array spill chain so
+        // `recalc_interactive_plan` takes the budgeted large-workbook path where Hop 1 (B1) and
+        // Hop 2 (C1) mutate live spill tails and return `InteractiveRecalc::BackgroundFull`,
+        // stranding Hop 3 (D1) if `needs_full` is downgraded to `false`:
+        //   A1 = 2
+        //   B1 = =SEQUENCE(A1)             (Hop 1: B1:B2 -> grows to B1:B4 when A1=4)
+        //   C1 = =SEQUENCE(B4+1)           (Hop 2: reads B4 -> grows from 1 to C1:C5)
+        //   D1 = =SUM(C2:C6)               (Hop 3: reads C2:C6 tails, stranded at 0 without full recalc)
+        //   F1 = 10, F2 = =F1*2            (unrelated cell calculated by an in-flight incremental worker)
+        for r in 0..1_250u32 {
+            host.wb.sheet_mut(0).set(
+                r,
+                25,
+                Cell {
+                    value: Value::Number(f64::from(r)),
+                    formula: None,
+                },
+            );
+        }
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        host.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Empty, formula: Some("=SEQUENCE(A1)".into()) });
+        host.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Empty, formula: Some("=SEQUENCE(B4+1)".into()) });
+        host.wb.sheet_mut(0).set(0, 3, Cell { value: Value::Empty, formula: Some("=SUM(C2:C6)".into()) });
+        host.wb.sheet_mut(0).set(0, 5, Cell { value: Value::Number(10.0), formula: None });
+        host.wb.sheet_mut(0).set(1, 5, Cell { value: Value::Empty, formula: Some("=F1*2".into()) });
+        sheetcore::formula::recalc_all_force(&mut host.wb);
+        host.calc.deps = Arc::new(Deps::build_after_recalc(&host.wb));
+        host.calc.deps_built = true;
+        assert_eq!(host.wb.sheet(0).value(0, 3), Value::Number(0.0)); // C2:C6 empty when B4=0
+
+        // Part A: An incremental background worker is in flight (`!tasks.needs_full`), and a
+        // concurrent small edit (`A1 = 4`) returns `InteractiveRecalc::BackgroundFull`:
+        // `fast_recalc_cells` MUST cancel the obsolete incremental worker and keep `needs_full = true`.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (_hold_tx, hold_rx) = std::sync::mpsc::channel();
+        host.calc.bg_recalc_rx = Some(hold_rx);
+        host.calc.bg_recalc_cancel = Some(cancel_flag.clone());
+        host.tasks.needs_full = false;
+
+        // Snapshot before the concurrent edit to simulate an already-completed incremental worker
+        // that finished recalculating unrelated `F2` just before cancellation.
+        let pre_edit_revs = vec![host.wb.sheet(0).cell_revision()];
+        let mut inc_worker_wb = host.wb.clone();
+        inc_worker_wb.sheet_mut(0).set_formula_cache(1, 5, Value::Number(20.0));
+
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(4.0), formula: None });
+        host.doc_gen += 1;
+        fast_recalc_cells(&mut host, &[(0, 0, 0)]);
+
+        assert!(
+            cancel_flag.load(Ordering::Relaxed),
+            "BackgroundFull concurrent with an incremental worker must cancel the obsolete incremental worker"
+        );
+        assert!(
+            host.calc.bg_recalc_rx.is_none(),
+            "cancelled incremental worker receiver must be cleared"
+        );
+        assert!(
+            host.tasks.needs_full,
+            "BackgroundFull must escalate tasks.needs_full = true"
+        );
+        // Hop 1 & Hop 2 tails mutated live wb while Hop 3 (D1) is still stranded at 0.0!
+        assert_eq!(host.wb.sheet(0).value(3, 1), Value::Number(4.0));
+        assert_eq!(host.wb.sheet(0).value(4, 2), Value::Number(5.0));
+        assert_eq!(host.wb.sheet(0).value(0, 3), Value::Number(0.0));
+
+        // Part B: Even if a worker finishes with `ApplyOutcome::PartialUntaintedAdopted` while
+        // `tasks.needs_full == true` (e.g. race where the result arrived right before cancel or
+        // from an in-flight worker), `poll_silent_recalc` MUST NOT downgrade `needs_full` to `false`!
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.calc.bg_recalc_rx = Some(rx);
+        host.calc.bg_recalc_concurrent_edits.push((0, 0, 0));
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen.saturating_sub(1),
+            CalculatedSnapshot {
+                revisions: pre_edit_revs,
+                workbook: Box::new(inc_worker_wb),
+            },
+            None,
+        ))
+        .unwrap();
+
+        poll_silent_recalc(&mut host);
+        assert!(
+            host.tasks.needs_full,
+            "poll_silent_recalc PartialUntaintedAdopted must NEVER downgrade needs_full = true to false"
+        );
+        assert!(
+            host.wb.calc_pending,
+            "calc_pending must remain true until full recalc completes"
+        );
+
+        // Spawn and poll the follow-up full background worker -> Hop 3+ (D1) converges to exact
+        // `recalc_all_force` value!
+        spawn_silent_recalc_worker(&mut host, None);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while host.calc.bg_recalc_rx.is_some() {
+            assert!(Instant::now() < deadline, "full bg recalc timed out");
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!host.tasks.needs_full);
+
+        let mut expected_wb = host.wb.clone();
+        sheetcore::formula::recalc_all_force(&mut expected_wb);
+        assert_eq!(
+            host.wb.sheet(0).value(0, 3),
+            expected_wb.sheet(0).value(0, 3),
+            "Hop 3+ dependent D1 must converge to exact recalc_all_force value (SUM(2..=5)=14)"
+        );
+        assert_eq!(host.wb.sheet(0).value(0, 3), Value::Number(14.0));
+    }
+
+    #[test]
+    fn h2_app_fast_recalc_and_bg_incremental_refresh_spill_watches_after_evaluation() {
+        let _env = crate::test_env::TestEnv::new("h2-app-spill-watch-refresh");
+        let mut host = MockRecalcHost::new();
+
+        // Setup: A1 = 5, C1 = =SEQUENCE(A1) (spills C1:C5, blocking C3).
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        host.wb.sheet_mut(0).set(
+            0,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(A1)".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut host);
+        assert_eq!(host.wb.sheet(0).value(2, 2), Value::Number(3.0)); // C3 = 3
+
+        // 1) Author newly blocked dynamic array `B3 = =SEQUENCE(1, 3)` via `fast_recalc_cells`.
+        //    Before eval, `spill_shapes[B3]` does not exist; after eval, `spill_shapes[B3] == (0, 0)`.
+        //    `fast_recalc_cells` MUST refresh `Deps` spill watches AFTER evaluation!
+        host.wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(1, 3)".into()),
+            },
+        );
+        fast_recalc_cells(&mut host, &[(0, 2, 1)]);
+        assert_eq!(
+            host.wb.sheet(0).value(2, 1),
+            Value::Error(sheetcore::formula::ErrKind::Spill),
+            "B3 must be blocked (#SPILL!) by C3"
+        );
+        assert!(
+            host.calc.deps.tracks_spill((0, 2, 1)),
+            "fast_recalc_cells must register spill watch for newly authored blocked B3"
+        );
+        assert!(
+            host.calc.deps.edit_closure(&[(0, 2, 2)]).contains(&(0, 2, 1)),
+            "Deps spill watch on B3 must include obstacle coordinate C3=(0,2,2)"
+        );
+
+        // 2) Direct obstacle removal scenario: author `B6 = =SEQUENCE(1, 3)` blocked by literal `C6 = 99`,
+        //    then clear `C6` via `fast_recalc_cells` -> `B6` unblocks immediately and updates watch!
+        host.wb.sheet_mut(0).set(5, 2, Cell { value: Value::Number(99.0), formula: None });
+        host.wb.sheet_mut(0).set(
+            5,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(1, 3)".into()),
+            },
+        );
+        fast_recalc_cells(&mut host, &[(0, 5, 1)]);
+        assert_eq!(
+            host.wb.sheet(0).value(5, 1),
+            Value::Error(sheetcore::formula::ErrKind::Spill)
+        );
+        assert!(host.calc.deps.tracks_spill((0, 5, 1)));
+
+        host.wb.sheet_mut(0).remove(5, 2);
+        fast_recalc_cells(&mut host, &[(0, 5, 2)]);
+        assert_eq!(host.wb.sheet(0).value(5, 1), Value::Number(1.0));
+        assert_eq!(host.wb.sheet(0).value(5, 2), Value::Number(2.0));
+        assert_eq!(host.wb.sheet(0).value(5, 3), Value::Number(3.0));
+        assert!(host.calc.deps.tracks_spill((0, 5, 1)));
+        assert!(
+            host.calc.deps.edit_closure(&[(0, 5, 3)]).contains(&(0, 5, 1)),
+            "after unblocking, B6 watch must cover its full materialized D6=(0,5,3) footprint"
+        );
+
+        // 3) Background incremental adoption (`poll_silent_recalc` with `d = None`) adopting a
+        //    newly grown spill (`E1 = =SEQUENCE(E10)` growing from 1 -> 4 rows) must ALSO refresh
+        //    `Deps` spill watch so writing an obstacle into E4 re-evaluates E1!
+        host.wb.sheet_mut(0).set(9, 4, Cell { value: Value::Number(1.0), formula: None });
+        host.wb.sheet_mut(0).set(
+            0,
+            4,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(E10)".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut host);
+        assert!(!host.calc.deps.tracks_spill((0, 0, 4)), "1x1 result needs no spill watch");
+
+        host.wb.sheet_mut(0).set(9, 4, Cell { value: Value::Number(4.0), formula: None });
+        let revs = vec![host.wb.sheet(0).cell_revision()];
+        let mut bg_wb = host.wb.clone();
+        sheetcore::formula::recalc_dirty(&mut bg_wb, &host.calc.deps, &[(0, 9, 4)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.calc.bg_recalc_rx = Some(rx);
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen,
+            CalculatedSnapshot {
+                revisions: revs,
+                workbook: Box::new(bg_wb),
+            },
+            None,
+        ))
+        .unwrap();
+
+        poll_silent_recalc(&mut host);
+        assert_eq!(host.wb.sheet(0).value(3, 4), Value::Number(4.0));
+        assert!(
+            host.calc.deps.tracks_spill((0, 0, 4)),
+            "poll_silent_recalc incremental adoption must refresh spill watch for grown spill E1"
+        );
+        assert!(
+            host.calc.deps.edit_closure(&[(0, 3, 4)]).contains(&(0, 0, 4)),
+            "refreshed spill watch for E1 must watch E4=(0,3,4)"
         );
     }
 }

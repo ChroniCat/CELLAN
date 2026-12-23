@@ -2308,11 +2308,28 @@ impl TxCommit {
         if !has_inserted_sheet {
             // GETPIVOTDATA watches the previous output. New items may add cells
             // exclusively outside that footprint, or leave every displayed value unchanged.
-            touched_cells.extend(
-                edit.pivots_before.iter().chain(&edit.pivots_after)
-                    .filter(|p| p.target_sheet == edit.target_sheet)
-                    .map(|p| (p.target_sheet, p.anchor.0, p.anchor.1)),
-            );
+            // Include changed/added/removed pivots across ALL target sheets so cross-sheet
+            // moves also refresh formulas watching either the old or new pivot footprint.
+            let mut push_anchor = |p: &crate::pivot_engine::PivotTableModel| {
+                touched_cells.push((p.target_sheet, p.anchor.0, p.anchor.1));
+                if (p.rect.0, p.rect.1) != p.anchor {
+                    touched_cells.push((p.target_sheet, p.rect.0, p.rect.1));
+                }
+            };
+            for p in &edit.pivots_before {
+                if p.target_sheet == edit.target_sheet
+                    || !edit.pivots_after.iter().any(|q| q == p)
+                {
+                    push_anchor(p);
+                }
+            }
+            for p in &edit.pivots_after {
+                if p.target_sheet == edit.target_sheet
+                    || !edit.pivots_before.iter().any(|q| q == p)
+                {
+                    push_anchor(p);
+                }
+            }
             touched_cells.sort_unstable();
             touched_cells.dedup();
         }

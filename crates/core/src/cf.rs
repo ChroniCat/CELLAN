@@ -2023,19 +2023,27 @@ fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
                 if ident.starts_with('$') {
                     return false;
                 }
-                if ident.eq_ignore_ascii_case("RAND")
-                    || ident.eq_ignore_ascii_case("RANDBETWEEN")
-                    || ident.eq_ignore_ascii_case("RANDARRAY")
-                    || ident.eq_ignore_ascii_case("NOW")
-                    || ident.eq_ignore_ascii_case("TODAY")
-                    || ident.eq_ignore_ascii_case("INDIRECT")
-                    || ident.eq_ignore_ascii_case("OFFSET")
-                    || ident.eq_ignore_ascii_case("INFO")
-                    || ident.eq_ignore_ascii_case("CELL")
-                    || ident.eq_ignore_ascii_case("ROW")
-                    || ident.eq_ignore_ascii_case("COLUMN")
-                    || ident.eq_ignore_ascii_case("SHEET")
-                    || ident.eq_ignore_ascii_case("SHEETS")
+                let func_name = if ident.len() > 6 && ident[..6].eq_ignore_ascii_case("_xlfn.") {
+                    &ident[6..]
+                } else {
+                    ident
+                };
+                if func_name.eq_ignore_ascii_case("RAND")
+                    || func_name.eq_ignore_ascii_case("RANDBETWEEN")
+                    || func_name.eq_ignore_ascii_case("RANDARRAY")
+                    || func_name.eq_ignore_ascii_case("NOW")
+                    || func_name.eq_ignore_ascii_case("TODAY")
+                    || func_name.eq_ignore_ascii_case("INDIRECT")
+                    || func_name.eq_ignore_ascii_case("OFFSET")
+                    || func_name.eq_ignore_ascii_case("INFO")
+                    || func_name.eq_ignore_ascii_case("CELL")
+                    || func_name.eq_ignore_ascii_case("ROW")
+                    || func_name.eq_ignore_ascii_case("COLUMN")
+                    || func_name.eq_ignore_ascii_case("SHEET")
+                    || func_name.eq_ignore_ascii_case("SHEETS")
+                    || func_name.eq_ignore_ascii_case("SUBTOTAL")
+                    || func_name.eq_ignore_ascii_case("AGGREGATE")
+                    || func_name.eq_ignore_ascii_case("GETPIVOTDATA")
                 {
                     return false;
                 }
@@ -5068,5 +5076,122 @@ mod wave5_cf_incremental_tests {
             shift_formula("'联动表A1'!$B$2+A2", 4, 0),
             "'联动表A1'!$B$2+A6"
         );
+    }
+
+    #[test]
+    fn cfvo_formula_subtotal_aggregate_getpivotdata_are_not_block_cached_across_manual_row_hide() {
+        assert!(!cfvo_formula_is_block_cacheable("SUBTOTAL(109, A1:A5)"));
+        assert!(!cfvo_formula_is_block_cacheable("AGGREGATE(9, 5, A1:A5)"));
+        assert!(!cfvo_formula_is_block_cacheable(
+            r#"GETPIVOTDATA("Sales", $E$1, "Region", "North")"#
+        ));
+        assert!(!cfvo_formula_is_block_cacheable("_xlfn.SUBTOTAL(109, A1:A5)"));
+        // Plain single-sheet range formula remains cacheable.
+        assert!(cfvo_formula_is_block_cacheable("SUM(A1:A5)"));
+
+        let mut wb = crate::Workbook::new_blank();
+        for r in 0..5u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                crate::model::Cell {
+                    value: Value::Number((r + 1) as f64 * 10.0), // 10, 20, 30, 40, 50 (sum=150)
+                    formula: None,
+                },
+            );
+        }
+        let max_cfvo = Cfvo {
+            kind: CfvoKind::Formula,
+            val: 0.0,
+            formula: "=SUBTOTAL(109, A1:A5)".into(),
+        };
+        wb.sheets[0].cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::Bar {
+                    color: [80, 140, 220],
+                    neg_color: None,
+                    min: Cfvo {
+                        kind: CfvoKind::Num,
+                        val: 0.0,
+                        formula: String::new(),
+                    },
+                    max: max_cfvo.clone(),
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+
+        let eval_cfvo = |wb: &crate::Workbook, f: &str| -> Option<Value> {
+            let node = crate::formula::parse(f).ok()?;
+            let mut calc = crate::formula::Calc::new(wb);
+            match calc.eval_node(&node, 0) {
+                crate::formula::FValue::Number(n) => Some(Value::Number(n)),
+                _ => None,
+            }
+        };
+
+        let mut stats = CfStats::default();
+        assert!(refresh_stats_with_eval(
+            &wb.sheets[0],
+            &mut stats,
+            |f, _, _| eval_cfvo(&wb, f),
+        ));
+        assert!(
+            stats.formula_cfvos.is_empty(),
+            "SUBTOTAL CFVO formula must NOT be cached in stats.formula_cfvos"
+        );
+        let initial = resolve_cfvo_with_eval(
+            &max_cfvo,
+            0,
+            0,
+            1,
+            10.0,
+            50.0,
+            &[10.0, 20.0, 30.0, 40.0, 50.0],
+            &stats,
+            &wb.sheets[0],
+            &mut |f, _, _| eval_cfvo(&wb, f),
+        );
+        assert_eq!(initial, 150.0);
+
+        // Manually hide row 5 (0-based row 4, value 50) WITHOUT bumping sheet.cell_version().
+        let ver_before = wb.sheets[0].cell_version().clone();
+        wb.sheets[0].hidden_rows_user.insert(4);
+        assert_eq!(
+            wb.sheets[0].cell_version(),
+            &ver_before,
+            "manual row hide does not bump cell_version()"
+        );
+
+        let after_hide = resolve_cfvo_with_eval(
+            &max_cfvo,
+            0,
+            0,
+            1,
+            10.0,
+            50.0,
+            &[10.0, 20.0, 30.0, 40.0, 50.0],
+            &stats,
+            &wb.sheets[0],
+            &mut |f, _, _| eval_cfvo(&wb, f),
+        );
+        assert_eq!(
+            after_hide, 100.0,
+            "SUBTOTAL(109, A1:A5) must return 100 after manual row hide, not stale 150"
+        );
+
+        // Also verify rendered DataBar overlay reflects 40/100 = 0.40 on A4 (row 3).
+        let idx = RuleIndex::new(&wb.sheets[0].cf);
+        let ov = idx.row(&wb.sheets[0].cf, 3).overlay_at_with_eval(
+            &stats,
+            &wb.sheets[0],
+            0,
+            |f, _, _| eval_cfvo(&wb, f),
+        );
+        assert!((ov.bar.unwrap().0 - 0.4).abs() < 1e-5, "40 / 100 = 0.40, got {:?}", ov.bar);
     }
 }
