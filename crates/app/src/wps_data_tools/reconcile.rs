@@ -2,7 +2,7 @@
 //!
 //! 这里只读工作簿快照，标色和加结果表由宿主通过统一事务提交。
 
-use super::pair::{Refresh, SheetPair, SheetStamps, column_combo, listed};
+use super::pair::{FileRequest, Refresh, SheetPair, SheetStamps, column_combo, listed};
 use super::split::{POLL, SplitJob, SplitView, column_caption};
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
@@ -18,6 +18,7 @@ const NO_COLUMN: u32 = u32::MAX;
 pub(super) enum ReconcileEvent {
     None,
     Close,
+    File(FileRequest),
     Commit,
 }
 
@@ -164,27 +165,21 @@ impl ReconcilePanel {
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
-        let Some(sheets) = self.indices(view) else { return };
-        // 工作簿内容按页共享，快照不复制单元格。
-        let book = view.book.clone();
-        let (request, recalc, room) = (key.request.clone(), key.recalc, key.room);
+        let Some((snapshot, sheets)) = self.pair.snapshot(view) else { return };
+        let (request, room) = (key.request.clone(), key.room);
         let job = SplitJob::spawn(move |ctl| {
-            reconcile::plan_on_snapshot(book, recalc, room, sheets, &request, &|| {
-                ctl.is_cancelled()
-            })
+            reconcile::plan_on_snapshot(snapshot, room, sheets, &request, &|| ctl.is_cancelled())
         });
         self.planning = Some((key, job));
-    }
-
-    fn indices(&self, view: &SplitView<'_>) -> Option<[usize; 2]> {
-        let [left, right] = self.pair.ids;
-        Some([view.sheet(left)?.0, view.sheet(right)?.0])
     }
 
     /// 可以提交的结果，或者现在不能提交的原因。
     pub(super) fn ready(&self, view: &SplitView<'_>) -> Result<ReconcileWork, String> {
         let text = |zh: &str, en: &str| Err(pick_owned(zh, en));
-        let Some(sheets) = self.indices(view) else {
+        if self.pair.loading() {
+            return text("正在读取文件…", "Reading the file…");
+        }
+        let Some(sheets) = self.pair.indices(view) else {
             return text("所选工作表已被删除或隐藏", "A selected sheet was deleted or hidden");
         };
         if self.same_sheet() {
@@ -235,7 +230,7 @@ impl ReconcilePanel {
     pub(super) fn show(&mut self, ctx: &egui::Context, view: &SplitView<'_>) -> ReconcileEvent {
         self.refresh_tables(view);
         self.refresh_preview(view);
-        if self.planning.is_some() {
+        if self.planning.is_some() || self.pair.loading() {
             ctx.request_repaint_after(POLL);
         }
         let mut open = true;
@@ -260,6 +255,7 @@ impl ReconcilePanel {
                 self.pair.header_row(ui, side);
             });
         }
+        let request = self.pair.file_row(ui);
         self.refresh_tables(view);
         if self.same_sheet() {
             ui_kit::state_banner(
@@ -267,8 +263,8 @@ impl ReconcilePanel {
                 ui_kit::StateKind::Empty,
                 pick("请选择右表", "Choose the right sheet"),
                 pick(
-                    "要核对的两份数据需要放在本工作簿的两张表里。",
-                    "Put the two sets of data on two sheets of this workbook.",
+                    "可以选本工作簿的另一张表，也可以从其他文件选。",
+                    "Pick another sheet of this workbook, or one from another file.",
                 ),
             );
         } else if self.pair.layouts().is_none() {
@@ -310,7 +306,9 @@ impl ReconcilePanel {
             _ => pick("生成结果表", "Create Results"),
         };
         let (ok, cancel) = ui_kit::footer_ok_cancel(ui, action, ready.is_ok(), pick("取消", "Cancel"));
-        if cancel {
+        if let Some(request) = request {
+            ReconcileEvent::File(request)
+        } else if cancel {
             ReconcileEvent::Close
         } else if ok {
             self.error.clear();
@@ -328,7 +326,7 @@ impl ReconcilePanel {
         let extra = keys.len().saturating_sub(1)
             + 3 * usize::from(!self.error.is_empty())
             + usize::from(self.mark);
-        let room = ui.ctx().screen_rect().height() - 590.0 - 34.0 * extra as f32;
+        let room = ui.ctx().screen_rect().height() - 624.0 - 34.0 * extra as f32;
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("reconcile_columns")
@@ -377,11 +375,24 @@ impl ReconcilePanel {
         });
         ui_kit::field(ui, pick("输出", "Output"), |ui| {
             ui_kit::checkbox(ui, &mut self.report, pick("生成结果表", "Result sheets"));
-            ui_kit::checkbox(ui, &mut self.mark, pick("在两张原表上标色", "Highlight both sheets"))
-                .on_hover_text(pick(
-                    "只改单元格底色，会替换原来的底色。再次核对时，已经一致的会清掉上次的颜色",
-                    "Replaces the cell fill only. Comparing again clears highlights that no longer apply",
-                ));
+            let (label, hint) = if self.pair.on_file() {
+                (
+                    pick("在左表标色", "Highlight the left sheet"),
+                    pick(
+                        "只改左表的单元格底色，会替换原来的底色。另一个文件不会改动",
+                        "Replaces the cell fill of the left sheet only. The other file is not changed",
+                    ),
+                )
+            } else {
+                (
+                    pick("在两张原表上标色", "Highlight both sheets"),
+                    pick(
+                        "只改单元格底色，会替换原来的底色。再次核对时，已经一致的会清掉上次的颜色",
+                        "Replaces the cell fill only. Comparing again clears highlights that no longer apply",
+                    ),
+                )
+            };
+            ui_kit::checkbox(ui, &mut self.mark, label).on_hover_text(hint);
         });
         if self.mark {
             ui_kit::field(ui, "", |ui| {
@@ -448,10 +459,10 @@ impl ReconcilePanel {
     /// 阻塞到预览完成。
     pub(super) fn settle(&mut self, view: &SplitView<'_>) {
         let start = std::time::Instant::now();
-        self.refresh_tables(view);
         loop {
+            self.refresh_tables(view);
             self.refresh_preview(view);
-            if self.planning.is_none() {
+            if self.planning.is_none() && !self.pair.loading() {
                 return;
             }
             assert!(start.elapsed().as_secs() < 60, "核对超时");

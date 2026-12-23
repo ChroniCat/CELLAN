@@ -12,6 +12,7 @@ use crate::lookup_fill::{
     CHECK_ROWS, MAX_KEYS, SAMPLES, anchor, caption, cell_value, data_rows, is_blank, row_key,
 };
 use crate::model::{Cell, Sheet, Value, Workbook};
+use crate::other_book::Snapshot;
 use crate::sheet_split::{SplitColumn, SplitLayout};
 use crate::sort_filter::FxHashMap;
 use crate::style::{CellStyle, StyleTable, format_cell_display, is_date_format};
@@ -393,19 +394,20 @@ pub fn plan_reconcile(
     Ok(plan)
 }
 
-/// 在独立快照上核对。还有没算完的公式时先在快照里补算；`room` 时按协作房间的上限整理结果表。
+/// 在独立快照上核对。`room` 时按协作房间的上限整理结果表。右表来自另一个文件时只给左表标色。
 pub fn plan_on_snapshot(
-    mut book: Workbook,
-    recalc: bool,
+    snapshot: Snapshot,
     room: bool,
     sheets: [usize; 2],
     req: &ReconcileRequest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ReconcilePlan> {
-    if recalc {
-        crate::formula::recalc_all(&mut book);
-    }
+    let read_only = snapshot.other.is_some();
+    let book = snapshot.settle()?;
     let mut plan = plan_reconcile(&book, sheets, req, cancelled)?;
+    if read_only {
+        plan.marks[1].clear();
+    }
     if room {
         match crate::sheet_split::prepare_for_room(std::mem::take(&mut plan.reports)) {
             Ok(reports) => plan.reports = reports,
@@ -905,7 +907,7 @@ mod tests {
         wb.sheets[0].set(1, 1, Cell { value: Value::Number(0.0), formula: Some("1+2".into()) });
         let req = request(&wb, &[(0, 0)], &[(1, 1)]);
         let go = |wb: &Workbook, recalc, room| {
-            plan_on_snapshot(wb.clone(), recalc, room, [0, 1], &req, &|| false).unwrap()
+            plan_on_snapshot(Snapshot { book: wb.clone(), recalc, other: None }, room, [0, 1], &req, &|| false).unwrap()
         };
         assert_eq!(go(&wb, false, false).issues(), 1);
         assert_eq!(go(&wb, true, true).issues(), 0);
@@ -920,7 +922,7 @@ mod tests {
         let mut req = req.clone();
         req.layouts = [0, 1].map(|i| detect_layout(&wb.sheets[i], (0, 0)).unwrap());
         let plan =
-            plan_on_snapshot(wb.clone(), false, true, [0, 1], &req, &|| false).unwrap();
+            plan_on_snapshot(Snapshot { book: wb.clone(), recalc: false, other: None }, true, [0, 1], &req, &|| false).unwrap();
         assert_eq!(plan.single, [rows as usize; 2]);
         assert!(plan.reports.is_empty());
         assert!(plan.reports_error.unwrap().contains("协作房间"));

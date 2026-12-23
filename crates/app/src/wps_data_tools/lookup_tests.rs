@@ -222,7 +222,9 @@ fn lookup_without_a_second_sheet_explains_itself() {
     app.wb.sheets.truncate(1);
     app.ribbon_action("LookupFill", &ctx);
     let seen = draw(&mut app, &ctx);
-    assert!(seen.iter().any(|t| t == "没有可用的数据源表"), "{seen:?}");
+    for line in ["本工作簿没有别的表", "从其他文件选…"] {
+        assert!(seen.iter().any(|t| t == line), "{line}: {seen:?}");
+    }
 }
 
 /// 房间里：对方占用时整笔拒绝；填已有列和新增列都能同步、撤销和重做。

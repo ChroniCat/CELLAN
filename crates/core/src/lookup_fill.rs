@@ -9,6 +9,7 @@
 //! - 数值达到 16 位时末尾已经失真，只和数值比，不和文本比；
 //! - 关键列有空白或错误值的行不参与。
 use crate::model::{Sheet, Value, Workbook};
+use crate::other_book::Snapshot;
 use crate::sheet_split::{SplitColumn, SplitLayout, detect_footer};
 use crate::sort_filter::FxHashMap;
 use crate::style::{StyleTable, format_cell_display};
@@ -64,7 +65,7 @@ pub struct LookupWrite {
     pub style: Option<(u16, u16)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct LookupPlan {
     pub writes: Vec<LookupWrite>,
     /// 新增列的 (列, 宽度)
@@ -91,6 +92,8 @@ pub struct LookupPlan {
     pub blank_source: usize,
     /// 数据源对应格是错误值的格数
     pub error_source: usize,
+    /// `writes` 里数字格式所在的样式表
+    pub styles: StyleTable,
 }
 
 /// 比较列名时忽略空白和大小写。
@@ -428,19 +431,18 @@ fn in_array(rows: &[(u32, u32)], row: u32) -> bool {
     after > 0 && rows[after - 1].1 >= row
 }
 
-/// 在独立快照上匹配。工作簿还有没算完的公式时先在快照里补算，取到的才是最新结果。
+/// 在独立快照上匹配。数据源可以是另一个文件里的表。
 pub fn plan_on_snapshot(
-    mut book: Workbook,
-    recalc: bool,
+    snapshot: Snapshot,
     target: usize,
     source: usize,
     req: &LookupRequest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<LookupPlan> {
-    if recalc {
-        crate::formula::recalc_all(&mut book);
-    }
-    plan_lookup(&book, target, source, req, cancelled)
+    let book = snapshot.settle()?;
+    let mut plan = plan_lookup(&book, target, source, req, cancelled)?;
+    plan.styles = book.styles.clone();
+    Ok(plan)
 }
 
 /// 新增列里没填到的行也沿用左边一列的边框和底色，表格看起来才是完整的。
@@ -481,9 +483,14 @@ pub(crate) fn caption(
 }
 
 /// 外观取自 `base`、数字格式取自 `from` 的样式编号。
-pub fn merged_style(styles: &mut StyleTable, base: u16, from: u16) -> Result<u16> {
-    let format = styles.get(from).format.clone();
-    if styles.get(base).format == format || (is_general(styles, base) && is_general(styles, from)) {
+pub fn merged_style(
+    styles: &mut StyleTable,
+    base: u16,
+    source: &StyleTable,
+    from: u16,
+) -> Result<u16> {
+    let format = source.get(from).format.clone();
+    if styles.get(base).format == format || (is_general(styles, base) && is_general(source, from)) {
         return Ok(base);
     }
     let mut style = styles.get(base).clone();
@@ -685,10 +692,11 @@ mod tests {
             (w.row, w.col, &w.value, w.style) == (5, 6, &None, Some((bold, bold)))
         }));
 
-        let id = merged_style(&mut wb.styles, bold, date).unwrap();
+        let source = wb.styles.clone();
+        let id = merged_style(&mut wb.styles, bold, &source, date).unwrap();
         let st = wb.styles.get(id);
         assert!(st.bold && st.format == "yyyy-mm-dd");
-        assert_eq!(merged_style(&mut wb.styles, bold, 0).unwrap(), bold);
+        assert_eq!(merged_style(&mut wb.styles, bold, &source, 0).unwrap(), bold);
     }
 
     #[test]

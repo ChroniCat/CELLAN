@@ -8,6 +8,7 @@ use crate::SheetApp;
 use anyhow::{Result, ensure};
 use eframe::egui;
 use lookup::{LookupEvent, LookupPanel};
+use pair::{FileRequest, OtherSource};
 use reconcile::{ReconcileEvent, ReconcilePanel};
 use sheetcore::model::{Sheet, Value};
 use sheetcore::wps_data;
@@ -617,12 +618,62 @@ impl SheetApp {
         Ok(())
     }
 
+    /// 让用户选另一个文件。取消选择时返回 `None`。
+    fn other_file(&self, request: FileRequest) -> Option<Result<OtherSource, String>> {
+        let path = match request {
+            FileRequest::Reload(path) => path,
+            FileRequest::Pick => {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    crate::i18n::pick("电子表格", "Spreadsheets"),
+                    sheetcore::other_book::EXTENSIONS,
+                );
+                if let Some(folder) = self.wb.path.as_deref().and_then(Path::parent) {
+                    dialog = dialog.set_directory(folder);
+                }
+                dialog.pick_file()?
+            }
+        };
+        Some(self.other_source(path))
+    }
+
+    /// 已经在别的标签里打开的文件直接用打开着的内容，没保存的改动也算数。
+    fn other_source(&self, path: PathBuf) -> Result<OtherSource, String> {
+        let same = |p: &PathBuf| crate::recent::same(p, &path);
+        if self.wb.path.as_ref().is_some_and(same) {
+            return Err(crate::i18n::pick(
+                "这就是当前文件，直接在上面选工作表就行",
+                "This is the current file. Pick its sheet above",
+            )
+            .to_owned());
+        }
+        let open = self.workspace.tabs.iter().find_map(|tab| match tab {
+            crate::TabSlot::Parked(doc) if doc.core.wb.path.as_ref().is_some_and(same) => {
+                Some(&doc.core)
+            }
+            _ => None,
+        });
+        Ok(match open {
+            Some(doc) if !doc.tasks.awaiting_open_workbook() => {
+                let recalc = !doc.wb.calc_manual
+                    && (doc.wb.calc_pending || doc.tasks.has_pending_calculation(false));
+                OtherSource::Open { path, book: Box::new(doc.wb.clone()), recalc }
+            }
+            _ => OtherSource::Disk(path),
+        })
+    }
+
     fn show_lookup_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
         let Some(panel) = d.lookup.as_mut() else { return };
         let active = self.wb.sheet(self.sheet_idx).identity;
         match panel.show(ctx, &self.split_view(), active) {
             LookupEvent::None => {}
             LookupEvent::Close => return,
+            LookupEvent::File(request) => {
+                if let Some(source) = self.other_file(request) {
+                    panel.pair.load(source);
+                    ctx.request_repaint();
+                }
+            }
             LookupEvent::Commit => match self.commit_lookup(d.document, panel) {
                 Ok(()) => return,
                 Err(e) => panel.error = e.to_string(),
@@ -655,7 +706,12 @@ impl SheetApp {
                 Some(pair) => Some(match ids.get(&pair) {
                     Some(&id) => id,
                     None => {
-                        let id = sheetcore::lookup_fill::merged_style(&mut styles, pair.0, pair.1)?;
+                        let id = sheetcore::lookup_fill::merged_style(
+                            &mut styles,
+                            pair.0,
+                            &plan.styles,
+                            pair.1,
+                        )?;
                         ids.insert(pair, id);
                         id
                     }
@@ -720,6 +776,12 @@ impl SheetApp {
         match panel.show(ctx, &self.split_view()) {
             ReconcileEvent::None => {}
             ReconcileEvent::Close => return,
+            ReconcileEvent::File(request) => {
+                if let Some(source) = self.other_file(request) {
+                    panel.pair.load(source);
+                    ctx.request_repaint();
+                }
+            }
             ReconcileEvent::Commit => match self.commit_reconcile(d.document, panel) {
                 Ok(()) => return,
                 Err(e) => panel.error = e.to_string(),
@@ -741,7 +803,9 @@ impl SheetApp {
         let mut styles = self.wb.styles.clone();
         let mut ids = std::collections::HashMap::new();
         let mut batches = Vec::new();
-        for (side, marks) in plan.marks.iter().enumerate().filter(|_| work.mark) {
+        // 另一个文件的那一侧没有要标色的格子，也没有对应的工作表。
+        let sides = plan.marks.iter().enumerate().filter(|(_, m)| work.mark && !m.is_empty());
+        for (side, marks) in sides {
             let mut writes = Vec::with_capacity(marks.len());
             for m in marks {
                 let id = match ids.get(&(m.base, m.issue)) {
@@ -1058,6 +1122,8 @@ impl SheetApp {
 
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod other_file_tests;
 #[cfg(test)]
 mod reconcile_tests;
 #[cfg(test)]

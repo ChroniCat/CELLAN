@@ -1,11 +1,15 @@
-//! 「查找录入」和「两表核对」共用：选两张表、认表头、配匹配列。
+//! 「查找录入」和「两表核对」共用：选两张表、认表头、配匹配列。第二张表可以来自另一个文件。
 
-use super::split::{SplitView, column_caption, header_spin};
+use super::split::{SplitJob, SplitView, column_caption, header_spin};
 use crate::i18n::pick;
 use crate::ui_kit;
 use eframe::egui;
 use sheetcore::lookup_fill::{self, MAX_KEYS};
+use sheetcore::model::{Sheet, Workbook};
+use sheetcore::other_book::{self, OtherSheet, Snapshot};
 use sheetcore::sheet_split::{self, SplitColumn, SplitLayout};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 自动挑选另一张表时最多看这么多张，打开弹窗不随表的数量变慢。
 const GUESS_SHEETS: usize = 50;
@@ -33,8 +37,88 @@ pub(super) enum Refresh {
     Fresh,
 }
 
+/// 从哪里读另一个文件。
+pub(super) enum OtherSource {
+    Disk(PathBuf),
+    /// 已经在别的标签里打开，直接用那边的内容，没保存的改动也算
+    Open { path: PathBuf, book: Box<Workbook>, recalc: bool },
+}
+
+impl OtherSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Disk(path) | Self::Open { path, .. } => path,
+        }
+    }
+
+    fn load(self, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<OtherFile> {
+        let (path, book) = match self {
+            Self::Disk(path) => {
+                let book = other_book::load(&path, cancelled)?;
+                (path, book)
+            }
+            Self::Open { path, book, recalc } => (path, other_book::from_open(*book, recalc)),
+        };
+        Ok(OtherFile { path, book: Arc::new(book) })
+    }
+}
+
+/// 读进来的另一个文件，只读。
+struct OtherFile {
+    path: PathBuf,
+    book: Arc<Workbook>,
+}
+
+impl Drop for OtherFile {
+    fn drop(&mut self) {
+        // 大工作簿放到后台释放，关弹窗时不卡界面。
+        let book = std::mem::replace(&mut self.book, Arc::new(Workbook::new_blank()));
+        if let Some(book) = Arc::into_inner(book) {
+            crate::recalc_sched::drop_large_workbook_and_collect(book);
+        }
+    }
+}
+
+impl OtherFile {
+    fn visible(&self) -> impl Iterator<Item = &Sheet> {
+        self.book.sheets.iter().filter(|s| !s.hidden)
+    }
+
+    fn label(&self, sheet: &Sheet) -> String {
+        let file = file_name(&self.path);
+        let text = |ext: &str| self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        if text("csv") || text("tsv") { file } else { format!("{}（{file}）", sheet.name) }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// 用户要换文件时，由宿主打开选择框。
+pub(super) enum FileRequest {
+    Pick,
+    Reload(PathBuf),
+}
+
+/// 按身份找表：先找当前工作簿，再找另一个文件。
+fn find<'a>(
+    file: &'a Option<OtherFile>,
+    view: &'a SplitView<'_>,
+    id: u64,
+) -> Option<(&'a Workbook, &'a Sheet)> {
+    if let Some((_, sh)) = view.sheet(id) {
+        return Some((view.book, sh));
+    }
+    let file = file.as_ref()?;
+    Some((&file.book, file.visible().find(|s| s.identity == id)?))
+}
+
 pub(super) struct SheetPair {
     salt: &'static str,
+    file: Option<OtherFile>,
+    loading: Option<(String, SplitJob<OtherFile>)>,
+    file_error: String,
     pub ids: [u64; 2],
     /// 打开弹窗时的表和活动单元格，用来认出用户指的是哪块数据
     origin: (u64, (u32, u32)),
@@ -55,15 +139,109 @@ impl SheetPair {
         active: (u32, u32),
         view: &SplitView<'_>,
     ) -> Self {
+        let own = view.sheet(first).map(|(_, sh)| columns_of(view.book, sh, active));
+        let others = || view.book.sheets.iter().filter(|s| !s.hidden && s.identity != first);
+        let other = guess(&own.unwrap_or_default(), view.book, others);
         Self {
             salt,
-            ids: [first, guess_other(first, active, view)],
+            file: None,
+            loading: None,
+            file_error: String::new(),
+            ids: [first, other.unwrap_or(first)],
             origin: (first, active),
             tables: [None, None],
             headers: [None, None],
             defaults_for: None,
             keys: Vec::new(),
         }
+    }
+
+    /// 开始读另一个文件。正在读的那个作废。
+    pub(super) fn load(&mut self, source: Result<OtherSource, String>) {
+        self.file_error.clear();
+        match source {
+            Ok(source) => {
+                let name = file_name(source.path());
+                let job = SplitJob::spawn(move |ctl| source.load(&|| ctl.is_cancelled()));
+                self.loading = Some((name, job));
+            }
+            Err(e) => self.file_error = e,
+        }
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// 第二张表来自另一个文件。
+    pub(super) fn on_file(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.visible().any(|s| s.identity == self.ids[1]))
+    }
+
+    fn poll_file(&mut self, view: &SplitView<'_>) {
+        let Some(result) = self.loading.as_ref().and_then(|(_, job)| job.poll()) else { return };
+        self.loading = None;
+        match result {
+            Ok(file) => self.install(file, view),
+            Err(e) => self.file_error = e,
+        }
+    }
+
+    fn install(&mut self, file: OtherFile, view: &SplitView<'_>) {
+        // 重新读取同一个文件时，保留选好的表和列。
+        let kept = self
+            .file
+            .as_ref()
+            .filter(|old| old.path == file.path)
+            .and_then(|old| old.visible().find(|s| s.identity == self.ids[1]))
+            .and_then(|old| file.visible().find(|s| s.name == old.name))
+            .map(|s| s.identity);
+        if let Some(id) = kept {
+            self.ids[1] = id;
+            if let Some(ids) = &mut self.defaults_for {
+                ids[1] = id;
+            }
+        } else {
+            let (first, active) = self.origin;
+            let active = if self.ids[0] == first { active } else { (0, 0) };
+            let own = match (self.columns(0), view.sheet(self.ids[0])) {
+                ([], Some((_, sh))) => columns_of(view.book, sh, active),
+                (columns, _) => columns.to_vec(),
+            };
+            let Some(id) = guess(&own, &file.book, || file.visible()) else {
+                self.file_error = pick_owned("文件里没有可用的工作表", "The file has no visible sheets");
+                return;
+            };
+            self.ids[1] = id;
+            self.headers[1] = None;
+        }
+        self.file = Some(file);
+    }
+
+    /// 两张表在快照里的下标。另一个文件的表接在最后。
+    pub(super) fn indices(&self, view: &SplitView<'_>) -> Option<[usize; 2]> {
+        let second = match view.sheet(self.ids[1]) {
+            Some((i, _)) => i,
+            None => {
+                find(&self.file, view, self.ids[1])?;
+                view.book.sheets.len()
+            }
+        };
+        Some([view.sheet(self.ids[0])?.0, second])
+    }
+
+    /// 后台计算用的快照。内容按页共享，不复制单元格。
+    pub(super) fn snapshot(&self, view: &SplitView<'_>) -> Option<(Snapshot, [usize; 2])> {
+        let indices = self.indices(view)?;
+        let other = if indices[1] == view.book.sheets.len() {
+            let file = self.file.as_ref()?;
+            let index = file.book.sheets.iter().position(|s| s.identity == self.ids[1])?;
+            let name = file.label(&file.book.sheets[index]);
+            Some(OtherSheet { book: file.book.clone(), index, name })
+        } else {
+            None
+        };
+        Some((Snapshot { book: view.book.clone(), recalc: view.recalc, other }, indices))
     }
 
     pub(super) fn columns(&self, side: usize) -> &[SplitColumn] {
@@ -86,7 +264,7 @@ impl SheetPair {
 
     pub(super) fn stamps(&self, view: &SplitView<'_>) -> Option<SheetStamps> {
         let stamp = |id| {
-            view.sheet(id).map(|(_, sh)| {
+            find(&self.file, view, id).map(|(_, sh)| {
                 (
                     sh.identity,
                     sh.cell_revision(),
@@ -100,9 +278,10 @@ impl SheetPair {
 
     /// 重新识别变过的表，并整理匹配列。
     pub(super) fn refresh(&mut self, view: &SplitView<'_>) -> Refresh {
+        self.poll_file(view);
         let mut changed = false;
         for (side, id) in self.ids.into_iter().enumerate() {
-            let Some((_, sh)) = view.sheet(id) else {
+            let Some((book, sh)) = find(&self.file, view, id) else {
                 changed |= self.tables[side].take().is_some();
                 continue;
             };
@@ -114,7 +293,6 @@ impl SheetPair {
             let had = self.tables[side].take().is_some();
             self.tables[side] = sheet_split::detect_layout(sh, active).map(|auto| {
                 let layout = self.headers[side].map_or(auto, |h| auto.with_header(h));
-                let book = view.book;
                 let columns = sheet_split::columns(sh, &book.styles, book.date_system, &layout);
                 Table { stamp, auto, layout, columns }
             });
@@ -155,12 +333,23 @@ impl SheetPair {
         except: u64,
     ) -> bool {
         let id = self.ids[side];
-        let current =
-            if id == except { "" } else { view.sheet(id).map_or("", |(_, s)| s.name.as_str()) };
+        let file = self.file.as_ref().filter(|_| side == 1);
+        let in_file = |f: &OtherFile| f.visible().find(|s| s.identity == id).map(|s| f.label(s));
+        let current = match view.sheet(id) {
+            _ if id == except => String::new(),
+            Some((_, s)) => s.name.clone(),
+            None => file.and_then(in_file).unwrap_or_default(),
+        };
         let mut picked = None;
-        let _ = ui_kit::combo_box_custom(ui, (self.salt, "sheet", side), current, 250.0, |ui, close| {
+        let _ = ui_kit::combo_box_custom(ui, (self.salt, "sheet", side), &current, 250.0, |ui, close| {
             for s in view.book.sheets.iter().filter(|s| !s.hidden && s.identity != except) {
                 if ui_kit::combo_option_row(ui, &s.name, s.identity == id, 238.0).clicked() {
+                    picked = Some(s.identity);
+                    *close = true;
+                }
+            }
+            for (f, s) in file.into_iter().flat_map(|f| f.visible().map(move |s| (f, s))) {
+                if ui_kit::combo_option_row(ui, &f.label(s), s.identity == id, 238.0).clicked() {
                     picked = Some(s.identity);
                     *close = true;
                 }
@@ -175,6 +364,48 @@ impl SheetPair {
         }
         self.ids[side] = new;
         true
+    }
+
+    /// 第二张表下面的一行：从别的文件选、重新读取。
+    pub(super) fn file_row(&mut self, ui: &mut egui::Ui) -> Option<FileRequest> {
+        let weak = crate::theme::palette().text_weak;
+        let mut request = None;
+        ui_kit::field(ui, "", |ui| {
+            if let Some((name, _)) = &self.loading {
+                ui.spinner();
+                let text = format!("{} {name}…", pick("正在读取", "Reading"));
+                ui.add(egui::Label::new(egui::RichText::new(text).color(weak)).truncate());
+                return;
+            }
+            let file = self.file.as_ref().filter(|_| self.on_file());
+            let Some(file) = file else {
+                if ui_kit::small_action(ui, pick("从其他文件选…", "From Another File…")).clicked() {
+                    request = Some(FileRequest::Pick);
+                }
+                return;
+            };
+            if ui_kit::small_action(ui, pick("换一个文件…", "Another File…")).clicked() {
+                request = Some(FileRequest::Pick);
+            }
+            if ui_kit::small_action(ui, pick("重新读取", "Reload"))
+                .on_hover_text(pick("那个文件改过以后，点这里取最新内容", "Read the file again"))
+                .clicked()
+            {
+                request = Some(FileRequest::Reload(file.path.clone()));
+            }
+            let path = file.path.display().to_string();
+            ui.add(egui::Label::new(egui::RichText::new(&path).color(weak)).truncate())
+                .on_hover_text(path);
+        });
+        if !self.file_error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("没有读取这个文件", "The file was not read"),
+                &self.file_error,
+            );
+        }
+        request
     }
 
     pub(super) fn header_row(&mut self, ui: &mut egui::Ui, side: usize) {
@@ -257,21 +488,27 @@ pub(super) fn column_combo(
     picked
 }
 
-/// 默认的另一张表：第一张和当前表有同名列的表，编号列优先；都没有就取第一张其他表。
-fn guess_other(first: u64, active: (u32, u32), view: &SplitView<'_>) -> u64 {
-    let book = view.book;
-    let columns = |sh, active| {
-        sheet_split::detect_layout(sh, active)
-            .map(|l| sheet_split::columns(sh, &book.styles, book.date_system, &l))
-            .unwrap_or_default()
-    };
-    let own = view.sheet(first).map(|(_, sh)| columns(sh, active)).unwrap_or_default();
-    let others = || book.sheets.iter().filter(|s| !s.hidden && s.identity != first);
-    others()
+fn columns_of(book: &Workbook, sh: &Sheet, active: (u32, u32)) -> Vec<SplitColumn> {
+    sheet_split::detect_layout(sh, active)
+        .map(|l| sheet_split::columns(sh, &book.styles, book.date_system, &l))
+        .unwrap_or_default()
+}
+
+/// 默认的另一张表：第一张和 `own` 有同名列的表，编号列优先；都没有就取第一张。
+fn guess<'a, I: Iterator<Item = &'a Sheet>>(
+    own: &[SplitColumn],
+    book: &Workbook,
+    sheets: impl Fn() -> I,
+) -> Option<u64> {
+    sheets()
         .take(GUESS_SHEETS)
-        .find(|sh| lookup_fill::suggest_key(&own, &columns(sh, (0, 0))).is_some())
-        .or_else(|| others().next())
-        .map_or(first, |s| s.identity)
+        .find(|sh| lookup_fill::suggest_key(own, &columns_of(book, sh, (0, 0))).is_some())
+        .or_else(|| sheets().next())
+        .map(|s| s.identity)
+}
+
+fn pick_owned(zh: &str, en: &str) -> String {
+    pick(zh, en).to_owned()
 }
 
 /// 「甲、乙 等」

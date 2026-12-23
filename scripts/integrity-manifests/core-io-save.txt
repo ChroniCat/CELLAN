@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-io-save.txt (66 required regressions)
+# Domain data-integrity manifest: core-io-save.txt (69 required regressions)
 core-lib csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields
 core-lib csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures
 core-lib csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input
@@ -20,6 +20,9 @@ core-lib reconcile::tests::reconcile_tolerance_covers_amounts_but_never_dates_te
 core-lib reconcile::tests::reconcile_again_clears_only_the_colors_it_left_behind
 core-lib reconcile::tests::reconcile_handles_merges_hidden_rows_and_bad_requests
 core-lib reconcile::tests::reconcile_uses_fresh_results_and_explains_the_room_limit
+core-lib other_book::tests::other_file_dates_compare_by_day_and_only_the_own_sheet_is_highlighted
+core-lib other_book::tests::lookup_from_another_file_carries_its_number_format
+core-lib other_book::tests::text_files_keep_padded_ids_and_read_chinese_encodings
 core-lib text_batch::tests::cut_counts_characters_and_tolerates_short_text
 core-lib text_batch::tests::filter_keeps_decimals_whole_and_splits_every_character_once
 core-lib text_batch::tests::clean_handles_line_breaks_spaces_and_invisible_characters

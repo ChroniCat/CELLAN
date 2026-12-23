@@ -74,6 +74,7 @@ pub mod pivot_parse;
 pub mod refs;
 pub mod sheet_ops;
 pub mod lookup_fill;
+pub mod other_book;
 pub mod reconcile;
 pub mod text_batch;
 pub mod sheet_split;

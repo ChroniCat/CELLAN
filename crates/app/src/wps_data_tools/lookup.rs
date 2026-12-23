@@ -2,7 +2,7 @@
 //!
 //! 这里只读工作簿快照，写入由宿主通过统一事务提交。
 
-use super::pair::{Refresh, SheetPair, SheetStamps, listed};
+use super::pair::{FileRequest, Refresh, SheetPair, SheetStamps, listed};
 use super::split::{POLL, SplitJob, SplitView, column_caption};
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
@@ -16,6 +16,7 @@ const SOURCE: usize = 1;
 pub(super) enum LookupEvent {
     None,
     Close,
+    File(FileRequest),
     Commit,
 }
 
@@ -154,16 +155,10 @@ impl LookupPanel {
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
-        let (Some((target, _)), Some((source, _))) =
-            (view.sheet(self.pair.ids[TARGET]), view.sheet(self.pair.ids[SOURCE]))
-        else {
-            return;
-        };
-        // 工作簿内容按页共享，快照不复制单元格。
-        let book = view.book.clone();
-        let (request, recalc) = (key.request.clone(), key.recalc);
+        let Some((snapshot, [target, source])) = self.pair.snapshot(view) else { return };
+        let request = key.request.clone();
         let job = SplitJob::spawn(move |ctl| {
-            lookup_fill::plan_on_snapshot(book, recalc, target, source, &request, &|| {
+            lookup_fill::plan_on_snapshot(snapshot, target, source, &request, &|| {
                 ctl.is_cancelled()
             })
         });
@@ -187,7 +182,10 @@ impl LookupPanel {
                 format!("请切回「{}」再继续", sheet.name)
             });
         }
-        if self.no_source() || view.sheet(self.pair.ids[SOURCE]).is_none() {
+        if self.pair.loading() {
+            return text("正在读取文件…", "Reading the file…");
+        }
+        if self.no_source() || self.pair.indices(view).is_none() {
             return text("请选择数据源表", "Choose a source sheet");
         }
         let Some(key) = self.plan_key(view) else {
@@ -215,7 +213,7 @@ impl LookupPanel {
     ) -> LookupEvent {
         self.refresh_tables(view);
         self.refresh_preview(view);
-        if self.planning.is_some() {
+        if self.planning.is_some() || self.pair.loading() {
             ctx.request_repaint_after(POLL);
         }
         let mut open = true;
@@ -231,16 +229,13 @@ impl LookupPanel {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>, active_sheet: u64) -> LookupEvent {
-        self.sheet_rows(ui, view);
+        let request = self.sheet_rows(ui, view);
         if self.no_source() {
             ui_kit::state_banner(
                 ui,
                 ui_kit::StateKind::Empty,
-                pick("没有可用的数据源表", "No source sheet available"),
-                pick(
-                    "数据源要放在本工作簿的另一张表里。",
-                    "Put the source data on another sheet of this workbook.",
-                ),
+                pick("本工作簿没有别的表", "This workbook has no other sheet"),
+                pick("数据源可以从其他文件选。", "Pick the source from another file."),
             );
         } else if self.pair.layouts().is_none() {
             ui_kit::state_banner(
@@ -281,7 +276,9 @@ impl LookupPanel {
         };
         let (ok, cancel) =
             ui_kit::footer_ok_cancel(ui, &action, ready.is_ok(), pick("取消", "Cancel"));
-        if cancel {
+        if let Some(request) = request {
+            LookupEvent::File(request)
+        } else if cancel {
             LookupEvent::Close
         } else if ok {
             self.error.clear();
@@ -291,7 +288,7 @@ impl LookupPanel {
         }
     }
 
-    fn sheet_rows(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) {
+    fn sheet_rows(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> Option<FileRequest> {
         ui_kit::field(ui, pick("录入到", "Fill Into"), |ui| {
             let text = view.sheet(self.pair.ids[TARGET]).map_or("", |(_, s)| s.name.as_str());
             // 与下一行的下拉框等宽，两行的「表头行」才能对齐。
@@ -308,7 +305,9 @@ impl LookupPanel {
             }
             self.pair.header_row(ui, SOURCE);
         });
+        let request = self.pair.file_row(ui);
         self.refresh_tables(view);
+        request
     }
 
     fn choice_list(&mut self, ui: &mut egui::Ui) {
@@ -317,7 +316,7 @@ impl LookupPanel {
         let (target, source) = (self.pair.columns(TARGET), self.pair.columns(SOURCE));
         // 小屏上先压缩列表，保证底部按钮不用滚动就能看到。
         let extra = keys.len().saturating_sub(1) + 3 * usize::from(!self.error.is_empty());
-        let room = ui.ctx().screen_rect().height() - 560.0 - 34.0 * extra as f32;
+        let room = ui.ctx().screen_rect().height() - 594.0 - 34.0 * extra as f32;
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("lookup_columns")
@@ -427,10 +426,10 @@ impl LookupPanel {
     /// 阻塞到预览完成。
     pub(super) fn settle(&mut self, view: &SplitView<'_>) {
         let start = std::time::Instant::now();
-        self.refresh_tables(view);
         loop {
+            self.refresh_tables(view);
             self.refresh_preview(view);
-            if self.planning.is_none() {
+            if self.planning.is_none() && !self.pair.loading() {
                 return;
             }
             assert!(start.elapsed().as_secs() < 60, "预览超时");

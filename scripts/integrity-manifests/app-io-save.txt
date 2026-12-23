@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-io-save.txt (142 required regressions)
+# Domain data-integrity manifest: app-io-save.txt (147 required regressions)
 app-bin xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again
 app-bin document_tests::closing_and_replacing_workbooks_retire_only_discarded_dependencies
 app-bin document_tests::parking_reclaims_empty_buffers_and_preserves_live_document_state
@@ -60,6 +60,11 @@ app-bin wps_data_tools::reconcile_tests::reconcile_after_fixing_the_data_clears_
 app-bin wps_data_tools::reconcile_tests::reconcile_rejects_protected_stale_and_foreign_targets_without_side_effects
 app-bin wps_data_tools::reconcile_tests::reconcile_picking_the_other_side_swaps_and_a_single_sheet_explains_itself
 app-bin wps_data_tools::reconcile_tests::reconcile_real_tcp_lock_commit_undo_and_redo
+app-bin wps_data_tools::other_file_tests::reconcile_with_another_file_marks_only_this_workbook_and_undoes
+app-bin wps_data_tools::other_file_tests::lookup_from_another_file_brings_dates_and_survives_reopen
+app-bin wps_data_tools::other_file_tests::another_file_reload_keeps_choices_and_failures_change_nothing
+app-bin wps_data_tools::other_file_tests::another_file_open_in_a_tab_uses_its_unsaved_content
+app-bin wps_data_tools::other_file_tests::another_file_real_tcp_results_reach_the_peer_and_undo
 app-bin wps_data_tools::text_batch_tests::text_batch_typing_and_clicks_preview_then_write_one_undo_step
 app-bin wps_data_tools::text_batch_tests::text_batch_every_mode_is_reachable_and_fits_the_window
 app-bin wps_data_tools::text_batch_tests::text_batch_never_writes_a_stale_preview
