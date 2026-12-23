@@ -3054,11 +3054,11 @@ impl DocumentTasks {
                 }
                 let prev_biff8_source = wb.biff8_source;
                 self.last_biff8_save_receipt = receipt.biff8_source().map(|new_source| {
-                    sheetcore::sync::Biff8SaveReceipt {
-                        prev_source: prev_biff8_source,
+                    sheetcore::sync::Biff8SaveReceipt::new(
+                        prev_biff8_source,
                         new_source,
-                        committed_row_ops: receipt.biff8_committed_row_ops().to_vec(),
-                    }
+                        receipt.biff8_committed_row_ops(),
+                    )
                 });
                 if !wb.dirty && wb.path.as_ref() == Some(&pending.target) {
                     self.clean_save_generations = save_start_gen.map(|g| {

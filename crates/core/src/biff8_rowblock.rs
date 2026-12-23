@@ -22,7 +22,7 @@
 
 use crate::formula::ErrKind;
 use crate::model::Value;
-use crate::xls_autofilter::{AUTOFILTER, AUTOFILTER12, AUTOFILTERINFO, FILTERMODE};
+use crate::xls_autofilter::{AUTOFILTER, AUTOFILTER12, AUTOFILTERINFO, CONTINUEFRT12, FILTERMODE};
 use crate::xls_layout::{
     BOTTOMMARGIN, FOOTER, HCENTER, HEADER, HEADERFOOTER, HORIZONTALPAGEBREAKS, LEFTMARGIN,
     PRINTGRIDLINES, PRINTHEADERS, RIGHTMARGIN, SETUP, TOPMARGIN, VCENTER, VERTICALPAGEBREAKS,
@@ -96,9 +96,11 @@ pub(crate) enum CellValuePatch {
     /// Write a constant value (or clear when `Value::Empty`).
     Constant(Value),
     /// Write a compiled standalone `FORMULA (0x0006)` record (+ optional `STRING (0x0207)`).
+    /// With `array`, the tokens go into a one-cell `ARRAY (0x0221)` record behind it.
     Formula {
         rgce: Vec<u8>,
         rgcb: Vec<u8>,
+        array: bool,
         cached: Value,
     },
 }
@@ -120,6 +122,8 @@ pub(crate) struct RowLayoutPatch {
     pub(crate) auto_height: Option<bool>,
     /// `Some(true)` hides the row (`fDyZero`); `Some(false)` unhides it.
     pub(crate) hidden: Option<bool>,
+    /// `Some(Some(xf))` formats the whole row (`fGhostDirty`); `Some(None)` drops its format.
+    pub(crate) ixfe: Option<Option<u16>>,
 }
 
 /// Column width and visibility mutation (`COLINFO 0x007D`).
@@ -129,6 +133,8 @@ pub(crate) struct ColLayoutPatch {
     pub(crate) width_px: Option<Option<f32>>,
     /// `Some(true)` hides the column (`fHidden`); `Some(false)` unhides it.
     pub(crate) hidden: Option<bool>,
+    /// XF of the cells which are not stored in this column.
+    pub(crate) ixfe: Option<u16>,
 }
 
 /// Target fields for patching `SETUP (0x00A1)` when any `SETUP` property changed.
@@ -460,7 +466,7 @@ fn emit_boolerr(out: &mut Vec<u8>, rw: u16, col: u16, ixfe: u16, val: u8, is_err
 }
 
 /// Encode BIFF8 `FORMULA (0x0006)` 8-byte cached result field (`Xnum` / special union).
-fn encode_formula_cached(val: &Value) -> Result<([u8; 8], Option<&str>)> {
+pub(crate) fn encode_formula_cached(val: &Value) -> Result<([u8; 8], Option<&str>)> {
     let mut b = [0u8; 8];
     match val {
         Value::Number(n) => {
@@ -503,7 +509,7 @@ fn encode_formula_cached(val: &Value) -> Result<([u8; 8], Option<&str>)> {
 }
 
 /// Emit `STRING (0x0207)` + optional `CONTINUE (0x003C)` chunks for a formula's cached text.
-fn emit_string_rec(out: &mut Vec<u8>, text: &str) -> Result<()> {
+pub(crate) fn emit_string_rec(out: &mut Vec<u8>, text: &str) -> Result<()> {
     let wide = !text.is_ascii();
     let encoded_utf16: Vec<u8>;
     let (cch, mut rem): (usize, &[u8]) = if wide {
@@ -552,7 +558,9 @@ fn emit_string_rec(out: &mut Vec<u8>, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Emit a standalone `FORMULA (0x0006)` record plus trailing `STRING (0x0207)` when cached is Text.
+/// Emit a standalone `FORMULA (0x0006)` record, its one-cell `ARRAY (0x0221)` record when `array`,
+/// and trailing `STRING (0x0207)` when cached is Text.
+#[allow(clippy::too_many_arguments)]
 fn emit_formula_cell(
     out: &mut Vec<u8>,
     rw: u16,
@@ -561,8 +569,17 @@ fn emit_formula_cell(
     cached: &Value,
     rgce: &[u8],
     rgcb: &[u8],
+    array: bool,
 ) -> Result<()> {
     let (cached_8, text_opt) = encode_formula_cached(cached)?;
+    let exp = crate::xls_array::exp_token(rw, col);
+    let array_body = array
+        .then(|| {
+            let col = u8::try_from(col).context("数组公式超出 .xls 的 256 列")?;
+            crate::xls_array::array_record((rw, col, rw, col), rgce, rgcb)
+        })
+        .transpose()?;
+    let (rgce, rgcb) = if array { (&exp[..], &[][..]) } else { (rgce, rgcb) };
     let total_len = 22usize
         .checked_add(rgce.len())
         .and_then(|v| v.checked_add(rgcb.len()))
@@ -583,6 +600,9 @@ fn emit_formula_cell(
     body.extend_from_slice(rgce);
     body.extend_from_slice(rgcb);
     push_rec(out, FORMULA, &body)?;
+    if let Some(body) = array_body {
+        push_rec(out, ARRAY_REC, &body)?;
+    }
     if let Some(text) = text_opt {
         emit_string_rec(out, text)?;
     }
@@ -932,11 +952,11 @@ fn inspect_formula_bundle(rw: u16, col: u16, raw: &[u8]) -> Result<FormulaBundle
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ColState {
-    coldx: u16,
-    ixfe: u16,
-    grbit: u16,
-    reserved: u16,
+pub(crate) struct ColState {
+    pub(crate) coldx: u16,
+    pub(crate) ixfe: u16,
+    pub(crate) grbit: u16,
+    pub(crate) reserved: u16,
 }
 
 fn px_to_row_twips(px: f32) -> u16 {
@@ -949,7 +969,7 @@ fn px_to_row_twips(px: f32) -> u16 {
 }
 
 fn default_coldx() -> u16 {
-    (((crate::layout::DEFAULT_COL_W - 5.0) / 8.0).max(0.0) * 256.0).round() as u16
+    crate::xls_layout::DEFAULT_COLDX
 }
 
 fn px_to_coldx(px: f32) -> u16 {
@@ -957,7 +977,7 @@ fn px_to_coldx(px: f32) -> u16 {
     (chars * 256.0).round().clamp(1.0, 65535.0) as u16
 }
 
-fn build_colinfo_bytes(
+pub(crate) fn build_colinfo_bytes(
     col_states: &[Option<ColState>; 256],
     col256_marker: Option<ColState>,
 ) -> Result<Vec<u8>> {
@@ -1909,9 +1929,10 @@ impl<'a> RowEmitter<'a> {
         cached: &Value,
         rgce: &[u8],
         rgcb: &[u8],
+        array: bool,
     ) -> Result<()> {
         self.note_cols(col, col);
-        emit_formula_cell(self.out, rw, col, ixfe, cached, rgce, rgcb)
+        emit_formula_cell(self.out, rw, col, ixfe, cached, rgce, rgcb, array)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2026,7 +2047,7 @@ fn rewrite_worksheet_patch_inner(
                 }
                 Value::Bool(_) | Value::Empty => {}
             },
-            CellValuePatch::Formula { rgce, rgcb, cached } => {
+            CellValuePatch::Formula { rgce, rgcb, cached, .. } => {
                 ensure!(
                     22usize
                         .checked_add(rgce.len())
@@ -2050,7 +2071,7 @@ fn rewrite_worksheet_patch_inner(
             "行号 {} 超出 BIFF8 65536 行上限",
             row + 1
         );
-        if rp.height_px.is_some() || rp.hidden.is_some() {
+        if rp.height_px.is_some() || rp.hidden.is_some() || rp.ixfe.is_some() {
             row_layout_by_row.insert(row as u16, rp);
         }
     }
@@ -2177,7 +2198,6 @@ fn rewrite_worksheet_patch_inner(
     let mut col_default_xfs = [None::<u16>; 256];
     let mut sheet_protected = false;
     let mut orig_dbcell_count = 0usize;
-    let mut saw_autofilter12 = false;
     let mut saw_unmodeled_af = false;
     let mut af_record_indices: Vec<usize> = Vec::new();
 
@@ -2264,11 +2284,14 @@ fn rewrite_worksheet_patch_inner(
                 }
                 prev_allows_ct_continue = false;
             }
-            AUTOFILTER12 => {
-                saw_autofilter12 = true;
+            CONTINUEFRT12 if af_record_indices.last().is_some_and(|&last| last + 1 == idx)
+                && idx > 0
+                && matches!(top_items[idx - 1], TopItem::Record { id, .. } if matches!(id, AUTOFILTER12 | CONTINUEFRT12)) =>
+            {
+                af_record_indices.push(idx);
                 prev_allows_ct_continue = false;
             }
-            FILTERMODE | AUTOFILTERINFO | AUTOFILTER => {
+            FILTERMODE | AUTOFILTERINFO | AUTOFILTER | AUTOFILTER12 => {
                 af_record_indices.push(idx);
                 if !crate::xls_autofilter::is_modeled_filter_record(*id, body) {
                     saw_unmodeled_af = true;
@@ -2317,11 +2340,11 @@ fn rewrite_worksheet_patch_inner(
     }
 
     // Fail closed if the caller modifies AutoFilter on a sheet containing unmodeled
-    // Excel 2007+ extended AutoFilter (`AUTOFILTER12 0x087E`) or malformed AutoFilter records.
+    // Excel 2007+ filter (a colour or dynamic `AUTOFILTER12`) or malformed AutoFilter records.
     if patch.autofilter.is_some() {
         ensure!(
-            !saw_autofilter12 && !saw_unmodeled_af,
-            "工作表包含扩展自动筛选（AUTOFILTER12）或未建模筛选记录，原包写回不支持修改该筛选，请另存为 .xlsx"
+            !saw_unmodeled_af,
+            "工作表包含颜色、动态等未支持的筛选条件，原包写回不支持修改该筛选，请另存为 .xlsx"
         );
     }
 
@@ -2338,8 +2361,14 @@ fn rewrite_worksheet_patch_inner(
             });
             if let Some(w_opt) = cp.width_px {
                 state.coldx = match w_opt {
-                    Some(px) => px_to_coldx(px),
-                    None => def_dx,
+                    Some(px) => {
+                        state.grbit |= crate::xls_layout::COL_USER_SET;
+                        px_to_coldx(px)
+                    }
+                    None => {
+                        state.grbit &= !crate::xls_layout::COL_USER_SET;
+                        def_dx
+                    }
                 };
             }
             if let Some(hidden) = cp.hidden {
@@ -2348,6 +2377,9 @@ fn rewrite_worksheet_patch_inner(
                 } else {
                     state.grbit &= !1;
                 }
+            }
+            if let Some(ixfe) = cp.ixfe {
+                state.ixfe = ixfe;
             }
             col_default_xfs[ci] = Some(state.ixfe);
         }
@@ -2639,11 +2671,14 @@ fn rewrite_worksheet_patch_inner(
                         rw + 1,
                         col + 1
                     );
-                    let in_array = finfo.array_rect.is_some()
+                    // A one-cell array goes away together with its cell.
+                    let own_array = finfo.array_rect == Some((rw, col, rw, col));
+                    let in_array = !own_array
+                        && (finfo.array_rect.is_some()
                         || finfo.ptg_exp.is_some_and(|h| array_hosts.contains(&h))
                         || array_rects
                             .iter()
-                            .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&rw) && (c1..=c2).contains(&col));
+                            .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&rw) && (c1..=c2).contains(&col)));
                     ensure!(
                         !in_array,
                         "原包写回暂不支持修改或清除数组公式单元格 ({}, {})",
@@ -2773,6 +2808,13 @@ fn rewrite_worksheet_patch_inner(
                     grbit &= !0x0020;
                 }
             }
+            if let Some(style) = rp.ixfe {
+                // The upper four bits describe borders, not the format.
+                let flags = u16le(&entry.body, 14)? & 0xF000;
+                let ixfe = style.unwrap_or(patch.default_cell_xf);
+                entry.body[14..16].copy_from_slice(&(flags | ixfe).to_le_bytes());
+                grbit = if style.is_some() { grbit | 0x0080 } else { grbit & !0x0080 };
+            }
             entry.body[12..14].copy_from_slice(&grbit.to_le_bytes());
         }
 
@@ -2841,9 +2883,9 @@ fn rewrite_worksheet_patch_inner(
                                     *sst_ref_delta += 1;
                                 }
                             }
-                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                            CellValuePatch::Formula { rgce, rgcb, array, cached } => {
                                 ensure_cell_unlocked(sheet_protected, xf_locked, base_xf)?;
-                                emitter.emit_formula(rw, col, target_xf, cached, rgce, rgcb)?;
+                                emitter.emit_formula(rw, col, target_xf, cached, rgce, rgcb, *array)?;
                             }
                         }
                     }
@@ -2920,7 +2962,7 @@ fn rewrite_worksheet_patch_inner(
                                             sst_ref_delta += 1;
                                         }
                                     }
-                                    CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                    CellValuePatch::Formula { rgce, rgcb, array, cached } => {
                                         ensure!(
                                             allow_formula_edits,
                                             "原包写回不改写公式单元格 ({}, {})",
@@ -2929,7 +2971,7 @@ fn rewrite_worksheet_patch_inner(
                                         );
                                         ensure_cell_unlocked(sheet_protected, xf_locked, orig_xf)?;
                                         emitter.emit_formula(
-                                            rw, col, target_xf, cached, rgce, rgcb,
+                                            rw, col, target_xf, cached, rgce, rgcb, *array,
                                         )?;
                                     }
                                 }
@@ -2996,14 +3038,14 @@ fn rewrite_worksheet_patch_inner(
                                                 i64::from(is_labelsst) - i64::from(was_labelsst);
                                         }
                                     }
-                                    CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                    CellValuePatch::Formula { rgce, rgcb, array, cached } => {
                                         ensure!(id != RSTRING, "原包写回不改写富文本内联单元格");
                                         ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
                                         if id == LABELSST {
                                             sst_ref_delta -= 1;
                                         }
                                         emitter.emit_formula(
-                                            rw, col, target_xf, cached, rgce, rgcb,
+                                            rw, col, target_xf, cached, rgce, rgcb, *array,
                                         )?;
                                     }
                                 }
@@ -3088,7 +3130,7 @@ fn rewrite_worksheet_patch_inner(
                                                     sst_ref_delta += 1;
                                                 }
                                             }
-                                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                            CellValuePatch::Formula { rgce, rgcb, array, cached } => {
                                                 ensure_cell_unlocked(
                                                     sheet_protected,
                                                     xf_locked,
@@ -3103,7 +3145,7 @@ fn rewrite_worksheet_patch_inner(
                                                     blank_run.clear();
                                                 }
                                                 emitter.emit_formula(
-                                                    rw, col, target_xf, cached, rgce, rgcb,
+                                                    rw, col, target_xf, cached, rgce, rgcb, *array,
                                                 )?;
                                             }
                                         }
@@ -3195,7 +3237,7 @@ fn rewrite_worksheet_patch_inner(
                                                     sst_ref_delta += 1;
                                                 }
                                             }
-                                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                            CellValuePatch::Formula { rgce, rgcb, array, cached } => {
                                                 ensure_cell_unlocked(
                                                     sheet_protected,
                                                     xf_locked,
@@ -3210,7 +3252,7 @@ fn rewrite_worksheet_patch_inner(
                                                     rk_run.clear();
                                                 }
                                                 emitter.emit_formula(
-                                                    rw, col, target_xf, cached, rgce, rgcb,
+                                                    rw, col, target_xf, cached, rgce, rgcb, *array,
                                                 )?;
                                             }
                                         }
@@ -5037,6 +5079,7 @@ mod tests {
             (5, 5),
             CellPatch {
                 value: CellValuePatch::Formula {
+                    array: false,
                     rgce: vec![0x1E, 0x2A, 0x00], // =42
                     rgcb: Vec::new(),
                     cached: Value::Number(42.0),
@@ -5059,6 +5102,7 @@ mod tests {
             (4, 5),
             CellPatch {
                 value: CellValuePatch::Formula {
+                    array: false,
                     rgce: vec![0x1E, 0x63, 0x00], // =99
                     rgcb: Vec::new(),
                     cached: Value::Number(99.0),
@@ -5119,6 +5163,7 @@ mod tests {
                 height_px: Some(Some(36.0)),
                 hidden: Some(true),
                 auto_height: None,
+                ixfe: None,
             },
         );
         patch.cols.insert(
@@ -5126,6 +5171,7 @@ mod tests {
             ColLayoutPatch {
                 width_px: Some(Some(140.0)),
                 hidden: Some(true),
+                ixfe: None,
             },
         );
         patch.merges = Some(vec![(10, 0, 11, 2), (12, 0, 12, 3)]);

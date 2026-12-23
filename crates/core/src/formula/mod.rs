@@ -27129,6 +27129,24 @@ pub fn eval_formula(wb: &Workbook, si: usize, formula: &str) -> FValue {
     }
 }
 
+/// Evaluate `node` as the formula at `at`, reading every other cell from its stored value.
+/// `None` when the result spans several cells.
+pub(crate) fn eval_scalar_on_cached_cells(
+    wb: &Workbook,
+    si: usize,
+    at: (u32, u32),
+    node: &Node,
+) -> Option<crate::Value> {
+    let stored = HashSet::new();
+    let mut calc = Calc::new(wb);
+    calc.scope = Some(&stored);
+    match calc.eval_node_at(node, si, at) {
+        FValue::Array(a) if a.rows * a.cols > 1 => None,
+        FValue::Array(a) => Some(from_fvalue(&a.get(0, 0))),
+        value => Some(from_fvalue(&value)),
+    }
+}
+
 /// 可取消、带截止时间的单条公式求值；若在求值期间被取消或超过截止时间则返回 `None`。
 pub fn eval_formula_cancelable(
     wb: &Workbook,

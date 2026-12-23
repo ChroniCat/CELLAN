@@ -457,7 +457,7 @@ pub struct Compiler<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TokenClass {
+pub(crate) enum TokenClass {
     /// Reference class (`0x2x` / `0x3x`): e.g. `ptgRefR (0x24)`, `ptgAreaR (0x25)`.
     Ref,
     /// Value class (`0x4x` / `0x5x`): e.g. `ptgRefV (0x44)`, `ptgAreaV (0x45)`.
@@ -475,6 +475,9 @@ enum FormulaContext {
     SheetScopedName,
     /// Sheetless workbook names use 3D references to the caller's sheet.
     WorkbookScopedName,
+    /// Worksheet formula stored in an `ARRAY (0x0221)` record: references are encoded as for
+    /// `Worksheet`, but operands never intersect implicitly.
+    ArrayFormula,
 }
 
 impl Compiler<'_> {
@@ -490,6 +493,11 @@ impl Compiler<'_> {
     }
 
     /// 编译工作表引用类公式（如 DV 列表引用；顶层采用 Reference 类 0x24/0x25，不强制 3D）。
+    /// Compile the body of an `ARRAY (0x0221)` record.
+    pub(crate) fn compile_array_into(&mut self, node: &Node, out: &mut Vec<u8>) -> Result<()> {
+        self.compile_root_into(node, TokenClass::Array, FormulaContext::ArrayFormula, out)
+    }
+
     pub fn compile_ref(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
         self.compile_root_into(node, TokenClass::Ref, FormulaContext::Worksheet, &mut out)?;
@@ -536,6 +544,20 @@ impl Compiler<'_> {
         fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let without_operator;
+        let node = if crate::implicit_cells::has_implicit(node) {
+            let ordinary = (ctx == TokenClass::Value && fctx == FormulaContext::Worksheet)
+                .then(|| crate::implicit_cells::ordinary_form(node))
+                .flatten();
+            without_operator = ordinary.unwrap_or_else(|| {
+                let mut node = node.clone();
+                crate::implicit_cells::with_single_calls(&mut node);
+                node
+            });
+            &without_operator
+        } else {
+            node
+        };
         self.emit_ctx(node, ctx, fctx, out)?;
         if matches!(node, Node::Binary(BinOp::Add | BinOp::Sub, ..)) {
             out.push(0x15); // A parenthesized root keeps the intermediate IEEE result.
@@ -550,6 +572,11 @@ impl Compiler<'_> {
         fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let ctx = if fctx == FormulaContext::ArrayFormula {
+            array_formula_class(node, ctx)
+        } else {
+            ctx
+        };
         match node {
             Node::Number(n) => {
                 if *n >= 0.0 && *n <= 65535.0 && n.fract() == 0.0 {
@@ -596,7 +623,9 @@ impl Compiler<'_> {
                         }
                         None => bail!("名称「{n}」没有定义，写不进 .xls"),
                     },
-                    FormulaContext::Worksheet | FormulaContext::SheetScopedName => {
+                    FormulaContext::Worksheet
+                    | FormulaContext::ArrayFormula
+                    | FormulaContext::SheetScopedName => {
                         let Some(idx) = self.names.lookup_in_sheet(n, self.cur_sheet) else {
                             bail!("名称「{n}」没有定义，写不进 .xls");
                         };
@@ -656,7 +685,16 @@ impl Compiler<'_> {
                 let ret_cls = func_token_class(&upper, ctx);
                 if let Some((idx, fixed)) = func_spec(&upper) {
                     for (i, a) in args.iter().enumerate() {
-                        let child_cls = arg_class(&upper, i, ctx);
+                        // Excel intersects array-class `CHOOSE` branches; it writes them as references.
+                        let child_cls = if ctx == TokenClass::Array
+                            && upper == "CHOOSE"
+                            && i > 0
+                            && is_reference_operand(a)
+                        {
+                            TokenClass::Ref
+                        } else {
+                            arg_class(&upper, i, ctx)
+                        };
                         self.emit_ctx(a, child_cls, fctx, out)?;
                     }
                     if (fixed != 0 && args.len() == usize::from(fixed))
@@ -825,7 +863,7 @@ impl Compiler<'_> {
                     out.extend_from_slice(&row.to_le_bytes());
                     out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
                 }
-                FormulaContext::Worksheet => {
+                FormulaContext::Worksheet | FormulaContext::ArrayFormula => {
                     out.push(match ctx {
                         TokenClass::Ref => 0x24,
                         TokenClass::Value => 0x44,
@@ -911,7 +949,7 @@ impl Compiler<'_> {
                     out.push(area3d_op);
                     out.extend_from_slice(&self.externs.same_sheet_ixti().to_le_bytes());
                 }
-                FormulaContext::Worksheet => {
+                FormulaContext::Worksheet | FormulaContext::ArrayFormula => {
                     out.push(match ctx {
                         TokenClass::Ref => 0x25,
                         TokenClass::Value => 0x45,
@@ -941,7 +979,7 @@ impl Compiler<'_> {
         // CELLAN evaluates a defined name's A1 at A1 regardless of the calling
         // cell. Excel interprets relative NAME bits as offsets from that cell.
         // Anchor the coordinates independently of how the sheet is selected.
-        if context != FormulaContext::Worksheet {
+        if !matches!(context, FormulaContext::Worksheet | FormulaContext::ArrayFormula) {
             return col;
         }
         let mut w = col & 0x3FFF;
@@ -1037,6 +1075,131 @@ impl Compiler<'_> {
     }
 }
 
+/// Operand class inside an array formula: nothing is value-class, and a reference-class slot
+/// (`SUM(…)`) keeps `Ref` only for operands that really are references.
+fn array_formula_class(node: &Node, ctx: TokenClass) -> TokenClass {
+    if ctx == TokenClass::Ref && is_reference_operand(node) {
+        TokenClass::Ref
+    } else {
+        TokenClass::Array
+    }
+}
+
+fn is_reference_operand(node: &Node) -> bool {
+    match node {
+        Node::Ref(_)
+        | Node::Range(..)
+        | Node::Name(_)
+        | Node::DynRange(..)
+        | Node::Intersect(..)
+        | Node::Union(_) => true,
+        Node::Func(name, _) => {
+            matches!(name.to_ascii_uppercase().as_str(), "INDEX" | "OFFSET" | "INDIRECT")
+        }
+        _ => false,
+    }
+}
+
+/// Wrap every multi-cell operand that Excel would reduce to one cell when `node` is stored as an
+/// ordinary (non-array) BIFF8 formula. Returns whether there was one: such a formula only keeps
+/// its array result when it is stored in an `ARRAY` record.
+pub(crate) fn apply_implicit_intersection(
+    node: &mut Node,
+    is_range_name: &dyn Fn(&str) -> bool,
+) -> bool {
+    intersect_operands(node, &IntersectRules { is_range_name, reference_functions: false })
+}
+
+/// What counts as a multi-cell operand besides a written-out range.
+pub(crate) struct IntersectRules<'a> {
+    pub(crate) is_range_name: &'a dyn Fn(&str) -> bool,
+    /// Also `INDEX(…,0,…)` and `OFFSET` with a size, which may return a range.
+    pub(crate) reference_functions: bool,
+}
+
+pub(crate) fn intersect_operands(node: &mut Node, rules: &IntersectRules) -> bool {
+    intersect_operand(node, TokenClass::Value, rules)
+}
+
+pub(crate) fn bare_func_name(upper: &str) -> &str {
+    upper
+        .strip_prefix("_XLFN._XLWS.")
+        .or_else(|| upper.strip_prefix("_XLFN."))
+        .unwrap_or(upper)
+}
+
+/// Can this `INDEX`/`OFFSET` call return several cells, judging by its arguments?
+fn returns_range(bare: &str, args: &[Node]) -> bool {
+    match bare {
+        "INDEX" => {
+            args.len() >= 2
+                && args[1..].iter().any(|arg| {
+                    matches!(arg, Node::Empty) || matches!(arg, Node::Number(n) if *n == 0.0)
+                })
+        }
+        "OFFSET" => args.len() >= 4,
+        _ => false,
+    }
+}
+
+fn intersect_operand(
+    node: &mut Node,
+    ctx: TokenClass,
+    rules: &IntersectRules,
+) -> bool {
+    let operator_ctx = if ctx == TokenClass::Array { ctx } else { TokenClass::Value };
+    let multi_cell = |node: &Node| match node {
+        Node::Range(a, b) => {
+            a.row != b.row || a.col != b.col || a.sheet2.is_some() || b.sheet2.is_some()
+        }
+        Node::Name(name) => (rules.is_range_name)(name),
+        Node::DynRange(..) => true,
+        _ => false,
+    };
+    if ctx == TokenClass::Value && multi_cell(node) {
+        let operand = std::mem::replace(node, Node::Empty);
+        *node = Node::Implicit(Box::new(operand));
+        return true;
+    }
+    match node {
+        Node::Unary(_, a) | Node::Percent(a) => intersect_operand(a, operator_ctx, rules),
+        Node::Binary(_, a, b) => {
+            // Both sides must be visited: no short circuit.
+            intersect_operand(a, operator_ctx, rules)
+                | intersect_operand(b, operator_ctx, rules)
+        }
+        Node::DynRange(a, b) | Node::Intersect(a, b) => {
+            intersect_operand(a, TokenClass::Ref, rules)
+                | intersect_operand(b, TokenClass::Ref, rules)
+        }
+        Node::Union(items) => items.iter_mut().fold(false, |hit, item| {
+            intersect_operand(item, TokenClass::Ref, rules) | hit
+        }),
+        Node::Func(name, args) => {
+            let upper = name.to_ascii_uppercase();
+            let bare = bare_func_name(&upper);
+            // These build an array themselves; an ordinary formula sees only its first element.
+            let array_source = ctx != TokenClass::Array
+                && (crate::is_native_dynamic_fn_name(bare)
+                    || bare == "TRANSPOSE"
+                    || (matches!(bare, "ROW" | "COLUMN") && args.first().is_some_and(multi_cell))
+                    || (ctx == TokenClass::Value
+                        && (func_returns_array(bare)
+                            || (rules.reference_functions && returns_range(bare, args)))));
+            let mut hit = array_source;
+            for (i, arg) in args.iter_mut().enumerate() {
+                hit |= intersect_operand(arg, arg_class(bare, i, ctx), rules);
+            }
+            if array_source {
+                let call = std::mem::replace(node, Node::Empty);
+                *node = Node::Implicit(Box::new(call));
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
 fn is_const_func(name: &str) -> bool {
     matches!(name, "PI" | "NOW" | "TODAY" | "TRUE" | "FALSE" | "NA" | "RAND")
 }
@@ -1082,7 +1245,7 @@ fn func_token_class(upper: &str, ctx: TokenClass) -> TokenClass {
 /// - Value-class params promote to `Array` when `parent_ctx == Array` so nested expressions and
 ///   scalar functions (`SEARCH`, `ISNUMBER`, `LEFT`, `COUNTIF` arg 1) evaluate element-wise inside
 ///   `SUMPRODUCT` without Excel injecting `@` implicit intersection.
-fn arg_class(upper: &str, idx: usize, parent_ctx: TokenClass) -> TokenClass {
+pub(crate) fn arg_class(upper: &str, idx: usize, parent_ctx: TokenClass) -> TokenClass {
     let val_or_arr = if parent_ctx == TokenClass::Array {
         TokenClass::Array
     } else {
@@ -1091,6 +1254,7 @@ fn arg_class(upper: &str, idx: usize, parent_ctx: TokenClass) -> TokenClass {
     match upper {
         // BIFF8 Array-class parameters
         "SUMPRODUCT" => TokenClass::Array,
+        "SINGLE" => TokenClass::Ref, // The `@` operator needs the range itself.
         "MDETERM" | "MINVERSE" | "TRANSPOSE" => {
             if idx == 0 {
                 TokenClass::Array

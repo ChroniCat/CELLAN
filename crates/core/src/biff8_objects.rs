@@ -217,6 +217,11 @@ pub(in crate::xlsx) fn restore(
     Ok(())
 }
 
+/// Whether pivot reports or the worksheet directory must be dealt with before columns move.
+pub(super) fn moves_columns_later(wb: &Workbook, layout: &WorkbookLayout) -> bool {
+    SheetOrder::changed(wb, layout) || wb.sheets.iter().any(|s| s.biff8_imports.is_some())
+}
+
 pub(super) fn needs_extension(
     wb: &Workbook,
     layout: &WorkbookLayout,
@@ -311,6 +316,7 @@ fn shift_original_rows(
     let mut edits = Vec::with_capacity(expected.sheets.len());
     let mut any_formula = false;
     let mut auto = !live.calc_manual;
+    let range_names = crate::xls_array::RangeNames::new(&expected);
     for (si, sh) in expected.sheets.iter().enumerate() {
         let idx = layout
             .sheet_by_name
@@ -333,6 +339,10 @@ fn shift_original_rows(
                             (pos.row, pos.col),
                             StructuralCellEdit::Formula {
                                 formula: expr.to_owned(),
+                                array: crate::xls_array::scalar_needs_array(
+                                    &expected, &range_names, si, (pos.row, pos.col), expr,
+                                    c.value().as_ref(),
+                                ),
                                 cached: c.value().into_owned(),
                             },
                         );
@@ -349,7 +359,7 @@ fn shift_original_rows(
     }
     if any_formula {
         ensure!(auto, "手动计算工作簿不能保证缓存更新");
-        ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
+        ensure!(!layout.recalc_malformed, "缺少可验证的自动重算记录");
     }
     let names = live
         .sheets
@@ -379,6 +389,7 @@ pub(super) fn stage(
     diag: LoadDiag,
     catalog: Option<Catalog>,
     raw: Option<Vec<u8>>,
+    columns: Option<&super::column_ops::ColumnPlan>,
 ) -> Result<([u8; 32], u64)> {
     layout.ensure_relocatable()?;
     let old_xfs = layout.xf_locked.len();
@@ -400,6 +411,7 @@ pub(super) fn stage(
             "原文件中的透视表缓存已变化，不能安全重写"
         );
         let same_reports = wb.biff8_row_ops.is_empty()
+            && columns.is_none()
             && !SheetOrder::changed(wb, &layout)
             && reports.len() == wb.pivots.len()
             && reports.iter().zip(&wb.pivots).all(|(old, current)| {
@@ -455,6 +467,16 @@ pub(super) fn stage(
     let mut original = physical.clone();
     original.sheets.truncate(order.original);
     original.pivots.clear();
+    if let Some(plan) = columns {
+        let added: HashSet<&str> =
+            physical.sheets[order.original..].iter().map(|s| s.name.as_str()).collect();
+        let plan = plan.iter().filter(|(n, _)| !added.contains(n.as_str())).cloned().collect();
+        data = super::column_ops::move_columns(&data, &base, &plan)?;
+        layout = WorkbookLayout::parse(&data)?;
+        base = load_biff_fast_for_stage(staged, &data, base.has_vba)?
+            .context("插删列后的公式无法完整解析，请另存为 .xlsx")?
+            .0;
+    }
     let structural = !original.biff8_row_ops.is_empty();
     if structural {
         let shifted = shift_original_rows(&data, &layout, &base, &original, false);
@@ -539,6 +561,7 @@ pub(super) fn stage(
         "保存后的工作表顺序不一致"
     );
     super::meta::apply_fixed_view_visibility_to_stream(&mut data, &final_layout, None, wb)?;
+    data = crate::biff8_results::refresh(data, &final_layout, wb)?;
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     sync_wps_etextdata_xfs_in_cf(&mut cf, &data, old_xfs, final_layout.xf_locked.len())?;
     order.sync_paper(&mut cf, final_layout.xf_locked.len())?;
@@ -588,7 +611,7 @@ pub(super) fn stage(
         &logical_styles,
         true,
         64 * 1024 * 1024,
-        structural,
+        structural || columns.is_some(),
         Some((&bytes, digest)),
         false,
     )

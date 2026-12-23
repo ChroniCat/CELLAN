@@ -12,6 +12,11 @@
 //!    view, edit, copy, and Save As `.xlsx` or genuine BIFF8 `.xls`, while blind
 //!    in-place `Ctrl+S` overwrite of the original pseudo-`.xls` file is blocked.
 
+#[path = "xls_pseudo_mhtml.rs"]
+mod mhtml;
+#[path = "xls_pseudo_tables.rs"]
+mod tables;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
@@ -38,6 +43,7 @@ const MAX_HTML_ROWSPAN: u32 = 10_000;
 pub(crate) enum PseudoXlsKind {
     SpreadsheetMl2003,
     HtmlTable,
+    WebArchive,
     Tsv,
     Csv,
 }
@@ -47,6 +53,7 @@ impl PseudoXlsKind {
         match self {
             Self::SpreadsheetMl2003 => "伪 XLS 兼容导入：SpreadsheetML 2003 XML（伪 .xls）",
             Self::HtmlTable => "伪 XLS 兼容导入：HTML 表格（伪 .xls）",
+            Self::WebArchive => "伪 XLS 兼容导入：单个文件网页 MHTML（伪 .xls）",
             Self::Tsv => "伪 XLS 兼容导入：制表符文本（伪 .xls）",
             Self::Csv => "伪 XLS 兼容导入：CSV 文本（伪 .xls）",
         }
@@ -56,6 +63,7 @@ impl PseudoXlsKind {
         match self {
             Self::SpreadsheetMl2003 => "SpreadsheetML 2003 XML",
             Self::HtmlTable => "HTML 表格",
+            Self::WebArchive => "单个文件网页 (MHTML)",
             Self::Tsv => "制表符分隔文本 (TSV)",
             Self::Csv => "分隔符文本 (CSV)",
         }
@@ -187,6 +195,12 @@ fn try_parse_pseudo_xls_bytes_with_control(
         );
     }
 
+    if let Some(archive) = mhtml::read(bytes) {
+        return Ok(parse_web_archive(&archive, file_stem, ctrl)?.map(|wb| {
+            finalize_pseudo_wb(wb, PseudoXlsKind::WebArchive, &archive.encoding_name, archive.damaged)
+        }));
+    }
+
     let Some(decoded) = decode_text_bytes(bytes) else {
         return Ok(None);
     };
@@ -202,6 +216,7 @@ fn try_parse_pseudo_xls_bytes_with_control(
                 wb,
                 PseudoXlsKind::SpreadsheetMl2003,
                 &decoded.encoding_name,
+                decoded.damaged,
             )));
         }
     }
@@ -213,14 +228,15 @@ fn try_parse_pseudo_xls_bytes_with_control(
                 wb,
                 PseudoXlsKind::HtmlTable,
                 &decoded.encoding_name,
+                decoded.damaged,
             )));
         }
     }
 
     // 3. Tab / Comma / Semicolon delimited text (strict anti-binary & tabular gates)
-    if !decoded.had_errors && !has_disallowed_binary_signature(&decoded.text, true, ctrl)? {
+    if !has_disallowed_binary_signature(&decoded.text, true, ctrl)? {
         if let Some((wb, kind)) = try_parse_delimited_workbook(&decoded.text, file_stem, ctrl)? {
-            return Ok(Some(finalize_pseudo_wb(wb, kind, &decoded.encoding_name)));
+            return Ok(Some(finalize_pseudo_wb(wb, kind, &decoded.encoding_name, decoded.damaged)));
         }
     }
 
@@ -231,6 +247,7 @@ fn finalize_pseudo_wb(
     mut wb: Workbook,
     kind: PseudoXlsKind,
     encoding_name: &str,
+    damaged: usize,
 ) -> (Workbook, LoadDiag) {
     if wb.sheets.is_empty() {
         wb.sheets.push(Sheet::new("Sheet1"));
@@ -251,6 +268,15 @@ fn finalize_pseudo_wb(
         ),
         true,
     );
+    if damaged > 0 {
+        diag.push(
+            None,
+            "Workbook",
+            "部分文字已损坏",
+            format!("文件里有 {damaged} 处字节无法识别，对应的文字已丢失或显示为“\u{fffd}”，请与原系统核对。"),
+            false,
+        );
+    }
     wb.load_incomplete = diag.has_fatal();
     wb.biff8_source = None;
     wb.office_source = None;
@@ -302,148 +328,98 @@ fn is_excluded_binary_magic(bytes: &[u8]) -> bool {
 struct DecodedText {
     text: String,
     encoding_name: String,
-    had_errors: bool,
+    /// Places that could not be decoded, shown as U+FFFD or left out.
+    damaged: usize,
+}
+
+impl DecodedText {
+    fn new(text: Cow<'_, str>, bad: bool, name: &str) -> Self {
+        let damaged = if bad { text.matches('\u{FFFD}').count().max(1) } else { 0 };
+        Self { text: text.into_owned(), encoding_name: name.into(), damaged }
+    }
 }
 
 fn decode_text_bytes(bytes: &[u8]) -> Option<DecodedText> {
+    decode_text_bytes_as(bytes, None)
+}
+
+/// `outer` is a charset named outside the text itself, as in a mail header.
+fn decode_text_bytes_as(
+    bytes: &[u8],
+    outer: Option<&'static encoding_rs::Encoding>,
+) -> Option<DecodedText> {
     if bytes.is_empty() {
         return None;
     }
-    // 1. UTF-8 BOM
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return match std::str::from_utf8(rest) {
-            Ok(s) => Some(DecodedText {
-                text: s.to_owned(),
-                encoding_name: "UTF-8 (BOM)".into(),
-                had_errors: false,
-            }),
-            Err(_) => {
-                if rest.contains(&0) {
-                    return None;
-                }
-                let (cow, _, bad) = encoding_rs::GB18030.decode(rest);
-                Some(DecodedText {
-                    text: cow.into_owned(),
-                    encoding_name: "GB18030".into(),
-                    had_errors: bad,
-                })
-            }
-        };
-    }
-
-    // 2. UTF-16LE / UTF-16BE BOM
+    // UTF-16 with a BOM
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         // Guard against UTF-32LE BOM (`FF FE 00 00`)
-        if rest.starts_with(&[0x00, 0x00]) && bytes.len() >= 4 {
+        if rest.starts_with(&[0x00, 0x00]) {
             return None;
         }
-        let (cow, bad) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
-        return Some(DecodedText {
-            text: cow.into_owned(),
-            encoding_name: "UTF-16LE".into(),
-            had_errors: bad,
-        });
+        let (text, bad) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        return Some(DecodedText::new(text, bad, "UTF-16LE"));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let (cow, bad) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
-        return Some(DecodedText {
-            text: cow.into_owned(),
-            encoding_name: "UTF-16BE".into(),
-            had_errors: bad,
-        });
+        let (text, bad) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        return Some(DecodedText::new(text, bad, "UTF-16BE"));
     }
+    let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let bytes = if bom { &bytes[3..] } else { bytes };
 
-    // 3. BOM-less UTF-16LE / UTF-16BE detection when NUL bytes are present
-    if bytes.contains(&0) {
+    let nuls = bytes.iter().filter(|&&b| b == 0).count();
+    if nuls > 0 {
         if let Some(le) = detect_bomless_utf16(bytes) {
             let (enc, name) = if le {
                 (encoding_rs::UTF_16LE, "UTF-16LE")
             } else {
                 (encoding_rs::UTF_16BE, "UTF-16BE")
             };
-            let (cow, bad) = enc.decode_without_bom_handling(bytes);
-            if !bad && !cow.contains('\0') {
-                return Some(DecodedText {
-                    text: cow.into_owned(),
-                    encoding_name: name.into(),
-                    had_errors: false,
-                });
+            let (text, bad) = enc.decode_without_bom_handling(bytes);
+            if !bad && !text.contains('\0') {
+                return Some(DecodedText::new(text, false, name));
             }
         }
-        // Raw NUL bytes outside valid UTF-16 -> binary data
-        return None;
+        // A few stray NUL bytes are left out, as Excel does. More of them mean binary data.
+        if nuls * 200 > bytes.len() {
+            return None;
+        }
+        let clean: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+        let mut text = decode_text_bytes_as(&clean, outer)?;
+        text.damaged += nuls;
+        return Some(text);
     }
 
-    // 4. Sniff declared charset from XML `encoding="..."` or HTML `<meta charset=...>`
-    let declared = sniff_declared_charset(&bytes[..bytes.len().min(4096)]);
-
-    if let Some(enc) = declared {
-        if enc == encoding_rs::UTF_8 {
-            return match std::str::from_utf8(bytes) {
-                Ok(s) => Some(DecodedText {
-                    text: s.to_owned(),
-                    encoding_name: "UTF-8".into(),
-                    had_errors: false,
-                }),
-                Err(_) => {
-                    // Mislabelled GBK/GB18030 bytes carrying a UTF-8 header
-                    let (cow, _, bad) = encoding_rs::GB18030.decode(bytes);
-                    Some(DecodedText {
-                        text: cow.into_owned(),
-                        encoding_name: "GB18030".into(),
-                        had_errors: bad,
-                    })
-                }
-            };
-        }
-        // Non-UTF-8 declared encoding (GB18030/GBK/GB2312/Big5/Windows-1252/Shift_JIS/...)
-        if let Ok(utf8_str) = std::str::from_utf8(bytes) {
-            // Pure ASCII is identical across encodings.
-            if bytes.is_ascii() {
-                return Some(DecodedText {
-                    text: utf8_str.to_owned(),
-                    encoding_name: enc.name().into(),
-                    had_errors: false,
-                });
+    let declared = outer.or_else(|| sniff_declared_charset(&bytes[..bytes.len().min(4096)]));
+    // Real UTF-8 is recognised whatever the header says: exporters often leave a stale
+    // `<meta charset="gb2312">`. A few damaged bytes must not turn the rest into garbage.
+    let gb = |enc| enc == encoding_rs::GB18030 || enc == encoding_rs::GBK;
+    if declared.is_none_or(|enc| enc == encoding_rs::UTF_8 || gb(enc)) && !bytes.is_ascii() {
+        let (mut valid, mut cjk, mut broken) = (0usize, false, 0usize);
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars().filter(|c| !c.is_ascii()) {
+                valid += 1;
+                cjk |= ('\u{4E00}'..='\u{9FFF}').contains(&c);
             }
-            // Common Chinese web-ERP bug: actual UTF-8 Chinese text with a stale `<meta charset="gb2312">`.
-            // Real GBK Chinese almost never decodes as valid UTF-8 with CJK Unified Ideographs.
-            if (enc == encoding_rs::GB18030 || enc == encoding_rs::GBK)
-                && utf8_str
-                    .chars()
-                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-            {
-                return Some(DecodedText {
-                    text: utf8_str.to_owned(),
-                    encoding_name: "UTF-8".into(),
-                    had_errors: false,
-                });
-            }
+            broken += usize::from(!chunk.invalid().is_empty());
         }
-        let (cow, _, bad) = enc.decode(bytes);
-        return Some(DecodedText {
-            text: cow.into_owned(),
-            encoding_name: enc.name().into(),
-            had_errors: bad,
-        });
-    }
-
-    // 5. No declared charset: valid UTF-8 first, else GB18030
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Some(DecodedText {
-            text: s.to_owned(),
-            encoding_name: "UTF-8".into(),
-            had_errors: false,
-        }),
-        Err(_) => {
-            let (cow, _, bad) = encoding_rs::GB18030.decode(bytes);
-            Some(DecodedText {
-                text: cow.into_owned(),
-                encoding_name: "GB18030".into(),
-                had_errors: bad,
-            })
+        let utf8 = if broken == 0 {
+            cjk || !declared.is_some_and(gb)
+        } else {
+            // GBK text decodes as UTF-8 only by chance.
+            cjk && valid > broken * 8
+        };
+        if utf8 {
+            let name = if bom { "UTF-8 (BOM)" } else { "UTF-8" };
+            return Some(DecodedText::new(String::from_utf8_lossy(bytes), broken > 0, name));
         }
     }
+    let enc = declared
+        .filter(|&enc| enc != encoding_rs::UTF_8 || bytes.is_ascii())
+        .unwrap_or(if bytes.is_ascii() { encoding_rs::UTF_8 } else { encoding_rs::GB18030 });
+    let (text, _, bad) = enc.decode(bytes);
+    let name = if bom && enc == encoding_rs::UTF_8 { "UTF-8 (BOM)" } else { enc.name() };
+    Some(DecodedText::new(text, bad, name))
 }
 
 /// Detect BOM-less UTF-16LE (`Some(true)`) or UTF-16BE (`Some(false)`).
@@ -559,7 +535,7 @@ fn extract_charset_token(s: &str) -> Option<&str> {
 }
 
 /// Reject texts containing NULs or unacceptable control-character density.
-/// When `strict == true` (used for TSV/CSV fallback), ANY disallowed C0 control byte rejects.
+/// Plain text (`strict`, used for TSV/CSV) may only have the odd damaged byte.
 fn has_disallowed_binary_signature(
     text: &str,
     strict: bool,
@@ -577,14 +553,8 @@ fn has_disallowed_binary_signature(
             return Ok(true);
         }
         if (code < 0x20 && !matches!(ch, '\t' | '\n' | '\r')) || code == 0x7F {
-            if strict {
-                return Ok(true);
-            }
             bad_ctrl += 1;
         } else if ch == '\u{FFFD}' {
-            if strict {
-                return Ok(true);
-            }
             rep_chars += 1;
         }
         checked += 1;
@@ -594,6 +564,9 @@ fn has_disallowed_binary_signature(
     }
     if checked == 0 {
         return Ok(true);
+    }
+    if strict {
+        return Ok((bad_ctrl + rep_chars) * 100 > checked);
     }
     // Reject files with >0.2% control bytes or >2% replacement chars even for markup sniffing.
     Ok(bad_ctrl * 500 > checked || rep_chars * 50 > checked)
@@ -2745,6 +2718,97 @@ fn decode_html_entities(s: &str) -> String {
     out
 }
 
+fn css_hides(css: &str) -> bool {
+    let is = |name: &str, value: &str| {
+        parse_css_prop(css, name).is_some_and(|v| {
+            v.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case(value))
+        })
+    };
+    is("display", "none") || is("visibility", "hidden")
+}
+
+/// Which markup of a cell the page does not show.
+struct Hidden<'a> {
+    rules: &'a HtmlCssRules,
+    /// Excel hides the part of a long text that does not fit its column; it still belongs to
+    /// the cell.
+    keep: bool,
+}
+
+impl<'a> Hidden<'a> {
+    fn new(html: &str, rules: &'a HtmlCssRules) -> Self {
+        Self { rules, keep: contains_ascii_ci(html, b"content=\"microsoft excel") }
+    }
+
+    fn tag(&self, tag: &str) -> bool {
+        html_has_attr(tag, b"hidden")
+            || html_attr_value(tag, b"style").is_some_and(|style| css_hides(&style))
+            || html_attr_value(tag, b"class").is_some_and(|class| {
+                let name = tag[1..].split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+                class.split_whitespace().any(|class| {
+                    let class = class.to_ascii_lowercase();
+                    let scoped = format!("{}.{class}", name.to_ascii_lowercase());
+                    [class, scoped]
+                        .iter()
+                        .any(|key| self.rules.classes.get(key).is_some_and(|css| css_hides(css)))
+                })
+            })
+    }
+
+    /// Where the hidden element opened by `inner[at..after]` ends.
+    fn skip(&self, inner: &str, at: usize, after: usize) -> Option<usize> {
+        let tag = &inner[at..after];
+        if self.keep || !self.tag(tag) || tag.ends_with("/>") {
+            return None;
+        }
+        let name: Vec<u8> = tag.as_bytes()[1..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        if name.is_empty() || matches!(name.as_slice(), b"br" | b"input" | b"img" | b"hr") {
+            return None;
+        }
+        let (mut depth, mut pos) = (1usize, after);
+        while let Some(rel) = inner[pos..].find('<') {
+            let from = pos + rel;
+            let rest = &inner.as_bytes()[from..];
+            let Some(len) = find_html_tag_close(&inner[from..]) else { break };
+            pos = from + 1;
+            if is_open_tag(rest, &name) {
+                depth += 1;
+                pos = from + len + 1;
+            } else if is_close_tag(rest, &name) {
+                depth -= 1;
+                pos = from + len + 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+        }
+        // Never closed: everything up to the end of the cell is hidden.
+        Some(inner.len())
+    }
+}
+
+/// The chosen option of a drop-down list, which is all of it that a page shows.
+fn selected_option(list: &str) -> &str {
+    let mut first = None;
+    let mut at = 0;
+    while let Some(from) = find_ascii_ci(&list[at..], b"<option").map(|r| at + r) {
+        let Some(len) = find_html_tag_close(&list[from..]) else { break };
+        let tag = &list[from..=from + len];
+        let body = &list[from + len + 1..];
+        let body = &body[..body.find('<').unwrap_or(body.len())];
+        if html_has_attr(tag, b"selected") {
+            return body.trim();
+        }
+        first.get_or_insert(body.trim());
+        at = from + len + 1;
+    }
+    first.unwrap_or("")
+}
+
 struct ExtractedInner {
     text: String,
     bold: bool,
@@ -2758,7 +2822,7 @@ struct ExtractedInner {
 /// Strip HTML tags inside a `<td>`/`<th>`, converting `<br>` and block closings to `\n`,
 /// decoding entities, collapsing raw source indentation whitespace, and harvesting
 /// basic inline semantic tags (`<b>`, `<i>`, `<u>`, `<s>`, `<font color>`, `<a href>`).
-fn extract_html_cell_inner(inner: &str) -> ExtractedInner {
+fn extract_html_cell_inner(inner: &str, hidden: &Hidden<'_>) -> ExtractedInner {
     let mut out = String::with_capacity(inner.len());
     let mut bold = false;
     let mut italic = false;
@@ -2800,6 +2864,18 @@ fn extract_html_cell_inner(inner: &str) -> ExtractedInner {
             };
             let tag = &inner[i..=i + gt_rel];
             let tb = tag.as_bytes();
+            if let Some(end) = hidden.skip(inner, i, i + gt_rel + 1) {
+                i = end;
+                continue;
+            }
+            if is_open_tag(tb, b"select") {
+                let from = i + gt_rel + 1;
+                let len = find_ascii_ci(&inner[from..], b"</select").unwrap_or(inner.len() - from);
+                out.push_str(selected_option(&inner[from..from + len]));
+                saw_text = true;
+                i = from + len;
+                continue;
+            }
             if is_open_tag(tb, b"br") {
                 out.push('\n');
             } else if is_close_tag(tb, b"p")
@@ -3197,19 +3273,104 @@ fn parse_html_workbook(
     file_stem: Option<&str>,
     ctrl: Option<&LoadControl>,
 ) -> Result<Option<Workbook>> {
-    check_load_cancelled(ctrl)?;
-    let css_rules = HtmlCssRules::parse_all(html);
-    let sheet_name = extract_html_sheet_name(html, file_stem);
-
     let mut wb = Workbook::new_blank();
     wb.sheets.clear();
-    let mut sheet = Sheet::new(sanitize_sheet_name(&sheet_name, &[], 0));
+    let mut formulas = HtmlFormulas::default();
+    let name = extract_html_sheet_name(html, file_stem);
+    if !parse_html_sheet(html, &name, &mut wb, &mut formulas, ctrl)? {
+        return Ok(None);
+    }
+    formulas.finish(&mut wb, ctrl)?;
+    Ok(Some(wb))
+}
+
+/// Every page of a web archive becomes a worksheet.
+fn parse_web_archive(
+    archive: &mhtml::Archive,
+    file_stem: Option<&str>,
+    ctrl: Option<&LoadControl>,
+) -> Result<Option<Workbook>> {
+    let mut wb = Workbook::new_blank();
+    wb.sheets.clear();
+    let mut formulas = HtmlFormulas::default();
+    let mut any = false;
+    for page in &archive.pages {
+        let name = page.name.clone().unwrap_or_else(|| extract_html_sheet_name(&page.html, file_stem));
+        if parse_html_sheet(&page.html, &name, &mut wb, &mut formulas, ctrl)? {
+            any = true;
+        } else if page.name.is_some() {
+            let name = sanitize_sheet_name(&name, &wb.sheets, wb.sheets.len());
+            wb.sheets.push(Sheet::new(name));
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    formulas.finish(&mut wb, ctrl)?;
+    Ok(Some(wb))
+}
+
+/// The columns a `<col>` stands for, and their width.
+fn html_col_width(tag: &str) -> (u32, Option<f32>) {
+    let span = html_attr_value(tag, b"span")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 256);
+    let width = html_attr_value(tag, b"width").and_then(|w| parse_css_length_px(&w)).or_else(|| {
+        html_attr_value(tag, b"style")
+            .and_then(|st| parse_css_prop(&st, "width"))
+            .and_then(|w| parse_css_length_px(&w))
+    });
+    (span, width)
+}
+
+/// Formulas that still need a result.
+#[derive(Default)]
+struct HtmlFormulas {
+    missing_cache: bool,
+    /// Cells whose text starts with `=`, as `(sheet, row, column, text)`.
+    typed: Vec<(usize, u32, u32, Arc<str>)>,
+}
+
+impl HtmlFormulas {
+    fn finish(self, wb: &mut Workbook, ctrl: Option<&LoadControl>) -> Result<()> {
+        if self.missing_cache {
+            check_load_cancelled(ctrl)?;
+            crate::formula::recalc_all(wb);
+        }
+        // `=hello world` is text that happens to start with `=`.
+        for (sheet, r, c, text) in self.typed {
+            if let Some(sheet) = wb.sheets.get_mut(sheet)
+                && sheet.value(r, c) == Value::Error(crate::formula::ErrKind::Name)
+            {
+                sheet.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Appends the tables of one page as a worksheet, if there are any.
+fn parse_html_sheet(
+    html: &str,
+    sheet_name: &str,
+    wb: &mut Workbook,
+    formulas: &mut HtmlFormulas,
+    ctrl: Option<&LoadControl>,
+) -> Result<bool> {
+    check_load_cancelled(ctrl)?;
+    let css_rules = HtmlCssRules::parse_all(html);
+    let hidden = Hidden::new(html, &css_rules);
+    let flat = tables::flatten(html, &hidden);
+    let html = flat.as_ref();
+
+    let mut sheet = Sheet::new(sanitize_sheet_name(sheet_name, &wb.sheets, wb.sheets.len()));
     sheet.loading = true;
 
     let default_style = CellStyle::default_dark();
     let mut total_cells = 0usize;
     let mut any_row_seen = false;
-    let mut any_formula_missing_cache = false;
+    let mut row_hidden = false;
 
     // Active `rowspan` column intervals within the current `<table>`:
     // strictly disjoint and kept sorted by `col_start` — O(1) memory per merged cell
@@ -3331,17 +3492,7 @@ fn parse_html_workbook(
                 break;
             };
             let tag = &html[i..=i + gt];
-            let span = html_attr_value(tag, b"span")
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(1)
-                .clamp(1, 256);
-            let width_px = html_attr_value(tag, b"width")
-                .and_then(|w| parse_css_length_px(&w))
-                .or_else(|| {
-                    html_attr_value(tag, b"style")
-                        .and_then(|st| parse_css_prop(&st, "width"))
-                        .and_then(|w| parse_css_length_px(&w))
-                });
+            let (span, width_px) = html_col_width(tag);
             if let Some(px) = width_px {
                 let px = px.clamp(12.0, 1200.0);
                 for offset in 0..span {
@@ -3372,6 +3523,7 @@ fn parse_html_workbook(
             row_has_cells = false;
             cur_col = 0;
             cur_row_css.clear();
+            row_hidden = hidden.tag(tag);
 
             if let Some(elem_css) = css_rules.elements.get("tr") {
                 cur_row_css.push_str(elem_css);
@@ -3442,6 +3594,7 @@ fn parse_html_workbook(
             if !in_row {
                 in_table = true;
                 in_row = true;
+                row_hidden = false;
                 cur_col = 0;
             }
             if cur_row >= crate::sync::MAX_ROWS {
@@ -3506,7 +3659,7 @@ fn parse_html_workbook(
 
             // Build cascaded CellStyle
             let mut cs = default_style.clone();
-            if table_has_border {
+            if table_has_border || html_has_attr(tag_head, tables::BORDER_MARK.as_bytes()) {
                 cs.set_all_borders(1, [0, 0, 0]);
             }
             if is_th {
@@ -3559,7 +3712,7 @@ fn parse_html_workbook(
                 apply_css_to_cell_style(&inline_style, &mut cs);
             }
 
-            let extracted = extract_html_cell_inner(inner);
+            let extracted = extract_html_cell_inner(inner, &hidden);
             if extracted.bold {
                 cs.bold = true;
             }
@@ -3580,17 +3733,32 @@ fn parse_html_workbook(
             }
 
             // Optional Excel HTML formula attribute `x:fmla="=SUM(A1:A5)"`
-            let formula = html_attr_value(tag_head, b"x:fmla")
+            let mut formula = html_attr_value(tag_head, b"x:fmla")
                 .filter(|f| !f.trim().is_empty())
                 .map(|f| {
                     let a1 = xmlss_r1c1_to_a1(&f, cell_r, cell_c);
                     std::sync::Arc::<str>::from(a1)
                 });
+            // Text that starts with `=` is a formula, as it is when Excel opens the page.
+            let typed = formula.is_none()
+                && cs.format.trim() != "@"
+                && !html_has_attr(tag_head, b"x:str")
+                && extracted.text.len() > 1
+                && extracted.text.starts_with('=')
+                && unwrap_excel_text_formula_literal(&extracted.text).is_none()
+                && crate::formula::parse(&extracted.text[1..]).is_ok();
+            if typed {
+                let text: Arc<str> = extracted.text.as_str().into();
+                formulas.typed.push((wb.sheets.len(), cell_r, cell_c, text.clone()));
+                formula = Some(text);
+            }
 
             // Determine cell value respecting `x:str`, `x:num`, `x:bool`, `x:err`, `mso-number-format:@`,
             // and leading-zero / >15-digit preservation.
             let mut quote_prefix = false;
-            let value = if let Some(err_s) = html_attr_value(tag_head, b"x:err") {
+            let value = if typed {
+                Value::Empty
+            } else if let Some(err_s) = html_attr_value(tag_head, b"x:err") {
                 crate::formula::ErrKind::from_text(err_s.trim())
                     .map(Value::Error)
                     .unwrap_or_else(|| Value::Text(extracted.text.clone().into()))
@@ -3639,7 +3807,7 @@ fn parse_html_workbook(
                                 src,
                                 &cs.format,
                                 wb.date_system,
-                                false,
+                                true,
                             );
                             quote_prefix = qp;
                             if cs.format.is_empty() {
@@ -3654,7 +3822,7 @@ fn parse_html_workbook(
                             &extracted.text,
                             &cs.format,
                             wb.date_system,
-                            false,
+                            true,
                         );
                         quote_prefix = qp;
                         if cs.format.is_empty() {
@@ -3667,7 +3835,7 @@ fn parse_html_workbook(
                 }
             } else {
                 let (v, auto_fmt, qp) =
-                    coerce_pseudo_text_cell(&extracted.text, &cs.format, wb.date_system, false);
+                    coerce_pseudo_text_cell(&extracted.text, &cs.format, wb.date_system, true);
                 quote_prefix = qp;
                 if cs.format.is_empty() {
                     if let Some(af) = auto_fmt {
@@ -3678,7 +3846,7 @@ fn parse_html_workbook(
             };
 
             if formula.is_some() && matches!(value, Value::Empty) {
-                any_formula_missing_cache = true;
+                formulas.missing_cache = true;
             }
 
             let has_content = !matches!(value, Value::Empty) || formula.is_some();
@@ -3690,6 +3858,9 @@ fn parse_html_workbook(
                     );
                 }
                 total_cells += 1;
+                if row_hidden {
+                    sheet.hidden_rows_user.insert_range(cell_r, cell_r);
+                }
                 sheet.set(cell_r, cell_c, Cell { value, formula });
             }
 
@@ -3720,17 +3891,13 @@ fn parse_html_workbook(
     }
 
     if !any_row_seen {
-        return Ok(None);
+        return Ok(false);
     }
 
     sheet.loading = false;
     sheet.edited = false;
     wb.sheets.push(sheet);
-    if any_formula_missing_cache {
-        check_load_cancelled(ctrl)?;
-        crate::formula::recalc_all(&mut wb);
-    }
-    Ok(Some(wb))
+    Ok(true)
 }
 
 // ============================================================================
@@ -4856,8 +5023,10 @@ mod tests {
             sh.hyperlinks.get(&(1, 2)).map(|h| h.target.as_str()),
             Some("https://tax.example.cn/fapiao")
         );
-        // Nested <table> inside <td> stays contained inside (1, 3)
-        assert_eq!(sh.value(1, 3), Value::Text("内嵌A\n内嵌B".into()));
+        // The cells of a nested <table> get rows of their own, as in Excel.
+        assert_eq!(sh.value(1, 3), Value::Text("内嵌A".into()));
+        assert_eq!(sh.value(2, 3), Value::Text("内嵌B".into()));
+        assert_eq!(sh.merges, vec![(1, 0, 2, 0), (1, 1, 2, 1), (1, 2, 2, 2)]);
         assert!((sh.cols.size(0) - 150.0).abs() < 0.5);
         assert!((sh.cols.size(1) - 120.0).abs() < 0.5);
         assert!((sh.rows.size(0) - 30.0).abs() < 0.5);

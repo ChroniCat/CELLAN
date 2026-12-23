@@ -1140,15 +1140,20 @@ fn deleting_link_target_then_saving_and_undoing_restores_exact_internal_location
         .get_mut(&(0, 0))
         .unwrap()
         .location = "Data!B9".into();
+    // Undo restores links, but a link edited afterwards is saved as edited.
     let previous = std::fs::read(&path).unwrap();
-    assert!(xlsx::save_atomic_with_receipt(&path, &unrelated).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    xlsx::save_atomic_with_receipt(&path, &unrelated).unwrap();
+    let (edited, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(edited.sheets[1].hyperlinks, unrelated.sheets[1].hyperlinks);
+    std::fs::write(&path, &previous).unwrap();
     let mut external = wb.clone();
     let changed = external.sheets[1].hyperlinks.get_mut(&(0, 0)).unwrap();
     changed.external = true;
     changed.target = "https://example.com/other.xls".into();
-    assert!(xlsx::save_atomic_with_receipt(&path, &external).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    xlsx::save_atomic_with_receipt(&path, &external).unwrap();
+    let (edited, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(edited.sheets[1].hyperlinks, external.sheets[1].hyperlinks);
+    std::fs::write(&path, &previous).unwrap();
     xlsx::save_atomic_with_receipt(&path, &wb)
         .unwrap()
         .apply_to(&mut wb);

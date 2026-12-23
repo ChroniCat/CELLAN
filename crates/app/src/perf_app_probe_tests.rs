@@ -2151,7 +2151,8 @@ fn phase2_filter_popup_background_meta_and_lightweight_snapshot_matches_sync() {
     assert_eq!(bg_meta.dates, sync_meta.dates);
     assert_eq!(bg_meta.fill_colors, sync_meta.fill_colors);
     assert_eq!(bg_meta.font_colors, sync_meta.font_colors);
-    assert_eq!(popup.list.items.len(), 15);
+    // 15 dates, and three of those numbers again in the cells that have no date format.
+    assert_eq!(popup.list.items.len(), 18);
 }
 
 #[test]

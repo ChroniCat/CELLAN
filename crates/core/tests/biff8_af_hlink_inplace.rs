@@ -579,7 +579,7 @@ fn biff8_autofilter_ptgname_stability_and_fail_closed_guards() {
     let af12_bytes_before = std::fs::read(&af12_xls).unwrap();
     wb12.sheets[0].filter = Some(Filter::new(0, 0, 5, 1));
     let err_af12 = format!("{:#}", xlsx::save_atomic(&af12_xls, &wb12).unwrap_err());
-    assert!(err_af12.contains("AUTOFILTER12"), "got: {err_af12}");
+    assert!(err_af12.contains("未支持的筛选条件"), "got: {err_af12}");
     assert_eq!(std::fs::read(&af12_xls).unwrap(), af12_bytes_before);
 }
 

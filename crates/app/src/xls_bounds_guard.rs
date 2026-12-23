@@ -519,6 +519,8 @@ pub(crate) fn check_tx_intent_bounds(
 
 /// Identifies structural transactions on a `biff8_source` `.xls` that succeed in
 /// memory (and remain `Ctrl+Z` undoable) but exceed BIFF8 in-place container patching.
+/// Whole rows and columns that are inserted or deleted are journalled in
+/// `biff8_row_ops` and saved in place, so they are not listed here.
 pub(crate) fn biff8_unsupported_structural_reason(
     wb: &Workbook,
     intent: &TxIntent,
@@ -526,18 +528,6 @@ pub(crate) fn biff8_unsupported_structural_reason(
     wb.biff8_source?;
     match intent {
         TxIntent::Transform(ct) | TxIntent::InsertWithBorders(ct) => match ct {
-            CoordTransform::AxisShift {
-                axis: Axis::Col,
-                delete: false,
-                band: None,
-                ..
-            } => Some("插入列"),
-            CoordTransform::AxisShift {
-                axis: Axis::Col,
-                delete: true,
-                band: None,
-                ..
-            } => Some("删除列"),
             CoordTransform::AxisShift {
                 band: Some(_),
                 delete: false,
@@ -554,17 +544,8 @@ pub(crate) fn biff8_unsupported_structural_reason(
             CoordTransform::AxisPermute {
                 axis: Axis::Row, ..
             } => Some("移动行"),
-            CoordTransform::MultiInsert {
-                axis: Axis::Col, ..
-            } => Some("批量插入列"),
             _ => None,
         },
-        TxIntent::StructuralWithCells {
-            op: Structural::InsertCols { .. } | Structural::DeleteCols { .. },
-            ..
-        } => Some("插删列"),
-        TxIntent::InsertCopiedAxis(ax) if ax.is_col => Some("插入复制列"),
-        TxIntent::DeleteColIntervals { .. } => Some("删除不连续列"),
         TxIntent::DeleteBandRowIntervals { .. } => Some("局部区域删除上移"),
         TxIntent::SheetTab(tab) if wb.has_vba => match tab {
             SheetTabIntent::Append { .. }

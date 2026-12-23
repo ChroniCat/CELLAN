@@ -1755,7 +1755,11 @@ pub(crate) fn is_foreign_shiftable_anchor(block: &str) -> bool {
     if !is_two && !is_one {
         return false;
     }
-    if is_picture_anchor(block) || is_chart_anchor(block) || is_slicer_or_timeline_anchor(block) {
+    if is_picture_anchor(block) {
+        // “链接到文件”的图片没有嵌入内容，不进图片列表，只能在这里随行列移动。
+        return block.contains(":link=\"") && !block.contains("embed=\"");
+    }
+    if is_chart_anchor(block) || is_slicer_or_timeline_anchor(block) {
         return false;
     }
     has_tag(block, "xdr:grpSp")
@@ -3065,7 +3069,7 @@ fn anchor_len(xml: &str) -> Option<usize> {
 }
 
 /// 替换锚点中的 `<xdr:from>...</xdr:from>` 或 `<xdr:to>...</xdr:to>` 坐标，保留前缀与其它元素。
-fn replace_anchor_point(block: &str, which: &str, pt: (u32, i64, u32, i64)) -> Option<String> {
+pub(crate) fn replace_anchor_point(block: &str, which: &str, pt: (u32, i64, u32, i64)) -> Option<String> {
     for prefix in ["xdr:", ""] {
         let open = format!("<{prefix}{which}>");
         let close = format!("</{prefix}{which}>");
@@ -3376,7 +3380,7 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
 }
 
 /// 取 <xdr:from> / <xdr:to> 里的四个整数（col, colOff, row, rowOff）
-fn anchor_points(block: &str) -> Option<((u32, i64, u32, i64), (u32, i64, u32, i64))> {
+pub(crate) fn anchor_points(block: &str) -> Option<((u32, i64, u32, i64), (u32, i64, u32, i64))> {
     let from = point_after(block, "from")?;
     let to = point_after(block, "to")?;
     Some((from, to))

@@ -11915,7 +11915,7 @@ mod tests {
             "松手后侧边栏不得自动向左回弹：after_drag={w_after_drag:.1}, after30={w_hold:.1}"
         );
 
-        // 4. 拖到最窄（240px 下限）后松手继续运行 15 帧，不得回弹
+        // 4. 拖到最窄（280px 下限）后松手继续运行 15 帧，不得回弹
         let drag_to = |app: &mut SheetApp, ppp: f32, cur_w: f32, target_w: f32| -> f32 {
             let start_x = screen.right() - cur_w;
             let end_x = screen.right() - target_w;
@@ -11948,8 +11948,8 @@ mod tests {
 
         let w_min = drag_to(&mut app, 1.0, w_hold, 230.0);
         assert!(
-            (w_min - 240.0).abs() <= 2.0,
-            "向右拖过下限时应收敛在 240px 附近：w_min={w_min:.1}"
+            (w_min - 280.0).abs() <= 2.0,
+            "向右拖过下限时应收敛在 280px 附近：w_min={w_min:.1}"
         );
         let mut w_min_hold = w_min;
         for _ in 0..15 {
@@ -12921,8 +12921,8 @@ mod tests {
 
         let _ = run_sidebar(&mut app, 1.0, vec![]);
         let out0 = run_sidebar(&mut app, 1.05, vec![]);
-        let field_rect = find_text_rect(&out0, &|t| t.contains("[Abc] 区域"))
-            .expect("应渲染第一个字段标签「[Abc] 区域」");
+        let field_rect = find_text_rect(&out0, &|t| t == "区域")
+            .expect("应渲染第一个字段标签「区域」");
         let row_zone_rect = find_text_rect(&out0, &|t| t.trim() == "行")
             .expect("应渲染「行」投放区标题");
         let start = field_rect.center();
@@ -12979,7 +12979,10 @@ mod tests {
             run_sidebar(app, time + 0.01, vec![pointer(false)])
         };
         let with_row = run_sidebar(&mut app, 1.4, vec![]);
-        let chip = find_text_rect(&with_row, &|text| text == "区域").expect("行区域字段");
+        // The field list above the zones shows the same name, so look below the zone title.
+        let mut zones = with_row;
+        zones.shapes.retain(|cs| cs.shape.visual_bounding_rect().min.y > row_zone_rect.max.y);
+        let chip = find_text_rect(&zones, &|text| text == "区域").expect("行区域字段");
         click(&mut app, chip.center(), egui::PointerButton::Secondary, 1.5);
         let menu = run_sidebar(&mut app, 1.6, vec![]);
         let move_to_column = find_text_rect(&menu, &|text| text == "移动到「列」").expect("右键移动命令");
@@ -12989,7 +12992,7 @@ mod tests {
         app.do_undo(false);
         assert_eq!(app.wb.pivots[0].spec.rows, [AxisField::plain(0)]);
         let list = run_sidebar(&mut app, 1.8, vec![]);
-        let field = find_text_rect(&list, &|text| text.contains("[Abc] 区域")).unwrap();
+        let field = find_text_rect(&list, &|text| text == "区域").unwrap();
         click(&mut app, field.center(), egui::PointerButton::Primary, 1.9);
         assert!(app.wb.pivots[0].spec.rows.is_empty(), "单击已勾选的字段名应移除字段");
     }

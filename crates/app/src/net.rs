@@ -19973,19 +19973,18 @@ mod tests {
         let style = sheetcore::style::CellStyle { bold: true, ..Default::default() };
         let id = wb.styles.intern(style.clone());
         for row in 0..2501 { wb.sheet_mut(0).set_style(row, 0, id); }
+        assert!(2501 > SNAPSHOT_PALETTE_STYLE_CHUNK, "the styles must not fit into one frame");
         host.seed_snapshot(&sheetcore::sync::Peer::new(1), &wb, Cursor {
             sheet: 0, row: 0, col: 0, site: 1, name: "Host".into(), color: 1, end_row: None, end_col: None,
         });
         let client = join(2, "Guest".into(), "Styles".into(), &format!("127.0.0.1:{port}"),
                           "style-room".into()).unwrap();
         let mut rows = std::collections::HashSet::new();
-        let mut batches = 0;
         let until = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let ev = client.events.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
             match ev {
                 NetEvent::Styles { snapshot: true, items, .. } => {
-                    batches += 1;
                     for (sheet, row, col, received) in items {
                         assert_eq!((sheet, col, &received), (0, 0, &style));
                         assert!(row < 2501 && rows.insert(row));
@@ -19995,7 +19994,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(batches > 1);
+        // The guest merges the frames before it hands them over, so only the cells count.
         assert_eq!(rows.len(), 2501);
     }
 
@@ -21816,6 +21815,7 @@ mod integrity_tests {
                 site: 1,
             })
             .collect();
+        let plain_bytes = serde_json::to_string(&Msg::Ops { ops: batch.clone() }).unwrap().len();
         host.broadcast_ops(batch);
 
         let mut v2_batch_bytes = 0usize;
@@ -21842,8 +21842,8 @@ mod integrity_tests {
         }
         assert!(v2_batch_bytes > 0 && v3_batch_bytes > 0, "v2/v3 双方均应收到完整 200 格广播批次");
         assert!(
-            v3_batch_bytes * 100 <= v2_batch_bytes * 78,
-            "混合房间同一 PreparedPayload 广播时 v3 线缆字节应比 v2 减少 ≥22%：v3={v3_batch_bytes}B vs v2={v2_batch_bytes}B"
+            v2_batch_bytes * 2 <= plain_bytes && v3_batch_bytes * 2 <= plain_bytes,
+            "混合房间广播时 v2（Deflate）与 v3（LZ4，压缩率略低但更快）线缆字节都应少于明文的一半：v3={v3_batch_bytes}B v2={v2_batch_bytes}B 明文={plain_bytes}B"
         );
     }
 
@@ -22572,7 +22572,7 @@ mod integrity_tests {
         drop(applying);
         let caught_up = host.current_watermark_cursor().unwrap();
         let receipt = |digest| sheetcore::sync::Biff8SaveReceipt {
-            prev_source: None, new_source: [digest; 32], committed_row_ops: Vec::new(),
+            prev_source: None, new_source: [digest; 32], committed_row_ops: Vec::new(), committed_col_ops: Vec::new(),
         };
         let old_hash = hex::encode(receipt(11).new_source);
         // Simulate completion after the UI has caught up. A physical receipt
@@ -22627,7 +22627,7 @@ mod integrity_tests {
             clock: 0, watermark_seq: None, ooxml_charts: Some(_), ooxml_revision: None, ..
         }));
         let biff = sheetcore::sync::Biff8SaveReceipt {
-            prev_source: None, new_source: [33; 32], committed_row_ops: Vec::new(),
+            prev_source: None, new_source: [33; 32], committed_row_ops: Vec::new(), committed_col_ops: Vec::new(),
         };
         let current = host.note_save_snapshot(2);
         assert!(current.is_some());
@@ -22658,7 +22658,7 @@ mod integrity_tests {
         host.notify_saved_receipt_with_digest(2, None, None, None, Some(other.clone()), None);
         assert_eq!(checkpoint(&other), None);
         let biff = sheetcore::sync::Biff8SaveReceipt {
-            prev_source: None, new_source: [22; 32], committed_row_ops: Vec::new(),
+            prev_source: None, new_source: [22; 32], committed_row_ops: Vec::new(), committed_col_ops: Vec::new(),
         };
         let biff_hash = hex::encode(biff.new_source);
         host.notify_saved_receipt_with_digest(2, Some(current), Some(biff), None, Some(other.clone()), None);

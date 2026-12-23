@@ -392,7 +392,7 @@ pub(crate) fn rewrite_zip_borrowed(
     if any_changed {
         #[cfg(unix)]
         std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
-        tmp.persist(path)?;
+        persist_staged(tmp, path)?;
     }
     Ok(())
 }
@@ -887,6 +887,37 @@ pub fn replace_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_busy_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        std::fs::write(&path, b"old").unwrap();
+        let staged = || {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(b"new").unwrap();
+            file
+        };
+        // Reading is shared, replacing is not, like a virus scanner does it.
+        let scan = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+
+        let held = scan();
+        assert!(persist_staged(staged(), &path).is_err(), "held for good");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        drop(held);
+
+        let held = scan();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        persist_staged(staged(), &path).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn calc_iteration_count_is_clamped_to_excel_limit() {
@@ -3648,6 +3679,40 @@ pub fn clear_stage() {
     });
 }
 
+/// Puts a finished temporary file in place of `path`. A virus scanner or the search indexer may
+/// hold a file that was just written for a moment, so a refused replacement is tried again.
+pub(crate) fn persist_staged(staged: impl Into<Staged>, path: &Path) -> std::io::Result<()> {
+    let Staged(mut staged) = staged.into();
+    let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+    loop {
+        match staged.persist(path) {
+            Ok(()) => return Ok(()),
+            Err(refused) => {
+                let busy = cfg!(windows) && matches!(refused.error.raw_os_error(), Some(5 | 32 | 33));
+                match waits.next().filter(|_| busy) {
+                    Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    None => return Err(refused.error),
+                }
+                staged = refused.path;
+            }
+        }
+    }
+}
+
+pub(crate) struct Staged(tempfile::TempPath);
+
+impl From<tempfile::TempPath> for Staged {
+    fn from(path: tempfile::TempPath) -> Self {
+        Self(path)
+    }
+}
+
+impl From<tempfile::NamedTempFile> for Staged {
+    fn from(file: tempfile::NamedTempFile) -> Self {
+        Self(file.into_temp_path())
+    }
+}
+
 /// 一次性落盘：写入/替换/删除都在这一遍里完成
 pub fn commit_stage(path: &Path) -> Result<usize> {
     commit_package(path, None, true)
@@ -3746,7 +3811,7 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     if path.exists() {
         std::fs::set_permissions(&temp, std::fs::metadata(path)?.permissions())?;
     }
-    temp.persist(path)?;
+    persist_staged(temp, path)?;
     Ok(count)
 }
 

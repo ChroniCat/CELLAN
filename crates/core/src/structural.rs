@@ -3179,6 +3179,8 @@ pub fn biff8_row_op(sheet_idx: usize, op: &Structural) -> Option<crate::model::B
     match *op {
         Structural::InsertRows { at, n } if n > 0 => Some(BiffRowOp::InsertRows { sheet_idx, at, count: n }),
         Structural::DeleteRows { at, n } if n > 0 => Some(BiffRowOp::DeleteRows { sheet_idx, at, count: n }),
+        Structural::InsertCols { at, n } if n > 0 => Some(BiffRowOp::InsertCols { sheet_idx, at, count: n }),
+        Structural::DeleteCols { at, n } if n > 0 => Some(BiffRowOp::DeleteCols { sheet_idx, at, count: n }),
         _ => None,
     }
 }
@@ -3512,6 +3514,11 @@ pub(crate) fn insert_cols_at_positions(wb: &mut crate::model::Workbook, sheet_id
         }
     }
     tx.apply_workbook_references(wb);
+    if wb.biff8_source.is_some() {
+        wb.biff8_row_ops.extend(positions.iter().rev().map(|&at| {
+            crate::model::BiffRowOp::InsertCols { sheet_idx, at, count: 1 }
+        }));
+    }
     if let Some(rows) = explicit_rows
         && rows != wb.sheets[sheet_idx].hidden_rows
     {

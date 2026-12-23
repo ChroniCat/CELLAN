@@ -686,7 +686,9 @@ pub(crate) fn set_deps(host: &mut impl RecalcSchedHost, new_deps: Arc<Deps>) {
 pub(crate) fn fresh_deps_for_worker(host: &mut impl RecalcSchedHost) -> Option<Arc<Deps>> {
     let flushed = flush_pending_dep_updates(host);
     let ctx = host.ctx_mut();
-    (ctx.calc.deps_built && flushed).then(|| ctx.calc.deps.clone())
+    // An empty graph beside existing formulas was built before those formulas arrived.
+    let outdated = ctx.calc.deps.is_empty() && ctx.wb.sheets.iter().any(|sheet| sheet.has_formulas());
+    (ctx.calc.deps_built && flushed && !outdated).then(|| ctx.calc.deps.clone())
 }
 
 /// Quiet window that coalesces a rapid burst of edits into one background wave. An isolated

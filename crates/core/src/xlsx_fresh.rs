@@ -7070,7 +7070,7 @@ pub(super) fn write(
     }
     out.finish()?.flush()?;
     drop(zip);
-    temp.persist(path)?;
+    crate::patch::persist_staged(temp, path)?;
     let empty_ncx = std::sync::Arc::new(crate::store::CellStyles::default());
     let rebuilt_non_canonical_xfs = if fresh_styles.is_some() {
         wb.sheets
@@ -8928,7 +8928,7 @@ pub(super) fn rebuild_from_base(
     }
     out.finish()?.flush()?;
     drop(zip);
-    temp.persist(target)?;
+    crate::patch::persist_staged(temp, target)?;
 
     Ok(FreshResult {
         styles: saved_styles,

@@ -219,6 +219,7 @@ pub(crate) fn encode_sheet_protection(perms: &crate::protection::ProtPerms) -> [
     let mut out = [0u8; 23];
     out[0..2].copy_from_slice(&SHEETPROTECTION.to_le_bytes());
     out[12..14].copy_from_slice(&0x0002u16.to_le_bytes()); // ISFPROTECTION
+    out[14] = 1; // MS-XLS §2.4.111 `reserved`: must be 1, otherwise Excel refuses the whole file.
     out[15..19].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     let mut bits = 0u32;
     if perms.edit_objects { bits |= 0x0001; }
@@ -545,6 +546,94 @@ pub(crate) fn scl_percent(body: &[u8]) -> Option<u16> {
         return None;
     }
     Some(((numerator * 100 + denominator / 2) / denominator) as u16)
+}
+
+/// Columns pushed out of the sheet by an insertion: Excel drops them when they hold formats
+/// only. `None` if nothing reaches beyond column IV.
+pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::model::Workbook> {
+    use crate::model::{CellRef, Sheet, Value};
+    const LIMIT: u32 = 256;
+    // Only a workbook read from an .xls: its columns ended at IV when it was opened.
+    let from_xls = wb.path.as_deref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("xls"));
+    if wb.biff8_source.is_none() && !from_xls {
+        return None;
+    }
+    let over = |s: &Sheet| {
+        s.col_styles.max_index().is_some_and(|c| c >= LIMIT)
+            || s.hidden_cols.intervals().last().is_some_and(|i| i.1 >= LIMIT)
+            || s.col_levels.keys().any(|&c| c >= LIMIT)
+            || s.merges.max_col().is_some_and(|c| c >= LIMIT)
+            || s.styles.max_coords().is_some_and(|(_, c)| c >= LIMIT)
+            || s.cols.custom_pairs().last().is_some_and(|p| p.0 >= LIMIT)
+            || s.filter.as_ref().is_some_and(|f| f.range.3 >= LIMIT)
+            || s.page.print_area.is_some_and(|a| a.3 >= LIMIT)
+    };
+    if !wb.sheets.iter().any(over) {
+        return None;
+    }
+    let mut wb = wb.clone();
+    for s in wb.sheets.iter_mut().filter(|s| over(s)) {
+        // Only what continues from column IV was pushed out. Anything else was put there.
+        let reach = |has: &dyn Fn(u32) -> bool| (LIMIT - 1..).take_while(|&c| has(c)).count() as u32;
+        let n = reach(&|c| s.col_styles.contains_key(&c));
+        if n > 1 {
+            s.col_styles.clear_range(LIMIT, LIMIT + n - 2);
+        }
+        let n = reach(&|c| s.hidden_cols.contains(&c));
+        if n > 1 {
+            s.hidden_cols.remove_range(LIMIT, LIMIT + n - 2);
+        }
+        let n = reach(&|c| s.col_levels.contains_key(&c));
+        s.col_levels.retain(|&c, _| c < LIMIT || c > LIMIT + n);
+        let n = reach(&|c| s.cols.custom_size_at(c).is_some());
+        if n > 1 {
+            let size = s.cols.default_size();
+            s.cols.set_many((LIMIT..LIMIT + n - 1).map(|c| (c, size)));
+        }
+        // Ranges end at column IV, unless that would lose a condition.
+        if let Some(filter) = &mut s.filter
+            && filter.range.1 < LIMIT
+            && !(LIMIT..=filter.range.3).any(|c| filter.has_active_on(c))
+        {
+            filter.range.3 = filter.range.3.min(LIMIT - 1);
+        }
+        if let Some(area) = &mut s.page.print_area
+            && area.1 < LIMIT
+        {
+            area.3 = area.3.min(LIMIT - 1);
+        }
+        if s.merges.max_col().is_some_and(|c| c >= LIMIT) {
+            s.merges = s
+                .merges
+                .iter()
+                .map(|&(r1, c1, r2, c2)| (r1, c1, r2, if c1 < LIMIT { c2.min(LIMIT - 1) } else { c2 }))
+                .collect();
+        }
+        let mut far: Vec<CellRef> = s.styles.iter().map(|(at, _)| at).filter(|at| at.col >= LIMIT).collect();
+        far.sort_unstable_by_key(|at| (at.row, at.col));
+        let mut gone: std::collections::HashSet<CellRef> = Default::default();
+        for at in far {
+            let left = CellRef::new(at.row, at.col - 1);
+            let joined = if at.col == LIMIT { s.styles.get(&left).is_some() } else { gone.contains(&left) };
+            if joined && matches!(s.value(at.row, at.col), Value::Empty) {
+                gone.insert(at);
+            }
+        }
+        for at in &gone {
+            s.styles.remove(at);
+        }
+    }
+    Some(wb)
+}
+
+/// The width Excel stores for a column of default width which needs a COLINFO for its format.
+pub(crate) const DEFAULT_COLDX: u16 = 9 * 256;
+/// `fUserSet`: somebody chose the width of the column.
+pub(crate) const COL_USER_SET: u16 = 0x0002;
+
+/// Whether a COLINFO only repeats the default width.
+pub(crate) fn has_default_width(body: &[u8]) -> bool {
+    u16le(body, 4) == Some(DEFAULT_COLDX) && u16le(body, 8).is_some_and(|bits| bits & COL_USER_SET == 0)
 }
 
 /// COLINFO uses 0x0100 for the default formatting of future columns.

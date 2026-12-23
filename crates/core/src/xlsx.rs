@@ -1015,12 +1015,13 @@ fn load_document_contents(
                         wb.biff8_source_file_sharing = wb.file_sharing.clone();
                         for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
                             sheet.biff8_origin = Some((pf.digest, ordinal));
+                            sheet.biff8_source_rich = sheet.rich.clone();
                         }
                         diag.push(
                             None,
                             "Workbook",
                             "BIFF8 原包写回",
-                            "已保留原文件。普通工作表中可修改单元格、添加工作表、创建常用布局的数据透视表和编辑批注。未保护工作表支持单独增删整行。".into(),
+                            "已保留原文件。普通工作表中可修改单元格、添加工作表、创建常用布局的数据透视表和编辑批注。未保护工作表支持增删整行、整列。".into(),
                             false,
                         );
                         if is_preserved_biff_reference_warning(&wb, &diag)
@@ -1105,6 +1106,7 @@ fn load_document_contents(
                     wb.biff8_source_file_sharing = wb.file_sharing.clone();
                     for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
                         sheet.biff8_origin = Some((digest, ordinal));
+                        sheet.biff8_source_rich = sheet.rich.clone();
                     }
                     diag.biff8_relocatable = cfb::open(path).ok().is_some_and(|mut cf| {
                         crate::biff8_cfb::check_relocatable_cfb(&mut cf, None, None, None).is_ok()
@@ -2190,6 +2192,7 @@ fn load_rust_inner_opts<'a>(
     drop(drawing_cache);
     crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
+    crate::implicit_cells::mark_loaded(&mut wb, true);
     if let Some(retained) = pending_retain {
         wb.package_revision.set(Some(retained));
     }
@@ -3044,6 +3047,9 @@ impl SaveReceipt {
                         committed.threads.as_ref().map(|s| sh.threads == *s),
                         &mut any_post_snapshot_dirty,
                     );
+                    if let Some(rich) = &committed.rich {
+                        sh.biff8_source_rich = rich.clone();
+                    }
                     reconcile_biff8_dirty_flag(
                         &mut sh.rich_dirty,
                         committed.rich.as_ref().map(|s| sh.rich == *s),
@@ -7769,6 +7775,7 @@ fn try_load_ooxml_from_memory(
     }
     crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
+    crate::implicit_cells::mark_loaded(&mut wb, true);
     for sheet in &wb.sheets {
         for (cref, view) in sheet.formula_cells() {
             let Some(fr) = view.formula_ref() else {
@@ -8118,10 +8125,10 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
                         && (has_unmodeled_hlinks
                             || crate::xls_hyperlink::encode_biff8_pair(r, c, h).is_some())
                 }))
-            && !sh.rich_dirty
+            && (!sh.rich_dirty || biff8::only_drops_rich_text(&sh.biff8_source_rich, &sh.rich))
             && !sh.page.watermark.is_active()
             && sh.deleted_charts.is_empty()
-            && sh.spilled.is_empty()
+            && !crate::xls_array::has_dynamic_spill(sh)
             && (!sh.cf_dirty || row_ops_active)
     })
 }
@@ -8332,7 +8339,7 @@ fn restore_grids(
     }
     out.finish()?.flush()?;
     drop(zip);
-    temp.persist(path)?;
+    crate::patch::persist_staged(temp, path)?;
     if missing_strings {
         crate::fixups::ensure_shared_strings_rel(path)?;
         crate::fixups::rebuild_content_types(path,base)?;
@@ -10170,7 +10177,7 @@ fn commit_stage_fast_inner(
     if path.exists() {
         std::fs::set_permissions(&temp, std::fs::metadata(path)?.permissions())?;
     }
-    temp.persist(path)?;
+    crate::patch::persist_staged(temp, path)?;
     Ok(count)
 }
 

@@ -826,8 +826,13 @@ fn ai_micro_harness_executes_multi_turn_sse_tool_loop_and_supports_undo() {
             }
             let sse_payload = if round_idx == 0 {
                 let c1 = serde_json::json!({"choices":[{"delta":{"reasoning_content":"先计算C列乘积","content":""}}]}).to_string();
-                let c2 = serde_json::json!({"choices":[{"delta":{"content":"<tool_call>{\"name\":\"fill_formula_range\",\"arguments\":{\"range\":\"C1:C3\",\"top_left_formula\":\"=A1*B1\"}}</tool_call>"}}]}).to_string();
-                format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+                let arguments = r#"{"range":"C1:C3","top_left_formula":"=A1*B1"}"#;
+                let c2 = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                    "index": 0, "id": "call_fill", "type": "function",
+                    "function": {"name": "fill_formula_range", "arguments": arguments},
+                }]}}]}).to_string();
+                let c3 = serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string();
+                format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n")
             } else {
                 let c1 = serde_json::json!({"choices":[{"delta":{"content":"已完成 C1:C3 公式填充，计算结果分别为 20、60、120。"}}]}).to_string();
                 format!("data: {c1}\n\ndata: [DONE]\n\n")
@@ -863,7 +868,15 @@ fn ai_micro_harness_executes_multi_turn_sse_tool_loop_and_supports_undo() {
     assert!(!app.ai.busy, "AI 多轮闭环未结束：status={}", app.ai.status_hint);
     let last = app.ai.messages.last().expect("assistant msg");
     assert_eq!(last.error, None, "不应有错误：{:?}", last.error);
-    assert!(last.reasoning.contains("先计算C列乘积"), "应保留思考链：{}", last.reasoning);
+    let reasoning: String = last
+        .timeline
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            crate::ai_agent::AiTimelineKind::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(reasoning.contains("先计算C列乘积"), "应保留思考链：{:?}", last.timeline);
     assert!(last.content.contains("已完成 C1:C3 公式填充"), "应返回汇总回复：{}", last.content);
     assert_eq!(last.undo_ids.len(), 1);
 
@@ -4231,7 +4244,8 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
     app.sel = (20, 11);
     app.sel_end = (20, 11);
     app.open_note_editor(Some(&ctx));
-    let win_id = egui::Id::new(("note_sticky_editor", 0usize, 20u32, 11u32));
+    let window_salt = crate::note_editor_dialog::note_editor_window_id(0, 20, 11);
+    let win_id = egui::Id::new(("dlgwin_id", window_salt)).with("area");
     let mut widths = Vec::new();
     for _ in 0..20 {
         let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);

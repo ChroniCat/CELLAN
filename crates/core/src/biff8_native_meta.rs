@@ -127,8 +127,6 @@ pub(super) fn ensure_biff8_wb_invariants(
 /// Pinpoint the first unsupported worksheet metadata mutation between `before` (disk
 /// BIFF8 baseline) and `after` (live sheet) so save errors explain the exact cause.
 pub(super) fn describe_biff8_sheet_metadata_drift(
-    base_wb: &Workbook,
-    wb: &Workbook,
     before: &Sheet,
     after: &Sheet,
 ) -> Option<&'static str> {
@@ -141,7 +139,7 @@ pub(super) fn describe_biff8_sheet_metadata_drift(
     if !same_biff8_cf_sheet(&before.cf, &after.cf) {
         return Some("条件格式规则");
     }
-    if before.rich != after.rich {
+    if !super::only_drops_rich_text(&before.rich, &after.rich) {
         return Some("单元格局部富文本格式");
     }
     if before.tab_color != after.tab_color || (after.tab_color_dirty && !before.tab_color_dirty) {
@@ -156,10 +154,10 @@ pub(super) fn describe_biff8_sheet_metadata_drift(
     if before.tables != after.tables {
         return Some("超级表（结构化表格）");
     }
-    if before.arrays != after.arrays {
+    if !crate::xls_array::same_multi_cell_arrays(before, after) {
         return Some("多单元格数组公式（CSE）");
     }
-    if !after.spilled.is_empty() {
+    if crate::xls_array::has_dynamic_spill(after) {
         return Some("动态数组溢出公式");
     }
     if before.sparklines != after.sparklines {
@@ -180,12 +178,10 @@ pub(super) fn describe_biff8_sheet_metadata_drift(
     if before.threads != after.threads {
         return Some("讨论批注");
     }
-    if !same_axis_styles(base_wb, wb, &before.row_styles, &after.row_styles)
-        || !same_axis_styles(base_wb, wb, &before.col_styles, &after.col_styles)
-        || before.rows.default_size() != after.rows.default_size()
+    if before.rows.default_size() != after.rows.default_size()
         || before.cols.default_size() != after.cols.default_size()
     {
-        return Some("整行/整列默认样式或默认行高列宽");
+        return Some("默认行高列宽");
     }
     if before.row_levels != after.row_levels
         || before.col_levels != after.col_levels

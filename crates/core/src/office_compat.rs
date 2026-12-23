@@ -1313,7 +1313,6 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                         }
                     }
                     0x0221 if body.len() >= 14 => {
-                        needs_office = true;
                         let cce = usize::from(u16::from_le_bytes([body[12], body[13]]));
                         if let Some(rgce) = body.get(14..14 + cce) {
                             match rgce_is_passive(rgce) {

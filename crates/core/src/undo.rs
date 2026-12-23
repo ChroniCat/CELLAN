@@ -9955,6 +9955,7 @@ fn restore_structure(
     target.audit_sheet_idx = current.audit_sheet_idx;
     target.source_part = current.source_part.clone();
     target.biff8_origin = current.biff8_origin;
+    target.biff8_source_rich = current.biff8_source_rich.clone();
     target.biff8_imports.clone_from(&current.biff8_imports);
     target.source_needs_dom_repair = current.source_needs_dom_repair;
     target.saved_cells.clone_from(&current.saved_cells);
@@ -10219,6 +10220,7 @@ fn restore_structure(
         restored.audit_sheet_idx = live_extra.audit_sheet_idx;
         restored.source_part = live_extra.source_part.clone();
         restored.biff8_origin = live_extra.biff8_origin;
+        restored.biff8_source_rich = live_extra.biff8_source_rich.clone();
         restored.biff8_imports.clone_from(&live_extra.biff8_imports);
         restored.source_needs_dom_repair = live_extra.source_needs_dom_repair;
         restored.saved_cells.clone_from(&live_extra.saved_cells);
@@ -10292,26 +10294,7 @@ fn restore_structure(
             &mut wb.biff8_row_ops,
             &expected.biff8_row_ops,
             &snap.biff8_row_ops,
-            |op| match *op {
-                crate::model::BiffRowOp::InsertRows {
-                    sheet_idx,
-                    at,
-                    count,
-                } => crate::model::BiffRowOp::DeleteRows {
-                    sheet_idx,
-                    at,
-                    count,
-                },
-                crate::model::BiffRowOp::DeleteRows {
-                    sheet_idx,
-                    at,
-                    count,
-                } => crate::model::BiffRowOp::InsertRows {
-                    sheet_idx,
-                    at,
-                    count,
-                },
-            },
+            |op| op.invert(),
         );
     } else if expected.pivot_shifts != snap.pivot_shifts {
         wb.pivot_shifts.clone_from(&snap.pivot_shifts);

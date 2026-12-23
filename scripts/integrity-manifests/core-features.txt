@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-features.txt (228 required regressions)
+# Domain data-integrity manifest: core-features.txt (required regressions)
 core-lib parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations
 core-lib parallel_budget::tests::nested_formula_and_data_pools_process_each_chunk_once
 core-lib parallel_budget::tests::reserves_ui_and_caller_without_penalizing_a_single_job
@@ -218,6 +218,12 @@ core-lib canvas_sync::tests::canvas_chart_free_size_wire_roundtrip_validation_an
 core-lib canvas_sync::tests::canvas_chart_style_surface_and_atomic_cross_sheet_move_patch_roundtrip
 core-lib charts::tests::chart_free_size_and_cell_fit_geometry_column_resize_structural_shift_and_xlsx_roundtrip
 core-lib charts::tests::chart_card_fill_outline_font_scale_ooxml_svg_print_and_cross_sheet_ref_roundtrip
+core-test:core_features ui20_pictures::a_picture_that_was_already_lost_does_not_block_saving
+core-test:core_features ui20_pictures::a_moved_picture_keeps_its_look_and_can_be_replaced
+core-test:core_features ui20_pictures::moving_a_picture_keeps_the_images_other_objects_use
+core-test:core_features ui20_pictures::objects_added_to_an_unprefixed_drawing_stay_readable
+core-lib chart_write::anchor_tests::a_chart_that_only_moved_keeps_its_offsets_and_declarations
+core-lib patch::tests::a_file_that_is_busy_for_a_moment_is_still_replaced
 core-lib audit_ops::tests::structural_summary_round_trips_and_ignores_other_text
 core-lib audit_ops::tests::inserting_a_row_keeps_untouched_cells_out_of_the_diff
 core-lib audit_ops::tests::cell_history_follows_the_data_across_inserts_and_deletes

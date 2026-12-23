@@ -1479,6 +1479,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
                 prev_source: Some(d0),
                 new_source: d1,
                 committed_row_ops: vec![op1],
+                committed_col_ops: Vec::new(),
             }),
         );
         assert_eq!(peer_b.wb.biff8_source, Some(d1));
@@ -2456,11 +2457,15 @@ fn xls_p1_realtime_grid_bounds_guard_blocks_overflow_and_unlocks_after_save_as_x
     );
 }
 
+/// Listed by name in `xls-p1-inplace-and-guards.txt`. Inserted columns are saved in place
+/// now; moved columns still pause autosave.
 #[test]
 fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors() {
     use sheetcore::model::SheetVisibility;
+    use sheetcore::refs::Axis;
     use sheetcore::structural::Structural;
-    use sheetcore::tx::{SheetTabIntent, TxIntent};
+    use sheetcore::transform::CoordTransform;
+    use sheetcore::tx::{InsertCopiedAxisIntent, SheetTabIntent, StyledCellWrite, TxIntent};
     use std::io::Write;
 
     let env = TestEnv::new("xls-p1-struct-notice");
@@ -2479,8 +2484,8 @@ fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors
     sheetcore::xls_write::write(&xls_path, &seed).unwrap();
     {
         let mut cf = cfb::open_rw(&xls_path).unwrap();
-        cf.create_storage("/VendorObjects").unwrap();
-        cf.create_stream("/VendorObjects/attachment")
+        cf.create_storage("/MsoDataStore").unwrap();
+        cf.create_stream("/MsoDataStore/Item1")
             .unwrap()
             .write_all(b"VENDOR_OPAQUE")
             .unwrap();
@@ -2510,16 +2515,84 @@ fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors
         SheetVisibility::Hidden
     );
 
-    // 2) InsertCols on `biff8_source` `.xls` succeeds in memory, immediately arms
-    //    `autosave_paused_for_format`, and posts the actionable `biff8_struct_ceiling` banner.
-    app.structural(Structural::InsertCols { at: 0, n: 1 });
-    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0));
+    // 2) Every way to insert or delete whole columns now saves in place without a warning.
+    let number = |n: f64| Cell { value: Value::Number(n), formula: None };
+    let copied = TxIntent::InsertCopiedAxis(Box::new(InsertCopiedAxisIntent {
+        sheet: 0,
+        is_col: true,
+        target: 0,
+        count: 1,
+        cells: vec![StyledCellWrite { row: 0, col: 0, cell: Some(number(7.0)), style: None }],
+        style_runs: Vec::new(),
+        merges: Vec::new(),
+        axis_sizes: vec![(0, 90.0)],
+        axis_styles: Vec::new(),
+        clear_source: None,
+    }));
+    let with_cells = TxIntent::StructuralWithCells {
+        sheet: 0,
+        op: Structural::InsertCols { at: 1, n: 1 },
+        writes: vec![StyledCellWrite { row: 0, col: 1, cell: Some(number(8.0)), style: None }],
+    };
+    let saves_in_place = |app: &mut SheetApp, what: &str, row: &[Option<f64>]| {
+        assert!(app.tasks.autosave_paused_for_format.is_none(), "{what}: autosave is paused");
+        assert!(!app.status.contains("暂停自动保存"), "{what}: {}", app.status);
+        assert!(app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("biff8_struct_ceiling")), "{what}");
+        app.save(false);
+        wait_for_saves_idle(app);
+        assert!(!app.wb.dirty, "{what}: {}", app.status);
+        let saved = sheetcore::xlsx::load(&xls_path).unwrap();
+        for (col, expected) in row.iter().enumerate() {
+            let expected = expected.map_or(Value::Empty, Value::Number);
+            assert_eq!(saved.sheets[0].value(0, col as u32), expected, "{what}: column {col}");
+        }
+        let mut container = cfb::open(&xls_path).unwrap();
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(
+            &mut container.open_stream("/MsoDataStore/Item1").unwrap(),
+            &mut kept,
+        )
+        .unwrap();
+        assert_eq!(kept, b"VENDOR_OPAQUE", "{what}");
+    };
+    app.structural(Structural::InsertCols { at: 0, n: 2 });
+    saves_in_place(&mut app, "insert", &[None, None, Some(10.0)]);
+    app.structural(Structural::DeleteCols { at: 1, n: 1 });
+    saves_in_place(&mut app, "delete", &[None, Some(10.0), None]);
+    app.execute_local_tx(copied, None, (0, 0, 0)).unwrap();
+    saves_in_place(&mut app, "copied column", &[Some(7.0), None, Some(10.0)]);
+    app.execute_local_tx(with_cells, None, (0, 0, 0)).unwrap();
+    saves_in_place(&mut app, "insert with cells", &[Some(7.0), Some(8.0), None, Some(10.0)]);
+    app.execute_local_tx(TxIntent::from_multi_insert(0, Axis::Col, vec![1, 3]), None, (0, 0, 0))
+        .unwrap();
+    saves_in_place(
+        &mut app,
+        "several inserts",
+        &[Some(7.0), None, Some(8.0), None, None, Some(10.0)],
+    );
+    app.execute_local_tx(
+        TxIntent::from_delete_col_intervals(0, vec![(0, 1), (3, 4)]),
+        None,
+        (0, 0, 0),
+    )
+    .unwrap();
+    saves_in_place(&mut app, "several deletions", &[Some(8.0), Some(10.0), None]);
+
+    // 3) Moving a column succeeds in memory, immediately arms `autosave_paused_for_format`,
+    //    and posts the actionable `biff8_struct_ceiling` banner.
+    app.execute_local_tx(
+        TxIntent::Transform(CoordTransform::from_axis_permute(0, Axis::Col, 1, 1, 0).unwrap()),
+        None,
+        (0, 0, 0),
+    )
+    .unwrap();
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
     assert!(
         app.tasks.autosave_paused_for_format.is_some(),
-        "InsertCols on biff8_source .xls must arm autosave_paused_for_format immediately"
+        "moving a column on biff8_source .xls must arm autosave_paused_for_format immediately"
     );
     assert!(
-        app.status.contains("插入列") && app.status.contains("暂停自动保存"),
+        app.status.contains("移动列") && app.status.contains("暂停自动保存"),
         "unexpected status: {}",
         app.status
     );
@@ -2528,11 +2601,11 @@ fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors
         .load
         .notice
         .as_ref()
-        .expect("InsertCols on biff8_source .xls must post immediate structural ceiling notice");
+        .expect("moving a column on biff8_source .xls must post immediate structural ceiling notice");
     assert_eq!(banner.tag, Some("biff8_struct_ceiling"));
     assert!(banner.detail.contains("另存为 .xlsx"));
 
-    // 3) Verify itemized `format_save_error_detail` fallback attribution for filter/CF/hyperlinks/names.
+    // 4) Verify itemized `format_save_error_detail` fallback attribution for filter/CF/hyperlinks/names.
     let mut probe_wb = app.wb.clone();
     probe_wb.sheets[0].filter_dirty = true;
     probe_wb.sheets[0].hyperlinks_dirty = true;

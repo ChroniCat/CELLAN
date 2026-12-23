@@ -703,6 +703,9 @@ pub struct PortableStructuralUndoDelta {
     pub pivots: Option<Box<PortablePivotsUndo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biff8_row_ops: Option<Vec<BiffRowOp>>,
+    /// Column operations of the same journal with their place in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub biff8_col_ops: Vec<(u32, BiffRowOp)>,
 }
 
 impl PortableStructuralUndoDelta {
@@ -1096,7 +1099,9 @@ impl PortableStructuralUndoDelta {
             }));
         }
         if before.biff8_source.is_some() && before.biff8_row_ops != reconstructed.biff8_row_ops {
-            out.biff8_row_ops = Some(before.biff8_row_ops.clone());
+            let (rows, cols) = crate::model::split_axis_ops(&before.biff8_row_ops);
+            out.biff8_row_ops = Some(rows);
+            out.biff8_col_ops = cols;
         }
 
         Ok(())
@@ -1327,7 +1332,13 @@ impl PortableStructuralUndoDelta {
         }
         if let Some(ops) = &self.biff8_row_ops
             && (ops.len() > MAX_BATCH_ITEMS
-                || !ops.iter().all(|op| op.is_valid_for_sheets(sheet_count)))
+                || !ops.iter().all(|op| op.is_valid_for_sheets(sheet_count) && !op.is_column()))
+        {
+            return false;
+        }
+        if self.biff8_col_ops.len() > MAX_BATCH_ITEMS
+            || !crate::model::valid_col_ops(&self.biff8_col_ops)
+            || !self.biff8_col_ops.iter().all(|(_, op)| op.is_valid_for_sheets(sheet_count))
         {
             return false;
         }
@@ -1786,7 +1797,7 @@ impl PortableStructuralUndoDelta {
         if let Some(ops) = &self.biff8_row_ops
             && wb.biff8_source.is_some()
         {
-            wb.biff8_row_ops.clone_from(ops);
+            wb.biff8_row_ops = crate::model::join_axis_ops(ops, &self.biff8_col_ops);
         }
         wb.dirty = true;
     }

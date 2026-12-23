@@ -74,10 +74,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 | 纯原生 BIFF8 读写 | `xls_read.rs`、`xls_write.rs`、`xls_formula.rs` | 数值/文本/布尔/错误、样式/字体/边框/填充/数字格式、合并单元格、行列尺寸与隐藏、冻结窗格、批注（`NOTE`/`TXO`）、超链接（`HLINK`）、公式（含 3D 引用、`NAME` 3D 引用与作用域感知 `NameSpace`、`0x3A/0x5A/0x7A` 三类操作数）、`SHRFMLA` 容错与 `CONTINUE` 续块。 |
 | 高频办公对象（M2） | `xls_print_names.rs`、`xls_autofilter.rs`、`xls_cf.rs`、`xls_table.rs` | `Print_Area` / `Print_Titles`（兼容 Excel 内置名与 WPS 12.0 字面量）、`HPageBreaks`、`AutoFilter`（`_FilterDatabase`/`FILTERMODE`/`AUTOFILTERINFO`/`AUTOFILTER`）、条件格式（`CONDFMT`/`CF`/`CFEx`）、数据验证（`DVAL`/`DV`）、表格对象（`FeatHdr11`/`Feature11`/`Feature12`/`List12`，含 `totals_row` 与 WPS 重存 `Feature12` 升级兼容）。 |
 | 复杂原包无损写回（M1/M3） | `biff8_native.rs`、`biff8_reloc.rs`、`biff8_rowblock.rs`、`biff8_structural.rs` | 支持任意长度文本编辑（`SST`+`CONTINUE`+`EXTSST` 自动重算与 `BOUNDSHEET`/`INDEX`/`DBCELL` 重定位）、常量/布尔/错误/清空/空白补写（含 `MULRK`/`MULBLANK` 拆分）、未锁定表整行 `InsertRows`/`DeleteRows` 及新行常量与独立公式写入，同步重定位 `FORMULA`/`SHRFMLA`、跨表 3D 引用、全局 `NAME`、透视表源区 `DCONREF`、图表 `BRAI`、`MERGEDCELLS`、`CONDFMT`/`CF`/`CFEx`、`DVAL`/`DV`、`Feature11`/`Feature12`、`HLINK`、`NOTE`、`HPageBreaks`、`PANE`/`SELECTION` 与 `MSODRAWING` Escher `ClientAnchor`，逐字节保留 `/ETExtData`、`/_SX_DB_CUR/*`、`/_VBA_PROJECT_CUR/*`、`/MsoDataStore/*`。 |
+| 原包整列增删与整行整列格式 | `biff8_columns.rs`、`biff8_column_ops.rs`、`biff8_axis_styles.rs` | 未锁定表 `InsertCols`/`DeleteCols`，可与整行增删和内容编辑混用。先在原数据流里移动列，再重新读入并与当前工作簿比对，其余差异交给常规写回。同步移动单元格、共享公式、跨表引用、`NAME`、`DCONREF`、图表 `BRAI`、`COLINFO`、合并区、冻结窗格、批注、筛选、条件格式、数据验证、超链接、`Feature11`/`Feature12` 与图形锚点。整行整列格式写入 `ROW`/`COLINFO`，已有单元格记录同时更新。 |
+| 原包合计缓存 | `biff8_results.rs` | 改数后把受影响公式的新结果写回原文件，直接读取文件的程序不再取到旧值。 |
 | WPS 扩展样式槽多于主样式表的 `.xls` | `biff8_cfb.rs`、`biff8_native.rs` | 对仅含普通工作表的原包，校验主表 `XFCRC`、样式引用及重定位条件。通过后按现有权限编辑数值、文本或增删整行，原样保留 `/ETExtData`。需要追加主样式或改写工作表目录时须另存为 `.xlsx`。 |
 | 新增报表与批注 | `biff8_objects.rs`、`biff8_added_sheets.rs`、`biff8_sheet_order.rs`、`biff8_pivot.rs`、`biff8_pivot_storage.rs`、`biff8_note_add.rs` | 在普通工作表之间插入新表、写入多个工作表数据源的原生透视表及缓存、增删和修改传统批注、保留 CELLAN 对话。适用范围见下节。 |
 | BIFF8 加密与口令兼容 | `crypto_biff.rs` | 支持 Standard RC4、128 位 CryptoAPI RC4、Legacy XOR 及 `VelvetSweatshop` 透明解密；写回超过 15 字符或含非 ASCII 的 Legacy XOR 口令时自动升级为 128 位 CryptoAPI RC4。 |
-| 伪 `.xls` 兼容导入（M3） | `xls_pseudo.rs` | 严格仅在非 CFB（非 `D0 CF 11 E0`）且非 ZIP（非 `PK\x03\x04`）的 `.xls` 上触发；支持 HTML `<table>`、多表 SpreadsheetML 2003 XML、TSV/CSV；自动探测 UTF-8 BOM / UTF-16LE/BE / `<meta charset>` / XML `encoding` / UTF-8 / GB18030，保留前导零（如 `001234`）与 >15 位长编号（银行卡/身份证/20 位电票号）；强制 `fatal: true` + `load_incomplete = true` 保护原件，支持另存 `.xlsx` 或真 BIFF8 `.xls`。 |
+| 伪 `.xls` 兼容导入（M3） | `xls_pseudo.rs`、`xls_pseudo_tables.rs`、`xls_pseudo_mhtml.rs` | 严格仅在非 CFB（非 `D0 CF 11 E0`）且非 ZIP（非 `PK\x03\x04`）的 `.xls` 上触发；支持 HTML `<table>`（嵌套表格按 Excel 的方式展开成独立单元格，不导入隐藏内容，`="00123"` 按文本读取）、多工作表 MHTML、多表 SpreadsheetML 2003 XML、TSV/CSV；个别坏字节只影响所在文字并提示；自动探测 UTF-8 BOM / UTF-16LE/BE / `<meta charset>` / XML `encoding` / UTF-8 / GB18030，保留前导零（如 `001234`）与 >15 位长编号（银行卡/身份证/20 位电票号）；强制 `fatal: true` + `load_incomplete = true` 保护原件，支持另存 `.xlsx` 或真 BIFF8 `.xls`。 |
 
 ---
 
@@ -140,12 +142,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
    - 目标工作表开启保护（`PROTECT`/`PASSWORD`/`FEAT isf=2`）或工作簿开启结构保护/共享密码保护；
    - 目标工作表含数据透视表落地区（`SXVIEW`）且位于或受行移位影响；
    - `DeleteRows` 命中批注 `NOTE`、`MSODRAWING` 非绝对锚定图形/图片、`MERGEDCELLS` 合并区、`DCONREF`/`_FilterDatabase`/`Feature11` 表头或汇总行；
-   - 目标工作表存在未完整支持原包行移位的 `CF12`/`CondFmt12`/`AUTOFILTER12`、`SCENARIO`/`SCENMAN`（方案管理器）或与移位区域重叠的 `ARRAY`/`TABLE` 记录；
+   - 目标工作表存在未完整支持原包行移位的 `CF12`/`CondFmt12`/`AUTOFILTER12`、`SCENARIO`/`SCENMAN`（方案管理器）或与移位区域重叠的多格 `ARRAY`、`TABLE` 记录（只占一格的 `ARRAY` 随所在行删除）；
+   - 整列增删在受保护、有允许编辑区域、含方案或未支持筛选条件的工作表上拒写，会移动透视表或模拟运算表、切开数组公式、改变超级表的列时也拒写；
    - 移位后任一坐标超过 BIFF8 物理上限（65,536 行 / 256 列），或新公式需要扩展全局 `EXTERNSHEET`/`_xlfn.*` `NAME` 表。
 7. **伪 `.xls` 文件保护边界（C14，`M4-10`）**：
    - 任何非 CFB / 非 ZIP 的伪 `.xls`（HTML 表格、SpreadsheetML 2003 XML、TSV/CSV）打开后一律挂 `fatal: true` 兼容诊断并置 `load_incomplete = true`，**禁止直接 `Ctrl+S` 覆盖原文件**，用户可正常查看、编辑、复制并另存为标准 `.xlsx` 或全新真 BIFF8 `.xls`；
    - 真实 BIFF8（`D0 CF 11 E0`）与改后缀 `.xlsx`（`PK\x03\x04`）绝不被伪 `.xls` 分支劫持；损坏 CFB、随机二进制、PDF/PNG/JSON、普通文本及非表格 XML 一律拒绝导入。
 8. **原生写出器的 BIFF8 格式固有限制**：
    - `.xls` 物理上限 65,536 行 × 256 列、最多 255 张工作表；
-   - 不支持原生线程式批注（CELLAN 对话保存方式见第 3.1 节）、动态数组 `#` / `@` 隐式交集、页面水印、奇偶/首页不同页眉页脚、CELLAN 审计链、现代加密密码或结构化引用公式的表格计算列——上述特性会通过 `xls_write::lossy_features` / `compatibility_warnings` 显式提示受影响工作表与对象，且逐块/逐表写出其余受支持的经典条件格式（含超过 3 条规则按 MS-XLS §2.4.58 自动拆分为 `ccf <= 3` 的多条 `CONDFMT`）与普通超级表；
+   - 不支持原生线程式批注（CELLAN 对话保存方式见第 3.1 节）、动态数组 `#` 引用、页面水印、奇偶/首页不同页眉页脚、CELLAN 审计链、现代加密密码或结构化引用公式的表格计算列——上述特性会通过 `xls_write::lossy_features` / `compatibility_warnings` 显式提示受影响工作表与对象，且逐块/逐表写出其余受支持的经典条件格式（含超过 3 条规则按 MS-XLS §2.4.58 自动拆分为 `ccf <= 3` 的多条 `CONDFMT`）与普通超级表；
+   - 数组运算公式（如 `=SUM(B1:B3*C1:C3)`）和 `Ctrl+Shift+Enter` 数组公式写成 `ARRAY (0x0221)` 记录（`xls_array.rs`），Excel 打开后结果不变。动态数组溢出改存为固定区域的数组公式并提示。旧文件里仍显示隐式交集结果的公式保持普通公式。模拟运算表仍只保留计算结果；
+   - 普通公式记录里当作单个值使用的区域只取本行或本列一格（`=B:B*2`）。打开 `.xls` 和 `.xlsx` 时按 Excel 的做法显示为 `=@B:B*2`（`implicit_cells.rs`），重算后数值不变，保存时去掉 `@` 还原成普通公式。缓存值证明原公式按整个区域计算的（旧版 CELLAN 存的 `=SUM(B1:B3*C1:C3)`）保持原样。
+   - 原包写回不要求 `INDEX` 和 `RECALCID` 记录，因此 CELLAN 自己写出的、含名称或批注的 `.xls` 也能正常编辑。缺 `RECALCID` 时 Excel 打开必定重算。
+   - 筛选勾选 3 项以上和按年月日勾选写成 `AUTOFILTER12`/`CONTINUEFRT12`，每列最多 10,000 项。按颜色和动态条件筛选仍须另存为 `.xlsx`；
+   - 插入列把格式推出第 256 列时舍去这部分格式，与 Excel 一致。推出的是数据时拒绝保存；
+   - 自定义数字格式最多 206 种（Excel 的实际上限），超出时拒绝保存并提示；没有 `FORMAT` 记录的内置编号 27–36、37–44、50–58 按简体中文区域显示；
+   - WPS 留下的错误 `EXTSST` 指针不再妨碍保存，保存时一并修正；局部变色、加粗的文字格可以直接改写；
    - **BIFF8 `ROW.fDyZero` 单比特隐藏语义（活动 AutoFilter 与手动隐藏行叠加边界）**：BIFF8 二进制 `ROW` 记录仅提供单一隐藏标志位 `fDyZero`（`grbit & 0x0020`），不像 OOXML 那样区分「手工隐藏」与「筛选隐藏」两个独立位；因此当同一活动自动筛选区域内既有活动筛选条件又存在手工隐藏行时，写出并重读 `.xls` 后，落在活动筛选数据区内的被隐藏行会按活动筛选条件重新归类（清除筛选后可能一并恢复可见，或无法与筛选隐藏精确区分）。如需在活动筛选区严格区分手工隐藏与筛选隐藏，建议保存为 `.xlsx`。

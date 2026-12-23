@@ -1370,6 +1370,9 @@ pub struct CellShiftOverlay {
     /// 宿主相对于 `biff8_source` 尚未写回磁盘的整行增删记录（供共享盘成员顺延接管时无损写回）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     biff8_row_ops: Vec<crate::model::BiffRowOp>,
+    /// 同一记录中的整列增删，附其在完整记录里的位置。单独成字段，只认识整行操作的旧版会忽略它。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    biff8_col_ops: Vec<(u32, crate::model::BiffRowOp)>,
     /// 宿主当前绑定的 OOXML（`.xlsx`/`.xlsm`）原文件 SHA-256 摘要（非 OOXML、未命名、已签名或旧版宿主省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ooxml_source: Option<[u8; 32]>,
@@ -1889,7 +1892,7 @@ impl CellShiftOverlay {
             || (wb.names_dirty && self.names != wb.names)
             || (wb.protection_dirty && (!self.has_gen6_metadata || self.wb_protection != wb.protection))
             || (wb.links_removed && !self.links_removed)
-            || (!wb.biff8_row_ops.is_empty() && self.biff8_row_ops != wb.biff8_row_ops)
+            || (!wb.biff8_row_ops.is_empty() && self.biff8_row_ops() != wb.biff8_row_ops)
         {
             return false;
         }
@@ -2059,8 +2062,9 @@ impl CellShiftOverlay {
         self.biff8_source
     }
 
-    pub fn biff8_row_ops(&self) -> &[crate::model::BiffRowOp] {
-        &self.biff8_row_ops
+    /// Row and column operations in the order in which they were made.
+    pub fn biff8_row_ops(&self) -> Vec<crate::model::BiffRowOp> {
+        crate::model::join_axis_ops(&self.biff8_row_ops, &self.biff8_col_ops)
     }
 
     pub fn ooxml_source(&self) -> Option<[u8; 32]> {
@@ -2221,6 +2225,7 @@ impl CellShiftOverlay {
             .saturating_add(self.pivot_calc_fields.len())
             .saturating_add(self.pivot_shifts.len())
             .saturating_add(self.biff8_row_ops.len())
+            .saturating_add(self.biff8_col_ops.len())
             .saturating_add(self.external_links.as_ref().map_or(0, Vec::len))
             .saturating_add(self.full_sources.len())
             .saturating_add(self.picture_media_manifest.as_ref().map_or(0, Vec::len))
@@ -2352,12 +2357,15 @@ impl CellShiftOverlay {
                         *at < lim && *n <= lim
                     }
             })
-            && (self.biff8_source.is_some() || self.biff8_row_ops.is_empty())
+            && (self.biff8_source.is_some()
+                || (self.biff8_row_ops.is_empty() && self.biff8_col_ops.is_empty()))
             && !(self.biff8_source.is_some() && self.ooxml_source.is_some())
             && self
                 .biff8_row_ops
                 .iter()
-                .all(|op| op.is_valid_for_sheets(sheet_count))
+                .all(|op| op.is_valid_for_sheets(sheet_count) && !op.is_column())
+            && crate::model::valid_col_ops(&self.biff8_col_ops)
+            && self.biff8_col_ops.iter().all(|(_, op)| op.is_valid_for_sheets(sheet_count))
             && self
                 .wb_protection
                 .as_ref()
@@ -2502,6 +2510,11 @@ impl CellShiftOverlay {
         let mut total_pic_bytes = 0usize;
         let mut total_pic_b64 = 0usize;
         let mut skipped_pictures = 0u32;
+        let (biff8_row_ops, biff8_col_ops) = if wb.biff8_source.is_some() {
+            crate::model::split_axis_ops(&wb.biff8_row_ops)
+        } else {
+            Default::default()
+        };
         let mut zip_source: Option<Option<crate::pic::MediaZipSource>> = None;
         let mut deferred_manifest: std::collections::BTreeMap<String, OverlayMediaEntry> =
             std::collections::BTreeMap::new();
@@ -2849,11 +2862,8 @@ impl CellShiftOverlay {
             has_protection_state: true,
             skipped_pictures,
             biff8_source: wb.biff8_source,
-            biff8_row_ops: if wb.biff8_source.is_some() {
-                wb.biff8_row_ops.clone()
-            } else {
-                Vec::new()
-            },
+            biff8_row_ops,
+            biff8_col_ops,
             ooxml_source: if wb.biff8_source.is_none()
                 && wb.xlsb_source.is_none()
                 && wb.office_source.is_none()
@@ -3290,6 +3300,7 @@ impl CellShiftOverlay {
             && !wb.dirty
             && self.host_clean == Some(true)
             && self.biff8_row_ops.is_empty()
+            && self.biff8_col_ops.is_empty()
             && self.pivot_shifts.is_empty()
             && wb.biff8_source.is_some()
             && wb.biff8_source == self.biff8_source;
@@ -3826,8 +3837,9 @@ impl CellShiftOverlay {
                 wb.biff8_source = Some(host_biff8_source);
                 changed = true;
             }
-            if wb.biff8_row_ops != self.biff8_row_ops {
-                wb.biff8_row_ops.clone_from(&self.biff8_row_ops);
+            let ops = self.biff8_row_ops();
+            if wb.biff8_row_ops != ops {
+                wb.biff8_row_ops = ops;
                 changed = true;
             }
         }
@@ -4421,7 +4433,7 @@ mod pivot_overlay_tests {
         let overlay = CellShiftOverlay::capture(&host);
         assert!(overlay.wire_valid());
         assert_eq!(overlay.biff8_source(), Some([0xAB; 32]));
-        assert_eq!(overlay.biff8_row_ops(), host.biff8_row_ops.as_slice());
+        assert_eq!(overlay.biff8_row_ops(), host.biff8_row_ops);
 
         let json = serde_json::to_string(&overlay).unwrap();
         let decoded: CellShiftOverlay = serde_json::from_str(&json).unwrap();

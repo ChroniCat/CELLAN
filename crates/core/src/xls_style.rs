@@ -76,6 +76,31 @@ pub fn builtin_format(id: u16) -> Option<&'static str> {
     })
 }
 
+/// `.xls` 里只存编号、不带 FORMAT 记录的内置格式。Excel 按系统区域解释这些编号，
+/// 这里取简体中文区域的写法（ECMA-376 §18.8.30 zh-cn，37–44 与中文版 Excel 一致）。
+/// 文件自带同号 FORMAT 记录时以记录为准。
+pub(crate) fn biff8_builtin_format(id: u16) -> Option<&'static str> {
+    Some(match id {
+        27 | 36 | 50 | 52 | 57 => "yyyy\"年\"m\"月\"",
+        28 | 29 | 51 | 53 | 54 | 58 => "m\"月\"d\"日\"",
+        30 => "m-d-yy",
+        31 => "yyyy\"年\"m\"月\"d\"日\"",
+        32 => "h\"时\"mm\"分\"",
+        33 => "h\"时\"mm\"分\"ss\"秒\"",
+        34 | 55 => "上午/下午h\"时\"mm\"分\"",
+        35 | 56 => "上午/下午h\"时\"mm\"分\"ss\"秒\"",
+        37 => "#,##0;-#,##0",
+        38 => "#,##0;[Red]-#,##0",
+        39 => "#,##0.00;-#,##0.00",
+        40 => "#,##0.00;[Red]-#,##0.00",
+        41 => "_-* #,##0_-;-* #,##0_-;_-* \"-\"_-;_-@_-",
+        42 => "_-¥* #,##0_-;-¥* #,##0_-;_-¥* \"-\"_-;_-@_-",
+        43 => "_-* #,##0.00_-;-* #,##0.00_-;_-* \"-\"??_-;_-@_-",
+        44 => "_-¥* #,##0.00_-;-¥* #,##0.00_-;_-¥* \"-\"??_-;_-@_-",
+        _ => return builtin_format(id),
+    })
+}
+
 /// BIFF8 标准 64 项调色板（0..7 为基础 8 色，8..63 为可由 PALETTE 记录重定义的 56 色）
 pub(super) const DEFAULT_PALETTE: [[u8; 3]; 64] = [
     [0, 0, 0],       [255, 255, 255], [255, 0, 0],     [0, 255, 0],
@@ -107,6 +132,9 @@ fn lookup_palette(palette: &[[u8; 3]; 64], idx: u16) -> [u8; 3] {
 
 // FONT family and charset emitted by the native BIFF8 writer.
 pub(crate) const FONT_FAMILY: u8 = 2;
+/// 一个 `.xls` 最多能带的自定义数字格式（编号 ≥ 164）。实测 Excel：第 207 种起静默变成“常规”，
+/// 再多十几种则整个文件拒绝打开；Excel 自己在界面上也只允许新增 206 种。
+pub(crate) const MAX_CUSTOM_FORMATS: usize = 206;
 pub(crate) const FONT_CHARSET: u8 = 0x86;
 
 #[derive(Clone, Debug, Default)]
@@ -456,7 +484,7 @@ impl BiffStyleBuilder {
                     .formats
                     .get(&xf.format)
                     .cloned()
-                    .or_else(|| builtin_format(xf.format).map(|s| s.to_string()))
+                    .or_else(|| biff8_builtin_format(xf.format).map(|s| s.to_string()))
                     .unwrap_or_default();
                 if let Some(colors) = self.ext_colors.get(&index) {
                     for &(kind, raw_color) in colors {

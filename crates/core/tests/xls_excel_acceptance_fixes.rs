@@ -1,0 +1,1231 @@
+//! Regressions for `.xls` files that Excel refused to open, or opened with other numbers:
+//! sheet protection, array formulas, the string index and rich text of WPS files, Chinese
+//! built-in date formats and the custom format limit. The expected bytes and values were
+//! checked against files written by Excel itself.
+
+use sheetcore::formula::{recalc_all, recalc_all_force};
+use sheetcore::model::{Cell, CellRef, Value, Workbook};
+use sheetcore::style::CellStyle;
+use sheetcore::structural::{Structural, apply_structural_wb};
+use sheetcore::{Sheet, cfb, xls_write, xlsx};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const LEDGER: &str = "tests/fixtures/xls-m0/wps_invoice_ledger.xls";
+const FORMULA: u16 = 0x0006;
+const FORMAT: u16 = 0x041E;
+const XF: u16 = 0x00E0;
+const SST: u16 = 0x00FC;
+const EXTSST: u16 = 0x00FF;
+const ARRAY: u16 = 0x0221;
+const STRING: u16 = 0x0207;
+const ROW: u16 = 0x0208;
+const INDEX: u16 = 0x020B;
+const DBCELL: u16 = 0x00D7;
+const BOF: u16 = 0x0809;
+const SHEET_PROTECTION: u16 = 0x0867;
+
+/// A private folder, removed when the test ends.
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(name: &str) -> Dir {
+    let dir = std::env::temp_dir().join(format!("cellan-xls-accept-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    Dir(dir)
+}
+
+fn num(n: f64) -> Cell {
+    Cell { value: Value::Number(n), formula: None }
+}
+
+fn formula(text: &str) -> Cell {
+    Cell { value: Value::Empty, formula: Some(text.into()) }
+}
+
+fn stream(path: &Path) -> Vec<u8> {
+    cfb::read_workbook_stream_file(path).unwrap()
+}
+
+fn store(path: &Path, bytes: &[u8]) {
+    ::cfb::open_rw(path).unwrap().create_stream("/Workbook").unwrap().write_all(bytes).unwrap();
+}
+
+fn word(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+/// `(offset, tag, body)` of every record.
+fn records(bytes: &[u8]) -> Vec<(usize, u16, &[u8])> {
+    let (mut at, mut out) = (0, Vec::new());
+    while at + 4 <= bytes.len() {
+        let end = at + 4 + usize::from(word(bytes, at + 2));
+        out.push((at, word(bytes, at), &bytes[at + 4..end]));
+        at = end;
+    }
+    out
+}
+
+fn bodies(path: &Path, tag: u16) -> Vec<Vec<u8>> {
+    let bytes = stream(path);
+    records(&bytes).into_iter().filter(|r| r.1 == tag).map(|r| r.2.to_vec()).collect()
+}
+
+/// Rows 1–5, columns A–D hold `row * column`.
+fn grid(sheet: &mut Sheet) {
+    for r in 0..5u32 {
+        for c in 0..4u32 {
+            sheet.set(r, c, num(f64::from((r + 1) * (c + 1))));
+        }
+    }
+}
+
+fn number(wb: &Workbook, r: u32, c: u32) -> f64 {
+    match wb.sheets[0].value(r, c) {
+        Value::Number(n) => n,
+        other => panic!("({r}, {c}) = {other:?}"),
+    }
+}
+
+/// The formula cell and the `ARRAY` record right behind it, if any.
+fn stored_formula(path: &Path, row: u16, col: u16) -> (Vec<u8>, Option<Vec<u8>>) {
+    let bytes = stream(path);
+    let all = records(&bytes);
+    let at = all
+        .iter()
+        .position(|r| r.1 == FORMULA && (word(r.2, 0), word(r.2, 2)) == (row, col))
+        .expect("formula cell");
+    let array = all.get(at + 1).filter(|r| r.1 == ARRAY).map(|r| r.2.to_vec());
+    (all[at].2[22..].to_vec(), array)
+}
+
+#[test]
+fn protected_sheet_sets_the_reserved_byte_excel_requires() {
+    let dir = dir("protect");
+    let path = dir.0.join("p.xls");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, num(1.0));
+    wb.sheets[0].protection = Some(Default::default());
+    xls_write::write(&path, &wb).unwrap();
+    let records = bodies(&path, SHEET_PROTECTION);
+    assert!(!records.is_empty(), "SHEETPROTECTION must be written");
+    for body in records {
+        assert_eq!((word(&body, 12), body[14]), (2, 1), "{body:02x?}");
+    }
+    assert!(xlsx::load(&path).unwrap().sheets[0].protection.is_some());
+}
+
+#[test]
+fn formulas_that_work_on_whole_ranges_are_stored_as_arrays() {
+    let dir = dir("array-new");
+    let path = dir.0.join("a.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let sheet = wb.sheets[0].name.clone();
+    wb.names.push(("数量".into(), None, format!("'{sheet}'!$B$1:$B$5")));
+    wb.names.push(("单价".into(), None, format!("'{sheet}'!$C$1:$C$5")));
+    let arrays = [
+        ("SUM(B1:B5*C1:C5)", 330.0),
+        ("SUM(IF(A1:A5=2,C1:C5))", 6.0),
+        ("INDEX(C1:C5,MATCH(1,(A1:A5=2)*(B1:B5=4),0))", 6.0),
+        ("SUM(单价*数量)", 330.0),
+        ("SUM(CHOOSE(2,A1:A5,B1:B5)*2)", 60.0),
+        ("SUM(IF(TRUE,A1:A5,B1:B5)*2)", 30.0),
+    ];
+    let ordinary = [("SUMPRODUCT(B1:B5*C1:C5)", 330.0), ("SUM(A1:A5)*2", 30.0), ("A2*B2", 8.0)];
+    for (r, (text, _)) in arrays.iter().chain(&ordinary).enumerate() {
+        wb.sheets[0].set(r as u32, 6, formula(text));
+    }
+    recalc_all(&mut wb);
+    assert!(xls_write::compatibility_warnings(&wb).is_empty());
+    xls_write::write(&path, &wb).unwrap();
+
+    let mut back = xlsx::load(&path).unwrap();
+    recalc_all(&mut back);
+    for (r, (text, value)) in arrays.iter().chain(&ordinary).enumerate() {
+        assert_eq!(number(&wb, r as u32, 6), *value, "{text}");
+        assert_eq!(number(&back, r as u32, 6), *value, "{text} after reopening");
+        let (tokens, array) = stored_formula(&path, r as u16, 6);
+        assert_eq!(array.is_some(), r < arrays.len(), "{text}");
+        if array.is_some() {
+            assert_eq!(tokens, [1, r as u8, 0, 6, 0], "{text}: FORMULA must point at its ARRAY");
+        }
+    }
+    // Excel reduces array-class CHOOSE branches to one cell, so they are written as references.
+    let choose = stored_formula(&path, 4, 6).1.unwrap();
+    assert_eq!(choose[14..].iter().filter(|&&b| b == 0x25).count(), 2, "{choose:02x?}");
+}
+
+#[test]
+fn array_ranges_keep_every_cell_when_converted_to_xls() {
+    let dir = dir("array-range");
+    let path = dir.0.join("r.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    wb.sheets[0].set(0, 6, formula("A1:A3*10"));
+    wb.sheets[0].arrays.push((CellRef::new(0, 6), (0, 6, 2, 6)));
+    recalc_all(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+
+    let array = stored_formula(&path, 0, 6).1.expect("ARRAY record");
+    assert_eq!((word(&array, 0), word(&array, 2), array[4], array[5]), (0, 2, 6, 6));
+    for r in 1..3u16 {
+        let (tokens, array) = stored_formula(&path, r, 6);
+        assert_eq!((tokens, array), (vec![1, 0, 0, 6, 0], None));
+    }
+    // The reopened file stays editable: values, styles and new rows all save again.
+    let mut back = xlsx::load(&path).unwrap();
+    assert_eq!(back.sheets[0].arrays, wb.sheets[0].arrays);
+    back.sheets[0].set(1, 0, num(7.0));
+    back.sheets[0].set(9, 0, num(1.0));
+    let bold = CellStyle { bold: true, ..back.styles.get(0).clone() };
+    let bold = back.styles.intern(bold);
+    back.sheets[0].set_style(9, 0, bold);
+    recalc_all(&mut back);
+    xlsx::save_atomic(&path, &back).unwrap();
+    let back = xlsx::load(&path).unwrap();
+    assert_eq!(back.sheets[0].arrays, wb.sheets[0].arrays);
+    assert_eq!((0..3).map(|r| number(&back, r, 6)).collect::<Vec<_>>(), [10.0, 70.0, 30.0]);
+    assert!(back.styles.get(back.sheets[0].style_of(9, 0)).bold);
+}
+
+/// A defined name keeps the original container in use; array ranges must not block it.
+#[test]
+fn array_ranges_do_not_block_edits_that_keep_the_original_container() {
+    let dir = dir("array-range-name");
+    let path = dir.0.join("n.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let sheet = wb.sheets[0].name.clone();
+    wb.names.push(("数量".into(), None, format!("'{sheet}'!$B$1:$B$5")));
+    wb.sheets[0].set(0, 6, formula("A1:A3*10"));
+    wb.sheets[0].arrays.push((CellRef::new(0, 6), (0, 6, 2, 6)));
+    recalc_all(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+
+    let mut wb = xlsx::load(&path).unwrap();
+    wb.sheets[0].set(1, 0, num(7.0));
+    recalc_all(&mut wb);
+    assert_eq!(number(&wb, 1, 6), 70.0);
+    assert!(xlsx::will_preserve_biff8_container(&wb, &path));
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let mut back = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut back);
+    assert_eq!((number(&back, 1, 0), number(&back, 1, 6)), (7.0, 70.0));
+    assert_eq!(back.sheets[0].arrays, wb.sheets[0].arrays);
+}
+
+/// Excel 2003 files rely on `=A:A*2` reading its own row; such a cell must stay ordinary.
+#[test]
+fn a_formula_showing_its_single_cell_result_is_not_turned_into_an_array() {
+    let dir = dir("array-legacy");
+    let path = dir.0.join("l.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let cell = |text: &str, n: f64| Cell { value: Value::Number(n), formula: Some(text.into()) };
+    wb.sheets[0].set(2, 6, cell("A1:A5*2", 6.0));
+    wb.sheets[0].set(2, 7, cell("SUM(B1:B5*C1:C5)", 54.0));
+    xls_write::write(&path, &wb).unwrap();
+    assert!(bodies(&path, ARRAY).is_empty());
+    let back = xlsx::load(&path).unwrap();
+    assert_eq!((number(&back, 2, 6), number(&back, 2, 7)), (6.0, 54.0));
+}
+
+#[test]
+fn array_formulas_survive_edits_of_an_original_wps_file() {
+    let dir = dir("array-inplace");
+    let path = dir.0.join("w.xls");
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    let row = wb.sheets[0].used_bounds().unwrap().2 + 3;
+    for i in 0..3u32 {
+        wb.sheets[0].set(row + i, 0, num(f64::from(i + 1)));
+        wb.sheets[0].set(row + i, 1, num(10.0));
+    }
+    let text = format!("SUM(A{0}:A{1}*B{0}:B{1})", row + 1, row + 3);
+    wb.sheets[0].set(row, 3, formula(&text));
+    recalc_all(&mut wb);
+    assert!(xlsx::will_preserve_biff8_container(&wb, &path));
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert!(stored_formula(&path, row as u16, 3).1.is_some());
+
+    // The saved array does not block later work: other cells, moved rows, and its own cell.
+    let mut wb = xlsx::load(&path).unwrap();
+    assert_eq!(number(&wb, row, 3), 60.0);
+    wb.sheets[0].set(row, 0, num(5.0));
+    recalc_all_force(&mut wb);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut wb);
+    assert_eq!(number(&wb, row, 3), 100.0);
+
+    // Rows inserted in the same save may bring array formulas of their own.
+    apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: row - 1, n: 1 });
+    let text = format!("SUM(A{0}:A{1}*B{0}:B{1})", row + 2, row + 4);
+    wb.sheets[0].set(row - 1, 3, formula(&text));
+    recalc_all(&mut wb);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert!(stored_formula(&path, row as u16 - 1, 3).1.is_some());
+    let mut wb = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut wb);
+    assert_eq!(number(&wb, row + 1, 3), 100.0);
+
+    wb.sheets[0].arrays.clear();
+    wb.sheets[0].set(row - 1, 3, num(8.0));
+    wb.sheets[0].set(row + 1, 3, num(8.0));
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let wb = xlsx::load(&path).unwrap();
+    assert_eq!(number(&wb, row + 1, 3), 8.0);
+    assert!(wb.sheets[0].arrays.is_empty() && bodies(&path, ARRAY).is_empty());
+}
+
+/// First string position of every `EXTSST` bucket must hit the `SST` block.
+fn string_index_is_valid(bytes: &[u8]) -> bool {
+    let all = records(bytes);
+    let sst = all.iter().find(|r| r.1 == SST).unwrap().0;
+    let ext = all.iter().find(|r| r.1 == EXTSST).unwrap();
+    let first = u32::from_le_bytes(ext.2[2..6].try_into().unwrap()) as usize;
+    first == sst + 12
+}
+
+#[test]
+fn numbers_can_be_saved_into_a_file_whose_string_index_is_wrong() {
+    let dir = dir("extsst");
+    let path = dir.0.join("s.xls");
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut bytes = stream(&path);
+    assert!(string_index_is_valid(&bytes));
+    let ext = records(&bytes).into_iter().find(|r| r.1 == EXTSST).unwrap().0;
+    let wrong = u32::from_le_bytes(bytes[ext + 6..ext + 10].try_into().unwrap()) + 5000;
+    bytes[ext + 6..ext + 10].copy_from_slice(&wrong.to_le_bytes());
+    store(&path, &bytes);
+    assert!(!string_index_is_valid(&stream(&path)));
+
+    let mut wb = xlsx::load(&path).unwrap();
+    let row = wb.sheets[0].used_bounds().unwrap().2 + 1;
+    wb.sheets[0].set(row, 1, num(4321.5));
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert_eq!(number(&xlsx::load(&path).unwrap(), row, 1), 4321.5);
+    assert!(string_index_is_valid(&stream(&path)), "saving repairs the index");
+}
+
+#[test]
+fn a_cell_with_mixed_fonts_can_be_typed_over_in_an_original_wps_file() {
+    for replacement in ["number", "text", "same text"] {
+        let dir = dir(&format!("rich-{}", replacement.replace(' ', "-")));
+        let path = dir.0.join("r.xls");
+        std::fs::copy(LEDGER, &path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        let (&(r, c), _) = wb.sheets[0].rich.iter().next().expect("fixture has a rich cell");
+        let value = match replacement {
+            "number" => Value::Number(12.5),
+            "text" => Value::Text("改写".into()),
+            _ => Value::Text(wb.sheets[0].value(r, c).display().as_str().into()),
+        };
+        wb.sheets[0].set(r, c, Cell { value: value.clone(), formula: None });
+        let mut runs = wb.sheets[0].rich.remove(&(r, c)).unwrap_or_default();
+        wb.sheets[0].rich_dirty = true;
+        assert!(xlsx::will_preserve_biff8_container(&wb, &path));
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheets[0].value(r, c), value, "{replacement}");
+        assert!(back.sheets[0].rich.is_empty(), "{replacement} keeps no old fonts");
+
+        // New mixed fonts cannot be written in place, and the user must be told so.
+        runs.push(sheetcore::richtext::RichRun::plain("新"));
+        wb.sheets[0].rich.insert((r, c), runs);
+        assert!(!xlsx::will_preserve_biff8_container(&wb, &path));
+    }
+}
+
+#[test]
+fn chinese_built_in_formats_without_a_format_record_are_displayed() {
+    let expected = [
+        (57u16, 45678.0, "2025年1月"),
+        (31, 45678.0, "2025年1月21日"),
+        (58, 45678.0, "1月21日"),
+        (32, 0.654320, "15时42分"),
+        (33, 0.654320, "15时42分13秒"),
+        (40, -9876.5, "-9,876.50"),
+    ];
+    let dir = dir("formats");
+    let path = dir.0.join("f.xls");
+    for (id, value, shown) in expected {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, num(value));
+        let style = CellStyle { format: "0.000\"x\"".into(), ..wb.styles.get(0).clone() };
+        let style = wb.styles.intern(style);
+        wb.sheets[0].set_style(0, 0, style);
+        xls_write::write(&path, &wb).unwrap();
+        // Excel stores these formats as a bare number: point the style at it.
+        let mut bytes = stream(&path);
+        let custom = records(&bytes)
+            .into_iter()
+            .find(|r| r.1 == FORMAT && word(r.2, 0) >= 164)
+            .map(|r| word(r.2, 0))
+            .unwrap();
+        let styles: Vec<usize> = records(&bytes)
+            .into_iter()
+            .filter(|r| r.1 == XF && word(r.2, 2) == custom)
+            .map(|r| r.0 + 6)
+            .collect();
+        for at in styles {
+            bytes[at..at + 2].copy_from_slice(&id.to_le_bytes());
+        }
+        store(&path, &bytes);
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.display_cell(0, 0, 0), shown, "format id {id}");
+        xls_write::write(&path, &back).unwrap();
+        assert_eq!(xlsx::load(&path).unwrap().display_cell(0, 0, 0), shown, "{id} saved again");
+    }
+}
+
+fn add_formats(wb: &mut Workbook, count: u32) {
+    for i in 0..count {
+        let style = CellStyle { format: format!("0.00\"单位{i}\""), ..wb.styles.get(0).clone() };
+        let style = wb.styles.intern(style);
+        wb.sheets[0].set(500 + i, 0, num(1.0));
+        wb.sheets[0].set_style(500 + i, 0, style);
+    }
+}
+
+#[test]
+fn more_custom_formats_than_excel_can_open_are_refused() {
+    let dir = dir("format-limit");
+    let path = dir.0.join("n.xls");
+    let save_new = |count| {
+        let mut wb = Workbook::new_blank();
+        add_formats(&mut wb, count);
+        xls_write::write(&path, &wb)
+    };
+    save_new(206).unwrap();
+    assert_eq!(xlsx::load(&path).unwrap().display_cell(0, 705, 0), "1.00单位205");
+    assert!(format!("{:#}", save_new(207).unwrap_err()).contains("206"));
+
+    // Same limit when an original file is edited in place, and the file stays untouched.
+    let path = dir.0.join("o.xls");
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    add_formats(&mut wb, 207);
+    assert!(xlsx::save_atomic(&path, &wb).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(LEDGER).unwrap());
+}
+
+/// CELLAN writes no row index, and names, notes and list validation make it save such a file in
+/// place. Every ordinary edit has to work there as well.
+#[test]
+fn files_written_by_cellan_with_names_or_notes_stay_editable() {
+    let dir = dir("no-index");
+    let path = dir.0.join("n.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let sheet = wb.sheets[0].name.clone();
+    wb.names.push(("数量".into(), None, format!("'{sheet}'!$B$1:$B$5")));
+    wb.sheets[0].set(6, 1, formula("SUM(数量)"));
+    recalc_all(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+    const INDEX: u16 = 0x020B;
+    assert!(bodies(&path, INDEX).is_empty(), "the case under test");
+
+    type Edit = fn(&mut Workbook);
+    let edits: [(&str, Edit); 7] = [
+        ("number", |wb| wb.sheets[0].set(0, 1, num(1234567.891))),
+        ("text", |wb| wb.sheets[0].set(1, 0, Cell { value: Value::text("改成文字"), formula: None })),
+        ("new row", |wb| {
+            wb.sheets[0].set(9, 0, Cell { value: Value::text("追加行"), formula: None });
+            wb.sheets[0].set(9, 1, num(77.0));
+        }),
+        ("formula", |wb| wb.sheets[0].set(10, 1, formula("SUM(B1:B2)+SUM(数量)"))),
+        ("bold", |wb| {
+            let mut style = wb.styles.get(0).clone();
+            style.bold = true;
+            let id = wb.styles.intern(style);
+            wb.sheets[0].set_style(2, 1, id);
+        }),
+        ("insert row", |wb| apply_structural_wb(wb, 0, &Structural::InsertRows { at: 2, n: 1 })),
+        ("clear", |wb| wb.sheets[0].set(5, 1, Cell { value: Value::Empty, formula: None })),
+    ];
+    for (what, edit) in edits {
+        let mut wb = xlsx::load(&path).unwrap();
+        edit(&mut wb);
+        recalc_all_force(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        let mut back = xlsx::load(&path).unwrap();
+        recalc_all_force(&mut back); // Totals of untouched formulas are left to the next opening.
+        assert_eq!(back.names.len(), 1, "{what}");
+        for r in 0..13 {
+            for c in 0..4 {
+                let shown = |wb: &Workbook| wb.sheets[0].value(r, c).display();
+                assert_eq!(shown(&wb), shown(&back), "{what}: ({r}, {c})");
+            }
+        }
+    }
+    let back = xlsx::load(&path).unwrap();
+    assert!(back.styles.get(back.sheets[0].style_of(3, 1)).bold, "bold moved down with its row");
+}
+
+/// Formulas as Excel 2003–2019 and WPS store them, with the `@` current Excel shows for them.
+const ONE_CELL: [(&str, f64); 5] = [
+    ("=@B:B*2", 4.0),
+    ("=VLOOKUP(@A:A,A1:C5,3,FALSE)", 6.0),
+    ("=SUM(@B1:B5*@C1:C5)", 54.0),
+    ("=IF(@A1:A5>1,@数量,0)", 8.0),
+    ("=@INDEX(A1:C5,0,2)", 10.0),
+];
+
+fn one_cell_workbook() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let sheet = wb.sheets[0].name.clone();
+    wb.names.push(("数量".into(), None, format!("'{sheet}'!$B$1:$B$5")));
+    for (r, (text, _)) in ONE_CELL.iter().enumerate() {
+        wb.sheets[0].set(r as u32, 5, formula(text));
+    }
+    recalc_all(&mut wb);
+    wb
+}
+
+fn check_one_cell(wb: &Workbook, when: &str) {
+    for (r, (text, value)) in ONE_CELL.iter().enumerate() {
+        let r = r as u32;
+        let cell = wb.sheets[0].get(r, 5).unwrap();
+        let shown = cell.formula.as_deref().unwrap().replace('$', "");
+        let shown = ["A", "B"].iter().fold(shown, |text, col| {
+            text.replace(&format!("{col}1:{col}65536"), &format!("{col}:{col}"))
+                .replace(&format!("{col}1:{col}1048576"), &format!("{col}:{col}"))
+        });
+        assert_eq!(shown.trim_start_matches('='), text.trim_start_matches('='), "{when}");
+        assert_eq!(number(wb, r, 5), *value, "{when}: {text}");
+    }
+    assert!(wb.sheets[0].spilled.is_empty(), "{when}");
+}
+
+#[test]
+fn single_cell_formulas_keep_their_numbers_when_recalculated() {
+    let dir = dir("one-cell");
+    for ext in ["xls", "xlsx"] {
+        let path = dir.0.join(format!("o.{ext}"));
+        xlsx::save_atomic(&path, &one_cell_workbook()).unwrap();
+        if ext == "xls" {
+            for r in 0..ONE_CELL.len() as u16 {
+                assert!(stored_formula(&path, r, 5).1.is_none(), "an ordinary record: {r}");
+            }
+        } else {
+            let file = std::fs::File::open(&path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let sheet = zip.by_name("xl/worksheets/sheet1.xml").unwrap();
+            let xml = std::io::read_to_string(sheet).unwrap();
+            assert!(!xml.contains('@') && !xml.contains("SINGLE") && !xml.contains("t=\"array\""), "{xml}");
+        }
+        // Open, recalculate everything, edit, save: twice, so that the saved file is an input too.
+        for round in 0..2 {
+            let mut wb = xlsx::load(&path).unwrap();
+            check_one_cell(&wb, &format!("{ext} opened, round {round}"));
+            recalc_all_force(&mut wb);
+            check_one_cell(&wb, &format!("{ext} recalculated, round {round}"));
+            wb.sheets[0].set(8, 0, num(f64::from(round)));
+            recalc_all(&mut wb);
+            xlsx::save_atomic(&path, &wb).unwrap();
+        }
+    }
+}
+
+/// Before array records were written, CELLAN stored `=SUM(B1:B5*C1:C5)` as an ordinary formula
+/// with the right total. The total tells it apart from a formula reduced to one cell.
+#[test]
+fn whole_range_totals_of_older_cellan_files_are_kept() {
+    let dir = dir("older-cellan");
+    for ext in ["xls", "xlsx"] {
+        let path = dir.0.join(format!("c.{ext}"));
+        let mut wb = Workbook::new_blank();
+        grid(&mut wb.sheets[0]);
+        let cell = Cell { value: Value::Number(330.0), formula: Some("SUM(@B1:B5*@C1:C5)".into()) };
+        wb.sheets[0].set(2, 5, cell);
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let mut back = xlsx::load(&path).unwrap();
+        recalc_all_force(&mut back);
+        assert_eq!(number(&back, 2, 5), 330.0, "{ext}");
+        let text = back.sheets[0].get(2, 5).unwrap().formula.clone().unwrap();
+        assert!(!text.contains('@'), "{ext}: {text}");
+    }
+}
+
+/// An `@` that Excel would not add by itself is stored as the function `SINGLE` in `.xls`.
+#[test]
+fn an_explicit_at_sign_can_be_saved_as_xls() {
+    let dir = dir("at-sign");
+    let path = dir.0.join("a.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let cases = [("SUM(@B1:B5)*2", 4.0), ("@A2+1", 3.0), ("SUM(@A1:A5*B1:B5)", 90.0)];
+    for (r, (text, _)) in cases.iter().enumerate() {
+        wb.sheets[0].set(r as u32, 5, formula(text));
+    }
+    recalc_all(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+    // The same into a file that is saved in place.
+    let original = dir.0.join("w.xls");
+    std::fs::copy(LEDGER, &original).unwrap();
+    let mut ledger = xlsx::load(&original).unwrap();
+    assert!(ledger.biff8_source.is_some());
+    let row = ledger.sheets[0].used_bounds().unwrap().2 + 3;
+    ledger.sheets[0].set(row, 0, num(5.0));
+    ledger.sheets[0].set(row, 1, formula(&format!("SUM(@A{}:A{})*2", row + 1, row + 2)));
+    recalc_all(&mut ledger);
+    xlsx::save_atomic(&original, &ledger).unwrap();
+    assert_eq!(number(&xlsx::load(&original).unwrap(), row, 1), 10.0);
+
+    let mut back = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut back);
+    for (r, (text, value)) in cases.iter().enumerate() {
+        assert_eq!(number(&wb, r as u32, 5), *value, "{text}");
+        assert_eq!(number(&back, r as u32, 5), *value, "{text} after reopening");
+    }
+}
+
+/// The stored result of a formula cell and the text in the `STRING` record behind it.
+fn stored_result(path: &Path, sheet: usize, row: u16, col: u16) -> ([u8; 8], Option<String>) {
+    let bytes = stream(path);
+    let all = records(&bytes);
+    let start = all.iter().enumerate().filter(|(_, r)| r.1 == BOF).nth(sheet + 1).unwrap().0;
+    let at = all[start..]
+        .iter()
+        .position(|r| r.1 == FORMULA && (word(r.2, 0), word(r.2, 2)) == (row, col))
+        .expect("formula cell")
+        + start;
+    let text = all.get(at + 1).filter(|r| r.1 == STRING).map(|r| {
+        let (body, n) = (&r.2[3..], usize::from(word(r.2, 0)));
+        if r.2[2] & 1 == 0 {
+            body[..n].iter().map(|&b| char::from(b)).collect()
+        } else {
+            let units: Vec<u16> = body[..n * 2].chunks_exact(2).map(|u| word(u, 0)).collect();
+            String::from_utf16(&units).unwrap()
+        }
+    });
+    (all[at].2[6..14].try_into().unwrap(), text)
+}
+
+fn stored_number(path: &Path, sheet: usize, row: u16, col: u16) -> f64 {
+    let (bytes, text) = stored_result(path, sheet, row, col);
+    assert!(text.is_none() && bytes[6..] != [0xFF, 0xFF], "{bytes:02x?} {text:?}");
+    f64::from_le_bytes(bytes)
+}
+
+/// Every `INDEX` entry points at a `DBCELL` whose row and cell offsets lead to real records.
+fn assert_row_index(bytes: &[u8]) -> usize {
+    let all = records(bytes);
+    let find = |at: usize| all.iter().find(|r| r.0 == at).unwrap_or_else(|| panic!("no record at {at}"));
+    let long = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let mut blocks = 0;
+    for index in all.iter().filter(|r| r.1 == INDEX) {
+        for entry in index.2[16..].chunks_exact(4) {
+            let (at, tag, body) = *find(long(entry, 0));
+            assert_eq!(tag, DBCELL);
+            let first = at - long(body, 0);
+            assert_eq!(find(first).1, ROW);
+            // The first cell offset counts from the second ROW record.
+            let mut cell = first + 4 + find(first).2.len();
+            for offset in body[4..].chunks_exact(2) {
+                cell += usize::from(word(offset, 0));
+                let (at, tag, _) = *find(cell);
+                assert!(tag != ROW || at == cell, "cell offset {cell}");
+                assert!(!matches!(tag, INDEX | ARRAY | STRING), "offset leads to {tag:04x}");
+            }
+            blocks += 1;
+        }
+    }
+    blocks
+}
+
+#[test]
+fn totals_stored_in_an_original_file_follow_the_edited_numbers() {
+    let dir = dir("stale-totals");
+    let path = dir.0.join("t.xls");
+    let mut wb = Workbook::new_blank();
+    wb.sheets.push(Sheet::new("汇总"));
+    grid(&mut wb.sheets[0]);
+    let sheet = wb.sheets[0].name.clone();
+    wb.names.push(("数量".into(), None, format!("'{sheet}'!$B$1:$B$5")));
+    let formulas = [
+        "SUM(A1:A5)",
+        "IF(A1>50,\"超出预算很多很多\",\"正常\")",
+        "A1>50",
+        "10/(A1-100)",
+        "IF(A1>50,\"\",\"x\")",
+        "IF(A1>50,\"文字\",5)",
+        "IF(A1>50,7,\"文字\")",
+        "SUM(数量*2)",
+    ];
+    for (r, text) in formulas.iter().enumerate() {
+        wb.sheets[0].set(r as u32, 6, formula(text));
+    }
+    for r in 40..60 {
+        wb.sheets[0].set(r, 0, num(f64::from(r)));
+        wb.sheets[0].set(r, 1, formula(&format!("A{}&\"号\"", r + 1)));
+    }
+    wb.sheets[1].set(0, 0, formula(&format!("'{sheet}'!G1*2")));
+    recalc_all(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+
+    let mut wb = xlsx::load(&path).unwrap();
+    wb.sheets[0].set(0, 0, num(100.0));
+    wb.sheets[0].set(0, 1, num(8.0));
+    wb.sheets[0].set(59, 0, num(123456.0));
+    recalc_all(&mut wb);
+    assert!(xlsx::will_preserve_biff8_container(&wb, &path));
+    xlsx::save_atomic(&path, &wb).unwrap();
+
+    assert_eq!(stored_number(&path, 0, 0, 6), 114.0);
+    assert_eq!(stored_result(&path, 0, 1, 6).1.as_deref(), Some("超出预算很多很多"));
+    assert_eq!(stored_result(&path, 0, 2, 6).0, [1, 0, 1, 0, 0, 0, 0xFF, 0xFF]);
+    assert_eq!(stored_result(&path, 0, 3, 6).0, [2, 0, 7, 0, 0, 0, 0xFF, 0xFF]);
+    assert_eq!(stored_result(&path, 0, 4, 6), ([3, 0, 0, 0, 0, 0, 0xFF, 0xFF], None));
+    assert_eq!(stored_result(&path, 0, 5, 6).1.as_deref(), Some("文字"));
+    assert_eq!(stored_number(&path, 0, 6, 6), 7.0);
+    assert_eq!(stored_number(&path, 0, 7, 6), 72.0);
+    assert_eq!(stored_result(&path, 0, 59, 1).1.as_deref(), Some("123456号"));
+    assert_eq!(stored_number(&path, 1, 0, 0), 228.0);
+    assert_row_index(&stream(&path));
+    let back = xlsx::load(&path).unwrap();
+    for (sheet, saved) in wb.sheets.iter().zip(&back.sheets) {
+        for (r, c) in (0..60).flat_map(|r| (0..8).map(move |c| (r, c))) {
+            // An empty text result is read back as an empty value.
+            let live = match sheet.value(r, c) {
+                Value::Text(t) if t.is_empty() => Value::Empty,
+                live => live,
+            };
+            assert_eq!(saved.value(r, c), live, "{} ({r}, {c})", sheet.name);
+        }
+    }
+    // Numbers of the same size take the route that changes single bytes.
+    let mut wb = back;
+    wb.sheets[0].set(1, 0, num(3.0));
+    recalc_all(&mut wb);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert_eq!((stored_number(&path, 0, 0, 6), stored_number(&path, 1, 0, 0)), (115.0, 230.0));
+}
+
+#[test]
+fn totals_stored_in_a_wps_file_follow_every_kind_of_edit() {
+    let edits: [(&str, fn(&mut Workbook, u32)); 5] = [
+        ("number", |_, _| {}),
+        ("text", |wb, row| wb.sheets[0].set(row + 5, 0, Cell { value: Value::Text("新增".into()), formula: None })),
+        ("row", |wb, row| {
+            apply_structural_wb(wb, 0, &Structural::InsertRows { at: row + 4, n: 1 });
+        }),
+        ("sheet", |wb, _| {
+            wb.sheets.push(Sheet::new("新表"));
+        }),
+        ("bold", |wb, row| {
+            let bold = CellStyle { bold: true, ..wb.styles.get(0).clone() };
+            let bold = wb.styles.intern(bold);
+            wb.sheets[0].set_style(row, 0, bold);
+        }),
+    ];
+    for (name, edit) in edits {
+        let dir = dir(&format!("stale-wps-{name}"));
+        let path = dir.0.join("w.xls");
+        std::fs::copy(LEDGER, &path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        let row = wb.sheets[0].used_bounds().unwrap().2 + 3;
+        wb.sheets[0].set(row, 0, num(1.0));
+        wb.sheets[0].set(row, 1, formula(&format!("A{}*3", row + 1)));
+        wb.sheets[0].set(row, 2, formula(&format!("\"合计\"&B{}", row + 1)));
+        recalc_all(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap();
+
+        let mut wb = xlsx::load(&path).unwrap();
+        wb.sheets[0].set(row, 0, num(1000.0));
+        edit(&mut wb, row);
+        recalc_all(&mut wb);
+        assert!(xlsx::will_preserve_biff8_container(&wb, &path), "{name}");
+        xlsx::save_atomic(&path, &wb).unwrap();
+        assert_eq!(stored_number(&path, 0, row as u16, 1), 3000.0, "{name}");
+        assert_eq!(stored_result(&path, 0, row as u16, 2).1.as_deref(), Some("合计3000"), "{name}");
+        assert!(assert_row_index(&stream(&path)) > 0);
+        xlsx::load(&path).unwrap();
+    }
+}
+
+fn page(body: &str) -> String {
+    format!(
+        "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\
+         <style>.h{{display:none}}</style></head><body>{body}</body></html>"
+    )
+}
+
+fn open(name: &str, bytes: &[u8]) -> Workbook {
+    let dir = dir(name);
+    let path = dir.0.join("导出.xls");
+    std::fs::write(&path, bytes).unwrap();
+    xlsx::load(&path).unwrap()
+}
+
+/// Shown values, rows separated by `|`.
+fn shown(sheet: &Sheet) -> String {
+    let (_, _, rows, cols) = sheet.used_bounds().unwrap();
+    let row = |r| (0..=cols).map(|c| sheet.value(r, c).display().to_string()).collect::<Vec<_>>().join(",");
+    (0..=rows).map(row).collect::<Vec<_>>().join("|")
+}
+
+/// The expected grids are what Excel shows for the same pages.
+#[test]
+fn nested_html_tables_get_cells_of_their_own() {
+    let inner = "<table><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>";
+    let cases = [
+        ("<tr><td>单号</td><td>明细</td><td>尾</td></tr><tr><td>A</td><td><table><tr><td>1001</td><td>5000</td></tr></table></td><td>Z</td></tr>".to_owned(),
+         "单号,明细,,尾|A,1001,5000,Z", vec![(0, 1, 0, 2)]),
+        (format!("<tr><td>A</td><td>前{inner}后</td><td>Z</td></tr><tr><td>B</td><td>x</td><td>y</td></tr>"),
+         "A,前,,Z|,1,2,|,3,4,|,后,,|B,x,,y", vec![(0, 0, 3, 0), (0, 1, 0, 2), (0, 3, 3, 3), (3, 1, 3, 2), (4, 1, 4, 2)]),
+        ("<tr><td colspan=2>标题</td></tr><tr><td><table><tr><td>1</td><td>2</td><td>3</td></tr></table></td><td>k</td></tr><tr><td>a</td><td>b</td></tr>".to_owned(),
+         "标题,,,|1,2,3,k|a,,,b", vec![(0, 0, 0, 3), (2, 0, 2, 2)]),
+        (format!("<tr><td>a<table><tr><td>b{inner}</td></tr></table></td><td>c</td></tr>"),
+         "a,,c|b,,|1,2,|3,4,", vec![(0, 0, 0, 1), (0, 2, 3, 2), (1, 0, 1, 1)]),
+    ];
+    for (rows, expected, merges) in cases {
+        let wb = open("nested", page(&format!("<table>{rows}</table>")).as_bytes());
+        assert_eq!(shown(&wb.sheets[0]), expected);
+        assert_eq!(wb.sheets[0].merges, merges, "{expected}");
+    }
+}
+
+#[test]
+fn hidden_html_content_stays_out_of_the_visible_values() {
+    let rows = "<tr><td>100<span style=\"display:none\">999</span></td><td><b class=h>7<b>8</b></b>200</td>\
+                <td><input type=hidden value=5>300</td><td><select><option>甲</option><option selected>乙</option></select></td></tr>\
+                <tr style=\"display:none\"><td>隐藏行</td></tr><tr><td>尾</td></tr>";
+    let table = format!("<table>{rows}</table>");
+    let wb = open("hidden", page(&table).as_bytes());
+    assert_eq!(shown(&wb.sheets[0]), "100,200,300,乙|隐藏行,,,|尾,,,");
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(100.0));
+    assert!(wb.sheets[0].hidden_rows_user.contains(&1) && !wb.sheets[0].hidden_rows_user.contains(&2));
+
+    // Excel hides the end of a long text this way when it saves a page itself.
+    let html = page("<table><tr><td>很长<span\n  style='display:none'>的文字</span></td></tr></table>")
+        .replace("<style>", "<meta name=Generator content=\"Microsoft Excel 15\"><style>");
+    assert_eq!(shown(&open("hidden-excel", html.as_bytes()).sheets[0]), "很长的文字");
+}
+
+#[test]
+fn html_text_starting_with_an_equals_sign_is_read_like_excel_reads_it() {
+    let html = page(
+        "<table><tr><td>=\"00123\"</td><td>=SUM(1,2)</td><td>=B1*2</td><td>=hello world</td><td>=</td>\
+         <td style=\"mso-number-format:'\\@'\">=1+2</td><td>=(</td></tr></table>",
+    );
+    let wb = open("equals", html.as_bytes());
+    assert_eq!(shown(&wb.sheets[0]), "00123,3,6,=hello world,=,=1+2,=(");
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Text("00123".into()));
+    assert_eq!(wb.sheets[0].get(0, 2).unwrap().formula.as_deref(), Some("=B1*2"));
+}
+
+#[test]
+fn web_archives_open_with_all_their_worksheets() {
+    let head = "MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n boundary=\"--=_Next\"\r\n\r\nintro\r\n\r\n";
+    let part = |name: &str, kind: &str, body: &str| {
+        let coded: String = body
+            .bytes()
+            .map(|b| if b.is_ascii() && b != b'=' { char::from(b).to_string() } else { format!("={b:02X}") })
+            .collect();
+        format!("----=_Next\r\nContent-Location: file:///C:/x/{name}\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Type: {kind}; charset=\"utf-8\"\r\n\r\n{coded}\r\n\r\n")
+    };
+    let entry = |name: &str, file: &str| {
+        format!("<x:ExcelWorksheet><x:Name>{name}</x:Name><x:WorksheetSource HRef=\"a.files/{file}\"/></x:ExcelWorksheet>")
+    };
+    let frame = format!("<html><!--<xml>{}{}{}</xml>--></html>", entry("销售", "sheet001.htm"), entry("空", "sheet003.htm"), entry("成本\u{a0}A&amp;B", "sheet002.htm"));
+    let archive = [
+        head.to_owned(),
+        part("a.htm", "text/html", &frame),
+        part("a.files/stylesheet.css", "text/css", ".m{mso-number-format:\"0\\.00\";font-weight:700;}"),
+        part("a.files/tabstrip.htm", "text/html", "<table><tr><td>标签</td></tr></table>"),
+        part("a.files/sheet002.htm", "text/html", &page("<table><tr><td class=m>7.5</td></tr></table>")),
+        part("a.files/sheet001.htm", "text/html", &page("<table><tr><td>单号</td><td>9</td></tr></table>")),
+        part("a.files/sheet003.htm", "text/html", "<html><body></body></html>"),
+        "----=_Next--\r\n".to_owned(),
+    ]
+    .concat();
+    let wb = open("mhtml", archive.replace("intro", "说明").as_bytes());
+    let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["销售", "空", "成本 A&B"]);
+    assert_eq!(shown(&wb.sheets[0]), "单号,9");
+    assert_eq!(wb.sheets[2].value(0, 0), Value::Number(7.5));
+    let style = wb.styles.get(wb.sheets[2].style_of(0, 0));
+    assert!(style.bold && style.format == "0.00", "{}", style.format);
+
+    // One page of another program, in base64 and GBK, cut off at the end.
+    let single = "MIME-Version: 1.0\nContent-Type: multipart/related; boundary=b\n\n--b\n\
+                  Content-Type: text/html; charset=gb2312\nContent-Transfer-Encoding: base64\n\n\
+                  PHRhYmxlPjx0cj48dGQ+taW6xTwvdGQ+PHRkPjk8L3RkPjwvdHI+PC90YWJsZT4=\n";
+    let wb = open("mhtml-single", single.as_bytes());
+    assert_eq!(wb.sheets.len(), 1);
+    assert_eq!(shown(&wb.sheets[0]), "单号,9");
+}
+
+#[test]
+fn a_damaged_byte_costs_one_character_not_the_whole_file() {
+    let rows: String = (0..50).map(|i| format!("<tr><td>客户{i}</td><td>{i}</td></tr>")).collect();
+    let utf8 = page(&format!("<table>{rows}</table>")).into_bytes();
+    let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+    let swap = |bytes: &[u8], from: &[u8], to: &[u8]| {
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        [&bytes[..at], to, &bytes[at + from.len()..]].concat()
+    };
+    let text: String = (0..30).map(|i| format!("客户{i}\t{i}\t备注\r\n")).collect();
+    let (name, short) = ("客户7".as_bytes(), "客户".as_bytes());
+    let (gbk_name, gbk_short) = (gbk("客户7"), gbk("客户"));
+    let html_gbk = gbk(&String::from_utf8(utf8.clone()).unwrap().replace("utf-8", "gb2312"));
+    let files = [
+        ("utf8", swap(&utf8, name, &[short, b"\xE5\xAE"].concat())),
+        ("nul", swap(&utf8, name, &[short, b"\0"].concat())),
+        ("gbk", swap(&html_gbk, &gbk_name, &[&gbk_short[..], b"\xFF"].concat())),
+        ("tsv", swap(&gbk(&text), &gbk_name, &[&gbk_short[..], b"\xFF"].concat())),
+    ];
+    for (kind, bytes) in files {
+        let dir = dir(&format!("damaged-{kind}"));
+        let path = dir.0.join("d.xls");
+        std::fs::write(&path, bytes).unwrap();
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        for r in (0..30).filter(|&r| r != 7) {
+            assert_eq!(wb.sheets[0].value(r, 0), Value::Text(format!("客户{r}").into()), "{kind}");
+            assert_eq!(wb.sheets[0].value(r, 1), Value::Number(f64::from(r)), "{kind}");
+        }
+        assert!(wb.sheets[0].value(7, 0).display().starts_with("客户"), "{kind}");
+        assert_eq!(wb.sheets[0].value(7, 1), Value::Number(7.0), "{kind}");
+        assert!(diag.problems.iter().any(|p| p.what == "部分文字已损坏"), "{kind}");
+    }
+}
+
+fn ticked(values: &[&str]) -> std::collections::HashSet<String> {
+    values.iter().map(|v| (*v).to_owned()).collect()
+}
+
+#[test]
+fn filters_with_many_ticked_values_and_dates_can_be_saved_as_xls() {
+    let dir = dir("filter-many");
+    let path = dir.0.join("f.xls");
+    let mut wb = Workbook::new_blank();
+    let text = |s: String| Cell { value: Value::Text(s.into()), formula: None };
+    for r in 1..40u32 {
+        wb.sheets[0].set(r, 0, text(format!("客户{}", r % 9)));
+        wb.sheets[0].set(r, 1, num(f64::from(46000 + r * 11)));
+    }
+    let date = |year, month, day| sheetcore::sort_filter::DateGroupItem { year, month, day };
+    let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 39, 1);
+    filter.allows.insert(0, ticked(&["客户1", "客户2", "客户3", "客户5", ""]));
+    filter.date_groups.insert(1, vec![date(2026, Some(1), None), date(2026, Some(3), Some(4)), date(2027, None, None)]);
+    wb.sheets[0].filter = Some(filter.clone());
+    assert!(xls_write::compatibility_warnings(&wb).is_empty());
+    xls_write::write(&path, &wb).unwrap();
+    let back = xlsx::load(&path).unwrap();
+    assert_eq!(back.sheets[0].filter.as_ref(), Some(&filter));
+    assert!(!back.load_incomplete);
+}
+
+#[test]
+fn filters_with_many_ticked_values_can_be_changed_in_an_original_wps_file() {
+    let dir = dir("filter-inplace");
+    let path = dir.0.join("w.xls");
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    let (r1, _, r2, _) = wb.sheets[0].used_bounds().unwrap();
+    let mut filter = sheetcore::sort_filter::Filter::new(r1, 0, r2, 3);
+    filter.allows.insert(1, ticked(&["甲", "乙", "丙", "丁"]));
+    let mut save = |wb: &mut Workbook, filter: Option<sheetcore::sort_filter::Filter>| {
+        wb.sheets[0].filter.clone_from(&filter);
+        wb.sheets[0].filter_dirty = true;
+        assert!(xlsx::will_preserve_biff8_container(wb, &path));
+        xlsx::save_atomic(&path, wb).unwrap();
+        *wb = xlsx::load(&path).unwrap();
+        assert_eq!(wb.sheets[0].filter, filter);
+    };
+    save(&mut wb, Some(filter.clone()));
+    // Other ticks replace the whole list; two of them fit the older record again.
+    filter.allows.insert(1, ticked(&["甲", "戊", "己"]));
+    save(&mut wb, Some(filter.clone()));
+    filter.allows.insert(1, ticked(&["甲", "戊"]));
+    save(&mut wb, Some(filter.clone()));
+    assert!(bodies(&path, 0x087F).is_empty());
+    filter.allows.insert(1, ticked(&["甲", "戊", "己"]));
+    save(&mut wb, Some(filter.clone()));
+
+    // Inserted rows move the range that every record repeats.
+    apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: r2 - 1, n: 2 });
+    recalc_all(&mut wb);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    filter.range.2 += 2;
+    assert_eq!(wb.sheets[0].filter, Some(filter));
+    let lists = bodies(&path, 0x087F);
+    assert_eq!(lists.len(), 3);
+    assert!(lists.iter().all(|body| u32::from(word(body, 6)) == r2 + 2));
+
+    wb.sheets[0].filter = None;
+    wb.sheets[0].filter_dirty = true;
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert!(xlsx::load(&path).unwrap().sheets[0].filter.is_none());
+    assert!(bodies(&path, 0x087E).is_empty() && bodies(&path, 0x087F).is_empty());
+}
+
+/// Everything of a sheet that moves with its columns, as the user sees it.
+fn layout(wb: &Workbook, index: usize) -> Vec<String> {
+    let sheet = &wb.sheets[index];
+    let (_, _, rows, cols) = sheet.used_bounds().unwrap();
+    let mut out = Vec::new();
+    for r in 0..=rows + 2 {
+        for c in 0..=cols + 2 {
+            let style = wb.styles.get(sheet.style_of(r, c));
+            let formula = sheet.formula_of(r, c).map(|f| f.trim_start_matches('=').to_owned());
+            let shown = wb.display_cell(index, r, c);
+            out.push(format!("({r}, {c}) {shown} {formula:?} {} {} {:?}", style.format, style.bold, style.fill));
+        }
+    }
+    out.extend((0..=cols + 2).map(|c| format!("column {c}: {} {}", sheet.cols.size(c), sheet.hidden_cols.contains(&c))));
+    let mut merges: Vec<_> = sheet.merges.iter().copied().collect();
+    merges.sort_unstable();
+    let mut notes: Vec<_> = sheet.notes.iter().map(|(at, note)| (at.row, at.col, note.text.clone())).collect();
+    notes.sort_unstable();
+    let mut links: Vec<_> = sheet.hyperlinks.keys().copied().collect();
+    links.sort_unstable();
+    out.push(format!("merges {merges:?} notes {notes:?} links {links:?} freeze {:?}", sheet.freeze));
+    out.push(format!("filter {:?}", sheet.filter.as_ref().map(|f| f.range)));
+    out.extend(sheet.cf.blocks.iter().map(|block| format!("conditional {:?}", block.ranges)));
+    out.extend(sheet.dv.iter().map(|dv| format!("validation {:?} {} {}", dv.ranges, dv.f1, dv.f2)));
+    out
+}
+
+fn assert_same_layout(live: &Workbook, path: &Path, when: &str) -> Workbook {
+    let mut back = xlsx::load(path).unwrap();
+    assert_eq!(back.load_incomplete, live.load_incomplete, "{when}");
+    recalc_all_force(&mut back);
+    assert_eq!(live.sheets.len(), back.sheets.len(), "{when}");
+    for index in 0..live.sheets.len() {
+        for (live, back) in layout(live, index).iter().zip(&layout(&back, index)) {
+            assert_eq!(live, back, "{when}, sheet {index}");
+        }
+    }
+    let names = |wb: &Workbook| {
+        let mut names: Vec<_> = wb.names.iter().map(|n| (n.0.clone(), n.2.trim_start_matches('=').to_owned())).collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(names(live), names(&back), "{when}");
+    back
+}
+
+#[test]
+fn columns_can_be_inserted_and_deleted_in_an_original_wps_file() {
+    type Edit = fn(&mut Workbook);
+    let edits: [(&str, Edit); 8] = [
+        ("insert", |wb| apply_structural_wb(wb, 0, &Structural::InsertCols { at: 1, n: 1 })),
+        ("insert first", |wb| apply_structural_wb(wb, 0, &Structural::InsertCols { at: 0, n: 2 })),
+        ("delete", |wb| apply_structural_wb(wb, 0, &Structural::DeleteCols { at: 2, n: 1 })),
+        ("delete first", |wb| apply_structural_wb(wb, 0, &Structural::DeleteCols { at: 0, n: 1 })),
+        ("insert and fill", |wb| {
+            apply_structural_wb(wb, 0, &Structural::InsertCols { at: 2, n: 1 });
+            wb.sheets[0].set(4, 2, Cell { value: Value::text("新列"), formula: None });
+            wb.sheets[0].set(5, 2, formula("=SUM(A5:B9)"));
+        }),
+        ("rows and columns", |wb| {
+            apply_structural_wb(wb, 0, &Structural::InsertCols { at: 1, n: 1 });
+            apply_structural_wb(wb, 0, &Structural::InsertRows { at: 6, n: 2 });
+            apply_structural_wb(wb, 0, &Structural::DeleteCols { at: 4, n: 1 });
+        }),
+        ("insert and take back", |wb| {
+            apply_structural_wb(wb, 0, &Structural::InsertCols { at: 1, n: 1 });
+            apply_structural_wb(wb, 0, &Structural::DeleteCols { at: 1, n: 1 });
+        }),
+        ("insert and add a sheet", |wb| {
+            apply_structural_wb(wb, 0, &Structural::InsertCols { at: 1, n: 1 });
+            let mut sheet = Sheet::new("新增");
+            sheet.set(0, 0, num(1.0));
+            wb.sheets.push(sheet);
+        }),
+    ];
+    let dir = dir("columns");
+    for (what, edit) in edits {
+        let path = dir.0.join("w.xls");
+        std::fs::copy(LEDGER, &path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        edit(&mut wb);
+        recalc_all_force(&mut wb);
+        let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_same_layout(&wb, &path, what);
+
+        // The same window goes on editing and saves again.
+        receipt.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty(), "{what}");
+        apply_structural_wb(&mut wb, 0, &Structural::InsertCols { at: 3, n: 1 });
+        wb.sheets[0].set(6, 3, num(12.5));
+        recalc_all_force(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("{what}, second time: {e:#}"));
+        assert_same_layout(&wb, &path, what);
+    }
+}
+
+#[test]
+fn undone_column_edits_leave_the_original_file_as_it_was() {
+    let dir = dir("columns-undo");
+    let path = dir.0.join("w.xls");
+    let original = {
+        let mut wb = xlsx::load(Path::new(LEDGER)).unwrap();
+        recalc_all_force(&mut wb);
+        layout(&wb, 0)
+    };
+    for op in [Structural::InsertCols { at: 1, n: 2 }, Structural::DeleteCols { at: 2, n: 1 }] {
+        std::fs::copy(LEDGER, &path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        let mut stack = sheetcore::undo::UndoStack::default();
+        let before = sheetcore::undo::snapshot_structure(&wb, 0, &op);
+        apply_structural_wb(&mut wb, 0, &op);
+        let after = before.capture_after(&wb);
+        stack.push_structure("列", before, after, (0, 0, 0));
+
+        // Saved, taken back, and saved again: the file has to follow in both directions.
+        recalc_all_force(&mut wb);
+        let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert_same_layout(&wb, &path, "done");
+        receipt.apply_to(&mut wb);
+        assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        recalc_all_force(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("{op:?} taken back: {e:#}"));
+        let back = assert_same_layout(&wb, &path, "taken back");
+        assert_eq!(layout(&back, 0), original);
+    }
+}
+
+#[test]
+fn column_edits_move_names_notes_and_foreign_formulas_in_a_file_written_by_cellan() {
+    let dir = dir("columns-names");
+    let path = dir.0.join("n.xls");
+    let mut wb = Workbook::new_blank();
+    grid(&mut wb.sheets[0]);
+    let first = wb.sheets[0].name.clone();
+    let text = |s: &str| Cell { value: Value::text(s), formula: None };
+    wb.names.push(("数量".into(), None, format!("'{first}'!$B$1:$B$5")));
+    wb.names.push(("首列".into(), None, format!("'{first}'!$A$1:$A$5")));
+    wb.sheets[0].set(6, 5, formula("SUM(B1:B5*C1:C5)"));
+    wb.sheets[0].set(7, 5, formula("SUM(数量)"));
+    wb.sheets[0].set(8, 5, formula("$C$1&C2&\"件\""));
+    for (row, col) in [(1, 0), (2, 2)] {
+        let note = sheetcore::notes::Note { r: row, c: col, author: "审计".into(), text: format!("批注{col}") };
+        wb.sheets[0].notes.insert(CellRef::new(row, col), note);
+    }
+    let mut other = Sheet::new("汇总");
+    other.set(0, 0, text("合计"));
+    other.set(0, 1, formula(&format!("SUM('{first}'!C1:C5)")));
+    wb.sheets.push(other);
+    recalc_all_force(&mut wb);
+    xls_write::write(&path, &wb).unwrap();
+
+    let ops = [
+        Structural::InsertCols { at: 1, n: 1 },
+        Structural::DeleteCols { at: 2, n: 1 },
+        Structural::InsertCols { at: 0, n: 3 },
+        Structural::DeleteCols { at: 5, n: 1 },
+    ];
+    for (step, op) in ops.iter().enumerate() {
+        let mut wb = xlsx::load(&path).unwrap();
+        apply_structural_wb(&mut wb, 0, op);
+        recalc_all_force(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("step {step}: {e:#}"));
+        assert_same_layout(&wb, &path, &format!("step {step}"));
+    }
+}
+
+#[test]
+fn formats_of_whole_columns_and_rows_are_saved_into_the_original_file() {
+    let dir = dir("axis-styles");
+    let path = dir.0.join("w.xls");
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    let mut style = wb.styles.get(0).clone();
+    style.bold = true;
+    style.fill = Some([255, 255, 0]);
+    style.format = "#,##0.000".into();
+    let marked = wb.styles.intern(style);
+    let clear = |sheet: &mut Sheet, wanted: &dyn Fn(u32, u32) -> bool| {
+        let at: Vec<CellRef> = sheet.styles.iter().map(|(at, _)| at).filter(|at| wanted(at.row, at.col)).collect();
+        for at in at {
+            sheet.styles.remove(&at);
+        }
+    };
+    clear(&mut wb.sheets[0], &|r, c| c == 3 || c == 20 || r == 5 || r == 90);
+    for col in [3, 20] {
+        wb.sheets[0].set_col_style(col, marked);
+    }
+    for row in [5, 90] {
+        wb.sheets[0].set_row_style(row, marked);
+    }
+    recalc_all_force(&mut wb);
+    assert!(xlsx::will_preserve_biff8_container(&wb, &path));
+    let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    let back = assert_same_layout(&wb, &path, "marked");
+    let bold = |wb: &Workbook, r, c| wb.styles.get(wb.sheets[0].style_of(r, c)).bold;
+    for (r, c) in [(8, 3), (400, 3), (400, 20), (5, 0), (5, 40), (90, 7)] {
+        assert!(bold(&back, r, c), "({r}, {c})");
+    }
+    assert!(!bold(&back, 400, 4));
+    assert_eq!(back.sheets[0].cols.size(20), wb.sheets[0].cols.size(20), "the width stays the default");
+
+    // Taking the formats back, together with an inserted column.
+    receipt.apply_to(&mut wb);
+    apply_structural_wb(&mut wb, 0, &Structural::InsertCols { at: 1, n: 1 });
+    clear(&mut wb.sheets[0], &|r, c| c == 4 || r == 90);
+    wb.sheets[0].col_styles.remove(&4);
+    wb.sheets[0].row_styles.remove(&90);
+    recalc_all_force(&mut wb);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let back = assert_same_layout(&wb, &path, "taken back");
+    assert!(!bold(&back, 400, 4) && !bold(&back, 90, 7));
+    assert!(bold(&back, 400, 21) && bold(&back, 5, 0));
+}
+
+/// Excel lets formats fall off the last column and refuses to push data off it.
+#[test]
+fn inserted_columns_push_formats_but_not_data_off_the_last_column() {
+    let dir = dir("last-column");
+    for source in ["written.xls", "wps.xls"] {
+        let path = dir.0.join(source);
+        if source == "written.xls" {
+            let mut wb = Workbook::new_blank();
+            grid(&mut wb.sheets[0]);
+            let mut style = wb.styles.get(0).clone();
+            style.bold = true;
+            let bold = wb.styles.intern(style);
+            for col in 0..256 {
+                wb.sheets[0].set_col_style(col, bold);
+                wb.sheets[0].cols.set(col, 120.0);
+            }
+            xls_write::write(&path, &wb).unwrap();
+        } else {
+            std::fs::copy(LEDGER, &path).unwrap();
+            let mut wb = xlsx::load(&path).unwrap();
+            wb.sheets[0].filter = Some(sheetcore::sort_filter::Filter::new(3, 0, 20, 255));
+            wb.sheets[0].filter_dirty = true;
+            xlsx::save_atomic(&path, &wb).unwrap();
+        }
+        let mut wb = xlsx::load(&path).unwrap();
+        apply_structural_wb(&mut wb, 0, &Structural::InsertCols { at: 1, n: 2 });
+        recalc_all_force(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("{source}: {e:#}"));
+        if let Some(filter) = &mut wb.sheets[0].filter {
+            assert_eq!(filter.range.3, 257);
+            filter.range.3 = 255;
+        }
+        assert_same_layout(&wb, &path, source);
+
+        let mut wb = xlsx::load(&path).unwrap();
+        wb.sheets[0].set(3, 255, num(5.0));
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let kept = std::fs::read(&path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        apply_structural_wb(&mut wb, 0, &Structural::InsertCols { at: 1, n: 1 });
+        assert!(xlsx::save_atomic(&path, &wb).is_err(), "{source}: the number in IV4 would be lost");
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
+    }
+}

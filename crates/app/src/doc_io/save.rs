@@ -74,14 +74,15 @@ pub(crate) fn receive_host_save_with_receipts(
             if matches_prev {
                 let prev_pivots_synced = c.doc.collab.shift_intro.synced_pivots_digest
                     == Some(sheetcore::pivot_sync::pivots_digest(c.wb));
+                let committed_ops = biff8.committed_ops();
                 sheetcore::model::rebase_biff8_row_ops(
                     &mut c.wb.biff8_row_ops,
-                    &biff8.committed_row_ops,
+                    &committed_ops,
                 );
-                if !biff8.committed_row_ops.is_empty() {
+                if !committed_ops.is_empty() {
                     let committed_shifts = sheetcore::model::biff8_row_ops_to_pivot_shifts(
                         &c.wb.sheets,
-                        &biff8.committed_row_ops,
+                        &committed_ops,
                     );
                     sheetcore::model::rebase_pivot_shifts(
                         &mut c.wb.pivot_shifts,
@@ -1277,7 +1278,9 @@ pub(crate) fn start_document_save_to(
         ));
     }
     let original = !force_dialog && wb.path.as_ref() == Some(&path);
-    let preserving_biff = sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
+    // Saving over the original file keeps its container or fails; it never rebuilds the file.
+    let preserving_biff = (original && wb.biff8_source.is_some())
+        || sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
     let biff_unmodeled_warns = if !preserving_biff
         && wb.has_biff8_unmodeled_objects()
         && !tasks.automatic_history_save

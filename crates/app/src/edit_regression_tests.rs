@@ -14502,6 +14502,29 @@ fn scenario_summary_uses_each_scenario_independently_and_preserves_live_formulas
     assert_eq!(report.value(3,3),Value::Number(7.));
 }
 
+/// The same summary for formulas that were typed in one after the other.
+#[test]
+fn scenario_summary_follows_formulas_that_were_just_typed() {
+    let _env = crate::test_env::TestEnv::new("scenario-summary-typed");
+    let mut app = app();
+    for (col, input) in ["=2*3", "10", "=A1+B1", "=C1*2"].into_iter().enumerate() {
+        app.sel = (0, col as u32);
+        app.sel_end = app.sel;
+        app.begin_edit(Some(input.into()));
+        assert!(app.commit_edit(None));
+    }
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(32.0));
+    for (name, key) in [("first", (0, 0)), ("second", (0, 1))] {
+        let mut scenario = sheetcore::scenarios::Scenario::new(name);
+        scenario.cells.push((key, "1".into()));
+        app.wb.sheet_mut(0).scenarios.push(scenario);
+    }
+    app.build_scenario_summary("C1:D1").unwrap();
+    let report = app.wb.sheet(1);
+    let results = [2, 3].map(|row| [3, 4].map(|col| report.value(row, col)));
+    assert_eq!(results, [[11.0, 22.0], [7.0, 14.0]].map(|row| row.map(Value::Number)));
+}
+
 #[test]
 fn scenario_show_after_row_delete_preserves_the_next_formula_and_is_undoable() {
     let _env = crate::test_env::TestEnv::new("scenario-show-undo");

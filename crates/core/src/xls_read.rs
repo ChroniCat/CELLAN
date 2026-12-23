@@ -1982,7 +1982,7 @@ fn parse_biff_worksheet_slot(
                         hidden_cols.push((c1, c2));
                     }
                     let chars = u16le(body, 4).unwrap() as f32 / 256.0;
-                    if chars > 0.0 {
+                    if chars > 0.0 && !crate::xls_layout::has_default_width(body) {
                         let px = crate::layout::col_width_to_px(chars);
                         if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
                             if c2.saturating_sub(c1) < 1024 {
@@ -3232,6 +3232,7 @@ fn read_biff8_masked(
             }
         }
     }
+    crate::implicit_cells::mark_loaded(&mut wb, false);
     let cache_declared_current = recalc_id_count == 1
         && recalc_id_nonzero
         && !saw_uncalced

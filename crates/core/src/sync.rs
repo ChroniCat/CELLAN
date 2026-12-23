@@ -2578,15 +2578,30 @@ pub struct Biff8SaveReceipt {
     pub new_source: [u8; 32],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committed_row_ops: Vec<crate::model::BiffRowOp>,
+    /// Column operations with their place among `committed_row_ops`. Clients which only know
+    /// row operations skip this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_col_ops: Vec<(u32, crate::model::BiffRowOp)>,
 }
 
 impl Biff8SaveReceipt {
+    pub fn new(prev_source: Option<[u8; 32]>, new_source: [u8; 32], ops: &[crate::model::BiffRowOp]) -> Self {
+        let (committed_row_ops, committed_col_ops) = crate::model::split_axis_ops(ops);
+        Self { prev_source, new_source, committed_row_ops, committed_col_ops }
+    }
+
+    /// Row and column operations in the order in which they were made.
+    pub fn committed_ops(&self) -> Vec<crate::model::BiffRowOp> {
+        crate::model::join_axis_ops(&self.committed_row_ops, &self.committed_col_ops)
+    }
+
     pub fn is_valid(&self) -> bool {
-        self.committed_row_ops.len() <= MAX_BATCH_ITEMS
+        self.committed_row_ops.len().saturating_add(self.committed_col_ops.len()) <= MAX_BATCH_ITEMS
             && self
                 .committed_row_ops
                 .iter()
-                .all(crate::model::BiffRowOp::is_valid)
+                .all(|op| op.is_valid() && !op.is_column())
+            && crate::model::valid_col_ops(&self.committed_col_ops)
     }
 }
 
@@ -10942,6 +10957,7 @@ mod tests {
             prev_source: Some([0x11; 32]),
             new_source: [0x22; 32],
             committed_row_ops: vec![op1],
+            committed_col_ops: Vec::new(),
         };
         let msg = Msg::Saved {
             site: 1,
@@ -11009,6 +11025,7 @@ mod tests {
                 prev_source: None,
                 new_source: [0x33; 32],
                 committed_row_ops: vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 0, count: 0 }],
+                committed_col_ops: Vec::new(),
             })),
             ooxml_charts: None,
             ooxml_revision: None,
@@ -11054,7 +11071,7 @@ mod tests {
         assert!(!receipt(None, None).is_within_limits());
         assert!(!receipt(Some(0), None).is_within_limits());
         let biff = Biff8SaveReceipt {
-            prev_source: None, new_source: [0x33; 32], committed_row_ops: Vec::new(),
+            prev_source: None, new_source: [0x33; 32], committed_row_ops: Vec::new(), committed_col_ops: Vec::new(),
         };
         assert!(!receipt(Some(9), Some(biff)).is_within_limits());
     }

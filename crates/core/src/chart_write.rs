@@ -1397,7 +1397,16 @@ pub(crate) fn insert_chart_returning(
             .max()
             .unwrap_or(1)
             + 1;
-        let anchor = anchor_xml(ch, &rid, docpr);
+        let mut anchor = anchor_xml(ch, &rid, docpr);
+        // openpyxl 等程序写的绘图根节点没有声明 `a` 前缀，新锚点要自带，否则 Excel 打不开。
+        let root_end = dxml.find("wsDr").and_then(|i| Some(i + dxml[i..].find('>')?)).unwrap_or(0);
+        if !dxml[..root_end].contains("xmlns:a=") {
+            anchor = anchor.replacen(
+                "CellAnchor",
+                "CellAnchor xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"",
+                1,
+            );
+        }
         let new_drawing = if dxml.contains("</xdr:wsDr>") {
             dxml.replace("</xdr:wsDr>", &format!("{anchor}</xdr:wsDr>"))
         } else if dxml.contains("</wsDr>") {
@@ -1932,11 +1941,6 @@ pub fn rewrite_chart_anchor_xml(
     let placement = placement.normalized();
     let (r1, c1, r2, c2) = anchor;
     let (r2, c2) = (r2.max(r1.saturating_add(1)), c2.max(c1.saturating_add(1)));
-    let pre = if xml.contains("xmlns:xdr=") || xml.starts_with("<xdr:") {
-        "xdr:"
-    } else {
-        ""
-    };
     let spans: Vec<_> = drawing_spans(xml)
         .into_iter()
         .filter_map(|(a, b, ch)| ch.then_some((a, b)))
@@ -1945,6 +1949,8 @@ pub fn rewrite_chart_anchor_xml(
         return xml.to_string();
     };
     let old = &xml[s0..s1];
+    // One drawing can hold anchors with and without the prefix once an object was added to it.
+    let pre = if old.starts_with("<xdr:") { "xdr:" } else { "" };
     let Some(parsed) = crate::charts::parse_drawing_anchors_full(old).into_iter().next() else {
         return xml.to_string();
     };
@@ -1963,6 +1969,30 @@ pub fn rewrite_chart_anchor_xml(
     if already_same {
         return xml.to_string();
     }
+    // A chart that only moved keeps its offsets inside the cells, and with them its size.
+    if (parsed.placement, placement)
+        == (crate::charts::ChartPlacement::CellFit, crate::charts::ChartPlacement::CellFit)
+    {
+        let (pr1, pc1, pr2, pc2) = parsed.anchor;
+        let same_span = pr2 - pr1 == r2 - r1 && pc2 - pc1 == c2 - c1;
+        let place = |(col, dx, row, dy): (u32, i64, u32, i64)| {
+            Some(((col + c1).checked_sub(pc1)?, dx, (row + r1).checked_sub(pr1)?, dy))
+        };
+        let moved = crate::textbox::anchor_points(old).filter(|_| same_span).and_then(|(from, to)| {
+            let block = crate::textbox::replace_anchor_point(old, "from", place(from)?)?;
+            crate::textbox::replace_anchor_point(&block, "to", place(to)?)
+        });
+        if let Some(moved) = moved {
+            return format!("{}{moved}{}", &xml[..s0], &xml[s1..]);
+        }
+    }
+    // Declarations made on the old anchor are still needed by its content.
+    let open_tag = &old[..old.find('>').unwrap_or(0)];
+    let declared: String = open_tag
+        .split_whitespace()
+        .filter(|part| part.starts_with("xmlns"))
+        .map(|part| format!(" {part}"))
+        .collect();
     // Keep the original graphic frame, relationship namespace, rotation and extension payload.
     let frame_tag = format!("<{pre}graphicFrame");
     let Some(frame_start) = old.find(&frame_tag) else {
@@ -1985,10 +2015,10 @@ pub fn rewrite_chart_anchor_xml(
             width_emu,
             height_emu,
         } => format!(
-            "<{p}oneCellAnchor><{p}from><{p}col>{c1}</{p}col><{p}colOff>{col_off}</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>{row_off}</{p}rowOff></{p}from><{p}ext cx=\"{width_emu}\" cy=\"{height_emu}\"/>{payload}{client_data_suffix}</{p}oneCellAnchor>"
+            "<{p}oneCellAnchor{declared}><{p}from><{p}col>{c1}</{p}col><{p}colOff>{col_off}</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>{row_off}</{p}rowOff></{p}from><{p}ext cx=\"{width_emu}\" cy=\"{height_emu}\"/>{payload}{client_data_suffix}</{p}oneCellAnchor>"
         ),
         crate::charts::ChartPlacement::CellFit => format!(
-            "<{p}twoCellAnchor editAs=\"twoCell\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}{client_data_suffix}</{p}twoCellAnchor>"
+            "<{p}twoCellAnchor{declared} editAs=\"twoCell\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}{client_data_suffix}</{p}twoCellAnchor>"
         ),
     };
     let mut out = String::with_capacity(xml.len() + new.len());
@@ -2220,6 +2250,21 @@ mod anchor_tests {
         assert_eq!(stored(&xml), chart.anchor);
         let one_cell = (2, 1, 3, 2);
         assert_eq!(stored(&rewrite_anchor_xml(&xml, 0, one_cell)), one_cell);
+    }
+
+    #[test]
+    fn a_chart_that_only_moved_keeps_its_offsets_and_declarations() {
+        let chart = Chart { anchor: (2, 1, 6, 3), ..Chart::default() };
+        let xml = anchor_xml(&chart, "rId1", 2)
+            .replace("<xdr:rowOff>0<", "<xdr:rowOff>3175<")
+            .replacen("CellAnchor", "CellAnchor xmlns:xdr=\"urn:drawing\" xmlns:a=\"urn:main\"", 1);
+        let moved = rewrite_anchor_xml(&xml, 0, (4, 2, 8, 4));
+        assert_eq!(moved.matches("<xdr:rowOff>3175<").count(), 2);
+        assert_eq!(crate::charts::parse_drawing_anchors(&moved)[0].0, (4, 2, 8, 4));
+        // A new size follows the cells, and the drawing around it may lack the prefixes.
+        let resized = rewrite_anchor_xml(&moved, 0, (4, 2, 12, 4));
+        assert_eq!(resized.matches("<xdr:rowOff>0<").count(), 2);
+        roxmltree::Document::parse(&format!("<wsDr>{resized}</wsDr>")).unwrap();
     }
 
     #[test]
