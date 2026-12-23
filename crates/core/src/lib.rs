@@ -107,6 +107,7 @@ pub mod vba;
 pub mod clipboard_xmlss;
 pub mod revision;
 pub mod audit;
+pub mod audit_ops;
 pub mod xlinks;
 pub mod xls_layout;
 mod xls_hyperlink;

@@ -3093,7 +3093,115 @@ pub(crate) fn entry_size_diagnostics() -> Vec<(&'static str, usize)> {
     ]
 }
 
+/// 一步可撤销动作的概况：动作名、位置、涉及格数；只改一格时附带前后内容。
+#[derive(Clone, Debug)]
+pub struct StepInfo {
+    pub id: u64,
+    pub label: String,
+    pub sheet: usize,
+    /// 涉及单元格的外接矩形；图表、改表名等不针对单元格的动作为 `None`
+    pub area: Option<MergeRect>,
+    pub cells: u64,
+    pub single: Option<(Cell, Cell)>,
+}
+
+/// 外接矩形累加器；只统计首个涉及的工作表，格数按全部工作表合计。
+#[derive(Default)]
+struct StepArea {
+    sheet: Option<usize>,
+    area: Option<MergeRect>,
+    cells: u64,
+}
+
+impl StepArea {
+    fn add(&mut self, sheet: usize, r: MergeRect, cells: u64) {
+        self.cells += cells;
+        if *self.sheet.get_or_insert(sheet) == sheet {
+            self.area = Some(self.area.map_or(r, |a| {
+                (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3))
+            }));
+        }
+    }
+
+    fn add_deltas<'a>(&mut self, deltas: impl IntoIterator<Item = &'a CellDelta>) {
+        for d in deltas {
+            self.add(d.sheet, (d.row, d.col, d.row, d.col), 1);
+        }
+    }
+
+    fn add_merges(&mut self, edit: &MergeEdit) {
+        for s in &edit.sheets {
+            for &r in s.added.iter().chain(&s.removed) {
+                self.add(s.sheet, r, u64::from(r.2 - r.0 + 1) * u64::from(r.3 - r.1 + 1));
+            }
+        }
+    }
+}
+
 impl Entry {
+    fn step_info(&self) -> StepInfo {
+        use crate::tx::TxDelta;
+        let mut acc = StepArea::default();
+        let mut single: Option<&CellDelta> = None;
+        let focus = match self {
+            Self::Cells(_, c) => {
+                acc.add_deltas(&c.action.deltas);
+                single = c.action.deltas.first();
+                if acc.cells == 0 && let Some(m) = &c.action.merges {
+                    acc.add_merges(m);
+                }
+                c.action.focus
+            }
+            Self::Tx(_, a) => {
+                match &a.delta {
+                    TxDelta::CellBatch { deltas, rich, .. } => {
+                        acc.add_deltas(deltas.iter());
+                        single = deltas.first();
+                        if deltas.is_empty() {
+                            for d in rich {
+                                acc.add(d.sheet, (d.row, d.col, d.row, d.col), 1);
+                            }
+                        }
+                    }
+                    TxDelta::SparseShift { deltas, .. } | TxDelta::DataTable { deltas, .. } => {
+                        acc.add_deltas(deltas.iter());
+                    }
+                    _ => {}
+                }
+                a.focus
+            }
+            Self::CowBatch(_, a) => {
+                for part in a.iter_sheets() {
+                    let n = part.all_mask.len().saturating_sub(part.excluded.len()) as u64;
+                    if let Some(r) = part.all_mask.bounds().filter(|_| n > 0) {
+                        acc.add(part.sheet, r, n);
+                    }
+                }
+                if acc.cells == 0 && let Some(m) = &a.merges {
+                    acc.add_merges(m);
+                }
+                a.focus
+            }
+            Self::NumericSort(_, a) => {
+                let (sheet, region) = (a.sort.sheet(), a.sort.region());
+                let (r1, c1, r2, c2) = region;
+                acc.add(sheet, region, u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1));
+                a.focus
+            }
+            Self::CompactPivot(_, a) => a.focus,
+            Self::ShapeDiff(_, a) => (a.sheet, a.focus.1, a.focus.2),
+            Self::ChartDiff(_, a) => (a.sheet, a.focus.1, a.focus.2),
+        };
+        StepInfo {
+            id: self.id(),
+            label: self.label().to_string(),
+            sheet: acc.sheet.unwrap_or(focus.0),
+            area: acc.area,
+            cells: acc.cells,
+            single: single.filter(|_| acc.cells == 1).map(|d| (d.before.clone(), d.after.clone())),
+        }
+    }
+
     fn cells(
         stamp: EntryStamp,
         action: Action,
@@ -11520,6 +11628,22 @@ impl UndoStack {
     /// the history limit evicts old records or another workbook is activated.
     pub fn checkpoint(&self) -> u64 {
         NEXT_ENTRY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `checkpoint` 之后新增动作的概况，供操作记录使用。没有新动作时只比较栈顶编号。
+    pub fn steps_since(&self, checkpoint: u64) -> Vec<StepInfo> {
+        let fresh = self.done.iter().rev().take_while(|e| e.id() >= checkpoint).count();
+        self.done[self.done.len() - fresh..].iter().map(Entry::step_info).collect()
+    }
+
+    /// 仍在撤销或重做栈中的某一步的概况。
+    pub fn step_info(&self, id: u64) -> Option<StepInfo> {
+        self.undone
+            .iter()
+            .rev()
+            .chain(self.done.iter().rev())
+            .find(|e| e.id() == id)
+            .map(Entry::step_info)
     }
 
     pub fn ids_since(&self, checkpoint: u64) -> Vec<u64> {

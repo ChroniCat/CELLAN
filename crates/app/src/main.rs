@@ -155,6 +155,7 @@ mod layout_drag;
 mod print_studio;
 mod audit_store;
 mod audit_ui;
+mod audit_view;
 mod home_page;
 mod backstage_ui;
 mod headless_probes;
@@ -191,6 +192,8 @@ mod wps_regression_tests;
 mod flash_result_tests;
 #[cfg(test)]
 mod audit_fix_tests;
+#[cfg(test)]
+mod audit_history_tests;
 #[cfg(test)]
 mod hang_guard_tests;
 #[cfg(test)]
@@ -3169,6 +3172,7 @@ impl SheetApp {
                     rev_msg: String::new(),
                     rev_filter_who: String::new(),
                     rev_filter_kw: String::new(),
+                    rev_filter: Default::default(),
                     audit_blame_popup: None,
                     audit_archive_msg: None,
                     zh_preview_dlg: false,
@@ -5272,7 +5276,11 @@ impl SheetApp {
 
     fn reload_revisions(&mut self) {
         self.app.revision_writer.flush();
+        let state = &self.doc.audit.audit_state;
+        let pending = self.doc.audit.rev.len().saturating_sub(state.rev_count_at_last_save);
         self.read_revision_log();
+        self.doc.audit.audit_state.rev_count_at_last_save =
+            self.doc.audit.rev.len().saturating_sub(pending);
     }
 
     fn read_revision_log(&mut self) {
@@ -5299,6 +5307,7 @@ impl SheetApp {
         if self.doc.audit.rev.len() > 500 {
             let overflow = self.doc.audit.rev.len() - 500;
             self.doc.audit.rev.drain(0..overflow);
+            self.doc.audit.audit_state.note_rev_dropped(overflow);
         }
     }
 
@@ -5317,6 +5326,7 @@ impl SheetApp {
         befores: Vec<Option<sheetcore::model::Cell>>,
     ) {
         self.audit_note_remote_ops(ops);
+        self.audit_note_remote_steps(ops, &befores);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5386,6 +5396,7 @@ impl SheetApp {
         if site == 0 {
             return;
         }
+        self.audit_note_remote_step(site, label, sheet_idx, &note);
         let Some(path) = self.wb.path.clone() else {
             return;
         };
@@ -5405,6 +5416,7 @@ impl SheetApp {
     }
 
     fn record_revision_sample(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta], total: usize) {
+        self.audit_sync_undo_steps();
         self.audit_note_local_deltas(label, deltas);
         let Some(path) = self.wb.path.clone() else {
             return; // 没保存过的新文件还不知道日志放哪
@@ -5442,6 +5454,8 @@ impl SheetApp {
             e.note = format!("共 {total} 格，只记前 {} 格", sheetcore::revision::MAX_CELLS);
         }
         self.add_revision(&path, e);
+        let top = self.undo.top_undo_id();
+        self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len());
     }
 
     fn ensure_deps_ready_or_bg(&mut self) {

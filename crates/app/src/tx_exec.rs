@@ -506,6 +506,7 @@ impl SheetApp {
         if !self.workspace.polling_parked_collab {
             self.dismiss_last_paste();
         }
+        self.audit_sync_undo_steps();
 
         let epoch_changed = self.sync_coord_epoch_side_effects();
         if !epoch_changed && invalidate_render_caches {

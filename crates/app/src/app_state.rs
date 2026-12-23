@@ -1426,6 +1426,7 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) rev_msg: String,
     pub(crate) rev_filter_who: String,
     pub(crate) rev_filter_kw: String,
+    pub(crate) rev_filter: crate::audit_view::AuditFilter,
     pub(crate) audit_blame_popup: Option<(String, u32, u32)>,
     pub(crate) audit_archive_msg: Option<(bool, String)>,
     pub(crate) zh_preview_dlg: bool,

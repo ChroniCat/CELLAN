@@ -1683,11 +1683,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     ) {
                         audit_banner = Some(b);
                     }
-                    c.doc.audit.audit_state.rev_count_at_last_save = if c.wb.audit.log.is_some() {
-                        c.doc.audit.rev.len().saturating_sub(live_new_len)
-                    } else {
-                        0
-                    };
+                    c.doc.audit.audit_state.rev_count_at_last_save =
+                        c.doc.audit.rev.len().saturating_sub(live_new_len);
                     let _ = aux.device_pubkey;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1896,11 +1893,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             }
                             doc.state.audit.audit_state = audit_st;
                             doc.state.audit.audit_state.rev_count_at_last_save =
-                                if doc.core.wb.audit.log.is_some() {
-                                    doc.state.audit.rev.len()
-                                } else {
-                                    0
-                                };
+                                doc.state.audit.rev.len();
                             if let Some(b) = audit_banner {
                                 doc.state.load.notice = Some(b);
                             }
@@ -1985,11 +1978,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                                 );
                                 doc.state.audit.audit_state = audit_st;
                                 doc.state.audit.audit_state.rev_count_at_last_save =
-                                    if doc.core.wb.audit.log.is_some() {
-                                        doc.state.audit.rev.len()
-                                    } else {
-                                        0
-                                    };
+                                    doc.state.audit.rev.len();
                                 if let Some(b) = audit_banner {
                                     doc.state.load.notice = Some(b);
                                 }
@@ -2110,11 +2099,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             )
                         };
                         doc.state.audit.audit_state.rev_count_at_last_save =
-                            if doc.core.wb.audit.log.is_some() {
-                                doc.state.audit.rev.len().saturating_sub(live_new_len)
-                            } else {
-                                0
-                            };
+                            doc.state.audit.rev.len().saturating_sub(live_new_len);
                         if let Some(b) = banner {
                             doc.state.load.notice = Some(b);
                         }
