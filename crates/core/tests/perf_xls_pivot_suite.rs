@@ -197,6 +197,9 @@ fn bench_workbook_snapshot() {
             error_msg: "Choose a listed value".into(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
         });
     }
     time("dv_500_us", &step);

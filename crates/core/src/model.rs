@@ -1052,6 +1052,21 @@ impl CellJournal {
         (bits[off / 64] & (1u64 << (off % 64))) != 0
     }
 
+    /// 覆盖全部标记的最小矩形，开销与页数成正比，不逐格展开。
+    pub(crate) fn bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        let pages = self.pages.iter().filter_map(|(&(p, col), bits)| {
+            let lo = (0..4).find(|&w| bits[w] != 0)?;
+            let hi = (0..4).rev().find(|&w| bits[w] != 0)?;
+            let base = p * crate::store::PAGE_ROWS;
+            let first = base + lo as u32 * 64 + bits[lo].trailing_zeros();
+            let last = base + hi as u32 * 64 + 63 - bits[hi].leading_zeros();
+            Some((first, col, last, col))
+        });
+        pages
+            .chain(self.rects.iter().copied())
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+    }
+
     pub fn insert(&mut self, key: CellRef) -> bool {
         if self.contains(&key) {
             return false;
@@ -5916,6 +5931,10 @@ pub struct Workbook {
     pub cell_image_catalog: std::collections::BTreeSet<String>,
     /// Remove these undone local insertions when saving over a previously saved package.
     pub retired_cell_images: std::collections::BTreeSet<String>,
+    /// Force rebuilding `xl/cellimages.xml` + `.rels` on save (e.g. after Workbook Slimmer compresses/dedups cell images).
+    pub cell_images_dirty: bool,
+    /// Reversible save-time `.xlsx` compaction flags set by Workbook Slimmer and cleared when save receipt applies.
+    pub save_compaction: crate::workbook_slim::SaveCompactionFlags,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -5979,6 +5998,9 @@ pub struct Workbook {
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
+    /// 受邀加入的共享工作簿，主持人那份设了打开密码。密码不随协作发送，
+    /// 本机另存前据此提醒用户给副本设密码。
+    pub host_has_open_password: bool,
     pub(crate) package_revision: PackageRevision,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
@@ -6015,6 +6037,16 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    /// 用户设了打开密码。Office 默认密码不算，那种文件谁都能直接打开。
+    pub fn has_open_password(&self) -> bool {
+        self.encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
+    /// 内容受打开密码保护：已经设了密码，或磁盘上的原文件还带着密码。
+    pub fn password_protected(&self) -> bool {
+        self.has_open_password() || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
+    }
+
     /// Only after a shared save acknowledgement covers this exact workbook.
     /// A digest alone does not confirm the current tab order.
     pub fn confirm_biff8_saved_tabs(&mut self, digest: [u8; 32]) {
@@ -6109,6 +6141,8 @@ impl Workbook {
             cell_images: Default::default(),
             cell_image_catalog: Default::default(),
             retired_cell_images: Default::default(),
+            cell_images_dirty: false,
+            save_compaction: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
@@ -6131,6 +6165,7 @@ impl Workbook {
             decrypted: None,
             encryption: None,
             source_encryption: None,
+            host_has_open_password: false,
             xlsb_source: None,
             xlsb_baseline: None,
             package_revision: Default::default(),
@@ -9161,6 +9196,9 @@ mod store_edit_perf_regression_tests {
                 allow_blank: true,
                 show_dropdown: true,
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
                 error_style: crate::dv::DvStyle::Stop,
                 show_error: true,
                 show_prompt: false,

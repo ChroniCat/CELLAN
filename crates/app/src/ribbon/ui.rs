@@ -1975,6 +1975,9 @@ fn narrow_label(id: &str) -> Option<&'static str> {
         "RejectDuplicates" => "防重复",
         "DataValidationBtn" => "验证",
         "FlashFill" => "填充",
+        "WpsSheetMenu" => "工作表",
+        "WpsCleanMenu" => "清洗",
+        "WpsFinanceMenu" => "转换",
         "Solver" => "规划",
         "GoalSeek" => "单变量",
         "DataTable" => "运算表",
@@ -5098,10 +5101,10 @@ mod compact_tests {
         }
         probe.width = 1024.0;
         probe.click("批处理工具");
-        probe.bounds("多表与批处理");
+        probe.bounds("多表与重组");
         assert!(probe.ctx.memory(|m| m.any_popup_open()));
         probe.width = 1440.0;
-        probe.bounds("多表与批处理");
+        probe.bounds("多表与重组");
         assert!(!probe.ctx.memory(|m| m.any_popup_open()), "hidden group still captures input");
         probe.width = 760.0;
         probe.bounds("更多");
@@ -5262,7 +5265,7 @@ mod compact_tests {
         probe.app.chrome.ribbon_tab = 5;
         probe.click("更多");
         probe.click("批处理工具");
-        probe.click("多表与批处理");
+        probe.click("多表与重组");
         probe.bounds("两表核对…");
         assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
             kind: PopupKind::Menu(m), ..
@@ -5901,13 +5904,133 @@ mod compact_tests {
                     _ => None,
                 })
                 .collect();
-            for expected in ["导入 CSV/TSV", "删除重复项", "数据验证", "智能填充", "转换与脱敏"] {
+            for expected in ["导入 CSV/TSV", "删除重复项", "数据验证", "智能填充", "多表重组", "工作表管理", "清洗与整理", "转换与脱敏"] {
                 assert!(
                     texts.iter().any(|t| t == expected),
                     "width={width} 下数据页签应展开显示「{expected}」，实际：{texts:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn data_tab_wps_batch_menus_fit_cleanly_in_zh_and_en() {
+        let _env = crate::test_env::TestEnv::new("ribbon-wps-zh-en");
+        let orig_lang = crate::i18n::current_lang();
+        let ribbon = crate::ribbon::load();
+        // Verify each of the 4 reorganized menus stays compact (<= 8 actions) and preserves all 24 buttons.
+        let mut counts = std::collections::BTreeMap::new();
+        for id in ["WpsDataMenu", "WpsSheetMenu", "WpsCleanMenu", "WpsFinanceMenu"] {
+            let m = ribbon.find_menu(id).unwrap_or_else(|| panic!("missing menu {id}"));
+            let btns = m.items.iter().filter(|n| matches!(n, crate::ribbon::MenuNode::Button(_) | crate::ribbon::MenuNode::Toggle(_))).count();
+            assert!(btns <= 8, "menu {id} should stay compact (<=8 buttons), got {btns}");
+            counts.insert(id, btns);
+        }
+        assert_eq!(counts["WpsDataMenu"], 6);
+        assert_eq!(counts["WpsSheetMenu"], 4);
+        assert_eq!(counts["WpsCleanMenu"], 8);
+        assert_eq!(counts["WpsFinanceMenu"], 6);
+
+        for lang in [crate::i18n::AppLang::ZhCn, crate::i18n::AppLang::EnUs] {
+            let mut probe = RibbonProbe::new(1440.0, false);
+            crate::install_fonts(&probe.ctx);
+            probe.app.app.prefs.lang = lang as u8;
+            crate::i18n::sync_current_lang(lang);
+            probe.app.chrome.ribbon_tab = 5; // TabData
+            let labels: [&str; 4] = match lang {
+                crate::i18n::AppLang::EnUs => [
+                    "Tables &\nReshape",
+                    "Sheet Tools",
+                    "Clean & Prep",
+                    "Convert & Mask",
+                ],
+                _ => ["多表与重组", "工作表管理", "清洗与整理", "转换与脱敏"],
+            };
+            let group_btn = match lang {
+                crate::i18n::AppLang::EnUs => "Batch Tools",
+                _ => "批处理工具",
+            };
+            for width in [1920.0_f32, 1440.0, 1366.0, 1280.0, 1246.0] {
+                probe.width = width;
+                let out = probe.settled();
+                // Every rendered text glyph inside TabData must be unelided and inside screen width.
+                for s in &out.shapes {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        let rect = Rect::from_min_size(t.pos, t.galley.size());
+                        assert!(
+                            !t.galley.elided && rect.right() <= width + 1.0,
+                            "lang={lang:?} width={width} text {:?} clipped/elided: {rect:?}",
+                            t.galley.text()
+                        );
+                    }
+                }
+                let unfolded_expected =
+                    width >= 1920.0 || lang != crate::i18n::AppLang::EnUs;
+                if unfolded_expected {
+                    for name in labels {
+                        let r = probe.bounds(name);
+                        assert!(
+                            r.right() <= width + 1.0 && r.height() >= 22.0,
+                            "lang={lang:?} width={width} menu {name:?} out of bounds: {r:?}"
+                        );
+                    }
+                    if lang != crate::i18n::AppLang::EnUs {
+                        // Even at real 1280x800 inner ribbon width (avail ~= 1222), GroupWhatIf also stays unfolded.
+                        for whatif in ["规划求解", "单变量求解", "模拟运算表", "方案管理器"] {
+                            let r = probe.bounds(whatif);
+                            assert!(
+                                r.right() <= width + 1.0 && r.height() >= 22.0,
+                                "width={width} GroupWhatIf {whatif:?} collapsed/clipped: {r:?}"
+                            );
+                        }
+                    }
+                } else {
+                    // At narrower widths where GroupWpsData folds to keep GroupWhatIf visible,
+                    // opening the folded group reveals all 4 menus unclipped inside the viewport.
+                    probe.click(group_btn);
+                    for name in labels {
+                        let r = probe.bounds(name);
+                        assert!(
+                            r.right() <= width + 1.0 && r.height() >= 22.0,
+                            "lang={lang:?} width={width} folded menu {name:?} out of bounds: {r:?}"
+                        );
+                    }
+                    // Dismiss folded group popup before next width iteration.
+                    probe.ctx.memory_mut(|m| m.close_popup());
+                    let _ = probe.settled();
+                }
+            }
+            // Open each of the 4 menus at 1920px and confirm key Tier 1 entries appear inside popup.
+            probe.width = 1920.0;
+            let _ = probe.settled();
+            let checks: [(&str, &str, &str); 4] = match lang {
+                crate::i18n::AppLang::EnUs => [
+                    ("Tables &\nReshape", "WpsDataMenu", "Merge Sheets…"),
+                    ("Sheet Tools", "WpsSheetMenu", "Manage Worksheets…"),
+                    ("Clean & Prep", "WpsCleanMenu", "Fill Blanks & Rows…"),
+                    ("Convert & Mask", "WpsFinanceMenu", "Mask Phone Numbers"),
+                ],
+                _ => [
+                    ("多表与重组", "WpsDataMenu", "合并多表…"),
+                    ("工作表管理", "WpsSheetMenu", "批量管理工作表…"),
+                    ("清洗与整理", "WpsCleanMenu", "行列与空值处理…"),
+                    ("转换与脱敏", "WpsFinanceMenu", "手机号脱敏"),
+                ],
+            };
+            for (trigger, menu_id, item_label) in checks {
+                probe.click(trigger);
+                assert!(
+                    matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
+                        kind: PopupKind::Menu(m), ..
+                    }) if m.ctl.id == menu_id),
+                    "lang={lang:?} trigger={trigger:?} did not open {menu_id}"
+                );
+                let r = probe.bounds(item_label);
+                assert!(r.height() >= 18.0, "lang={lang:?} missing {item_label:?}");
+                probe.app.chrome.ribbon_popup = None;
+            }
+        }
+        crate::i18n::sync_current_lang(orig_lang);
     }
 
     #[test]

@@ -5176,3 +5176,284 @@ fn drag_selection_live_count_hud_headers_fill_handle_and_formula_pick() {
     );
     assert!(find_text_rect(&out_fp_rel.shapes, "5 行 × 1 列", true).is_none());
 }
+
+#[test]
+fn paste_options_badge_switches_modes_and_dismisses_on_next_action() {
+    crate::clear_test_clipboard();
+    let mut fx = DirtyFinanceSheetFixture::new("paste-options-lifecycle", 1.0);
+    fx.ctx.enable_accesskit();
+    fx.app.wb.sheets.push(Sheet::new("Sheet2"));
+    let bold_sid = fx.app.wb.styles.intern(CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    let src = (12u32, 1u32); // B13
+    let dst = (12u32, 3u32); // D13
+    let other = (12u32, 4u32); // E13
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        sh.set(src.0, src.1, cell_formula("=10+5"));
+        sh.set_style(src.0, src.1, bold_sid);
+    }
+    fx.app.recalc_all_and_deps_adaptive();
+
+    let copy_and_paste = |fx: &mut DirtyFinanceSheetFixture| -> egui::FullOutput {
+        fx.app.sel = src;
+        fx.app.sel_end = src;
+        fx.app.doc.view.extra_sel.clear();
+        fx.app.doc.view.bump_extra_sel_rev();
+        let ctx = fx.ctx.clone();
+        fx.app.clip_copy(false, &ctx);
+        fx.app.sel = dst;
+        fx.app.sel_end = dst;
+        let stamp = fx.app.clipboard.clip_stamp.clone();
+        fx.app.clip_paste(false, stamp);
+        fx.settle(2)
+    };
+
+    // 1) After paste, badge renders, toggles popup without clicking through to grid, and switches modes.
+    let out = copy_and_paste(&mut fx);
+    assert!(fx.app.editor.last_paste.is_some());
+    let badge_rect = find_text_rect(&out.shapes, "粘贴选项", true)
+        .expect("Paste Options badge must render immediately after paste");
+    let _ = fx.click_pos(badge_rect.center(), Modifiers::NONE);
+    let out_open = fx.settle(2);
+    assert!(
+        fx.app.editor.last_paste.as_ref().is_some_and(|lp| lp.popup_open),
+        "clicking Paste Options badge must open its dropdown"
+    );
+    assert_eq!(fx.app.sel, dst, "clicking Paste Options badge must not move selection");
+    let val_item = find_a11y_rect(&out_open, "仅粘贴数值 (123)")
+        .expect("Values Only item must be visible when Paste Options popup is open");
+
+    let _ = fx.click_pos(val_item.center(), Modifiers::NONE);
+    let out_val = fx.settle(2);
+    assert_eq!(fx.app.sel, dst, "clicking popup item must not click through to grid");
+    assert_eq!(fx.app.wb.sheet(0).value(dst.0, dst.1), Value::Number(15.0));
+    assert!(fx.app.wb.sheet(0).formula_of(dst.0, dst.1).is_none());
+    assert!(
+        fx.app.editor.last_paste.as_ref().is_some_and(|lp| !lp.popup_open && lp.mode == 1),
+        "switching paste mode must close popup while keeping switcher ready for another immediate switch"
+    );
+    let badge_rect2 = find_text_rect(&out_val.shapes, "粘贴选项", true)
+        .expect("badge stays available for immediate second mode switch");
+    let _ = fx.click_pos(badge_rect2.center(), Modifiers::NONE);
+    let out_open2 = fx.settle(2);
+    let fx_item = find_a11y_rect(&out_open2, "仅粘贴公式 (fx)")
+        .expect("Formulas Only item must be visible");
+    let _ = fx.click_pos(fx_item.center(), Modifiers::NONE);
+    let _ = fx.settle(2);
+    assert_eq!(fx.app.wb.sheet(0).formula_of(dst.0, dst.1), Some("=10+5"));
+
+    // 2) Clicking another cell dismisses the badge immediately.
+    let out_other = fx.click_pos(fx.cell_center(other.0, other.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, other);
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_other.shapes, "粘贴选项", true).is_none());
+
+    // 3) Clicking even the exact same pasted cell dismisses the badge.
+    let out = copy_and_paste(&mut fx);
+    assert!(find_text_rect(&out.shapes, "粘贴选项", true).is_some());
+    let out_same = fx.click_pos(fx.cell_center(dst.0, dst.1), Modifiers::NONE);
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_same.shapes, "粘贴选项", true).is_none());
+
+    // 4) Keyboard navigation (ArrowDown) dismisses the badge.
+    let _ = copy_and_paste(&mut fx);
+    let out_nav = fx.run_full_frame(
+        vec![key_ev(Key::ArrowDown, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, (dst.0 + 1, dst.1));
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_nav.shapes, "粘贴选项", true).is_none());
+
+    // 5) Escape: 1st Esc closes open dropdown (preserving marching ants), 2nd Esc dismisses badge + clip.
+    let out = copy_and_paste(&mut fx);
+    let badge_rect = find_text_rect(&out.shapes, "粘贴选项", true).unwrap();
+    let _ = fx.click_pos(badge_rect.center(), Modifiers::NONE);
+    assert!(fx.app.editor.last_paste.as_ref().is_some_and(|lp| lp.popup_open));
+    let _ = fx.run_full_frame(
+        vec![key_ev(Key::Escape, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(
+        fx.app.editor.last_paste.as_ref().is_some_and(|lp| !lp.popup_open),
+        "first Escape closes open Paste Options dropdown without discarding the switcher"
+    );
+    assert!(fx.app.clipboard.clip.is_some(), "first Escape must keep clipboard marching ants");
+    let out_esc2 = fx.run_full_frame(
+        vec![key_ev(Key::Escape, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editor.last_paste.is_none(), "second Escape dismisses Paste Options badge");
+    assert!(fx.app.clipboard.clip.is_none(), "second Escape clears clipboard marching ants");
+    assert!(find_text_rect(&out_esc2.shapes, "粘贴选项", true).is_none());
+
+    // External paste (no internal clip): single Escape dismisses badge.
+    fx.app.sel = dst;
+    fx.app.sel_end = dst;
+    fx.app.clip_paste(false, Some("999".into()));
+    let _ = fx.settle(1);
+    assert!(fx.app.clipboard.clip.is_none());
+    assert!(fx.app.editor.last_paste.is_some());
+    let out_ext_esc = fx.run_full_frame(
+        vec![key_ev(Key::Escape, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_ext_esc.shapes, "粘贴选项", true).is_none());
+
+    // 6) Entering cell edit mode (even canceled via Esc) dismisses badge so it never pops back up.
+    let _ = copy_and_paste(&mut fx);
+    fx.app.begin_edit(None);
+    assert!(fx.app.editing.is_some());
+    assert!(fx.app.editor.last_paste.is_none());
+    let out_cancel_edit = fx.run_full_frame(
+        vec![key_ev(Key::Escape, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_cancel_edit.shapes, "粘贴选项", true).is_none());
+
+    // 7) Undo, Delete/Clear, new Copy, Sheet Switch (roundtrip), Save, and Canvas Object focus all dismiss badge.
+    let _ = copy_and_paste(&mut fx);
+    assert!(fx.app.apply_undo(false));
+    let out_undo = fx.settle(1);
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_undo.shapes, "粘贴选项", true).is_none());
+
+    let _ = copy_and_paste(&mut fx);
+    fx.app.clear_selection();
+    assert!(fx.app.editor.last_paste.is_none());
+
+    let _ = copy_and_paste(&mut fx);
+    let ctx = fx.ctx.clone();
+    fx.app.clip_copy(false, &ctx);
+    assert!(fx.app.editor.last_paste.is_none());
+
+    let _ = copy_and_paste(&mut fx);
+    assert!(fx.app.switch_sheet_view(1));
+    assert!(fx.app.switch_sheet_view(0));
+    let out_back = fx.settle(1);
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_back.shapes, "粘贴选项", true).is_none());
+
+    let _ = copy_and_paste(&mut fx);
+    fx.app.wb.path = Some(fx._env.path("saved_paste_badge.xlsx"));
+    fx.app.save(false);
+    assert!(fx.app.editor.last_paste.is_none());
+    let save_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fx.app.tasks.saving.is_some() {
+        assert!(
+            std::time::Instant::now() < save_deadline,
+            "background save timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = fx.settle(1);
+    }
+
+    let _ = copy_and_paste(&mut fx);
+    fx.app.set_canvas_focus(CanvasFocus::Chart(fx.chart_idx));
+    let out_obj = fx.settle(1);
+    assert!(fx.app.editor.last_paste.is_none());
+    assert!(find_text_rect(&out_obj.shapes, "粘贴选项", true).is_none());
+    fx.app.clear_canvas_focus();
+
+    // 8) Protection denial inside reapply_last_paste closes popup while keeping the accepted paste.
+    let unlocked = fx.app.wb.styles.intern(CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    fx.app.wb.sheet_mut(0).set_style(dst.0, dst.1, unlocked);
+    fx.app.sel = src;
+    fx.app.sel_end = src;
+    fx.app.clip_copy(false, &ctx);
+    fx.app.sel = dst;
+    fx.app.sel_end = dst;
+    fx.app.wb.sheet_mut(0).protection = Some(Default::default());
+    let stamp = fx.app.clipboard.clip_stamp.clone();
+    fx.app.clip_paste(true, stamp);
+    let out_prot = fx.settle(2);
+    let badge_rect = find_text_rect(&out_prot.shapes, "粘贴选项", true).unwrap();
+    let _ = fx.click_pos(badge_rect.center(), Modifiers::NONE);
+    let out_prot_open = fx.settle(2);
+    let keep_src = find_a11y_rect(&out_prot_open, "保留源格式").unwrap();
+    let _ = fx.click_pos(keep_src.center(), Modifiers::NONE);
+    let _ = fx.settle(2);
+    assert!(fx.app.status.contains("受保护"), "{}", fx.app.status);
+    assert!(
+        fx.app.editor.last_paste.as_ref().is_some_and(|lp| !lp.popup_open && lp.mode == 1),
+        "denied paste-option switch must close popup and preserve accepted mode"
+    );
+}
+
+#[test]
+fn paste_options_badge_clamps_inside_grid_and_hides_when_scrolled_out_or_modal() {
+    crate::clear_test_clipboard();
+    let mut fx = DirtyFinanceSheetFixture::new("paste-options-bounds", 1.0);
+    // Build a 45-row block whose bottom extends below the visible grid viewport.
+    {
+        let sh = fx.app.wb.sheet_mut(0);
+        for r in 10..55u32 {
+            sh.set(r, 1, cell_num(-915_084.64));
+        }
+    }
+    fx.app.sel = (10, 1);
+    fx.app.sel_end = (54, 1);
+    let ctx = fx.ctx.clone();
+    fx.app.clip_copy(false, &ctx);
+    fx.app.sel = (10, 4);
+    fx.app.sel_end = (10, 4);
+    let stamp = fx.app.clipboard.clip_stamp.clone();
+    fx.app.clip_paste(false, stamp);
+
+    let out = fx.settle(2);
+    let content_rect = fx
+        .app
+        .interaction
+        .last_grid_hit
+        .as_ref()
+        .expect("grid hit snapshot")
+        .content_rect;
+    let badge_rect = find_text_rect(&out.shapes, "粘贴选项", true)
+        .expect("tall pasted block intersecting grid viewport must show Paste Options badge");
+    assert!(
+        badge_rect.top() >= content_rect.top()
+            && badge_rect.bottom() <= content_rect.bottom()
+            && badge_rect.left() >= content_rect.left()
+            && badge_rect.right() <= content_rect.right(),
+        "badge {badge_rect:?} must stay strictly inside grid content rect {content_rect:?} (never overlapping sheet tabs or ribbon)"
+    );
+
+    // Scrolling completely past the pasted block hides the badge instead of pinning it onto the ribbon.
+    fx.app.doc.view.scroll.y = 5_000.0;
+    let out_far = fx.settle(2);
+    assert!(
+        find_text_rect(&out_far.shapes, "粘贴选项", true).is_none(),
+        "badge must hide when pasted range is scrolled completely out of the grid viewport"
+    );
+    assert!(
+        fx.app.editor.last_paste.is_some(),
+        "scrolling alone without moving selection or editing keeps last_paste until user moves on"
+    );
+
+    // Scrolling back reveals it again cleanly.
+    fx.app.doc.view.scroll.y = 0.0;
+    let out_back = fx.settle(2);
+    let badge_rect = find_text_rect(&out_back.shapes, "粘贴选项", true)
+        .expect("badge reappears when scrolling back to the untouched pasted range");
+
+    // Opening a real modal dialog (e.g. Format Cells) hides the badge and closes its open dropdown.
+    let _ = fx.click_pos(badge_rect.center(), Modifiers::NONE);
+    let _ = fx.settle(1);
+    assert!(fx.app.editor.last_paste.as_ref().is_some_and(|lp| lp.popup_open));
+    fx.app.dialogs.format.fmt_dlg = true;
+    let out_modal = fx.settle(1);
+    assert!(find_text_rect(&out_modal.shapes, "粘贴选项", true).is_none());
+    assert!(
+        fx.app.editor.last_paste.as_ref().is_some_and(|lp| !lp.popup_open),
+        "opening a modal overlay must close the Paste Options dropdown"
+    );
+}

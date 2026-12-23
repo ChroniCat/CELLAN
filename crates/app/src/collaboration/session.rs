@@ -540,7 +540,9 @@ impl SheetApp {
     }
 
     pub(crate) fn workbook_open_password_secret(&self) -> String {
-        if let Some(enc) = self.wb.encryption.as_ref().or(self.wb.source_encryption.as_ref()) {
+        // Office 默认密码人人都知道，不能拿来派生房间密钥。
+        let secret = self.wb.encryption.as_ref().or(self.wb.source_encryption.as_ref());
+        if let Some(enc) = secret.filter(|e| !e.is_default()) {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             h.update(b"cellan-wb-open-pw-v1:");
@@ -2015,8 +2017,7 @@ impl SheetApp {
         // 手动点「共享当前文件」且未设口令时，无论文件是否加密，每次共享均独立生成 12 位随机邀请码（停止共享即失效，且加密文件绝不写入占用卡）；
         // 共享盘自动协作时：加密文件按文件打开密码派生（仅已解锁原文件的用户可自动连入），普通文件生成 256 位随机密钥写入占用卡。
         let user_room_pw = self.doc.collab.room_password.trim().to_string();
-        let workbook_encrypted =
-            self.wb.encryption.is_some() || self.wb.source_encryption.is_some();
+        let workbook_encrypted = self.wb.password_protected();
         let (secret, lock_secret) = if !user_room_pw.is_empty() {
             (user_room_pw, String::new())
         } else if !allow_auto_join {

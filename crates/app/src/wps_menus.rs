@@ -2695,6 +2695,8 @@ impl SheetApp {
             cf: last_rules,
             dv: last_dv,
             target: crate::sheet_edit_target::SheetEditTarget::current(self, (r0,c0)),
+            generation: self.doc_gen,
+            selection: self.paste_selection_stamp(),
             rect: (dst_rows.at(0), c0, last_row, c0 + cols - 1),
             original_rows: dst_rows,
             cells: matrix,
@@ -2743,8 +2745,8 @@ impl SheetApp {
                 self.recalc_and_broadcast(&touched_cells);
             }
         }
-        self.editor.last_paste = badge;
         self.sel_end = (last_row, c0 + cols - 1);
+        self.install_last_paste(badge);
         self.status = if en {
             format!("{label}: {rows} rows × {cols} cols")
         } else {

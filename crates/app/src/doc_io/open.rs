@@ -594,8 +594,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                                     worker: None,
                                     path: wb_path,
                                     my_pubkey: cached_pubkey.clone(),
-                                    protected: wb.encryption.is_some()
-                                        || wb.source_encryption.is_some(),
+                                    protected: wb.password_protected(),
                                     views_key,
                                     legacy_rev: false,
                                 }
@@ -650,7 +649,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                             worker: aux_worker,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -755,7 +754,7 @@ pub(crate) fn open_path_with_password_inner(
                             worker: None,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
-                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            protected: wb.password_protected(),
                             views_key,
                             legacy_rev: false,
                         }
@@ -771,7 +770,10 @@ pub(crate) fn open_path_with_password_inner(
                     );
                 }
                 Err(e) => {
-                    if reprompt_on_err {
+                    // 只有密码不对才值得再输一次。文件损坏、受权限保护时照实说明。
+                    let wrong = sheetcore::crypto::OpenDenied::of(&e)
+                        == Some(sheetcore::crypto::OpenDenied::WrongPassword);
+                    if reprompt_on_err && wrong {
                         let _ = tx.send(OpenMsg::PasswordFailed(path, format!("{e:#}")));
                     } else {
                         let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -1585,7 +1587,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 let rebuild_deps = {
                     let (c, _) = host.io_mut();
                     c.doc.calc.deps_pending = false;
-                    *c.status = format!("密码验证失败：{err}");
+                    *c.status = err.clone();
                     wait_for_open_password(c.tasks, &path, err);
                     if !c.doc.calc.deps_built {
                         c.doc.calc.deps_built = true;
@@ -1683,11 +1685,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     ) {
                         audit_banner = Some(b);
                     }
-                    c.doc.audit.audit_state.rev_count_at_last_save = if c.wb.audit.log.is_some() {
-                        c.doc.audit.rev.len().saturating_sub(live_new_len)
-                    } else {
-                        0
-                    };
+                    c.doc.audit.audit_state.rev_count_at_last_save =
+                        c.doc.audit.rev.len().saturating_sub(live_new_len);
                     let _ = aux.device_pubkey;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1896,11 +1895,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             }
                             doc.state.audit.audit_state = audit_st;
                             doc.state.audit.audit_state.rev_count_at_last_save =
-                                if doc.core.wb.audit.log.is_some() {
-                                    doc.state.audit.rev.len()
-                                } else {
-                                    0
-                                };
+                                doc.state.audit.rev.len();
                             if let Some(b) = audit_banner {
                                 doc.state.load.notice = Some(b);
                             }
@@ -1985,11 +1980,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                                 );
                                 doc.state.audit.audit_state = audit_st;
                                 doc.state.audit.audit_state.rev_count_at_last_save =
-                                    if doc.core.wb.audit.log.is_some() {
-                                        doc.state.audit.rev.len()
-                                    } else {
-                                        0
-                                    };
+                                    doc.state.audit.rev.len();
                                 if let Some(b) = audit_banner {
                                     doc.state.load.notice = Some(b);
                                 }
@@ -2110,11 +2101,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             )
                         };
                         doc.state.audit.audit_state.rev_count_at_last_save =
-                            if doc.core.wb.audit.log.is_some() {
-                                doc.state.audit.rev.len().saturating_sub(live_new_len)
-                            } else {
-                                0
-                            };
+                            doc.state.audit.rev.len().saturating_sub(live_new_len);
                         if let Some(b) = banner {
                             doc.state.load.notice = Some(b);
                         }

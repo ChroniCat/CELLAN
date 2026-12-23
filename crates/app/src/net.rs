@@ -22399,6 +22399,9 @@ mod integrity_tests {
                 error_msg: String::new(),
                 prompt_title: String::new(),
                 prompt_msg: String::new(),
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             });
             guest_wb.sheets[0].tables.push(sheetcore::table::Table {
                 name: "TblSales".into(),

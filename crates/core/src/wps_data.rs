@@ -1,7 +1,7 @@
 //! Data tools produce value snapshots so independent workbooks have no dangling formula links.
 use crate::model::{Cell, DateSystem, Sheet, Value};
 use crate::style::StyleTable;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 
 pub fn text_cell(s: impl Into<String>) -> Cell {
@@ -288,10 +288,12 @@ pub fn merge_workbooks_with_external_files(
     selected_ids: &[u64],
     files: &[std::path::PathBuf],
     needs_recalc: bool,
+    ask: crate::other_book::AskPassword<'_>,
 ) -> Result<(Sheet, StyleTable, crate::cell_images::Assets)> {
     let mut extra = Vec::with_capacity(files.len());
     for path in files {
-        let (mut book, diag) = crate::xlsx::load_diag(path)?;
+        let (mut book, diag) = crate::other_book::load_workbook(path, ask)
+            .with_context(|| format!("无法读取 {}", path.display()))?;
         ensure!(
             !diag.has_fatal(),
             "无法完整读取 {}：{}",

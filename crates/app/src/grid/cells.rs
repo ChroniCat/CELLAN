@@ -402,8 +402,44 @@ impl SheetApp {
                     .sheet(self.sheet_idx)
                     .rich
                     .get(&(r, c));
-                // 竖排/旋转走普通文本路径；单行与自动换行/Alt+Enter 多行富文本统一按 LayoutJob 逐段排版。
-                if let Some(runs) = rich_runs.filter(|_| !st.vertical_text && st.rotation == 0 && !showing_formula) {
+                let pill_dv = if !showing_formula
+                    && !st.vertical_text
+                    && st.rotation == 0
+                    && rich_runs.is_none()
+                    && !sh.dv.is_empty()
+                {
+                    self.dv_find_cached(sh, r, c)
+                        .filter(|d| d.kind == sheetcore::dv::DvKind::List && d.pill_style)
+                } else {
+                    None
+                };
+                if let Some(dv) = pill_dv {
+                    let pills = crate::option_pills::layout_cell_pills(
+                        painter,
+                        dv,
+                        &txt,
+                        rect.width(),
+                        rect.height(),
+                        insets.left() + indent_px,
+                        right_pad,
+                        fs,
+                        st.halign,
+                        st.valign,
+                        st.wrap,
+                        pal,
+                    );
+                    if !pills.is_empty() {
+                        if dumping {
+                            dump.push(format!("pills ({},{}) count={}", r, c, pills.len()));
+                        }
+                        crate::option_pills::paint_prepared_pills(
+                            painter,
+                            rect.min,
+                            text_cell_rect.intersect(painter.clip_rect()),
+                            &pills,
+                        );
+                    }
+                } else if let Some(runs) = rich_runs.filter(|_| !st.vertical_text && st.rotation == 0 && !showing_formula) {
                     let max_w = (rect.width() - insets.horizontal()).max(8.0);
                     let job_halign = match align {
                         Align2::CENTER_CENTER => egui::Align::Center,

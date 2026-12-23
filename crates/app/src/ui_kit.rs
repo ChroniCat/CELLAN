@@ -4400,9 +4400,9 @@ pub fn loading_overlay_cancellable(
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(btn_row)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
                 );
-                child.horizontal_centered(|ui| {
+                child.vertical_centered(|ui| {
                     if secondary_button(ui, crate::i18n::pick("取消 (Esc)", "Cancel (Esc)"))
                         .clicked()
                     {

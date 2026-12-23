@@ -171,6 +171,15 @@ pub(crate) enum BackupHostEffect {
     OpenBackupFolder(PathBuf),
 }
 
+/// 工作簿瘦身前自动备份完成后的只读凭证（供瘦身对话框展示备份名称并允许提交瘦身事务）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreSlimBackupReceipt {
+    pub(crate) snap_id: String,
+    pub(crate) title: String,
+    pub(crate) created_hhmm: String,
+    pub(crate) display_name: String,
+}
+
 /// 本地备份中心运行时状态（托管在 `AppRuntimeState` 内，零顶层 `SheetApp` 字段）。
 pub(crate) struct BackupCenterState {
     pub(crate) open: bool,
@@ -211,6 +220,10 @@ pub(crate) struct BackupCenterState {
     pending_crash_restore: bool,
     /// 供异步任务在主循环未传 `ctx` 时仍可唤醒 UI 线程的缓存上下文。
     last_wake_ctx: Option<egui::Context>,
+    /// 正在等待工作簿瘦身前自动备份完成的文档集合。
+    pending_pre_slim_uids: HashSet<u64>,
+    /// 已完成的工作簿瘦身前自动备份结果（按 `doc_uid` 隔离）。
+    pre_slim_outcomes: HashMap<u64, Result<PreSlimBackupReceipt, String>>,
 }
 
 impl Default for BackupCenterState {
@@ -243,6 +256,8 @@ impl Default for BackupCenterState {
             pending_preview_password: None,
             pending_crash_restore: false,
             last_wake_ctx: None,
+            pending_pre_slim_uids: HashSet::new(),
+            pre_slim_outcomes: HashMap::new(),
         }
     }
 }
@@ -482,6 +497,72 @@ impl BackupCenterState {
             self.inflight_capture_uids.remove(&doc_uid);
         }
         ok
+    }
+
+    /// 触发工作簿瘦身前保护快照（串行复用 `BackupWorker` 并返回结果给瘦身对话框）。
+    pub(crate) fn trigger_pre_slim_backup(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        doc_uid: u64,
+        title: String,
+        wb: &Workbook,
+        prefs: &UiPrefs,
+    ) -> bool {
+        self.pre_slim_outcomes.remove(&doc_uid);
+        let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
+        let fp = workbook_fingerprint(wb);
+        let ext = wb
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm" | "xls"));
+        let req = CaptureWorkbookRequest {
+            doc_key,
+            title,
+            original_path: wb.path.clone(),
+            ext,
+            trigger: BackupTrigger::PreRestore,
+            note: "工作簿瘦身前自动备份".into(),
+        };
+        let policy = Some(retention_policy_from_prefs(prefs));
+        self.inflight_capture_uids.insert(doc_uid);
+        self.pending_pre_slim_uids.insert(doc_uid);
+        let ok = self.dispatch(
+            ctx,
+            BackupWorkerCmd::CaptureWorkbook {
+                doc_uid,
+                fingerprint: fp,
+                book: Box::new(wb.clone()),
+                req,
+                policy,
+                manual: true,
+            },
+        );
+        if !ok {
+            self.inflight_capture_uids.remove(&doc_uid);
+            self.pending_pre_slim_uids.remove(&doc_uid);
+            self.pre_slim_outcomes.insert(
+                doc_uid,
+                Err("无法启动本地备份中心（请检查本机存储目录权限）".into()),
+            );
+        }
+        ok
+    }
+
+    /// 取出指定文档已完成的瘦身前自动备份结果（取后即清）。
+    pub(crate) fn take_pre_slim_backup_outcome(
+        &mut self,
+        doc_uid: u64,
+    ) -> Option<Result<PreSlimBackupReceipt, String>> {
+        self.pre_slim_outcomes.remove(&doc_uid)
+    }
+
+    /// 取消或关闭瘦身对话框时清理等待状态。
+    pub(crate) fn clear_pre_slim_backup(&mut self, doc_uid: u64) {
+        self.pending_pre_slim_uids.remove(&doc_uid);
+        self.pre_slim_outcomes.remove(&doc_uid);
     }
 
     /// 文档保存成功回调（单测便捷入口，转发至 `on_doc_saved_with_options`）。
@@ -941,15 +1022,33 @@ impl BackupCenterState {
                     outcome,
                 } => {
                     self.inflight_capture_uids.remove(&doc_uid);
+                    let was_pre_slim = self.pending_pre_slim_uids.remove(&doc_uid);
                     match outcome {
                         Ok(out) => {
                             self.last_captured_fp.insert(doc_uid, fingerprint);
                             self.last_backup_error = None;
                             let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
                             if !hhmm.is_empty() {
-                                self.last_backup_hhmm = Some(hhmm);
+                                self.last_backup_hhmm = Some(hhmm.clone());
                             }
-                            if manual {
+                            if was_pre_slim {
+                                let meta = out.meta();
+                                let display_name = if hhmm.is_empty() {
+                                    format!("{}_瘦身前备份 ({})", meta.title, meta.snap_id)
+                                } else {
+                                    format!("{}_瘦身前备份_{} ({})", meta.title, hhmm, meta.snap_id)
+                                };
+                                self.pre_slim_outcomes.insert(
+                                    doc_uid,
+                                    Ok(PreSlimBackupReceipt {
+                                        snap_id: meta.snap_id.clone(),
+                                        title: meta.title.clone(),
+                                        created_hhmm: hhmm,
+                                        display_name,
+                                    }),
+                                );
+                            }
+                            if manual && !was_pre_slim {
                                 let added = types::format_bytes(out.meta().added_bytes);
                                 let msg = format!("已创建手动备份快照（新增存储 {added}）");
                                 self.set_feedback(msg.clone(), false);
@@ -961,11 +1060,14 @@ impl BackupCenterState {
                         }
                         Err(err) => {
                             self.last_backup_error = Some(err.clone());
-                            if manual {
+                            if was_pre_slim {
+                                self.pre_slim_outcomes.insert(doc_uid, Err(err.clone()));
+                            }
+                            if manual && !was_pre_slim {
                                 let msg = format!("手动备份失败：{err}");
                                 self.set_feedback(msg.clone(), true);
                                 effects.push(BackupHostEffect::StatusMessage(msg));
-                            } else {
+                            } else if !was_pre_slim {
                                 self.stagger_wave_active = false;
                                 self.last_timed_tick = Instant::now();
                             }

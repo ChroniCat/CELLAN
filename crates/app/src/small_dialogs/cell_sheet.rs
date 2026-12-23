@@ -117,6 +117,7 @@ pub(crate) trait CellSheetHost {
         sheetcore::tx::RecalcScope::None
     }
     fn sync_wrap_rows_for_cols(&mut self, _cols: &[u32], _attach_to_undo: Option<u64>) {}
+    fn open_cascade_dv_wizard(&mut self) {}
 }
 
 // ============================================================================
@@ -998,21 +999,26 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
     let tr = crate::i18n::pick;
     let tab_id = egui::Id::new("data_validation_tab");
     let sel_rects = host.sel_rects();
-    let (mut draft, open, mut apply, cancel, export_copy, reset_all, target) = {
+    let pill_add_id = egui::Id::new("data_validation_pill_add_buf");
+    let (mut draft, open, mut apply, cancel, export_copy, reset_all, target, open_cascade_wizard) = {
         let ctx = host.ctx_mut();
         let Some(mut draft) = ctx.data_dlg.dv_edit.take() else {
             return;
         };
         let mut export_copy = false;
+        let mut open_cascade_wizard = false;
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
         let mut reset_all = false;
         let mut target = dv_dialog_target(ctx.wb, &ctx.data_dlg.dv_edit_meta);
+        let mut pill_add_buf = egui_ctx
+            .data(|d| d.get_temp::<String>(pill_add_id))
+            .unwrap_or_default();
         ui_kit::window(
             egui_ctx,
             tr("数据验证", "Data Validation"),
-            if en { 460.0_f32 } else { 420.0_f32 },
+            if en { 460.0_f32 } else { 440.0_f32 },
         )
         .id_salt("data_validation_editor")
         .beside_grid()
@@ -1179,7 +1185,56 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                                                 &mut draft.multi_select,
                                                 tr("允许多选", "Allow multiple selections"),
                                             );
+                                            ui.add_space(8.0);
+                                            ui.checkbox(
+                                                &mut draft.pill_style,
+                                                tr("选项彩色标签", "Colored option pills"),
+                                            );
                                         });
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui_kit::compact_button(
+                                                ui,
+                                                tr("多级联动向导…", "Cascading Wizard..."),
+                                            )
+                                            .on_hover_text(tr(
+                                                "可视化配置二级或三级联动下拉列表",
+                                                "Configure 2-level or 3-level cascading dropdown lists",
+                                            ))
+                                            .clicked()
+                                            {
+                                                open_cascade_wizard = true;
+                                            }
+                                            let f1_upper = draft.f1.to_ascii_uppercase();
+                                            if draft.cascade_clear
+                                                || f1_upper.contains("INDIRECT(")
+                                            {
+                                                ui.checkbox(
+                                                    &mut draft.cascade_clear,
+                                                    tr(
+                                                        "上级变更时自动清空失效值",
+                                                        "Auto-clear stale value on parent change",
+                                                    ),
+                                                );
+                                            }
+                                        });
+                                        if draft.pill_style {
+                                            let mut probe = draft.clone();
+                                            probe.f1 = normalize_dv_list_source(ctx.wb, &probe.f1);
+                                            let preview_opts = sheetcore::dv::list_items_wb(
+                                                ctx.wb,
+                                                *ctx.sheet_idx,
+                                                &probe,
+                                                ctx.sel.0,
+                                                ctx.sel.1,
+                                            )
+                                            .unwrap_or_default();
+                                            crate::option_pills::show_dv_pill_color_editor(
+                                                ui,
+                                                &mut draft,
+                                                &preview_opts,
+                                                &mut pill_add_buf,
+                                            );
+                                        }
                                         if draft.multi_select {
                                             ui.horizontal_wrapped(|ui| {
                                                 export_copy = ui_kit::compact_button(
@@ -1319,8 +1374,18 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
         });
         // 「导出副本」同样会先提交规则，区域失效时一并拦下。
         export_copy &= target != DvTarget::Stale;
-        (draft, open, apply, cancel, export_copy, reset_all, target)
+        egui_ctx.data_mut(|d| d.insert_temp(pill_add_id, pill_add_buf));
+        (draft, open, apply, cancel, export_copy, reset_all, target, open_cascade_wizard)
     };
+    if open_cascade_wizard {
+        egui_ctx.data_mut(|d| {
+            d.remove::<u8>(tab_id);
+            d.remove::<String>(pill_add_id);
+        });
+        host.ctx_mut().data_dlg.dv_edit_meta = DvEditMeta::default();
+        host.open_cascade_dv_wizard();
+        return;
+    }
     if reset_all {
         let ranges = std::mem::take(&mut draft.ranges);
         draft = sheetcore::dv::DataValidation {
@@ -1345,7 +1410,10 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
         return;
     }
     if apply || cancel || !open {
-        egui_ctx.data_mut(|d| d.remove::<u8>(tab_id));
+        egui_ctx.data_mut(|d| {
+            d.remove::<u8>(tab_id);
+            d.remove::<String>(pill_add_id);
+        });
     }
     if apply {
         let (target_rects, clearing, rule) = {

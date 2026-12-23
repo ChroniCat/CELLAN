@@ -545,11 +545,13 @@ fn attendance_sheet() -> Workbook {
 
 // ---------------------------------------------------------------- 缩略图数据
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Preview {
     pub cells: Vec<Vec<PreviewCell>>,
     pub total_row: Vec<PreviewCell>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PreviewCell {
     pub text: String,
     pub fill: Option<[u8; 3]>,
@@ -572,7 +574,11 @@ fn preview_columns_for(idx: usize) -> ([u32; 4], u32) {
 }
 
 fn sample_preview_cell(wb: &Workbook, r: u32, c: u32) -> PreviewCell {
-    let sh = &wb.sheets[0];
+    preview_cell(wb, 0, r, c)
+}
+
+pub(crate) fn preview_cell(wb: &Workbook, sheet: usize, r: u32, c: u32) -> PreviewCell {
+    let sh = &wb.sheets[sheet];
     let text = sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, r, c);
     let st = wb.styles.get(sh.style_of(r, c));
     let is_numeric = matches!(sh.value(r, c), Value::Number(_))

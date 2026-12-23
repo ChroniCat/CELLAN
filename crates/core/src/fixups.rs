@@ -1277,6 +1277,41 @@ pub fn prune_orphans(path: &Path) -> Result<Vec<String>> {
     Ok(removed)
 }
 
+/// 阶段感知孤立媒体清理：扫描当前暂存包内全部 `.rels` 文件收集所有被引用的目标路径，
+/// 仅移除 `xl/media/` 下零引用的冗余媒体部件（完整保护图表、VML、SmartArt、页眉页脚等未建模部件引用的图片）。
+pub(crate) fn prune_orphan_media_staged(path: &Path) -> Result<Vec<String>> {
+    let all = crate::patch::stage_entries(path);
+    let media_parts: Vec<String> = all
+        .iter()
+        .filter(|n| n.starts_with("xl/media/") && !n.ends_with('/'))
+        .cloned()
+        .collect();
+    if media_parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut referenced: HashSet<String> = HashSet::new();
+    for rels_part in all.iter().filter(|n| n.ends_with(".rels")) {
+        let Some(bytes) = crate::patch::stage_read_part(path, rels_part) else {
+            continue;
+        };
+        let Ok(xml) = String::from_utf8(bytes) else {
+            continue;
+        };
+        for (_id, (_ty, target)) in parse_rels(&xml) {
+            let resolved = resolve_target(rels_part, &target);
+            referenced.insert(resolved.to_ascii_lowercase());
+        }
+    }
+    let removed: Vec<String> = media_parts
+        .into_iter()
+        .filter(|m| !referenced.contains(&m.to_ascii_lowercase()))
+        .collect();
+    if !removed.is_empty() {
+        crate::patch::remove_entries(path, &removed)?;
+    }
+    Ok(removed)
+}
+
 // ---------------- 工作表关系迁移 ----------------
 
 fn split_path(p: &str) -> Vec<String> {

@@ -442,81 +442,306 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
     }
 }
 
-/// 文件→信息：设置打开密码。
+/// 打开密码对话框正在做什么。
+enum EncryptTask {
+    /// 设置或修改
+    Set,
+    Remove,
+    /// 受邀者把主持人的加密工作簿另存到本机，位置已经选好
+    GuestCopy { force_dialog: bool, target: sheetcore::xlsx::SaveTarget },
+}
+
+/// 设置、修改、取消打开密码，以及给协作副本设密码。
+pub(crate) struct EncryptDialog {
+    doc_uid: u64,
+    task: EncryptTask,
+    password: String,
+    confirm: String,
+    error: String,
+}
+
+impl EncryptDialog {
+    fn new(doc_uid: u64, task: EncryptTask) -> Self {
+        Self {
+            doc_uid,
+            task,
+            password: String::new(),
+            confirm: String::new(),
+            error: String::new(),
+        }
+    }
+
+    pub(crate) fn set(doc_uid: u64) -> Self {
+        Self::new(doc_uid, EncryptTask::Set)
+    }
+
+    pub(crate) fn remove(doc_uid: u64) -> Self {
+        Self::new(doc_uid, EncryptTask::Remove)
+    }
+
+    pub(crate) fn guest_copy(
+        doc_uid: u64,
+        force_dialog: bool,
+        target: sheetcore::xlsx::SaveTarget,
+    ) -> Self {
+        Self::new(doc_uid, EncryptTask::GuestCopy { force_dialog, target })
+    }
+}
+
+/// Excel 的打开密码最长 255 个字符。
+const MAX_OPEN_PASSWORD: usize = 255;
+/// WPS 打不开密码更长的 `.xls`。
+const MAX_WPS_XLS_PASSWORD: usize = 15;
+
+/// 新密码能不能用。不能用时返回原因。
+fn check_open_password(password: &str, confirm: &str) -> Result<(), &'static str> {
+    let tr = crate::i18n::pick;
+    if password.is_empty() {
+        Err(tr("密码不能为空", "Password cannot be empty"))
+    } else if password != confirm {
+        Err(tr("两次输入的密码不一致", "Passwords do not match"))
+    } else if password.encode_utf16().count() > MAX_OPEN_PASSWORD {
+        Err(tr(
+            "密码最长 255 个字符，再长 Excel 就打不开了",
+            "Passwords can have up to 255 characters",
+        ))
+    } else if sheetcore::crypto::EncryptionSettings::new(password).is_default() {
+        Err(tr(
+            "这是 Office 的内置密码，设了也等于没设，请换一个",
+            "This is Office's built-in password and protects nothing. Choose another one",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// 设密码前要让用户知道的事。
+struct PasswordNotes {
+    legacy_xls: bool,
+    /// 设置后会断开协作
+    shared: bool,
+    /// 本机可能留着没有这个密码的旧备份
+    old_backups: bool,
+    changing: bool,
+}
+
+impl PasswordNotes {
+    fn show(&self, ui: &mut egui::Ui, password: &str) {
+        let tr = crate::i18n::pick;
+        if self.legacy_xls {
+            let long = password.encode_utf16().count() > MAX_WPS_XLS_PASSWORD;
+            ui.add_space(6.0);
+            if long {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    tr("WPS 可能打不开", "WPS may not open this file"),
+                    tr(
+                        ".xls 的密码超过 15 个字符时，WPS 打不开。请缩短密码，或另存为 .xlsx。",
+                        "WPS cannot open .xls files with passwords over 15 characters. Shorten it or save as .xlsx.",
+                    ),
+                );
+            } else {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    tr(".xls 的加密较弱", ".xls encryption is weak"),
+                    tr(
+                        "重要内容建议先另存为 .xlsx，再设密码。",
+                        "For important data, save as .xlsx first, then set a password.",
+                    ),
+                );
+            }
+        }
+        let mut lines = Vec::new();
+        if self.shared {
+            lines.push(tr("确定后会断开当前协作。", "This disconnects the current shared session."));
+        }
+        if self.old_backups {
+            lines.push(if self.changing {
+                tr(
+                    "以前的本地备份仍要用旧密码打开。",
+                    "Existing local backups still use the old password.",
+                )
+            } else {
+                tr(
+                    "以前的本地备份没有这个密码，在这台电脑上仍能直接查看。不需要的可在「备份中心」删除。",
+                    "Existing local backups have no password and stay viewable on this PC. Delete them in Backup Center if needed.",
+                )
+            });
+        }
+        if !lines.is_empty() {
+            ui.add_space(6.0);
+            let text = egui::RichText::new(lines.join("\n"));
+            ui.label(text.size(ui_kit::T_SMALL).color(theme::palette().text_weak));
+        }
+    }
+}
+
+/// 文件→信息：设置、修改或取消打开密码。
 pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
-    if host.security_dialogs_mut().2.is_none() {
+    let Some(mut dlg) = host.security_dialogs_mut().2.take() else { return };
+    if dlg.doc_uid != host.io_ref().0.doc_uid {
         return;
     }
-    let mut open_win = true;
-    let mut apply = false;
-    let mut close = false;
-    let err = host
-        .security_dialogs_mut()
-        .2
-        .as_ref()
-        .map(|v| v.2.clone())
-        .unwrap_or_default();
-    let tr = crate::i18n::pick;
-    if let Some((pw_buf, confirm_buf, _)) = host.security_dialogs_mut().2 {
-        ui_kit::window(ctx, tr("用密码加密", "Encrypt with Password"), 380.0)
-            .open(&mut open_win)
-            .show(ctx, |ui| {
-                ui.label(tr(
-                    "打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。",
-                    "A password will be required to open this workbook. Saved using standard Office encryption.",
-                ));
-                ui.add_space(6.0);
-                ui.label(tr("密码", "Password"));
-                ui_kit::password_input(
-                    ui,
-                    "enc_pw_input",
-                    pw_buf,
-                    tr("请输入密码", "Enter password"),
-                );
-                ui.add_space(4.0);
-                ui.label(tr("确认密码", "Confirm password"));
-                let r = ui_kit::password_input(
-                    ui,
-                    "enc_pw_confirm",
-                    confirm_buf,
-                    tr("请再次输入密码", "Re-enter password"),
-                );
-                if !err.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(&err)
-                            .color(theme::palette().err_fg)
-                            .size(12.0),
-                    );
+    match dlg.task {
+        EncryptTask::Remove => remove_password_ui(host, ctx, dlg),
+        EncryptTask::Set | EncryptTask::GuestCopy { .. } => {
+            let notes = {
+                let (c, a) = host.io_mut();
+                let target = match &dlg.task {
+                    EncryptTask::GuestCopy { target, .. } => Some(target.path()),
+                    _ => c.wb.path.as_deref(),
+                };
+                let ext = target.and_then(|p| p.extension()).unwrap_or_default();
+                let own = matches!(dlg.task, EncryptTask::Set);
+                PasswordNotes {
+                    legacy_xls: ["xls", "et", "ett"].iter().any(|e| ext.eq_ignore_ascii_case(e)),
+                    shared: own && c.net.is_some(),
+                    old_backups: own
+                        && c.wb.path.is_some()
+                        && (a.prefs.backup_enabled || a.prefs.local_history),
+                    changing: c.wb.has_open_password(),
                 }
-                apply = ui_kit::text_edit_enter_submitted(ui, &r);
-                let (ok, cancel) =
-                    ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
-                if ok {
-                    apply = true;
+            };
+            match set_password_ui(ctx, &mut dlg, &notes) {
+                SetChoice::Wait => *host.security_dialogs_mut().2 = Some(dlg),
+                SetChoice::Cancel => {
+                    if matches!(dlg.task, EncryptTask::GuestCopy { .. }) {
+                        *host.io_mut().0.status = crate::i18n::pick("已取消保存", "Save cancelled").into();
+                    }
                 }
-                if cancel {
-                    close = true;
-                }
-            });
+                SetChoice::Plain => finish_password_dialog(host, dlg.task, None),
+                SetChoice::Password => finish_password_dialog(host, dlg.task, Some(dlg.password)),
+            }
+        }
     }
-    if close || !open_win {
-        *host.security_dialogs_mut().2 = None;
-    } else if apply {
-        let (pw, confirm, _) = host.security_dialogs_mut().2.clone().unwrap();
-        if pw.is_empty() {
-            if let Some(v) = host.security_dialogs_mut().2.as_mut() {
-                v.2 = tr("密码不能为空", "Password cannot be empty").into();
-            }
-        } else if pw != confirm {
-            if let Some(v) = host.security_dialogs_mut().2.as_mut() {
-                v.2 = tr("两次输入的密码不一致", "Passwords do not match").into();
-            }
-        } else {
-            host.set_workbook_open_password(pw);
-            *host.security_dialogs_mut().2 = None;
+}
+
+enum SetChoice {
+    Wait,
+    Cancel,
+    /// 副本不加密
+    Plain,
+    Password,
+}
+
+fn finish_password_dialog(host: &mut impl DocIoHost, task: EncryptTask, password: Option<String>) {
+    match (task, password) {
+        (EncryptTask::GuestCopy { force_dialog, target }, password) => {
+            save::save_guest_copy(host, force_dialog, target, password);
+        }
+        (_, Some(password)) => {
+            host.set_workbook_open_password(password);
             *host.io_mut().1.backstage = false;
         }
+        (_, None) => {}
+    }
+}
+
+fn set_password_ui(ctx: &egui::Context, dlg: &mut EncryptDialog, notes: &PasswordNotes) -> SetChoice {
+    let tr = crate::i18n::pick;
+    let guest = matches!(dlg.task, EncryptTask::GuestCopy { .. });
+    let (title, intro) = if guest {
+        (
+            tr("原文件设置了打开密码", "The Original Is Password-Protected"),
+            tr(
+                "另存到本机的副本不会自动带上这个密码。请给副本设一个打开密码。",
+                "The local copy does not inherit that password. Set one for the copy.",
+            ),
+        )
+    } else if notes.changing {
+        (
+            tr("修改打开密码", "Change Password"),
+            tr(
+                "输入新的打开密码，保存后生效。保存前原密码仍然有效。",
+                "Enter a new password. It takes effect when you save.",
+            ),
+        )
+    } else {
+        (
+            tr("用密码加密", "Encrypt with Password"),
+            tr(
+                "打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。密码忘了无法找回。",
+                "A password will be required to open this workbook. A forgotten password cannot be recovered.",
+            ),
+        )
+    };
+    let (mut open, mut apply, mut cancel, mut plain) = (true, false, false, false);
+    ui_kit::window(ctx, title, 400.0).id_salt("open_password").open(&mut open).show(ctx, |ui| {
+        ui.label(intro);
+        ui.add_space(6.0);
+        ui.label(if notes.changing { tr("新密码", "New password") } else { tr("密码", "Password") });
+        let hint = tr("请输入密码", "Enter password");
+        ui_kit::password_input(ui, "enc_pw_input", &mut dlg.password, hint);
+        ui.add_space(4.0);
+        ui.label(tr("确认密码", "Confirm password"));
+        let hint = tr("请再次输入密码", "Re-enter password");
+        let field = ui_kit::password_input(ui, "enc_pw_confirm", &mut dlg.confirm, hint);
+        if !dlg.error.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(&dlg.error).color(theme::palette().err_fg).size(12.0));
+        }
+        notes.show(ui, &dlg.password);
+        apply = ui_kit::text_edit_enter_submitted(ui, &field);
+        if guest {
+            ui_kit::footer_split(
+                ui,
+                |ui| plain = ui_kit::secondary_button(ui, tr("不加密", "Don't Encrypt")).clicked(),
+                |ui| {
+                    cancel = ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked();
+                    apply |= ui_kit::primary_button(ui, tr("加密并保存", "Encrypt & Save")).clicked();
+                },
+            );
+        } else {
+            let (ok, no) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+            apply |= ok;
+            cancel = no;
+        }
+    });
+    if cancel || !open {
+        SetChoice::Cancel
+    } else if plain {
+        SetChoice::Plain
+    } else if apply {
+        match check_open_password(&dlg.password, &dlg.confirm) {
+            Ok(()) => SetChoice::Password,
+            Err(reason) => {
+                dlg.error = reason.into();
+                SetChoice::Wait
+            }
+        }
+    } else {
+        SetChoice::Wait
+    }
+}
+
+fn remove_password_ui(host: &mut impl DocIoHost, ctx: &egui::Context, dlg: EncryptDialog) {
+    let tr = crate::i18n::pick;
+    let (mut open, mut remove, mut keep) = (true, false, false);
+    ui_kit::window(ctx, tr("取消打开密码？", "Remove Password?"), 380.0)
+        .id_salt("remove_open_password")
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(tr(
+                "下次保存后，拿到这个文件的人不用密码就能打开。",
+                "After the next save, anyone with this file can open it without a password.",
+            ));
+            ui.add_space(4.0);
+            ui.label(tr(
+                "如果只想换一个密码，请用「修改密码」。",
+                "To use a different password, choose Change Password instead.",
+            ));
+            ui_kit::footer(ui, |ui| {
+                keep = ui_kit::secondary_button(ui, tr("保留密码", "Keep Password")).clicked();
+                remove = ui_kit::danger_button(ui, tr("取消打开密码", "Remove Password"), true).clicked();
+            });
+        });
+    if remove && open && !keep {
+        host.clear_workbook_open_password();
+    } else if open && !keep {
+        *host.security_dialogs_mut().2 = Some(dlg);
     }
 }
 
@@ -1345,7 +1570,9 @@ mod password_tests {
         for cancel in [true, false] {
             let ctx = egui::Context::default();
             let mut app = SheetApp::new_with_context(&ctx, None);
-            app.dialogs.security.enc_dlg = Some(("fixture".into(), String::new(), String::new()));
+            let mut dlg = EncryptDialog::set(app.doc_uid);
+            dlg.password = "fixture".into();
+            app.dialogs.security.enc_dlg = Some(dlg);
             let dirty = app.wb.dirty;
             let draw = |app: &mut SheetApp, events| {
                 ctx.run(
@@ -1375,7 +1602,7 @@ mod password_tests {
                 ]);
             }
             let _ = draw(&mut app, vec![egui::Event::Text("fixture".into())]);
-            assert_eq!(app.dialogs.security.enc_dlg.as_ref().unwrap().1, "fixture");
+            assert_eq!(app.dialogs.security.enc_dlg.as_ref().unwrap().confirm, "fixture");
             let mut events = vec![egui::Event::Key {
                 key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
                 modifiers: egui::Modifiers::NONE,

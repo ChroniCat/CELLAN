@@ -344,6 +344,9 @@ fn biff8_unmodeled_objects_tracks_drawings_and_vault_captures_native_xls_with_oo
         error_msg: String::new(),
         prompt_title: String::new(),
         prompt_msg: String::new(),
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     });
     vba_wb.sheets[0].dv_dirty = true;
     vba_wb.sheets[0].set(

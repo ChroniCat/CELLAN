@@ -1641,11 +1641,42 @@ impl SheetApp {
                 let rich_runs = (has_rich && !st.vertical_text && st.rotation == 0)
                     .then(|| sh.rich.get(&(r, c)))
                     .flatten();
+                // Option colored capsule pills (M7 zero-overhead fast path: skipped in O(1) when dv_pill_fp == 0).
+                let pill_dv = if caches.grid.dv_pill_fp != 0
+                    && !showing_formula
+                    && !st.vertical_text
+                    && st.rotation == 0
+                    && rich_runs.is_none()
+                    && !sh.dv.is_empty()
+                {
+                    let matched = if sh.dv.len() <= 4 {
+                        sheetcore::dv::find(&sh.dv, r, c)
+                    } else {
+                        let key = crate::selection_index::DvIndexCacheKey::compute(
+                            sh.identity,
+                            0,
+                            caches.grid.dv_pill_fp,
+                            &sh.dv,
+                        );
+                        let mut guard = caches.dv_index.borrow_mut();
+                        if guard.as_ref().is_none_or(|c| c.key != key) {
+                            *guard = Some(crate::selection_index::DvIndexCache {
+                                key,
+                                index: sheetcore::dv::DvIndex::new(&sh.dv),
+                            });
+                        }
+                        guard.as_ref().and_then(|cache| cache.index.find(&sh.dv, r, c))
+                    };
+                    matched.filter(|d| d.kind == sheetcore::dv::DvKind::List && d.pill_style)
+                } else {
+                    None
+                };
                 let acct_split = if !showing_formula
                     && !multiline
                     && !st.vertical_text
                     && st.rotation == 0
                     && rich_runs.is_none()
+                    && pill_dv.is_none()
                     && st.format.as_bytes().contains(&b'*')
                 {
                     sheetcore::style::format_accounting_split(
@@ -1657,7 +1688,27 @@ impl SheetApp {
                     None
                 };
 
-                if let Some(runs) = rich_runs {
+                if let Some(dv) = pill_dv {
+                    let pills = crate::option_pills::layout_cell_pills(
+                        rc.painter,
+                        dv,
+                        &txt,
+                        w_rect,
+                        h_rect,
+                        usable_left + indent_px,
+                        right_pad,
+                        fs,
+                        st.halign,
+                        st.valign,
+                        st.wrap,
+                        pal,
+                    );
+                    if pills.is_empty() {
+                        grid_render_cache::PreparedText::Empty
+                    } else {
+                        grid_render_cache::PreparedText::Pills(pills.into())
+                    }
+                } else if let Some(runs) = rich_runs {
                     let max_w = (w_rect - insets.horizontal()).max(8.0);
                     let mut job = egui::text::LayoutJob::default();
                     job.halign = job_halign;
@@ -2826,6 +2877,37 @@ impl SheetApp {
                 if *strikethrough {
                     let sy = y0 + *text_h * 0.52;
                     text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x0 + *text_w, sy)], Stroke::new(1.0_f32, *color)));
+                }
+            }
+            grid_render_cache::PreparedText::Pills(pills) => {
+                let tclip = text_cell_rect.intersect(quad_clip);
+                for pill in pills.iter() {
+                    let pr = Rect::from_min_size(rect.min + pill.offset, pill.size);
+                    let radius = (pill.size.y * 0.45).clamp(3.0, 10.0);
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::rect_filled(pr, radius, pill.visual.fill),
+                    );
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::rect_stroke(
+                            pr,
+                            radius,
+                            Stroke::new(1.0_f32, pill.visual.border),
+                            egui::StrokeKind::Inside,
+                        ),
+                    );
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::galley(
+                            pr.min + pill.text_offset,
+                            std::sync::Arc::clone(&pill.galley),
+                            pill.visual.text,
+                        ),
+                    );
                 }
             }
         }

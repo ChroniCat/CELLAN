@@ -387,7 +387,7 @@ fn mid_short_label(raw: &str) -> Option<&'static str> {
         "刷新全部透视表" => "刷新透视表",
         "拒绝录入重复项" => "拒绝重复",
         "合并相同单元格" => "合并相同",
-        "多表与批处理" => "表与批处理",
+        "多表与重组" => "多表重组",
         _ => return None,
     })
 }
@@ -1277,15 +1277,30 @@ pub(crate) mod tests {
             .iter()
             .find(|g| g.id == "GroupWpsData")
             .expect("GroupWpsData");
-        let wps_menu_labels: Vec<&str> = wps_grp
-            .children
-            .iter()
-            .filter_map(|n| match n {
-                Node::Menu(m) => m.ctl.label.as_deref(),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(wps_menu_labels, ["多表与批处理", "转换与脱敏"]);
+        fn collect_menu_ids<'a>(nodes: &'a [Node], out: &mut Vec<(&'a str, &'a str)>) {
+            for n in nodes {
+                match n {
+                    Node::Menu(m) => out.push((m.ctl.id.as_str(), m.ctl.label.as_deref().unwrap_or(""))),
+                    Node::Box { children, .. } => collect_menu_ids(children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut wps_menus = Vec::new();
+        collect_menu_ids(&wps_grp.children, &mut wps_menus);
+        assert_eq!(
+            wps_menus,
+            [
+                ("WpsDataMenu", "多表与重组"),
+                ("WpsSheetMenu", "工作表管理"),
+                ("WpsCleanMenu", "清洗与整理"),
+                ("WpsFinanceMenu", "转换与脱敏"),
+            ]
+        );
+        assert!(
+            wps_grp.compact_needs_text,
+            "批处理工具靠文字辨认：窄屏先用短标签，再放不下就整组收起，不能压成纯图标"
+        );
 
         // 中档屏宽下「条件格式」保持完整 4 字，不截断为「条件」
         assert_eq!(mid_short_label("条件格式"), Some("条件格式"));

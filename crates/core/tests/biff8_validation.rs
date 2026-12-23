@@ -203,6 +203,9 @@ fn seeded_validation_rules_round_trip_with_flags_messages_formulas_and_multi_ran
                 prompt_msg: format!("序号 {n} 😀"),
                 error_msg: format!("é {seed}"),
                 multi_select: false,
+                pill_style: false,
+                option_colors: Vec::new(),
+                cascade_clear: false,
             });
         }
         // Use a new target so a previous seed's workbook revision cannot enter this comparison.

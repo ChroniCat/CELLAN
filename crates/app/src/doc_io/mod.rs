@@ -175,8 +175,10 @@ pub(crate) trait DocIoHost {
     ) -> (
         &mut Option<(u64, String, bool)>,
         &mut Option<(PathBuf, String, String)>,
-        &mut Option<(String, String, String)>,
+        &mut Option<dialogs::EncryptDialog>,
     );
+    /// 后台读取别的文件时，向用户要打开密码。
+    fn file_password_asker(&self, reader: crate::file_password::Reader) -> crate::file_password::Asker;
     fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg>;
     fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg);
     fn take_csv_dlg(&mut self) -> Option<CsvDlg>;
@@ -255,6 +257,7 @@ pub(crate) trait DocIoHost {
     fn on_doc_renamed(&mut self, _doc_uid: u64, _old_path: PathBuf, _new_path: PathBuf) {}
     fn poll_reorder(&mut self);
     fn set_workbook_open_password(&mut self, password: String);
+    fn clear_workbook_open_password(&mut self);
 
     fn finish_pending_edit(&mut self) -> bool;
     fn cancel_edit(&mut self);
@@ -353,7 +356,8 @@ mod tests {
         macro_result_dlg: Option<(String, PathBuf)>,
         modify_password_prompt: Option<(u64, String, bool)>,
         pw_prompt: Option<(PathBuf, String, String)>,
-        enc_dlg: Option<(String, String, String)>,
+        enc_dlg: Option<dialogs::EncryptDialog>,
+        file_passwords: crate::file_password::FilePasswords,
         csv_export_dlg: Option<CsvExportDlg>,
         csv_dlg: Option<CsvDlg>,
         last_password_set: Option<String>,
@@ -441,6 +445,7 @@ mod tests {
                 modify_password_prompt: None,
                 pw_prompt: None,
                 enc_dlg: None,
+                file_passwords: Default::default(),
                 csv_export_dlg: None,
                 csv_dlg: None,
                 last_password_set: None,
@@ -556,10 +561,14 @@ mod tests {
         fn security_dialogs_mut(&mut self) -> (
             &mut Option<(u64, String, bool)>,
             &mut Option<(PathBuf, String, String)>,
-            &mut Option<(String, String, String)>,
+            &mut Option<dialogs::EncryptDialog>,
         ) {
             (&mut self.modify_password_prompt, &mut self.pw_prompt, &mut self.enc_dlg)
         }
+        fn file_password_asker(&self, reader: crate::file_password::Reader) -> crate::file_password::Asker {
+            self.file_passwords.asker(self.doc_uid, reader, None)
+        }
+        fn clear_workbook_open_password(&mut self) { self.wb.encryption = None; }
         fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg> { self.csv_export_dlg.take() }
         fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg) { self.csv_export_dlg = Some(dlg); }
         fn take_csv_dlg(&mut self) -> Option<CsvDlg> { self.csv_dlg.take() }

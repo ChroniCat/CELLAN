@@ -632,6 +632,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) version_history: version_history::HistoryPanel,
     /// 本地增量备份中心运行态（后台线程、目录缓存、定时调度与弹窗局部交互态）
     pub(crate) backup_center: crate::backup_center::BackupCenterState,
+    /// 用户自己的模板：列表、弹窗和后台任务
+    pub(crate) my_templates: Box<crate::my_templates::MyTemplates>,
     /// 外部链接后台全自动监控状态
     pub(crate) xlink_last_check: Option<Instant>,
     pub(crate) xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
@@ -1321,6 +1323,9 @@ pub(crate) struct DataDialogsState {
     pub(crate) cs_dlg: Option<ConsDlg>,
     pub(crate) fc_dlg: Option<ForecastDlg>,
     pub(crate) wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
+    pub(crate) batch_image_tools: Option<Box<crate::cell_images::batch_ui::BatchImageToolsDialog>>,
+    pub(crate) wb_slimmer_dlg: Option<Box<crate::wb_slimmer::WbSlimmerDialog>>,
+    pub(crate) cascade_dv_wizard: Option<Box<crate::cascade_dv_ui::CascadeWizardState>>,
     pub(crate) csv_dlg: Option<CsvDlg>,
     pub(crate) csv_export_dlg: Option<CsvExportDlg>,
     pub(crate) dv_edit: Option<sheetcore::dv::DataValidation>,
@@ -1406,6 +1411,7 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) rev_msg: String,
     pub(crate) rev_filter_who: String,
     pub(crate) rev_filter_kw: String,
+    pub(crate) rev_filter: crate::audit_view::AuditFilter,
     pub(crate) audit_blame_popup: Option<(String, u32, u32)>,
     pub(crate) audit_archive_msg: Option<(bool, String)>,
     pub(crate) zh_preview_dlg: bool,
@@ -1421,14 +1427,16 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) a11y_list: Vec<sheetcore::a11y::Issue>,
 }
 
-/// 8i. 保护、加密口令与数字签名对话框状态（6 字段）。
+/// 8i. 保护、加密口令与数字签名对话框状态（7 字段）。
 pub(crate) struct SecurityDialogsState {
     pub(crate) protect_dlg: Option<ProtectDlg>,
     pub(crate) pw_prompt: Option<(PathBuf, String, String)>,
     pub(crate) modify_password_prompt: Option<(u64, String, bool)>,
     pub(crate) resign_dialog: Option<document_sign_ui::ResignDialog>,
     pub(crate) native_edit_dialog: Option<native_edit_ui::PrivatePartEdit>,
-    pub(crate) enc_dlg: Option<(String, String, String)>,
+    pub(crate) enc_dlg: Option<crate::doc_io::dialogs::EncryptDialog>,
+    /// 后台读取别的文件时要打开密码
+    pub(crate) file_passwords: crate::file_password::FilePasswords,
 }
 
 /// 8j. 协作面板、图表/对象、宏与应用关于/账户/选项弹窗状态（18 字段）。
@@ -1500,6 +1508,9 @@ impl DialogsState {
         self.data.cs_dlg = None;
         self.data.fc_dlg = None;
         self.data.wps_data_dialog = None;
+        self.data.batch_image_tools = None;
+        self.data.wb_slimmer_dlg = None;
+        self.data.cascade_dv_wizard = None;
         self.data.csv_export_dlg = None;
 
         self.what_if.goal_preview = None;

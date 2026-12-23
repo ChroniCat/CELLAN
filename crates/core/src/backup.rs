@@ -135,7 +135,7 @@ pub(crate) fn keep_previous_for_save(
     let staged = tempfile::Builder::new().prefix(".~history-").tempfile_in(&dir)?.into_temp_path();
     if let Some(settings) = encryption {
         let bytes = std::fs::read(file)?;
-        if crate::crypto::needs_password_bytes(&bytes) {
+        if crate::crypto::is_encrypted_bytes(&bytes) {
             std::fs::write(&staged, bytes)?;
         } else {
             crate::crypto::encrypt(&staged, &bytes, settings).map_err(std::io::Error::other)?;

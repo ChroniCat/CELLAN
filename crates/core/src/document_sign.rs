@@ -743,7 +743,7 @@ fn private_edit<T>(
     std::fs::copy(source, &original)?;
     ensure!(digest(&original)? == digest0, "原文件已被修改，请重新打开");
     let plain = temp.path().join("plain").with_extension(ext);
-    let password_protected = crate::crypto::needs_password(&original);
+    let password_protected = crate::crypto::is_encrypted(&original);
     let encrypted_biff = password_protected && cfb::open(&original)?.is_stream("/Workbook");
     let original_cipher = if encrypted_biff {
         crate::crypto::biff::password_mode(&original)?
@@ -976,7 +976,7 @@ pub fn resign_snapshot_with_wps_mode(
         let (mut receipt, mut result) = crate::xlsx::save_snapshot_with_receipt(clean, edited)?;
         if binary && let Some(key) = &wb.encryption {
             ensure!(
-                crate::crypto::needs_password(clean),
+                crate::crypto::is_encrypted(clean),
                 "BIFF8 原件的打开密码未保留"
             );
             crate::crypto::verify_password(clean, &key.password)?;

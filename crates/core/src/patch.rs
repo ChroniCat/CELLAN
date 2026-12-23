@@ -1052,8 +1052,26 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
         if d.kind != DvKind::List && d.kind != DvKind::Custom {
             out.push_str(&format!(" operator=\"{}\"", d.op.to_xml()));
         }
-        if d.kind == DvKind::List && d.multi_select {
-            out.push_str(r#" xmlns:cln="urn:cellan:validation" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln" cln:multiSelect="1""#);
+        if d.kind == DvKind::List
+            && (d.multi_select
+                || d.pill_style
+                || !d.option_colors.is_empty()
+                || d.cascade_clear)
+        {
+            out.push_str(r#" xmlns:cln="urn:cellan:validation" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln""#);
+            if d.multi_select {
+                out.push_str(r#" cln:multiSelect="1""#);
+            }
+            if d.pill_style {
+                out.push_str(r#" cln:pillStyle="1""#);
+            }
+            if !d.option_colors.is_empty() {
+                let encoded = crate::dv::encode_option_colors_attr(&d.option_colors);
+                out.push_str(&format!(r#" cln:optionColors="{}""#, esc(&encoded)));
+            }
+            if d.cascade_clear {
+                out.push_str(r#" cln:cascadeClear="1""#);
+            }
         }
         if d.kind == DvKind::List && !d.show_dropdown {
             // Excel 语义：showDropDown=1 表示隐藏箭头

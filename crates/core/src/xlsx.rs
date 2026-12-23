@@ -352,7 +352,7 @@ fn load_xlsx_cells(
 /// Office 加密文件是 CFB 容器，里面有一个叫 EncryptedPackage 的流。
 /// 直接通过 CFB 扇区目录表跳转定位（~1.5KB），避免打开大型 `.xls` 时全盘逐块扫描。
 fn is_password_encrypted(path: &Path) -> bool {
-    crate::crypto::needs_password(path)
+    crate::crypto::is_encrypted(path)
 }
 
 pub fn load(path: &Path) -> Result<Workbook> {
@@ -576,6 +576,9 @@ pub fn load_diag_with_control(
 ) -> Result<(Workbook, LoadDiag)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    if let Some(password) = crate::crypto::default_password_for(path)? {
+        return load_with_password_diag_with_control(path, password, ctrl);
     }
     // Single-open OOXML fast path: open + mmap `path` once, inspect ZIP signatures using the
     // same in-memory `ZipArchive`, and pass it straight into `load_rust_inner` with zero
@@ -851,9 +854,7 @@ fn load_document_contents(
         }
         if let Some(mut pf) = crate::office_compat::preflight_biff(path)? {
             if pf.is_password_encrypted {
-                anyhow::bail!(
-                    "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-                );
+                return Err(crate::crypto::OpenDenied::PasswordRequired.into());
             }
             let mut office_attempted = false;
             let mut office_error: Option<anyhow::Error> = None;
@@ -1177,9 +1178,7 @@ fn load_rust_inner_opts<'a>(
         package_stamp = s;
     } else {
         if is_password_encrypted(path) {
-            anyhow::bail!(
-                "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-            );
+            return Err(crate::crypto::OpenDenied::PasswordRequired.into());
         }
         // .xls：先让 calamine 读（它对真实 Excel 文件最稳），读不了再走内置 BIFF 读取器
         //（我们自己写出的容器就属于后一种）。
@@ -1391,6 +1390,8 @@ fn load_rust_inner_opts<'a>(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -1436,6 +1437,7 @@ fn load_rust_inner_opts<'a>(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,
@@ -2742,6 +2744,8 @@ pub struct SaveReceipt {
     pub committed_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
     /// 本次落盘的目标格式不支持或主动剥离了审计日志（如另存为旧版 `.xls`），回写时须清空内存审计态
     pub cleared_audit: bool,
+    ooxml_committed_compaction: crate::workbook_slim::SaveCompactionFlags,
+    ooxml_committed_cell_images_dirty: bool,
 }
 
 #[derive(Debug)]
@@ -3285,6 +3289,20 @@ impl SaveReceipt {
         }
         if any_charts_still_dirty || any_pivots_still_dirty {
             wb.dirty = true;
+        }
+        if self.biff8_source.is_none() && self.xlsb_source.is_none() && !self.sheets.is_empty() {
+            if self.ooxml_committed_compaction.styles {
+                wb.save_compaction.styles = false;
+            }
+            if self.ooxml_committed_compaction.media {
+                wb.save_compaction.media = false;
+            }
+            if self.ooxml_committed_compaction.sheets {
+                wb.save_compaction.sheets = false;
+            }
+            if self.ooxml_committed_cell_images_dirty {
+                wb.cell_images_dirty = false;
+            }
         }
         (package_template, package_current, displaced_xlsb_baseline)
     }
@@ -3966,6 +3984,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
+        ooxml_committed_compaction: wb.save_compaction,
+        ooxml_committed_cell_images_dirty: wb.cell_images_dirty,
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
             let charts = sheet.charts.iter().enumerate().map(|(i, chart)| {
                 let created = write.created_charts.get(&(sheet.identity, i)).map(|(part, drawing)| (chart.clone(), part.clone(), drawing.clone()));
@@ -6661,6 +6681,20 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
     Ok(())
 }
 
+/// 把刚读入的模板文件变成全新工作簿：没有路径、不带修改记录，相对外部链接改为绝对地址。
+/// 原文件只读取，不会被之后的保存写到。
+pub fn detach_as_new_document(mut wb: Workbook, source_path: &Path, title: &str) -> Result<Workbook> {
+    crate::xlinks::detach_links_from_path(&mut wb.links, source_path);
+    detach_as_base_package(&mut wb, source_path)?;
+    let audit = &mut wb.audit;
+    if audit.log.take().is_some() | audit.stripped_marker.take().is_some() | audit.parse_error.take().is_some() {
+        // 基准包里还留着记录，首次保存时一并清除。
+        audit.strip_on_save = true;
+    }
+    wb.draft_title = Some(title.to_owned());
+    Ok(wb)
+}
+
 /// Pure in-memory encrypted delta fast path: when an encrypted workbook's cached plaintext ZIP
 /// is already in RAM and only cell/style edits occurred (no structural/VBA/pivot/audit/post-delta
 /// patches), apply the delta directly in memory, verify in memory, build the receipt in memory,
@@ -6696,6 +6730,8 @@ fn try_save_encrypted_delta_in_memory(
         || wb.audit.has_anomaly()
         || !wb.cell_images.is_empty()
         || !wb.retired_cell_images.is_empty()
+        || wb.cell_images_dirty
+        || !wb.save_compaction.is_empty()
         || wb.precision_as_displayed
         || rich_errors::workbook_has_modern_errors(wb)
     {
@@ -6725,7 +6761,9 @@ fn try_save_encrypted_delta_in_memory(
                 && !s.very_hidden
                 && !s.cf_dirty
                 && !s.dv_dirty
-                && s.dv.iter().all(|v| !v.multi_select)
+                && s.dv.iter().all(|v| {
+                    !v.multi_select && !v.pill_style && v.option_colors.is_empty() && !v.cascade_clear
+                })
                 && !s.charts_dirty
                 && s.deleted_charts.is_empty()
                 && s.charts.iter().all(|c| {
@@ -6949,7 +6987,7 @@ fn write_ooxml_with_cache(
                 wb.office_source.is_none()
                     && !wb.load_incomplete
                     && src.is_file()
-                    && crate::crypto::needs_password(src)
+                    && crate::crypto::is_encrypted(src)
             });
         if let Some(src) = encrypted_source {
             let credentials = wb
@@ -7205,6 +7243,8 @@ fn try_load_ooxml_from_memory(
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
         retired_cell_images: Default::default(),
+        cell_images_dirty: false,
+        save_compaction: Default::default(),
         load_incomplete: false,
         names: defined_names,
         hidden_names,
@@ -7241,6 +7281,7 @@ fn try_load_ooxml_from_memory(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        host_has_open_password: false,
         package_revision: Default::default(),
         xlsb_source: None,
         xlsb_baseline: None,
@@ -8503,10 +8544,17 @@ fn save_plain_at(
     if fresh_base && fresh::can_write_direct(wb, wants_macro) {
         let mut fresh_res = fresh::write_direct(path, wb)?;
         crate::excel_multiselect::sync(path, wb)?;
-        if !wb.cell_images.is_empty() || !wb.retired_cell_images.is_empty() {
+        if !wb.cell_images.is_empty()
+            || !wb.retired_cell_images.is_empty()
+            || wb.cell_images_dirty
+            || wb.save_compaction.media
+        {
             let mut empty_shells = std::collections::HashMap::new();
             crate::patch::begin_stage_for(path);
             crate::cell_images::write_workbook(path, wb)?;
+            if wb.save_compaction.media {
+                let _ = crate::fixups::prune_orphan_media_staged(path)?;
+            }
             commit_stage_fast(
                 path,
                 None,
@@ -8560,7 +8608,9 @@ fn save_plain_at(
             || s.rich_dirty
             || !s.style_edits.is_empty()
     };
-    let reusable_package = !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok;
+    let force_rebuild_compaction = !wb.save_compaction.is_empty() || wb.cell_images_dirty;
+    let reusable_package =
+        !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok && !force_rebuild_compaction;
 
     let t_write = std::time::Instant::now();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -8643,6 +8693,8 @@ fn save_plain_at(
         && wb.external_pivots.is_empty()
         && wb.pivot_shifts.is_empty()
         && !wb.names_dirty
+        && wb.save_compaction.is_empty()
+        && !wb.cell_images_dirty
         && !any_chart_edits
         && !wb.links_removed
         && wb.links.is_empty()
@@ -8661,7 +8713,9 @@ fn save_plain_at(
                 || s.notes_dirty
                 || s.threads_dirty
                 || s.tables_dirty
-                || s.dv.iter().any(|v| v.multi_select)
+                || s.dv.iter().any(|v| {
+                    v.multi_select || v.pill_style || !v.option_colors.is_empty() || v.cascade_clear
+                })
         });
     let mut trusted_parts = if patched {
         delta_summary.trusted_parts
@@ -9331,6 +9385,12 @@ fn save_plain_at(
     }
     // 单元格图片（DISPIMG）并入同一 Stage 3 暂存窗口，避免在收尾落盘后再多写一整遍 350+ MiB ZIP。
     crate::cell_images::write_workbook(path, wb)?;
+    if wb.save_compaction.media {
+        must_save!(
+            "prune-orphan-media",
+            crate::fixups::prune_orphan_media_staged(path)
+        );
+    }
     let stage3_has_pending = !crate::patch::staged_names_at(path).is_empty()
         || !crate::patch::staged_deleted_at(path).is_empty();
     let skip_noop_final_ct = can_bypass

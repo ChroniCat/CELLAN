@@ -503,6 +503,10 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
+        if !self.workspace.polling_parked_collab {
+            self.dismiss_last_paste();
+        }
+        self.audit_sync_undo_steps();
 
         let epoch_changed = self.sync_coord_epoch_side_effects();
         if !epoch_changed && invalidate_render_caches {
@@ -592,11 +596,18 @@ impl SheetApp {
             TxIntent::Transform(CoordTransform::AxisShift { band: Some(_), .. })
         );
         let prev_active_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
-        let deleted_sheet_id = match &intent {
-            TxIntent::SheetTab(SheetTabIntent::Delete { index }) => {
-                self.wb.sheets.get(*index).map(|s| s.identity)
-            }
-            _ => None,
+        let deleted_sheet_ids: Vec<u64> = match &intent {
+            TxIntent::SheetTab(SheetTabIntent::Delete { index }) => self
+                .wb
+                .sheets
+                .get(*index)
+                .map(|s| vec![s.identity])
+                .unwrap_or_default(),
+            TxIntent::SheetTab(SheetTabIntent::DeleteMany { indices }) => indices
+                .iter()
+                .filter_map(|&idx| self.wb.sheets.get(idx).map(|s| s.identity))
+                .collect(),
+            _ => Vec::new(),
         };
         let save_view_before = matches!(
             intent,
@@ -605,6 +616,7 @@ impl SheetApp {
                     | SheetTabIntent::AppendMany { .. }
                     | SheetTabIntent::Insert { .. }
                     | SheetTabIntent::Duplicate { .. }
+                    | SheetTabIntent::DuplicateMany { .. }
             )
         );
 
@@ -636,7 +648,7 @@ impl SheetApp {
         let commit = WorkbookTx::execute_with_label(&mut self.wb, intent, label, focus)?
             .with_delivery(delivery);
         if !commit.is_noop() {
-            if let Some(deleted_id) = deleted_sheet_id {
+            for deleted_id in deleted_sheet_ids {
                 self.doc.view.sheet_views.remove(&deleted_id);
             }
             if is_sheet_tab {
@@ -1487,6 +1499,7 @@ impl SheetApp {
             sparklines,
             names,
             kinds,
+            batch_tab_colors,
         } = edit;
         if page_breaks.is_some()
             || !ignored_errors.is_empty()
@@ -1500,6 +1513,7 @@ impl SheetApp {
             || sparklines.is_some()
             || names.is_some()
             || !kinds.is_empty()
+            || !batch_tab_colors.is_empty()
         {
             return None;
         }
@@ -1642,6 +1656,93 @@ impl SheetApp {
             }
         }
         Ok(true)
+    }
+
+    /// Atomically update worksheet tab colors across multiple worksheets as a single
+    /// 1-step Undo/Redo transaction with Gen-6 collaborative `TabColor` synchronization.
+    pub(crate) fn commit_batch_tab_colors(
+        &mut self,
+        updates: &[(usize, Option<[u8; 3]>)],
+        label: impl Into<String>,
+    ) -> Result<usize, String> {
+        let mut seen = std::collections::HashSet::with_capacity(updates.len());
+        let mut planned: Vec<(usize, u64, Option<[u8; 3]>, Option<[u8; 3]>, SheetMetaKind, bool)> =
+            Vec::new();
+        for &(si, after) in updates {
+            if !seen.insert(si) {
+                continue;
+            }
+            let Some(sh) = self.wb.sheets.get(si) else {
+                return Err("目标工作表无效，未执行操作".into());
+            };
+            let before = sh.tab_color;
+            if before == after {
+                continue;
+            }
+            let kind = SheetMetaKind::TabColor { before, after };
+            if let Err(err) = self.wb.sheet_meta_admission(si, &kind) {
+                self.set_status_warn(err);
+                return Err(err.to_owned());
+            }
+            let layout_ok_before = !sh.layout_dirty || self.sheet_layout_is_synced(sh);
+            planned.push((si, sh.identity, before, after, kind, layout_ok_before));
+        }
+        if planned.is_empty() {
+            return Ok(0);
+        }
+        if let Some(net) = self.net.as_ref() {
+            if self.doc.collab.room_lost
+                || !net.is_live()
+                || (!net.hosting && !self.doc.collab.joined_doc)
+            {
+                let msg = "协作连接尚未就绪或已中断，暂无法同步此设置".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.supports_peer_eq_meta() {
+                let msg = "当前协作房间存在旧版客户端，暂不支持实时同步此设置，请升级客户端后再试"
+                    .to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            for &(si, _, _, _, ref kind, _) in &planned {
+                if !net.can_send_peer_eq_meta(si, kind) {
+                    let msg = "该工作表或工作簿设置超出协作同步单帧限制或连接不可用，已取消修改"
+                        .to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+        let was_shared_only = self.only_shared_cell_edits();
+        let mut batch_tab_colors = Vec::with_capacity(planned.len());
+        let mut sync_kinds = Vec::with_capacity(planned.len());
+        for &(si, sid, before, after, ref kind, _) in &planned {
+            let _ = self.wb.apply_local_sheet_meta(si, kind);
+            batch_tab_colors.push((si, sid, before, after));
+            sync_kinds.push((si, kind.clone()));
+        }
+        let primary_sheet = planned[0].0;
+        let focus = (
+            self.sheet_idx.min(self.wb.sheets.len().saturating_sub(1)),
+            self.sel.0,
+            self.sel.1,
+        );
+        let edit = MetaEdit {
+            sheet: primary_sheet,
+            batch_tab_colors,
+            ..MetaEdit::default()
+        };
+        let _ = self.commit_meta_tx(label, focus, edit, RecalcScope::None, true, sync_kinds);
+        if self.net.is_some() {
+            for &(si, _, _, _, ref kind, layout_ok_before) in &planned {
+                self.mark_peer_eq_meta_synced(si, kind, layout_ok_before);
+            }
+            if was_shared_only {
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+        Ok(planned.len())
     }
 
     /// Broadcast and record delegated-save coverage for a Gen 6 peer-equality metadata delta
@@ -3286,6 +3387,93 @@ impl SheetApp {
         let outcome = self.finalize_local_commit(commit, LocalCommitOptions::local_only());
         self.undo.attach_added_images(outcome.entry_id, added);
         Ok(true)
+    }
+
+    /// Execute an atomic offline cell/floating image batch transaction via [`Self::execute_local_tx`].
+    pub(crate) fn execute_image_batch_tx(
+        &mut self,
+        intent: sheetcore::image_batch::ImageBatchIntent,
+        focus: (usize, u32, u32),
+    ) -> Result<TxBatchOutcome, TxError> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err(TxError::CollabRejected);
+        }
+        let label = intent.label.clone();
+        let (entry_id, effects) = self.execute_local_tx(
+            TxIntent::ImageBatch(Box::new(intent)),
+            Some(label),
+            focus,
+        )?;
+        if entry_id != 0 {
+            self.caches.img_cache.forget_document(self.doc_uid);
+        }
+        Ok(TxBatchOutcome {
+            entry_id,
+            delivery: self.local_tx_delivery_state(),
+            effects,
+            deferred_recalc_cells: Vec::new(),
+            collab_sync: TxCollabSync::default(),
+        })
+    }
+
+    /// Submit a collaborative embedded cell-image batch through the existing
+    /// conditional-paste RoomTx pipeline so peers receive matching image bytes atomically.
+    pub(crate) fn submit_cell_image_batch_in_room(
+        &mut self,
+        sheet: usize,
+        writes: Vec<CellWrite>,
+        images: sheetcore::cell_images::Assets,
+    ) -> Result<Option<u64>, String> {
+        let prepared = self
+            .prepare_cell_batch_tx(CellBatchIntent::new(sheet, writes), "批量匹配插图", None)
+            .map_err(|e| e.message().to_owned())?;
+        let styles = self.wb.styles.clone();
+        let widths = std::collections::BTreeMap::new();
+        self.submit_sandbox_image_batches(vec![prepared], images, sheet, styles, &widths)
+    }
+
+    /// Execute an atomic offline workbook slimming transaction via [`Self::execute_local_tx`].
+    pub(crate) fn execute_workbook_slim_tx(
+        &mut self,
+        intent: sheetcore::workbook_slim::WorkbookSlimIntent,
+        expected_doc_uid: u64,
+        expected_wb_epoch: u64,
+    ) -> Result<sheetcore::workbook_slim::SlimExecutionSummary, TxError> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err(TxError::CollabRejected);
+        }
+        if self.doc_uid != expected_doc_uid || self.workspace.wb_epoch != expected_wb_epoch {
+            return Err(TxError::InvalidSheet);
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let (entry_id, _) = self.execute_local_tx(
+            TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("工作簿瘦身".into()),
+            focus,
+        )?;
+        if entry_id == 0 {
+            return Ok(sheetcore::workbook_slim::SlimExecutionSummary::default());
+        }
+        self.caches.img_cache.forget_document(self.doc_uid);
+        Ok(self.undo.last_workbook_slim_summary().unwrap_or_default())
+    }
+
+    /// Execute an atomic multi-level cascading dropdown configuration via [`Self::execute_local_tx`].
+    pub(crate) fn execute_cascade_validation_tx(
+        &mut self,
+        intent: sheetcore::cascade_dv::CascadeValidationIntent,
+    ) -> Result<(), String> {
+        if self.net.is_some() || self.doc.collab.room_lost {
+            return Err("多级联动向导暂不支持在实时协作房间内应用，请退出协作后重试".into());
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.execute_local_tx(
+            TxIntent::CascadeValidation(Box::new(intent)),
+            Some("设置多级联动下拉".into()),
+            focus,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message().to_owned())
     }
 
     /// Shared images travel in the existing conditional paste protocol. Never publish

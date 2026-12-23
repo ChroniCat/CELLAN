@@ -105,6 +105,9 @@ fn unified_meta_undo_covers_dv_hyperlinks_sparklines_names_and_emits_collab_sync
         error_msg: String::new(),
         prompt_title: String::new(),
         prompt_msg: String::new(),
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
     };
     let link = Hyperlink {
         target: "https://example.com".into(),

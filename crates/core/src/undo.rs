@@ -1581,6 +1581,9 @@ pub struct MetaEdit {
     /// Gen 6 peer-equality reversible metadata edits (`PageSetup`, `Outline`, `Sparklines`,
     /// `TabColor`, `Scenarios`, `IgnoredErrors`, `CalcSettings`).
     pub kinds: Vec<crate::sync::SheetMetaKind>,
+    /// Multi-sheet batch tab-color changes `(sheet_idx, sheet_identity, before, after)`
+    /// committed as a single 1-step Undo/Redo entry with Gen-6 `TabColor` sync.
+    pub batch_tab_colors: Vec<(usize, u64, Option<[u8; 3]>, Option<[u8; 3]>)>,
 }
 
 impl MetaEdit {
@@ -1654,6 +1657,19 @@ impl MetaEdit {
                 return false;
             }
         }
+        for &(si, sid, before, after) in &self.batch_tab_colors {
+            let Some(sh) = wb.sheets.get(si) else {
+                return false;
+            };
+            if sh.identity != sid {
+                return false;
+            }
+            let (from, to) = if redo { (before, after) } else { (after, before) };
+            let kind = crate::sync::SheetMetaKind::TabColor { before: from, after: to };
+            if wb.sheet_meta_admission(si, &kind).is_err() {
+                return false;
+            }
+        }
         true
     }
 
@@ -1676,6 +1692,7 @@ impl MetaEdit {
             && self.sparklines.is_none()
             && self.names.is_none()
             && self.kinds.is_empty()
+            && self.batch_tab_colors.is_empty()
     }
 
     pub(crate) fn apply_with_guard(
@@ -1693,6 +1710,16 @@ impl MetaEdit {
         let mut syncs = Vec::new();
         let mut rich_touched = Vec::new();
         let mut rich_skipped = std::collections::HashSet::new();
+        for &(si, sid, before, after) in &self.batch_tab_colors {
+            if let Some(target_sh) = sheets.get_mut(si)
+                && target_sh.identity == sid
+            {
+                let (from, to) = if redo { (before, after) } else { (after, before) };
+                target_sh.tab_color = to;
+                target_sh.tab_color_dirty = true;
+                syncs.push((si, SheetMetaKind::TabColor { before: from, after: to }));
+            }
+        }
         let Some(sh) = sheets.get_mut(self.sheet) else {
             return (syncs, rich_touched, rich_skipped, 0);
         };
@@ -3093,7 +3120,115 @@ pub(crate) fn entry_size_diagnostics() -> Vec<(&'static str, usize)> {
     ]
 }
 
+/// 一步可撤销动作的概况：动作名、位置、涉及格数；只改一格时附带前后内容。
+#[derive(Clone, Debug)]
+pub struct StepInfo {
+    pub id: u64,
+    pub label: String,
+    pub sheet: usize,
+    /// 涉及单元格的外接矩形；图表、改表名等不针对单元格的动作为 `None`
+    pub area: Option<MergeRect>,
+    pub cells: u64,
+    pub single: Option<(Cell, Cell)>,
+}
+
+/// 外接矩形累加器；只统计首个涉及的工作表，格数按全部工作表合计。
+#[derive(Default)]
+struct StepArea {
+    sheet: Option<usize>,
+    area: Option<MergeRect>,
+    cells: u64,
+}
+
+impl StepArea {
+    fn add(&mut self, sheet: usize, r: MergeRect, cells: u64) {
+        self.cells += cells;
+        if *self.sheet.get_or_insert(sheet) == sheet {
+            self.area = Some(self.area.map_or(r, |a| {
+                (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3))
+            }));
+        }
+    }
+
+    fn add_deltas<'a>(&mut self, deltas: impl IntoIterator<Item = &'a CellDelta>) {
+        for d in deltas {
+            self.add(d.sheet, (d.row, d.col, d.row, d.col), 1);
+        }
+    }
+
+    fn add_merges(&mut self, edit: &MergeEdit) {
+        for s in &edit.sheets {
+            for &r in s.added.iter().chain(&s.removed) {
+                self.add(s.sheet, r, u64::from(r.2 - r.0 + 1) * u64::from(r.3 - r.1 + 1));
+            }
+        }
+    }
+}
+
 impl Entry {
+    fn step_info(&self) -> StepInfo {
+        use crate::tx::TxDelta;
+        let mut acc = StepArea::default();
+        let mut single: Option<&CellDelta> = None;
+        let focus = match self {
+            Self::Cells(_, c) => {
+                acc.add_deltas(&c.action.deltas);
+                single = c.action.deltas.first();
+                if acc.cells == 0 && let Some(m) = &c.action.merges {
+                    acc.add_merges(m);
+                }
+                c.action.focus
+            }
+            Self::Tx(_, a) => {
+                match &a.delta {
+                    TxDelta::CellBatch { deltas, rich, .. } => {
+                        acc.add_deltas(deltas.iter());
+                        single = deltas.first();
+                        if deltas.is_empty() {
+                            for d in rich {
+                                acc.add(d.sheet, (d.row, d.col, d.row, d.col), 1);
+                            }
+                        }
+                    }
+                    TxDelta::SparseShift { deltas, .. } | TxDelta::DataTable { deltas, .. } => {
+                        acc.add_deltas(deltas.iter());
+                    }
+                    _ => {}
+                }
+                a.focus
+            }
+            Self::CowBatch(_, a) => {
+                for part in a.iter_sheets() {
+                    let n = part.all_mask.len().saturating_sub(part.excluded.len()) as u64;
+                    if let Some(r) = part.all_mask.bounds().filter(|_| n > 0) {
+                        acc.add(part.sheet, r, n);
+                    }
+                }
+                if acc.cells == 0 && let Some(m) = &a.merges {
+                    acc.add_merges(m);
+                }
+                a.focus
+            }
+            Self::NumericSort(_, a) => {
+                let (sheet, region) = (a.sort.sheet(), a.sort.region());
+                let (r1, c1, r2, c2) = region;
+                acc.add(sheet, region, u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1));
+                a.focus
+            }
+            Self::CompactPivot(_, a) => a.focus,
+            Self::ShapeDiff(_, a) => (a.sheet, a.focus.1, a.focus.2),
+            Self::ChartDiff(_, a) => (a.sheet, a.focus.1, a.focus.2),
+        };
+        StepInfo {
+            id: self.id(),
+            label: self.label().to_string(),
+            sheet: acc.sheet.unwrap_or(focus.0),
+            area: acc.area,
+            cells: acc.cells,
+            single: single.filter(|_| acc.cells == 1).map(|d| (d.before.clone(), d.after.clone())),
+        }
+    }
+
     fn cells(
         stamp: EntryStamp,
         action: Action,
@@ -4442,6 +4577,26 @@ impl TxAction {
                         *pivots = rec.pivots;
                         wb.calc_pending_sheets.remove(index);
                     }
+                    SheetTabChange::Replace {
+                        other,
+                        other_identity,
+                    } => {
+                        let expected_id = if redo { *other_identity } else { *identity };
+                        let Some(live) = wb.sheets.get_mut(*index) else {
+                            return None;
+                        };
+                        if live.identity != expected_id {
+                            return None;
+                        }
+                        std::mem::swap(live, other.as_mut());
+                        wb.calc_pending_sheets.remove(index);
+                        wb.bump_coord_epoch();
+                        focus = if redo {
+                            (*index, 0, 0)
+                        } else {
+                            *previous_focus
+                        };
+                    }
                     SheetTabChange::Delete {
                         sheet,
                         local_names,
@@ -4486,6 +4641,126 @@ impl TxAction {
                             return None;
                         }
                         focus = (*index, previous_focus.1, previous_focus.2);
+                    }
+                    SheetTabChange::DeleteMany { steps } if redo => {
+                        if wb.sheets.len() <= steps.len() {
+                            return None;
+                        }
+                        let mut sim_vis: Vec<(u64, bool)> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| (s.identity, !s.is_hidden()))
+                            .collect();
+                        for step in steps.iter() {
+                            if step.index >= sim_vis.len()
+                                || sim_vis[step.index].0 != step.identity
+                            {
+                                return None;
+                            }
+                            sim_vis.remove(step.index);
+                        }
+                        if !sim_vis.iter().any(|&(_, vis)| vis) {
+                            return None;
+                        }
+                        for step in steps.iter_mut() {
+                            let rec = crate::sheet_ops::delete_with_history(wb, step.index)?;
+                            step.sheet = Some(Box::new(rec.sheet));
+                            step.local_names = rec.local_names;
+                            step.references = rec.references;
+                            step.pivots = rec.pivots;
+                        }
+                        let fallback = wb.sheets.iter().position(|s| !s.is_hidden()).unwrap_or(0);
+                        focus = (fallback, 0, 0);
+                    }
+                    SheetTabChange::DeleteMany { steps } => {
+                        let mut planned_names: HashSet<String> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.name.to_ascii_lowercase())
+                            .collect();
+                        let mut sim_len = wb.sheets.len();
+                        for step in steps.iter().rev() {
+                            let Some(sh) = step.sheet.as_deref() else {
+                                return None;
+                            };
+                            if step.index > sim_len
+                                || !crate::sheet_ops::valid_name(wb, None, &sh.name)
+                                || !planned_names.insert(sh.name.to_ascii_lowercase())
+                            {
+                                return None;
+                            }
+                            sim_len += 1;
+                        }
+                        for step in steps.iter_mut().rev() {
+                            let sh = *step.sheet.take()?;
+                            if !crate::sheet_ops::restore_deleted_sheet(
+                                wb,
+                                step.index,
+                                sh,
+                                &step.local_names,
+                                &step.references,
+                                &mut step.pivots,
+                            ) {
+                                return None;
+                            }
+                        }
+                        focus = *previous_focus;
+                    }
+                    SheetTabChange::DuplicateMany { steps } if redo => {
+                        let mut planned_names: HashSet<String> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.name.to_ascii_lowercase())
+                            .collect();
+                        let mut sim_len = wb.sheets.len();
+                        for step in steps.iter() {
+                            let Some(sh) = step.removed.as_deref() else {
+                                return None;
+                            };
+                            if step.index > sim_len
+                                || !crate::sheet_ops::valid_name(wb, None, &sh.name)
+                                || !planned_names.insert(sh.name.to_ascii_lowercase())
+                            {
+                                return None;
+                            }
+                            sim_len += 1;
+                        }
+                        for step in steps.iter_mut() {
+                            let sh = *step.removed.take()?;
+                            if !crate::sheet_ops::insert_sheet(wb, step.index, sh) {
+                                return None;
+                            }
+                            crate::sheet_ops::restore_sheet_pivots(wb, step.index, &mut step.pivots);
+                        }
+                        focus = (*index, 0, 0);
+                    }
+                    SheetTabChange::DuplicateMany { steps } => {
+                        if wb.sheets.len() <= steps.len() {
+                            return None;
+                        }
+                        let mut sim_vis: Vec<(u64, bool)> = wb
+                            .sheets
+                            .iter()
+                            .map(|s| (s.identity, !s.is_hidden()))
+                            .collect();
+                        for step in steps.iter().rev() {
+                            if step.index >= sim_vis.len()
+                                || sim_vis[step.index].0 != step.identity
+                            {
+                                return None;
+                            }
+                            sim_vis.remove(step.index);
+                        }
+                        if !sim_vis.iter().any(|&(_, vis)| vis) {
+                            return None;
+                        }
+                        for step in steps.iter_mut().rev() {
+                            let rec = crate::sheet_ops::delete_with_history(wb, step.index)?;
+                            step.removed = Some(Box::new(rec.sheet));
+                            step.pivots = rec.pivots;
+                            wb.calc_pending_sheets.remove(&step.index);
+                        }
+                        focus = *previous_focus;
                     }
                     SheetTabChange::Move { from, to } => {
                         let (src, dst) = if redo { (*from, *to) } else { (*to, *from) };
@@ -4613,6 +4888,76 @@ impl TxAction {
                         style_only,
                     },
                     needs_recalc,
+                ))
+            }
+            TxDelta::ImageBatch(edit) => {
+                let res = edit.apply(wb, redo)?;
+                let total_touched = res.touched.len();
+                Some((
+                    Applied {
+                        touched: res.touched,
+                        style_changes: res.style_changes,
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    res.needs_recalc,
+                ))
+            }
+            TxDelta::WorkbookSlim(edit) => {
+                let res = crate::workbook_slim::replay_slim(edit, wb, redo)?;
+                Some((
+                    Applied {
+                        touched: Vec::new(),
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: res.style_only,
+                    },
+                    res.names_changed,
+                ))
+            }
+            TxDelta::CascadeValidation(edit) => {
+                let fx = edit.replay(wb, redo).ok()?;
+                let touched: Vec<(usize, u32, u32)> = fx
+                    .revision_deltas
+                    .iter()
+                    .map(|d| (d.sheet, d.row, d.col))
+                    .collect();
+                let total_touched = touched.len();
+                Some((
+                    Applied {
+                        touched,
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: fx.structural,
+                        coord_changed: fx.coord_changed,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    true,
                 ))
             }
             TxDelta::SparseShift { .. }
@@ -10312,9 +10657,21 @@ impl UndoStack {
                     sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
                         + references.payload_bytes()
                 }
+                SheetTabChange::DeleteMany { steps } => steps
+                    .iter()
+                    .map(|step| {
+                        step.sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
+                            + step.references.payload_bytes()
+                    })
+                    .sum(),
+                SheetTabChange::DuplicateMany { steps } => steps
+                    .iter()
+                    .map(|step| step.removed.as_ref().map_or(0, |s| s.allocated_bytes() + 1024))
+                    .sum(),
                 SheetTabChange::AppendMany { identities, removed } => {
                     identities.len() * 8 + removed.iter().map(Sheet::allocated_bytes).sum::<usize>()
                 }
+                SheetTabChange::Replace { other, .. } => other.allocated_bytes() + 1024,
                 SheetTabChange::Append { .. }
                 | SheetTabChange::Insert { .. }
                 | SheetTabChange::Move { .. }
@@ -10332,6 +10689,7 @@ impl UndoStack {
                     + edit.rich.len() * 64
                     + edit.hyperlinks.len() * 96
                     + edit.kinds.len() * 256
+                    + edit.batch_tab_colors.len() * 32
             }
             TxDelta::Chart(edit) => {
                 let b_bytes: usize = edit.charts_before.iter().map(chart_heap_bytes).sum();
@@ -10390,6 +10748,9 @@ impl UndoStack {
                 })
                 .sum(),
             TxDelta::Table { patch, .. } => estimate_table_patch_bytes(patch),
+            TxDelta::ImageBatch(edit) => edit.payload_bytes(),
+            TxDelta::WorkbookSlim(edit) => crate::workbook_slim::slim_undo_payload_bytes(edit),
+            TxDelta::CascadeValidation(edit) => edit.payload_bytes(),
         }
     }
 
@@ -11119,6 +11480,37 @@ impl UndoStack {
         self.done.last().map(Entry::id)
     }
 
+    /// If the latest committed undo entry is a `WorkbookSlim` transaction, return its summary.
+    pub fn last_workbook_slim_summary(
+        &self,
+    ) -> Option<crate::workbook_slim::SlimExecutionSummary> {
+        let Entry::Tx(_, tx) = self.done.last()? else {
+            return None;
+        };
+        match &tx.delta {
+            crate::tx::TxDelta::WorkbookSlim(u) => Some(u.summary.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns true if the next undo (`redo == false`) or redo (`redo == true`) entry
+    /// mutates workbook picture/cell-image payloads and should invalidate GPU image caches.
+    pub fn next_touches_media(&self, redo: bool) -> bool {
+        let top = if redo {
+            self.undone.last()
+        } else {
+            self.done.last()
+        };
+        matches!(
+            top,
+            Some(Entry::Tx(_, tx))
+                if matches!(
+                    tx.delta,
+                    crate::tx::TxDelta::WorkbookSlim(_) | crate::tx::TxDelta::ImageBatch(_)
+                )
+        )
+    }
+
     /// If the top undo entry is a CoW batch with at most `max_keys` cell changes,
     /// returns the changed `(sheet, row, col)` keys (empty vec if only non-cell metadata/styles
     /// changed). Returns `None` if the top entry is not a CoW batch or exceeds `max_keys`.
@@ -11520,6 +11912,22 @@ impl UndoStack {
     /// the history limit evicts old records or another workbook is activated.
     pub fn checkpoint(&self) -> u64 {
         NEXT_ENTRY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `checkpoint` 之后新增动作的概况，供操作记录使用。没有新动作时只比较栈顶编号。
+    pub fn steps_since(&self, checkpoint: u64) -> Vec<StepInfo> {
+        let fresh = self.done.iter().rev().take_while(|e| e.id() >= checkpoint).count();
+        self.done[self.done.len() - fresh..].iter().map(Entry::step_info).collect()
+    }
+
+    /// 仍在撤销或重做栈中的某一步的概况。
+    pub fn step_info(&self, id: u64) -> Option<StepInfo> {
+        self.undone
+            .iter()
+            .rev()
+            .chain(self.done.iter().rev())
+            .find(|e| e.id() == id)
+            .map(Entry::step_info)
     }
 
     pub fn ids_since(&self, checkpoint: u64) -> Vec<u64> {
@@ -11994,7 +12402,9 @@ impl UndoStack {
                 {
                     return None;
                 }
-                if !edit.kinds.is_empty() && !edit.kinds_match(wb, false) {
+                if (!edit.kinds.is_empty() || !edit.batch_tab_colors.is_empty())
+                    && !edit.kinds_match(wb, false)
+                {
                     return None;
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
@@ -12110,7 +12520,9 @@ impl UndoStack {
                 {
                     return None;
                 }
-                if !edit.kinds.is_empty() && !edit.kinds_match(wb, true) {
+                if (!edit.kinds.is_empty() || !edit.batch_tab_colors.is_empty())
+                    && !edit.kinds_match(wb, true)
+                {
                     return None;
                 }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
@@ -15826,6 +16238,9 @@ mod array_edit_tests {
             allow_blank: true,
             show_dropdown: true,
             multi_select: false,
+            pill_style: false,
+            option_colors: Vec::new(),
+            cascade_clear: false,
             error_style: crate::dv::DvStyle::Stop,
             show_error: true,
             show_prompt: false,

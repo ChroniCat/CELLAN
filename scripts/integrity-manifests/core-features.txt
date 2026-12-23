@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: core-features.txt (219 required regressions)
+# Domain data-integrity manifest: core-features.txt (228 required regressions)
 core-lib parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations
 core-lib parallel_budget::tests::nested_formula_and_data_pools_process_each_chunk_once
 core-lib parallel_budget::tests::reserves_ui_and_caller_without_penalizing_a_single_job
@@ -218,3 +218,12 @@ core-lib canvas_sync::tests::canvas_chart_free_size_wire_roundtrip_validation_an
 core-lib canvas_sync::tests::canvas_chart_style_surface_and_atomic_cross_sheet_move_patch_roundtrip
 core-lib charts::tests::chart_free_size_and_cell_fit_geometry_column_resize_structural_shift_and_xlsx_roundtrip
 core-lib charts::tests::chart_card_fill_outline_font_scale_ooxml_svg_print_and_cross_sheet_ref_roundtrip
+core-lib audit_ops::tests::structural_summary_round_trips_and_ignores_other_text
+core-lib audit_ops::tests::inserting_a_row_keeps_untouched_cells_out_of_the_diff
+core-lib audit_ops::tests::cell_history_follows_the_data_across_inserts_and_deletes
+core-lib audit_ops::tests::deleted_rows_record_what_was_lost_and_bands_align_in_one_pass
+core-lib audit_ops::tests::detail_quota_is_shared_per_person
+core-lib audit_ops::tests::history_continues_into_contiguous_archives_only
+core-lib audit_ops::tests::csv_field_neutralizes_formulas_but_keeps_numbers
+core-lib audit_ops::tests::steps_round_trip_and_only_travel_with_a_commit
+core-lib audit_ops::tests::condensing_steps_keeps_everyone_and_counts_what_was_dropped

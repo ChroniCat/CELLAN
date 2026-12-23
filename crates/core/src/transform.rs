@@ -318,6 +318,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         calc_max_change,
         encryption,
         source_encryption,
+        host_has_open_password,
         package_revision,
         xlsb_source,
         xlsb_baseline,
@@ -333,6 +334,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         // ---- DerivedOrDirty: dirty flags, recalc state & save journals ----
         biff8_row_ops,
         names_dirty,
+        cell_images_dirty,
+        save_compaction,
         links_removed,
         pivots_removed_parts,
         calc_pending,
@@ -377,6 +380,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(calc_max_change, FieldCoordPolicy::CoordFree);
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
+    assert_field_policy(host_has_open_password, FieldCoordPolicy::CoordFree);
     assert_field_policy(package_revision, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_baseline, FieldCoordPolicy::CoordFree);
@@ -392,6 +396,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     // DerivedOrDirty
     assert_field_policy(biff8_row_ops, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(names_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(cell_images_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(save_compaction, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(links_removed, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending, FieldCoordPolicy::DerivedOrDirty);
