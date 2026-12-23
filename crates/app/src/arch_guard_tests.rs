@@ -2115,7 +2115,6 @@ const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[];
 /// 注：`push_structure`、`push_chart_edit`、`push_pivot_edit`、`push_meta` 在所有非 `tx_exec.rs` 文件中
 /// 始终保持全局 0 容忍，不受本表放行。
 const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 1),
     ("crates/app/src/cell_shift.rs", 2),
     ("crates/app/src/csv_import.rs", 2),
@@ -2129,7 +2128,6 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
 /// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 1),
-    ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 2),
     ("crates/app/src/cell_edit_ops.rs", 3),
     ("crates/app/src/chart_ui.rs", 1),

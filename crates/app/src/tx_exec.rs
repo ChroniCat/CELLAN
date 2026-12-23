@@ -490,6 +490,14 @@ impl SheetApp {
         true
     }
 
+    pub(crate) fn clear_doc_xlink_tracking(&mut self, uid: u64) {
+        self.app.xlink_stamps.retain(|&(doc, _), _| doc != uid);
+        self.app.xlink_resolved.retain(|&(doc, _), _| doc != uid);
+        self.app.xlink_tab_gens.retain(|&(doc, _), _| doc != uid);
+        self.app.xlink_tab_uids.retain(|&(doc, _), _| doc != uid);
+        self.app.xlink_bg_rx = None;
+    }
+
     /// Single shared post-mutation finalizer used by BOTH forward transactions
     /// (`apply_tx_effects_internal`) and undo/redo (`apply_undo`).
     pub(crate) fn finish_post_mutation_effects(
@@ -500,6 +508,9 @@ impl SheetApp {
         clear_transient_pivot_ui: bool,
         structural_recalc: Option<StructuralRecalc>,
     ) {
+        if self.undo.take_external_links_changed() {
+            self.clear_doc_xlink_tracking(self.doc_uid);
+        }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
@@ -591,6 +602,7 @@ impl SheetApp {
         };
         let is_sheet_tab = matches!(intent, TxIntent::SheetTab(_));
         let is_data_table = matches!(intent, TxIntent::DataTable { .. });
+        let is_break_link = matches!(intent, TxIntent::BreakLink { .. });
         let is_cell_shift = matches!(
             intent,
             TxIntent::Transform(CoordTransform::AxisShift { band: Some(_), .. })
@@ -660,7 +672,7 @@ impl SheetApp {
             commit,
             LocalCommitOptions {
                 defer_recalc: false,
-                broadcast_collab: is_data_table,
+                broadcast_collab: is_data_table || is_break_link,
                 prev_active_id,
                 structural_recalc,
                 record_empty_structural_revision: is_cell_shift,
@@ -1772,6 +1784,66 @@ impl SheetApp {
             }
         }
         sent
+    }
+
+    /// Atomically break the `i`-th (0-based) external link via [`TxIntent::BreakLink`],
+    /// making the operation fully reversible across Undo/Redo (`wb.links`, `wb.names`,
+    /// frozen cells, detached dynamic spill tails, CF/DV, `xlink_*` tracking maps, and collab sync).
+    pub(crate) fn execute_break_link_tx(&mut self, i: usize) -> Option<(String, usize)> {
+        if i >= self.wb.links.len() || self.edit_blocked() {
+            return None;
+        }
+        let en = crate::i18n::is_en();
+        let break_lbl = crate::i18n::pick("断开外部链接", "Break External Link");
+        let affected_by_sheet = sheetcore::xlinks::break_link_affected_cells(&self.wb, i);
+        for (si, coords) in &affected_by_sheet {
+            if !self.write_preflight_on(*si, coords, break_lbl) {
+                return None;
+            }
+        }
+        let uid = self.doc_uid;
+        let link_idx = self.wb.links[i].index;
+        let name = sheetcore::xlinks::label(&self.wb.links[i]);
+        let before_links = self.wb.capture_external_links();
+        let was_shared = self.only_shared_cell_edits();
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let Ok((_entry_id, _effects)) = self.execute_local_tx(
+            TxIntent::BreakLink { link_idx: i },
+            Some("断开外部链接".into()),
+            focus,
+        ) else {
+            return None;
+        };
+        let converted = self.undo.last_break_link_converted().unwrap_or(0);
+        let old_max = self.wb.links.len() + 1;
+        self.app.xlink_stamps.remove(&(uid, link_idx));
+        self.app.xlink_resolved.remove(&(uid, link_idx));
+        self.app.xlink_tab_gens.remove(&(uid, link_idx));
+        self.app.xlink_tab_uids.remove(&(uid, link_idx));
+        for k in (link_idx + 1)..=old_max {
+            if let Some(v) = self.app.xlink_stamps.remove(&(uid, k)) {
+                self.app.xlink_stamps.insert((uid, k - 1), v);
+            }
+            if let Some(v) = self.app.xlink_resolved.remove(&(uid, k)) {
+                self.app.xlink_resolved.insert((uid, k - 1), v);
+            }
+            if let Some(v) = self.app.xlink_tab_gens.remove(&(uid, k)) {
+                self.app.xlink_tab_gens.insert((uid, k - 1), v);
+            }
+            if let Some(v) = self.app.xlink_tab_uids.remove(&(uid, k)) {
+                self.app.xlink_tab_uids.insert((uid, k - 1), v);
+            }
+        }
+        self.app.xlink_bg_rx = None;
+        self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
+        self.doc.calc.deps_built = true;
+        self.sync_external_links_meta(before_links, was_shared);
+        self.status = if en {
+            format!("Broke link to {name} and converted {converted} formula(s) to values")
+        } else {
+            format!("已断开 {name}，并将 {converted} 处公式转为当前数值")
+        };
+        Some((name, converted))
     }
 
     pub(crate) fn sync_external_links_meta(
@@ -6931,5 +7003,145 @@ mod tests {
             elapsed < budget,
             "multi-pivot/array coverage sweep must stay O((P+K) log P), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn c8_app_break_link_undo_redo_restores_links_spills_names_and_resets_xlink_tracking() {
+        let _env = crate::test_env::TestEnv::new("c8-break-link-undo-redo");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let mut link_a = sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "A.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link_a.cache.insert((0, 0, 0), sheetcore::Value::Number(100.0));
+        link_a.cache.insert((0, 1, 0), sheetcore::Value::Number(101.0));
+        link_a.cache.insert((0, 2, 0), sheetcore::Value::Number(102.0));
+        let mut link_b = sheetcore::xlinks::ExternalBook {
+            index: 2,
+            target: "B.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link_b.cache.insert((0, 0, 0), sheetcore::Value::Number(200.0));
+        app.wb.links = vec![link_a, link_b];
+        app.wb.names = vec![("ExtRate".into(), None, "=[1]Sheet1!A1".into())];
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some("=[1]Sheet1!A1".into()),
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some("=[2]Sheet1!A1".into()),
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            0,
+            2,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some("=[1]Sheet1!A1:A3".into()),
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            0,
+            3,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some("=ExtRate".into()),
+            },
+        );
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(200.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(101.0));
+        assert_eq!(app.wb.sheet(0).value(2, 2), sheetcore::Value::Number(102.0));
+        assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::Value::Number(100.0));
+        assert!(app.wb.sheet(0).spilled.contains(&sheetcore::CellRef::new(1, 2)));
+        assert!(app.wb.sheet(0).spilled.contains(&sheetcore::CellRef::new(2, 2)));
+
+        let uid = app.doc_uid;
+        app.app.xlink_stamps.insert((uid, 1), None);
+        app.app.xlink_stamps.insert((uid, 2), None);
+        app.app.xlink_resolved.insert((uid, 1), Some(std::path::PathBuf::from("A.xlsx")));
+        app.app.xlink_resolved.insert((uid, 2), Some(std::path::PathBuf::from("B.xlsx")));
+
+        // 1. Break link [1] (A.xlsx)
+        let (lbl, converted) = app.execute_break_link_tx(0).expect("break link [1] must succeed");
+        assert_eq!(lbl, "A.xlsx");
+        assert_eq!(converted, 2, "A1 and C1 formulas should be converted to static values");
+        assert_eq!(app.wb.links.len(), 1);
+        assert_eq!(app.wb.links[0].target, "B.xlsx");
+        assert_eq!(app.wb.links[0].index, 1);
+        assert!(app.wb.links_removed);
+        assert_eq!(
+            app.app.xlink_resolved.get(&(uid, 1)),
+            Some(&Some(std::path::PathBuf::from("B.xlsx")))
+        );
+        assert!(!app.app.xlink_resolved.contains_key(&(uid, 2)));
+
+        // Recalc after breaking link: frozen spilled tails C2/C3 MUST survive!
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(200.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(101.0));
+        assert_eq!(app.wb.sheet(0).value(2, 2), sheetcore::Value::Number(102.0));
+        assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::Value::Number(100.0));
+        assert!(!app.wb.sheet(0).spilled.contains(&sheetcore::CellRef::new(1, 2)));
+        assert!(!app.wb.sheet(0).spill_shapes.contains_key(&sheetcore::CellRef::new(0, 2)));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=[1]Sheet1!A1"));
+
+        // 2. Undo (Ctrl+Z): links, formulas, dynamic spill, defined name restored; xlink maps reset!
+        app.do_undo(false);
+        assert_eq!(app.wb.links.len(), 2);
+        assert_eq!(app.wb.links[0].target, "A.xlsx");
+        assert_eq!(app.wb.links[0].index, 1);
+        assert_eq!(app.wb.links[1].target, "B.xlsx");
+        assert_eq!(app.wb.links[1].index, 2);
+        assert!(!app.wb.links_removed);
+        assert_eq!(app.wb.names, vec![("ExtRate".into(), None, "=[1]Sheet1!A1".into())]);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=[1]Sheet1!A1"));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=[2]Sheet1!A1"));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=[1]Sheet1!A1:A3"));
+        assert!(app.app.xlink_stamps.keys().all(|&(d, _)| d != uid));
+        assert!(app.app.xlink_resolved.keys().all(|&(d, _)| d != uid));
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(200.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(101.0));
+        assert_eq!(app.wb.sheet(0).value(2, 2), sheetcore::Value::Number(102.0));
+        assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::Value::Number(100.0));
+        assert!(app.wb.sheet(0).spilled.contains(&sheetcore::CellRef::new(1, 2)));
+        assert_eq!(
+            app.wb.sheet(0).spill_shapes.get(&sheetcore::CellRef::new(0, 2)),
+            Some(&(3, 1))
+        );
+
+        // 3. Redo (Ctrl+Y): breaks link [1] cleanly again and keeps static frozen values!
+        app.do_undo(true);
+        assert_eq!(app.wb.links.len(), 1);
+        assert_eq!(app.wb.links[0].target, "B.xlsx");
+        assert!(app.wb.links_removed);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 0), None);
+        assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=[1]Sheet1!A1"));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 2), None);
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(200.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), sheetcore::Value::Number(100.0));
+        assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(101.0));
+        assert_eq!(app.wb.sheet(0).value(2, 2), sheetcore::Value::Number(102.0));
+        assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::Value::Number(100.0));
     }
 }
