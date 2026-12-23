@@ -4033,6 +4033,171 @@ fn save_requested_queues_manual_save_while_saving_and_rejects_while_opening() {
     host.leave_session();
 }
 
+fn takeover_wait(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !done() {
+        assert!(Instant::now() < deadline, "timeout: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn takeover_pivot_file(path: &std::path::Path) {
+    use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+    let mut author = app();
+    for (row, key) in ["0", "1", "2", "3"].into_iter().enumerate() {
+        for (col, text) in [key, "10"].into_iter().enumerate() {
+            author.sel = (row as u32, col as u32);
+            author.sel_end = author.sel;
+            author.begin_edit(Some(text.into()));
+            assert!(author.commit_edit(None));
+        }
+    }
+    sheetcore::xlsx::save_atomic(path, &author.wb).unwrap();
+    let wb = sheetcore::xlsx::load(path).unwrap();
+    let spec = PivotSpec2 {
+        source: (0, 0, 3, 1), rows: vec![AxisField::plain(0)], cols: Vec::new(),
+        values: vec![ValueField { col: 1, agg: sheetcore::pivot::Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+        filters: Vec::new(), layout: PivotLayout::default(),
+    };
+    let mut m = sheetcore::pivot_engine::PivotTableModel::new(
+        "PT1".into(), wb.sheets[0].name.clone(), Some(wb.sheets[0].identity), 0, (6, 0), spec);
+    let t = sheetcore::pivot_engine::compute_table(&wb.sheets[0], &m);
+    m.rect = (6, 0, 10, 1);
+    m.last_meta = t.meta;
+    sheetcore::pivot_xml::attach_model_wb(path, &wb, &m).unwrap();
+}
+
+fn takeover_pivot_ref(path: &std::path::Path) -> String {
+    let part = sheetcore::fixups::parts(path).into_iter()
+        .find(|p| p.contains("pivotCacheDefinition") && p.ends_with(".xml")).unwrap();
+    let xml = String::from_utf8(sheetcore::fixups::read_part_file(path, &part).unwrap()).unwrap();
+    xml.split("<worksheetSource").nth(1).unwrap().split("/>").next().unwrap().to_string()
+}
+
+/// 主持人插行保存后离开，访客接任并连续保存两次。`mode` 决定访客持有哪一版文件和回执。
+fn assert_takeover_keeps_pivot_source(mode: &str) {
+    let env = crate::test_env::TestEnv::new(&format!("takeover-pivot-{mode}"));
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("pivot.xlsx");
+    takeover_pivot_file(&path);
+    let mk = |who: &str| {
+        let mut a = app();
+        a.workspace.show_start = false;
+        a.app.my_name = who.into();
+        a
+    };
+    let mut host = mk("H");
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host_auto(&path);
+    let (Some(addr), secret) = host.active_share_addr_and_secret() else { panic!("listen") };
+    let mut guest = mk("G");
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.doc.collab.room_password = secret;
+    if mode != "loaded_d1" { guest.wb = sheetcore::xlsx::load(&path).unwrap(); }
+    if mode == "pending" || mode == "covered" {
+        guest.join_shared();
+        review_183_poll_until(&mut [&mut host, &mut guest], 8000, "join", |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot);
+    }
+    host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    takeover_wait("host row applied", || { host.poll_net(); host.wb.sheet(0).value(4, 0) == Value::Number(3.0) });
+    if mode == "pending" || mode == "covered" {
+        review_183_poll_until(&mut [&mut host, &mut guest], 6000, "row", |p| p[1].wb.sheet(0).value(4, 0) == Value::Number(3.0));
+    }
+    host.save(false);
+    takeover_wait("host save", || { host.poll_save(); host.tasks.saving.is_none() && !host.wb.dirty });
+    takeover_wait("host settled", || { host.poll_net(); host.poll_save(); host.tasks.saving.is_none() && !host.wb.dirty });
+    let on_disk = takeover_pivot_ref(&path);
+    if mode == "loaded_d1" { guest.wb = sheetcore::xlsx::load(&path).unwrap(); }
+    if mode == "pending" {
+        guest.sel = (20, 5); guest.sel_end = (20, 5);
+        guest.begin_edit(Some("23".into()));
+        assert!(guest.commit_edit(None));
+        review_183_poll_until(&mut [&mut host, &mut guest], 8000, "pending", |p| p[1].doc.collab.pending_ooxml.is_some());
+    } else if mode == "covered" {
+        review_183_poll_until(&mut [&mut host, &mut guest], 8000, "covered", |p| {
+            !p[1].wb.dirty && p[1].wb.package_digest_for_current_path() == p[0].wb.package_digest_for_current_path()
+        });
+    } else {
+        guest.join_shared();
+        review_183_poll_until(&mut [&mut host, &mut guest], 8000, "join", |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot);
+    }
+    host.leave_session();
+    takeover_wait("room lost", || { guest.poll_net(); guest.doc.collab.room_lost });
+    guest.promote_to_host();
+    for row in [21, 22] {
+        guest.sel = (row, 5);
+        guest.sel_end = (row, 5);
+        guest.begin_edit(Some("24".into()));
+        assert!(guest.commit_edit(None));
+        guest.save(false);
+        takeover_wait("guest save", || { guest.poll_save(); guest.tasks.saving.is_none() && !guest.wb.dirty });
+        assert_eq!(takeover_pivot_ref(&path), on_disk, "{mode} row {row}");
+    }
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.pivots[0].spec.source, (1, 0, 4, 1), "{mode}");
+    assert_eq!(saved.sheet(0).value(22, 5), Value::Number(24.0), "{mode}");
+    guest.leave_session();
+}
+
+#[test]
+fn shared_pivot_source_survives_takeover_after_host_row_insert_and_save() {
+    for mode in ["covered", "pending", "late_d0", "loaded_d1"] {
+        assert_takeover_keeps_pivot_source(mode);
+    }
+}
+
+#[test]
+fn dismissed_blocked_host_notices_return_only_for_another_host() {
+    let env = crate::test_env::TestEnv::new("blocked-notice-dismiss");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("notice.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
+    let mut host = app();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host();
+    let ctx = egui::Context::default();
+    let mut guest = app();
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.auto_share = true;
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.begin_edit(Some("54321".into()));
+    assert!(guest.commit_edit(None));
+    let tag = |g: &SheetApp| g.doc.load.notice.as_ref().and_then(|n| n.tag);
+    takeover_wait("first notice", || {
+        guest.tick_session_monitor(&ctx);
+        tag(&guest) == Some("collab_join_blocked_dirty")
+    });
+
+    // 后台轮询约 2 秒一轮，等待跨过至少两轮。
+    guest.doc.load.dismiss_notice();
+    guest.dialogs.collab_chart_app.join_addr = "typing".into();
+    guest.status = "已保存副本".into();
+    let quiet = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < quiet {
+        guest.tick_session_monitor(&ctx);
+        assert!(tag(&guest).is_none(), "dismissed notice came back");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(guest.dialogs.collab_chart_app.join_addr, "typing");
+    assert_eq!(guest.status, "已保存副本");
+
+    // 换了主持会话需要重新提示。
+    let mut info = session_lock::read(&path).unwrap();
+    info.session = "another-session".into();
+    guest.join_lock(&info);
+    assert_eq!(tag(&guest), Some("collab_join_blocked_dirty"));
+    guest.doc.load.dismiss_notice();
+    guest.join_lock(&info);
+    assert!(tag(&guest).is_none());
+    // 成功加入或另存时会清除该标签，之后同一主持人再次阻塞仍要提示。
+    guest.clear_notice_tag("collab_join_blocked_dirty");
+    guest.join_lock(&info);
+    assert_eq!(tag(&guest), Some("collab_join_blocked_dirty"));
+    host.leave_session();
+}
+
 #[test]
 fn run_file_election_preflight_gates_expected_dead_on_graceful_close() {
     let env = crate::test_env::TestEnv::new("m4-preflight-graceful-dead");
@@ -4126,4 +4291,16 @@ fn run_file_election_preflight_gates_expected_dead_on_graceful_close() {
         }
         other => panic!("graceful takeover should return ReadyToHost, got {:?}", std::mem::discriminant(&other)),
     }
+}
+
+#[test]
+fn announced_notice_subjects_are_tracked_per_tag() {
+    let mut load = crate::doc_session::DocLoadState::default();
+    assert!(load.announce_once("collab_fw_blocked", "a".into()));
+    assert!(!load.announce_once("collab_fw_blocked", "a".into()));
+    assert!(load.announce_once("collab_join_blocked_dirty", "a".into()));
+    assert!(load.announce_once("collab_fw_blocked", "b".into()));
+    load.clear_notice_tag("collab_fw_blocked");
+    assert!(load.announce_once("collab_fw_blocked", "b".into()));
+    assert!(!load.announce_once("collab_join_blocked_dirty", "a".into()));
 }

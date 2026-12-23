@@ -4203,6 +4203,77 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
     })
 }
 
+/// Current worksheet source of an imported pivot cache, taken from its live models.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PivotCacheSource {
+    pub rect: (u32, u32, u32, u32),
+    pub whole_columns: bool,
+}
+
+/// Write `<worksheetSource ref>` from the live pivot models.
+///
+/// Replaying `Workbook::pivot_shifts` is exact only while the cache bytes and the
+/// journal start from the same revision. A shared guest can hold the room's journal
+/// over a file which already contains part of it. The models follow every structural
+/// edit, so their range is authoritative; caches without a model keep the replay.
+/// Caches written by `session` already carry live coordinates. Idempotent.
+pub(crate) fn sync_pivot_cache_sources(
+    path: &Path,
+    sources: &std::collections::HashMap<String, PivotCacheSource>,
+    session: &str,
+) -> Result<()> {
+    rewrite_zip_borrowed(
+        path,
+        |name| sources.contains_key(name.trim_start_matches('/')),
+        |name, bytes| {
+            if crate::xlsx::is_session_pivot_cache_xml(bytes, session) {
+                return Ok(None);
+            }
+            let xml = std::str::from_utf8(bytes)?;
+            let source = sources[name.trim_start_matches('/')];
+            Ok(pivot_source_ref_edit(xml, source).map(|(range, next)| {
+                let mut updated = xml.to_owned();
+                updated.replace_range(range, &next);
+                updated.into_bytes()
+            }))
+        },
+    )
+}
+
+/// The replacement for `<worksheetSource ref>`, or `None` when it is absent or current.
+fn pivot_source_ref_edit(
+    xml: &str,
+    source: PivotCacheSource,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let tag = find_exact_open_tag(xml, "<worksheetSource")?;
+    let end = open_tag_end(xml, tag).unwrap_or(xml.len());
+    let start = tag + xml[tag..end].find(" ref=\"")? + " ref=\"".len();
+    let range = start..start + xml[start..end].find('"')?;
+    let text = &xml[range.clone()];
+    let cell_range = crate::pivot_parse::parse_a1_range(text);
+    let current = cell_range.or_else(|| crate::pivot_parse::parse_whole_columns(text))?;
+    let (r1, c1, r2, c2) = source.rect;
+    let target = if source.whole_columns {
+        // The model ends at the last used row, and a source starting at row 1 stays there.
+        (if current.0 == 0 { 0 } else { r1 }, c1, crate::sync::MAX_ROWS - 1, c2)
+    } else {
+        (r1, c1, r2, c2)
+    };
+    if current == target {
+        return None;
+    }
+    let next = if cell_range.is_none() && source.whole_columns {
+        format!("{}:{}", crate::model::col_label(c1), crate::model::col_label(c2))
+    } else {
+        format!(
+            "{}:{}",
+            crate::model::cell_name(target.0, target.1),
+            crate::model::cell_name(target.2, target.3)
+        )
+    };
+    Some((range, next))
+}
+
 /// 把透视表缓存里的 worksheetSource ref 按结构改动搬一下
 pub fn shift_pivot_caches(
     path: &Path,

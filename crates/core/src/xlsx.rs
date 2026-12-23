@@ -5510,7 +5510,8 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
                 rewrite_shared_sheet(sheet);
             }
         }
-        crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
+        // Keep the whole pivot journal: imported cache definitions are restored from the
+        // bytes this document opened, not from the acknowledged package.
     }
     snapshot.package_revision.set(Some(verified));
     Ok(())
@@ -8612,6 +8613,33 @@ fn sync_imported_pivot_locations(
     )
 }
 
+/// Live worksheet source of every imported cache kept by this save.
+/// A cache whose tables disagree is left to the structural journal.
+fn imported_pivot_cache_sources(
+    wb: &Workbook,
+    removed_pivot_parts: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, crate::patch::PivotCacheSource> {
+    let mut sources = std::collections::HashMap::new();
+    let mut conflicts = std::collections::HashSet::new();
+    for p in wb.pivots.iter().filter(|p| !p.needs_rebuild(wb)) {
+        let Some(part) = p.imported_cache.as_deref().map(|c| c.trim_start_matches('/')) else {
+            continue;
+        };
+        if part.is_empty() || removed_pivot_parts.contains(part) {
+            continue;
+        }
+        let source = crate::patch::PivotCacheSource {
+            rect: p.spec.source,
+            whole_columns: p.options.source_whole_columns,
+        };
+        if sources.insert(part.to_owned(), source).is_some_and(|other| other != source) {
+            conflicts.insert(part.to_owned());
+        }
+    }
+    sources.retain(|part, _| !conflicts.contains(part));
+    sources
+}
+
 fn save_plain_base(
     path: &Path, input: &mut Cow<'_, Workbook>, base_override: Option<&Path>,
 ) -> Result<CellWrite> {
@@ -9193,6 +9221,17 @@ fn save_plain_at(
                 crate::patch::shift_pivot_caches_skip_session(
                     path,
                     &wb.pivot_shifts,
+                    wb.pivot_session.token(),
+                )
+            );
+        }
+        let live_sources = imported_pivot_cache_sources(wb, &prepared_base.removed_pivot_parts);
+        if !live_sources.is_empty() {
+            must_save!(
+                "imported-pivot-source",
+                crate::patch::sync_pivot_cache_sources(
+                    path,
+                    &live_sources,
                     wb.pivot_session.token(),
                 )
             );

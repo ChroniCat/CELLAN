@@ -572,6 +572,13 @@ impl SheetApp {
         self.clear_notice_tag("collab_lock_publish_err");
     }
 
+    /// 占用卡轮询约每 2 秒重复上报同一主持人。每个文件的同一主持人只提示一次，
+    /// 不重弹用户已关闭的提示，也不反复改写状态栏和加入地址。
+    fn announce_blocked_host(&mut self, tag: &'static str, host: &str) -> bool {
+        let path = self.wb.path.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+        self.doc.load.announce_once(tag, format!("{path}|{host}"))
+    }
+
     fn set_collab_join_blocked_dirty_notice(&mut self, info: &session_lock::LockInfo) {
         let who = if info.user.is_empty() {
             info.machine.as_str()
@@ -579,6 +586,12 @@ impl SheetApp {
             info.user.as_str()
         };
         self.doc.collab.remote_editor = Some(who.to_string());
+        if !self.announce_blocked_host(
+            "collab_join_blocked_dirty",
+            &format!("{}|{}", info.host, info.session),
+        ) {
+            return;
+        }
         self.dialogs.collab_chart_app.join_addr = info.host.clone();
         self.set_notice(NoticeBanner {
             level: NoticeLevel::Warn,
@@ -1852,6 +1865,7 @@ impl SheetApp {
                     self.status = format!(
                         "检测到 {who}（{disp}）正在打开此文件，但无法连接（已在对方顶部提示一键放行防火墙）"
                     );
+                    self.announce_blocked_host("collab_fw_blocked", &disp);
                     self.set_collab_fw_blocked_notice(who, &disp);
                 } else {
                     self.status = format!(
@@ -3296,7 +3310,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::ProbeFailed { disp } => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() {
+                    if self.net.is_none() && self.announce_blocked_host("collab_fw_blocked", &disp) {
                         self.status = format!(
                             "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
                         );
@@ -3362,7 +3376,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::ProbeFailed { disp } => {
                     app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() {
+                    if app.net.is_none() && app.announce_blocked_host("collab_fw_blocked", &disp) {
                         app.set_collab_fw_blocked_notice("", &disp);
                     }
                 }
