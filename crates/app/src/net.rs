@@ -183,6 +183,7 @@ pub enum NetEvent {
     /// 协作二进制媒体通道：单个 SHA-256 资产拉取失败或被宿主拒绝。
     MediaAssetFailed {
         conn_gen: u64,
+        req_id: u64,
         sha256: [u8; 32],
         retryable: bool,
         reason: String,
@@ -10016,7 +10017,7 @@ impl Net {
             if req_id == 0 {
                 g.clear();
             } else {
-                g.cancel_request(req_id);
+                g.abort_request(req_id);
             }
         }
         if self.hosting || !self.is_live() || !self.supports_media_channel() {
@@ -10034,6 +10035,35 @@ impl Net {
         let refs = collect_workbook_media_refs_cached(workbook);
         for (sha, bytes) in refs.in_memory {
             catalog.upsert_in_memory(sha, bytes);
+        }
+    }
+
+    /// Host: retain deleted in-memory floating picture bytes in the bounded undo backup cache
+    /// so room Undo can restore >8 MiB / batch >24 MiB pictures locally and serve them to Guests.
+    pub(crate) fn retain_host_undo_media(&self, sha256: [u8; 32], bytes: Arc<Vec<u8>>) {
+        if let Some(catalog) = &self.host_media_catalog {
+            catalog.retain_undo_bytes(sha256, bytes);
+        }
+    }
+
+    /// Host: restore previously retained deleted-picture bytes and re-authorize them in `allowed`.
+    pub(crate) fn restore_host_undo_media(&self, sha256: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        self.host_media_catalog
+            .as_ref()
+            .and_then(|c| c.restore_undo_bytes(sha256))
+    }
+
+    /// Host: authorize a disk-backed package picture part on Undo of a deleted >8 MiB picture.
+    pub(crate) fn authorize_host_package_media(
+        &self,
+        sha256: [u8; 32],
+        byte_len: u64,
+        path: std::path::PathBuf,
+        part: String,
+        enc_password: Option<String>,
+    ) {
+        if let Some(catalog) = &self.host_media_catalog {
+            catalog.upsert_package_part(sha256, byte_len, path, part, enc_password);
         }
     }
 
@@ -19539,8 +19569,15 @@ fn join_session(
                                             retryable,
                                             reason,
                                         } => {
+                                            if !done && req_id != 0 {
+                                                let _ = cmd_tx_for_stream.send(Cmd::MediaCancel {
+                                                    conn_gen,
+                                                    req_id,
+                                                });
+                                            }
                                             let _ = evt_tx.send(NetEvent::MediaAssetFailed {
                                                 conn_gen,
+                                                req_id,
                                                 sha256,
                                                 retryable,
                                                 reason: reason.to_string(),
@@ -19551,10 +19588,20 @@ fn join_session(
                                     }
                                 }
                                 None => {
-                                    lock_unpoison(&guest_media_reassembler_reader)
-                                        .cancel_request(req_id);
+                                    if !done && req_id != 0 {
+                                        lock_unpoison(&guest_media_reassembler_reader)
+                                            .abort_request(req_id);
+                                        let _ = cmd_tx_for_stream.send(Cmd::MediaCancel {
+                                            conn_gen: cur_gen,
+                                            req_id,
+                                        });
+                                    } else {
+                                        lock_unpoison(&guest_media_reassembler_reader)
+                                            .cancel_request(req_id);
+                                    }
                                     let _ = evt_tx.send(NetEvent::MediaAssetFailed {
                                         conn_gen: cur_gen,
+                                        req_id,
                                         sha256,
                                         retryable: false,
                                         reason: "媒体分片解码失败".into(),
@@ -19588,6 +19635,7 @@ fn join_session(
                             };
                             let _ = evt_tx.send(NetEvent::MediaAssetFailed {
                                 conn_gen: cur_gen,
+                                req_id,
                                 sha256,
                                 retryable: code.is_retryable(),
                                 reason,

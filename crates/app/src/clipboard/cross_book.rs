@@ -3,9 +3,10 @@
 //! Pure M6 business module: accepts only read-only scalars, snapshots, and link metadata,
 //! never holds mutable references to application, workbook, sheet, history, or network state.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use sheetcore::cell_images::Assets as CellImageAssets;
 use sheetcore::refs::CrossBookQualifierTarget;
 use sheetcore::xlinks::ExternalBook;
 
@@ -40,7 +41,8 @@ pub(super) fn capture_source_link_bindings(
     (tab_uids, resolved)
 }
 
-/// Read-only view of the destination workbook context needed to stage cross-workbook links.
+/// Read-only view of the destination workbook context needed to stage cross-workbook links
+/// and embedded `DISPIMG` cell images.
 pub(crate) struct CrossBookTargetView<'a> {
     pub(crate) doc_uid: u64,
     pub(crate) path: Option<&'a Path>,
@@ -49,6 +51,128 @@ pub(crate) struct CrossBookTargetView<'a> {
     pub(crate) tabs: &'a [TabSlot],
     pub(crate) xlink_tab_uids: &'a HashMap<(u64, usize), u64>,
     pub(crate) xlink_resolved: &'a HashMap<(u64, usize), Option<PathBuf>>,
+    pub(crate) cell_images: &'a CellImageAssets,
+    pub(crate) cell_image_catalog: &'a BTreeSet<String>,
+    pub(crate) retired_cell_images: &'a BTreeSet<String>,
+}
+
+/// Rollback record returned when staging imported `DISPIMG` assets into a destination workbook
+/// prior to commit/recalc so NoOp or rejected pastes leave workbook image galleries untouched.
+pub(crate) struct StagedCellImageRollback {
+    pub(crate) added_images: CellImageAssets,
+    pub(crate) added_catalog: Vec<String>,
+    pub(crate) removed_retired: Vec<String>,
+    pub(crate) changed: bool,
+}
+
+struct CellImageStager {
+    source_images: CellImageAssets,
+    dst_images: CellImageAssets,
+    used_ids: HashSet<String>,
+    remap: HashMap<String, String>,
+    staged_assets: CellImageAssets,
+    staged_all_dynamic: bool,
+}
+
+impl CellImageStager {
+    fn empty() -> Self {
+        Self {
+            source_images: CellImageAssets::new(),
+            dst_images: CellImageAssets::new(),
+            used_ids: HashSet::new(),
+            remap: HashMap::new(),
+            staged_assets: CellImageAssets::new(),
+            staged_all_dynamic: false,
+        }
+    }
+
+    fn new(
+        source_images: &CellImageAssets,
+        dst_images: &CellImageAssets,
+        dst_catalog: &BTreeSet<String>,
+        dst_retired: &BTreeSet<String>,
+    ) -> Self {
+        if source_images.is_empty() {
+            return Self::empty();
+        }
+        let used_ids: HashSet<String> = dst_images
+            .keys()
+            .chain(dst_catalog.iter())
+            .chain(dst_retired.iter())
+            .chain(source_images.keys())
+            .cloned()
+            .collect();
+        Self {
+            source_images: source_images.clone(),
+            dst_images: dst_images.clone(),
+            used_ids,
+            remap: HashMap::new(),
+            staged_assets: CellImageAssets::new(),
+            staged_all_dynamic: false,
+        }
+    }
+
+    fn stage_id(&mut self, id: &str) {
+        if self.remap.contains_key(id) || self.staged_assets.contains_key(id) {
+            return;
+        }
+        let Some(asset) = self.source_images.get(id).cloned() else {
+            return;
+        };
+        match self.dst_images.get(id) {
+            Some(existing) if *existing == asset => {
+                self.staged_assets.insert(id.to_owned(), asset);
+            }
+            Some(_) => {
+                let new_id = sheetcore::cell_images::allocate_non_colliding_id(id, &self.used_ids);
+                self.used_ids.insert(new_id.clone());
+                self.dst_images.insert(new_id.clone(), asset.clone());
+                self.staged_assets.insert(new_id.clone(), asset);
+                self.remap.insert(id.to_owned(), new_id);
+            }
+            None => {
+                self.used_ids.insert(id.to_owned());
+                self.dst_images.insert(id.to_owned(), asset.clone());
+                self.staged_assets.insert(id.to_owned(), asset);
+            }
+        }
+    }
+
+    fn stage_all_remaining(&mut self) {
+        if self.staged_all_dynamic {
+            return;
+        }
+        self.staged_all_dynamic = true;
+        let all_ids: Vec<String> = self.source_images.keys().cloned().collect();
+        for id in all_ids {
+            self.stage_id(&id);
+        }
+    }
+
+    fn rewrite_formula(&mut self, formula: &str) -> String {
+        if self.source_images.is_empty()
+            || !formula
+                .as_bytes()
+                .windows(7)
+                .any(|s| s.eq_ignore_ascii_case(b"DISPIMG"))
+        {
+            return formula.to_owned();
+        }
+        let mut ids = HashSet::new();
+        let complete = sheetcore::cell_images::referenced_ids(formula, 0, 0, &mut ids);
+        let sorted: BTreeSet<String> = ids.into_iter().collect();
+        for id in sorted {
+            self.stage_id(&id);
+        }
+        if !complete {
+            self.stage_all_remaining();
+        }
+        if self.remap.is_empty() {
+            formula.to_owned()
+        } else {
+            sheetcore::cell_images::rewrite_formula_image_ids(formula, &self.remap)
+        }
+    }
 }
 
 /// Pure staged external-link update produced by `CrossBookPasteSession::into_commit` and
@@ -773,10 +897,12 @@ impl CrossBookFormulaTemplate {
     }
 }
 
-/// Staged external-link registry shared by deferred cross-workbook paste and XMLSS paste.
+/// Staged external-link and `DISPIMG` cell-image registry shared by deferred
+/// cross-workbook paste and XMLSS paste.
 pub(crate) struct CrossBookPasteSession {
     source_meta: Option<CrossBookSourceMeta>,
     stager: LinkStager,
+    image_stager: CellImageStager,
     exact_rewrite_cache: HashMap<String, String>,
     templates: Vec<CrossBookFormulaTemplate>,
 }
@@ -814,18 +940,30 @@ impl CrossBookPasteSession {
                 source_meta.defined_names = doc.core.wb.names.clone();
             }
         }
-        Some(Self::new_inner(target, Some(source_meta), source_doc_uid))
+        let image_stager = CellImageStager::new(
+            range.cell_images(),
+            target.cell_images,
+            target.cell_image_catalog,
+            target.retired_cell_images,
+        );
+        Some(Self::new_inner(
+            target,
+            Some(source_meta),
+            source_doc_uid,
+            image_stager,
+        ))
     }
 
     /// Build a session for normalizing `[Book.xlsx]Sheet!` external formulas arriving via XMLSS.
     pub(crate) fn for_xmlss(target: CrossBookTargetView<'_>) -> Self {
-        Self::new_inner(target, None, None)
+        Self::new_inner(target, None, None, CellImageStager::empty())
     }
 
     fn new_inner(
         target: CrossBookTargetView<'_>,
         source_meta: Option<CrossBookSourceMeta>,
         source_doc_uid: Option<u64>,
+        image_stager: CellImageStager,
     ) -> Self {
         let mut dst_tab_uids = HashMap::new();
         let mut dst_resolved = HashMap::new();
@@ -855,13 +993,14 @@ impl CrossBookPasteSession {
                 new_resolved: Vec::new(),
                 touched_links: false,
             },
+            image_stager,
             exact_rewrite_cache: HashMap::new(),
             templates: Vec::new(),
         }
     }
 
-    /// Translate relative A1 references by `(row_shift, col_shift)` and rewrite any sheet or
-    /// external-workbook qualifiers for the destination workbook.
+    /// Translate relative A1 references by `(row_shift, col_shift)`, rewrite any sheet or
+    /// external-workbook qualifiers, and stage/remap any referenced `DISPIMG` cell images.
     pub(crate) fn translate_and_rewrite(
         &mut self,
         formula: &str,
@@ -870,51 +1009,74 @@ impl CrossBookPasteSession {
         target_sheet: &str,
         fill_cache: &mut sheetcore::refs::FillFormulas,
     ) -> String {
-        if !formula.as_bytes().contains(&b'!') {
-            return fill_cache.translate(formula, row_shift, col_shift);
-        }
-        if row_shift == 0 && col_shift == 0 {
-            if let Some(cached) = self.exact_rewrite_cache.get(formula) {
-                return cached.clone();
-            }
-        }
-        for i in (0..self.templates.len()).rev() {
-            if let Some(res) = self.templates[i].try_apply(formula, row_shift, col_shift) {
-                if i + 1 < self.templates.len() {
-                    let last = self.templates.len() - 1;
-                    self.templates.swap(i, last);
+        let translated = if !formula.as_bytes().contains(&b'!') {
+            fill_cache.translate(formula, row_shift, col_shift)
+        } else if row_shift == 0 && col_shift == 0 && self.exact_rewrite_cache.contains_key(formula)
+        {
+            self.exact_rewrite_cache[formula].clone()
+        } else {
+            let mut matched = None;
+            for i in (0..self.templates.len()).rev() {
+                if let Some(res) = self.templates[i].try_apply(formula, row_shift, col_shift) {
+                    if i + 1 < self.templates.len() {
+                        let last = self.templates.len() - 1;
+                        self.templates.swap(i, last);
+                    }
+                    matched = Some(res);
+                    break;
                 }
-                return res;
             }
-        }
-        // Cache compiled template on the unshifted source formula so subsequent rows/cols
-        // sharing the same cross-sheet formula skeleton skip lexing & qualifier rewriting.
-        let rewritten_unshifted = self.rewrite_deferred_qualifiers(formula);
-        if row_shift == 0 && col_shift == 0 {
-            if self.exact_rewrite_cache.len() < 2048 {
-                self.exact_rewrite_cache
-                    .insert(formula.to_owned(), rewritten_unshifted.clone());
-            }
-            if let Some(tpl) = CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted) {
-                if self.templates.len() >= 32 {
-                    self.templates.remove(0);
+            if let Some(res) = matched {
+                res
+            } else {
+                // Cache compiled template on the unshifted source formula so subsequent rows/cols
+                // sharing the same cross-sheet formula skeleton skip lexing & qualifier rewriting.
+                let rewritten_unshifted = self.rewrite_deferred_qualifiers(formula);
+                if row_shift == 0 && col_shift == 0 {
+                    if self.exact_rewrite_cache.len() < 2048 {
+                        self.exact_rewrite_cache
+                            .insert(formula.to_owned(), rewritten_unshifted.clone());
+                    }
+                    if let Some(tpl) =
+                        CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted)
+                    {
+                        if self.templates.len() >= 32 {
+                            self.templates.remove(0);
+                        }
+                        self.templates.push(tpl);
+                    }
+                    rewritten_unshifted
+                } else if let Some(tpl) =
+                    CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted)
+                {
+                    let applied = tpl.try_apply(formula, row_shift, col_shift);
+                    if self.templates.len() >= 32 {
+                        self.templates.remove(0);
+                    }
+                    self.templates.push(tpl);
+                    applied.unwrap_or_else(|| {
+                        let shifted =
+                            sheetcore::refs::translate(formula, row_shift, col_shift, target_sheet);
+                        self.rewrite_deferred_qualifiers(&shifted)
+                    })
+                } else {
+                    let shifted =
+                        sheetcore::refs::translate(formula, row_shift, col_shift, target_sheet);
+                    self.rewrite_deferred_qualifiers(&shifted)
                 }
-                self.templates.push(tpl);
             }
-            return rewritten_unshifted;
-        }
-        if let Some(tpl) = CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted) {
-            let applied = tpl.try_apply(formula, row_shift, col_shift);
-            if self.templates.len() >= 32 {
-                self.templates.remove(0);
-            }
-            self.templates.push(tpl);
-            if let Some(res) = applied {
-                return res;
-            }
-        }
-        let shifted = sheetcore::refs::translate(formula, row_shift, col_shift, target_sheet);
-        self.rewrite_deferred_qualifiers(&shifted)
+        };
+        self.image_stager.rewrite_formula(&translated)
+    }
+
+    /// True if any pasted formula staged embedded `DISPIMG` assets for import into destination.
+    pub(crate) fn has_staged_cell_images(&self) -> bool {
+        !self.image_stager.staged_assets.is_empty()
+    }
+
+    /// Borrow the staged `(id, asset)` map collected during cross-workbook formula rewriting.
+    pub(crate) fn staged_cell_images(&self) -> &CellImageAssets {
+        &self.image_stager.staged_assets
     }
 
     /// Rewrite qualifiers on an already-translated formula from the copied source workbook.

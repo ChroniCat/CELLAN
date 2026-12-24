@@ -1390,7 +1390,13 @@ impl SheetApp {
                 return;
             }
         }
-        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
+        let carries_cell_images = policy.writes_cells()
+            && !policy.evaluates_formulas_to_values()
+            && deferred_remap
+                .as_ref()
+                .is_some_and(|r| !r.cell_images().is_empty());
+        let room_original =
+            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images);
         let before_rules = (carry_cf || carry_dv || room_original.is_some()).then(|| self.wb.sheet(si_cur).clone());
         if policy.writes_styles() {
             self.wb.styles = paste_styles;
@@ -1653,6 +1659,7 @@ impl SheetApp {
             Vec::new()
         };
         let undo_id_before = self.undo.top_undo_id();
+        let mut cell_images_finalized = false;
         if comments_only {
             if !note_undo.is_empty() || !thread_undo.is_empty() {
                 let _delegated_scope = self
@@ -1683,13 +1690,19 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(sh, &plan);
             }
             if let Some(original) = room_original {
+                if let Some(cb) = cross_book.as_ref() {
+                    let _ = self.stage_cross_book_cell_images(cb);
+                }
                 let submitted = self.submit_room_paste(original, false, false);
                 if submitted && let Some(cb) = cross_book {
                     self.commit_cross_book_links(cb, before_links, was_shared_links);
                 }
                 return;
             }
-            self.commit_cow_batch_tx(
+            let img_stage = cross_book
+                .as_ref()
+                .and_then(|cb| self.stage_cross_book_cell_images(cb));
+            let committed_cow = self.commit_cow_batch_tx(
                 "选择性粘贴",
                 si_cur,
                 &before,
@@ -1697,6 +1710,14 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::None,
                 true,
             );
+            if let Some(stage) = img_stage {
+                if let Some(entry_id) = committed_cow {
+                    self.finalize_staged_cell_images(entry_id, stage);
+                    cell_images_finalized = true;
+                } else {
+                    self.rollback_staged_cell_images(stage);
+                }
+            }
         } else if !policy.is_metadata_only() {
             before_runs.complete_deltas(&self.wb, txn.iter());
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
@@ -1734,6 +1755,13 @@ impl SheetApp {
         }
         let committed = self.undo.top_undo_id() != undo_id_before;
         if committed {
+            if !cell_images_finalized
+                && let Some(cb) = cross_book.as_ref()
+                && let Some(stage) = self.stage_cross_book_cell_images(cb)
+            {
+                let entry_id = self.undo.top_undo_id().unwrap_or(0);
+                self.finalize_staged_cell_images(entry_id, stage);
+            }
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }

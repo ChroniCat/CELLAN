@@ -650,6 +650,7 @@ fn parse_styles_xf_count(styles_xml: &str) -> Option<usize> {
 pub fn protected_sheet_cell_image_ids(wb: &Workbook) -> HashSet<String> {
     let mut ids = HashSet::new();
     let mut calc = None;
+    let mut has_dynamic = false;
     for (si, sh) in wb.sheets.iter().enumerate() {
         if sh.protection.is_none() {
             continue;
@@ -659,11 +660,15 @@ pub fn protected_sheet_cell_image_ids(wb: &Workbook) -> HashSet<String> {
                 let formula = fr.as_cow();
                 if !crate::cell_images::referenced_ids(formula.as_ref(), loc.row, loc.col, &mut ids)
                 {
+                    has_dynamic = true;
                     calc.get_or_insert_with(|| crate::formula::Calc::new(wb))
                         .collect_image_ids(si, loc.row, loc.col, &mut ids);
                 }
             }
         }
+    }
+    if has_dynamic {
+        ids.extend(wb.cell_image_catalog.iter().cloned());
     }
     ids
 }
@@ -919,12 +924,18 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
     let style_stats = analyze_styles(wb, media.disk_xf_count);
 
     // 5. 媒体统计（浮动/嵌入、延迟加载、受保护、孤立 cell_images、SHA-256 重复、可压缩数）
+    let has_dynamic_dispimg = crate::cell_images::has_dynamic_dispimg_formulas(wb);
     let live_formula_img_ids = crate::cell_images::formula_image_ids(wb);
     let protected_cell_imgs = protected_sheet_cell_image_ids(wb);
     let mut orphan_cell_image_ids = Vec::new();
     let mut orphan_cell_image_bytes = 0u64;
     for (id, asset) in &wb.cell_images {
-        if !live_formula_img_ids.contains(id) && !protected_cell_imgs.contains(id) {
+        let protected_dynamic_catalog =
+            has_dynamic_dispimg && wb.cell_image_catalog.contains(id);
+        if !live_formula_img_ids.contains(id)
+            && !protected_cell_imgs.contains(id)
+            && !protected_dynamic_catalog
+        {
             orphan_cell_image_ids.push(id.clone());
             orphan_cell_image_bytes = orphan_cell_image_bytes.saturating_add(asset.data.len() as u64);
         }
@@ -2309,11 +2320,13 @@ pub fn preflight_slim(wb: &Workbook, intent: &WorkbookSlimIntent) -> Result<(), 
     }
 
     if !intent.remove_orphan_cell_images.is_empty() {
+        let has_dynamic_dispimg = crate::cell_images::has_dynamic_dispimg_formulas(wb);
         let live_ids = crate::cell_images::formula_image_ids(wb);
         for id in &intent.remove_orphan_cell_images {
             if !wb.cell_images.contains_key(id)
                 || live_ids.contains(id)
                 || protected_ci.contains(id)
+                || (has_dynamic_dispimg && wb.cell_image_catalog.contains(id))
             {
                 return Err(TxError::WriteBlocked);
             }

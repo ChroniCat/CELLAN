@@ -2374,23 +2374,41 @@ impl SheetApp {
         } else {
             secret.clone()
         };
-        // Failover / re-host completeness guard: an invite guest (`wb.path.is_none()`)
+        // Failover / re-host completeness guard: any promoted guest (invite OR shared-disk)
         // cannot serve or save remote pictures whose bytes never finished downloading.
-        // Strip dangling unhydrated picture entries with an explicit warning before hosting.
-        if self.wb.path.is_none() {
-            let stripped = self.wb.strip_unhydrated_remote_pictures();
-            if stripped > 0 {
-                self.set_notice(NoticeBanner {
-                    level: NoticeLevel::Warn,
-                    title: "接任主持前已移除未下载完成的图片".into(),
-                    detail: format!(
-                        "原主持人断开前有 {stripped} 张远端图片尚未传输完成，已从当前工作簿移除以避免后续共享或另存损坏。"
+        // Strip dangling unhydrated floating picture entries and flag missing DISPIMG cells
+        // with an explicit warning before hosting.
+        let stripped = self.wb.strip_unhydrated_remote_pictures();
+        let missing_dispimg = doc_io::save::unhydrated_dispimg_ids(&self.wb);
+        if stripped > 0 || !missing_dispimg.is_empty() {
+            let (title, detail) = match (stripped, missing_dispimg.len()) {
+                (p, 0) => (
+                    "接任主持前已移除未下载完成的图片".to_string(),
+                    format!(
+                        "原主持人断开前有 {p} 张远端图片尚未传输完成，已从当前工作簿移除以避免后续共享或另存损坏。"
                     ),
-                    actions: Vec::new(),
-                    tag: Some("collab_skipped_pictures"),
-                    target_doc_uid: Some(self.doc_uid),
-                });
-            }
+                ),
+                (0, d) => (
+                    "接任主持前检测到未下载完成的单元格图片".to_string(),
+                    format!(
+                        "原主持人断开前有 {d} 张单元格嵌入图片（DISPIMG）尚未传输完成，本地缺少图片数据；请核对或重新插入后再保存。"
+                    ),
+                ),
+                (p, d) => (
+                    "接任主持前已处理未下载完成的图片".to_string(),
+                    format!(
+                        "原主持人断开前有 {p} 张远端浮动图片（已移除）及 {d} 张单元格嵌入图片（DISPIMG，本地缺少图片数据）尚未传输完成，请核对后再保存。"
+                    ),
+                ),
+            };
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title,
+                detail,
+                actions: Vec::new(),
+                tag: Some("collab_skipped_pictures"),
+                target_doc_uid: Some(self.doc_uid),
+            });
         }
         // Unconditionally rebase any pending shared disk revision BEFORE
         // `host_auto_avoiding_ports` (`seed_snapshot`, `sync_app_overlay_state`,

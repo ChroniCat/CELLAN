@@ -756,8 +756,8 @@ pub(crate) fn save_committed<H: DocIoHost>(
         let (c, _) = host.io_mut();
         let has_pending = c.doc.collab.media.has_pending();
         let has_failed = c.doc.collab.media.failed_count() > 0;
-        let has_unhydrated_remote =
-            c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty();
+        let has_unhydrated_remote = !c.wb.unhydrated_picture_parts().is_empty()
+            || has_unhydrated_dispimg_ids(c.wb);
         if has_pending || has_failed || has_unhydrated_remote {
             let live_guest = c
                 .net
@@ -1035,7 +1035,8 @@ fn save_after_media<H: DocIoHost>(
     let (c, a) = host.io_mut();
     if c.doc.collab.media.has_pending()
         || c.doc.collab.media.failed_count() > 0
-        || (c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty())
+        || !c.wb.unhydrated_picture_parts().is_empty()
+        || has_unhydrated_dispimg_ids(c.wb)
     {
         *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
         return;
@@ -1377,6 +1378,24 @@ pub(crate) fn start_document_save(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Return sorted live `DISPIMG` formula image IDs whose bytes are missing from `wb.cell_images`.
+pub(crate) fn unhydrated_dispimg_ids(wb: &Workbook) -> Vec<String> {
+    if !wb.sheets.iter().any(|s| s.has_formulas()) {
+        return Vec::new();
+    }
+    let mut missing: Vec<String> = sheetcore::cell_images::formula_image_ids(wb)
+        .into_iter()
+        .filter(|id| !wb.cell_images.contains_key(id))
+        .collect();
+    missing.sort_unstable();
+    missing
+}
+
+/// True when any live `DISPIMG` formula references an embedded image ID missing from `wb.cell_images`.
+pub(crate) fn has_unhydrated_dispimg_ids(wb: &Workbook) -> bool {
+    !unhydrated_dispimg_ids(wb).is_empty()
+}
+
 pub(crate) fn start_document_save_to(
     wb: &mut Workbook,
     tasks: &mut DocumentTasks,
@@ -1405,8 +1424,8 @@ pub(crate) fn start_document_save_to(
     if tasks.open_rx.is_some() {
         return Err("正在加载或重算，完成后再保存".into());
     }
-    if wb.path.is_none() && !wb.unhydrated_picture_parts().is_empty() {
-        return Err("仍有远端图片正在同步，请等待图片同步完成后再另存为工作簿".into());
+    if !wb.unhydrated_picture_parts().is_empty() || has_unhydrated_dispimg_ids(wb) {
+        return Err("仍有远端图片正在同步或缺失嵌入图片数据，请等待图片同步完成后再另存为工作簿".into());
     }
     let selection = match (chosen, &wb.path, force_dialog) {
         (Some(selection), _, _) => selection,

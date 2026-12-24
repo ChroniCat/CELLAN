@@ -537,9 +537,18 @@ pub(crate) enum HostMediaLookupError {
     RateLimited,
 }
 
+/// Maximum RAM retained by the host-side deleted-picture undo backup cache (128 MiB).
+pub(crate) const HOST_UNDO_RETAINED_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum entry count retained by the host-side deleted-picture undo backup cache.
+pub(crate) const HOST_UNDO_RETAINED_MAX_ENTRIES: usize = 64;
+
 struct HostMediaCatalogInner {
     allowed: HashMap<[u8; 32], HostMediaEntry>,
     lru: BoundedMediaLru,
+    /// Retained bytes for recently deleted in-memory pictures (>8 MiB / batch >24 MiB)
+    /// so Undo on Host restores bytes locally (even on unsaved books) and re-authorizes
+    /// Gen 9 `collab_media` hydration for Guests. Survives `replace_whitelist`!
+    undo_retained: BoundedMediaLru,
     part_digest_cache: Option<(PackageSourceKey, BTreeMap<String, (u64, [u8; 32])>)>,
     invalid_probes: HashMap<u32, (Instant, u32)>,
 }
@@ -562,6 +571,10 @@ impl HostMediaCatalog {
             inner: Arc::new(Mutex::new(HostMediaCatalogInner {
                 allowed: HashMap::new(),
                 lru: BoundedMediaLru::new(max_bytes, max_entries),
+                undo_retained: BoundedMediaLru::new(
+                    HOST_UNDO_RETAINED_MAX_BYTES,
+                    HOST_UNDO_RETAINED_MAX_ENTRIES,
+                ),
                 part_digest_cache: None,
                 invalid_probes: HashMap::new(),
             })),
@@ -608,6 +621,77 @@ impl HostMediaCatalog {
             },
         );
         g.lru.insert(sha256, bytes);
+    }
+
+    /// Retain raw bytes of a deleted floating picture so a subsequent room Undo can restore
+    /// bytes locally on Host (even when unsaved) and re-authorize Gen 9 media pulls for Guests.
+    pub(crate) fn retain_undo_bytes(&self, sha256: [u8; 32], bytes: Arc<Vec<u8>>) {
+        let byte_len = bytes.len() as u64;
+        if byte_len == 0 || byte_len > MAX_MEDIA_ASSET_BYTES {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo_retained
+            .insert(sha256, bytes);
+    }
+
+    /// Retrieve previously retained deleted-picture bytes (falling back to the active LRU)
+    /// and immediately re-authorize them in `allowed` for Guest pulls.
+    pub(crate) fn restore_undo_bytes(&self, sha256: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = g
+            .undo_retained
+            .get(sha256)
+            .or_else(|| g.lru.get(sha256))?;
+        let byte_len = bytes.len() as u64;
+        if byte_len > 0 && byte_len <= MAX_MEDIA_ASSET_BYTES {
+            g.allowed.insert(
+                *sha256,
+                HostMediaEntry {
+                    sha256: *sha256,
+                    byte_len,
+                    source: HostMediaSource::InMemory(Arc::clone(&bytes)),
+                },
+            );
+            g.lru.insert(*sha256, Arc::clone(&bytes));
+        }
+        Some(bytes)
+    }
+
+    /// Authorize a disk-backed package part in `allowed` without overriding an existing
+    /// `InMemory` entry for the same digest (used when Undo restores a disk-backed >8 MiB picture).
+    pub(crate) fn upsert_package_part(
+        &self,
+        sha256: [u8; 32],
+        byte_len: u64,
+        path: PathBuf,
+        part: String,
+        enc_password: Option<String>,
+    ) {
+        if byte_len == 0 || byte_len > MAX_MEDIA_ASSET_BYTES {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            g.allowed.get(&sha256).map(|e| &e.source),
+            Some(HostMediaSource::InMemory(_))
+        ) {
+            return;
+        }
+        g.allowed.insert(
+            sha256,
+            HostMediaEntry {
+                sha256,
+                byte_len,
+                source: HostMediaSource::PackagePart {
+                    path,
+                    part,
+                    enc_password,
+                },
+            },
+        );
     }
 
     /// Strict whitelist lookup for an authenticated peer's `MediaGet` request.
@@ -684,6 +768,7 @@ impl HostMediaCatalog {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.allowed.clear();
         g.lru.clear();
+        g.undo_retained.clear();
         g.part_digest_cache = None;
         g.invalid_probes.clear();
     }
@@ -1288,10 +1373,15 @@ pub(crate) enum ReassemblyOutcome {
     Ignored,
 }
 
+/// Maximum aborted request IDs remembered simultaneously to suppress trailing chunks.
+const GUEST_REASSEMBLY_MAX_ABORTED: usize = 4_096;
+
 /// Bounded chunk reassembler with sequential offset validation and streaming SHA-256 verification.
 pub(crate) struct GuestMediaReassembler {
     conn_gen: u64,
     active: HashMap<u64, ActiveMediaAssembly>,
+    aborted: HashSet<u64>,
+    aborted_order: VecDeque<u64>,
     buffered_bytes: usize,
     reserved_bytes: usize,
     max_buffered_bytes: usize,
@@ -1308,6 +1398,8 @@ impl GuestMediaReassembler {
         Self {
             conn_gen: 0,
             active: HashMap::new(),
+            aborted: HashSet::new(),
+            aborted_order: VecDeque::new(),
             buffered_bytes: 0,
             reserved_bytes: 0,
             max_buffered_bytes,
@@ -1317,14 +1409,32 @@ impl GuestMediaReassembler {
     pub(crate) fn reset_for_connection(&mut self, conn_gen: u64) {
         self.conn_gen = conn_gen;
         self.active.clear();
+        self.aborted.clear();
+        self.aborted_order.clear();
         self.buffered_bytes = 0;
         self.reserved_bytes = 0;
     }
 
     pub(crate) fn clear(&mut self) {
         self.active.clear();
+        self.aborted.clear();
+        self.aborted_order.clear();
         self.buffered_bytes = 0;
         self.reserved_bytes = 0;
+    }
+
+    fn mark_aborted(&mut self, req_id: u64) {
+        if req_id == 0 || !self.aborted.insert(req_id) {
+            return;
+        }
+        self.aborted_order.push_back(req_id);
+        while self.aborted.len() > GUEST_REASSEMBLY_MAX_ABORTED {
+            if let Some(old) = self.aborted_order.pop_front() {
+                self.aborted.remove(&old);
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) fn cancel_request(&mut self, req_id: u64) {
@@ -1332,6 +1442,13 @@ impl GuestMediaReassembler {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.buf.len());
             self.reserved_bytes = self.reserved_bytes.saturating_sub(removed.total as usize);
         }
+    }
+
+    /// Cancel an active stream AND mark `req_id` aborted so any trailing in-flight chunks
+    /// return `ReassemblyOutcome::Ignored` instead of emitting spurious `Failed` events.
+    pub(crate) fn abort_request(&mut self, req_id: u64) {
+        self.cancel_request(req_id);
+        self.mark_aborted(req_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1348,12 +1465,21 @@ impl GuestMediaReassembler {
         if conn_gen != self.conn_gen || req_id == 0 {
             return ReassemblyOutcome::Ignored;
         }
+        if self.aborted.contains(&req_id) {
+            if done {
+                self.aborted.remove(&req_id);
+            }
+            return ReassemblyOutcome::Ignored;
+        }
         if total == 0
             || total > MAX_MEDIA_ASSET_BYTES
             || offset.saturating_add(chunk.len() as u64) > total
             || (chunk.is_empty() && !done)
         {
             self.cancel_request(req_id);
+            if !done {
+                self.mark_aborted(req_id);
+            }
             return ReassemblyOutcome::Failed {
                 conn_gen,
                 sha256,
@@ -1364,6 +1490,9 @@ impl GuestMediaReassembler {
 
         if !self.active.contains_key(&req_id) {
             if offset != 0 {
+                if !done {
+                    self.mark_aborted(req_id);
+                }
                 return ReassemblyOutcome::Failed {
                     conn_gen,
                     sha256,
@@ -1375,6 +1504,9 @@ impl GuestMediaReassembler {
             let budget_exceeded = !self.active.is_empty()
                 && self.reserved_bytes.saturating_add(needed) > self.max_buffered_bytes;
             if budget_exceeded {
+                if !done {
+                    self.mark_aborted(req_id);
+                }
                 return ReassemblyOutcome::Failed {
                     conn_gen,
                     sha256,
@@ -1403,6 +1535,9 @@ impl GuestMediaReassembler {
         };
         if entry.sha256 != sha256 || entry.total != total || offset != entry.received {
             self.cancel_request(req_id);
+            if !done {
+                self.mark_aborted(req_id);
+            }
             return ReassemblyOutcome::Failed {
                 conn_gen,
                 sha256,
@@ -1413,6 +1548,9 @@ impl GuestMediaReassembler {
         let next_buffered = self.buffered_bytes.saturating_add(chunk.len());
         if active_len > 1 && next_buffered > self.max_buffered_bytes {
             self.cancel_request(req_id);
+            if !done {
+                self.mark_aborted(req_id);
+            }
             return ReassemblyOutcome::Failed {
                 conn_gen,
                 sha256,
@@ -1839,14 +1977,140 @@ impl GuestMediaState {
         let mut any_permanent = false;
         for (sha, req_id) in timed_out {
             cancelled.push(req_id);
-            if self.on_asset_failed(conn_gen, sha, true, "媒体传输超时".into(), now) {
+            if self.on_asset_failed_for_req(conn_gen, req_id, sha, true, "媒体传输超时".into(), now) {
                 any_permanent = true;
             }
         }
         (cancelled, any_permanent)
     }
 
-    /// Select up to `max_in_flight` requests ordered by `Urgent > Viewport > Background`, then FIFO.
+    /// Dynamically enqueue a floating picture part for Gen 9 `collab_media` hydration
+    /// (e.g., when room Undo restores a deleted >8 MiB / batch >24 MiB picture without inline bytes).
+    pub(crate) fn enqueue_picture_hydration(
+        &mut self,
+        conn_gen: u64,
+        media_channel_active: bool,
+        part: String,
+        sha256: [u8; 32],
+        byte_len: u64,
+        priority: MediaPriority,
+    ) {
+        if byte_len == 0 || byte_len > MAX_MEDIA_ASSET_BYTES {
+            return;
+        }
+        self.set_conn_gen(conn_gen, media_channel_active);
+        self.part_to_digest.insert(part.clone(), sha256);
+        self.failed.remove(&sha256);
+        let mut is_new = false;
+        let seq = self.next_order_seq;
+        let entry = self.pending.entry(sha256).or_insert_with(|| {
+            is_new = true;
+            self.next_order_seq = self.next_order_seq.saturating_add(1);
+            PendingMediaAsset {
+                sha256,
+                byte_len,
+                priority,
+                order_seq: seq,
+                parts: Vec::new(),
+                cell_images: Vec::new(),
+                in_flight_req_id: None,
+                in_flight_since: None,
+                retries: 0,
+                retry_after: None,
+                awaiting_cache_probe: false,
+            }
+        });
+        if priority > entry.priority {
+            entry.priority = priority;
+        }
+        entry.awaiting_cache_probe = false;
+        entry.retry_after = None;
+        if !entry.parts.iter().any(|p| p == &part) {
+            entry.parts.push(part);
+        }
+        if is_new {
+            self.total_assets = self.total_assets.saturating_add(1);
+            self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        }
+    }
+
+    /// Prune obsolete pending/failed media entries whose floating picture parts and `DISPIMG`
+    /// IDs are no longer unhydrated/referenced in the live workbook.
+    /// Returns `(cancelled_in_flight_req_ids, cleared_all_failed)`.
+    pub(crate) fn prune_unreferenced(
+        &mut self,
+        part_needed: impl Fn(&str) -> bool,
+        cell_image_needed: impl Fn(&str) -> bool,
+    ) -> (Vec<u64>, bool) {
+        let had_failed = !self.failed.is_empty();
+        let mut cancelled_reqs = Vec::new();
+        let mut drop_pending = Vec::new();
+        for (&sha, item) in &mut self.pending {
+            item.parts.retain(|p| part_needed(p));
+            item.cell_images.retain(|ci| cell_image_needed(&ci.id));
+            if item.parts.is_empty() && item.cell_images.is_empty() {
+                if let Some(req_id) = item.in_flight_req_id {
+                    cancelled_reqs.push(req_id);
+                }
+                drop_pending.push(sha);
+            }
+        }
+        for sha in drop_pending {
+            if let Some(removed) = self.pending.remove(&sha) {
+                self.total_assets = self.total_assets.saturating_sub(1);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+            }
+        }
+        for item in self.failed.values_mut() {
+            item.parts.retain(|p| part_needed(p));
+            item.cell_images.retain(|ci| cell_image_needed(&ci.id));
+        }
+        self.failed
+            .retain(|_, item| !item.parts.is_empty() || !item.cell_images.is_empty());
+        self.part_to_digest.retain(|part, sha| {
+            part_needed(part)
+                && (self.pending.contains_key(sha) || self.failed.contains_key(sha))
+        });
+        (cancelled_reqs, had_failed && self.failed.is_empty())
+    }
+
+    /// Before recording a failure for `(conn_gen, req_id, sha256)`, check whether the failure
+    /// belongs to a stale `conn_gen` / `req_id` or whether every target for `sha256` is already
+    /// gone/hydrated from the live workbook. Returns `true` when handled/dropped cleanly (no
+    /// retry burned, no `failed` entry inserted, no error banner shown).
+    pub(crate) fn drop_if_stale_or_unreferenced(
+        &mut self,
+        conn_gen: u64,
+        req_id: u64,
+        sha256: [u8; 32],
+        part_needed: impl Fn(&str) -> bool,
+        cell_image_needed: impl Fn(&str) -> bool,
+    ) -> bool {
+        if conn_gen != self.conn_gen {
+            return true;
+        }
+        let Some(item) = self.pending.get_mut(&sha256) else {
+            return true;
+        };
+        if req_id != 0 && item.in_flight_req_id != Some(req_id) {
+            return true;
+        }
+        item.parts.retain(|p| part_needed(p));
+        item.cell_images.retain(|ci| cell_image_needed(&ci.id));
+        if item.parts.is_empty() && item.cell_images.is_empty() {
+            if let Some(removed) = self.pending.remove(&sha256) {
+                self.total_assets = self.total_assets.saturating_sub(1);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+            }
+            self.failed.remove(&sha256);
+            return true;
+        }
+        false
+    }
+
+    /// Select up to `max_in_flight` requests ordered by `Urgent > Viewport > Background`, then FIFO,
+    /// respecting the `GUEST_REASSEMBLY_MAX_BYTES` concurrent byte budget (while still allowing a
+    /// single >32 MiB asset up to 64 MiB to run solo when `in_flight == 0`).
     pub(crate) fn next_requests_to_dispatch(
         &mut self,
         now: Instant,
@@ -1855,16 +2119,19 @@ impl GuestMediaState {
         if !self.media_channel_active || self.pending.is_empty() {
             return Vec::new();
         }
-        let currently_in_flight = self
-            .pending
-            .values()
-            .filter(|p| p.in_flight_req_id.is_some())
-            .count();
-        let slots = max_in_flight.saturating_sub(currently_in_flight);
+        let mut in_flight_count = 0usize;
+        let mut in_flight_bytes = 0u64;
+        for p in self.pending.values() {
+            if p.in_flight_req_id.is_some() {
+                in_flight_count += 1;
+                in_flight_bytes = in_flight_bytes.saturating_add(p.byte_len);
+            }
+        }
+        let slots = max_in_flight.saturating_sub(in_flight_count);
         if slots == 0 {
             return Vec::new();
         }
-        let mut candidates: Vec<([u8; 32], MediaPriority, u64)> = self
+        let mut candidates: Vec<([u8; 32], MediaPriority, u64, u64)> = self
             .pending
             .values()
             .filter(|p| {
@@ -1872,17 +2139,38 @@ impl GuestMediaState {
                     && !p.awaiting_cache_probe
                     && p.retry_after.is_none_or(|at| now >= at)
             })
-            .map(|p| (p.sha256, p.priority, p.order_seq))
+            .map(|p| (p.sha256, p.priority, p.order_seq, p.byte_len))
             .collect();
         candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         let mut out = Vec::with_capacity(slots.min(candidates.len()));
-        for (sha, priority, _) in candidates.into_iter().take(slots) {
+        let mut blocked_priority: Option<MediaPriority> = None;
+        let budget = GUEST_REASSEMBLY_MAX_BYTES as u64;
+        for (sha, priority, _, byte_len) in candidates {
+            if out.len() >= slots {
+                break;
+            }
+            if blocked_priority.is_some_and(|bp| priority < bp) {
+                break;
+            }
+            let fits =
+                in_flight_count == 0 || in_flight_bytes.saturating_add(byte_len) <= budget;
+            if !fits {
+                if byte_len > budget {
+                    // Solo-only asset (>32 MiB): stop adding concurrent work so in-flight drains
+                    // to zero immediately and this asset never starves.
+                    break;
+                }
+                blocked_priority.get_or_insert(priority);
+                continue;
+            }
             self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
             let req_id = self.next_req_id;
             if let Some(item) = self.pending.get_mut(&sha) {
                 item.in_flight_req_id = Some(req_id);
                 item.in_flight_since = Some(now);
                 item.retry_after = None;
+                in_flight_count += 1;
+                in_flight_bytes = in_flight_bytes.saturating_add(byte_len);
                 self.network_requests_sent = self.network_requests_sent.saturating_add(1);
                 out.push(MediaDispatchReq {
                     req_id,
@@ -1925,7 +2213,28 @@ impl GuestMediaState {
         reason: String,
         now: Instant,
     ) -> bool {
+        self.on_asset_failed_for_req(conn_gen, 0, sha256, retryable, reason, now)
+    }
+
+    /// Record a media failure for a specific `(conn_gen, req_id)`; ignores failures whose
+    /// `req_id` does not match the current `in_flight_req_id` (when `req_id != 0`) so stale
+    /// or trailing error frames never burn retries or mark the asset permanently failed.
+    pub(crate) fn on_asset_failed_for_req(
+        &mut self,
+        conn_gen: u64,
+        req_id: u64,
+        sha256: [u8; 32],
+        retryable: bool,
+        reason: String,
+        now: Instant,
+    ) -> bool {
         if conn_gen != self.conn_gen {
+            return false;
+        }
+        if let Some(item) = self.pending.get(&sha256)
+            && req_id != 0
+            && item.in_flight_req_id != Some(req_id)
+        {
             return false;
         }
         if retryable
@@ -2383,5 +2692,219 @@ mod tests {
         assert!(!sched.has_pending());
         assert_eq!(sched.failed_count(), 1);
         assert_eq!(sched.next_wakeup_at(), None);
+    }
+
+    #[test]
+    fn c7_scheduler_enforces_32mb_concurrent_byte_budget_and_runs_over_32mb_solo() {
+        let mut sched = GuestMediaState::default();
+        let ten_mb = 10 * 1024 * 1024u64;
+        let forty_mb = 40 * 1024 * 1024u64;
+        let shas: Vec<[u8; 32]> = (0..4u8).map(|i| sha256_digest(&[i; 16])).collect();
+        let solo_sha = sha256_digest(&[0xFF; 16]);
+        let mut pics: Vec<ManifestPictureRef> = shas
+            .iter()
+            .enumerate()
+            .map(|(i, &sha)| ManifestPictureRef {
+                part: format!("xl/media/ten_{i}.png"),
+                sha256: sha,
+                byte_len: ten_mb,
+                needs_fetch: true,
+            })
+            .collect();
+        pics.push(ManifestPictureRef {
+            part: "xl/media/solo_40mb.png".into(),
+            sha256: solo_sha,
+            byte_len: forty_mb,
+            needs_fetch: true,
+        });
+        sched.reset_from_manifest(11, true, pics, Vec::new(), false);
+
+        let now = Instant::now();
+        // With 4 concurrent slots, 4 x 10 MiB = 40 MiB > 32 MiB budget -> at most 3 (30 MiB) dispatch!
+        let batch1 = sched.next_requests_to_dispatch(now, 4);
+        assert_eq!(
+            batch1.len(),
+            3,
+            "byte-budget must cap concurrent dispatches to 30 MiB <= 32 MiB"
+        );
+        // Dispatching again while 30 MiB is in-flight must emit 0 (4th 10 MiB would exceed 32 MiB).
+        assert!(sched.next_requests_to_dispatch(now, 4).is_empty());
+
+        // Complete 1st 10 MiB -> now 20 MiB in-flight -> 4th 10 MiB fits cleanly (30 MiB <= 32 MiB).
+        assert!(sched.on_asset_ready(11, batch1[0].sha256).is_some());
+        let batch2 = sched.next_requests_to_dispatch(now, 4);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].sha256, shas[3]);
+
+        // 40 MiB solo asset must NOT dispatch while anything is in flight...
+        assert!(sched.next_requests_to_dispatch(now, 4).is_empty());
+        // ...and MUST dispatch solo once all in-flight complete (in_flight == 0).
+        assert!(sched.on_asset_ready(11, batch1[1].sha256).is_some());
+        assert!(sched.on_asset_ready(11, batch1[2].sha256).is_some());
+        assert!(sched.on_asset_ready(11, batch2[0].sha256).is_some());
+        let solo_batch = sched.next_requests_to_dispatch(now, 4);
+        assert_eq!(solo_batch.len(), 1);
+        assert_eq!(solo_batch[0].sha256, solo_sha);
+    }
+
+    #[test]
+    fn c7_reassembler_suppresses_trailing_chunks_after_abort_and_ignores_stale_req_id_failures() {
+        let mut r = GuestMediaReassembler::with_budget(1024);
+        r.reset_for_connection(3);
+        let p1 = vec![0xAA; 800];
+        let p2 = vec![0xBB; 600]; // 800 + 600 > 1024 -> rejected on chunk 0!
+        let sha1 = sha256_digest(&p1);
+        let sha2 = sha256_digest(&p2);
+
+        assert!(matches!(
+            r.accept_chunk(3, 1, sha1, 0, 800, &p1[..200], false),
+            ReassemblyOutcome::InProgress { .. }
+        ));
+        // Second stream exceeds budget -> emits ONE Failed, marks req_id 2 aborted.
+        assert!(matches!(
+            r.accept_chunk(3, 2, sha2, 0, 600, &p2[..200], false),
+            ReassemblyOutcome::Failed {
+                retryable: true,
+                ..
+            }
+        ));
+        // Trailing chunks for aborted req_id 2 MUST return Ignored (never spam Failed!).
+        assert!(matches!(
+            r.accept_chunk(3, 2, sha2, 200, 600, &p2[200..400], false),
+            ReassemblyOutcome::Ignored
+        ));
+        assert!(matches!(
+            r.accept_chunk(3, 2, sha2, 400, 600, &p2[400..], true),
+            ReassemblyOutcome::Ignored
+        ));
+
+        // Explicit abort_request also suppresses subsequent chunks.
+        r.abort_request(1);
+        assert!(matches!(
+            r.accept_chunk(3, 1, sha1, 200, 800, &p1[200..400], false),
+            ReassemblyOutcome::Ignored
+        ));
+
+        // Stale req_id failure in GuestMediaState must NOT burn retries or fail active request.
+        let mut sched = GuestMediaState::default();
+        sched.reset_from_manifest(
+            3,
+            true,
+            vec![ManifestPictureRef {
+                part: "xl/media/retry_guard.png".into(),
+                sha256: sha2,
+                byte_len: 600,
+                needs_fetch: true,
+            }],
+            Vec::new(),
+            false,
+        );
+        let t0 = Instant::now();
+        let reqs = sched.next_requests_to_dispatch(t0, 4);
+        assert_eq!(reqs.len(), 1);
+        let active_req_id = reqs[0].req_id;
+        let stale_req_id = active_req_id + 99;
+        assert!(
+            !sched.on_asset_failed_for_req(3, stale_req_id, sha2, false, "stale".into(), t0),
+            "stale req_id failure must be ignored even if non-retryable"
+        );
+        assert_eq!(sched.failed_count(), 0);
+        assert!(sched.has_pending());
+        // Matching req_id non-retryable failure is recorded properly.
+        assert!(sched.on_asset_failed_for_req(3, active_req_id, sha2, false, "real".into(), t0));
+        assert_eq!(sched.failed_count(), 1);
+    }
+
+    #[test]
+    fn h17_host_catalog_undo_retained_survives_replace_whitelist_and_restores_bytes() {
+        let cat = HostMediaCatalog::default();
+        let big = Arc::new(vec![0x5E; 128 * 1024]);
+        let sha = sha256_digest(&big);
+        cat.upsert_in_memory(sha, Arc::clone(&big));
+        cat.retain_undo_bytes(sha, Arc::clone(&big));
+
+        // Deleting picture revokes it from active whitelist via replace_whitelist.
+        cat.replace_whitelist(Vec::new());
+        assert_eq!(cat.allowed_len(), 0);
+        assert!(cat.lookup_allowed(2, &sha, Instant::now()).is_err());
+
+        // Undo restores bytes from undo_retained AND re-authorizes whitelist for Guests.
+        let restored = cat
+            .restore_undo_bytes(&sha)
+            .expect("undo_retained must survive replace_whitelist");
+        assert_eq!(restored.as_slice(), big.as_slice());
+        assert!(cat.lookup_allowed(2, &sha, Instant::now()).is_ok());
+
+        // Session teardown (`clear()`) clears undo_retained too.
+        cat.clear();
+        assert!(cat.restore_undo_bytes(&sha).is_none());
+    }
+
+    #[test]
+    fn h19_guest_media_prune_and_drop_unreferenced_clear_obsolete_pending_and_failed() {
+        let mut sched = GuestMediaState::default();
+        let sha_keep = sha256_digest(b"keep-pic");
+        let sha_del = sha256_digest(b"deleted-pic");
+        let sha_late = sha256_digest(b"late-unauth");
+        sched.reset_from_manifest(
+            9,
+            true,
+            vec![
+                ManifestPictureRef {
+                    part: "xl/media/keep.png".into(),
+                    sha256: sha_keep,
+                    byte_len: 100,
+                    needs_fetch: true,
+                },
+                ManifestPictureRef {
+                    part: "xl/media/del.png".into(),
+                    sha256: sha_del,
+                    byte_len: 100,
+                    needs_fetch: true,
+                },
+                ManifestPictureRef {
+                    part: "xl/media/late.png".into(),
+                    sha256: sha_late,
+                    byte_len: 100,
+                    needs_fetch: true,
+                },
+            ],
+            Vec::new(),
+            false,
+        );
+        let t0 = Instant::now();
+        let dispatched = sched.next_requests_to_dispatch(t0, 4);
+        assert_eq!(dispatched.len(), 3);
+        let del_req = dispatched
+            .iter()
+            .find(|r| r.sha256 == sha_del)
+            .unwrap()
+            .req_id;
+        let late_req = dispatched
+            .iter()
+            .find(|r| r.sha256 == sha_late)
+            .unwrap()
+            .req_id;
+
+        // Pruning xl/media/del.png cancels its in-flight req_id and drops it from pending.
+        let (cancelled, cleared_failed) = sched.prune_unreferenced(
+            |p| p == "xl/media/keep.png" || p == "xl/media/late.png",
+            |_| false,
+        );
+        assert_eq!(cancelled, vec![del_req]);
+        assert!(!cleared_failed);
+        assert_eq!(sched.pending_count(), 2);
+
+        // Late Unauthorized for xl/media/late.png after it is gone from workbook drops cleanly
+        // without inserting into failed!
+        assert!(sched.drop_if_stale_or_unreferenced(
+            9,
+            late_req,
+            sha_late,
+            |p| p == "xl/media/keep.png",
+            |_| false,
+        ));
+        assert_eq!(sched.failed_count(), 0);
+        assert_eq!(sched.pending_count(), 1);
     }
 }

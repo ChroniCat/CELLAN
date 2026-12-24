@@ -69,6 +69,7 @@ pub struct Range {
     source_used_bounds: Option<(u32, u32, u32, u32)>,
     source_has_formulas: bool,
     source_meta: CrossBookSourceMeta,
+    cell_images: sheetcore::cell_images::Assets,
     cells: OnceLock<Matrix>,
 }
 
@@ -217,7 +218,7 @@ fn cropped_clipboard_sheet(
 
 impl Range {
     pub fn new(wb: &sheetcore::Workbook, si: usize, rect: (u32, u32, u32, u32)) -> Self {
-        Self::new_with_rows(wb, si, rect, None)
+        Self::new_with_rows_and_cols(wb, si, rect, None, None)
     }
 
     pub fn new_filtered(
@@ -226,18 +227,36 @@ impl Range {
         rect: (u32, u32, u32, u32),
         visible_rows: Vec<u32>,
     ) -> Self {
-        Self::new_with_rows(wb, si, rect, Some(visible_rows))
+        Self::new_with_rows_and_cols(wb, si, rect, Some(visible_rows), None)
     }
 
-    fn new_with_rows(
+    pub fn new_filtered_with_cols(
+        wb: &sheetcore::Workbook,
+        si: usize,
+        rect: (u32, u32, u32, u32),
+        visible_rows: Vec<u32>,
+        visible_cols: Option<&[u32]>,
+    ) -> Self {
+        Self::new_with_rows_and_cols(wb, si, rect, Some(visible_rows), visible_cols)
+    }
+
+    fn new_with_rows_and_cols(
         wb: &sheetcore::Workbook,
         si: usize,
         rect: (u32, u32, u32, u32),
         visible_rows: Option<Vec<u32>>,
+        visible_cols: Option<&[u32]>,
     ) -> Self {
         let source = wb.sheet(si);
         let source_used_bounds = source.used_bounds();
         let source_has_formulas = source.has_formulas();
+        let cell_images = sheetcore::cell_images::collect_range_assets(
+            wb,
+            si,
+            rect,
+            visible_rows.as_deref(),
+            visible_cols,
+        );
         let source_meta = CrossBookSourceMeta {
             path: wb.path.clone(),
             draft_title: wb.draft_title.clone(),
@@ -261,8 +280,13 @@ impl Range {
             source_used_bounds,
             source_has_formulas,
             source_meta,
+            cell_images,
             cells: Default::default(),
         }
+    }
+
+    pub fn cell_images(&self) -> &sheetcore::cell_images::Assets {
+        &self.cell_images
     }
 
     /// Attach open-tab / resolved-path bindings for the source workbook's existing external links.
@@ -314,6 +338,8 @@ impl Range {
             book.path = self.source_meta.path.clone();
             book.draft_title = self.source_meta.draft_title.clone();
             book.links = self.source_meta.links.clone();
+            book.cell_images = self.cell_images.clone();
+            book.cell_image_catalog = self.cell_images.keys().cloned().collect();
             book
         })
     }

@@ -296,9 +296,10 @@ impl SheetApp {
             let definitely_external = seq_changed
                 || cross_doc_eager
                 || self
-                    .clipboard.clip
+                    .clipboard
+                    .clip
                     .as_ref()
-                    .is_none_or(|c| c.deferred.is_some() && !owns_range);
+                    .is_none_or(|c| c.deferred.is_some() && self.deferred_clip_current() == Some(false));
             if definitely_external
                 && (!values_only || office_clipboard::has_xml_spreadsheet())
                 && text.is_none()
@@ -395,11 +396,17 @@ impl SheetApp {
                 return;
             }
             let cross_doc = self.is_cross_doc_clip();
+            let (sr1, sc1, sr2, sc2) = self.sel_rect();
+            let sel_area = u64::from(sr2 - sr1 + 1).saturating_mul(u64::from(sc2 - sc1 + 1));
             let use_sparse_internal = self.clipboard.clip.as_ref().is_some_and(|clip| {
-                clip.deferred.as_ref().is_some_and(|range| {
-                    let (h, w) = range.dimensions();
-                    cross_doc || u64::from(h) * u64::from(w) > 4_096
-                })
+                clip.source_cols.is_none()
+                    && clip.deferred.as_ref().is_some_and(|range| {
+                        let (h, w) = range.dimensions();
+                        let wants_dense_tiling = !clip.cells.is_empty()
+                            && self.sel != self.sel_end
+                            && sel_area <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u64;
+                        (cross_doc && !wants_dense_tiling) || u64::from(h) * u64::from(w) > 4_096
+                    })
             });
             if use_sparse_internal {
                 self.paste_deferred_sparse(values_only);
@@ -418,6 +425,9 @@ impl SheetApp {
         let mut src_rows_axis: Option<SourceAxis> = None;
         let mut src_cols_axis: Option<SourceAxis> = None;
         let mut internal_src_coords: Option<(Vec<u32>, Vec<u32>)> = None;
+        let cross_doc_deferred = (use_internal && self.is_cross_doc_clip())
+            .then(|| self.clipboard.clip.as_ref().and_then(|c| c.deferred.clone()))
+            .flatten();
 
         // Borrow the previous block only when it will actually be pasted. External plain
         // text must not copy or reformat the last internal selection.
@@ -1281,12 +1291,24 @@ impl SheetApp {
 
         // Single-pass formula translation for non-cut internal copies using each cell's final
         // physical `(final_r, final_c)` and original `(source_row, source_col)` (H-24).
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut cross_book = (policy.writes_cells()
+            && !policy.evaluates_formulas_to_values()
+            && cut_src.is_none())
+            .then(|| {
+                cross_doc_deferred
+                    .as_ref()
+                    .and_then(|range| self.cross_book_session_for_deferred(range))
+            })
+            .flatten();
         if let Some((ref src_rows, ref src_cols)) = internal_src_coords
             && policy.translates_formulas_relatively()
             && !src_rows.is_empty()
             && !src_cols.is_empty()
         {
             let target_sheet_name = self.wb.sheet(si).name.clone();
+            let mut fill_cache = sheetcore::refs::FillFormulas::default();
             for (i, row) in rows.iter_mut().enumerate() {
                 let final_r = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
                 let src_r = src_rows[i % src_rows.len()];
@@ -1296,11 +1318,20 @@ impl SheetApp {
                         let src_c = src_cols[j % src_cols.len()];
                         let final_c = c + j as u32;
                         let dc = i64::from(final_c) - i64::from(src_c);
-                        let nf = sheetcore::refs::translate(f, dr, dc, &target_sheet_name);
+                        let nf = if let Some(cb) = cross_book.as_mut() {
+                            cb.translate_and_rewrite(f, dr, dc, &target_sheet_name, &mut fill_cache)
+                        } else {
+                            sheetcore::refs::translate(f, dr, dc, &target_sheet_name)
+                        };
                         cell.formula = Some(nf.into());
                     }
                 }
             }
+        }
+        if policy.writes_styles()
+            && let Some(range) = cross_doc_deferred.as_ref()
+        {
+            Self::remap_deferred_matrix_styles(&mut self.wb.styles, &mut rows, range);
         }
 
         let scalar = (clip_base_h, clip_base_w) == (1, 1);
@@ -1515,6 +1546,12 @@ impl SheetApp {
             if !sample.is_empty() {
                 self.record_revision_sample(label, &sample, changed);
             }
+            let img_stage = cross_book
+                .as_ref()
+                .and_then(|cb| self.stage_cross_book_cell_images(cb));
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             let committed = self.commit_cow_batch_tx(
                 label,
                 si,
@@ -1523,6 +1560,13 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 false,
             );
+            if let Some(stage) = img_stage {
+                if let Some(entry_id) = committed {
+                    self.finalize_staged_cell_images(entry_id, stage);
+                } else {
+                    self.rollback_staged_cell_images(stage);
+                }
+            }
             if committed.is_some() && h > 0 && w > 0 {
                 let r2 = r.saturating_add(h.saturating_sub(1) as u32);
                 let c2 = c.saturating_add(w.saturating_sub(1) as u32);
@@ -1702,7 +1746,12 @@ impl SheetApp {
         let copy_runs = use_internal && cut_src.is_none() && self.clipboard.clip_metadata_captured;
         let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
             || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
-        let room_original = self.room_paste_original(cut_src.is_some() || carry_cf || carry_dv || carries_runs);
+        let carries_cell_images = cross_book
+            .as_ref()
+            .is_some_and(|cb| cb.has_staged_cell_images());
+        let room_original = self.room_paste_original(
+            cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images,
+        );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -1820,13 +1869,19 @@ impl SheetApp {
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         paste_note_edit.links = cut_links;
         if let Some(original) = room_original {
+            if let Some(cb) = cross_book.as_ref() {
+                let _ = self.stage_cross_book_cell_images(cb);
+            }
             self.doc.collab.shift_intro.pending_room_move_range = cut_move.as_ref().and_then(|movement| {
                 sheetcore::cell_shift_patch::PortableMoveRange::from_external_ref_change(
                     movement.to_external_ref_change(),
                 )
             });
-            self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
+            let submitted = self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
             self.doc.collab.shift_intro.pending_room_move_range = None;
+            if submitted && let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             return;
         }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };
@@ -1836,6 +1891,16 @@ impl SheetApp {
             if !changes.is_empty() {
                 deltas.extend(changes);
             }
+        }
+        let img_stage = (!deltas.is_empty())
+            .then(|| {
+                cross_book
+                    .as_ref()
+                    .and_then(|cb| self.stage_cross_book_cell_images(cb))
+            })
+            .flatten();
+        if !deltas.is_empty() && let Some(cb) = cross_book {
+            self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
@@ -1892,6 +1957,13 @@ impl SheetApp {
             recalc,
             false,
         );
+        if let Some(stage) = img_stage {
+            if let Some(entry_id) = committed {
+                self.finalize_staged_cell_images(entry_id, stage);
+            } else {
+                self.rollback_staged_cell_images(stage);
+            }
+        }
         if let Some(entry_id) = committed {
             let mut inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
                 carry_cf,
@@ -2571,8 +2643,78 @@ impl SheetApp {
             Vec::new()
         };
         let edited_cols: Vec<u32> = built.intent.col_widths.iter().map(|&(c, _)| c).collect();
+        let has_staged_images = cross_book
+            .as_ref()
+            .is_some_and(|cb| cb.has_staged_cell_images());
+        if in_room && has_staged_images {
+            if let Err(msg) =
+                crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &built.intent, label)
+            {
+                self.status = msg.clone();
+                self.doc.load.push_notice(
+                    crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+                );
+                return false;
+            }
+            if !self.preflight_paste_access(&built.req, label) {
+                return false;
+            }
+            let tx = sheetcore::tx::TxIntent::SheetPaste(Box::new(built.intent));
+            if let Err(err) = sheetcore::tx::WorkbookTx::preflight(&self.wb, &tx) {
+                self.status = err.message().into();
+                return false;
+            }
+            let mut draft = self.wb.clone();
+            if let Some(cb) = cross_book.as_ref() {
+                for (id, asset) in cb.staged_cell_images() {
+                    draft.retired_cell_images.remove(id);
+                    draft.cell_image_catalog.insert(id.clone());
+                    draft
+                        .cell_images
+                        .entry(id.clone())
+                        .or_insert_with(|| asset.clone());
+                }
+            }
+            match sheetcore::tx::WorkbookTx::execute_with_label(
+                &mut draft,
+                tx,
+                Some(label.into()),
+                (si, first_pos.0, first_pos.1),
+            ) {
+                Ok(commit) if commit.is_noop() => {
+                    self.editor.last_paste = None;
+                    self.status =
+                        crate::i18n::pick("所选单元格内容无变化", "Selected cells unchanged").into();
+                    return true;
+                }
+                Ok(_) => {
+                    let submitted = self.submit_room_paste_draft(draft, false, false);
+                    if submitted {
+                        if let Some(cb) = cross_book {
+                            self.commit_cross_book_links(cb, before_links, was_shared_links);
+                        }
+                        self.editor.last_paste = None;
+                    }
+                    return submitted;
+                }
+                Err(err) => {
+                    self.status = err.message().into();
+                    return false;
+                }
+            }
+        }
+        let img_stage = (!in_room && has_staged_images)
+            .then(|| {
+                cross_book
+                    .as_ref()
+                    .and_then(|cb| self.stage_cross_book_cell_images(cb))
+            })
+            .flatten();
         match self.execute_sheet_paste_edit(built.intent, &built.req, label, (si, first_pos.0, first_pos.1)) {
             Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
+                if let Some(stage) = img_stage {
+                    self.finalize_staged_cell_images(outcome.entry_id, stage);
+                }
                 if let Some(cb) = cross_book {
                     self.commit_cross_book_links(cb, before_links, was_shared_links);
                 }
@@ -2611,16 +2753,30 @@ impl SheetApp {
                 true
             }
             Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                if let Some(stage) = img_stage {
+                    self.rollback_staged_cell_images(stage);
+                }
                 self.editor.last_paste = None;
                 true
             }
             Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                if let Some(stage) = img_stage {
+                    self.rollback_staged_cell_images(stage);
+                }
                 self.editor.last_paste = None;
                 self.status = crate::i18n::pick("所选单元格内容无变化", "Selected cells unchanged").into();
                 true
             }
-            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => false,
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => {
+                if let Some(stage) = img_stage {
+                    self.rollback_staged_cell_images(stage);
+                }
+                false
+            }
             Err(err) => {
+                if let Some(stage) = img_stage {
+                    self.rollback_staged_cell_images(stage);
+                }
                 self.status = err.message().into();
                 false
             }

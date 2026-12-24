@@ -198,44 +198,88 @@ pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::
 }
 
 pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
-    let collab_ops = {
+    let collab_check = {
         let (c, _) = host.io_mut();
         if c.net.is_some() {
-            let mut taken: Vec<String> = c.wb.sheets.iter().map(|s| s.name.clone()).collect();
-            let mut ops = Vec::with_capacity(other.sheets.len());
-            let mut next_idx = c.wb.sheets.len();
-            for src in other.sheets.iter() {
-                let base = src.name.clone();
-                let mut name = base.clone();
-                let mut n = 2;
-                while taken.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                    let suffix = format!(" ({n})");
-                    let prefix: String = base
-                        .chars()
-                        .take(31usize.saturating_sub(suffix.chars().count()))
-                        .collect();
-                    name = format!("{prefix}{suffix}");
-                    n += 1;
+            let mut blocked_details = Vec::new();
+            for (si, src) in other.sheets.iter().enumerate() {
+                let mut unmodeled = sheetcore::tx::PortableNewSheet::unmodeled_collab_objects(src);
+                let has_pivot = other.pivots.iter().any(|p| p.target_sheet == si)
+                    || other
+                        .external_pivots
+                        .iter()
+                        .any(|p| p.sheet_id == src.identity);
+                if has_pivot {
+                    unmodeled.push("数据透视表");
                 }
-                taken.push(name.clone());
-                let mut captured = sheetcore::tx::PortableNewSheet::capture(&other, src);
-                captured.name = name;
-                ops.push(sheetcore::tx::SheetTabOp::Insert {
-                    index: next_idx,
-                    sheet: Box::new(captured),
-                });
-                next_idx += 1;
+                if !unmodeled.is_empty() {
+                    blocked_details.push(format!("「{}」（含{}）", src.name, unmodeled.join("、")));
+                }
             }
-            Some(ops)
+            if !blocked_details.is_empty() {
+                Some(Err(format!(
+                    "无法导入到协作工作簿：{}包含协作插入暂不支持的对象，已中止导入以避免丢失内容",
+                    blocked_details.join("，")
+                )))
+            } else {
+                let mut taken: Vec<String> = c.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let mut ops = Vec::with_capacity(other.sheets.len());
+                let mut next_idx = c.wb.sheets.len();
+                let mut staged_images = c.wb.cell_images.clone();
+                let mut used_img_ids: std::collections::HashSet<String> = c
+                    .wb
+                    .cell_images
+                    .keys()
+                    .chain(c.wb.cell_image_catalog.iter())
+                    .chain(c.wb.retired_cell_images.iter())
+                    .chain(other.cell_images.keys())
+                    .cloned()
+                    .collect();
+                for src in other.sheets.iter() {
+                    let base = src.name.clone();
+                    let mut name = base.clone();
+                    let mut n = 2;
+                    while taken.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                        let suffix = format!(" ({n})");
+                        let prefix: String = base
+                            .chars()
+                            .take(31usize.saturating_sub(suffix.chars().count()))
+                            .collect();
+                        name = format!("{prefix}{suffix}");
+                        n += 1;
+                    }
+                    taken.push(name.clone());
+                    let mut captured = sheetcore::tx::PortableNewSheet::capture(&other, src);
+                    captured.name = name;
+                    captured.remap_colliding_image_ids(&staged_images, &mut used_img_ids);
+                    for (id, asset) in &captured.cell_images {
+                        staged_images
+                            .entry(id.clone())
+                            .or_insert_with(|| asset.clone());
+                    }
+                    ops.push(sheetcore::tx::SheetTabOp::Insert {
+                        index: next_idx,
+                        sheet: Box::new(captured),
+                    });
+                    next_idx += 1;
+                }
+                Some(Ok(ops))
+            }
         } else {
             None
         }
     };
-    if let Some(ops) = collab_ops {
-        if ops.is_empty() {
-            *host.io_mut().0.status = "目标文件里没有工作表".into();
-        } else if let Err(reason) = host.submit_room_sheet_tab_ops(ops, Some("导入工作表")) {
-            *host.io_mut().0.status = reason;
+    if let Some(res) = collab_check {
+        match res {
+            Err(msg) => *host.io_mut().0.status = msg,
+            Ok(ops) if ops.is_empty() => {
+                *host.io_mut().0.status = "目标文件里没有工作表".into();
+            }
+            Ok(ops) => {
+                if let Err(reason) = host.submit_room_sheet_tab_ops(ops, Some("导入工作表")) {
+                    *host.io_mut().0.status = reason;
+                }
+            }
         }
         return;
     }
@@ -257,6 +301,12 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
             .any(|s| s.pictures.iter().any(|p| p.data.is_none() && !p.part.is_empty()))
             .then(|| other.open_media_zip_source())
             .flatten();
+        let needed_img_ids = sheetcore::cell_images::formula_image_ids(&other);
+        let (img_remap, _) = sheetcore::cell_images::import_cell_images_into_workbook(
+            c.wb,
+            &other.cell_images,
+            &needed_img_ids,
+        );
         for src in other.sheets.iter() {
             let base = src.name.clone();
             let mut name = base.clone();
@@ -271,6 +321,9 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                 n += 1;
             }
             let mut sheet = src.clone();
+            if !img_remap.is_empty() {
+                sheetcore::cell_images::rewrite_sheet_image_ids(&mut sheet, &img_remap);
+            }
             if let Some(zip_src) = other_media.as_mut() {
                 const HYDRATE_CAP: usize = 64 * 1024 * 1024;
                 for pic in &mut sheet.pictures {
@@ -453,6 +506,121 @@ mod tests {
         assert!(app.wb.styles.get(imported.style_of(500_000, 0)).bold);
         assert_eq!(app.wb.styles.get(imported.style_of(500_000, 1)).format, "#,##0.00");
         assert_eq!(app.wb.styles.get(imported.style_of(5, 50)).fill, Some([230, 240, 250]));
+    }
+
+    #[test]
+    fn c2_finish_import_workbook_offline_imports_cell_images_with_collision_remap_and_clears_retired()
+    {
+        let _env = crate::test_env::TestEnv::new("c2-import-offline-cell-images");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let dst_img = sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 1, 1, 1, 1]),
+            ext: "png".into(),
+            alt: "dst-keep".into(),
+            width: 10,
+            height: 10,
+        };
+        app.wb.cell_images.insert("ID_COLLIDE".into(), dst_img.clone());
+        app.wb.cell_image_catalog.insert("ID_COLLIDE".into());
+        app.wb.retired_cell_images.insert("ID_REVIVE".into());
+
+        let mut other = sheetcore::Workbook::new_blank();
+        other.sheets[0].name = "ImpImg".into();
+        other.cell_images.insert(
+            "ID_COLLIDE".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 2, 2, 2, 2]),
+                ext: "png".into(),
+                alt: "src-diff".into(),
+                width: 12,
+                height: 12,
+            },
+        );
+        other.cell_image_catalog.insert("ID_COLLIDE".into());
+        other.cell_images.insert(
+            "ID_REVIVE".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 3, 3, 3, 3]),
+                ext: "png".into(),
+                alt: "revived".into(),
+                width: 12,
+                height: 12,
+            },
+        );
+        other.cell_image_catalog.insert("ID_REVIVE".into());
+        other.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_COLLIDE",1)"#.into()),
+            },
+        );
+        other.sheets[0].set(
+            1,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Empty,
+                formula: Some(r#"=_xlfn.DISPIMG("ID_REVIVE",1)"#.into()),
+            },
+        );
+
+        finish_import_workbook(&mut *app, other);
+        let imported = app
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == "ImpImg")
+            .expect("imported sheet present");
+        assert_eq!(app.wb.cell_images.get("ID_COLLIDE"), Some(&dst_img));
+        assert_eq!(
+            app.wb.cell_images.get("ID_COLLIDE_2").map(|i| i.alt.as_str()),
+            Some("src-diff")
+        );
+        assert!(app.wb.cell_image_catalog.contains("ID_COLLIDE_2"));
+        assert!(!app.wb.retired_cell_images.contains("ID_REVIVE"));
+        assert!(app.wb.cell_images.contains_key("ID_REVIVE"));
+        assert!(app.wb.cell_image_catalog.contains("ID_REVIVE"));
+        assert_eq!(
+            imported.formula_of(0, 0),
+            Some(r#"=DISPIMG("ID_COLLIDE_2",1)"#)
+        );
+        assert_eq!(
+            imported.formula_of(1, 0),
+            Some(r#"=_xlfn.DISPIMG("ID_REVIVE",1)"#)
+        );
+    }
+
+    #[test]
+    fn c2_finish_import_workbook_collab_rejects_unmodeled_objects_without_dropping() {
+        let env = crate::test_env::TestEnv::new("c2-import-collab-reject");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let mut host = crate::SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.start_host();
+        host.poll_net();
+        assert!(host.net.is_some());
+
+        let mut other = sheetcore::Workbook::new_blank();
+        other.sheets[0].name = "WithChart".into();
+        other.sheets[0].charts.push(sheetcore::charts::Chart::default());
+
+        let sheets_before = host.wb.sheets.len();
+        finish_import_workbook(&mut *host, other);
+        assert_eq!(
+            host.wb.sheets.len(),
+            sheets_before,
+            "collab import must refuse sheets with unmodeled charts instead of silently dropping them"
+        );
+        assert!(
+            host.status.contains("无法导入到协作工作簿") && host.status.contains("图表"),
+            "status must explain rejected objects: {}",
+            host.status
+        );
+        host.leave_session();
     }
 }
 
