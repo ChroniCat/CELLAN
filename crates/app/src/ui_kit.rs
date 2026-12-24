@@ -2939,9 +2939,26 @@ pub fn combo_box_custom(
     width: f32,
     add_items: impl FnOnce(&mut egui::Ui, &mut bool),
 ) -> Response {
+    // 弹层 Id 由父级 `Ui` 直接混入 salt 得到；先折成 `Id::new(id_salt)` 会得到另一个 Id。
+    let popup_id = ui.make_persistent_id(id_salt);
+    let mut add_items = Some(add_items);
+    combo_box_custom_dyn(ui, popup_id, selected_text, width, &mut |ui, close| {
+        if let Some(add_items) = add_items.take() {
+            add_items(ui, close);
+        }
+    })
+}
+
+/// `combo_box_custom` 的非泛型内核，全程序只编译一份；新逻辑写在这里，不要写进泛型外壳。
+fn combo_box_custom_dyn(
+    ui: &mut egui::Ui,
+    popup_id: egui::Id,
+    selected_text: &str,
+    width: f32,
+    add_items: &mut dyn FnMut(&mut egui::Ui, &mut bool),
+) -> Response {
     let pal = crate::theme::palette();
     let enabled = ui.is_enabled();
-    let popup_id = ui.make_persistent_id(id_salt);
     let pass_id = popup_id.with("pass");
     let is_open = ui.memory(|m| m.is_popup_open(popup_id));
     let h = ui.spacing().interact_size.y.max(26.0);
@@ -5284,6 +5301,19 @@ impl Dlg {
         ctx: &egui::Context,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<R>> {
+        let mut add = Some(add);
+        let mut inner = None;
+        let response = self.show_dyn(ctx, &mut |ui| {
+            if let Some(add) = add.take() {
+                inner = Some(add(ui));
+            }
+        })?;
+        Some(egui::InnerResponse::new(inner.expect("dialog body runs whenever the dialog is shown"), response))
+    }
+
+    /// `show` 的非泛型内核，全程序只编译一份；窗口、焦点与关闭逻辑写在这里，不要写进泛型外壳。
+    /// 返回 `Some` 时 `add` 恰好执行过一次；对话框未打开时返回 `None` 且不执行。
+    fn show_dyn(self, ctx: &egui::Context, add: &mut dyn FnMut(&mut egui::Ui)) -> Option<Response> {
         if let Some(p) = self.open {
             if unsafe { !*p } {
                 return None;
@@ -5554,7 +5584,7 @@ impl Dlg {
                             CURRENT_DLG_MODAL
                                 .with(|c| c.replace(self.block_background || companion_active)),
                         );
-                        let inner = body
+                        body
                             .show(ui, |ui| {
                                 let content_width = (w - inset * 2.0).max(1.0);
                                 ui.set_width(content_width);
@@ -5583,16 +5613,13 @@ impl Dlg {
                                         .animated(false)
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
-                                            let r = add(ui);
+                                            add(ui);
                                             scroll_to_focused_control(ui);
-                                            r
-                                        })
-                                        .inner
+                                        });
                                 } else {
-                                    add(ui)
+                                    add(ui);
                                 }
-                            })
-                            .inner;
+                            });
                         if self.resizable {
                             let bottom = ui.min_rect().bottom();
                             let gr = egui::Rect::from_min_size(
@@ -5620,7 +5647,6 @@ impl Dlg {
                                 h = (cur_h + d.y).max(120.0);
                             }
                         }
-                        (inner, tresp)
                     });
                 paint_dark_top_specular(ui.painter(), fr.response.rect, f32::from(radius), pal, dlg_alpha);
                 // UI-24.1：模态对话框把 Tab/Shift+Tab 锁在本层内；
@@ -5648,9 +5674,9 @@ impl Dlg {
                         }
                     });
                 }
-                (fr.inner, esc_close)
+                esc_close
             });
-        let esc_close = out.inner.1;
+        let esc_close = out.inner;
         let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
         let closing = closed || caller_closed || esc_close;
         if let Some(scrim_layer) = stacked_scrim_layer {
@@ -5742,7 +5768,7 @@ impl Dlg {
             d.insert_temp(id.with("h"), h);
         });
         let _ = self.resizable;
-        Some(egui::InnerResponse::new(out.inner.0 .0, out.response))
+        Some(out.response)
     }
 }
 
@@ -8603,6 +8629,170 @@ mod state_tests {
                     assert_eq!(ctx.memory(|m| m.focused()), outside);
                 }
             }
+        }
+    }
+
+    fn key_press(key: egui::Key) -> Vec<egui::Event> {
+        [true, false].into_iter().map(|pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        }).collect()
+    }
+
+    fn click_at(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn dialog_body_runs_once_per_pass_and_its_value_reaches_the_caller() {
+        // 返回值不可复制，闭包也只能调用一次：外壳与内核之间必须原样传递。
+        struct Payload(String);
+        let _env = crate::test_env::TestEnv::new("dlg-return-value");
+        for scrollable in [true, false] {
+            let ctx = egui::Context::default();
+            let mut open = true;
+            for frame in 0..4 {
+                if frame == 3 {
+                    open = false;
+                }
+                let (mut passes, mut calls) = (0, 0);
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    passes += 1;
+                    let owned = Payload(format!("frame {frame}"));
+                    let shown = window(ctx, "返回值", 320.0)
+                        .id_salt("return-value")
+                        .scrollable(scrollable)
+                        .open(&mut open)
+                        .show(ctx, |ui| {
+                            calls += 1;
+                            ui.label("正文");
+                            owned
+                        });
+                    if frame == 3 {
+                        assert!(shown.is_none(), "closed dialog must not report a body");
+                    } else {
+                        let shown = shown.expect("open dialog must report its body");
+                        assert_eq!(shown.inner.0, format!("frame {frame}"));
+                        let area = egui::Id::new(("dlgwin_id", "return-value")).with("area");
+                        assert_eq!(shown.response.layer_id, egui::LayerId::new(egui::Order::Foreground, area));
+                    }
+                });
+                assert_eq!(calls, if frame == 3 { 0 } else { passes }, "scrollable {scrollable}, frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_close_paths_report_the_body_value_and_clear_open() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Via { Button, Escape, Caller, Nothing, EscapeLocked }
+        let _env = crate::test_env::TestEnv::new("dlg-close-paths");
+        let id = egui::Id::new(("dlgwin_id", "close-paths"));
+        for via in [Via::Button, Via::Escape, Via::Caller, Via::Nothing, Via::EscapeLocked] {
+            let ctx = egui::Context::default();
+            let mut open = true;
+            for frame in 0..5 {
+                let events = match (via, frame) {
+                    (Via::Button, 2 | 3) => {
+                        let close = ctx.read_response(id.with("close")).expect("close button").rect;
+                        click_at(close.center(), frame == 2)
+                    }
+                    (Via::Escape | Via::EscapeLocked, 3) => key_press(egui::Key::Escape),
+                    _ => Vec::new(),
+                };
+                let was_open = open;
+                // `open` 同时由窗口和正文改写，和业务对话框的“完成”按钮一致。
+                let open_ptr: *mut bool = &mut open;
+                let mut inner = None;
+                let _ = ctx.run(egui::RawInput { events, time: Some(f64::from(frame)), ..Default::default() }, |ctx| {
+                    inner = window(ctx, "关闭方式", 320.0)
+                        .id_salt("close-paths")
+                        .fade_in(false)
+                        .dismissible(via != Via::EscapeLocked)
+                        .open(unsafe { &mut *open_ptr })
+                        .show(ctx, |ui| {
+                            ui.label("正文");
+                            if via == Via::Caller && frame == 3 {
+                                unsafe { *open_ptr = false };
+                            }
+                            frame
+                        })
+                        .map(|shown| shown.inner);
+                });
+                assert_eq!(inner, was_open.then_some(frame), "{via:?}, frame {frame}");
+                let closes = matches!(via, Via::Button | Via::Escape | Via::Caller);
+                assert_eq!(open, !(closes && frame >= 3), "{via:?}, frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn modal_dialog_keeps_tab_focus_inside_its_own_layer() {
+        let _env = crate::test_env::TestEnv::new("dlg-tab-lock");
+        let ctx = egui::Context::default();
+        let mut inside = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for frame in 0..10 {
+            let events = if frame > 1 { key_press(egui::Key::Tab) } else { Vec::new() };
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("背景");
+                });
+                inside = window(ctx, "焦点", 320.0).fade_in(false).show(ctx, |ui| {
+                    vec![ui.button("甲").id, ui.button("乙").id]
+                }).unwrap().inner;
+                inside.push(egui::Id::new(("dlgwin", "焦点")).with("close"));
+            });
+            if frame > 3 {
+                let focus = ctx.memory(|m| m.focused()).expect("Tab must land on a control");
+                assert!(inside.contains(&focus), "frame {frame}: focus escaped the modal");
+                visited.insert(focus);
+            }
+        }
+        assert!(visited.contains(&inside[0]) && visited.contains(&inside[1]));
+    }
+
+    #[test]
+    fn combo_popup_id_is_the_parent_scoped_salt_id_and_items_run_once_while_open() {
+        // 弹层状态、测试和辅助功能都按 `ui.make_persistent_id(salt)` 找弹层；
+        // 先把 salt 折成 `Id::new(salt)` 再混入父级会得到另一个 Id。
+        fn check<H: std::hash::Hash + Copy>(salt: H) -> egui::Id {
+            let ctx = egui::Context::default();
+            let mut ids = Vec::new();
+            for frame in 0..6 {
+                let (mut passes, mut calls) = (0, 0);
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    passes += 1;
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.push_id("combo parent", |ui| {
+                            let expected = ui.make_persistent_id(salt);
+                            ids.push(expected);
+                            if frame == 1 {
+                                ui.memory_mut(|m| m.open_popup(expected));
+                            }
+                            let owned = String::from("只用一次");
+                            combo_box_custom(ui, salt, "当前", 150.0, |ui, close| {
+                                calls += 1;
+                                drop(owned);
+                                assert_eq!(ui.layer_id(), egui::LayerId::new(egui::Order::Tooltip, expected));
+                                ui.label("选项");
+                                *close = frame == 4;
+                            });
+                            let open = ui.memory(|m| m.is_popup_open(expected));
+                            assert_eq!(open, (1..4).contains(&frame), "frame {frame}");
+                        });
+                    });
+                });
+                assert_eq!(calls, if (1..=4).contains(&frame) { passes } else { 0 }, "frame {frame}");
+            }
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            ids[0]
+        }
+        let _env = crate::test_env::TestEnv::new("combo-popup-id");
+        let ids = [check("salt"), check(("salt", 1usize)), check(("salt", 2usize)), check(egui::Id::new("salt"))];
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id));
         }
     }
 
