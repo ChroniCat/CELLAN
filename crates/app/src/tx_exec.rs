@@ -3493,6 +3493,24 @@ impl SheetApp {
         self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)
     }
 
+    /// Commit a batch whose focus cell was typed. `typed_style` is the format derived from that
+    /// input (date, percent, quote prefix, wrap); as in `commit_edit`, it needs content
+    /// permission only, never pass a format the user picked.
+    pub(crate) fn execute_typed_cell_batch(
+        &mut self,
+        intent: CellBatchIntent,
+        typed_style: Option<u16>,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<TxBatchOutcome, TxError> {
+        let mut prepared = self.prepare_cell_batch_edit(intent, label)?;
+        let typed = (focus.1, focus.2);
+        if let Some(w) = prepared.intent.writes.iter_mut().find(|w| (w.row, w.col) == typed) {
+            w.style = typed_style;
+        }
+        self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)
+    }
+
     /// Check permissions, protection and collaboration locks for one batch per sheet.
     /// Nothing is written, so a caller can still give up without side effects.
     /// Returns `None` when there is nothing to write.
@@ -4011,7 +4029,7 @@ impl SheetApp {
             let mut draft = self.wb.clone();
             WorkbookTx::execute_with_label(
                 &mut draft,
-                TxIntent::DiagonalHeader { sheet, plan: Box::new(plan) },
+                TxIntent::DiagonalHeader { sheet, plan: Box::new(plan), anchor_granted: true },
                 Some(label.into()),
                 focus,
             )
@@ -4030,6 +4048,8 @@ impl SheetApp {
             TxIntent::DiagonalHeader {
                 sheet,
                 plan: Box::new(plan),
+                // `preflight_access` above covers unlocked edit ranges.
+                anchor_granted: true,
             },
             Some(label.into()),
             focus,
@@ -7854,6 +7874,42 @@ mod tests {
         assert!(app.apply_undo(true));
         assert!(app.wb.sheet(1).rich.is_empty());
         assert_eq!(app.wb.sheet(1).arrays.len(), 1);
+    }
+
+    #[test]
+    fn diagonal_header_works_in_an_edit_range_unlocked_with_its_password() {
+        use sheetcore::model::Value;
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+
+        let _env = crate::test_env::TestEnv::new("diag-header-range-grant");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let anchor_style = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+        let plan = sheetcore::diagonal_header::DiagonalHeaderPlan {
+            rect: (0, 0, 0, 0),
+            anchor: (0, 0),
+            is_clear: false,
+            cell_text: Some("项目 / 金额".into()),
+            anchor_style,
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (140.0, 52.0),
+        };
+        let mut protection = SheetProtection::default();
+        protection.perms.format_cells = true;
+        let range = ProtectedRange::new("表头", vec![(0, 0, 0, 0)], "pw");
+        app.wb.sheets[0].protection = Some(protection);
+        app.wb.sheets[0].protected_ranges.push(range.clone());
+        assert!(app.execute_diagonal_header_tx(0, plan.clone()).is_err());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.undo.depth(), (0, 0));
+
+        let identity = app.wb.sheet(0).identity;
+        app.doc.analysis.range_grants.push((app.doc_uid, identity, range));
+        app.execute_diagonal_header_tx(0, plan).unwrap();
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("项目 / 金额"));
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
     }
 
     #[test]

@@ -518,6 +518,68 @@ fn empty_rels() -> String {
         .to_string()
 }
 
+#[derive(Debug)]
+struct DroppedAnchor {
+    sheet: u64,
+    part: String,
+    place: ((u32, u32, u32, u32), [i64; 4]),
+    xml: String,
+}
+
+/// Anchors a save took out of the package. `Picture` does not model borders, effects or links, so
+/// undoing the deletion after that save needs them. Shared with the copies that saves work on.
+#[derive(Clone, Debug, Default)]
+pub struct DroppedAnchors(std::sync::Arc<std::sync::Mutex<Vec<DroppedAnchor>>>);
+
+impl DroppedAnchors {
+    const LIMIT: usize = 256;
+
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<DroppedAnchor>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn keep(&self, anchor: DroppedAnchor) {
+        let mut list = self.list();
+        list.retain(|a| (a.sheet, &a.part, a.place) != (anchor.sheet, &anchor.part, anchor.place));
+        if list.len() >= Self::LIMIT {
+            list.remove(0);
+        }
+        list.push(anchor);
+    }
+
+    fn find(&self, sheet: u64, pic: &crate::pic::Picture) -> Option<String> {
+        let list = self.list();
+        let known = list
+            .iter()
+            .find(|a| a.sheet == sheet && a.part == pic.part && a.place == (pic.rect, pic.off))?;
+        let (rot, crop) = crate::pic::parse_pic_transform(&known.xml);
+        ((rot - pic.rot_deg).abs() < 0.05
+            && crop.iter().zip(&pic.crop).all(|(a, b)| (a - b).abs() < 1e-3))
+        .then(|| known.xml.clone())
+    }
+}
+
+/// Whether an anchor from an earlier save still fits: its prefixes are declared, and besides the
+/// picture `rid` it only refers to hyperlinks, whose relationships outlive the picture.
+fn dropped_anchor_fits(drawing: &str, block: &str, rels: &str, rid: &str) -> bool {
+    let body = rewrite_drawing(drawing.to_owned(), block);
+    let (Ok(doc), Ok(rels)) = (roxmltree::Document::parse(&body), roxmltree::Document::parse(rels)) else {
+        return false;
+    };
+    let is_link = |id: &str| {
+        rels.descendants().any(|n| {
+            n.attribute("Id") == Some(id) && n.attribute("Type").is_some_and(|t| t.ends_with("/hyperlink"))
+        })
+    };
+    doc.root_element().children().rfind(|n| n.is_element()).is_some_and(|anchor| {
+        anchor
+            .descendants()
+            .flat_map(|n| n.attributes())
+            .filter(|a| a.namespace().is_some_and(|ns| ns.ends_with("/relationships")))
+            .all(|a| a.value().is_empty() || a.value() == rid || is_link(a.value()))
+    })
+}
+
 /// 保存收尾：把内存里的图片写回各表 drawing（只处理 dirty 的表）
 pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     if !wb.sheets.iter().any(|s| s.pictures_dirty) {
@@ -650,8 +712,24 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             } else {
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
-                anchors.push_str(&pic_anchor_xml(pic, &rid_i, id));
+                let restored = wb
+                    .dropped_pic_anchors
+                    .find(sheet.identity, pic)
+                    .map(|xml| {
+                        let block = rebind_pic_anchor_rid(&xml, &rid_i);
+                        crate::textbox::patch_cnvpr_attr(&block, "id", &id.to_string())
+                    })
+                    .filter(|block| dropped_anchor_fits(&kept_drawing, block, &rels, &rid_i));
+                anchors.push_str(&restored.unwrap_or_else(|| pic_anchor_xml(pic, &rid_i, id)));
             }
+        }
+        for (part, rect, off, xml) in existing_pics {
+            wb.dropped_pic_anchors.keep(DroppedAnchor {
+                sheet: sheet.identity,
+                part,
+                place: (rect, off),
+                xml,
+            });
         }
         let body = rewrite_drawing(kept_drawing, &anchors);
         if existing_parts.contains(&draw_part) {

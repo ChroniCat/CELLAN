@@ -1622,6 +1622,21 @@ impl SheetApp {
         self.on_collab_session_boundary_changed("协作协议版本不兼容，当前 AI 会话已重置。");
     }
 
+    /// Give up pictures that never arrived from a room this document has left, so a copy can be
+    /// saved without them. Returns `false` while a room may still send them.
+    pub(crate) fn drop_missing_room_pictures(&mut self) -> bool {
+        self.clear_notice_tag("collab_missing_pictures");
+        if self.net.is_some() {
+            self.status = "已重新加入协作，图片同步完成后即可保存".into();
+            return false;
+        }
+        if !doc_io::save::unhydrated_remote_picture_parts(&self.wb).is_empty() {
+            self.wb.strip_unhydrated_remote_pictures();
+        }
+        self.doc.collab.media.clear();
+        true
+    }
+
     pub(crate) fn leave_session(&mut self) {
         let source = self.wb.path.clone();
         self.leave_session_at(source.as_deref());

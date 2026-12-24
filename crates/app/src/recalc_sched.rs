@@ -103,8 +103,8 @@ pub(crate) trait RecalcSchedHost {
         &self,
         _sheet: usize,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
-        rects
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
+        (rects, false)
     }
     fn block_selection(&mut self) {}
 }
@@ -2642,20 +2642,20 @@ pub(crate) fn jump_precedents_or_dependents(
     };
 
     let (si, ar, ac, grouped) = jump_plan;
-    let mut selected_target: Option<(usize, Vec<(u32, u32, u32, u32)>)> = None;
+    let mut selected_target: Option<(usize, Vec<(u32, u32, u32, u32)>, bool)> = None;
     let mut only_hidden = true;
     for (tsi, rects) in grouped {
         if host.ctx_mut().wb.sheet(tsi).is_hidden() {
             continue;
         }
         only_hidden = false;
-        let filtered = host.filter_selectable_rects_on(tsi, rects);
+        let (filtered, partial) = host.filter_selectable_rects_on(tsi, rects);
         if !filtered.is_empty() {
-            selected_target = Some((tsi, filtered));
+            selected_target = Some((tsi, filtered, partial));
             break;
         }
     }
-    let Some((target_sheet, on_sheet)) = selected_target else {
+    let Some((target_sheet, on_sheet, partial)) = selected_target else {
         if only_hidden {
             *host.ctx_mut().status = "相关单元格都在隐藏的工作表里，请先取消隐藏".into();
         } else {
@@ -2668,6 +2668,7 @@ pub(crate) fn jump_precedents_or_dependents(
     }
     host.push_goto_history(si, ar, ac);
     let first = on_sheet[0];
+    let partial = partial || on_sheet.len() > 1025;
     {
         let ctx = host.ctx_mut();
         *ctx.sel = (first.0, first.1);
@@ -2682,6 +2683,10 @@ pub(crate) fn jump_precedents_or_dependents(
         if precedents { "引用单元格" } else { "从属单元格" },
         cell_name(first.0, first.1)
     );
+    if partial {
+        host.ctx_mut().status.push_str("。");
+        host.ctx_mut().status.push_str(crate::structural_ops::PARTIAL_SELECTION_MSG);
+    }
 }
 
 /// 追踪引用单元格：给选区里的公式格画「来源 → 本格」的箭头（含跨工作表虚线箭头与可跳转图标）

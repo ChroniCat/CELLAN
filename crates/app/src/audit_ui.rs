@@ -2340,10 +2340,8 @@ impl SheetApp {
 
     pub(crate) fn poll_audit_async_with_ctx(&mut self, ctx: Option<&egui::Context>) {
         self.audit_sync_undo_steps();
-        if audit_store::take_watermark_store_reset() {
-            self.set_status_warn(
-                "本机审计见证记录已损坏并重新建立，旧文件另行保留。此前见过的版本暂时无法核对是否被回退",
-            );
+        if let Some(notice) = audit_store::take_store_problem_notice() {
+            self.set_status_warn(notice);
         }
         if let Some(rx) = &self.tasks.audit_verify_rx {
             match rx.try_recv() {

@@ -2024,7 +2024,13 @@ where
         return match value {
             Value::Text(s) if dv.multi_select => valid_selection(s, |item| set.contains(item)),
             Value::Text(s) => set.contains(s.as_ref()),
-            _ => value.with_display_str(|s| set.contains(s)),
+            _ => {
+                // `13%` or a date is stored as a number, so also compare what the cell shows.
+                value.with_display_str(|s| set.contains(s)) || {
+                    let format = &wb.styles.get(wb.sheet(si).style_of(r, c)).format;
+                    set.contains(&crate::style::format_value_in(wb.date_system, value, format))
+                }
+            }
         };
     }
     validate_impl(dv, value, wb.sheet(si), r, c, wb.date_system, None, formula_eval)

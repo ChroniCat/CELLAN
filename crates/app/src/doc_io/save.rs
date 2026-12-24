@@ -802,6 +802,19 @@ pub(crate) fn save_committed<H: DocIoHost>(
         }
     };
     if let Some(msg) = media_block {
+        // Outside a room nobody sends the missing pictures any more.
+        let (c, _) = host.io_ref();
+        let (left_room, doc_uid) = (c.net.is_none(), c.doc_uid);
+        if left_room {
+            host.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "部分远端图片没有同步完成".into(),
+                detail: "已离开协作，这些图片不会再继续下载。可重新加入协作后再保存，或另存一份不含这些图片的副本。".into(),
+                actions: vec![("不含缺失图片另存".into(), NoticeAction::SaveWithoutMissingPictures)],
+                tag: Some("collab_missing_pictures"),
+                target_doc_uid: Some(doc_uid),
+            });
+        }
         *host.io_mut().0.status = msg;
         return;
     }

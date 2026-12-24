@@ -6417,6 +6417,8 @@ pub struct Workbook {
     pub cell_images_dirty: bool,
     /// Reversible save-time `.xlsx` compaction flags set by Workbook Slimmer and cleared when save receipt applies.
     pub save_compaction: crate::workbook_slim::SaveCompactionFlags,
+    /// Anchors of deleted pictures that a save took out of the package, for undo.
+    pub dropped_pic_anchors: crate::pic_write::DroppedAnchors,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -6981,6 +6983,7 @@ impl Workbook {
             retired_cell_images: Default::default(),
             cell_images_dirty: false,
             save_compaction: Default::default(),
+            dropped_pic_anchors: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),

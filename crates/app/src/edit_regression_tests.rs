@@ -25796,7 +25796,9 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
             ..SheetProtection::default()
         });
     }
-    let filtered_unlocked = app_big.filter_selectable_rects_on(0, vec![(0, 0, 100_000, 0)]);
+    let (filtered_unlocked, partial) =
+        app_big.filter_selectable_rects_on(0, vec![(0, 0, 100_000, 0)]);
+    assert!(partial, "a shortened result must be reported");
     assert!(!filtered_unlocked.is_empty(), "must still select bounded unlocked pieces");
     for &(r1, c1, r2, c2) in &filtered_unlocked {
         assert!(
@@ -25808,7 +25810,9 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
     // Symmetric case: select_locked=true, select_unlocked=false over col 1 (9,000 explicit unlocked runs).
     app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_locked = true;
     app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_unlocked = false;
-    let filtered_locked = app_big.filter_selectable_rects_on(0, vec![(0, 1, 100_000, 1)]);
+    let (filtered_locked, partial) =
+        app_big.filter_selectable_rects_on(0, vec![(0, 1, 100_000, 1)]);
+    assert!(partial, "a shortened result must be reported");
     assert!(!filtered_locked.is_empty(), "must still select bounded locked pieces");
     for &(r1, c1, r2, c2) in &filtered_locked {
         assert!(

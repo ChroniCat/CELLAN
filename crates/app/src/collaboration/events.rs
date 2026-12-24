@@ -4715,6 +4715,7 @@ impl SheetApp {
                 !self.wb.cell_images.contains_key(id)
                     && (has_dynamic_dispimg || live_formula_ids.contains(id))
             },
+            |id| !self.wb.cell_images.contains_key(id),
         );
         if let Some(net) = self.net.as_ref() {
             for req_id in cancelled_reqs {
@@ -6967,6 +6968,66 @@ mod ocr_media_collab_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn c8_departed_guest_can_save_a_copy_without_the_missing_pictures() {
+        let env = crate::test_env::TestEnv::new("c8-departed-guest-copy");
+        let ctx = egui::Context::default();
+        let path = env.path("base.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        app.wb.sheet_mut(0).pictures.push(Picture {
+            rect: (0, 0, 2, 2),
+            part: "xl/media/never_arrived.png".into(),
+            ext: "png".into(),
+            name: "Missing".into(),
+            ..Picture::default()
+        });
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell { value: Value::Empty, formula: Some(r#"=DISPIMG("ID_NEVER_ARRIVED",1)"#.into()) },
+        );
+        app.doc.collab.media.reset_from_manifest(
+            42,
+            true,
+            Vec::new(),
+            vec![crate::collab_media::PendingCellImageMeta {
+                id: "ID_NEVER_ARRIVED".into(),
+                ext: "png".into(),
+                alt: String::new(),
+                width: 16,
+                height: 16,
+                sha256: [0x5A; 32],
+                byte_len: 128,
+                needs_fetch: true,
+            }],
+            false,
+        );
+
+        app.save(false);
+        assert!(app.tasks.saving.is_none() && app.status.contains("远端图片"), "{}", app.status);
+        let notice = app.doc.load.notice.as_ref().expect("a refused save must offer a way out");
+        assert_eq!(notice.tag, Some("collab_missing_pictures"));
+        assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveWithoutMissingPictures));
+
+        assert!(app.drop_missing_room_pictures());
+        assert!(app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("collab_missing_pictures")));
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        let out = env.path("copy.xlsx");
+        let target = sheetcore::xlsx::SaveTarget::new_file(&out).unwrap();
+        crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(target));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tasks.saving.is_some() {
+            app.poll_save();
+            assert!(Instant::now() < deadline, "save timed out: {}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(out.exists(), "{}", app.status);
     }
 
     #[test]

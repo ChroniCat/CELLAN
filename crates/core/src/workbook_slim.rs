@@ -182,6 +182,8 @@ pub struct MediaScanInput {
     pub disk_file_bytes: Option<u64>,
     pub disk_xf_count: Option<usize>,
     pub items: Vec<MediaScanItem>,
+    /// 磁盘包里 `_xlnm.*` 内置名称的公式，动态打印区域等可能引用自定义名称。
+    pub builtin_name_formulas: Vec<String>,
 }
 
 /// 单条冗余定义名称条目（用于名称清单预览与精准删除）。
@@ -700,6 +702,15 @@ pub fn scan_media_metadata(wb: &Workbook) -> MediaScanInput {
         })
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|xml| parse_styles_xf_count(&xml));
+    let builtin_name_formulas = zip_src
+        .as_mut()
+        .filter(|_| !wb.names.is_empty())
+        .and_then(|src| {
+            src.read_part("xl/workbook.xml", crate::fixups::MAX_META_PART_BYTES as usize)
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|xml| crate::patch::builtin_name_formulas_xml(&xml))
+        .unwrap_or_default();
 
     // 预索引所有磁盘延迟加载的浮动图片（单次打开 ZIP，按 part 去重）
     let mut lazy_parts: BTreeSet<String> = BTreeSet::new();
@@ -832,6 +843,7 @@ pub fn scan_media_metadata(wb: &Workbook) -> MediaScanInput {
         disk_file_bytes,
         disk_xf_count,
         items,
+        builtin_name_formulas,
     }
 }
 
@@ -868,6 +880,13 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
     let mut formula_max_bounds: Vec<Option<(u32, u32)>> = vec![None; sheet_count];
     let mut ref_collector = NameRefCollector::new(wb, &sheet_index_by_lower);
     collect_workbook_references(wb, &sheet_index_by_lower, &mut formula_max_bounds, &mut ref_collector);
+    // 内置名称只用来标记引用。工作表可能已调整顺序，逐表都查一遍，宁可多保留。
+    let mut unused_bounds = vec![None; sheet_count];
+    for formula in &media.builtin_name_formulas {
+        for ctx in std::iter::once(None).chain((0..sheet_count).map(Some)) {
+            ref_collector.scan_formula_str(formula, ctx, 0, 0, None, &mut unused_bounds);
+        }
+    }
 
     // 2. 逐表计算真实内容边界、模板保护边界与幽灵行列/尾部样式数量
     let mut sheet_reports = Vec::with_capacity(sheet_count);
@@ -2273,7 +2292,10 @@ fn classify_defined_names(
     let mut unreferenced = Vec::new();
 
     for (idx, (name, scope, formula)) in wb.names.iter().enumerate() {
-        if is_system_or_hidden_name(wb, name, *scope) {
+        // Excel 给切片器和日程表缓存登记的名称公式就是 `#N/A`，名称前缀随界面语言变化。
+        if is_system_or_hidden_name(wb, name, *scope)
+            || formula.trim().trim_start_matches('=').trim() == "#N/A"
+        {
             continue;
         }
         let scope_label = match *scope {
@@ -3939,6 +3961,42 @@ mod tests {
         let (row, _) = report.protected_bounds.unwrap();
         assert!((14..17).contains(&row), "{:?}", report.protected_bounds);
         assert!(report.ghost_style_cells > 0);
+    }
+
+    #[test]
+    fn slim_keeps_names_used_by_dynamic_print_areas_and_slicer_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_print_area.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sheet1".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+        wb.names.push(("RowCnt".into(), None, "COUNTA(Sheet1!$A:$A)".into()));
+        wb.names.push(("切片器_地区".into(), None, "#N/A".into()));
+        wb.names.push(("Unused".into(), None, "Sheet1!$C$4".into()));
+        wb.names_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::patch::rewrite_zip(&path, |part, data| {
+            if part != "xl/workbook.xml" {
+                return data;
+            }
+            let xml = String::from_utf8(data).unwrap();
+            assert!(xml.contains("</definedNames>"), "{xml}");
+            xml.replace(
+                "</definedNames>",
+                "<definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">\
+                 OFFSET(Sheet1!$A$1,0,0,RowCnt,5)</definedName></definedNames>",
+            )
+            .into_bytes()
+        })
+        .unwrap();
+        let loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.names.len(), 3);
+        let names: Vec<_> = analyze_workbook(&loaded, None)
+            .unreferenced_names
+            .iter()
+            .map(|n| n.name.clone())
+            .collect();
+        assert_eq!(names, ["Unused"]);
     }
 
     #[test]

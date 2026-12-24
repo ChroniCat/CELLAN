@@ -1788,10 +1788,34 @@ pub(crate) fn last_primary_user_index(items: &[AgentItem]) -> Option<usize> {
         })
 }
 
-/// Returns `true` when any `UserMessage` strictly before the latest primary user
-/// turn still carries raw multimodal `images` payloads.
+/// First item whose images are still sent. This is the latest user turn, or, when that turn has
+/// no image of its own, the most recent answered turn that has one: a follow-up question usually
+/// refers to it. Once a turn that sent the image got no reply, it is not carried over any more,
+/// so a request the provider refuses because of its image cannot block every later message.
+pub(crate) fn live_images_start(items: &[AgentItem]) -> Option<usize> {
+    let latest = last_primary_user_index(items)?;
+    let has_image =
+        |item: &AgentItem| matches!(item, AgentItem::UserMessage { images, .. } if !images.is_empty());
+    if items[latest..].iter().any(has_image) {
+        return Some(latest);
+    }
+    let Some(image_idx) = items[..latest].iter().rposition(has_image) else {
+        return Some(latest);
+    };
+    let answered = |from: usize| {
+        items[from..latest].iter().any(|item| matches!(item, AgentItem::AssistantMessage { .. }))
+    };
+    let previous = last_primary_user_index(&items[..latest])?;
+    if !answered(image_idx) || !answered(previous) {
+        return Some(latest);
+    }
+    last_primary_user_index(&items[..=image_idx])
+}
+
+/// Returns `true` when any `UserMessage` strictly before [`live_images_start`] still
+/// carries raw multimodal `images` payloads.
 pub(crate) fn has_historical_turn_images(items: &[AgentItem]) -> bool {
-    let Some(last_idx) = last_primary_user_index(items) else {
+    let Some(last_idx) = live_images_start(items) else {
         return false;
     };
     items[..last_idx].iter().any(|item| {
@@ -1799,10 +1823,10 @@ pub(crate) fn has_historical_turn_images(items: &[AgentItem]) -> bool {
     })
 }
 
-/// Strips raw Base64 `images` from every `UserMessage` strictly preceding the
-/// latest primary user turn, preserving a compact text placeholder with image labels.
+/// Strips raw Base64 `images` from every `UserMessage` strictly preceding
+/// [`live_images_start`], preserving a compact text placeholder with image labels.
 pub(crate) fn strip_historical_turn_images(items: &mut [AgentItem]) -> usize {
-    let Some(last_idx) = last_primary_user_index(items) else {
+    let Some(last_idx) = live_images_start(items) else {
         return 0;
     };
     strip_all_turn_images(&mut items[..last_idx])

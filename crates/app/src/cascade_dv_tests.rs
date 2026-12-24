@@ -638,8 +638,18 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
         );
     }
 
+    // Typing an option stores the same value as picking it, and passes the list rule.
+    for (typed, expected_l2) in [("001", "一部门"), ("80%", "八折档")] {
+        app.sel = (1, 3);
+        app.sel_end = (1, 3);
+        app.begin_edit(Some(typed.into()));
+        assert!(app.commit_edit(None), "type {typed}: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(1, 3), Value::Text(typed.into()));
+        assert_eq!(app.dv_items(1, 4), vec![expected_l2]);
+    }
+
     // 2) Default-protected sheet (`format_cells = false`) with UNLOCKED D2 & E2:
-    //    typing `"80%"` (triggers auto-format style) via commit_edit on D2 when E2 is stale must SUCCEED
+    //    typing `"90%"` (not an option; triggers auto-format style) via commit_edit on D2 when E2 is stale must SUCCEED
     //    and clear stale E2 in 1 undo step (consistent with `commit_edit`)!
     assert!(app.dv_apply_choice(1, 3, "001", false));
     assert!(app.dv_apply_choice(1, 4, "一部门", false));
@@ -658,19 +668,29 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
     app.sel = (1, 3);
     app.sel_end = (1, 3);
     let undo_before = app.undo.depth().0;
-    app.begin_edit(Some("80%".into()));
+    app.begin_edit(Some("90%".into()));
     assert!(
         app.commit_edit(None),
         "unlocked parent auto-format edit on default-protected sheet must succeed: {}",
         app.status
     );
     assert_eq!(app.undo.depth().0, undo_before + 1);
-    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(0.8));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(0.9));
     assert_eq!(
         app.wb.display_cell(0, 1, 4),
         "",
         "stale unlocked child must auto-clear in the same transaction"
     );
+    // 输入推导出的百分比格式和普通录入一样保留，撤销、重做也不需要格式权限。
+    let percent = |app: &SheetApp| {
+        app.wb.styles.get(app.wb.sheet(0).style_of(1, 3)).format.contains('%')
+    };
+    assert!(percent(&app), "typed percent format lost: {}", app.wb.display_cell(0, 1, 3));
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert!(!percent(&app));
+    assert_eq!(app.wb.display_cell(0, 1, 4), "一部门");
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert!(percent(&app));
 
     // 3) Multi-sheet group (`selected_sheets.len() > 1`): Delete (`clear_values`) must clear BOTH sheets!
     app.wb.sheets[0].protection = None;
@@ -704,6 +724,21 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
         assert_eq!(app.wb.display_cell(si, 1, 3), "001");
         assert_eq!(app.wb.display_cell(si, 1, 4), "一部门");
     }
+
+    // 4) A locked child on one of the grouped sheets stays, and the status says so.
+    app.sheet_idx = 0;
+    app.interaction.selected_sheets = [0, 2].into();
+    app.sel = (1, 3);
+    app.sel_end = (1, 3);
+    app.wb.sheets[2].set_style(1, 3, unlocked);
+    app.wb.sheets[2].protection = Some(sheetcore::protection::SheetProtection::default());
+    app.clear_values();
+    for si in [0, 2] {
+        assert_eq!(app.wb.display_cell(si, 1, 3), "", "{}", app.status);
+    }
+    assert_eq!(app.wb.display_cell(0, 1, 4), "");
+    assert_eq!(app.wb.display_cell(2, 1, 4), "一部门");
+    assert!(app.status.contains("另有 1 个下级"), "{}", app.status);
 }
 
 #[test]
@@ -722,6 +757,20 @@ fn dropdown_choices_are_stored_as_typed_except_for_cascade_parents() {
         assert!(app.dv_apply_choice(row, 0, choice, false), "{}", app.status);
         assert_eq!(app.wb.sheet(0).value(row, 0), Value::Number(expected), "{choice}");
         assert_eq!(app.wb.display_cell(0, row, 0), choice);
+        // Typing the option into a fresh cell gives the same result, and "circle invalid" agrees.
+        app.wb.sheet_mut(0).set(row, 0, Cell::default());
+        app.wb.sheet_mut(0).set_style(row, 0, 0);
+        app.sel = (row, 0);
+        app.sel_end = (row, 0);
+        app.begin_edit(Some(choice.into()));
+        assert!(app.commit_edit(None), "type {choice}: {}", app.status);
+        let value = app.wb.sheet(0).value(row, 0);
+        assert_eq!(value, Value::Number(expected), "{choice}");
+        let rule = app.wb.sheet(0).dv[0].clone();
+        let valid = |v: &Value| {
+            sheetcore::dv::validate_wb(&app.wb, 0, &rule, v, row, 0, |_, _, _| unreachable!())
+        };
+        assert!(valid(&value) && !valid(&Value::Number(0.25)), "{choice}");
     }
 
     // The last level of a cascade has no children, so amounts stay numbers there too.

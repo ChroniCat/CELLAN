@@ -791,7 +791,7 @@ pub(super) fn message_phase(value: &str) -> bool {
 }
 
 fn serialize_responses_input(items: &[AgentItem]) -> Vec<JsonValue> {
-    let keep_images_from = super::context::last_primary_user_index(items);
+    let keep_images_from = super::context::live_images_start(items);
     let mut input = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         match item {
@@ -1089,7 +1089,7 @@ fn serialize_chat_messages(
         }));
     }
 
-    let keep_images_from = super::context::last_primary_user_index(items);
+    let keep_images_from = super::context::live_images_start(items);
     let mut idx = 0;
     while idx < items.len() {
         match &items[idx] {
@@ -6932,6 +6932,70 @@ mod tests {
         assert!(is_vision_unsupported_error(&err_400_cn));
         let err_401 = classify_http_status(401, "invalid api key");
         assert!(!is_vision_unsupported_error(&err_401));
+    }
+
+    #[test]
+    fn follow_up_turns_still_send_the_last_answered_image() {
+        let user = |id, data: Option<&str>| AgentItem::UserMessage {
+            id,
+            text: format!("第 {id} 条"),
+            attachments: Vec::new(),
+            images: data
+                .map(|data| ImageAttachment {
+                    mime_type: "image/png".to_owned(),
+                    base64_data: data.to_owned(),
+                    label: "shot.png".to_owned(),
+                })
+                .into_iter()
+                .collect(),
+            steered: false,
+        };
+        let reply = |id| AgentItem::AssistantMessage { id, text: "好的".to_owned(), phase: None };
+        let bodies = |items: Vec<AgentItem>| {
+            let ep = parse_provider_endpoint("https://api.openai.com/v1", WireApi::ChatCompletions)
+                .unwrap();
+            let chat = ProviderRequest {
+                config: ModelProviderConfig {
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    api_key: "sk-test".to_owned(),
+                    model: "gpt-4o".to_owned(),
+                    wire_api: WireApi::ChatCompletions,
+                    ..ModelProviderConfig::default()
+                },
+                wire_api: WireApi::ChatCompletions,
+                system_prompt: "SYS".to_owned(),
+                items: items.into(),
+                tools: Default::default(),
+                parallel_tool_calls: false,
+                previous_response_id: None,
+                prompt_cache_key: None,
+            };
+            let chat_json = build_chat_completions_request_body(&ep, &chat, true).to_string();
+            let responses = ProviderRequest { wire_api: WireApi::Responses, ..chat };
+            [chat_json, build_responses_request_body(&responses).to_string()]
+        };
+
+        let asked_again =
+            vec![user(1, Some("FIRST_IMAGE")), reply(2), user(3, None), reply(4), user(5, None)];
+        assert!(!crate::ai_runtime::context::has_historical_turn_images(&asked_again));
+        for body in bodies(asked_again) {
+            assert!(body.contains("FIRST_IMAGE"), "{body}");
+        }
+        // A newer image replaces the older one, also for the follow-up after it.
+        let newer =
+            vec![user(1, Some("FIRST_IMAGE")), reply(2), user(3, Some("SECOND_IMAGE")), reply(4), user(5, None)];
+        for body in bodies(newer) {
+            assert!(!body.contains("FIRST_IMAGE"), "{body}");
+            assert!(body.contains("SECOND_IMAGE"), "{body}");
+        }
+        // The provider never answered the image turn: later text must not resend it.
+        for body in bodies(vec![user(1, Some("FIRST_IMAGE")), user(2, None)]) {
+            assert!(!body.contains("FIRST_IMAGE"), "{body}");
+        }
+        // Nor after a follow-up that sent it again was refused, e.g. by a text-only model.
+        for body in bodies(vec![user(1, Some("FIRST_IMAGE")), reply(2), user(3, None), user(4, None)]) {
+            assert!(!body.contains("FIRST_IMAGE"), "{body}");
+        }
     }
 
     #[test]

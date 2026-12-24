@@ -1,0 +1,16 @@
+# Edge cases left over from re-reviewing the three OCR fix branches.
+app-bin fill_ops::tests::dragging_a_picture_cell_moves_its_picture_with_undo_and_redo
+app-bin collab_media::tests::h19_cell_image_download_survives_clearing_its_cell
+app-bin collaboration::events::ocr_media_collab_tests::c8_departed_guest_can_save_a_copy_without_the_missing_pictures
+core-test:core_io ocr_canvas_rereview::undoing_a_saved_picture_deletion_brings_its_border_back
+core-lib chart_write::anchor_tests::resized_charts_and_redrawn_shapes_keep_how_they_follow_cells
+core-lib sheet_manage::tests::standalone_workbook_reports_pictures_it_cannot_read
+app-bin ai_runtime::provider::tests::follow_up_turns_still_send_the_last_answered_image
+app-bin ai_agent::grouped_undo_tests::second_vision_image_pick_keeps_the_first_load
+app-bin tx_exec::tests::diagonal_header_works_in_an_edit_range_unlocked_with_its_password
+app-bin wps_data_tools::reconcile_tests::reconcile_room_report_leaves_only_mark_styles_until_it_is_accepted
+core-lib workbook_slim::tests::slim_keeps_names_used_by_dynamic_print_areas_and_slicer_caches
+core-lib peer_meta::tests::h9_protection_from_a_peer_recalculates_formulatext
+app-bin sec_rereview_tests::m3_select_all_reports_when_only_part_of_the_cells_could_be_selected
+app-bin document_sign_ui::tests::m5_chosen_certificate_survives_waiting_for_room_edits
+app-bin audit_store::tests::c12_damaged_or_unreadable_local_records_are_reported

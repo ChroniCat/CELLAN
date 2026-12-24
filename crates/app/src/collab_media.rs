@@ -2080,19 +2080,22 @@ impl GuestMediaState {
     }
 
     /// Prune obsolete pending/failed media entries whose floating picture parts and `DISPIMG`
-    /// IDs are no longer unhydrated/referenced in the live workbook.
+    /// IDs are no longer unhydrated/referenced in the live workbook. A `DISPIMG` download under way
+    /// only stops once the image is there (`cell_image_missing`): undo can bring its cell back,
+    /// and nothing asks for the image again.
     /// Returns `(cancelled_in_flight_req_ids, cleared_all_failed)`.
     pub(crate) fn prune_unreferenced(
         &mut self,
         part_needed: impl Fn(&str) -> bool,
         cell_image_needed: impl Fn(&str) -> bool,
+        cell_image_missing: impl Fn(&str) -> bool,
     ) -> (Vec<u64>, bool) {
         let had_failed = !self.failed.is_empty();
         let mut cancelled_reqs = Vec::new();
         let mut drop_pending = Vec::new();
         for (&sha, item) in &mut self.pending {
             item.parts.retain(|p| part_needed(p));
-            item.cell_images.retain(|ci| cell_image_needed(&ci.id));
+            item.cell_images.retain(|ci| cell_image_missing(&ci.id));
             if item.parts.is_empty() && item.cell_images.is_empty() {
                 if let Some(req_id) = item.in_flight_req_id {
                     cancelled_reqs.push(req_id);
@@ -2113,7 +2116,7 @@ impl GuestMediaState {
         self.failed
             .retain(|_, item| !item.parts.is_empty() || !item.cell_images.is_empty());
         if let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
-            set.retain(|id| cell_image_needed(id));
+            set.retain(|id| cell_image_missing(id));
             if set.is_empty() {
                 self.unhydrated_remote_dispimg = None;
             }
@@ -2913,6 +2916,34 @@ mod tests {
     }
 
     #[test]
+    fn h19_cell_image_download_survives_clearing_its_cell() {
+        let mut sched = GuestMediaState::default();
+        let sha = sha256_digest(b"cell-image");
+        sched.reset_from_manifest(
+            9,
+            true,
+            Vec::new(),
+            vec![PendingCellImageMeta {
+                id: "ID_CELL".into(),
+                ext: "png".into(),
+                alt: String::new(),
+                width: 16,
+                height: 16,
+                sha256: sha,
+                byte_len: 100,
+                needs_fetch: true,
+            }],
+            false,
+        );
+        assert_eq!(sched.next_requests_to_dispatch(Instant::now(), 4).len(), 1);
+        // The formula is gone, the image has not arrived yet.
+        let (cancelled, _) = sched.prune_unreferenced(|_| false, |_| false, |_| true);
+        assert!(cancelled.is_empty());
+        assert_eq!(sched.pending_count(), 1);
+        assert_eq!(sched.on_asset_ready(9, sha).unwrap().cell_images[0].id, "ID_CELL");
+    }
+
+    #[test]
     fn h19_guest_media_prune_and_drop_unreferenced_clear_obsolete_pending_and_failed() {
         let mut sched = GuestMediaState::default();
         let sha_keep = sha256_digest(b"keep-pic");
@@ -2961,6 +2992,7 @@ mod tests {
         // Pruning xl/media/del.png cancels its in-flight req_id and drops it from pending.
         let (cancelled, cleared_failed) = sched.prune_unreferenced(
             |p| p == "xl/media/keep.png" || p == "xl/media/late.png",
+            |_| false,
             |_| false,
         );
         assert_eq!(cancelled, vec![del_req]);

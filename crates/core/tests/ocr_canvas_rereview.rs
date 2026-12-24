@@ -148,10 +148,15 @@ fn shape_text_keeps_escaped_characters_and_line_breaks() {
     assert_eq!(xlsx::load(&path).unwrap().sheets[0].textboxes[0].text, "A&B <C> \"D\"");
 }
 
-#[test]
-fn undoing_a_picture_deletion_keeps_its_border() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("border.xlsx");
+fn drawing_part(path: &Path) -> String {
+    sheetcore::fixups::parts(path)
+        .into_iter()
+        .find(|p| p.starts_with("xl/drawings/drawing") && p.ends_with(".xml"))
+        .unwrap()
+}
+
+/// Saved workbook whose only picture has a red border, which `Picture` does not model.
+fn bordered_picture(path: &Path) -> Workbook {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].pictures.push(Picture {
         rect: (0, 0, 2, 2),
@@ -162,24 +167,46 @@ fn undoing_a_picture_deletion_keeps_its_border() {
         ..Default::default()
     });
     wb.sheets[0].pictures_dirty = true;
-    xlsx::save(&path, &wb).unwrap();
-    let drawing = sheetcore::fixups::parts(&path)
-        .into_iter()
-        .find(|p| p.starts_with("xl/drawings/drawing") && p.ends_with(".xml"))
-        .unwrap();
-    let xml = read_part_str(&path, &drawing);
+    xlsx::save(path, &wb).unwrap();
+    let drawing = drawing_part(path);
+    let xml = read_part_str(path, &drawing);
     let end = xml.find("</xdr:spPr>").unwrap();
     let xml = format!(r#"{}<a:ln w="38100"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>{}"#, &xml[..end], &xml[end..]);
-    sheetcore::fixups::write_parts(&path, &[(drawing.clone(), xml.into_bytes())]).unwrap();
+    sheetcore::fixups::write_parts(path, &[(drawing, xml.into_bytes())]).unwrap();
+    xlsx::load(path).unwrap()
+}
 
-    let mut wb = xlsx::load(&path).unwrap();
+#[test]
+fn undoing_a_picture_deletion_keeps_its_border() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("border.xlsx");
+    let mut wb = bordered_picture(&path);
     let mut stack = UndoStack::new();
     let delete = TxIntent::DeleteCanvasObjects { sheet: 0, charts: vec![], pictures: vec![0], shapes: vec![] };
     stack.push_tx(WorkbookTx::execute(&mut wb, delete, (0, 0, 0)).unwrap());
     stack.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
     xlsx::save_atomic(&path, &wb).unwrap();
     assert_eq!(xlsx::load(&path).unwrap().sheets[0].pictures.len(), 1);
-    let xml = read_part_str(&path, &drawing);
+    let xml = read_part_str(&path, &drawing_part(&path));
+    assert!(xml.contains(r#"<a:ln w="38100">"#), "{xml}");
+}
+
+#[test]
+fn undoing_a_saved_picture_deletion_brings_its_border_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("border-saved.xlsx");
+    let mut wb = bordered_picture(&path);
+    let mut stack = UndoStack::new();
+    let delete = TxIntent::DeleteCanvasObjects { sheet: 0, charts: vec![], pictures: vec![0], shapes: vec![] };
+    stack.push_tx(WorkbookTx::execute(&mut wb, delete, (0, 0, 0)).unwrap());
+    let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    receipt.adopt_document(&mut wb, &path, true);
+    assert!(xlsx::load(&path).unwrap().sheets[0].pictures.is_empty());
+
+    stack.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert_eq!(xlsx::load(&path).unwrap().sheets[0].pictures.len(), 1);
+    let xml = read_part_str(&path, &drawing_part(&path));
     assert!(xml.contains(r#"<a:ln w="38100">"#), "{xml}");
 }
 

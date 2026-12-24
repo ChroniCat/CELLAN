@@ -274,6 +274,7 @@ pub(crate) enum NoticeAction {
     CheckUpdate,
     OpenAudit,
     TrustExternalLinks,
+    SaveWithoutMissingPictures,
 }
 
 #[derive(Clone, Debug)]
@@ -1563,7 +1564,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
     fn filter_selectable_rects(
         &self,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
         SheetApp::filter_selectable_rects(self, rects)
     }
 
@@ -2032,7 +2033,7 @@ impl recalc_sched::RecalcSchedHost for SheetApp {
         &self,
         sheet: usize,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
         SheetApp::filter_selectable_rects_on(self, sheet, rects)
     }
 
@@ -4766,6 +4767,11 @@ impl SheetApp {
                         self.save(true);
                     }
                 }
+                NoticeAction::SaveWithoutMissingPictures => {
+                    if switch_to_target(self) && self.drop_missing_room_pictures() {
+                        self.save(true);
+                    }
+                }
                 NoticeAction::OpenLoadDiag => {
                     if switch_to_target(self) {
                         self.doc.load.show_load_diag = true;
@@ -5182,33 +5188,36 @@ impl SheetApp {
     pub(crate) fn filter_selectable_rects(
         &self,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
         self.filter_selectable_rects_on(self.sheet_idx, rects)
     }
 
     /// 按指定工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
+    /// 第二个返回值为真：区域过于零散，允许选择的单元格没有全部列出，调用方必须告诉用户。
     pub(crate) fn filter_selectable_rects_on(
         &self,
         sheet: usize,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
         const MAX_FILTERED_RECTS: usize = 2_000;
         let Some(sh) = self.wb.sheets.get(sheet) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
-            return rects;
+            return (rects, false);
         };
         if p.perms.select_locked && p.perms.select_unlocked {
-            return rects;
+            return (rects, false);
         }
         if !p.perms.select_locked && !p.perms.select_unlocked {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let want_unlocked = !p.perms.select_locked && p.perms.select_unlocked;
         let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut partial = false;
         for (ra, ca, rb, cb) in rects {
             if out.len() >= MAX_FILTERED_RECTS {
+                partial = true;
                 break;
             }
             let rect = (ra.min(rb), ca.min(cb), ra.max(rb), ca.max(cb));
@@ -5252,6 +5261,7 @@ impl SheetApp {
                         last.2 = seg.2;
                     } else {
                         if out.len() >= MAX_FILTERED_RECTS {
+                            partial = true;
                             break;
                         }
                         out.push(seg);
@@ -5361,19 +5371,22 @@ impl SheetApp {
                 locked
             };
             pieces.sort_unstable_by_key(|&(a, b, d, e)| (a, b, d, e));
+            partial |= truncated;
             for piece in pieces {
                 if out.len() >= MAX_FILTERED_RECTS {
+                    partial = true;
                     break;
                 }
                 // Fail-closed invariant: never emit any rectangle containing a blocked cell,
                 // even if sparse decomposition hit `MAX_WORK_RECTS` / `MAX_EXPLICIT_RUNS`.
                 if self.rect_sel_blocked_on(sheet, (piece.0, piece.1), (piece.2, piece.3)) {
+                    partial = true;
                     continue;
                 }
                 out.push(piece);
             }
         }
-        out
+        (out, partial)
     }
 
     pub(crate) fn block_selection(&mut self) {
@@ -7617,9 +7630,11 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::GotoRanges(ranges) => {
-                    let ranges = self.filter_selectable_rects(ranges);
+                    let (ranges, partial) = self.filter_selectable_rects(ranges);
                     if ranges.is_empty() {
                         self.block_selection();
+                    } else if partial {
+                        self.status = structural_ops::PARTIAL_SELECTION_MSG.into();
                     }
                     if let Some(&(r1, c1, r2, c2)) = ranges.first() {
                         self.sel = (r1, c1);

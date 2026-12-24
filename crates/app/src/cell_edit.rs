@@ -452,7 +452,14 @@ impl SheetApp {
             if sheetcore::dv::cached_list_set_wb(wb, sheet_idx, dv, r, c).is_none() {
                 config_err = Some(format!("列表来源无法解析：{}", dv.f1));
             }
-            sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |_,_,_| unreachable!("list validation"))
+            // 手输 `13%` 这类选项会存成数字，按输入的原文再比一次，与从下拉里选取一致。
+            let typed_option = !has_precomputed_probe
+                && !dv.multi_select
+                && candidate_formula.is_none()
+                && !matches!(probe, Value::Empty)
+                && sheetcore::dv::cached_list_set_wb(wb, sheet_idx, dv, r, c).is_some_and(|set| set.contains(buf));
+            typed_option
+                || sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |_,_,_| unreachable!("list validation"))
         } else {
             // 自定义公式（如「拒绝录入重复项」的 =COUNTIF($I:$I,I1)<=1）和公式阈值
             // 必须按 Excel 语义在「目标单元格已写入本次候选值」后的预览工作簿上求值；
@@ -663,7 +670,10 @@ impl SheetApp {
             // 数据验证：停止样式留在编辑框（Excel 的「重试」）；警告/信息样式先弹框，
             // 确认后才写入；showErrorMessage=0 时按 Excel 语义静默放行。
             // 公式先完成括号自动配平与规范化再送入 DV 校验，避免 `=SUM(A1:A5` 在补全右括号前被误判为文本拒绝。
-            if !force {
+            // 联动上级的选项按原文保存，它本来就在列表里，不必再按数值校验。
+            let cascade_option =
+                normalized_formula.is_none() && self.typed_cascade_option(r, c, &ed.buf);
+            if !force && !cascade_option {
                 let dv_probe_buf = normalized_formula.as_deref().unwrap_or(effective_buf);
                 if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, dv_probe_buf, false) {
                     if let Some(mut alert) = pending_alert {
@@ -812,7 +822,11 @@ impl SheetApp {
                 }
                 Cell { value: Value::Text(text.as_str().into()), formula: Some(text.as_str().into()) }
             } else {
-                let (mut val, mut st_upd) = self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf);
+                let (mut val, mut st_upd) = if cascade_option {
+                    (Value::Text(ed.buf.as_str().into()), None)
+                } else {
+                    self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf)
+                };
                 if ed.resolved_runs(&ed.buf, &cell_st_for_rich).is_some()
                     && !ed.buf.is_empty() && !matches!(val, Value::Text(_)) {
                     val = Value::Text(ed.buf.as_str().into());

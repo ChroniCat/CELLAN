@@ -347,6 +347,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         names_dirty,
         cell_images_dirty,
         save_compaction,
+        dropped_pic_anchors,
         links_removed,
         committed_shifts,
         pivots_removed_parts,
@@ -415,6 +416,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(names_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(cell_images_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(save_compaction, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(dropped_pic_anchors, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(links_removed, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(committed_shifts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);

@@ -2411,14 +2411,18 @@ impl SheetApp {
                         self.interaction.nav_rect = None;
                         self.status = format!("已选中表格 {}", t.display);
                     } else {
-                        let filtered = self.filter_selectable_rects(vec![rect]);
+                        let (filtered, partial) = self.filter_selectable_rects(vec![rect]);
                         if let Some((&first, rest)) = filtered.split_first() {
                             self.sel = (first.0, first.1);
                             self.sel_end = (first.2, first.3);
                             self.doc.view.extra_sel = rest.to_vec();
                             self.doc.view.bump_extra_sel_rev();
                             self.interaction.nav_rect = None;
-                            self.status = format!("已选中表格 {} 中允许选择的区域", t.display);
+                            self.status = if partial {
+                                crate::structural_ops::PARTIAL_SELECTION_MSG.into()
+                            } else {
+                                format!("已选中表格 {} 中允许选择的区域", t.display)
+                            };
                         } else {
                             self.block_selection();
                         }

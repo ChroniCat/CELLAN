@@ -383,38 +383,55 @@ impl SheetApp {
         if cancel || !open {
             self.cancel_resign_with_requesters(dialog.uid, dialog.pending_save_requesters);
         } else if confirm {
-            if let Some(cert) = dialog.selected.and_then(|i| dialog.certificates.get(i)) {
-                let requesters = std::mem::take(&mut dialog.pending_save_requesters);
-                self.save_with_certificate(
-                    false,
-                    Some(SignatureChoice {
-                        thumbprint: cert.thumbprint.clone(),
-                        use_wps_results: dialog.use_wps_results,
-                    }),
-                );
-                if self.tasks.saving.is_some() {
-                    for site in requesters {
-                        if !self.tasks.pending_save_requesters.contains(&site) {
-                            self.tasks.pending_save_requesters.push(site);
-                        }
-                    }
-                } else {
-                    if !requesters.is_empty() {
-                        let reason = if self.status.trim().is_empty() {
-                            "主持人暂时未能启动签名保存，请稍后重试。".to_string()
-                        } else {
-                            format!("主持人未完成签名保存：{}", self.status)
-                        };
-                        self.reject_resign_save_requesters(dialog.uid, requesters, &reason);
-                    }
-                    if self.workspace.close_confirmed_uids.contains(&dialog.uid) {
-                        self.pause_close(dialog.uid, Some(self.status.clone()));
-                    }
-                }
-            }
+            self.confirm_resign(dialog);
         } else {
             self.dialogs.security.resign_dialog = Some(dialog);
         }
+    }
+
+    fn confirm_resign(&mut self, mut dialog: ResignDialog) {
+        let Some(cert) = dialog.selected.and_then(|i| dialog.certificates.get(i)) else {
+            return;
+        };
+        let choice = SignatureChoice {
+            thumbprint: cert.thumbprint.clone(),
+            use_wps_results: dialog.use_wps_results,
+        };
+        let was_syncing = self.room_edits_still_syncing();
+        self.save_with_certificate(false, Some(choice));
+        if self.tasks.saving.is_none()
+            && (was_syncing || self.room_edits_still_syncing())
+            && self.pivot_ui.save_after_refresh.is_none()
+            && dialog.matches(self)
+        {
+            // 协作编辑还没同步完：保留对话框和已选证书，同步后由用户再确认一次。
+            self.dialogs.security.resign_dialog = Some(dialog);
+            return;
+        }
+        let requesters = std::mem::take(&mut dialog.pending_save_requesters);
+        if self.tasks.saving.is_some() {
+            for site in requesters {
+                if !self.tasks.pending_save_requesters.contains(&site) {
+                    self.tasks.pending_save_requesters.push(site);
+                }
+            }
+        } else {
+            if !requesters.is_empty() {
+                let reason = if self.status.trim().is_empty() {
+                    "主持人暂时未能启动签名保存，请稍后重试。".to_string()
+                } else {
+                    format!("主持人未完成签名保存：{}", self.status)
+                };
+                self.reject_resign_save_requesters(dialog.uid, requesters, &reason);
+            }
+            if self.workspace.close_confirmed_uids.contains(&dialog.uid) {
+                self.pause_close(dialog.uid, Some(self.status.clone()));
+            }
+        }
+    }
+
+    fn room_edits_still_syncing(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| n.hosting && n.current_watermark_cursor().is_none())
     }
 
     fn reject_resign_save_requesters(&mut self, uid: u64, requesters: Vec<u32>, reason: &str) {
@@ -547,6 +564,47 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 4), value("签署期间的新编辑").value);
         app.save(false);
         assert!(app.dialogs.security.resign_dialog.is_some() && app.tasks.saving.is_none());
+    }
+
+    #[test]
+    fn m5_chosen_certificate_survives_waiting_for_room_edits() {
+        use std::time::{Duration, Instant};
+
+        let env = TestEnv::new("m5-keep-certificate");
+        let path = env.path("signed_wait.xlsx");
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        patch::append_entry(&path, "_xmlsignatures/origin.sigs", b"").unwrap();
+        let mut host = SheetApp::new_with_context(&egui::Context::default(), None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.wb = xlsx::load(&path).unwrap();
+        host.app.my_name = "Host".into();
+        host.start_host();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.net.is_none() && Instant::now() < deadline {
+            host.poll_pending_host_start(None);
+            host.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.poll_net();
+        host.wb.dirty = true;
+        host.open_resign_dialog_for_guest(7);
+        let mut dialog = host.dialogs.security.resign_dialog.take().unwrap();
+        dialog.started = true;
+        dialog.certificates = vec![SigningCertificate {
+            thumbprint: "0123456789abcdef0123456789abcdef01234567".into(),
+            subject: "CN=Test".into(),
+            expires: "2099-01-01".into(),
+        }];
+        dialog.selected = Some(0);
+
+        let pending = host.net.as_ref().unwrap().hold_pending_host_write_for_test().unwrap();
+        host.confirm_resign(dialog);
+        drop(pending);
+        assert!(host.tasks.saving.is_none() && !host.tasks.manual_save_queued);
+        let kept = host.dialogs.security.resign_dialog.take().expect("dialog stays open");
+        assert_eq!(kept.selected, Some(0));
+        assert_eq!(kept.pending_save_requesters, vec![7], "the guest keeps waiting");
     }
 
     #[test]

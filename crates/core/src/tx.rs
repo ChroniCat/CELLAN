@@ -500,6 +500,9 @@ pub enum TxIntent {
     DiagonalHeader {
         sheet: usize,
         plan: Box<crate::diagonal_header::DiagonalHeaderPlan>,
+        /// The caller already checked that this user may edit the anchor, for example through an
+        /// edit range unlocked with its password. The core cannot see those grants.
+        anchor_granted: bool,
     },
     /// Atomic, fully reversible external link break (freezes referencing formulas + detaches
     /// spilled tails + shifts higher `[k]` indices + rewrites names/CF/DV + removes link entry).
@@ -4128,8 +4131,8 @@ impl WorkbookTx {
             TxIntent::ImageBatch(intent) => intent.preflight(wb),
             TxIntent::WorkbookSlim(intent) => crate::workbook_slim::preflight_slim(wb, intent),
             TxIntent::CascadeValidation(intent) => intent.preflight(wb),
-            TxIntent::DiagonalHeader { sheet, plan } => {
-                Self::preflight_diagonal_header(wb, *sheet, plan)
+            TxIntent::DiagonalHeader { sheet, plan, anchor_granted } => {
+                Self::preflight_diagonal_header(wb, *sheet, plan, *anchor_granted)
             }
             TxIntent::BreakLink { link_idx } => {
                 if *link_idx >= wb.links.len() {
@@ -4520,7 +4523,8 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
-            TxIntent::DiagonalHeader { sheet, plan } => {
+            // `execute_with_label` has already run the preflight.
+            TxIntent::DiagonalHeader { sheet, plan, .. } => {
                 Self::execute_diagonal_header(wb, sheet, *plan, label, focus)
             }
             TxIntent::BreakLink { link_idx } => {
@@ -4624,6 +4628,7 @@ impl WorkbookTx {
         wb: &Workbook,
         sheet: usize,
         plan: &crate::diagonal_header::DiagonalHeaderPlan,
+        anchor_granted: bool,
     ) -> Result<(), TxError> {
         let Some(sh) = wb.sheets.get(sheet) else {
             return Err(TxError::InvalidSheet);
@@ -4651,10 +4656,11 @@ impl WorkbookTx {
             if !prot.perms.format_cells {
                 return Err(TxError::WriteBlocked);
             }
-            let in_allow_edit_range = sh
-                .protected_ranges
-                .iter()
-                .any(|pr| !pr.has_password() && pr.contains(r, c));
+            let in_allow_edit_range = anchor_granted
+                || sh
+                    .protected_ranges
+                    .iter()
+                    .any(|pr| !pr.has_password() && pr.contains(r, c));
             if plan.cell_text.is_some()
                 && wb.styles.get(sh.style_of(r, c)).locked
                 && !in_allow_edit_range
@@ -4681,7 +4687,6 @@ impl WorkbookTx {
         label: String,
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
-        Self::preflight_diagonal_header(wb, sheet, &plan)?;
         let (r, c) = plan.anchor;
         let sheet_id = wb.sheets[sheet].identity;
         let base_sid = wb.sheets[sheet].style_of(r, c);
@@ -9882,6 +9887,7 @@ mod tests {
             TxIntent::DiagonalHeader {
                 sheet: 0,
                 plan: Box::new(plan),
+                anchor_granted: false,
             },
             (0, 0, 0),
         )
@@ -10335,6 +10341,7 @@ mod tests {
         let intent = TxIntent::DiagonalHeader {
             sheet: 0,
             plan: Box::new(plan.clone()),
+            anchor_granted: false,
         };
 
         // Without protected_ranges, locked cell (0,0) is rejected.

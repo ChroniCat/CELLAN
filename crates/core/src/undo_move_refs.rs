@@ -257,6 +257,8 @@ impl ReportMove {
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
+    /// `(sheet, cell, before, after)` for pictures placed in cells.
+    cut_vm: Vec<(u64, (u32, u32), Option<u32>, Option<u32>)>,
     table: Option<(u64, crate::table::Table, crate::table::Table, bool)>,
     table_calc_cols: Vec<(u64, String, String, String, String)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
@@ -560,6 +562,36 @@ impl MoveReferences {
         !self.pasted_dv.is_empty()
     }
 
+    /// Pictures placed in cells follow a cut. Plan before any cell is written: `dest` maps a moved
+    /// source cell to its target, `overwritten` tells whether a destination cell is replaced.
+    pub fn plan_cut_pictures(
+        &mut self,
+        source: &Sheet,
+        destination: &Sheet,
+        dest: impl Fn(u32, u32) -> Option<(u32, u32)>,
+        overwritten: impl Fn(u32, u32) -> bool,
+    ) {
+        let mut after = std::collections::BTreeMap::new();
+        let mut incoming = Vec::new();
+        for (key, &vm) in source.rich_vm.iter() {
+            if let Some(to) = dest(key.row, key.col) {
+                after.insert((source.identity, (key.row, key.col)), None);
+                incoming.push(((destination.identity, to), Some(vm)));
+            }
+        }
+        for key in destination.rich_vm.keys() {
+            if overwritten(key.row, key.col) {
+                after.insert((destination.identity, (key.row, key.col)), None);
+            }
+        }
+        after.extend(incoming);
+        self.cut_vm.extend(after.into_iter().map(|((sheet, pos), next)| {
+            let sh = if sheet == source.identity { source } else { destination };
+            let before = sh.rich_vm.get(&crate::CellRef::new(pos.0, pos.1)).copied();
+            (sheet, pos, before, next)
+        }));
+    }
+
     /// Install rich text after all cell writes, then retain the before/after states with the cut.
     pub fn install_cut_rich(&mut self, wb: &mut Workbook, edits: Vec<crate::tx::CellRichDelta>) {
         for mut edit in edits {
@@ -609,6 +641,7 @@ impl MoveReferences {
             && self.pasted_cf.is_empty()
             && self.pasted_dv.is_empty()
             && self.cut_rich.is_empty()
+            && self.cut_vm.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
         let table_bytes = self.table.as_ref().map_or(0, |(_, before, after, _)| {
@@ -639,6 +672,8 @@ impl MoveReferences {
             + arcs.bytes()
             + self.pasted_dv.iter().map(PastedValidation::bytes).sum::<usize>()
             + self.cut_rich.capacity()*std::mem::size_of::<(u64,crate::tx::CellRichDelta)>()
+            + self.cut_vm.capacity()
+                * std::mem::size_of::<(u64, (u32, u32), Option<u32>, Option<u32>)>()
             + self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
             + self
                 .names
@@ -836,6 +871,11 @@ impl MoveReferences {
         for (id,d) in &self.cut_rich {
             if let Some(sh)=wb.sheets.iter_mut().find(|sh|sh.identity==*id) {
                 Self::set_runs(sh,d,redo);
+            }
+        }
+        for &(id, pos, before, after) in &self.cut_vm {
+            if let Some(sh) = wb.sheets.iter_mut().find(|sh| sh.identity == id) {
+                super::NoteUndoEdit::apply_vm(sh, pos, if redo { after } else { before });
             }
         }
         for (id, table, col, before, after) in &self.table_calc_cols {

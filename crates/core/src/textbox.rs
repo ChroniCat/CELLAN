@@ -1854,6 +1854,15 @@ fn parse_edit_as_from_open(block: &str) -> AnchorEditAs {
     }
 }
 
+/// `editAs` to write when a two-cell anchor is rebuilt from `block`.
+pub(crate) fn edit_as_of(block: &str) -> &'static str {
+    match parse_edit_as_from_open(block) {
+        AnchorEditAs::TwoCell => "twoCell",
+        AnchorEditAs::OneCell => "oneCell",
+        AnchorEditAs::Absolute => "absolute",
+    }
+}
+
 fn parse_foreign_anchor(block: &str) -> Option<ForeignAnchor> {
     if !is_foreign_shiftable_anchor(block) {
         return None;
@@ -3079,7 +3088,7 @@ fn collect_cnvpr_ids_into(
     }
 }
 
-fn patch_cnvpr_attr(block: &str, key: &str, value: &str) -> String {
+pub(crate) fn patch_cnvpr_attr(block: &str, key: &str, value: &str) -> String {
     if let Some(i) = find_tag_pos(block, "xdr:cNvPr").or_else(|| find_tag_pos(block, "cNvPr"))
         && let Some(gt) = block[i..].find('>').map(|e| i + e)
     {
@@ -3217,7 +3226,11 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
                     // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
                     edited
                 } else {
-                    anchor_xml_in_scope(&list[k], &local_ns)
+                    anchor_xml_in_scope(&list[k], &local_ns).replacen(
+                        "editAs=\"oneCell\"",
+                        &format!("editAs=\"{}\"", edit_as_of(block)),
+                        1,
+                    )
                 };
                 let cur_id = anchor_cnvpr_id(&emitted).unwrap_or(0);
                 if cur_id == 0 || occupied_ids.contains(&cur_id) {

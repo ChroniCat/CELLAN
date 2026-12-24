@@ -5621,6 +5621,23 @@ pub(crate) fn defined_names_with_hidden_xml(
     (out, hidden_set)
 }
 
+/// `_xlnm.*` 内置名称（打印区域、标题行等）的公式。它们不进入 `Workbook::names`。
+pub(crate) fn builtin_name_formulas_xml(xml: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let main_ns = doc.root_element().tag_name().namespace();
+    doc.descendants()
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == main_ns
+                && n.tag_name().name() == "definedName"
+                && n.attribute("name").is_some_and(|name| name.starts_with("_xlnm."))
+        })
+        .map(|n| n.children().filter_map(|c| c.text()).collect())
+        .collect()
+}
+
 /// 覆盖写全部自定义名称，保留 _xlnm.* 内置打印/筛选名称。
 pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) -> Result<()> {
     write_user_names_with_tables(path, names, &crate::FormulaNames::default())

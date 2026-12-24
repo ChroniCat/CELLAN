@@ -203,8 +203,40 @@ impl CutRange {
     ) -> sheetcore::undo::MoveReferences {
         let split_rows = sheetcore::undo::has_row_gaps(self.rows.as_deref())
             || sheetcore::undo::has_row_gaps(self.dest_rows.as_deref());
-        sheetcore::undo::MoveReferences::plan(wb, split_rows, follow_protected, |f, own| {
+        let mut refs = sheetcore::undo::MoveReferences::plan(wb, split_rows, follow_protected, |f, own| {
             self.rewrite(f, own, false, true)
-        })
+        });
+        if !self.pivot_report
+            && let Some(destination) = wb.sheets.iter().find(|sh| sh.name == self.destination_name)
+        {
+            let (r1, c1, r2, c2) = self.rect;
+            let (dr, dc) = self.dest;
+            let height = self.rows.as_ref().map_or(r2 - r1 + 1, |rows| rows.len() as u32);
+            refs.plan_cut_pictures(
+                wb.sheet(self.sheet),
+                destination,
+                |r, c| {
+                    if !(r1..=r2).contains(&r) || !(c1..=c2).contains(&c) {
+                        return None;
+                    }
+                    let index = match &self.rows {
+                        Some(rows) => rows.binary_search(&r).ok()? as u32,
+                        None => r - r1,
+                    };
+                    let row = match &self.dest_rows {
+                        Some(rows) => *rows.get(index as usize)?,
+                        None => dr + index,
+                    };
+                    Some((row, dc + c - c1))
+                },
+                |r, c| {
+                    (dc..=dc + c2 - c1).contains(&c)
+                        && self.dest_rows.as_ref().map_or((dr..dr + height).contains(&r), |rows| {
+                            rows.binary_search(&r).is_ok()
+                        })
+                },
+            );
+        }
+        refs
     }
 }

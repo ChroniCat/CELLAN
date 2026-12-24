@@ -4583,7 +4583,7 @@ impl SheetApp {
                     } else {
                         format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
                     };
-                } else if let Some(total) =
+                } else if let Some((total, _)) =
                     self.apply_special_selection(si, ar, ac, vec![(r1, c1, r2, c2)])
                 {
                     self.status = if en {
@@ -4656,7 +4656,7 @@ impl SheetApp {
                         } else {
                             format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
                         };
-                    } else if let Some(total) =
+                    } else if let Some((total, _)) =
                         self.apply_special_selection(si, ar, ac, vec![(r1, c1, r2, c2)])
                     {
                         self.status = if en {
@@ -4720,7 +4720,7 @@ impl SheetApp {
             }
         };
         if target == SpecialTarget::MergedCells {
-            let filtered = self.filter_selectable_rects_on(si, rects);
+            let (filtered, partial) = self.filter_selectable_rects_on(si, rects);
             let merge_cnt = filtered.len();
             if self.apply_special_selection(si, active_r, active_c, filtered).is_none() {
                 return;
@@ -4730,6 +4730,9 @@ impl SheetApp {
             } else {
                 format!("已选中 {merge_cnt} 个「合并单元格」区域")
             };
+            if partial {
+                self.note_partial_selection();
+            }
             return;
         }
         // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处。
@@ -4737,12 +4740,16 @@ impl SheetApp {
         let Some(selected_count) = self.apply_special_selection(si, active_r, active_c, merged) else {
             return;
         };
+        let (selected_count, partial) = selected_count;
         let shown_count = selected_count.min(count as u64);
         self.status = if en {
             format!("Selected {shown_count} \"{}\" cell(s)", target.label())
         } else {
             format!("已选中 {shown_count} 个「{}」单元格", target.label())
         };
+        if partial {
+            self.note_partial_selection();
+        }
     }
 
     /// 「定位条件」多选：对勾选的可组合条件分别扫描，取并集（去掉重叠）后一次替换选区。
@@ -4807,7 +4814,7 @@ impl SheetApp {
             return;
         }
         let union = union_disjoint_rects(all);
-        let Some(total) =
+        let Some((total, partial)) =
             self.apply_special_selection(si, active_r, active_c, coalesce_special_rects(union))
         else {
             return;
@@ -4818,6 +4825,13 @@ impl SheetApp {
         } else {
             format!("已选中 {total} 个单元格（{}）", detail.join("、"))
         };
+        if partial {
+            self.note_partial_selection();
+        }
+    }
+
+    fn note_partial_selection(&mut self) {
+        self.status = format!("{}。{}", self.status, crate::structural_ops::PARTIAL_SELECTION_MSG);
     }
 
     /// 用定位结果替换选区（首个矩形为主选区，其余进入 `extra_sel`），过滤禁止选择的单元格并写入返回栈。
@@ -4828,11 +4842,11 @@ impl SheetApp {
         active_r: u32,
         active_c: u32,
         rects: Vec<GotoRect>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         if rects.is_empty() {
             return None;
         }
-        let mut filtered = self.filter_selectable_rects_on(si, rects);
+        let (mut filtered, partial) = self.filter_selectable_rects_on(si, rects);
         if filtered.is_empty() {
             self.block_selection();
             return None;
@@ -4850,7 +4864,7 @@ impl SheetApp {
         self.doc.view.extra_sel = rest;
         self.doc.view.bump_extra_sel_rev();
         self.ensure_visible();
-        Some(total)
+        Some((total, partial))
     }
 
     /// 扫描单个可组合定位条件在本表的命中区域，不改动选区与状态栏。

@@ -466,19 +466,53 @@ static WATERMARK_STORE_CACHE: std::sync::Mutex<Option<WatermarkStoreCacheEntry>>
 #[cfg(test)]
 static WATERMARK_DISK_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 因损坏而重置过的水印文件，等界面提示一次。
-static RESET_WATERMARK_STORE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+const WATERMARKS_RESET_MSG: &str =
+    "本机审计见证记录已损坏并重新建立，旧文件另行保留。此前见过的版本暂时无法核对是否被回退";
+const WATERMARKS_UNREADABLE_MSG: &str =
+    "本机审计见证记录暂时无法读取，本次未能核对文件是否被回退";
+const TRUST_RESET_MSG: &str =
+    "本机保存的作者签名指纹已损坏并重新建立，旧文件另行保留。此前信任过的作者需要重新核实";
 
-/// 本机见证记录是否刚因损坏被重置。重置后旧版本回退暂时查不出来，需要告诉用户。
-pub fn take_watermark_store_reset() -> bool {
-    RESET_WATERMARK_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_if(|path| *path == audit_path(WATERMARKS_FILE))
-        .is_some()
+/// 本机审计记录的异常（所在文件与说明），等界面提示一次。
+static STORE_PROBLEMS: std::sync::Mutex<Vec<(PathBuf, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_store_problem(path: &Path, message: &'static str) {
+    let mut problems = STORE_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+    if !problems.iter().any(|(p, m)| p == path && *m == message) {
+        problems.push((path.to_path_buf(), message));
+    }
+}
+
+/// 取出待提示的本机审计记录异常。记录重置或读不到时有些核对做不了，需要告诉用户。
+pub fn take_store_problem_notice() -> Option<String> {
+    let mut problems = STORE_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+    if problems.is_empty() {
+        return None;
+    }
+    let mine = [audit_path(WATERMARKS_FILE), audit_path(TRUST_FILE)];
+    let mut messages = Vec::new();
+    problems.retain(|(path, message)| {
+        let keep = !mine.contains(path);
+        if !keep {
+            messages.push(*message);
+        }
+        keep
+    });
+    (!messages.is_empty()).then(|| messages.join("；"))
 }
 
 impl WatermarkStore {
+    /// 供核验使用：读不到记录时如实登记，避免没有核对却显示正常。
+    /// Callers must hold `AUDIT_STORE_IO_LOCK`.
+    fn load_for_check() -> Self {
+        let store = Self::load();
+        if store.unwritable {
+            note_store_problem(&audit_path(WATERMARKS_FILE), WATERMARKS_UNREADABLE_MSG);
+        }
+        store
+    }
+
     /// Callers must hold `AUDIT_STORE_IO_LOCK`.
     fn load() -> Self {
         Self::load_at(&audit_path(WATERMARKS_FILE))
@@ -556,8 +590,7 @@ impl WatermarkStore {
             // Corrupt JSON/UTF-8 or non-object payload: quarantine the raw bytes before
             // initializing a fresh store; if quarantine fails, refuse to overwrite disk.
             if quarantine_corrupt_store_file(path).is_some() {
-                *RESET_WATERMARK_STORE.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(path.to_path_buf());
+                note_store_problem(path, WATERMARKS_RESET_MSG);
                 return Self::default();
             }
             return Self {
@@ -1019,6 +1052,7 @@ impl TrustStore {
             });
         let Some(val) = parsed else {
             if quarantine_corrupt_store_file(path).is_some() {
+                note_store_problem(path, TRUST_RESET_MSG);
                 return Self::default();
             }
             return Self {
@@ -1281,7 +1315,7 @@ pub fn verify_workbook_full(
     };
 
     let _guard = AuditStoreLockGuard::lock_default();
-    let mut wm_store = WatermarkStore::load();
+    let mut wm_store = WatermarkStore::load_for_check();
 
     // 1. 去中心化防回滚 / 分叉 / 策略降级 / 路径 doc_id 替换水印核验
     let seq = log.head_seq();
@@ -1558,7 +1592,7 @@ pub fn verify_after_clean_save_with_rebind(
     };
 
     let _guard = AuditStoreLockGuard::lock_default();
-    let mut wm_store = WatermarkStore::load();
+    let mut wm_store = WatermarkStore::load_for_check();
 
     let seq = log.head_seq();
     let head_hash = log.head_hash();
@@ -2121,6 +2155,33 @@ mod tests {
         let nfc = Path::new("/Volumes/SharedNAS/財務/レポート_が_Café.xlsx");
         let nfd = Path::new("/Volumes/SharedNAS/財務/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
         assert_eq!(normalized_path_hash(nfc), normalized_path_hash(nfd));
+    }
+
+    #[test]
+    fn c12_damaged_or_unreadable_local_records_are_reported() {
+        let env = crate::test_env::TestEnv::new("audit-store-problems");
+        let app_dir = env.profile().join("CELLAN");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        assert_eq!(take_store_problem_notice(), None);
+
+        std::fs::write(app_dir.join(TRUST_FILE), b"not json").unwrap();
+        std::fs::write(app_dir.join(WATERMARKS_FILE), b"not json").unwrap();
+        {
+            let _guard = AuditStoreLockGuard::lock_default();
+            TrustStore::load();
+            WatermarkStore::load_for_check();
+        }
+        let notice = take_store_problem_notice().expect("both resets are reported");
+        assert!(notice.contains(TRUST_RESET_MSG) && notice.contains(WATERMARKS_RESET_MSG));
+        assert_eq!(take_store_problem_notice(), None, "reported once");
+
+        // 同名文件夹让读取失败，效果等同于文件被占用。
+        std::fs::create_dir(app_dir.join(WATERMARKS_FILE)).unwrap();
+        {
+            let _guard = AuditStoreLockGuard::lock_default();
+            assert!(WatermarkStore::load_for_check().unwritable);
+        }
+        assert_eq!(take_store_problem_notice().as_deref(), Some(WATERMARKS_UNREADABLE_MSG));
     }
 
     #[test]

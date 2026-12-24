@@ -1345,13 +1345,29 @@ impl AiState {
         }
     }
 
+    /// Images load one at a time. Starting another would drop, and so cancel, the current one.
+    pub(crate) fn vision_load_busy(&mut self, doc_uid: u64) -> bool {
+        self.sync_pending_images_for_doc(doc_uid);
+        let busy = self.pending_image_load.is_some();
+        if busy {
+            self.status_hint = crate::i18n::pick(
+                "上一张图片仍在处理，请稍候再添加",
+                "The previous image is still being prepared. Try again in a moment.",
+            )
+            .to_owned();
+        }
+        busy
+    }
+
     pub(crate) fn start_vision_image_file_load(
         &mut self,
         doc_uid: u64,
         path: std::path::PathBuf,
         wake_ctx: Option<egui::Context>,
     ) {
-        self.sync_pending_images_for_doc(doc_uid);
+        if self.vision_load_busy(doc_uid) {
+            return;
+        }
         if self.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
             self.status_hint = crate::i18n::pick(
                 "单轮最多附加 8 张图片",
@@ -1396,7 +1412,9 @@ impl AiState {
         doc_uid: u64,
         wake_ctx: Option<egui::Context>,
     ) {
-        self.sync_pending_images_for_doc(doc_uid);
+        if self.vision_load_busy(doc_uid) {
+            return;
+        }
         if self.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
             self.status_hint = crate::i18n::pick(
                 "单轮最多附加 8 张图片",
@@ -7976,7 +7994,7 @@ impl SheetApp {
         if paste_vision_image && !self.ai.busy {
             self.ai.start_vision_clipboard_load(self.doc_uid, Some(ctx.clone()));
         }
-        if pick_vision_image && !self.ai.busy {
+        if pick_vision_image && !self.ai.busy && !self.ai.vision_load_busy(self.doc_uid) {
             if self.ai.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
                 self.ai.status_hint = crate::i18n::pick(
                     "单轮最多附加 8 张图片",
@@ -13203,6 +13221,45 @@ mod grouped_undo_tests {
             "invoke_ai_quick_action must leave unrelated composer pending_images untouched"
         );
         app.reset_ai_runtime_session();
+    }
+
+    #[test]
+    fn second_vision_image_pick_keeps_the_first_load() {
+        let env = crate::test_env::TestEnv::new("vision-second-pick");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let doc = app.doc_uid;
+        let [first, second] = ["first.png", "second.png"].map(|name| {
+            let path = env.path(name);
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(16, 16))
+                .save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
+            path
+        });
+        app.ai.start_vision_image_file_load(doc, first, Some(ctx.clone()));
+        for clipboard in [false, true] {
+            if clipboard {
+                app.ai.start_vision_clipboard_load(doc, Some(ctx.clone()));
+            } else {
+                app.ai.start_vision_image_file_load(doc, second.clone(), Some(ctx.clone()));
+            }
+            let load = app.ai.pending_image_load.as_ref().unwrap();
+            assert_eq!(load.label, "first.png");
+            assert!(!load.cancel.is_cancelled());
+        }
+        for (count, label) in [(1, "first.png"), (2, "second.png")] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.ai.pending_image_load.is_some() {
+                assert!(std::time::Instant::now() < deadline, "image load timed out");
+                app.ai.poll_pending_vision_image_load(doc, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(app.ai.pending_images.len(), count);
+            assert_eq!(app.ai.pending_images[count - 1].label, label);
+            if count == 1 {
+                app.ai.start_vision_image_file_load(doc, second.clone(), Some(ctx.clone()));
+            }
+        }
     }
 
     #[test]

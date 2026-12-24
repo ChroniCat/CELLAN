@@ -3189,12 +3189,12 @@ pub(crate) fn clear_all(host: &mut impl FillOpHost) {
     clear_rects(host, ClearPart::All);
 }
 
-/// 清空 `ranges` 后失效、且允许写入的联动下级。
+/// 清空 `ranges` 后失效、且允许写入的联动下级，以及因保护或他人锁定而跳过的个数。
 fn stale_cascade_children(
     host: &mut impl FillOpHost,
     si: usize,
     ranges: &[(u32, u32, u32, u32)],
-) -> Vec<(u32, u32)> {
+) -> (Vec<(u32, u32)>, usize) {
     const MAX_PARENTS: usize = 4_096;
     let (stale, status) = {
         let ctx = host.ctx_mut();
@@ -3204,7 +3204,7 @@ fn stale_cascade_children(
             .iter()
             .any(|d| d.cascade_clear && d.kind == sheetcore::dv::DvKind::List)
         {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let proposed: Vec<(u32, u32, sheetcore::model::Value)> = ranges
             .iter()
@@ -3215,20 +3215,19 @@ fn stale_cascade_children(
         let stale = sheetcore::cascade_dv::find_stale_cascade_children(ctx.wb, si, &proposed);
         (stale, ctx.status.clone())
     };
-    let allowed = stale
+    let (allowed, skipped): (Vec<_>, Vec<_>) = stale
         .into_iter()
         .filter(|&(r, c)| {
             !ranges
                 .iter()
                 .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c))
         })
-        .filter(|&(r, c)| {
+        .partition(|&(r, c)| {
             let req = AccessRequirements::for_sheet(si).with_content_rect((r, c, r, c));
             host.preflight_access(&req, "清除内容")
-        })
-        .collect();
+        });
     *host.ctx_mut().status = status;
-    allowed
+    (allowed, skipped.len())
 }
 
 /// 统一的 ClearContents/ClearFormats/ClearAll 命令：整列/整行/全表走 O(sparse) 路径避免爆内存。
@@ -3337,9 +3336,11 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
 
     // 清空联动上级后，各表失效的下级在同一步撤销里一并清空。
     let mut cascade_children = false;
+    let mut skipped_children = 0usize;
     if matches!(part, ClearPart::Contents) {
         for (si, ranges) in &mut targets {
-            let stale = stale_cascade_children(host, *si, ranges);
+            let (stale, skipped) = stale_cascade_children(host, *si, ranges);
+            skipped_children += skipped;
             cascade_children |= !stale.is_empty();
             ranges.extend(stale.into_iter().map(|(r, c)| (r, c, r, c)));
         }
@@ -3368,6 +3369,11 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         ClearPart::Contents => "清除内容",
         ClearPart::Formats => "清除格式",
         ClearPart::All => "清除全部",
+    };
+    let skipped_note = if skipped_children > 0 {
+        format!("（另有 {skipped_children} 个下级受保护或被他人锁定未清空）")
+    } else {
+        String::new()
     };
 
     let mut change_runs = false;
@@ -3665,7 +3671,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 host.audit_note_style_rects(what, si, &rects, undo_id);
             }
             host.set_repeat_action(RepeatAction::Clear(part));
-            *host.ctx_mut().status = format!("已{what}");
+            *host.ctx_mut().status = format!("已{what}{skipped_note}");
         }
         crate::recalc_sched::dispose_large_value(before_sheet);
         return;
@@ -3875,6 +3881,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             return;
         }
         if host.submit_room_paste(original, false, false) {
+            host.ctx_mut().status.push_str(&skipped_note);
             host.set_repeat_action(RepeatAction::Clear(part));
             *host.ctx_mut().last_fill = None;
         }
@@ -3965,7 +3972,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         }
     }
     host.set_repeat_action(RepeatAction::Clear(part));
-    *host.ctx_mut().status = format!("已{what}");
+    *host.ctx_mut().status = format!("已{what}{skipped_note}");
 }
 
 /// 单元格样式库的 5 个预设（真写入 CellStyle）。
@@ -6129,6 +6136,30 @@ mod tests {
             assert_eq!(host.wb.sheet(0).style_of(1, 1), base);
             assert_eq!(host.wb.sheet(0).style_of(3, 1), 0);
         }
+    }
+
+    #[test]
+    fn dragging_a_picture_cell_moves_its_picture_with_undo_and_redo() {
+        let mut host = MockFillHost::new();
+        let picture = || Cell { value: Value::Error(sheetcore::formula::ErrKind::Value), formula: None };
+        let (from, to) = (CellRef::new(0, 0), CellRef::new(1, 1));
+        let sh = host.wb.sheet_mut(0);
+        sh.set(0, 0, picture());
+        sh.set(1, 1, picture());
+        sh.rich_vm.insert(from, 7);
+        sh.rich_vm.insert(to, 9);
+        let bound = |host: &MockFillHost| {
+            let vm = &host.wb.sheet(0).rich_vm;
+            (vm.get(&from).copied(), vm.get(&to).copied())
+        };
+        host.sel = (0, 0);
+        host.sel_end = (0, 0);
+        move_selection_by(&mut host, 1, 1);
+        assert_eq!(bound(&host), (None, Some(7)));
+        assert!(host.undo.undo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
+        assert_eq!(bound(&host), (Some(7), Some(9)));
+        assert!(host.undo.redo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
+        assert_eq!(bound(&host), (None, Some(7)));
     }
 
     #[test]

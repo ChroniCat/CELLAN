@@ -294,6 +294,33 @@ fn frames_popup_pick(app: &mut SheetApp, ctx: &egui::Context, label: &str) -> bo
     true
 }
 
+/// 房间里结果表还没得到确认时，样式表里只多出标色用到的样式。
+#[test]
+fn reconcile_room_report_leaves_only_mark_styles_until_it_is_accepted() {
+    let env = TestEnv::new("reconcile-room-styles");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    for a in [&mut host, &mut guest] {
+        seed(&mut a.wb);
+        a.wb.dirty = false;
+    }
+    let (sheets, before) = (host.wb.sheets.len(), host.wb.styles.len());
+    run(&mut host, |p| p.mark = true).unwrap();
+    assert_eq!(host.wb.sheets.len(), sheets, "结果表还在等确认");
+    let used: std::collections::HashSet<usize> = (0..2)
+        .flat_map(|s| (0..7u32).flat_map(move |r| (0..4u32).map(move |c| (s, r, c))))
+        .map(|(s, r, c)| usize::from(host.wb.sheet(s).style_of(r, c)))
+        .collect();
+    assert!(host.wb.styles.len() > before);
+    for id in before..host.wb.styles.len() {
+        assert!(used.contains(&id), "样式 {id} 没有任何单元格使用");
+    }
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            a.doc.collab.outbox.pending_ops() == 0 && a.wb.sheets.len() == sheets + 2 && marked(&a.wb)
+        })
+    });
+}
+
 /// 房间里：对方占用任何一格时整笔拒绝；标色和结果表都能同步、撤销和重做。
 #[test]
 fn reconcile_real_tcp_lock_commit_undo_and_redo() {

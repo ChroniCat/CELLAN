@@ -4282,6 +4282,7 @@ fn rewrite_single_anchor_fragment(
     };
     let payload = &old[payload_start..frame_end];
     let p = pre;
+    let edit_as = crate::textbox::edit_as_of(old);
     let client_data_suffix = if payload.contains("clientData") {
         String::new()
     } else {
@@ -4297,7 +4298,7 @@ fn rewrite_single_anchor_fragment(
             "<{p}oneCellAnchor{declared}><{p}from><{p}col>{c1}</{p}col><{p}colOff>{col_off}</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>{row_off}</{p}rowOff></{p}from><{p}ext cx=\"{width_emu}\" cy=\"{height_emu}\"/>{payload}{client_data_suffix}</{p}oneCellAnchor>"
         ),
         crate::charts::ChartPlacement::CellFit => format!(
-            "<{p}twoCellAnchor{declared} editAs=\"twoCell\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}{client_data_suffix}</{p}twoCellAnchor>"
+            "<{p}twoCellAnchor{declared} editAs=\"{edit_as}\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}{client_data_suffix}</{p}twoCellAnchor>"
         ),
     }
 }
@@ -4651,6 +4652,22 @@ mod anchor_tests {
         let resized = rewrite_anchor_xml(&moved, 0, (4, 2, 12, 4));
         assert_eq!(resized.matches("<xdr:rowOff>0<").count(), 2);
         roxmltree::Document::parse(&format!("<wsDr>{resized}</wsDr>")).unwrap();
+    }
+
+    #[test]
+    fn resized_charts_and_redrawn_shapes_keep_how_they_follow_cells() {
+        let chart = Chart { anchor: (2, 1, 6, 3), ..Chart::default() };
+        let fixed = anchor_xml(&chart, "rId1", 2).replace("editAs=\"twoCell\"", "editAs=\"absolute\"");
+        let resized = rewrite_anchor_xml(&fixed, 0, (2, 1, 12, 5));
+        assert_eq!(crate::charts::parse_drawing_anchors(&resized)[0].0, (2, 1, 12, 5));
+        assert!(resized.contains("editAs=\"absolute\""), "{resized}");
+
+        let mut shape = crate::textbox::TextBox { id: 2, name: "说明".into(), ..Default::default() };
+        let drawing = crate::textbox::new_drawing_xml(std::slice::from_ref(&shape))
+            .replace("editAs=\"oneCell\"", "editAs=\"absolute\"");
+        shape.rot_deg = 30.0;
+        let redrawn = crate::textbox::rewrite_drawing(&drawing, &[shape]);
+        assert!(redrawn.contains("rot=") && redrawn.contains("editAs=\"absolute\""), "{redrawn}");
     }
 
     #[test]

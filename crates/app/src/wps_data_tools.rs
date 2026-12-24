@@ -1021,6 +1021,7 @@ impl SheetApp {
             }
             batches.push(CellBatchIntent::new(work.sheets[side], writes));
         }
+        let mark_styles = styles.clone();
         // 后台核对期间可能有人加了样式或同名表，按当前状态换算。
         let sheets = if work.report {
             let settled = sheetcore::sheet_split::settle_sheets(
@@ -1071,13 +1072,14 @@ impl SheetApp {
             }
             match append(self) {
                 Ok(entry_id) => {
-                    if !work.mark && entry_id == 0 {
-                        self.wb.styles = previous;
+                    // 排队的结果表自带样式，主持人确认后才登记，这里只留标色用到的。
+                    if entry_id == 0 {
+                        self.wb.styles = mark_styles;
                     }
                 }
                 Err(e) => {
+                    self.wb.styles = mark_styles;
                     if !work.mark {
-                        self.wb.styles = previous;
                         return Err(e);
                     }
                     self.status = format!("已在原表标色，结果表没有加上：{e}");

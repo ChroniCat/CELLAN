@@ -1305,6 +1305,7 @@ pub fn build_standalone_workbook(
             .any(|p| p.data.is_none() && !p.part.is_empty());
         let mut media_src = need_zip.then(|| book.open_media_zip_source()).flatten();
         let mut kept_pics = Vec::with_capacity(sh.pictures.len());
+        let mut unreadable = Vec::new();
         for mut pic in std::mem::take(&mut sh.pictures) {
             if pic.data.is_none()
                 && !pic.part.is_empty()
@@ -1315,6 +1316,23 @@ pub fn build_standalone_workbook(
             }
             if pic.data.is_some() {
                 kept_pics.push(pic);
+            } else if !pic.part.is_empty()
+                && !pic.part.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("NULL"))
+            {
+                unreadable.push(pic);
+            }
+        }
+        if !unreadable.is_empty() {
+            let missing = book.unhydrated_picture_parts();
+            unreadable.retain(|pic| {
+                missing.contains(&pic.part) || media_src.as_mut().is_some_and(|src| src.has_part(&pic.part))
+            });
+            if let Some(first) = unreadable.first() {
+                let name = if first.name.is_empty() { &first.part } else { &first.name };
+                return Err(anyhow!(
+                    "工作表「{orig_name}」有 {} 张图片读取不到（如「{name}」），未导出，以免图片丢失",
+                    unreadable.len()
+                ));
             }
         }
         sh.pictures = kept_pics;
@@ -2423,6 +2441,24 @@ mod tests {
         wb.host_has_open_password = true;
         let out = build_standalone_workbook(&wb, 0, ExportContentMode::PreserveFormulas).unwrap();
         assert!(out.host_has_open_password && !out.has_open_password());
+    }
+
+    #[test]
+    fn standalone_workbook_reports_pictures_it_cannot_read() {
+        let mut wb = sample_workbook(&["带图表", "明细"]);
+        wb.sheets[0].pictures.push(crate::pic::Picture {
+            part: "xl/media/gone.png".into(),
+            name: "公章".into(),
+            ..Default::default()
+        });
+        let err = build_standalone_workbook(&wb, 0, ExportContentMode::PreserveFormulas).unwrap_err();
+        assert!(err.to_string().contains("公章"), "{err:#}");
+        assert!(build_standalone_workbook(&wb, 1, ExportContentMode::PreserveFormulas).is_ok());
+
+        // The placeholder Excel leaves for a picture it lost itself does not block the export.
+        wb.sheets[0].pictures[0].part = "xl/NULL".into();
+        let out = build_standalone_workbook(&wb, 0, ExportContentMode::PreserveFormulas).unwrap();
+        assert!(out.sheets[0].pictures.is_empty());
     }
 
     #[test]

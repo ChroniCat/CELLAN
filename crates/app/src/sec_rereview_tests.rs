@@ -398,6 +398,30 @@ fn h17_h18_room_edits_and_structural_undo_keep_the_real_author() {
 }
 
 #[test]
+fn m3_select_all_reports_when_only_part_of_the_cells_could_be_selected() {
+    let _env = TestEnv::new("sec-rr-partial-selection");
+    let mut app = app();
+    let open = style(&mut app, false, false, None);
+    for r in 0..3 {
+        app.wb.sheet_mut(0).set_style(r * 2, 0, open);
+    }
+    protect(&mut app, 0, ProtPerms { select_locked: false, ..ProtPerms::select_only() });
+    let select_all = |app: &mut SheetApp| {
+        select(app, (0, 0), (0, 0));
+        app.doc.view.extra_sel.clear();
+        crate::structural_ops::select_region_or_all(app);
+        app.status == crate::structural_ops::PARTIAL_SELECTION_MSG
+    };
+    assert!(!select_all(&mut app), "{}", app.status);
+    assert_eq!(app.doc.view.extra_sel.len(), 2, "all three cells are selected");
+
+    for r in 0..5_000 {
+        app.wb.sheet_mut(0).set_style(r * 2, 0, open);
+    }
+    assert!(select_all(&mut app), "{}", app.status);
+}
+
+#[test]
 fn m3_dedup_does_not_expand_the_selection_onto_locked_cells() {
     let _env = TestEnv::new("sec-rr-selection");
     let mut app = app();

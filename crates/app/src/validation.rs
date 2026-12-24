@@ -1535,8 +1535,29 @@ impl SheetApp {
             .then_some("请先选择上级下拉选项")
     }
 
+    /// Whether `raw`, typed into a cascade parent, is one of its options but would read
+    /// differently as a number (`001`, `80%`, a date). Children look up the option text, so it is
+    /// stored as text, as when it is picked from the dropdown.
+    pub(crate) fn typed_cascade_option(&self, r: u32, c: u32, raw: &str) -> bool {
+        let si = self.sheet_idx;
+        let sheet = self.wb.sheet(si);
+        let Some(rule) = dv::find(&sheet.dv, r, c) else {
+            return false;
+        };
+        if rule.kind != dv::DvKind::List || rule.multi_select || raw.is_empty() {
+            return false;
+        }
+        let format = &self.wb.styles.get(sheet.style_of(r, c)).format;
+        let parsed = sheetcore::input_parse::parse_cell_input(raw, format, self.wb.date_system).value;
+        !matches!(parsed, Value::Text(_))
+            && !parsed.with_display_str(|s| s == raw)
+            && sheetcore::cascade_dv::is_cascade_parent_cell(&self.wb, si, r, c)
+            && dv::cached_list_set_wb(&self.wb, si, rule, r, c).is_some_and(|set| set.contains(raw))
+    }
+
     /// Commit a single cell edit together with auto-clearing any stale downstream cascade cells
     /// in ONE atomic single-step transaction (preserving sheet protection & collab locks).
+    /// `style` is the format derived from the typed input, which needs no format permission.
     /// Returns `Ok((cleared_count, skipped_locked_count))` on commit.
     pub(crate) fn commit_single_cell_with_cascade_clear(
         &mut self,
@@ -1547,22 +1568,10 @@ impl SheetApp {
         label: &str,
     ) -> Result<(usize, usize), ()> {
         let si = self.sheet_idx;
-        let allow_format = self
-            .wb
-            .sheet(si)
-            .protection
-            .as_ref()
-            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatCells));
-        let style = style.filter(|_| allow_format);
         let stale = sheetcore::cascade_dv::preview_cell_value_for_cascade(&self.wb, si, r, c, &cell)
             .map(|v| sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &[(r, c, v)]))
             .unwrap_or_default();
-        let mut writes = vec![sheetcore::tx::CellWrite {
-            row: r,
-            col: c,
-            cell: Some(cell),
-            style,
-        }];
+        let mut writes = vec![sheetcore::tx::CellWrite::cell(r, c, cell)];
         let mut cleared = 0usize;
         let mut skipped_locked = 0usize;
         for (sr, sc) in stale {
@@ -1583,7 +1592,7 @@ impl SheetApp {
             }
         }
         let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
-        match self.execute_cell_batch_edit(intent, label, (si, r, c)) {
+        match self.execute_typed_cell_batch(intent, style, label, (si, r, c)) {
             Ok(_) => Ok((cleared, skipped_locked)),
             Err(_) => Err(()),
         }

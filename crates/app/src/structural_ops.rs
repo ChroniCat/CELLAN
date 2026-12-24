@@ -423,11 +423,12 @@ pub(crate) trait StructuralOpsHost {
     }
     fn sel_blocked_at(&self, r: u32, c: u32) -> bool;
     fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool;
+    /// 第二个返回值为真：允许选择的单元格没有全部列出。
     fn filter_selectable_rects(
         &self,
         rects: Vec<(u32, u32, u32, u32)>,
-    ) -> Vec<(u32, u32, u32, u32)> {
-        rects
+    ) -> (Vec<(u32, u32, u32, u32)>, bool) {
+        (rects, false)
     }
     fn local_has_any_locked_on(&self, _sheet: usize, _rect: (u32, u32, u32, u32)) -> bool {
         false
@@ -7734,6 +7735,10 @@ pub(crate) fn advance_active(host: &mut impl StructuralOpsHost, dr: i32, dc: i32
     ensure_visible(host);
 }
 
+/// 选区被拆得太碎、只能列出一部分时的提示，避免后续删除或复制漏掉单元格却没人知道。
+pub(crate) const PARTIAL_SELECTION_MSG: &str =
+    "允许选择的单元格过于分散，只选中了其中一部分，后续操作不会作用于其余单元格";
+
 /// Ctrl+A：第一次选当前数据区域（落在透视表内时精准选中该透视表完整区域），第二次在已选整块时选全表（Excel 的两段行为）。
 pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
     host.commit_edit();
@@ -7770,10 +7775,10 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
     };
     let (r1, c1, r2, c2) = region;
     let region_blocked = host.rect_sel_blocked((r1, c1), (r2, c2));
-    let filtered_region = if region_blocked {
+    let (filtered_region, region_partial) = if region_blocked {
         host.filter_selectable_rects(vec![region])
     } else {
-        vec![region]
+        (vec![region], false)
     };
     let already_region = if !region_blocked {
         cur == region
@@ -7794,7 +7799,7 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
             ctx.view.scroll = Vec2::ZERO;
             *ctx.status = "已选择整个工作表".into();
         } else {
-            let filtered_sheet = host.filter_selectable_rects(vec![whole_sheet]);
+            let (filtered_sheet, partial) = host.filter_selectable_rects(vec![whole_sheet]);
             if let Some((&first, rest)) = filtered_sheet.split_first() {
                 let ctx = host.ctx_mut();
                 *ctx.sel = (first.0, first.1);
@@ -7802,7 +7807,11 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
                 ctx.view.extra_sel = rest.to_vec();
                 ctx.view.bump_extra_sel_rev();
                 *ctx.nav_rect = None;
-                *ctx.status = "已选择工作表中允许选择的单元格".into();
+                *ctx.status = if partial {
+                    PARTIAL_SELECTION_MSG.into()
+                } else {
+                    "已选择工作表中允许选择的单元格".into()
+                };
                 ensure_visible(host);
             } else {
                 host.block_selection();
@@ -7818,7 +7827,9 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
             ctx.view.extra_sel = rest.to_vec();
             ctx.view.bump_extra_sel_rev();
             *ctx.nav_rect = None;
-            *ctx.status = if region_blocked {
+            *ctx.status = if region_partial {
+                PARTIAL_SELECTION_MSG.into()
+            } else if region_blocked {
                 "已选择当前区域中允许选择的单元格".into()
             } else if is_pivot {
                 format!("已选择整个透视表 {}:{}", cell_name(r1, c1), cell_name(r2, c2))

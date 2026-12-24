@@ -21817,6 +21817,7 @@ mod array_edit_tests {
             crate::tx::TxIntent::DiagonalHeader {
                 sheet: 0,
                 plan: Box::new(plan),
+                anchor_granted: false,
             },
             (0, 0, 0),
         )

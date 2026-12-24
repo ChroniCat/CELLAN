@@ -1366,7 +1366,7 @@ impl Workbook {
                 if changed {
                     sh.bump_display_style_revision();
                 }
-                (changed, false)
+                (changed, changed && !self.calc_manual && self.reads_formula_text())
             }
             SheetMetaKind::WorkbookProtection { after, .. } => {
                 if sheet != 0
@@ -1460,6 +1460,28 @@ mod tests {
         tx::{RecalcScope, TxCollabPayload, WorkbookTx},
         undo::UndoStack,
     };
+
+    #[test]
+    fn h9_protection_from_a_peer_recalculates_formulatext() {
+        let mut wb = Workbook::new_blank();
+        let protection = |on: bool| SheetMetaKind::SheetProtection {
+            before: None,
+            after: on.then(Box::default),
+            before_ranges: Vec::new(),
+            after_ranges: Vec::new(),
+            password: None,
+        };
+        assert_eq!(wb.apply_remote_peer_eq_meta(0, &protection(true)), (true, false));
+        assert_eq!(wb.apply_remote_peer_eq_meta(0, &protection(false)), (true, false));
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            crate::Cell { value: crate::Value::Empty, formula: Some("=FORMULATEXT(B1)".into()) },
+        );
+        assert_eq!(wb.apply_remote_peer_eq_meta(0, &protection(true)), (true, true));
+        assert_eq!(wb.apply_remote_peer_eq_meta(0, &protection(true)), (false, false));
+        assert_eq!(wb.apply_remote_peer_eq_meta(0, &protection(false)), (true, true));
+    }
 
     #[test]
     fn h9_protecting_a_sheet_recalculates_formulatext() {
