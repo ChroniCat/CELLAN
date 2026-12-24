@@ -337,6 +337,7 @@ struct OpenFilterSections {
 
 #[derive(Clone)]
 struct InFlightFilterScan {
+    sheet: u64,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     permit: std::sync::Weak<()>,
 }
@@ -360,6 +361,7 @@ fn cancel_and_clear_popup_caches(ctx: &egui::Context, popup_id: egui::Id) {
         let in_flight = data.get_temp::<InFlightFilterScan>(slot);
         data.remove::<std::sync::Arc<FilterLabels>>(popup_id);
         data.remove::<InFlightFilterScan>(slot);
+        data.remove::<std::sync::Weak<()>>(slot);
         data.remove::<OpenFilterSections>(open_sections_id);
         (cached, in_flight)
     });
@@ -442,16 +444,18 @@ impl FilterLabels {
         rd: &FramePipelineRef<'_>,
     ) -> std::sync::Arc<Self> {
         use std::sync::{
-            Arc,
+            Arc, Weak,
             atomic::AtomicBool,
         };
         let sh = rd.wb.sheet(rd.sheet_idx);
         let slot = id.with(FILTER_IN_FLIGHT_KEY);
-        let (cached, in_flight) = ctx.data(|data| {
-            (
-                data.get_temp::<Arc<Self>>(id),
-                data.get_temp::<InFlightFilterScan>(slot),
-            )
+        let (cached, in_flight, external_pending) = ctx.data(|data| {
+            let cached = data.get_temp::<Arc<Self>>(id);
+            let in_flight = data.get_temp::<InFlightFilterScan>(slot);
+            let external_pending = data
+                .get_temp::<Weak<()>>(slot)
+                .is_some_and(|permit| permit.strong_count() != 0);
+            (cached, in_flight, external_pending)
         });
         if let Some(cache) = cached.as_ref()
             && !cache.is_cancelled()
@@ -473,10 +477,13 @@ impl FilterLabels {
             return cache.clone();
         }
         // Cancel any stale/superseded in-flight scan so switching sheets, changing filters,
-        // or opening a different workbook's popup is never blocked by an old scan.
+        // or opening a different workbook's popup never keeps obsolete work running.
         if let Some(old) = cached {
             old.cancel();
         }
+        let same_sheet_running = in_flight
+            .as_ref()
+            .is_some_and(|scan| scan.sheet == sh.identity && scan.is_running());
         if let Some(old_scan) = in_flight {
             old_scan.cancel();
         }
@@ -501,11 +508,22 @@ impl FilterLabels {
             .map(|(r, cols)| u64::from(r.2.saturating_sub(r.0)) * cols.len() as u64)
             .sum::<u64>();
         if rows > 2048 {
+            if external_pending || same_sheet_running {
+                // Never cache an unsubmitted request, and drop any stale cached entry so the
+                // popup stays in the loading state until the active same-sheet scan exits.
+                ctx.data_mut(|data| {
+                    data.remove::<Arc<Self>>(id);
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return cache;
+            }
             let permit = Arc::new(());
             ctx.data_mut(|data| {
+                data.remove::<Weak<()>>(slot);
                 data.insert_temp(
                     slot,
                     InFlightFilterScan {
+                        sheet: sh.identity,
                         cancel,
                         permit: Arc::downgrade(&permit),
                     },
@@ -518,16 +536,16 @@ impl FilterLabels {
             let worker = cache.clone();
             let wake = ctx.clone();
             crate::bg_gate::spawn_named("cellan-frame-pipeline-status-feedback", move || {
-                let finished = worker.load(&sheet, &styles);
+                let _ = worker.load(&sheet, &styles);
                 drop(permit);
-                if finished && !worker.is_cancelled() {
-                    wake.request_repaint();
-                }
+                wake.request_repaint();
             });
         } else {
-            ctx.data_mut(|data| {
-                data.remove::<InFlightFilterScan>(slot);
-            });
+            if !same_sheet_running {
+                ctx.data_mut(|data| {
+                    data.remove::<InFlightFilterScan>(slot);
+                });
+            }
             let _ = cache.load(sh, &rd.wb.styles);
             ctx.data_mut(|data| data.insert_temp(id, cache.clone()));
         }
@@ -968,17 +986,19 @@ mod tests {
         assert!(cancelled.labels.get().is_none());
 
         // 2) Same unchanged active request (>2048 rows) deduplicates in-flight scan
-        let app_a = make_filtered_app(&ctx, 3000, 3);
-        let sh_a = app_a.wb.sheet(0);
+        let mut app_a = make_filtered_app(&ctx, 3000, 3);
+        let sh_a_id = app_a.wb.sheet(0).identity;
         let cancel_a = Arc::new(AtomicBool::new(false));
         let held_permit_a = Arc::new(());
         let cached_a = Arc::new(FilterLabels {
-            sheet: sh_a.identity,
-            cells: sh_a.cell_version().clone(),
-            styles: sh_a.display_style_revision(),
-            merges: sh_a.merges_revision(),
+            sheet: sh_a_id,
+            cells: app_a.wb.sheet(0).cell_version().clone(),
+            styles: app_a.wb.sheet(0).display_style_revision(),
+            merges: app_a.wb.sheet(0).merges_revision(),
             dates: app_a.wb.date_system,
-            sets: sh_a
+            sets: app_a
+                .wb
+                .sheet(0)
                 .filters()
                 .filter(|f| !f.allows.is_empty())
                 .map(|f| (f.range, f.allows.clone()))
@@ -991,6 +1011,7 @@ mod tests {
             d.insert_temp(
                 slot,
                 InFlightFilterScan {
+                    sheet: sh_a_id,
                     cancel: cancel_a.clone(),
                     permit: Arc::downgrade(&held_permit_a),
                 },
@@ -1003,15 +1024,43 @@ mod tests {
         );
         assert!(!cancel_a.load(Ordering::Acquire));
 
-        // 3) Switching to a DIFFERENT workbook while Workbook A's permit is STILL held alive
-        //    must cancel Workbook A's scan and immediately launch + finish Workbook B's scan
-        let app_b = make_filtered_app(&ctx, 3000, 3);
-        assert_ne!(app_a.wb.sheet(0).identity, app_b.wb.sheet(0).identity);
-        let labels_b = FilterLabels::for_popup(&ctx, popup_id, &app_b.ctx());
+        // 3) Same-sheet edit while in-flight scan is still running cancels the old scan and
+        //    defers without stacking a second concurrent scan or caching an unsubmitted request
+        app_a.wb.sheets[0].set(
+            2,
+            0,
+            Cell {
+                value: Value::Text("edited_val".into()),
+                formula: None,
+            },
+        );
+        let deferred_same_sheet = FilterLabels::for_popup(&ctx, popup_id, &app_a.ctx());
         assert!(
             cancel_a.load(Ordering::Acquire),
-            "switching workbooks must cancel the previous in-flight FilterLabels scan"
+            "same-sheet edit must cancel the superseded in-flight scan"
         );
+        assert!(
+            deferred_same_sheet.labels.get().is_none(),
+            "deferred same-sheet request must not start a stacked scan while old permit is held"
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<Arc<FilterLabels>>(popup_id).is_none()),
+            "deferred same-sheet request must remove stale cached entry and never cache unsubmitted request"
+        );
+        assert!(
+            ctx.data(|d| {
+                d.get_temp::<InFlightFilterScan>(slot)
+                    .is_some_and(|s| s.sheet == sh_a_id && s.is_running())
+            }),
+            "slot must stay intact while the cancelled same-sheet scan is still winding down"
+        );
+
+        // 4) Switching to a DIFFERENT workbook while Workbook A's permit is STILL held alive
+        //    must not be blocked and must immediately launch + finish Workbook B's scan
+        let app_b = make_filtered_app(&ctx, 3000, 3);
+        let sh_b_id = app_b.wb.sheet(0).identity;
+        assert_ne!(sh_a_id, sh_b_id);
+        let labels_b = FilterLabels::for_popup(&ctx, popup_id, &app_b.ctx());
         assert!(!Arc::ptr_eq(&cached_a, &labels_b));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while labels_b.labels.get().is_none() && std::time::Instant::now() < deadline {
@@ -1023,20 +1072,48 @@ mod tests {
         );
         drop(held_permit_a);
 
-        // 4) clear_on_start closes the popup, cancels any in-flight scan, and releases ctx.data caches
+        // 5) External `Weak<()>` slot compatibility (used by deterministic loading-state tests):
+        //    holding a `Weak<()>` at `slot` defers without spawning or caching an unsubmitted request,
+        //    and dropping it immediately allows the scan to launch and complete.
+        let ext_permit = Arc::new(());
+        ctx.data_mut(|d| {
+            d.insert_temp(slot, Arc::downgrade(&ext_permit));
+        });
+        let app_ext = make_filtered_app(&ctx, 3000, 3);
+        let deferred_ext = FilterLabels::for_popup(&ctx, popup_id, &app_ext.ctx());
+        assert!(deferred_ext.labels.get().is_none());
+        assert!(
+            ctx.data(|d| d.get_temp::<Arc<FilterLabels>>(popup_id).is_none()),
+            "external Weak<()> deferral must not cache an unsubmitted request"
+        );
+        drop(ext_permit);
+        let launched_ext = FilterLabels::for_popup(&ctx, popup_id, &app_ext.ctx());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while launched_ext.labels.get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            launched_ext.labels.get().is_some(),
+            "releasing external Weak<()> must allow FilterLabels scan to launch and complete"
+        );
+
+        // 6) clear_on_start closes the popup, cancels any in-flight scan, and releases ctx.data caches
         let cancel_c = Arc::new(AtomicBool::new(false));
         let held_permit_c = Arc::new(());
+        let ext_permit_c = Arc::new(());
         ctx.memory_mut(|m| m.open_popup(popup_id));
         ctx.data_mut(|d| {
             d.insert_temp(
                 slot,
                 InFlightFilterScan {
+                    sheet: sh_b_id,
                     cancel: cancel_c.clone(),
                     permit: Arc::downgrade(&held_permit_c),
                 },
             );
+            d.insert_temp(slot, Arc::downgrade(&ext_permit_c));
             let mut open = OpenFilterSections {
-                sheet: app_b.wb.sheet(0).identity,
+                sheet: sh_b_id,
                 sections: HashSet::new(),
             };
             open.sections.insert(((0, 0, 3000, 1), 0, "values"));
@@ -1061,6 +1138,10 @@ mod tests {
             "clear_on_start must remove InFlightFilterScan from ctx.data"
         );
         assert!(
+            ctx.data(|d| d.get_temp::<std::sync::Weak<()>>(slot).is_none()),
+            "clear_on_start must remove Weak<()> permit from ctx.data"
+        );
+        assert!(
             ctx.data(|d| {
                 d.get_temp::<OpenFilterSections>(popup_id.with(FILTER_OPEN_SECTIONS_KEY))
                     .is_none()
@@ -1068,5 +1149,6 @@ mod tests {
             "clear_on_start must remove OpenFilterSections from ctx.data"
         );
         drop(held_permit_c);
+        drop(ext_permit_c);
     }
 }
