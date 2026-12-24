@@ -202,12 +202,10 @@ impl SheetApp {
                 .map(|(s, e, n, a)| (Some((s, e)), n, a))
         } else {
             let (r, c) = self.sel;
-            let sh = self.wb.sheet(self.sheet_idx);
-            let hidden = sh.protection.is_some()
-                && self.wb.styles.get(sh.style_of(r, c)).hidden;
-            if hidden {
+            if self.wb.is_formula_hidden(self.sheet_idx, r, c) {
                 None
             } else {
+                let sh = self.wb.sheet(self.sheet_idx);
                 sh.formula_of(r, c)
                     .map(|f| sheetcore::xlinks::display_formula(&self.wb, f))
                     .and_then(|disp| parse_outer_formula_call(&disp))
@@ -1040,42 +1038,14 @@ impl SheetApp {
             self.dialogs.formula.xlink_dlg = false;
         }
         if let Some(i) = change {
-            if !offline_binary && i < self.wb.links.len() && !self.edit_blocked() {
+            if self.can_change_external_link_source(i) {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(tr("Excel 工作簿", "Excel Workbooks"), &["xlsx", "xlsm", "xls"])
                     .pick_file()
                 {
-                    recent::touch(&p);
-                    self.app.recent_cache = None;
-                    let Some((target,absolute))=Self::xlink_file_targets(self.wb.path.as_deref(),&p) else {
-                        self.status = tr(
-                            "文件路径无法写入工作簿外部关系",
-                            "Cannot store this file path as an external workbook relationship",
-                        )
-                        .into();
-                        return;
-                    };
-                    let link_idx = self.wb.links[i].index;
-                    let before_links = self.wb.capture_external_links();
-                    let was_shared = self.only_shared_cell_edits();
-                    {
-                        let l = &mut self.wb.links[i];
-                        l.target = target;
-                        l.abs = Some(absolute);
-                        l.cache.clear();
-                        l.refreshed = true; // persist the cleared cache even when the new source cannot be read
+                    if let Some(link_idx) = self.change_external_link_source(i, p) {
+                        refresh = Some(Some(link_idx));
                     }
-                    self.app.xlink_stamps.remove(&(uid, link_idx));
-                    self.app.xlink_tab_gens.remove(&(uid, link_idx));
-                    self.app.xlink_tab_uids.remove(&(uid, link_idx));
-                    self.app.xlink_resolved.insert((uid, link_idx), Some(p));
-                    self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
-                    self.sync_external_links_meta(before_links, was_shared);
-                    self.app.xlink_bg_rx = None;
-                    // A missing or empty replacement source must not leave formulas
-                    // displaying values from the old workbook.
-                    self.request_silent_bg_recalc();
-                    refresh = Some(Some(link_idx));
                 }
             }
         }
@@ -1093,5 +1063,185 @@ impl SheetApp {
         if !open {
             self.dialogs.formula.xlink_dlg = false;
         }
+    }
+
+    /// 预检是否允许更改第 `i` 个外部链接的源文件：
+    /// 校验离线二进制模式、编辑冻结、工作簿结构保护、全工作簿引用单元格的跨表写入保护与协作同步准入。
+    pub(crate) fn can_change_external_link_source(&mut self, i: usize) -> bool {
+        let tr = crate::i18n::pick;
+        if crate::doc_io::xlinks::is_offline_binary_xlinks(&self.wb)
+            || i >= self.wb.links.len()
+            || self.edit_blocked()
+        {
+            return false;
+        }
+        if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+            self.status = tr(
+                "工作簿结构受保护，无法更改外部链接源",
+                "Workbook structure is protected; cannot change external link source",
+            )
+            .into();
+            return false;
+        }
+        let change_lbl = tr("更改外部链接源", "Change External Link Source");
+        let affected_by_sheet = sheetcore::xlinks::break_link_affected_cells(&self.wb, i);
+        for (si, coords) in &affected_by_sheet {
+            if !self.write_preflight_on(*si, coords, change_lbl) {
+                return false;
+            }
+        }
+        if self.net.is_some() || self.doc.collab.room_lost {
+            let (before, removed_before) = self.wb.capture_external_links();
+            let probe_kind = sheetcore::sync::SheetMetaKind::ExternalLinks {
+                before: before.clone(),
+                after: before,
+                removed_before,
+                removed_after: removed_before,
+            };
+            let sendable = !self.doc.collab.room_lost
+                && self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.can_send_peer_eq_meta(0, &probe_kind));
+            if !sendable {
+                self.status = tr(
+                    "当前协作房间无法同步外部链接变更，请退出共享后再更改源",
+                    "This shared session cannot sync external links. Leave it to change link source",
+                )
+                .into();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 校验并应用外部链接新源文件（返回成功更新后的 `link_idx`，供刷新源缓存使用）。
+    pub(crate) fn change_external_link_source(&mut self, i: usize, p: PathBuf) -> Option<usize> {
+        let tr = crate::i18n::pick;
+        if !self.can_change_external_link_source(i) {
+            return None;
+        }
+        let Some((target, absolute)) = Self::xlink_file_targets(self.wb.path.as_deref(), &p) else {
+            self.status = tr(
+                "文件路径无法写入工作簿外部关系",
+                "Cannot store this file path as an external workbook relationship",
+            )
+            .into();
+            return None;
+        };
+        let before_links = self.wb.capture_external_links();
+        if self.net.is_some() || self.doc.collab.room_lost {
+            let mut after = before_links.0.clone();
+            if let Some(l) = after.get_mut(i) {
+                l.target = target.clone();
+                l.abs = Some(absolute.clone());
+                l.cache.clear();
+                l.refreshed = true;
+            }
+            let kind = sheetcore::sync::SheetMetaKind::ExternalLinks {
+                before: before_links.0.clone(),
+                after,
+                removed_before: before_links.1,
+                removed_after: before_links.1,
+            };
+            let sendable = !self.doc.collab.room_lost
+                && self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.can_send_peer_eq_meta(0, &kind));
+            if !sendable {
+                self.status = tr(
+                    "当前协作房间无法同步外部链接变更，请退出共享后再更改源",
+                    "This shared session cannot sync external links. Leave it to change link source",
+                )
+                .into();
+                return None;
+            }
+        }
+        recent::touch(&p);
+        self.app.recent_cache = None;
+        let uid = self.doc_uid;
+        let link_idx = self.wb.links[i].index;
+        let was_shared = self.only_shared_cell_edits();
+        {
+            let l = &mut self.wb.links[i];
+            l.target = target;
+            l.abs = Some(absolute);
+            l.cache.clear();
+            l.refreshed = true; // persist the cleared cache even when the new source cannot be read
+        }
+        self.app.xlink_stamps.remove(&(uid, link_idx));
+        self.app.xlink_tab_gens.remove(&(uid, link_idx));
+        self.app.xlink_tab_uids.remove(&(uid, link_idx));
+        self.app.xlink_resolved.insert((uid, link_idx), Some(p));
+        self.finish_post_mutation_effects(
+            &sheetcore::tx::RecalcScope::None,
+            false,
+            true,
+            false,
+            None,
+        );
+        self.sync_external_links_meta(before_links, was_shared);
+        self.app.xlink_bg_rx = None;
+        // A missing or empty replacement source must not leave formulas
+        // displaying values from the old workbook.
+        self.request_silent_bg_recalc();
+        Some(link_idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h12_change_external_link_source_enforces_cross_sheet_and_structure_protection() {
+        let _env = crate::test_env::TestEnv::new("h12-xlink-change-source");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.path = Some(_env.path("host.xlsx"));
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        app.wb.links.push(sheetcore::xlinks::ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "old_source.xlsx".into(),
+            abs: Some(_env.path("old_source.xlsx").to_string_lossy().into_owned()),
+            sheets: vec!["Data".into()],
+            cache: Default::default(),
+            defined_names: Default::default(),
+            refreshed: false,
+        });
+        app.wb.sheet_mut(1).set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(10.0),
+                formula: Some("=[1]Data!A1".into()),
+            },
+        );
+        app.sheet_idx = 0; // Active sheet is unprotected Sheet1!
+        let new_src = _env.path("new_source.xlsx");
+
+        // 1) Sheet2 (referencing [1]) is protected -> blocked even though Sheet1 is unprotected!
+        app.wb.sheet_mut(1).protection = Some(sheetcore::protection::SheetProtection::default());
+        assert!(!app.can_change_external_link_source(0));
+        assert!(app.change_external_link_source(0, new_src.clone()).is_none());
+        assert_eq!(app.wb.links[0].target, "old_source.xlsx");
+
+        // 2) Unprotect Sheet2, but enable workbook structure protection -> blocked!
+        app.wb.sheet_mut(1).protection = None;
+        app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(!app.can_change_external_link_source(0));
+        assert!(app.change_external_link_source(0, new_src.clone()).is_none());
+        assert_eq!(app.wb.links[0].target, "old_source.xlsx");
+
+        // 3) Clear workbook protection -> Change Source succeeds!
+        app.wb.protection = None;
+        assert!(app.can_change_external_link_source(0));
+        assert_eq!(app.change_external_link_source(0, new_src), Some(1));
+        assert_eq!(app.wb.links[0].target, "new_source.xlsx");
     }
 }

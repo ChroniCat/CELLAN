@@ -346,6 +346,7 @@ impl SheetApp {
             .into_iter()
             .map(|i| wb.sheet(i).search_snapshot())
             .collect();
+        let styles = wb.styles.clone();
         let query_owned = query.to_owned();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -354,7 +355,8 @@ impl SheetApp {
         if let Err(error) = std::thread::Builder::new()
             .name("ai-search-cells".into())
             .spawn(move || {
-                let output = search_snapshots(&query_owned, snapshots, Some(&worker_cancel));
+                let output =
+                    search_snapshots(&query_owned, snapshots, &styles, Some(&worker_cancel));
                 let _ = tx.send(output);
                 wake.request_repaint();
             })
@@ -1324,6 +1326,15 @@ impl PreparedSearchQuery {
 
     #[inline]
     pub(super) fn matches_cell(&self, cell: &sheetcore::model::Cell) -> bool {
+        self.matches_cell_with_hidden(cell, false)
+    }
+
+    #[inline]
+    pub(super) fn matches_cell_with_hidden(
+        &self,
+        cell: &sheetcore::model::Cell,
+        formula_hidden: bool,
+    ) -> bool {
         let val_hit = match &cell.value {
             Value::Empty => false,
             Value::Number(n) => self.matches_number(*n),
@@ -1339,6 +1350,9 @@ impl PreparedSearchQuery {
         };
         if val_hit {
             return true;
+        }
+        if formula_hidden {
+            return false;
         }
         match cell.formula.as_deref() {
             Some(f) if !f.is_empty() => self.matches_str(f),
@@ -1395,7 +1409,9 @@ impl WorkbookToolView<'_> {
                             "cell": cell_name(rr, cc),
                             "value": disp,
                         });
-                        if let Some(f) = &cell.formula {
+                        if let Some(f) = &cell.formula
+                            && !self.wb.is_formula_hidden(si, rr, cc)
+                        {
                             item["formula"] = json!(format!("={f}"));
                         }
                         if !st.format.is_empty() {
@@ -1472,8 +1488,9 @@ impl WorkbookToolView<'_> {
         let mut has_more = false;
         for si in sheets {
             let sh = self.wb.sheet(si);
-            let scanned = scan_sheet_search_bands(sh, &prepared, &mut hits, None, None)
-                .expect("non-cancelable sync search cannot abort");
+            let scanned =
+                scan_sheet_search_bands(sh, &self.wb.styles, &prepared, &mut hits, None, None)
+                    .expect("non-cancelable sync search cannot abort");
             if scanned != u32::MAX {
                 has_more = true;
                 break;
@@ -1598,6 +1615,7 @@ type SearchBandMap = std::collections::BTreeMap<u32, Vec<(u32, u32, String, Opti
 /// Only background reads that will be checked for drift retain full bands.
 fn scan_sheet_search_bands(
     sh: &sheetcore::model::Sheet,
+    styles: &sheetcore::style::StyleTable,
     prepared: &PreparedSearchQuery,
     hits: &mut Vec<JsonValue>,
     mut bands: Option<&mut SearchBandMap>,
@@ -1619,14 +1637,17 @@ fn scan_sheet_search_bands(
         for (cr, cell) in
             sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
         {
-            if !prepared.matches_cell(cell.as_ref()) {
+            let formula_hidden = sh.is_formula_hidden(styles, cr.row, cr.col);
+            if !prepared.matches_cell_with_hidden(cell.as_ref(), formula_hidden) {
                 continue;
             }
             if hits.len() == SEARCH_HIT_LIMIT {
                 return Some(b);
             }
             let value = cell.value.display();
-            let formula = cell.formula.as_deref().map(|s| format!("={s}"));
+            let formula = (!formula_hidden)
+                .then(|| cell.formula.as_deref().map(|s| format!("={s}")))
+                .flatten();
             hits.push(json!({
                 "sheet": sh.name,
                 "cell": cell_name(cr.row, cr.col),
@@ -1667,9 +1688,15 @@ pub(super) fn verify_or_update_search_cache(
             .zip(state.entries.iter())
             .all(|(&si, entry)| {
                 let sh = wb.sheet(si);
+                let prot_now = sh.protection.as_ref().is_some_and(|p| p.sheet);
+                let prot_was = entry.snapshot.protection.as_ref().is_some_and(|p| p.sheet);
                 sh.identity == entry.identity
                     && sh.name == entry.snapshot.name
                     && sh.cell_version() == entry.snapshot.cell_version()
+                    && prot_now == prot_was
+                    && (!prot_now
+                        || sh.display_style_revision()
+                            == entry.snapshot.display_style_revision())
             })
     {
         return SearchVerifyOutcome::Computed {
@@ -1706,7 +1733,13 @@ pub(super) fn verify_or_update_search_cache(
             next_entries.push(entry);
             continue;
         };
-        let same_ver = sh.cell_version() == entry.snapshot.cell_version();
+        let prot_now = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        let prot_was = entry.snapshot.protection.as_ref().is_some_and(|p| p.sheet);
+        let same_prot_and_styles = prot_now == prot_was
+            && (!prot_now
+                || sh.display_style_revision() == entry.snapshot.display_style_revision());
+        let same_ver =
+            sh.cell_version() == entry.snapshot.cell_version() && same_prot_and_styles;
         if same_ver && entry.scanned_bands > last_band {
             for band_vec in entry.bands.values() {
                 for (r, c, val, form) in band_vec {
@@ -1736,6 +1769,7 @@ pub(super) fn verify_or_update_search_cache(
             let band_end = band_start.saturating_add(SEARCH_BAND_ROWS - 1);
             let rect = [(band_start, 0, band_end, u32::MAX)];
             let reuse_band = b < entry.scanned_bands
+                && same_prot_and_styles
                 && (same_ver
                     || (sh.same_cells_in(&entry.snapshot, &rect, false)
                         && sh.same_cells_in(&entry.snapshot, &rect, true)));
@@ -1752,12 +1786,15 @@ pub(super) fn verify_or_update_search_cache(
                 for (cr, cell) in
                     sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
                 {
-                    if prepared.matches_cell(cell.as_ref()) {
+                    let formula_hidden = sh.is_formula_hidden(&wb.styles, cr.row, cr.col);
+                    if prepared.matches_cell_with_hidden(cell.as_ref(), formula_hidden) {
                         band_hits.push((
                             cr.row,
                             cr.col,
                             cell.value.display(),
-                            cell.formula.as_deref().map(|s| format!("={s}")),
+                            (!formula_hidden)
+                                .then(|| cell.formula.as_deref().map(|s| format!("={s}")))
+                                .flatten(),
                         ));
                         if band_hits.len() > SEARCH_HIT_LIMIT {
                             break;
@@ -1810,6 +1847,7 @@ pub(super) fn verify_or_update_search_cache(
 fn search_snapshots(
     query: &str,
     snapshots: Vec<sheetcore::model::Sheet>,
+    styles: &sheetcore::style::StyleTable,
     cancel: Option<&AtomicBool>,
 ) -> SearchWorkerOutput {
     let prepared = PreparedSearchQuery::new(query);
@@ -1818,8 +1856,14 @@ fn search_snapshots(
     let mut entries = Vec::new();
     for sh in snapshots {
         let mut bands = SearchBandMap::new();
-        let scanned_bands =
-            scan_sheet_search_bands(&sh, &prepared, &mut hits, Some(&mut bands), cancel)?;
+        let scanned_bands = scan_sheet_search_bands(
+            &sh,
+            styles,
+            &prepared,
+            &mut hits,
+            Some(&mut bands),
+            cancel,
+        )?;
         entries.push(SheetBandSearchCache {
             identity: sh.identity,
             snapshot: sh,
@@ -2125,7 +2169,7 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let snaps = vec![app.wb.sheet(0).search_snapshot()];
         assert!(
-            search_snapshots("target-row", snaps, Some(&cancel)).is_none(),
+            search_snapshots("target-row", snaps, &app.wb.styles, Some(&cancel)).is_none(),
             "pre-cancelled search must abort before scanning bands"
         );
 
@@ -2270,5 +2314,72 @@ mod tests {
                 "async eval_preview leaked UNC path for {f}: {s}"
             );
         }
+    }
+
+    #[test]
+    fn h9_ai_inspect_search_and_context_redact_hidden_formulas() {
+        let _env = crate::test_env::TestEnv::new("h9-ai-hidden-formulas");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let hidden_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(6.0), formula: None });
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(42.0),
+                    formula: Some("=SECRET_TOKEN*7".into()),
+                },
+            );
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(12.0),
+                    formula: Some("=VISIBLE_TOKEN*2".into()),
+                },
+            );
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+
+        // 1) tool_inspect_sheet omits formula for hidden B1, includes for visible B2.
+        let view = WorkbookToolView {
+            wb: &app.wb,
+            sheet_idx: 0,
+        };
+        let (_, insp) = view.tool_inspect_sheet(&json!({"range": "A1:B2"}));
+        let insp_s = insp.to_string();
+        assert!(!insp_s.contains("SECRET_TOKEN"), "inspect_sheet leaked hidden formula: {insp_s}");
+        assert!(insp_s.contains("VISIBLE_TOKEN"), "inspect_sheet should include visible formula: {insp_s}");
+
+        // 2) Sync tool_search_cells skips hidden formula text and omits formula field on value match.
+        let (_, secret_res) = view.tool_search_cells(&json!({"query": "SECRET_TOKEN"}));
+        assert_eq!(secret_res["hits"].as_array().unwrap().len(), 0);
+        let (_, val_res) = view.tool_search_cells(&json!({"query": "42"}));
+        let val_hits = val_res["hits"].as_array().unwrap();
+        assert_eq!(val_hits.len(), 1);
+        assert!(val_hits[0]["formula"].is_null(), "value hit must not expose hidden formula: {val_hits:?}");
+        let (_, vis_res) = view.tool_search_cells(&json!({"query": "VISIBLE_TOKEN"}));
+        assert_eq!(vis_res["hits"].as_array().unwrap().len(), 1);
+
+        // 3) Async start_ai_search_cells also redacts hidden formulas.
+        let out_secret = app.start_ai_search_cells(&ctx, &json!({"query": "SECRET_TOKEN"}));
+        let res_secret = calculated(&mut app, &ctx, out_secret);
+        assert_eq!(res_secret["hits"].as_array().unwrap().len(), 0);
+        let out_val = app.start_ai_search_cells(&ctx, &json!({"query": "42"}));
+        let res_val = calculated(&mut app, &ctx, out_val);
+        assert_eq!(res_val["hits"].as_array().unwrap().len(), 1);
+        assert!(res_val["hits"][0]["formula"].is_null(), "{res_val}");
+
+        // 4) build_workbook_context must not leak hidden formula text.
+        let wb_ctx = super::super::build_workbook_context(&app, 0, (0, 0, 1, 1));
+        assert!(!wb_ctx.contains("SECRET_TOKEN"), "build_workbook_context leaked hidden formula: {wb_ctx}");
+        assert!(wb_ctx.contains("VISIBLE_TOKEN"), "build_workbook_context should retain visible formula: {wb_ctx}");
     }
 }

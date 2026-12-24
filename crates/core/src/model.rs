@@ -3642,6 +3642,13 @@ impl Sheet {
         self.cells.stored_cells()
     }
 
+    /// 工作表受保护且单元格样式标记为隐藏公式时返回 `true`。
+    #[inline]
+    pub fn is_formula_hidden(&self, styles: &crate::style::StyleTable, row: u32, col: u32) -> bool {
+        self.protection.as_ref().is_some_and(|p| p.sheet)
+            && styles.get(self.style_of(row, col)).hidden
+    }
+
     /// Keep cell data, formula declarations and number formats for background search and replace.
     pub fn search_snapshot(&self) -> Self {
         let mut snapshot = Self::new(&self.name);
@@ -3655,6 +3662,7 @@ impl Sheet {
         snapshot.styles = self.styles.clone();
         snapshot.row_styles = self.row_styles.clone();
         snapshot.col_styles = self.col_styles.clone();
+        snapshot.protection = self.protection.clone();
         snapshot
     }
 
@@ -3741,6 +3749,7 @@ impl Sheet {
         snapshot.very_hidden = self.very_hidden;
         snapshot.tables = self.tables.clone();
         snapshot.arrays = self.arrays.clone();
+        snapshot.protection = self.protection.clone();
         snapshot.removed_spill_requires_recalc = self.removed_spill_requires_recalc;
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         if include_dv {
@@ -6910,6 +6919,14 @@ impl Workbook {
             return String::new();
         };
         crate::style::format_cell_display(sh, &self.styles, self.date_system, row, col)
+    }
+
+    /// 工作表受保护且单元格样式标记为隐藏公式时返回 `true`。
+    #[inline]
+    pub fn is_formula_hidden(&self, sheet_idx: usize, row: u32, col: u32) -> bool {
+        self.sheets
+            .get(sheet_idx)
+            .is_some_and(|sh| sh.is_formula_hidden(&self.styles, row, col))
     }
 
     pub fn sheet_mut(&mut self, idx: usize) -> &mut Sheet {

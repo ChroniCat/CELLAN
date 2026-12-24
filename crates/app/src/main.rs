@@ -5146,6 +5146,21 @@ impl SheetApp {
         self.rect_sel_blocked_on(self.sheet_idx, a, b)
     }
 
+    /// 批注/线程写操作统一预检：同时校验 `ProtOp::EditObjects` 与目标格锁定/协作写权限。
+    pub(crate) fn preflight_comment_write_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+    ) -> bool {
+        self.write_preflight_on_op(
+            sheet,
+            &[],
+            what,
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) && self.write_preflight_on(sheet, keys, what)
+    }
+
     /// 按当前工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
     pub(crate) fn filter_selectable_rects(
         &self,
@@ -6691,10 +6706,44 @@ impl SheetApp {
                     self.interaction.clear_grid_focus = true;
                 }
                 command_palette::CommandPaletteAction::RunRibbonAction(action) => {
-                    self.ribbon_action(&action, ctx);
+                    let _ = self.run_palette_ribbon_action(&action, &all, ctx);
                 }
             }
         }
+    }
+
+    /// 命令面板派发功能区动作前二次核验 `ctl_state(...).enabled`，禁止绕过禁用/保护态。
+    pub(crate) fn run_palette_ribbon_action(
+        &mut self,
+        action: &str,
+        entries: &[palette::Entry],
+        ctx: &egui::Context,
+    ) -> bool {
+        let entry_opt = entries.iter().find(|e| e.action == action);
+        let action_st = self.ctl_state(action);
+        let ctl_st = entry_opt
+            .filter(|e| e.ctl_id != action)
+            .map(|e| self.ctl_state(&e.ctl_id));
+        let enabled = action_st.enabled
+            && ctl_st.as_ref().is_none_or(|st| st.enabled)
+            && entry_opt.is_none_or(|e| e.enabled);
+        if !enabled {
+            let reason = ctl_st
+                .and_then(|st| st.tip)
+                .or(action_st.tip)
+                .or_else(|| entry_opt.and_then(|e| e.disabled_tip.clone()))
+                .unwrap_or_else(|| {
+                    i18n::pick(
+                        "当前状态下该命令不可用（工作表受保护或上下文不适用）",
+                        "This command is unavailable in the current state",
+                    )
+                    .to_string()
+                });
+            self.status = reason;
+            return false;
+        }
+        self.ribbon_action(action, ctx);
+        true
     }
     fn run_split(&mut self, dlg: &DataDlg) {
         let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
@@ -12141,7 +12190,7 @@ impl SheetApp {
         }
         if !self.thread_change_allowed(targets.iter().any(|key| self.wb.sheet(self.sheet_idx).threads.contains_key(key))) { return; }
         let gate: Vec<(u32, u32)> = targets.iter().map(|k| (k.row, k.col)).collect();
-        if !self.write_preflight(&gate, label) {
+        if !self.preflight_comment_write_on(self.sheet_idx, &gate, label) {
             return;
         }
         let si = self.sheet_idx;
@@ -12459,7 +12508,7 @@ impl SheetApp {
             return;
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
-        if !self.write_preflight(&[(r, c)], "编辑批注") {
+        if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
             return;
         }
         if self.needs_display_name_onboarding() {
@@ -12480,7 +12529,7 @@ impl SheetApp {
             return;
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
-        if !self.write_preflight(&[(r, c)], "编辑批注") {
+        if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
@@ -12515,15 +12564,17 @@ impl SheetApp {
         }
     }
 
-    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，单趟 O(M) 零分配）
+    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，受保护表遵守选区门禁）
     fn note_step(&mut self, forward: bool) {
         let cur = self.note_anchor(self.sel.0, self.sel.1);
         let Some(target) = self.sheet_next_comment_key(self.sheet_idx, cur, forward) else {
             self.status = "当前表没有批注".into();
             return;
         };
-        self.sel = target;
-        self.sel_end = target;
+        if !self.apply_selection_span(target, target, false) {
+            return;
+        }
+        self.doc.view.extra_sel.clear();
         self.ensure_visible();
         let sid = self.wb.sheet(self.sheet_idx).identity;
         self.reveal_comment_display(sid, sheetcore::model::CellRef::new(target.0, target.1));
@@ -14670,6 +14721,15 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
 
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
         SheetApp::write_preflight_on(self, sheet, keys, what)
+    }
+
+    fn comment_write_preflight_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+    ) -> bool {
+        SheetApp::preflight_comment_write_on(self, sheet, keys, what)
     }
 
     fn open_comments_sidebar(&mut self) {
@@ -18764,6 +18824,15 @@ impl find_replace::FindReplaceHost for SheetApp {
         self.preflight_access(&req, action).is_ok()
     }
 
+    fn comment_write_preflight_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        action: &str,
+    ) -> bool {
+        SheetApp::preflight_comment_write_on(self, sheet, keys, action)
+    }
+
     fn execute_single_replace(
         &mut self,
         sheet: usize,
@@ -18969,6 +19038,15 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
     }
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::sel_blocked_on(self, sheet, r, c)
+    }
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool {
+        SheetApp::apply_selection_span(self, anchor, target, false)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
@@ -19118,6 +19196,9 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, label)
+    }
     fn write_preflight_op(
         &mut self,
         keys: &[(u32, u32)],
@@ -19125,6 +19206,38 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         op: sheetcore::protection::ProtOp,
     ) -> bool {
         SheetApp::write_preflight_op(self, keys, label, op)
+    }
+    fn commit_goal_seek_value(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        val: f64,
+        label: &str,
+    ) -> Result<bool, String> {
+        let intent = sheetcore::tx::CellBatchIntent::new(
+            sheet,
+            vec![sheetcore::tx::CellWrite::cell(
+                r,
+                c,
+                sheetcore::model::Cell {
+                    value: sheetcore::model::Value::Number(val),
+                    formula: None,
+                },
+            )],
+        );
+        self.execute_cell_batch_edit(intent, label, (sheet, r, c))
+            .map(|_| true)
+            .map_err(|_| self.status.clone())
+    }
+    fn rect_sel_blocked_on(&self, sheet: usize, a: (u32, u32), b: (u32, u32)) -> bool {
+        SheetApp::rect_sel_blocked_on(self, sheet, a, b)
+    }
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool {
+        SheetApp::apply_selection_span(self, anchor, target, false)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
     }
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
         SheetApp::txn_begin(self, keys)
@@ -19273,6 +19386,47 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
+    }
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, label)
+    }
+    fn write_preflight_on_op(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        label: &str,
+        op: sheetcore::protection::ProtOp,
+    ) -> bool {
+        SheetApp::write_preflight_on_op(self, sheet, keys, label, Some(op))
+    }
+    fn is_cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        self.wb
+            .sheets
+            .get(sheet)
+            .and_then(|s| s.protection.as_ref())
+            .is_some_and(|p| p.sheet)
+            && SheetApp::cell_locked_on(self, sheet, r, c)
+    }
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::sel_blocked_on(self, sheet, r, c)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
+    fn execute_sheet_batches(
+        &mut self,
+        batches: Vec<sheetcore::tx::CellBatchIntent>,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        match self.prepare_sheet_batches(batches, label) {
+            Ok(Some(prepared)) => self
+                .commit_sheet_batches(prepared, label, focus)
+                .map(|_| true)
+                .map_err(|_| self.status.clone()),
+            Ok(None) => Ok(false),
+            Err(_) => Err(self.status.clone()),
+        }
     }
     fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool {
         SheetApp::keys_overlap_any_pivot(self, sheet, keys)

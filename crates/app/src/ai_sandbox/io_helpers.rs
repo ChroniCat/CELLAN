@@ -2070,7 +2070,8 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                         formula: None,
                     }
                 }
-            } else if let Some(src) = cell.formula.as_deref()
+            } else if !src_wb.is_formula_hidden(sheet_idx, pos.row, c)
+                && let Some(src) = cell.formula.as_deref()
                 && let Some(mapped) = formula_rows.as_ref().and_then(|rows| rows.rewrite(src))
             {
                 Cell { value: cell.value.clone(), formula: Some(mapped.into()) }

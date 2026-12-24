@@ -1415,6 +1415,14 @@ pub(crate) trait NoteDialogHost {
     fn ctx_mut(&mut self) -> NoteDialogMutationCtx<'_>;
 
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
+    fn comment_write_preflight_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+    ) -> bool {
+        self.write_preflight_on(sheet, keys, what)
+    }
     fn open_comments_sidebar(&mut self);
     fn thread_change_allowed(&mut self, needed: bool) -> bool;
     fn validate_thread_limits(
@@ -1534,7 +1542,7 @@ pub(crate) fn apply_note_dialog_actions(
             }
             NoteDialogAction::SendReply { mut text, reply_text } => {
                 if !reply_text.is_empty()
-                    && host.write_preflight_on(
+                    && host.comment_write_preflight_on(
                         target_sheet,
                         &[(r, c)],
                         tr("回复批注", "Reply to Comment"),
@@ -1700,7 +1708,7 @@ pub(crate) fn apply_note_dialog_actions(
                     ctx.wb.sheet(target_sheet).threads.contains_key(&key)
                 };
                 if host.thread_change_allowed(has_thread)
-                    && host.write_preflight_on(
+                    && host.comment_write_preflight_on(
                         target_sheet,
                         &[(r, c)],
                         tr("删除批注", "Delete Comment"),
@@ -1775,7 +1783,7 @@ pub(crate) fn apply_note_dialog_actions(
                     ctx.wb.sheet(target_sheet).threads.contains_key(&key)
                 };
                 if host.thread_change_allowed(has_thread)
-                    && host.write_preflight_on(
+                    && host.comment_write_preflight_on(
                         target_sheet,
                         &[(r, c)],
                         tr("编辑批注", "Edit Comment"),

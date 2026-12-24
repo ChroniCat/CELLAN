@@ -70,6 +70,9 @@ pub(crate) trait CellSheetHost {
     fn room_paste_original(&self, carry: bool) -> Option<Workbook>;
     fn submit_room_paste(&mut self, original: Workbook, values_only: bool, carry: bool) -> bool;
     fn ensure_visible(&mut self);
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool;
+    fn block_selection(&mut self);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn auto_outline(&mut self);
     fn clear_outline(&mut self);
@@ -2849,14 +2852,14 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
                     }
                 }
             };
-            if let Some(sheet_name) = sheet_part {
+            let target_si = if let Some(sheet_name) = sheet_part {
                 let lookup = {
                     let ctx = host.ctx_mut();
                     ctx.wb
                         .sheets
                         .iter()
                         .position(|s| s.name.eq_ignore_ascii_case(&sheet_name))
-                        .map(|i| (i, ctx.wb.sheets[i].hidden, i == *ctx.sheet_idx))
+                        .map(|i| (i, ctx.wb.sheets[i].hidden))
                 };
                 match lookup {
                     None => {
@@ -2867,7 +2870,7 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
                         };
                         return false;
                     }
-                    Some((_, true, _)) => {
+                    Some((_, true)) => {
                         *host.ctx_mut().status = if en {
                             format!("Target sheet '{sheet_name}' is hidden")
                         } else {
@@ -2875,24 +2878,31 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
                         };
                         return false;
                     }
-                    Some((i, false, false)) => {
-                        if !host.switch_sheet_view(i) {
-                            return false;
-                        }
-                    }
-                    Some((_, false, true)) => {}
+                    Some((i, false)) => i,
                 }
-            }
+            } else {
+                *host.ctx_mut().sheet_idx
+            };
             let first_cell = cell_part
                 .split(':')
                 .next()
                 .unwrap_or(cell_part)
                 .replace('$', "");
             if let Some((r, c)) = parse_a1_ref(&first_cell) {
+                if host.sel_blocked_on(target_si, r, c) {
+                    host.block_selection();
+                    return false;
+                }
+                let cur_si = *host.ctx_mut().sheet_idx;
+                if target_si != cur_si && !host.switch_sheet_view(target_si) {
+                    return false;
+                }
+                if !host.apply_selection_span((r, c), (r, c)) {
+                    return false;
+                }
                 {
                     let ctx = host.ctx_mut();
-                    *ctx.sel = (r, c);
-                    *ctx.sel_end = (r, c);
+                    ctx.view.extra_sel.clear();
                     *ctx.status = if en {
                         format!("Jumped to {}", cell_name(r, c))
                     } else {
@@ -3134,7 +3144,10 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             let ctx = host.ctx_mut();
             (ctx.sel.0, ctx.sel.1, *ctx.sheet_idx)
         };
-        if host.write_preflight(&[(r, c)], tr("移除超链接", "Remove hyperlink")) {
+        let rm_lbl = tr("移除超链接", "Remove hyperlink");
+        if !host.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, rm_lbl)
+            && host.write_preflight(&[(r, c)], rm_lbl)
+        {
             let old_link = {
                 let ctx = host.ctx_mut();
                 let removed = ctx.wb.sheet_mut(si).hyperlinks.remove(&(r, c));
@@ -3200,7 +3213,10 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 text.trim().to_string()
             };
             let tip = tooltip.trim().to_string();
-            if !host.write_preflight(&[(r, c)], tr("插入超链接", "Insert hyperlink")) {
+            let ins_lbl = tr("插入超链接", "Insert hyperlink");
+            if host.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, ins_lbl)
+                || !host.write_preflight(&[(r, c)], ins_lbl)
+            {
                 let ctx = host.ctx_mut();
                 ctx.cell_sheet.hyper_dlg = None;
                 ctx.formula_dlg.link_err.clear();
@@ -3701,10 +3717,17 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
         let si = *ctx.sheet_idx;
         let pct = (ctx.view.zoom * 100.0).round().clamp(10.0, 400.0) as u16;
         ctx.wb.set_sheet_zoom_local(si, pct);
-        *ctx.sel = v.sel;
-        *ctx.sel_end = v.sel;
         ctx.analysis.view_active = Some(idx);
         si
+    };
+    let sel_applied = if !host.sel_blocked_on(si, v.sel.0, v.sel.1) {
+        let ok = host.apply_selection_span(v.sel, v.sel);
+        if ok {
+            host.ctx_mut().view.extra_sel.clear();
+        }
+        ok
+    } else {
+        false
     };
     let _ = host.commit_peer_eq_meta(
         si,
@@ -3716,7 +3739,9 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
     } else {
         format!("已切换到工作表视图「{}」", v.name)
     };
-    host.ensure_visible();
+    if sel_applied {
+        host.ensure_visible();
+    }
 }
 
 pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
@@ -5202,5 +5227,129 @@ mod tests {
             "confirmation dialog must display full raw target `{unc_doc}`, got:\n{joined}"
         );
         assert!(take_test_launched_hyperlinks().is_empty());
+    }
+
+    #[test]
+    fn h11_hyperlink_perm_and_m3_internal_jump_guards() {
+        let _env = crate::test_env::TestEnv::new("h11-hyperlink-and-m3");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set_style(0, 0, unlocked_sid); // A1 unlocked
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.perms.insert_links = false;
+            prot.perms.select_locked = false;
+            sh.protection = Some(prot);
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.wb.dirty = false;
+
+        let click_btn = |app: &mut crate::SheetApp, label: &str| {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let run = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |c| hyperlink_dialog(app, c));
+                let mut seen = Vec::new();
+                out.shapes.iter().for_each(|s| walk(&s.shape, &mut seen));
+                seen
+            };
+            let _ = run(app, vec![]);
+            let seen = run(app, vec![]);
+            let pos = seen
+                .iter()
+                .rfind(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("button `{label}` not found in {seen:?}"))
+                .1;
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = run(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+
+        let ok_lbl = crate::i18n::pick("确定", "OK");
+        let rm_lbl = crate::i18n::pick("移除链接", "Remove Link");
+
+        // 1) Insert hyperlink blocked when InsertHyperlinks == false even on unlocked cell!
+        app.dialogs.cell_sheet.hyper_dlg =
+            Some(("https://example.com".into(), "Example".into(), String::new()));
+        click_btn(&mut app, ok_lbl);
+        assert!(app.wb.sheet(0).hyperlinks.is_empty());
+        assert!(!app.wb.dirty);
+
+        // 2) Pre-existing hyperlink on unlocked A1: both dialog remove & clear_hyperlinks_in_sel blocked!
+        app.wb.sheet_mut(0).hyperlinks.insert(
+            (0, 0),
+            sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: "https://example.com".into(),
+                ..Default::default()
+            },
+        );
+        app.dialogs.cell_sheet.hyper_dlg =
+            Some(("https://example.com".into(), "Example".into(), String::new()));
+        click_btn(&mut app, rm_lbl);
+        assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
+
+        app.clear_hyperlinks_in_sel();
+        assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
+
+        // 3) Enabling InsertHyperlinks allows insert and clear_hyperlinks_in_sel!
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.insert_links = true;
+        app.clear_hyperlinks_in_sel();
+        assert!(app.wb.sheet(0).hyperlinks.is_empty());
+
+        app.dialogs.cell_sheet.hyper_dlg =
+            Some(("https://example.com".into(), "Example".into(), String::new()));
+        click_btn(&mut app, ok_lbl);
+        assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
+
+        // 4) M3: open_hyperlink & view_apply must not jump into locked cell A2 when select_locked == false.
+        let internal_link = sheetcore::hyperlinks::Hyperlink {
+            external: false,
+            location: "A2".into(),
+            ..Default::default()
+        };
+        assert!(!open_hyperlink(&mut *app, &internal_link));
+        assert_eq!(app.sel, (0, 0));
+
+        app.doc.analysis.views.push(crate::ui_prefs::SavedView {
+            name: "LockedTarget".into(),
+            sheet: 0,
+            zoom: 1.0,
+            freeze: None,
+            sel: (1, 0), // locked A2
+        });
+        view_apply(&mut *app, 0);
+        assert_eq!(app.sel, (0, 0), "view_apply must not land selection on locked A2");
     }
 }

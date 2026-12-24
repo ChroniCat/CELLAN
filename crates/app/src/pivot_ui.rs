@@ -10469,9 +10469,34 @@ impl SheetApp {
         checked: Vec<u32>,
         profiles: &[sheetcore::pivot_engine::FieldProfile],
     ) {
-        let Some(target_sheet) = self.wb.pivots.get(pidx).map(|p| p.target_sheet) else {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((target_sheet, pivot_rect)) = self
+            .wb
+            .pivots
+            .get(pidx)
+            .map(|p| (p.target_sheet, p.rect))
+        else {
             return;
         };
+        let op_lbl = if is_timeline {
+            "插入日程表"
+        } else {
+            "插入切片器"
+        };
+        if !self.write_preflight_on_op(
+            target_sheet,
+            &[],
+            op_lbl,
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) {
+            return;
+        }
+        if let Err(reason) = self.check_pivot_write(target_sheet, pivot_rect) {
+            self.status = reason;
+            return;
+        }
         let mut initial_slicer_keeps: Vec<(u32, Vec<String>)> = Vec::new();
         if !is_timeline {
             let snapshot = self.wb.pivots[pidx].clone_for_compute();

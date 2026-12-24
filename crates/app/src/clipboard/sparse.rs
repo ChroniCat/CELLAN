@@ -431,10 +431,57 @@ impl SheetApp {
         let movement = self.clipboard.clip.as_ref().filter(|clip| clip.cut)
             .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
                 dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
-        if policy.writes_comments() && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            let carries_threads = self.clipboard.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
-            if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
-                || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
+        if policy.writes_comments() {
+            let (clip_notes, clip_threads) = self
+                .clipboard
+                .clip
+                .as_ref()
+                .map(|clip| self.resolve_clip_notes_for_paste(clip))
+                .unwrap_or_default();
+            let dst_sh = self.wb.sheet(si);
+            let dst_has_comments = dest_rows.rects(c, target_rect.3).any(|rect| {
+                let in_rect = |k: &sheetcore::model::CellRef| {
+                    (rect.0..=rect.2).contains(&k.row) && (rect.1..=rect.3).contains(&k.col)
+                };
+                dst_sh.notes.keys().any(in_rect) || dst_sh.threads.keys().any(in_rect)
+            });
+            let src_has_comments = clip_cut && {
+                let src_sh = self.wb.sheet(clip_sheet);
+                let in_src = |k: &sheetcore::model::CellRef| {
+                    (clip_rect.0..=clip_rect.2).contains(&k.row)
+                        && (clip_rect.1..=clip_rect.3).contains(&k.col)
+                        && clip_source_rows
+                            .as_deref()
+                            .is_none_or(|rows| rows.binary_search(&k.row).is_ok())
+                };
+                src_sh.notes.keys().any(in_src) || src_sh.threads.keys().any(in_src)
+            };
+            let comment_lbl = if clip_cut { "剪切粘贴" } else { "粘贴" };
+            if !clip_notes.is_empty() || !clip_threads.is_empty() || dst_has_comments {
+                if !self.write_preflight_on_op(
+                    si,
+                    &[],
+                    comment_lbl,
+                    Some(sheetcore::protection::ProtOp::EditObjects),
+                ) {
+                    return;
+                }
+            }
+            if src_has_comments
+                && !self.write_preflight_on_op(
+                    clip_sheet,
+                    &[],
+                    comment_lbl,
+                    Some(sheetcore::protection::ProtOp::EditObjects),
+                )
+            {
+                return;
+            }
+            if self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+                let carries_threads = !clip_threads.is_empty();
+                if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
+                    || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
+            }
         }
         let carry_cf = policy.writes_conditional_format()
             && self.clipboard.clip_cf.touches_plan(&self.wb.sheet(si).cf, &plan);
@@ -2724,5 +2771,93 @@ mod tests {
             assert_eq!(pasted, allowed, "{}", app.status);
         }
         assert_eq!(app.wb.sheet(0).style_of(500_000, 3), green);
+    }
+
+    #[test]
+    fn h10_sparse_deferred_paste_with_comments_enforces_edit_objects() {
+        use sheetcore::model::CellRef;
+        use sheetcore::notes::Note;
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+
+        let _env = TestEnv::new("h10-sparse-paste-edit-objects");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let unlocked = app.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            for col in 0..120u32 {
+                sh.set_col_style(col, unlocked);
+            }
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    text: "src-note".into(),
+                    author: "Tester".into(),
+                },
+            );
+            sh.set(0, 60, Cell { value: Value::Number(99.0), formula: None });
+        }
+
+        // Copy large deferred range (100x50 = 5,000 cells) carrying a note at top-left.
+        app.sel = (0, 0);
+        app.sel_end = (99, 49);
+        app.clip_copy(false, &ctx);
+        assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
+
+        // 1) Protected sheet with EditObjects == false: sparse paste carrying note must be blocked!
+        let mut prot = SheetProtection::default();
+        prot.perms.edit_objects = false;
+        prot.perms.format_cells = true;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        app.wb.dirty = false;
+
+        app.sel = (0, 60);
+        app.sel_end = (0, 60);
+        app.paste_deferred_sparse(false);
+        assert!(
+            !app.wb.sheet(0).notes.contains_key(&CellRef::new(0, 60)),
+            "sparse deferred paste must not write notes when EditObjects == false"
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 60), Value::Number(99.0));
+        assert!(!app.wb.dirty);
+
+        // 2) Plain sparse paste without comments on unlocked cells STILL succeeds when EditObjects == false!
+        app.wb.sheet_mut(0).notes.remove(&CellRef::new(0, 0));
+        app.sel = (0, 0);
+        app.sel_end = (99, 49);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 60);
+        app.sel_end = (0, 60);
+        app.paste_deferred_sparse(false);
+        assert_eq!(app.wb.sheet(0).value(0, 60), Value::Number(10.0));
+
+        // 3) Re-enable EditObjects == true: sparse paste with note succeeds!
+        app.wb.sheet_mut(0).notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: "src-note".into(),
+                author: "Tester".into(),
+            },
+        );
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
+        app.sel = (0, 0);
+        app.sel_end = (99, 49);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 60);
+        app.sel_end = (0, 60);
+        app.paste_deferred_sparse(false);
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&CellRef::new(0, 60)).map(|n| n.text.as_str()),
+            Some("src-note")
+        );
     }
 }

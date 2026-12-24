@@ -18,6 +18,8 @@ struct SearchSheetRevision {
     coordinates: u64,
     // Filtering, manual row hiding and column hiding each invalidate visible-only results.
     visibility: [u64; 3],
+    // Sheet protection changes whether hidden formulas are searchable/visible.
+    protected: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -48,7 +50,9 @@ impl Query {
             && self.rects == other.rects
             && self.dates == other.dates
             && self.revisions.iter().zip(&other.revisions).all(|(a, b)| {
-                a.coordinates == b.coordinates && a.visibility == b.visibility
+                a.coordinates == b.coordinates
+                    && a.visibility == b.visibility
+                    && a.protected == b.protected
             })
     }
 
@@ -788,20 +792,28 @@ impl SheetApp {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| sheet.is_none_or(|si| si == *i))
-                .map(|(_, sh)| SearchSheetRevision {
-                    identity: sh.identity,
-                    cells: sh.cell_version().clone(),
-                    styles: if track_style { sh.display_style_revision() } else { 0 },
-                    coordinates: sh.coordinate_revision(),
-                    visibility: if skip_hidden {
-                        [
-                            sh.hidden_rows.revision(),
-                            sh.hidden_rows_user.revision(),
-                            sh.hidden_cols.revision(),
-                        ]
-                    } else {
-                        [0; 3]
-                    },
+                .map(|(_, sh)| {
+                    let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+                    SearchSheetRevision {
+                        identity: sh.identity,
+                        cells: sh.cell_version().clone(),
+                        styles: if track_style || protected {
+                            sh.display_style_revision()
+                        } else {
+                            0
+                        },
+                        coordinates: sh.coordinate_revision(),
+                        visibility: if skip_hidden {
+                            [
+                                sh.hidden_rows.revision(),
+                                sh.hidden_rows_user.revision(),
+                                sh.hidden_cols.revision(),
+                            ]
+                        } else {
+                            [0; 3]
+                        },
+                        protected,
+                    }
                 })
                 .collect(),
             dates: if self.find.in_formula { Default::default() } else { self.wb.date_system },
@@ -1027,7 +1039,12 @@ impl SheetApp {
     fn search_workbook(&self, query: &Query) -> Arc<Workbook> {
         let mut snapshot = Workbook::new_blank();
         snapshot.date_system = self.wb.date_system;
-        let needs_styles = !query.options.in_formula || query.options.has_format_filter();
+        let any_protected = self.wb.sheets.iter().enumerate().any(|(i, sh)| {
+            query.sheet.is_none_or(|si| si == i)
+                && sh.protection.as_ref().is_some_and(|p| p.sheet)
+        });
+        let needs_styles =
+            !query.options.in_formula || query.options.has_format_filter() || any_protected;
         if needs_styles {
             snapshot.styles = self.wb.styles.clone();
         }

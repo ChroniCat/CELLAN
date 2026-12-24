@@ -197,12 +197,15 @@ fn write_cell(
     r: u32,
     c: u32,
     quote: bool,
+    hide_formula: bool,
 ) {
     let Some(cell) = cell else {
         xml.push_str("/>");
         return;
     };
-    if let Some(f) = &cell.formula {
+    if !hide_formula
+        && let Some(f) = &cell.formula
+    {
         let prepared = super::prepare_formula_for_xmlss(wb, f);
         let formula = super::a1_to_r1c1(prepared.as_ref(), r, c);
         write!(xml, " ss:Formula=\"{}\"", escaped(&formula)).unwrap();
@@ -409,7 +412,15 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
                 }
             }
             let cell = sh.get(r, c);
-            write_cell(wb, &mut body, cell.as_deref(), r, c, wb.styles.quote_of(id));
+            write_cell(
+                wb,
+                &mut body,
+                cell.as_deref(),
+                r,
+                c,
+                wb.styles.quote_of(id),
+                wb.is_formula_hidden(si, r, c),
+            );
         }
         body.push_str("</Row>");
     }
@@ -542,5 +553,39 @@ mod tests {
         assert!(xml.contains(r#"ss:ExpandedColumnCount="1" ss:ExpandedRowCount="1048576""#));
         assert!(!xml.contains("<Row "));
         assert!(sparse_column_xmlss(&wb, 0, (1, 0, LAST_ROW, 2)).is_none());
+    }
+
+    #[test]
+    fn h9_sparse_column_xmlss_omits_hidden_formula_on_protected_sheet() {
+        let mut wb = Workbook::new_blank();
+        let hidden_sid = wb.styles.intern(CellStyle {
+            hidden: true,
+            ..CellStyle::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(3.0),
+                    formula: Some("=1+2".into()),
+                },
+            );
+            sh.set_style(0, 0, hidden_sid);
+            sh.set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(9.0),
+                    formula: Some("=4+5".into()),
+                },
+            );
+            sh.protection = Some(crate::protection::SheetProtection::default());
+        }
+        let xml = sparse_column_xmlss(&wb, 0, (0, 0, LAST_ROW, 0)).unwrap();
+        assert!(!xml.contains("=1+2"), "hidden formula must be omitted: {xml}");
+        assert!(xml.contains("<Data ss:Type=\"Number\">3</Data>"), "{xml}");
+        assert!(xml.contains("ss:Formula=\"=4+5\""), "{xml}");
     }
 }
