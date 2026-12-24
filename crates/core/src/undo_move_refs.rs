@@ -321,6 +321,43 @@ impl MoveReferences {
         }
     }
 
+    /// Sheets whose rules changed in more than the formulas that follow moved cells.
+    pub(super) fn sheets_with_pasted_cf(&self) -> impl Iterator<Item = u64> + '_ {
+        let shape = |cf: &crate::cf::CfSheet| {
+            let mut blocks = cf.blocks.clone();
+            for rule in blocks.iter_mut().flat_map(|b| &mut b.rules) {
+                rule.kind.rewrite_formulas(|_| "=0".into());
+            }
+            blocks
+        };
+        self.pasted_cf
+            .iter()
+            .filter(move |(_, before, after)| shape(before) != shape(after))
+            .map(|(id, _, _)| *id)
+    }
+
+    /// Validation counterpart of [`Self::sheets_with_pasted_cf`].
+    pub(super) fn sheets_with_pasted_dv(&self) -> impl Iterator<Item = u64> + '_ {
+        let shape = |rules: &[DataValidation]| {
+            let mut rules = rules.to_vec();
+            for rule in &mut rules {
+                let inline = rule.kind == crate::dv::DvKind::List
+                    && crate::dv::inline_list_literal(&rule.f1).is_some();
+                if !inline && !rule.f1.is_empty() {
+                    rule.f1 = "=0".into();
+                }
+                if !rule.f2.is_empty() {
+                    rule.f2 = "=0".into();
+                }
+            }
+            rules
+        };
+        self.pasted_dv
+            .iter()
+            .filter(move |e| shape(&e.before) != shape(&e.after))
+            .map(|e| e.sheet_id)
+    }
+
     pub(super) fn changes_conditional_formats(&self) -> bool {
         !self.pasted_cf.is_empty()
     }

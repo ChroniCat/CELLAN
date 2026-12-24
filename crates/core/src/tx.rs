@@ -5228,7 +5228,8 @@ impl WorkbookTx {
         let summary = crate::band_delete::summary_shift(&bands).ok_or(TxError::NoOp)?;
         let target_sheet = wb.sheets[sheet_idx].name.clone();
         // Page-level snapshots keep undo independent of how many cells move.
-        let before = crate::undo::snapshot_cell_shift(wb, sheet_idx, &summary);
+        let mut before = crate::undo::snapshot_cell_shift(wb, sheet_idx, &summary);
+        before.set_band_cols(bands.iter().map(|b| b.cols).collect());
         crate::band_delete::apply(wb, sheet_idx, &bands);
         wb.dirty = true;
         let detached_sources = before.detached_source(wb);

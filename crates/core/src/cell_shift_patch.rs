@@ -17,7 +17,7 @@ pub(crate) use overlay::{
     valid_sheet_protection, valid_table, valid_workbook_protection,
 };
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -793,6 +793,40 @@ fn map_matches<K: Point, V: PartialEq>(
     items
         .iter()
         .all(|p| map.get(&K::point(p.row, p.col)) == pick(&p.before, &p.after, !forward).as_ref())
+}
+
+/// Whether the unlisted entry at `pos` can be one the shift itself left in place.
+///
+/// Only differences are listed, so equal neighbours leave the middle ones out. Such an entry is
+/// carried to its image and replaced by an equal one from its preimage, if it has one; anything
+/// else was added after the patch was recorded.
+fn unlisted_entry_moves_with_shift<V: PartialEq>(
+    pos: (u32, u32),
+    value: &V,
+    eff: &crate::transform::CoordTransform,
+    inverse: &crate::transform::CoordTransform,
+    live: impl Fn((u32, u32)) -> Option<V>,
+    target: impl Fn((u32, u32)) -> Option<V>,
+) -> bool {
+    let image = eff.map_cell(pos.0, pos.1);
+    image == Some(pos)
+        || (image.is_none_or(|p| target(p).as_ref() == Some(value))
+            && inverse
+                .map_cell(pos.0, pos.1)
+                .is_none_or(|p| live(p).as_ref() == Some(value)))
+}
+
+/// The value at a listed point after replaying in `forward` direction, or the live value.
+fn replayed_value<V: Clone>(
+    items: &BTreeMap<(u32, u32), &ShiftPoint<Option<V>>>,
+    live: &HashMap<(u32, u32), V>,
+    pos: (u32, u32),
+    forward: bool,
+) -> Option<V> {
+    items.get(&pos).map_or_else(
+        || live.get(&pos).cloned(),
+        |p| pick(&p.before, &p.after, forward).clone(),
+    )
 }
 
 fn apply_map<K: Point, V: Clone>(
@@ -2116,31 +2150,58 @@ impl CellShiftPatch {
                 {
                     return false;
                 }
-                if sheet.rich.keys().any(|&(r, c)| {
-                    !rich_changes.contains(&(r, c))
-                        && eff_transform.map_cell(r, c) != Some((r, c))
+                let inverse = crate::transform::CoordTransform::from_cell_shift(
+                    self.sheet,
+                    &self.effective_operation(!forward),
+                );
+                let listed_rich: BTreeMap<_, _> =
+                    self.rich.iter().map(|p| ((p.row, p.col), p)).collect();
+                if sheet.rich.iter().any(|(&pos, runs)| {
+                    !listed_rich.contains_key(&pos)
+                        && !unlisted_entry_moves_with_shift(
+                            pos,
+                            runs,
+                            eff_transform,
+                            &inverse,
+                            |p| sheet.rich.get(&p).cloned(),
+                            |p| replayed_value(&listed_rich, &sheet.rich, p, forward),
+                        )
                 }) {
                     return false;
                 }
                 // Reject if a late-added target hyperlink outside `self.links` sits in the
                 // moving ray or has an internal location affected (shifted, deleted, or
                 // band-crossing) by this shift.
-                let listed_links: BTreeSet<_> = self.links.iter().map(|p| (p.row, p.col)).collect();
+                let listed_links: BTreeMap<_, _> =
+                    self.links.iter().map(|p| ((p.row, p.col), p)).collect();
                 !sheet.hyperlinks.iter().any(|(&(r, c), link)| {
-                    let link_rect = (
-                        r,
-                        c,
-                        r.saturating_add(link.span.0),
-                        c.saturating_add(link.span.1),
-                    );
-                    !listed_links.contains(&(r, c))
-                        && (eff_transform.map_rect(link_rect) != Some(link_rect)
-                            || (!link.location.is_empty()
-                                && crate::transform::internal_link_location_affected(
-                                    &link.location,
-                                    &sheet.name,
-                                    eff_transform,
-                                )))
+                    if listed_links.contains_key(&(r, c)) {
+                        return false;
+                    }
+                    if !link.location.is_empty()
+                        && crate::transform::internal_link_location_affected(
+                            &link.location,
+                            &sheet.name,
+                            eff_transform,
+                        )
+                    {
+                        return true;
+                    }
+                    let link_rect = link.rect((r, c));
+                    let mapped = eff_transform.map_rect(link_rect);
+                    if mapped == Some(link_rect) {
+                        return false;
+                    }
+                    // A rectangle that is split rather than moved or deleted cannot be replayed.
+                    (mapped.is_none() && eff_transform.map_cell(r, c).is_some())
+                        || !unlisted_entry_moves_with_shift(
+                            (r, c),
+                            link,
+                            eff_transform,
+                            &inverse,
+                            |p| sheet.hyperlinks.get(&p).cloned(),
+                            |p| replayed_value(&listed_links, &sheet.hyperlinks, p, forward),
+                        )
                 })
             }
             P::Merges => {
@@ -2166,6 +2227,11 @@ impl CellShiftPatch {
                 }) {
                     return false;
                 }
+                // The recorded shift left every unlisted rule alone. One it would change now
+                // was added later. The inverse is no test: it clips `A5:A1048576` after an insert.
+                let recorded_op = self.effective_operation(true);
+                let recorded =
+                    crate::transform::CoordTransform::from_cell_shift(self.sheet, &recorded_op);
                 let listed_cf: BTreeSet<_> = self.cf.iter().map(|c| (c.sheet, c.index)).collect();
                 let listed_dv: BTreeSet<_> = self.dv.iter().map(|c| (c.sheet, c.index)).collect();
                 let target_name = wb.sheets[self.sheet].name.as_str();
@@ -2178,11 +2244,14 @@ impl CellShiftPatch {
                         {
                             continue;
                         }
+                        if si == self.sheet && recorded_op.moves_rule_ranges(&blk.ranges) {
+                            return false;
+                        }
                         if blk.rules.iter().any(|rule| {
                             let mut probe = rule.kind.clone();
                             probe.rewrite_formulas(|f| {
-                                if eff_transform.formula_may_be_affected(f) {
-                                    eff_transform.rewrite_formula(f, target_name, own_name)
+                                if recorded.formula_may_be_affected(f) {
+                                    recorded.rewrite_formula(f, target_name, own_name)
                                 } else {
                                     f.to_owned()
                                 }
@@ -2197,10 +2266,13 @@ impl CellShiftPatch {
                         {
                             continue;
                         }
+                        if si == self.sheet && recorded_op.moves_rule_ranges(&dv.ranges) {
+                            return false;
+                        }
                         let f_affected = |f: &str| {
                             !f.is_empty()
-                                && eff_transform.formula_may_be_affected(f)
-                                && eff_transform.rewrite_formula(f, target_name, own_name) != f
+                                && recorded.formula_may_be_affected(f)
+                                && recorded.rewrite_formula(f, target_name, own_name) != f
                         };
                         if f_affected(&dv.f1) || f_affected(&dv.f2) {
                             return false;
@@ -2214,19 +2286,38 @@ impl CellShiftPatch {
             P::DefinedNames => self.names_match(wb, forward, allow_missing_sources),
             P::ExternalSources => self.source_baseline_matches(wb, forward, allow_missing_sources),
             P::IgnoredErrors => {
-                if !self.ignored_errors.iter().all(|p| {
-                    sheet.ignored_errors.contains(&(p.row, p.col))
-                        == *pick(&p.before, &p.after, !forward)
-                }) {
-                    return false;
-                }
-                let listed_ignored: BTreeSet<_> = self
+                if !self
                     .ignored_errors
                     .iter()
-                    .map(|p| (p.row, p.col))
-                    .collect();
-                !sheet.ignored_errors.iter().any(|&(r, c)| {
-                    !listed_ignored.contains(&(r, c)) && eff_transform.map_cell(r, c) != Some((r, c))
+                    .all(|p| {
+                        sheet.ignored_errors.contains(&(p.row, p.col))
+                            == *pick(&p.before, &p.after, !forward)
+                    })
+                {
+                    return false;
+                }
+                let inverse = crate::transform::CoordTransform::from_cell_shift(
+                    self.sheet,
+                    &self.effective_operation(!forward),
+                );
+                let listed: BTreeMap<_, _> =
+                    self.ignored_errors.iter().map(|p| ((p.row, p.col), p)).collect();
+                let live = |p| sheet.ignored_errors.contains(&p).then_some(());
+                sheet.ignored_errors.iter().all(|&pos| {
+                    listed.contains_key(&pos)
+                        || unlisted_entry_moves_with_shift(
+                            pos,
+                            &(),
+                            eff_transform,
+                            &inverse,
+                            live,
+                            |p| {
+                                listed.get(&p).map_or_else(
+                                    || live(p),
+                                    |i| pick(&i.before, &i.after, forward).then_some(()),
+                                )
+                            },
+                        )
                 })
             }
             P::Tables => {
@@ -2244,6 +2335,10 @@ impl CellShiftPatch {
                     }
                     listed.insert((t.sheet, t.table.as_str(), t.column.as_str()));
                 }
+                let recorded = crate::transform::CoordTransform::from_cell_shift(
+                    self.sheet,
+                    &self.effective_operation(true),
+                );
                 let target_name = wb.sheets[self.sheet].name.as_str();
                 for (si, sh) in wb.sheets.iter().enumerate() {
                     let own_name = sh.name.as_str();
@@ -2252,8 +2347,8 @@ impl CellShiftPatch {
                             if listed.contains(&(si, tb.name.as_str(), col.as_str())) {
                                 continue;
                             }
-                            if eff_transform.formula_may_be_affected(formula)
-                                && eff_transform.rewrite_formula(formula, target_name, own_name)
+                            if recorded.formula_may_be_affected(formula)
+                                && recorded.rewrite_formula(formula, target_name, own_name)
                                     != *formula
                             {
                                 return false;
@@ -3061,5 +3156,107 @@ mod palette_perf_tests {
             prompt_msg: String::new(),
         });
         assert!(patch.matches(&unrelated, false));
+    }
+
+    fn shifted_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        for r in 0..8u32 {
+            let value = Value::Text("same".into());
+            wb.sheets[0].set(r, 0, Cell { value, formula: None });
+        }
+        wb
+    }
+
+    #[test]
+    fn cell_shift_undo_accepts_equal_neighbouring_metadata_and_rejects_later_additions() {
+        let mut run = RichRun::plain("same");
+        run.bold = true;
+        let link = Hyperlink { target: "https://example.com".into(), external: true, ..Default::default() };
+        let mut wb = shifted_wb();
+        for r in 2..5u32 {
+            wb.sheets[0].rich.insert((r, 0), vec![run.clone()]);
+            wb.sheets[0].hyperlinks.insert((r, 0), link.clone());
+            wb.sheets[0].ignored_errors.insert((r, 0));
+        }
+        for (insert, rect) in
+            [(true, (1, 0, 1, 0)), (false, (1, 0, 1, 0)), (false, (2, 0, 2, 0)), (true, (3, 0, 4, 0))]
+        {
+            let op = CellShift::new(rect, crate::cells::Shift::Vertical, insert);
+            let patch = CellShiftPatch::prepare(&wb, 0, op).unwrap();
+            let mut live = wb.clone();
+            for _ in 0..2 {
+                assert!(patch.apply(&mut live, true), "insert={insert} {rect:?}");
+                let shifted = live.clone();
+                // Equal content appended at the end of the run was not part of the shift.
+                let end = shifted.sheets[0].rich.keys().map(|k| k.0).max().unwrap() + 1;
+                for kind in 0..3 {
+                    let mut late = shifted.clone();
+                    match kind {
+                        0 => drop(late.sheets[0].rich.insert((end, 0), vec![run.clone()])),
+                        1 => drop(late.sheets[0].hyperlinks.insert((end, 0), link.clone())),
+                        _ => {
+                            late.sheets[0].ignored_errors.insert((end, 0));
+                        }
+                    }
+                    let listed = patch.rich.iter().any(|p| (p.row, p.col) == (end, 0));
+                    assert!(!patch.matches(&late, false), "kind={kind} {rect:?} listed={listed}");
+                }
+                assert!(patch.apply(&mut live, false), "insert={insert} {rect:?}");
+                assert_eq!(live.sheets[0].rich, wb.sheets[0].rich);
+                assert_eq!(live.sheets[0].hyperlinks, wb.sheets[0].hyperlinks);
+                assert_eq!(live.sheets[0].ignored_errors, wb.sheets[0].ignored_errors);
+            }
+        }
+    }
+
+    #[test]
+    fn cell_shift_undo_keeps_rules_pinned_to_the_sheet_end() {
+        let mut wb = shifted_wb();
+        let bottom = crate::sync::MAX_ROWS;
+        wb.sheets[0].dv.push(DataValidation {
+            ranges: vec![(1, 0, bottom - 1, 0)],
+            kind: crate::dv::DvKind::Custom,
+            f1: format!("=COUNTA($A$2:$A${bottom})>0"),
+            ..Default::default()
+        });
+        let op = CellShift::new((3, 0, 3, 0), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, op).unwrap();
+        let mut live = wb.clone();
+        assert!(patch.apply(&mut live, true));
+        assert!(patch.apply(&mut live, false), "nobody touched the rule");
+        assert_eq!(live.sheets[0].dv, wb.sheets[0].dv);
+    }
+
+    #[test]
+    fn cell_shift_undo_rejects_later_rules_that_only_cover_the_moved_range() {
+        let wb = shifted_wb();
+        let op = CellShift::new((1, 0, 1, 0), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, op).unwrap();
+        let mut after = wb.clone();
+        assert!(patch.apply(&mut after, true));
+        let with_rules = |rect: (u32, u32, u32, u32)| {
+            let mut cf = after.clone();
+            cf.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![rect],
+                rules: vec![crate::cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: crate::cf::CfKind::Expr { formula: "=TRUE".into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+            let mut dv = after.clone();
+            dv.sheets[0].dv.push(DataValidation { ranges: vec![rect], ..Default::default() });
+            [cf, dv]
+        };
+        for late in with_rules((4, 0, 4, 0)) {
+            assert!(!patch.matches(&late, false), "a rule in the moving column must block undo");
+        }
+        // Other columns, cells above the shift and whole columns stay where they are.
+        for rect in [(4, 3, 4, 3), (0, 0, 0, 0), (0, 0, crate::sync::MAX_ROWS - 1, 0)] {
+            for unrelated in with_rules(rect) {
+                assert!(patch.matches(&unrelated, false), "{rect:?}");
+            }
+        }
     }
 }

@@ -3251,6 +3251,30 @@ impl CellShift {
         true
     }
 
+    /// Whether this shift would move, resize or drop a rule covering `ranges`.
+    pub(crate) fn moves_rule_ranges(&self, ranges: &[(u32, u32, u32, u32)]) -> bool {
+        use crate::cells::Shift;
+        let (r1, c1, r2, c2) = self.rect;
+        let (at, band, last) = match self.direction {
+            Shift::Vertical => (r1, (c1, c2), crate::sync::MAX_ROWS - 1),
+            Shift::Horizontal => (c1, (r1, r2), crate::sync::MAX_COLS - 1),
+        };
+        self.count() > 0
+            && ranges.iter().any(|&(a, b, c, d)| {
+                let (rows, cols) = ((a.min(c), a.max(c)), (b.min(d), b.max(d)));
+                let (along, across) = match self.direction {
+                    Shift::Vertical => (rows, cols),
+                    Shift::Horizontal => (cols, rows),
+                };
+                // Whole rows and columns stay whole, and an end pinned to the grid stays there.
+                across.1 >= band.0
+                    && across.0 <= band.1
+                    && along != (0, last)
+                    && along.1 >= at
+                    && (!self.insert || along.0 >= at || along.1 < last)
+            })
+    }
+
     fn update_references(&self, wb: &mut crate::Workbook, sheet_idx: usize) {
         let Some(target) = wb.sheets.get_mut(sheet_idx) else { return };
         if self.count() == 0 { return; }

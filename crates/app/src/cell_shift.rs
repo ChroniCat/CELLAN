@@ -1179,18 +1179,6 @@ impl SheetApp {
         if !self.write_preflight_on(si, &keys, label) {
             return;
         }
-        let target_name = self.wb.sheet(si).name.clone();
-        for other_si in 0..self.wb.sheets.len() {
-            if other_si == si || self.wb.sheet(other_si).protection.is_none() {
-                continue;
-            }
-            let foreign_keys =
-                op.affected_formula_positions(self.wb.sheet(other_si), &target_name);
-            if !foreign_keys.is_empty() && !self.write_preflight_on(other_si, &foreign_keys, label)
-            {
-                return;
-            }
-        }
         if self.net.is_some() {
             self.request_room_shift(si, op);
             return;
@@ -1309,36 +1297,23 @@ impl SheetApp {
             self.status = err.message().into();
             return;
         }
-        let target_name = self.wb.sheet(si).name.clone();
-        let protected_foreign: Vec<usize> = (0..self.wb.sheets.len())
-            .filter(|&other_si| other_si != si && self.wb.sheet(other_si).protection.is_some())
-            .collect();
         for band in &bands {
             let (top, bottom) = (band.first_row(), band.rows.last().map_or(0, |r| r.1));
             let rect = (top, band.cols.0, bottom, band.cols.1);
-            let op = sheetcore::structural::CellShift::new(
-                rect,
-                sheetcore::cells::Shift::Vertical,
-                false,
-            );
             let sh = self.wb.sheet(si);
             // 只有受保护的工作表才需要知道上移会波及哪些单元格和公式。
             let (extent, formulas) = if sh.protection.is_some() {
-                (moved_extent(sh, rect, false, 0), op.affected_formula_positions(sh, &target_name))
+                let op = sheetcore::structural::CellShift::new(
+                    rect,
+                    sheetcore::cells::Shift::Vertical,
+                    false,
+                );
+                (moved_extent(sh, rect, false, 0), op.affected_formula_positions(sh, &sh.name))
             } else {
                 (rect, Vec::new())
             };
             if !self.check_sparse_rect_preflight(si, extent, &formulas, LABEL) {
                 return;
-            }
-            for &other_si in &protected_foreign {
-                let foreign_keys =
-                    op.affected_formula_positions(self.wb.sheet(other_si), &target_name);
-                if !foreign_keys.is_empty()
-                    && !self.write_preflight_on(other_si, &foreign_keys, LABEL)
-                {
-                    return;
-                }
             }
         }
 
@@ -1616,7 +1591,18 @@ impl SheetApp {
             0
         };
         let rect = moved_extent(target, patch.rect, patch.horizontal, distance);
-        if Self::rect_has_protected_locked_cell(&self.wb, target, rect) {
+        // Inserted and vacated cells fall back to the locked default, so an undo is judged by
+        // the styles the original shift was allowed to move.
+        let locked = if matches!(phase, CellShiftPhase::Undo) {
+            target.protection.is_some()
+                && patch.cells.iter().filter(|c| c.sheet == sheet).any(|c| {
+                    let style = c.resolve_style(false, &patch.style_palette).0;
+                    self.original_cell_locked(sheet, c.row, c.col, style)
+                })
+        } else {
+            Self::rect_has_protected_locked_cell(&self.wb, target, rect)
+        };
+        if locked {
             return Err("位移区域包含受保护的单元格".into());
         }
         if self.doc.collab.locks.iter().any(|((si, r, c), _)| {
@@ -1629,8 +1615,12 @@ impl SheetApp {
         }
         for cell in &patch.cells {
             let (si, r, c) = (cell.sheet, cell.row, cell.col);
-            if (self.wb.sheet(si).protection.is_some() && self.cell_locked_on(si, r, c))
-                || self.doc.collab.locks.is_locked_by_other(si, r, c, site)
+            // Formulas on other sheets only follow the moved cells, as in Excel.
+            let protected = si == sheet
+                && !matches!(phase, CellShiftPhase::Undo)
+                && target.protection.is_some()
+                && self.cell_locked_on(si, r, c);
+            if protected || self.doc.collab.locks.is_locked_by_other(si, r, c, site)
             {
                 return Err("关联单元格已锁定，已保留历史记录".into());
             }
@@ -1645,6 +1635,30 @@ impl SheetApp {
             }
         }
         Ok(())
+    }
+
+    /// Whether a cell with its recorded `style` (`None` inherits its row, column or default)
+    /// is locked under the current protection of `si`.
+    fn original_cell_locked(
+        &self,
+        si: usize,
+        r: u32,
+        c: u32,
+        style: Option<&sheetcore::style::CellStyle>,
+    ) -> bool {
+        let sh = self.wb.sheet(si);
+        let locked = style.map_or_else(
+            || {
+                let inherited = sh.row_styles.get(&r).or_else(|| sh.col_styles.get(&c));
+                self.wb.styles.get(inherited.copied().unwrap_or(0)).locked
+            },
+            |st| st.locked,
+        );
+        locked
+            && !sh
+                .protected_ranges
+                .iter()
+                .any(|pr| pr.contains(r, c) && self.range_edit_allowed(sh.identity, pr))
     }
 
     pub(super) fn commit_room_cell_shift(
@@ -3524,7 +3538,8 @@ impl SheetApp {
         self.check_band_delete_protection(patch, forward)
     }
 
-    /// 受保护的工作表上，位移经过的锁定单元格和会被改写的锁定公式（含跨表受保护工作表）都不允许改动。
+    /// 受保护的目标工作表上，位移经过的锁定单元格和会被改写的锁定公式都不允许改动。
+    /// 其他工作表的公式只是跟随引用，与 Excel 一致，不受保护限制。
     fn check_band_delete_protection(
         &self,
         patch: &DeleteBandRowsPatch,
@@ -3532,8 +3547,7 @@ impl SheetApp {
     ) -> Result<(), String> {
         let si = patch.target_sheet();
         let sh = self.wb.sheets.get(si).ok_or("目标工作表已更改，请重新操作")?;
-        let target_name = &sh.name;
-        for band in &patch.bands {
+        for band in patch.bands.iter().filter(|_| sh.protection.is_some()) {
             let bottom = band.rows.last().map_or(0, |r| r.1);
             let rect = (band.first_row(), band.cols.0, bottom, band.cols.1);
             let op = sheetcore::structural::CellShift::new(
@@ -3541,42 +3555,31 @@ impl SheetApp {
                 sheetcore::cells::Shift::Vertical,
                 !forward,
             );
-            if sh.protection.is_some() {
-                let extent = moved_extent(sh, rect, false, if forward { 0 } else { op.count() });
-                let formulas = op.affected_formula_positions(sh, target_name);
-                if Self::rect_has_protected_locked_cell(&self.wb, sh, extent)
-                    || formulas.iter().any(|&(r, c)| self.cell_locked_on(si, r, c))
-                {
-                    return Err("工作表受保护：目标区域含锁定单元格，不能删除单元格".into());
-                }
-            }
-            for (other_si, other_sh) in self.wb.sheets.iter().enumerate() {
-                if other_si == si || other_sh.protection.is_none() {
-                    continue;
-                }
-                let foreign_formulas = op.affected_formula_positions(other_sh, target_name);
-                if foreign_formulas
-                    .iter()
-                    .any(|&(r, c)| self.cell_locked_on(other_si, r, c))
-                {
-                    return Err(format!(
-                        "工作表「{}」受保护：关联公式单元格已锁定，不能{}单元格",
-                        other_sh.name,
-                        if forward { "删除" } else { "还原" }
-                    ));
-                }
-            }
-        }
-        for (gsi, r, c) in patch.formula_guard_coords(forward) {
-            if let Some(gsh) = self.wb.sheets.get(gsi)
-                && gsh.protection.is_some()
-                && self.cell_locked_on(gsi, r, c)
-            {
-                return Err(format!(
-                    "工作表「{}」受保护：关联公式单元格已锁定，不能{}单元格",
-                    gsh.name,
-                    if forward { "删除" } else { "还原" }
-                ));
+            let locked = if forward {
+                Self::rect_has_protected_locked_cell(
+                    &self.wb,
+                    sh,
+                    moved_extent(sh, rect, false, 0),
+                )
+            } else {
+                // Vacated cells fall back to the locked default, so look at the cells that
+                // move back and at the original styles of the restored ones.
+                let ray = (rect.0, rect.1, sheetcore::sync::MAX_ROWS - 1, rect.3);
+                sh.iter_rect_views(ray).any(|(k, _)| self.cell_locked_on(si, k.row, k.col))
+                    || sh.styles.iter_rect(ray).any(|(k, _)| self.cell_locked_on(si, k.row, k.col))
+                    || patch.restored_cells(false).iter().any(|c| {
+                        let style = c
+                            .style_idx
+                            .and_then(|i| patch.style_palette.get(usize::from(i)))
+                            .map(|(style, _)| style);
+                        c.sheet == si
+                            && (rect.1..=rect.3).contains(&c.col)
+                            && self.original_cell_locked(si, c.row, c.col, style)
+                    })
+            };
+            let formulas = op.affected_formula_positions(sh, &sh.name);
+            if locked || formulas.iter().any(|&(r, c)| self.cell_locked_on(si, r, c)) {
+                return Err("工作表受保护：目标区域含锁定单元格，不能删除单元格".into());
             }
         }
         Ok(())
@@ -5632,6 +5635,7 @@ mod track_d_tests {
             models: Vec::new(),
             removed_parts: vec!["xl/pivotTables/pivotTable1.xml".into()],
             shifts: Vec::new(),
+            removed_after: None,
         }));
         assert!(matches!(
             app.plan_axis_structural_recalc(&p_pivots, false),
@@ -6143,7 +6147,7 @@ mod track_d_tests {
     }
 
     #[test]
-    fn h7_shift_cells_and_band_delete_reject_locked_formulas_on_protected_foreign_sheet() {
+    fn h7_shift_cells_and_band_delete_rewrite_locked_formulas_on_protected_foreign_sheet() {
         let _env = crate::test_env::TestEnv::new("h7-foreign-protected-formulas");
         let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
         app.wb.sheets[0].name = "Sheet1".into();
@@ -6151,48 +6155,122 @@ mod track_d_tests {
         for r in 0..6u32 {
             app.wb.sheets[0].set(r, 0, num_cell((r + 1) as f64));
         }
-        // Locked formula on protected Sheet2 referencing Sheet1!A4 (row 3, col 0).
         app.wb.sheets[1].set(0, 0, formula_cell("=Sheet1!A4*2"));
         app.wb.sheets[1].protection = Some(sheetcore::protection::SheetProtection::default());
+        let formula = |app: &SheetApp| app.wb.sheets[1].formula_of(0, 0).map(str::to_owned);
 
-        // 1) Offline shift_cells (delete A2 shift up) MUST refuse with zero mutation on BOTH sheets.
         app.sheet_idx = 0;
         app.sel = (1, 0);
         app.sel_end = (1, 0);
         app.shift_cells(false, false);
-        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Number(2.0), "Sheet1 must remain untouched");
-        assert_eq!(app.wb.sheets[0].value(3, 0), Value::Number(4.0), "Sheet1!A4 must remain untouched");
-        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A4*2"), "Sheet2 locked formula must not be rewritten");
-        assert_eq!(app.undo.depth(), (0, 0), "rejected shift_cells must not record undo");
+        assert_eq!(formula(&app).as_deref(), Some("=Sheet1!A3*2"), "{}", app.status);
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert_eq!(formula(&app).as_deref(), Some("=Sheet1!A4*2"));
+        assert!(app.apply_undo(true), "{}", app.status);
+        assert_eq!(formula(&app).as_deref(), Some("=Sheet1!A3*2"));
+        assert!(app.apply_undo(false), "{}", app.status);
 
-        // 2) Offline execute_band_delete MUST refuse with zero mutation on BOTH sheets.
-        let bands = vec![BandRowIntervals {
-            cols: (0, 0),
-            rows: vec![(0, 0), (2, 2)],
-        }];
+        let bands = vec![BandRowIntervals { cols: (0, 0), rows: vec![(0, 0), (2, 2)] }];
         app.execute_band_delete(0, bands.clone());
-        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(1.0), "Sheet1!A1 must remain untouched");
-        assert_eq!(app.wb.sheets[0].value(3, 0), Value::Number(4.0), "Sheet1!A4 must remain untouched");
-        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A4*2"), "Sheet2 locked formula must remain untouched");
-        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(formula(&app).as_deref(), Some("=Sheet1!A2*2"), "{}", app.status);
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert_eq!(formula(&app).as_deref(), Some("=Sheet1!A4*2"));
 
-        // 3) Collab check_band_delete_protection rejects both forward and undo (via formula_guard_coords).
-        let patch = DeleteBandRowsPatch::prepare(&app.wb, 0, bands, "删除单元格")
-            .expect("prepare band delete patch");
-        assert!(
-            app.check_band_delete_protection(&patch, true).is_err(),
-            "forward band delete protection check must reject locked formula on foreign Sheet2"
+        // The room checks follow the same rule in both directions.
+        let patch = DeleteBandRowsPatch::prepare(&app.wb, 0, bands.clone(), "删除单元格").unwrap();
+        assert_eq!(app.check_band_delete_protection(&patch, true), Ok(()));
+        let op = sheetcore::structural::CellShift::new(
+            (1, 0, 1, 0),
+            sheetcore::cells::Shift::Vertical,
+            false,
         );
+        let shift = CellShiftPatch::prepare(&app.wb, 0, op).unwrap();
+        assert_eq!(app.check_room_cell_shift(0, CellShiftPhase::Forward, &shift), Ok(()));
+        assert!(shift.apply(&mut app.wb, true));
+        assert_eq!(app.check_room_cell_shift(0, CellShiftPhase::Undo, &shift), Ok(()));
+        assert!(shift.apply(&mut app.wb, false));
 
-        // Apply patch while Sheet2 is unprotected, then protect Sheet2 and verify Undo protection check rejects!
-        app.wb.sheets[1].protection = None;
-        assert!(patch.apply(&mut app.wb, true), "apply band delete forward");
-        assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=Sheet1!A2*2"));
-        app.wb.sheets[1].protection = Some(sheetcore::protection::SheetProtection::default());
-        assert!(
-            app.check_band_delete_protection(&patch, false).is_err(),
-            "undo band delete protection check must reject locked formula on foreign Sheet2"
-        );
+        // Locked cells of the shifted sheet itself still refuse.
+        app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::default());
+        let depth = app.undo.depth();
+        app.shift_cells(false, false);
+        app.execute_band_delete(0, bands);
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Number(2.0));
+        assert_eq!(app.undo.depth(), depth);
+        assert!(app.check_band_delete_protection(&patch, true).is_err());
+        assert!(app.check_room_cell_shift(0, CellShiftPhase::Forward, &shift).is_err());
+    }
+
+    /// Vacated cells fall back to the locked default, which must not block the way back.
+    #[test]
+    fn shifting_unlocked_cells_on_a_protected_sheet_can_be_undone_offline_and_in_a_room() {
+        let _env = crate::test_env::TestEnv::new("protected-shift-undo");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked = app
+            .wb
+            .styles
+            .intern(sheetcore::style::CellStyle { locked: false, ..Default::default() });
+        for c in [0u32, 2] {
+            for r in 0..12u32 {
+                app.wb.sheets[0].set_style(r, c, unlocked);
+                if r < 6 {
+                    app.wb.sheets[0].set(r, c, num_cell(f64::from(r + 1)));
+                }
+            }
+        }
+        app.wb.sheets[0].set(2, 1, num_cell(50.0));
+        app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(3, 0, 4, 0)],
+            ..Default::default()
+        });
+        app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::default());
+        let column = |app: &SheetApp, c: u32| -> Vec<Value> {
+            (0..6).map(|r| app.wb.sheets[0].value(r, c)).collect()
+        };
+        let original = (column(&app, 0), column(&app, 2), app.wb.sheets[0].dv.clone());
+        let same = |app: &SheetApp| {
+            assert_eq!((column(app, 0), column(app, 2), app.wb.sheets[0].dv.clone()), original);
+        };
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        for insert in [true, false] {
+            // An insert also needs the cell past the end, so unlock the whole columns for it.
+            for c in [0u32, 2] {
+                if insert {
+                    app.wb.sheets[0].col_styles.insert(c, unlocked);
+                } else {
+                    app.wb.sheets[0].col_styles.remove(&c);
+                }
+            }
+            app.shift_cells(insert, false);
+            assert_eq!(app.undo.depth().0, 1, "{}", app.status);
+            assert_ne!(app.wb.sheets[0].dv, original.2, "the validation follows the cells");
+            assert!(app.apply_undo(false), "insert={insert}: {}", app.status);
+            same(&app);
+
+            let op = sheetcore::structural::CellShift::new(
+                (1, 0, 1, 0),
+                sheetcore::cells::Shift::Vertical,
+                insert,
+            );
+            let patch = CellShiftPatch::prepare(&app.wb, 0, op).unwrap();
+            assert_eq!(app.check_room_cell_shift(0, CellShiftPhase::Forward, &patch), Ok(()));
+            assert!(patch.apply(&mut app.wb, true));
+            assert_eq!(app.check_room_cell_shift(0, CellShiftPhase::Undo, &patch), Ok(()));
+            assert!(patch.apply(&mut app.wb, false));
+            same(&app);
+        }
+
+        // Column B is locked but lies between the two bands and does not move.
+        let bands = BandRowIntervals::from_rects(&[(1, 0, 1, 0), (3, 0, 3, 0), (2, 2, 2, 2)]);
+        app.execute_band_delete(0, bands.clone());
+        assert_eq!(app.undo.depth().0, 1, "{}", app.status);
+        assert!(app.apply_undo(false), "{}", app.status);
+        same(&app);
+        let patch = DeleteBandRowsPatch::prepare(&app.wb, 0, bands, "删除单元格").unwrap();
+        assert_eq!(app.check_band_delete_protection(&patch, true), Ok(()));
+        assert!(patch.apply(&mut app.wb, true));
+        assert_eq!(app.check_band_delete_protection(&patch, false), Ok(()));
     }
 
     #[test]

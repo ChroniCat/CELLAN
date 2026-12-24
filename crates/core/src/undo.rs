@@ -9999,6 +9999,8 @@ pub struct StructureSnapshot {
     compact: Option<structural_cells::CellHistory>,
     shift: crate::refs::Shift,
     movement: Option<crate::refs::AxisMove>,
+    /// Column bands of a multi-band delete. `shift` spans them all, including untouched gaps.
+    band_cols: Vec<(u32, u32)>,
     sources: Vec<crate::external::Source>,
     reference_uses: structure_refs::Uses,
     after_scan: Option<Box<structure_refs::AfterScanHint>>,
@@ -10069,6 +10071,7 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         compact: None,
         shift,
         movement,
+        band_cols: Vec::new(),
         sources: wb.sources.clone(),
         reference_uses,
         after_scan,
@@ -10095,6 +10098,20 @@ impl StructureSnapshot {
         if let Some(sh) = wb.sheets.get(sheet_idx) {
             self.extra_sheets.push((sheet_idx, sh.clone()));
         }
+    }
+
+    pub(crate) fn set_band_cols(&mut self, cols: Vec<(u32, u32)>) {
+        self.band_cols = cols;
+    }
+
+    fn band_shifts(&self) -> Vec<crate::refs::Shift> {
+        if self.band_cols.is_empty() {
+            return vec![self.shift.clone()];
+        }
+        self.band_cols
+            .iter()
+            .map(|&cols| crate::refs::Shift { col_filter: Some(cols), ..self.shift.clone() })
+            .collect()
     }
 
     /// A subsequent cut can update foreign chart and formula references outside the inserted axis.
@@ -10261,6 +10278,7 @@ impl StructureSnapshot {
             reference_uses,
             after_scan: None,
             movement,
+            band_cols: self.band_cols.clone(),
             sources: wb.sources.clone(),
             shift,
             foreign,
@@ -10518,6 +10536,16 @@ fn replay_removed_parts(live: &mut Vec<String>, expected: &[String], snap: &[Str
         }
     }
     stripped
+}
+
+/// Undo a removal of pivot parts, allowing for a save that already stripped them from disk.
+pub(crate) fn restore_removed_pivot_parts(
+    wb: &mut Workbook,
+    expected: &[String],
+    target: &[String],
+) {
+    let stripped = replay_removed_parts(&mut wb.pivots_removed_parts, expected, target);
+    mark_stripped_pivots_modified(&mut wb.pivots, &stripped);
 }
 
 fn restore_structure(
@@ -13259,7 +13287,10 @@ impl UndoStack {
                 && sh.protection.as_ref().is_some_and(|p| p.sheet)
             {
                 if d.before_style != d.after_style {
-                    check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                    // Unlocked cells may be formatted without `FormatCells`: typing a date does it.
+                    if prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
+                        check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                    }
                     if wb.styles.get(d.before_style).locked != wb.styles.get(d.after_style).locked {
                         return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
                     }
@@ -13279,9 +13310,6 @@ impl UndoStack {
             {
                 let runs_changed = rd.before_runs != rd.after_runs;
                 let input_changed = !rd.before_cell.same_input(&rd.after_cell);
-                if runs_changed {
-                    check_sheet_op(wb, rd.sheet, ProtOp::FormatCells, "更改富文本格式")?;
-                }
                 if (runs_changed || input_changed)
                     && prot_cell_locked(wb, sh, rd.row, rd.col, &range_allowed)
                 {
@@ -13305,32 +13333,24 @@ impl UndoStack {
             {
                 return Ok(());
             }
-            for &(_, rect) in arr.before.iter().chain(&arr.after) {
+            for rect in changed_array_rects(&arr.before, &arr.after) {
                 check_locked_rect(arr.sheet, rect, "修改锁定单元格的数组公式")?;
             }
             Ok(())
         };
-        let check_move_refs = |refs: &MoveReferences, fallback_sheets: &[usize]| -> Result<(), String> {
-            if refs.names_changed() {
-                check_wb_structure_unlocked(wb, "修改定义名称")?;
+        // Names, chart references and rule formulas only follow the moved cells, so just rules
+        // that were themselves pasted or cut need the permission their forward edit needed.
+        let check_move_refs = |refs: &MoveReferences| -> Result<(), String> {
+            let sheet_of = |id: u64| wb.sheets.iter().position(|s| s.identity == id);
+            for si in refs.sheets_with_pasted_cf().filter_map(sheet_of) {
+                check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
             }
-            for &(sheet_id, ..) in refs.chart_edits() {
-                if let Some(si) = wb.sheets.iter().position(|s| s.identity == sheet_id) {
-                    check_sheet_op(wb, si, ProtOp::EditObjects, "编辑图表引用")?;
-                }
-            }
-            if refs.changes_conditional_formats() {
-                for &si in fallback_sheets {
-                    check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
-                }
-            }
-            if refs.changes_pasted_validation() {
-                for &si in fallback_sheets {
-                    if let Some(sh) = wb.sheets.get(si)
-                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
-                    {
-                        return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
-                    }
+            for si in refs.sheets_with_pasted_dv().filter_map(sheet_of) {
+                if wb.sheets[si].protection.as_ref().is_some_and(|p| p.sheet) {
+                    return Err(format!(
+                        "工作表「{}」受保护，不能更改数据验证",
+                        wb.sheets[si].name
+                    ));
                 }
             }
             Ok(())
@@ -13350,7 +13370,7 @@ impl UndoStack {
                     }
                 }
                 if let Some(refs) = &stamp.move_refs {
-                    check_move_refs(refs, &touched_sheets)?;
+                    check_move_refs(refs)?;
                 }
                 if let Some(snap) = if redo { &c.action.snap_after } else { &c.action.snap_before }
                     && let Some(sh) = wb.sheets.get(snap.sheet)
@@ -13435,10 +13455,16 @@ impl UndoStack {
                         }
                     }
                     if !part.style_mask.is_empty() {
-                        check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
+                        let formats_allowed =
+                            check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式");
                         for k in part.style_mask.iter() {
                             if part.excluded.contains(&k) {
                                 continue;
+                            }
+                            if formats_allowed.is_err()
+                                && prot_cell_locked(wb, sh, k.row, k.col, &range_allowed)
+                            {
+                                return formats_allowed;
                             }
                             let bs = effective_snapshot_style(
                                 &part.before_styles,
@@ -13525,7 +13551,7 @@ impl UndoStack {
                     }
                 }
                 if let Some(reloc) = &cp.relocation {
-                    check_move_refs(&reloc.references, &[cp.target_sheet])?;
+                    check_move_refs(&reloc.references)?;
                     check_notes_protection(wb, &reloc.annotations, &range_allowed)?;
                 }
             }
@@ -13561,9 +13587,19 @@ impl UndoStack {
                         check_rich_delta(rd)?;
                     }
                 }
-                TxDelta::SparseShift { deltas, .. } => {
-                    for d in deltas.iter() {
-                        check_delta(d, false)?;
+                TxDelta::SparseShift { deltas, focus_sheet, .. } => {
+                    // Other sheets only have references rewritten. On the shifted sheet the
+                    // forward check saw the original styles: inserted and vacated cells
+                    // fall back to the locked default afterwards.
+                    if let Some(sh) = wb.sheets.get(*focus_sheet)
+                        && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                        && deltas.iter().any(|d| {
+                            d.sheet == *focus_sheet
+                                && wb.styles.get(d.before_style).locked
+                                && !prot_range_allows(sh, d.row, d.col, &range_allowed)
+                        })
+                    {
+                        return Err(format!("工作表「{}」受保护，不能移动锁定单元格", sh.name));
                     }
                 }
                 TxDelta::DataTable { deltas, rich, arrays, .. } => {
@@ -13578,9 +13614,6 @@ impl UndoStack {
                 TxDelta::Meta(edit) => {
                     if !edit.batch_tab_colors.is_empty() {
                         check_wb_structure_unlocked(wb, "更改工作表标签颜色")?;
-                    }
-                    if edit.names.is_some() {
-                        check_wb_structure_unlocked(wb, "修改定义名称")?;
                     }
                     let si = edit.sheet;
                     if let Some(sh) = wb.sheets.get(si)
@@ -13631,15 +13664,11 @@ impl UndoStack {
                             check_sheet_op(wb, si, ProtOp::EditObjects, "编辑迷你图")?;
                         }
                         for ((r, c), bc, ac, br, ar) in &edit.rich {
-                            if br != ar {
-                                check_sheet_op(wb, si, ProtOp::FormatCells, "更改富文本格式")?;
-                            }
                             if !bc.same_input(ac) || br != ar {
                                 check_locked_cell(si, *r, *c, "编辑锁定单元格")?;
                             }
                         }
                         for ((r, c), before, after) in &edit.hyperlinks {
-                            check_sheet_op(wb, si, ProtOp::InsertHyperlinks, "编辑超链接")?;
                             check_locked_cell(si, *r, *c, "编辑锁定单元格的超链接")?;
                             for link in before.iter().chain(after) {
                                 check_locked_rect(si, link.rect((*r, *c)), "编辑锁定单元格的超链接")?;
@@ -13717,7 +13746,7 @@ impl UndoStack {
                                 }
                             }
                             SheetMetaKind::LegacyArrays { before, after } => {
-                                for &(_, rect) in before.iter().chain(after) {
+                                for rect in changed_array_rects(before, after) {
                                     check_locked_rect(si, rect, "修改锁定单元格的数组公式")?;
                                 }
                             }
@@ -13727,10 +13756,8 @@ impl UndoStack {
                 }
                 TxDelta::Structure(history) => {
                     if let Some((before, after)) = history.snapshots() {
+                        let history_before = before;
                         let (expected, desired) = if redo { (before, after) } else { (after, before) };
-                        if expected.names != desired.names {
-                            check_wb_structure_unlocked(wb, "修改定义名称")?;
-                        }
                         let si = desired.sheet;
                         if let Some(sh) = wb.sheets.get(si)
                             && sh.protection.as_ref().is_some_and(|p| p.sheet)
@@ -13749,41 +13776,21 @@ impl UndoStack {
                             } else if expected.shift.row_filter.is_some()
                                 || expected.shift.col_filter.is_some()
                             {
-                                let (ur2, uc2) = sh
-                                    .used_bounds()
-                                    .map(|(_, _, r2, c2)| (r2, c2))
-                                    .unwrap_or((0, 0));
-                                let ray = if let Some((r1, r2)) = expected.shift.row_filter {
-                                    let c2 = uc2.max(expected.shift.at.saturating_add(expected.shift.n));
-                                    (r1, expected.shift.at, r2, c2.min(crate::sync::MAX_COLS - 1))
-                                } else {
-                                    let (c1, c2) = expected.shift.col_filter.unwrap();
-                                    let r2 = ur2.max(expected.shift.at.saturating_add(expected.shift.n));
-                                    (expected.shift.at, c1, r2.min(crate::sync::MAX_ROWS - 1), c2)
-                                };
-                                check_locked_rect(si, ray, "移动锁定单元格")?;
-                                if expected.target.merges != desired.target.merges
-                                    || expected.target.cf != desired.target.cf
-                                {
-                                    check_sheet_op(wb, si, ProtOp::FormatCells, "更改格式或合并")?;
-                                }
-                                if expected.target.dv != desired.target.dv
-                                    || expected.target.tables != desired.target.tables
-                                {
-                                    return Err(format!("工作表「{}」受保护，不能修改数据验证或表格", sh.name));
-                                }
-                                if expected.target.filter != desired.target.filter {
-                                    check_sheet_op(wb, si, ProtOp::AutoFilter, "更改筛选")?;
-                                }
-                                if !chart_refs_match(&expected.target.charts, &desired.target.charts, true)
-                                    || expected.target.pictures != desired.target.pictures
-                                    || expected.target.textboxes != desired.target.textboxes
-                                    || expected.target.sparklines != desired.target.sparklines
-                                {
-                                    check_sheet_op(wb, si, ProtOp::EditObjects, "编辑对象")?;
+                                // Merges, rules, tables and objects travel with the cells.
+                                let original = &history_before.target;
+                                for shift in history_before.band_shifts() {
+                                    let ray = shift_ray(sh, original, &shift);
+                                    if prot_rect_has_locked_in(wb, sh, original, ray, &range_allowed)
+                                    {
+                                        return Err(format!(
+                                            "工作表「{}」受保护，不能移动锁定单元格",
+                                            sh.name
+                                        ));
+                                    }
                                 }
                             } else {
-                                match (expected.shift.axis, expected.shift.delete) {
+                                // The permission of the original edit also covers reversing it.
+                                match (history_before.shift.axis, history_before.shift.delete) {
                                     (crate::refs::Axis::Row, false) => {
                                         check_sheet_op(wb, si, ProtOp::InsertRows, "插入行")?;
                                     }
@@ -13797,19 +13804,6 @@ impl UndoStack {
                                         check_sheet_op(wb, si, ProtOp::DeleteColumns, "删除列")?;
                                     }
                                 }
-                            }
-                        }
-                        if expected.pivots != desired.pivots {
-                            let mut piv_sheets = std::collections::BTreeSet::new();
-                            for p in expected.pivots.iter().chain(&desired.pivots) {
-                                let in_exp = expected.pivots.iter().any(|e| e == p);
-                                let in_des = desired.pivots.iter().any(|d| d == p);
-                                if in_exp != in_des {
-                                    piv_sheets.insert(p.target_sheet);
-                                }
-                            }
-                            for psi in piv_sheets {
-                                check_sheet_op(wb, psi, ProtOp::PivotTables, "修改数据透视表")?;
                             }
                         }
                         for (extra_si, desired_extra) in &desired.extra_sheets {
@@ -13826,29 +13820,7 @@ impl UndoStack {
                                 }
                             }
                         }
-                        for scope in expected.foreign.iter().chain(&desired.foreign) {
-                            let Some(sh) = wb.sheets.get(scope.sheet) else {
-                                continue;
-                            };
-                            if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
-                                continue;
-                            }
-                            for (k, _, _) in &scope.cells {
-                                check_locked_cell(scope.sheet, k.row, k.col, "改写锁定公式单元格")?;
-                            }
-                            if scope.cf.is_some() {
-                                check_sheet_op(wb, scope.sheet, ProtOp::FormatCells, "更改条件格式")?;
-                            }
-                            if scope.dv.is_some() {
-                                return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
-                            }
-                            if scope.charts.is_some() || scope.sparklines.is_some() {
-                                check_sheet_op(wb, scope.sheet, ProtOp::EditObjects, "编辑图表或迷你图")?;
-                            }
-                            if scope.hyperlinks.is_some() {
-                                check_sheet_op(wb, scope.sheet, ProtOp::InsertHyperlinks, "编辑超链接")?;
-                            }
-                        }
+                        // `foreign`, `names` and `pivots` hold references that follow the edit.
                     }
                 }
                 TxDelta::SheetTab { .. } => {
@@ -13891,13 +13863,12 @@ impl UndoStack {
                         }
                     }
                     if let Some(reloc) = &edit.relocation {
-                        check_move_refs(&reloc.references, &[edit.target_sheet])?;
+                        check_move_refs(&reloc.references)?;
                         check_notes_protection(wb, &reloc.annotations, &range_allowed)?;
                     }
                 }
-                TxDelta::DefinedNames { .. } => {
-                    check_wb_structure_unlocked(wb, "修改定义名称")?;
-                }
+                // Defining a name needs no structure permission, so neither does undoing it.
+                TxDelta::DefinedNames { .. } => {}
                 TxDelta::Table { patch, .. } => {
                     patch.check_protection_and_conflicts(wb, redo)?;
                 }
@@ -13921,9 +13892,6 @@ impl UndoStack {
                     }
                 }
                 TxDelta::WorkbookSlim(edit) => {
-                    if edit.names.is_some() {
-                        check_wb_structure_unlocked(wb, "修改定义名称")?;
-                    }
                     for s in &edit.sheets {
                         let Some(sh) = wb.sheets.get(s.sheet) else {
                             continue;
@@ -13963,9 +13931,6 @@ impl UndoStack {
                         && sh.protection.as_ref().is_some_and(|p| p.sheet)
                     {
                         return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
-                    }
-                    if edit.names_before != edit.names_after {
-                        check_wb_structure_unlocked(wb, "修改定义名称")?;
                     }
                     match &edit.helper {
                         crate::cascade_dv::CascadeHelperUndo::AppendedSheet { .. } => {
@@ -14091,7 +14056,7 @@ impl UndoStack {
             {
                 return None;
             }
-            for &(_, rect) in arr.before.iter().chain(&arr.after) {
+            for rect in changed_array_rects(&arr.before, &arr.after) {
                 if let Some((r, c)) = rect_locked(arr.sheet, rect) {
                     return Some((arr.sheet, r, c));
                 }
@@ -15608,20 +15573,77 @@ fn prot_cell_locked(
     c: u32,
     range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
 ) -> bool {
-    if !sh.protection.as_ref().is_some_and(|p| p.sheet) {
-        return false;
-    }
-    if !wb.styles.get(sh.style_of(r, c)).locked {
-        return false;
-    }
-    !sh.protected_ranges
+    prot_cell_locked_in(wb, sh, sh, r, c, range_allowed)
+}
+
+/// Protection of `sh` applied to the cell styles of `styled`, an earlier state of the same sheet.
+#[inline]
+fn prot_cell_locked_in(
+    wb: &Workbook,
+    sh: &Sheet,
+    styled: &Sheet,
+    r: u32,
+    c: u32,
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> bool {
+    sh.protection.as_ref().is_some_and(|p| p.sheet)
+        && wb.styles.get(styled.style_of(r, c)).locked
+        && !prot_range_allows(sh, r, c, range_allowed)
+}
+
+fn prot_range_allows(
+    sh: &Sheet,
+    r: u32,
+    c: u32,
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> bool {
+    sh.protected_ranges
         .iter()
         .any(|pr| pr.contains(r, c) && range_allowed(sh.identity, pr))
+}
+
+/// Array regions present on only one side. The lists hold every array of the sheet.
+fn changed_array_rects<K: Copy + Eq + std::hash::Hash>(
+    before: &[(K, (u32, u32, u32, u32))],
+    after: &[(K, (u32, u32, u32, u32))],
+) -> Vec<(u32, u32, u32, u32)> {
+    let old: HashSet<_> = before.iter().copied().collect();
+    let new: HashSet<_> = after.iter().copied().collect();
+    old.symmetric_difference(&new).map(|&(_, rect)| rect).collect()
+}
+
+/// Cells a partial shift passes over: the inserted or deleted block and what lies beyond it.
+fn shift_ray(live: &Sheet, original: &Sheet, shift: &crate::refs::Shift) -> (u32, u32, u32, u32) {
+    let end = shift.at.saturating_add(shift.n.saturating_sub(1));
+    if let Some((r1, r2)) = shift.row_filter {
+        let area = (r1, shift.at, r2, crate::sync::MAX_COLS - 1);
+        let cells = live.iter_rect_views(area).map(|(k, _)| k.col);
+        let styles = original.styles.iter_rect(area).map(|(k, _)| k.col);
+        let last = cells.chain(styles).max().map_or(end, |c| c.max(end));
+        (r1, shift.at, r2, last.min(crate::sync::MAX_COLS - 1))
+    } else {
+        let (c1, c2) = shift.col_filter.unwrap_or((0, crate::sync::MAX_COLS - 1));
+        let area = (shift.at, c1, crate::sync::MAX_ROWS - 1, c2);
+        let cells = live.iter_rect_views(area).map(|(k, _)| k.row);
+        let styles = original.styles.iter_rect(area).map(|(k, _)| k.row);
+        let last = cells.chain(styles).max().map_or(end, |r| r.max(end));
+        (shift.at, c1, last.min(crate::sync::MAX_ROWS - 1), c2)
+    }
 }
 
 fn prot_rect_has_locked(
     wb: &Workbook,
     sh: &Sheet,
+    rect: (u32, u32, u32, u32),
+    range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+) -> bool {
+    prot_rect_has_locked_in(wb, sh, sh, rect, range_allowed)
+}
+
+fn prot_rect_has_locked_in(
+    wb: &Workbook,
+    sh: &Sheet,
+    styled: &Sheet,
     rect: (u32, u32, u32, u32),
     range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
 ) -> bool {
@@ -15642,8 +15664,8 @@ fn prot_rect_has_locked(
     }) {
         return false;
     }
-    if prot_cell_locked(wb, sh, r1, c1, range_allowed)
-        || prot_cell_locked(wb, sh, r2, c2, range_allowed)
+    if prot_cell_locked_in(wb, sh, styled, r1, c1, range_allowed)
+        || prot_cell_locked_in(wb, sh, styled, r2, c2, range_allowed)
     {
         return true;
     }
@@ -15651,41 +15673,41 @@ fn prot_rect_has_locked(
     if area <= 65_536 {
         for r in r1..=r2 {
             for c in c1..=c2 {
-                if prot_cell_locked(wb, sh, r, c, range_allowed) {
+                if prot_cell_locked_in(wb, sh, styled, r, c, range_allowed) {
                     return true;
                 }
             }
         }
         return false;
     }
-    if sh.styles.iter_rect((r1, c1, r2, c2)).any(|(k, sid)| {
-        wb.styles.get(sid).locked && prot_cell_locked(wb, sh, k.row, k.col, range_allowed)
+    if styled.styles.iter_rect((r1, c1, r2, c2)).any(|(k, sid)| {
+        wb.styles.get(sid).locked && prot_cell_locked_in(wb, sh, styled, k.row, k.col, range_allowed)
     }) {
         return true;
     }
     let default_locked = wb.styles.get(0).locked;
     for r in r1..=r2 {
-        let row_locked = sh
+        let row_locked = styled
             .row_styles
             .get(&r)
             .map_or(default_locked, |&sid| wb.styles.get(sid).locked);
         if row_locked {
-            if prot_cell_locked(wb, sh, r, c1, range_allowed)
-                || prot_cell_locked(wb, sh, r, c2, range_allowed)
+            if prot_cell_locked_in(wb, sh, styled, r, c1, range_allowed)
+                || prot_cell_locked_in(wb, sh, styled, r, c2, range_allowed)
             {
                 return true;
             }
             for c in (c1 + 1)..c2 {
-                if prot_cell_locked(wb, sh, r, c, range_allowed) {
+                if prot_cell_locked_in(wb, sh, styled, r, c, range_allowed) {
                     return true;
                 }
             }
-        } else if sh.row_styles.get(&r).is_none() {
-            for (&c, &csid) in sh.col_styles.iter() {
+        } else if styled.row_styles.get(&r).is_none() {
+            for (&c, &csid) in styled.col_styles.iter() {
                 if c >= c1
                     && c <= c2
                     && wb.styles.get(csid).locked
-                    && prot_cell_locked(wb, sh, r, c, range_allowed)
+                    && prot_cell_locked_in(wb, sh, styled, r, c, range_allowed)
                 {
                     return true;
                 }
@@ -15749,12 +15771,6 @@ fn check_notes_protection(
         if before == after {
             continue;
         }
-        check_sheet_op(
-            wb,
-            *si,
-            crate::protection::ProtOp::InsertHyperlinks,
-            "编辑超链接",
-        )?;
         if let Some(sh) = wb.sheets.get(*si) {
             if prot_cell_locked(wb, sh, *r, *c, range_allowed) {
                 return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的超链接", sh.name));
@@ -15770,12 +15786,6 @@ fn check_notes_protection(
         if before == after {
             continue;
         }
-        check_sheet_op(
-            wb,
-            *si,
-            crate::protection::ProtOp::FormatCells,
-            "更改富文本格式",
-        )?;
         if let Some(sh) = wb.sheets.get(*si)
             && prot_cell_locked(wb, sh, *r, *c, range_allowed)
         {
@@ -20863,6 +20873,66 @@ mod array_edit_tests {
             assert!(wb.sheets[1].notes.contains_key(&CellRef::new(1, 1)));
             assert_eq!(undo.depth(), (1, 0));
         }
+    }
+
+    #[test]
+    fn array_undo_checks_only_the_arrays_the_entry_changed() {
+        use crate::protection::SheetProtection;
+        let mut wb = Workbook::new_blank();
+        let unlocked = wb
+            .styles
+            .intern(crate::style::CellStyle { locked: false, ..Default::default() });
+        wb.sheets[0].set_style(0, 0, unlocked);
+        let existing = (CellRef::new(0, 5), (0, 5, 2, 5));
+        let added = (CellRef::new(0, 0), (0, 0, 0, 0));
+        let after = Cell { value: Value::Number(1.0), formula: Some("=1".into()) };
+        wb.sheets[0].set(0, 0, after.clone());
+        wb.sheets[0].arrays = vec![existing, added];
+        let entry = |delta_row: u32, before: Vec<_>, after_arrays: Vec<_>| {
+            let mut undo = UndoStack::new();
+            undo.push_with_arrays(
+                Action {
+                    label: "写入数组公式".into(),
+                    deltas: vec![CellDelta {
+                        dynamic: None,
+                        sheet: 0,
+                        row: delta_row,
+                        col: 0,
+                        before: Cell::default(),
+                        after: after.clone(),
+                        before_style: unlocked,
+                        after_style: unlocked,
+                    }],
+                    focus: (0, 0, 0),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    shapes: None,
+                    pictures: None,
+                    merges: None,
+                    refresh_sizes: None,
+                },
+                Some(ArrayEdit { sheet: 0, before, after: after_arrays }),
+            );
+            undo
+        };
+        wb.sheets[0].protection = Some(SheetProtection::default());
+
+        // Removing the locked array itself is still refused.
+        let mut touches_locked = entry(0, vec![added], vec![existing, added]);
+        assert!(touches_locked.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+
+        let mut undo = entry(0, vec![existing], vec![existing, added]);
+        let hit = undo.next_transient_lock_conflict(
+            false,
+            |_, _, _| false,
+            |_, (r1, c1, r2, c2)| (r1 <= 1 && r2 >= 1 && c1 <= 5 && c2 >= 5).then_some((1, 5)),
+        );
+        assert_eq!(hit, None, "a lock on an untouched array is unrelated");
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].arrays, vec![existing]);
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].arrays.len(), 2);
     }
 
     #[test]
