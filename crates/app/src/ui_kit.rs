@@ -8705,7 +8705,7 @@ mod state_tests {
                 // `open` 同时由窗口和正文改写，和业务对话框的“完成”按钮一致。
                 let open_ptr: *mut bool = &mut open;
                 let mut inner = None;
-                let _ = ctx.run(egui::RawInput { events, time: Some(f64::from(frame)), ..Default::default() }, |ctx| {
+                let _ = ctx.run(egui::RawInput { events, time: Some(f64::from(frame) * 0.1), ..Default::default() }, |ctx| {
                     inner = window(ctx, "关闭方式", 320.0)
                         .id_salt("close-paths")
                         .fade_in(false)
@@ -8733,8 +8733,10 @@ mod state_tests {
         let ctx = egui::Context::default();
         let mut inside = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        for frame in 0..10 {
-            let events = if frame > 1 { key_press(egui::Key::Tab) } else { Vec::new() };
+        for frame in 0..14 {
+            // 焦点从末项绕回首项要多等一帧，所以每次 Tab 后留一个空闲帧再检查。
+            let tab = frame > 1 && frame % 2 == 0;
+            let events = if tab { key_press(egui::Key::Tab) } else { Vec::new() };
             let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = ui.button("背景");
@@ -8744,7 +8746,7 @@ mod state_tests {
                 }).unwrap().inner;
                 inside.push(egui::Id::new(("dlgwin", "焦点")).with("close"));
             });
-            if frame > 3 {
+            if frame > 2 && !tab {
                 let focus = ctx.memory(|m| m.focused()).expect("Tab must land on a control");
                 assert!(inside.contains(&focus), "frame {frame}: focus escaped the modal");
                 visited.insert(focus);
