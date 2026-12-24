@@ -7174,6 +7174,9 @@ impl SheetApp {
         }
         matched.sort_by_key(|(pos, _)| *pos);
         let gate: Vec<(u32, u32)> = matched.iter().map(|&(pos, _)| pos).collect();
+        if self.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, "清除超链接") {
+            return;
+        }
         if !self.write_preflight(&gate, "清除超链接") {
             return;
         }

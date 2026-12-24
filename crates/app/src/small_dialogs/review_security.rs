@@ -44,6 +44,23 @@ pub(crate) trait ReviewSecurityHost {
     fn focus_error_cell(&mut self, row: u32, col: u32);
     fn edit_blocked(&mut self) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool;
+    fn write_preflight_on_op(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        label: &str,
+        op: sheetcore::protection::ProtOp,
+    ) -> bool;
+    fn is_cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn block_selection(&mut self);
+    fn execute_sheet_batches(
+        &mut self,
+        batches: Vec<sheetcore::tx::CellBatchIntent>,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String>;
     fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool;
     fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool;
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
@@ -100,6 +117,9 @@ pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
         for r in r1..=r2 {
             for c in c1..=c2 {
                 let Some(cell) = sh.get(r, c) else { continue };
+                if cell.formula.is_some() {
+                    continue;
+                }
                 let Value::Text(t) = &cell.value else {
                     continue;
                 };
@@ -137,32 +157,33 @@ pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
     ctx.review.zh_preview = rows;
 }
 
-/// 按预览列表逐条写入（跨表也用这个，一个撤销事务）。
+/// 按预览列表逐条写入（跨表按工作表分组预检锁定/保护与透视表重叠，经统一多表事务原子提交）。
 pub(crate) fn zh_apply_preview<H: ReviewSecurityHost>(host: &mut H) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     if host.edit_blocked() {
         return;
     }
-    let (v, items, cur) = {
+    let label = tr("简转繁", "Simplified to Traditional");
+    let (by_sheet, focus) = {
         let ctx = host.ctx_mut();
         if ctx.review.zh_preview.is_empty() {
             return;
         }
-        (
-            ctx.review.zh_preview_variant,
-            ctx.review.zh_preview.clone(),
-            *ctx.sheet_idx,
-        )
-    };
-    let txn = host.txn_begin(&[(0, 0)]);
-    let (n, touched_len) = {
-        let ctx = host.ctx_mut();
-        let mut n = 0usize;
-        let mut touched: Vec<usize> = Vec::new();
-        for (si, r, c, old, _new) in items {
-            let sh = ctx.wb.sheet_mut(si);
-            let Some(cell) = sh.get(r, c).map(|c| c.into_owned()) else {
+        let v = ctx.review.zh_preview_variant;
+        let cur = *ctx.sheet_idx;
+        let cur_sel = *ctx.sel;
+        let mut by_sheet: std::collections::BTreeMap<usize, Vec<sheetcore::tx::CellWrite>> =
+            std::collections::BTreeMap::new();
+        for &(si, r, c, ref old, _) in &ctx.review.zh_preview {
+            if si >= ctx.wb.sheets.len() {
                 continue;
-            };
+            }
+            let sh = ctx.wb.sheet(si);
+            let Some(cell) = sh.get(r, c) else { continue };
+            if cell.formula.is_some() {
+                continue;
+            }
             let Value::Text(t) = &cell.value else {
                 continue;
             };
@@ -170,27 +191,66 @@ pub(crate) fn zh_apply_preview<H: ReviewSecurityHost>(host: &mut H) {
                 continue;
             }
             let new = sheetcore::zhconv::to_traditional_with(t.as_ref(), v);
-            let mut cell = cell;
-            cell.value = Value::Text(new.into());
-            sh.set(r, c, cell);
-            n += 1;
-            if !touched.contains(&si) {
-                touched.push(si);
+            if new.as_str() == t.as_ref() {
+                continue;
+            }
+            by_sheet
+                .entry(si)
+                .or_default()
+                .push(sheetcore::tx::CellWrite::cell(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Text(new.into()),
+                        formula: None,
+                    },
+                ));
+        }
+        (by_sheet, (cur, cur_sel.0, cur_sel.1))
+    };
+    if by_sheet.is_empty() {
+        host.ctx_mut().review.zh_preview_dlg = false;
+        return;
+    }
+    // 原子跨表预检：任一目标工作表存在透视表重叠或保护/锁定冲突时拒绝全部修改，确保零副作用。
+    for (&si, writes) in &by_sheet {
+        let mut coords: Vec<(u32, u32)> = writes.iter().map(|w| (w.row, w.col)).collect();
+        coords.sort_unstable();
+        coords.dedup();
+        if host.keys_overlap_any_pivot(si, &coords) {
+            *host.ctx_mut().status = tr(
+                "不能对数据透视表区域执行简繁转换",
+                "Cannot run Chinese conversion on a PivotTable range",
+            )
+            .into();
+            return;
+        }
+        if !host.write_preflight_on(si, &coords, label) {
+            return;
+        }
+    }
+    let touched_len = by_sheet.len();
+    let n: usize = by_sheet.values().map(Vec::len).sum();
+    let batches: Vec<sheetcore::tx::CellBatchIntent> = by_sheet
+        .into_iter()
+        .map(|(si, writes)| sheetcore::tx::CellBatchIntent::new(si, writes))
+        .collect();
+    match host.execute_sheet_batches(batches, label, focus) {
+        Ok(_) => {
+            let ctx = host.ctx_mut();
+            *ctx.status = if en {
+                format!("Simplified to Traditional: {n} cells ({touched_len} sheets)")
+            } else {
+                format!("简转繁：{n} 个单元格（{touched_len} 张表）")
+            };
+            ctx.review.zh_preview_dlg = false;
+        }
+        Err(err) => {
+            if !err.is_empty() {
+                *host.ctx_mut().status = err;
             }
         }
-        *ctx.sheet_idx = cur;
-        (n, touched.len())
-    };
-    host.txn_end(crate::i18n::pick("简转繁", "Simplified to Traditional"), txn);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = if crate::i18n::is_en() {
-        format!("Simplified to Traditional: {n} cells ({touched_len} sheets)")
-    } else {
-        format!("简转繁：{n} 个单元格（{touched_len} 张表）")
-    };
-    ctx.review.zh_preview_dlg = false;
+    }
 }
 
 pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
@@ -460,15 +520,18 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
         .into();
         return;
     }
-    let (sheet_idx, keys, work) = {
+    let (sheet_idx, focus, keys, writes) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let mut keys: Vec<(u32, u32)> = Vec::new();
-        let mut work: Vec<(u32, u32, String)> = Vec::new();
+        let mut writes: Vec<sheetcore::tx::CellWrite> = Vec::new();
         let sh = ctx.wb.sheet(si);
         for r in r1..=r2 {
             for c in c1..=c2 {
                 let Some(cell) = sh.get(r, c) else { continue };
+                if cell.formula.is_some() {
+                    continue;
+                }
                 let Value::Text(t) = &cell.value else {
                     continue;
                 };
@@ -479,13 +542,20 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
                 };
                 if new.as_str() != t.as_ref() {
                     keys.push((r, c));
-                    work.push((r, c, new));
+                    writes.push(sheetcore::tx::CellWrite::cell(
+                        r,
+                        c,
+                        Cell {
+                            value: Value::Text(new.into()),
+                            formula: None,
+                        },
+                    ));
                 }
             }
         }
-        (si, keys, work)
+        (si, (si, ctx.sel.0, ctx.sel.1), keys, writes)
     };
-    if work.is_empty() {
+    if writes.is_empty() {
         *host.ctx_mut().status = tr(
             "选区里没有需要转换的文本",
             "No text to convert in selection",
@@ -501,52 +571,55 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
         .into();
         return;
     }
-    let txn = host.txn_begin(&keys);
-    let n = work.len();
-    {
-        let ctx = host.ctx_mut();
-        let si = *ctx.sheet_idx;
-        for (r, c, text) in work {
-            let sh = ctx.wb.sheet_mut(si);
-            let mut cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = Value::Text(text.into());
-            sh.set(r, c, cell);
+    let tx_label = if to_trad {
+        tr("简转繁", "Simplified to Traditional")
+    } else {
+        tr("繁转简", "Traditional to Simplified")
+    };
+    if !host.write_preflight(&keys, tx_label) {
+        return;
+    }
+    let n = writes.len();
+    match host.execute_sheet_batches(
+        vec![sheetcore::tx::CellBatchIntent::new(sheet_idx, writes)],
+        tx_label,
+        focus,
+    ) {
+        Ok(_) => {
+            *host.ctx_mut().status = if en {
+                let label = if to_trad {
+                    match variant {
+                        sheetcore::zhconv::Variant::Generic => {
+                            "Simplified to Traditional (Generic)"
+                        }
+                        sheetcore::zhconv::Variant::Taiwan => "Simplified to Traditional (Taiwan)",
+                        sheetcore::zhconv::Variant::HongKong => {
+                            "Simplified to Traditional (Hong Kong)"
+                        }
+                    }
+                } else {
+                    "Traditional to Simplified"
+                };
+                format!("{label}: converted {n} cell(s)")
+            } else {
+                let label = if to_trad {
+                    match variant {
+                        sheetcore::zhconv::Variant::Generic => "简转繁（通用）",
+                        sheetcore::zhconv::Variant::Taiwan => "简转繁（台湾正体）",
+                        sheetcore::zhconv::Variant::HongKong => "简转繁（香港繁体）",
+                    }
+                } else {
+                    "繁转简"
+                };
+                format!("{label}：已转换 {n} 个单元格")
+            };
+        }
+        Err(err) => {
+            if !err.is_empty() {
+                *host.ctx_mut().status = err;
+            }
         }
     }
-    host.txn_end(
-        if to_trad {
-            tr("简转繁", "Simplified to Traditional")
-        } else {
-            tr("繁转简", "Traditional to Simplified")
-        },
-        txn,
-    );
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = if en {
-        let label = if to_trad {
-            match variant {
-                sheetcore::zhconv::Variant::Generic => "Simplified to Traditional (Generic)",
-                sheetcore::zhconv::Variant::Taiwan => "Simplified to Traditional (Taiwan)",
-                sheetcore::zhconv::Variant::HongKong => "Simplified to Traditional (Hong Kong)",
-            }
-        } else {
-            "Traditional to Simplified"
-        };
-        format!("{label}: converted {n} cell(s)")
-    } else {
-        let label = if to_trad {
-            match variant {
-                sheetcore::zhconv::Variant::Generic => "简转繁（通用）",
-                sheetcore::zhconv::Variant::Taiwan => "简转繁（台湾正体）",
-                sheetcore::zhconv::Variant::HongKong => "简转繁（香港繁体）",
-            }
-        } else {
-            "繁转简"
-        };
-        format!("{label}：已转换 {n} 个单元格")
-    };
 }
 
 // ============================================================================
@@ -599,12 +672,14 @@ pub(crate) fn open_proof<H: ReviewSecurityHost>(host: &mut H) {
 }
 
 /// 只修指定的几格（双击列表行时用）。
-pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, cells: Vec<(u32, u32)>) {
+pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, mut cells: Vec<(u32, u32)>) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     if host.edit_blocked() || cells.is_empty() {
         return;
     }
+    cells.sort_unstable();
+    cells.dedup();
     let si = *host.ctx_mut().sheet_idx;
     if host.keys_overlap_any_pivot(si, &cells) {
         *host.ctx_mut().status = tr(
@@ -614,14 +689,19 @@ pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, cells: Vec<(u
         .into();
         return;
     }
-    let txn = host.txn_begin(&cells);
-    let n = {
+    let label = tr("校对修正", "Proofing fix");
+    if !host.write_preflight(&cells, label) {
+        return;
+    }
+    let (focus, writes) = {
         let ctx = host.ctx_mut();
-        let si = *ctx.sheet_idx;
-        let mut n = 0usize;
-        for (r, c) in &cells {
-            let sh = ctx.wb.sheet(si);
-            let Some(cell) = sh.get(*r, *c) else { continue };
+        let sh = ctx.wb.sheet(si);
+        let mut writes = Vec::new();
+        for &(r, c) in &cells {
+            let Some(cell) = sh.get(r, c) else { continue };
+            if cell.formula.is_some() {
+                continue;
+            }
             let Value::Text(t) = &cell.value else {
                 continue;
             };
@@ -629,36 +709,50 @@ pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, cells: Vec<(u
             if fixed.as_str() == t.as_ref() {
                 continue;
             }
-            let sh = ctx.wb.sheet_mut(si);
-            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = Value::Text(fixed.into());
-            sh.set(*r, *c, cell);
-            n += 1;
+            writes.push(sheetcore::tx::CellWrite::cell(
+                r,
+                c,
+                Cell {
+                    value: Value::Text(fixed.into()),
+                    formula: None,
+                },
+            ));
         }
-        n
+        ((si, cells[0].0, cells[0].1), writes)
     };
-    host.txn_end(tr("校对修正", "Proofing fix"), txn);
-    {
-        let ctx = host.ctx_mut();
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    if writes.is_empty() {
+        return;
     }
-    proof_rescan(host);
-    *host.ctx_mut().status = if en {
-        format!("Proofing fix: {n} cell(s)")
-    } else {
-        format!("校对修正：{n} 个单元格")
-    };
+    let n = writes.len();
+    match host.execute_sheet_batches(
+        vec![sheetcore::tx::CellBatchIntent::new(si, writes)],
+        label,
+        focus,
+    ) {
+        Ok(_) => {
+            proof_rescan(host);
+            *host.ctx_mut().status = if en {
+                format!("Proofing fix: {n} cell(s)")
+            } else {
+                format!("校对修正：{n} 个单元格")
+            };
+        }
+        Err(err) => {
+            if !err.is_empty() {
+                *host.ctx_mut().status = err;
+            }
+        }
+    }
 }
 
-/// 按当前规则修正：only_sel=true 只修当前选中的那一格。
+/// 按当前规则修正：only_sel=true 只修当前选中的那一格；整表修正时自动跳过受保护表上的锁定单元格并提示。
 pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: bool) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     if host.edit_blocked() {
         return;
     }
-    let (si, mut targets) = {
+    let (si, cur_sel, mut targets) = {
         let ctx = host.ctx_mut();
         let mut targets: Vec<(u32, u32)> = if only_sel {
             let (r, c) = *ctx.sel;
@@ -671,9 +765,9 @@ pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: boo
         } else {
             ctx.review.proof_list.iter().map(|i| (i.row, i.col)).collect()
         };
-        targets.sort();
+        targets.sort_unstable();
         targets.dedup();
-        (*ctx.sheet_idx, targets)
+        (*ctx.sheet_idx, *ctx.sel, targets)
     };
     if only_sel && host.keys_overlap_any_pivot(si, &targets) {
         *host.ctx_mut().status = tr(
@@ -690,14 +784,41 @@ pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: boo
         *host.ctx_mut().status = tr("没有可修正的单元格", "No fixable cells found").into();
         return;
     }
-    let txn = host.txn_begin(&targets);
-    let n = {
+    let label = tr("校对修正", "Proofing fix");
+    let skipped_locked = if only_sel {
+        if !host.write_preflight(&targets, label) {
+            return;
+        }
+        0usize
+    } else {
+        let mut unlocked = Vec::with_capacity(targets.len());
+        let mut locked_cnt = 0usize;
+        for &(r, c) in &targets {
+            if host.is_cell_locked_on(si, r, c) {
+                locked_cnt += 1;
+            } else {
+                unlocked.push((r, c));
+            }
+        }
+        if unlocked.is_empty() {
+            let _ = host.write_preflight(&targets, label);
+            return;
+        }
+        if !host.write_preflight(&unlocked, label) {
+            return;
+        }
+        targets = unlocked;
+        locked_cnt
+    };
+    let writes = {
         let ctx = host.ctx_mut();
-        let si = *ctx.sheet_idx;
-        let mut n = 0usize;
-        for (r, c) in &targets {
-            let sh = ctx.wb.sheet(si);
-            let Some(cell) = sh.get(*r, *c) else { continue };
+        let sh = ctx.wb.sheet(si);
+        let mut writes = Vec::new();
+        for &(r, c) in &targets {
+            let Some(cell) = sh.get(r, c) else { continue };
+            if cell.formula.is_some() {
+                continue;
+            }
             let Value::Text(t) = &cell.value else {
                 continue;
             };
@@ -705,26 +826,49 @@ pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: boo
             if fixed.as_str() == t.as_ref() {
                 continue;
             }
-            let sh = ctx.wb.sheet_mut(si);
-            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = Value::Text(fixed.into());
-            sh.set(*r, *c, cell);
-            n += 1;
+            writes.push(sheetcore::tx::CellWrite::cell(
+                r,
+                c,
+                Cell {
+                    value: Value::Text(fixed.into()),
+                    formula: None,
+                },
+            ));
         }
-        n
+        writes
     };
-    host.txn_end(tr("校对修正", "Proofing fix"), txn);
-    {
-        let ctx = host.ctx_mut();
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    if writes.is_empty() {
+        *host.ctx_mut().status = tr("没有可修正的单元格", "No fixable cells found").into();
+        return;
     }
-    proof_rescan(host);
-    *host.ctx_mut().status = if en {
-        format!("Proofing fix: {n} cell(s)")
-    } else {
-        format!("校对修正：{n} 个单元格")
-    };
+    let n = writes.len();
+    match host.execute_sheet_batches(
+        vec![sheetcore::tx::CellBatchIntent::new(si, writes)],
+        label,
+        (si, cur_sel.0, cur_sel.1),
+    ) {
+        Ok(_) => {
+            proof_rescan(host);
+            *host.ctx_mut().status = if skipped_locked > 0 {
+                if en {
+                    format!(
+                        "Proofing fix: {n} cell(s) (skipped {skipped_locked} locked cell(s))"
+                    )
+                } else {
+                    format!("校对修正：{n} 个单元格（已跳过 {skipped_locked} 个锁定单元格）")
+                }
+            } else if en {
+                format!("Proofing fix: {n} cell(s)")
+            } else {
+                format!("校对修正：{n} 个单元格")
+            };
+        }
+        Err(err) => {
+            if !err.is_empty() {
+                *host.ctx_mut().status = err;
+            }
+        }
+    }
 }
 
 pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
@@ -1078,12 +1222,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
             sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
     }
     if let Some((r, c)) = jump {
-        {
-            let ctx = host.ctx_mut();
-            *ctx.sel = (r, c);
-            *ctx.sel_end = (r, c);
-        }
-        host.ensure_visible();
+        host.focus_error_cell(r, c);
     }
     if !open {
         host.ctx_mut().review.proof_dlg = false;
@@ -2561,16 +2700,16 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
             };
             (target, *ctx.sheet_idx)
         };
+        if host.sel_blocked_on(target, r, c) {
+            host.block_selection();
+            host.ctx_mut().review.a11y_open = open;
+            return;
+        }
         if target != cur_sheet && !host.switch_sheet_view(target) {
             host.ctx_mut().review.a11y_open = open;
             return;
         }
-        {
-            let ctx = host.ctx_mut();
-            *ctx.sel = (r, c);
-            *ctx.sel_end = (r, c);
-        }
-        host.ensure_visible();
+        host.focus_error_cell(r, c);
     }
     host.ctx_mut().review.a11y_open = open;
 }
@@ -2619,16 +2758,13 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                 .map(|si| (si, *ctx.sheet_idx))
         };
         if let Some((si, cur_si)) = target {
-            if si != cur_si && !host.switch_sheet_view(si) {
-                return;
-            }
-            {
+            if host.sel_blocked_on(si, r, c) {
+                host.block_selection();
+            } else if si == cur_si || host.switch_sheet_view(si) {
+                host.focus_error_cell(r, c);
                 let ctx = host.ctx_mut();
-                *ctx.sel = (r, c);
-                *ctx.sel_end = (r, c);
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
             }
-            host.ensure_visible();
         }
     }
     if let Some(i) = revert {
@@ -2639,10 +2775,16 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     }
 }
 
-/// 撤回一条本地修订：先确认这些格子还是它改成的样子，再按 before 写回。
+/// 撤回一条本地修订：先确认保护/权限与目标格状态一致，再按 before 写回。
+/// 受保护工作表上回退样式时需具备 `ProtOp::FormatCells`，且必须保留目标单元格当前的 `(locked, hidden)` 保护位。
 pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
+    if host.edit_blocked() {
+        let ctx = host.ctx_mut();
+        ctx.review.rev_msg = ctx.status.clone();
+        return;
+    }
     let (e, si, cur_si) = {
         let ctx = host.ctx_mut();
         let Some(e) = ctx.rev.get(idx).cloned() else {
@@ -2708,29 +2850,85 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
         }
         (e, si, *ctx.sheet_idx)
     };
+    let mut keys: Vec<(u32, u32)> = e.cells.iter().map(|c| (c.r, c.c)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let label = tr("撤回编辑审计记录", "Revert audit log entry");
+    if host.keys_overlap_any_pivot(si, &keys) {
+        let msg = tr(
+            "不能直接修改数据透视表中的单元格",
+            "Cannot modify cells inside a PivotTable",
+        );
+        let ctx = host.ctx_mut();
+        *ctx.status = msg.into();
+        ctx.review.rev_msg = msg.into();
+        return;
+    }
+    if !host.write_preflight_on(si, &keys, label) {
+        let ctx = host.ctx_mut();
+        ctx.review.rev_msg = ctx.status.clone();
+        return;
+    }
+    let style_keys: Vec<(u32, u32)> = e
+        .cells
+        .iter()
+        .filter(|ch| ch.before_style.is_some())
+        .map(|ch| (ch.r, ch.c))
+        .collect();
+    if !style_keys.is_empty()
+        && !host.write_preflight_on_op(
+            si,
+            &style_keys,
+            label,
+            sheetcore::protection::ProtOp::FormatCells,
+        )
+    {
+        let ctx = host.ctx_mut();
+        ctx.review.rev_msg = ctx.status.clone();
+        return;
+    }
     if si != cur_si && !host.switch_sheet_view(si) {
         return;
     }
-    let keys: Vec<(u32, u32)> = e.cells.iter().map(|c| (c.r, c.c)).collect();
-    let txn = host.txn_begin(&keys);
-    {
+    let writes: Vec<sheetcore::tx::CellWrite> = {
         let ctx = host.ctx_mut();
+        let sheet_protected = ctx.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet);
+        let mut out = Vec::with_capacity(e.cells.len());
         for ch in &e.cells {
-            ctx.wb.sheet_mut(si).set(ch.r, ch.c, ch.before.to_cell());
-            if let Some(st) = ch.before_style.clone() {
+            let before_cell = ch.before.to_cell();
+            if let Some(mut st) = ch.before_style.clone() {
+                if sheet_protected {
+                    let dst_sid = ctx.wb.sheet(si).style_of(ch.r, ch.c);
+                    let dst_st = ctx.wb.styles.get(dst_sid);
+                    st.locked = dst_st.locked;
+                    st.hidden = dst_st.hidden;
+                }
                 let id = ctx.wb.styles.intern(st);
-                ctx.wb.sheet_mut(si).set_style(ch.r, ch.c, id);
+                out.push(sheetcore::tx::CellWrite::cell_and_style(
+                    ch.r,
+                    ch.c,
+                    before_cell,
+                    id,
+                ));
+            } else {
+                out.push(sheetcore::tx::CellWrite::cell(ch.r, ch.c, before_cell));
             }
         }
-    }
-    host.txn_end(tr("撤回编辑审计记录", "Revert audit log entry"), txn);
-    {
+        out
+    };
+    let focus = (si, keys[0].0, keys[0].1);
+    if let Err(err) = host.execute_sheet_batches(
+        vec![sheetcore::tx::CellBatchIntent::new(si, writes)],
+        label,
+        focus,
+    ) {
         let ctx = host.ctx_mut();
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        if !err.is_empty() {
+            *ctx.status = err;
+        }
+        ctx.review.rev_msg = ctx.status.clone();
+        return;
     }
-    let fkeys: Vec<(usize, u32, u32)> = keys.iter().map(|(r, c)| (si, *r, *c)).collect();
-    host.fast_recalc_cells(&fkeys);
     {
         let ctx = host.ctx_mut();
         *ctx.status = if en {
@@ -2927,6 +3125,54 @@ mod tests {
         }
         fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {
             true
+        }
+        fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _label: &str) -> bool {
+            true
+        }
+        fn write_preflight_on_op(
+            &mut self,
+            _sheet: usize,
+            _keys: &[(u32, u32)],
+            _label: &str,
+            _op: sheetcore::protection::ProtOp,
+        ) -> bool {
+            true
+        }
+        fn is_cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+            let sh = self.wb.sheet(sheet);
+            sh.protection.as_ref().is_some_and(|p| p.sheet)
+                && self.wb.styles.get(sh.style_of(r, c)).locked
+        }
+        fn sel_blocked_on(&self, _sheet: usize, _r: u32, _c: u32) -> bool {
+            false
+        }
+        fn block_selection(&mut self) {}
+        fn execute_sheet_batches(
+            &mut self,
+            batches: Vec<sheetcore::tx::CellBatchIntent>,
+            label: &str,
+            _focus: (usize, u32, u32),
+        ) -> Result<bool, String> {
+            let mut changed = false;
+            for batch in batches {
+                let sh = self.wb.sheet_mut(batch.sheet);
+                for w in batch.writes {
+                    if let Some(cell) = w.cell {
+                        sh.set(w.row, w.col, cell);
+                        changed = true;
+                    }
+                    if let Some(sid) = w.style {
+                        sh.set_style(w.row, w.col, sid);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.txn_labels.push(label.to_string());
+            }
+            Ok(changed)
         }
         fn keys_overlap_any_pivot(&self, _sheet: usize, _keys: &[(u32, u32)]) -> bool {
             false
@@ -3257,5 +3503,174 @@ mod tests {
             Some(&rev_only),
             "disabling structure lock must preserve existing workbook revision protection"
         );
+    }
+
+    #[test]
+    fn c7_revert_revision_enforces_protection_format_perm_and_preserves_lock_bits() {
+        let _env = TestEnv::new("c7-revert-revision-prot");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let unlocked_hidden_bold = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            locked: false,
+            hidden: true,
+            ..Default::default()
+        });
+        let locked_bold = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            locked: true,
+            hidden: false,
+            ..Default::default()
+        });
+        let before_style_with_flipped_bits = sheetcore::style::CellStyle {
+            bold: false,
+            locked: true,
+            hidden: false,
+            ..Default::default()
+        };
+        let after_style = sheetcore::style::CellStyle {
+            bold: true,
+            locked: false,
+            hidden: false,
+            ..Default::default()
+        };
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("after".into()), formula: None });
+            sh.set_style(0, 0, locked_bold);
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+        let mut entry = sheetcore::revision::Entry::new("tester", 0, "edit", "Sheet1");
+        entry.cells.push(sheetcore::revision::Change {
+            r: 0,
+            c: 0,
+            before: sheetcore::revision::Snap::from_cell(&Cell {
+                value: Value::Text("before".into()),
+                formula: None,
+            }),
+            after: sheetcore::revision::Snap::from_cell(&Cell {
+                value: Value::Text("after".into()),
+                formula: None,
+            }),
+            before_style: Some(before_style_with_flipped_bits),
+            after_style: Some(after_style),
+        });
+        app.doc.audit.rev = vec![entry];
+        app.wb.dirty = false;
+
+        // 1) Locked cell on protected sheet -> rejected!
+        revert_revision(&mut *app, 0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("after".into()));
+        assert!(!app.wb.dirty);
+        assert!(!app.dialogs.review.rev_msg.is_empty());
+
+        // 2) Unlocked cell, but FormatCells == false while entry reverts style -> rejected!
+        app.wb.sheet_mut(0).set_style(0, 0, unlocked_hidden_bold);
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = false;
+        revert_revision(&mut *app, 0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("after".into()));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+        assert!(!app.wb.dirty);
+
+        // 3) Unlocked cell with FormatCells == true -> reverts value & bold while preserving destination (locked=false, hidden=true)!
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+        revert_revision(&mut *app, 0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("before".into()));
+        let got_st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
+        assert!(!got_st.bold, "visual style must be reverted");
+        assert!(!got_st.locked, "destination locked=false bit must be preserved on protected sheet");
+        assert!(got_st.hidden, "destination hidden=true bit must be preserved on protected sheet");
+    }
+
+    #[test]
+    fn c9_zh_preview_and_convert_enforce_cross_sheet_protection_and_atomic_undo() {
+        let _env = TestEnv::new("c9-zh-cross-sheet-prot");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("财务报表".into()), formula: None });
+        app.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Text("财务报表".into()), formula: None });
+        app.wb.sheet_mut(1).protection = Some(sheetcore::protection::SheetProtection::default());
+        app.wb.dirty = false;
+
+        // 1) Cross-sheet preview apply: Sheet2 is protected -> atomic reject, NEITHER sheet mutated!
+        app.dialogs.review.zh_preview_all_sheets = true;
+        app.dialogs.review.zh_preview_dlg = true;
+        zh_preview_scan(&mut *app);
+        assert_eq!(app.dialogs.review.zh_preview.len(), 2);
+        zh_apply_preview(&mut *app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("财务报表".into()));
+        assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("财务报表".into()));
+        assert!(!app.wb.dirty);
+
+        // 2) zh_convert on protected sheet -> rejected!
+        app.sheet_idx = 1;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        zh_convert(&mut *app, true, sheetcore::zhconv::Variant::Generic);
+        assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("财务报表".into()));
+        assert!(!app.wb.dirty);
+
+        // 3) Unprotect Sheet2 -> cross-sheet apply commits BOTH sheets in ONE atomic undo entry!
+        app.wb.sheet_mut(1).protection = None;
+        app.sheet_idx = 0;
+        zh_apply_preview(&mut *app);
+        assert!(!app.dialogs.review.zh_preview_dlg);
+        assert_ne!(app.wb.sheet(0).value(0, 0), Value::Text("财务报表".into()));
+        assert_ne!(app.wb.sheet(1).value(0, 0), Value::Text("财务报表".into()));
+        assert_eq!(app.undo.depth(), (1, 0), "multi-sheet zh_apply_preview must record ONE undo step");
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("财务报表".into()));
+        assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("财务报表".into()));
+    }
+
+    #[test]
+    fn c10_proof_fix_and_m3_jump_enforce_protection() {
+        let _env = TestEnv::new("c10-proof-and-m3");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("  locked  ".into()), formula: None }); // A1 locked
+            sh.set(1, 0, Cell { value: Value::Text("  unlocked  ".into()), formula: None }); // A2 unlocked
+            sh.set_style(1, 0, unlocked_sid);
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.perms.select_locked = false;
+            sh.protection = Some(prot);
+        }
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.wb.dirty = false;
+
+        // 1) proof_fix_cells on locked A1 is rejected with zero mutation.
+        proof_fix_cells(&mut *app, vec![(0, 0)]);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("  locked  ".into()));
+        assert!(!app.wb.dirty);
+
+        // 2) Whole-sheet proof_apply_fix skips locked A1 and fixes unlocked A2 with status note.
+        open_proof(&mut *app);
+        assert_eq!(app.dialogs.review.proof_list.len(), 2);
+        proof_apply_fix(&mut *app, false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("  locked  ".into()));
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("unlocked".into()));
+        assert!(
+            app.status.contains("锁定") || app.status.contains("locked"),
+            "status should note skipped locked cell: {}",
+            app.status
+        );
+
+        // 3) When only locked A1 remains, proof_apply_fix rejects cleanly.
+        app.wb.dirty = false;
+        proof_apply_fix(&mut *app, false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("  locked  ".into()));
+        assert!(!app.wb.dirty);
+
+        // 4) M3: focus_error_cell refuses to jump into locked A1 when select_locked == false.
+        ReviewSecurityHost::focus_error_cell(&mut *app, 0, 0);
+        assert_eq!(app.sel, (1, 0), "selection must remain on unlocked A2");
     }
 }

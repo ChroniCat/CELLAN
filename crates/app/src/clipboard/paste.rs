@@ -1613,12 +1613,47 @@ impl SheetApp {
         }
         let cut_links = cut_move.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
+        let dst_touches_comments = policy.writes_comments() && {
+            let target_rows = dst_rows.as_deref();
+            let dst_rect = (r, c, target_last_row, c.saturating_add(w.saturating_sub(1)));
+            let dst_sh = self.wb.sheet(si);
+            let in_dst = |k: &sheetcore::model::CellRef| {
+                (dst_rect.0..=dst_rect.2).contains(&k.row)
+                    && (dst_rect.1..=dst_rect.3).contains(&k.col)
+                    && target_rows.is_none_or(|rows| rows.binary_search(&k.row).is_ok())
+            };
+            !pasted_clip_notes.is_empty()
+                || !pasted_clip_threads.is_empty()
+                || !redirected_note_anchors.is_empty()
+                || dst_sh.notes.keys().any(in_dst)
+                || dst_sh.threads.keys().any(in_dst)
+        };
+        let cut_src_comment_sheet = policy
+            .writes_comments()
+            .then(|| {
+                cut_note_src.as_ref().and_then(|(src_si, rect, rows)| {
+                    let src_sh = self.wb.sheet(*src_si);
+                    let in_src = |k: &sheetcore::model::CellRef| {
+                        (rect.0..=rect.2).contains(&k.row)
+                            && (rect.1..=rect.3).contains(&k.col)
+                            && rows
+                                .as_deref()
+                                .is_none_or(|rs| rs.binary_search(&k.row).is_ok())
+                    };
+                    (src_sh.notes.keys().any(in_src) || src_sh.threads.keys().any(in_src))
+                        .then_some(*src_si)
+                })
+            })
+            .flatten();
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
         req.content_cells = target_keys.clone();
         if !redirected_note_anchors.is_empty() {
             req.content_cells.extend(redirected_note_anchors);
             req.content_cells.sort_unstable();
             req.content_cells.dedup();
+        }
+        if dst_touches_comments || cut_src_comment_sheet == Some(si) {
+            req = req.with_edit_objects();
         }
         let cut_rich_dst = cut_rich
             .iter()
@@ -1638,6 +1673,17 @@ impl SheetApp {
         }
         let preflight_label = if cut_src.is_some() { "剪切粘贴" } else { "粘贴" };
         if !self.preflight_paste_access(&req, preflight_label) {
+            return;
+        }
+        if let Some(src_si) = cut_src_comment_sheet
+            && src_si != si
+            && !self.write_preflight_on_op(
+                src_si,
+                &[],
+                preflight_label,
+                Some(sheetcore::protection::ProtOp::EditObjects),
+            )
+        {
             return;
         }
         let mut ref_keys: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =

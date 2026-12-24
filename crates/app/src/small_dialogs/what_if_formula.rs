@@ -41,12 +41,24 @@ pub(crate) trait WhatIfFormulaHost {
     fn is_editing(&self) -> bool;
     fn commit_edit(&mut self);
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool;
     fn write_preflight_op(
         &mut self,
         keys: &[(u32, u32)],
         label: &str,
         op: sheetcore::protection::ProtOp,
     ) -> bool;
+    fn commit_goal_seek_value(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        val: f64,
+        label: &str,
+    ) -> Result<bool, String>;
+    fn rect_sel_blocked_on(&self, sheet: usize, a: (u32, u32), b: (u32, u32)) -> bool;
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool;
+    fn block_selection(&mut self);
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
     fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>);
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
@@ -143,9 +155,120 @@ pub(crate) fn poke_cell(
     sheetcore::formula::recalc_dirty(wb, deps, &keys);
 }
 
+/// 在隔离工作簿克隆上运行单变量求解试算迭代，绝不修改正式工作簿，也不污染正式依赖图。
+/// 成功时返回 `(changing_value, achieved_target_value)`。
+pub(crate) fn goal_seek_solve_isolated(
+    wb: &Workbook,
+    deps: Option<&sheetcore::formula::deps::Deps>,
+    si: usize,
+    tr: u32,
+    tc: u32,
+    goal: f64,
+    vr: u32,
+    vc: u32,
+) -> Result<(f64, f64), String> {
+    let en = crate::i18n::is_en();
+    let t = crate::i18n::pick;
+    if si >= wb.sheets.len() {
+        return Err(t("目标工作表无效", "Invalid worksheet").into());
+    }
+    let Some(orig) = cell_num(wb, si, vr, vc) else {
+        return Err(t(
+            "可变单元格必须包含数值",
+            "Changing cell must contain a number",
+        )
+        .into());
+    };
+    let mut trial_wb = wb.clone_for_calc();
+    let trial_deps = match deps {
+        Some(d) => Arc::new(d.fork_isolated()),
+        None => Arc::new(sheetcore::formula::deps::Deps::build(&trial_wb)),
+    };
+    let mut eval = |x: f64| -> Option<f64> {
+        poke_cell(&mut trial_wb, si, &trial_deps, vr, vc, x);
+        cell_num(&trial_wb, si, tr, tc).map(|v| v - goal)
+    };
+    let mut x0 = orig;
+    let Some(mut f0) = eval(x0) else {
+        return Err(t(
+            "目标单元格不是数字（公式可能出错）",
+            "Set cell is not a number (formula may contain an error)",
+        )
+        .into());
+    };
+    let solved = if f0.abs() < 1e-9 {
+        Some(x0)
+    } else {
+        let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
+        let mut x1 = x0 + step;
+        let Some(mut f1) = eval(x1) else {
+            return Err(t("目标单元格不是数字", "Set cell is not a number").into());
+        };
+        let mut lo = f64::NAN;
+        let mut hi = f64::NAN;
+        let mut found = None;
+        for _ in 0..60 {
+            if f1.abs() < 1e-9 {
+                found = Some(x1);
+                break;
+            }
+            if f0.abs() < 1e-9 {
+                found = Some(x0);
+                break;
+            }
+            // 记下括住根的区间，割线法跳飞时用二分
+            if f0 * f1 < 0.0 {
+                lo = x0;
+                hi = x1;
+            }
+            let denom = f1 - f0;
+            let mut next = if denom.abs() > 1e-15 {
+                x1 - f1 * (x1 - x0) / denom
+            } else {
+                f64::NAN
+            };
+            if !next.is_finite()
+                || (lo.is_finite() && hi.is_finite() && (next < lo.min(hi) || next > lo.max(hi)))
+            {
+                next = if lo.is_finite() && hi.is_finite() {
+                    (lo + hi) * 0.5
+                } else {
+                    x1 + step
+                };
+            }
+            x0 = x1;
+            f0 = f1;
+            x1 = next;
+            let Some(val) = eval(x1) else {
+                return Err(t("目标单元格不是数字", "Set cell is not a number").into());
+            };
+            f1 = val;
+            if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
+                break;
+            }
+        }
+        if found.is_some() {
+            found
+        } else if f1.abs() < 1e-6 {
+            Some(x1)
+        } else {
+            return Err(if en {
+                format!("No solution found (last residual {:.6})", f1)
+            } else {
+                format!("未找到可行解（末次偏差 {:.6}）", f1)
+            });
+        }
+    };
+    drop(eval);
+    let sol = solved.unwrap_or(orig);
+    poke_cell(&mut trial_wb, si, &trial_deps, vr, vc, sol);
+    let achieved = cell_num(&trial_wb, si, tr, tc).unwrap_or(goal);
+    Ok((sol, achieved))
+}
+
 /// 单变量求解：找可变格的值，让目标格的公式等于目标值。
-/// 试算阶段使用隔离克隆的 `Deps::fork_isolated()`，绝不污染正式计算图的 `INDIRECT`/`OFFSET` 动态追踪表；
-/// 求解成功后再用正式依赖图写回最终结果，失败则完整还原且不影响正式追踪表。
+/// 试算阶段在隔离工作簿克隆与隔离 `Deps::fork_isolated()` 上执行，绝不修改正式工作簿或污染 `INDIRECT`/`OFFSET` 动态追踪表；
+/// 仅在通过保护/锁定预检且求解收敛后才用正式依赖图写回最终结果，失败或被拒时零副作用。
 pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     host: &mut H,
     tr: u32,
@@ -154,7 +277,6 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     vr: u32,
     vc: u32,
 ) -> Result<f64, String> {
-    let en = crate::i18n::is_en();
     let t = crate::i18n::pick;
     let si = *host.ctx_mut().sheet_idx;
     if host.cell_in_any_pivot(si, vr, vc) {
@@ -164,106 +286,29 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
         )
         .into());
     }
+    if !host.write_preflight(&[(vr, vc)], t("单变量求解", "Goal Seek")) {
+        let msg = host.ctx_mut().status.clone();
+        return Err(if msg.is_empty() {
+            t(
+                "工作表受保护，无法修改可变单元格",
+                "Worksheet is protected; changing cell cannot be modified",
+            )
+            .into()
+        } else {
+            msg
+        });
+    }
     let ctx = host.ctx_mut();
     let si = *ctx.sheet_idx;
-    let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
-        return Err(t(
-            "可变单元格必须包含数值",
-            "Changing cell must contain a number",
-        )
-        .into());
-    };
-    let trial_deps = if ctx.calc.deps_built {
-        Arc::new(ctx.calc.deps.fork_isolated())
+    let deps_opt = ctx.calc.deps_built.then(|| ctx.calc.deps.as_ref());
+    let (sol, _) = goal_seek_solve_isolated(ctx.wb, deps_opt, si, tr, tc, goal, vr, vc)?;
+    let live_deps = if ctx.calc.deps_built {
+        ctx.calc.deps.clone()
     } else {
         Arc::new(sheetcore::formula::deps::Deps::build(ctx.wb))
     };
-    let f = |wb: &mut Workbook, x: f64| -> Option<f64> {
-        poke_cell(wb, si, &trial_deps, vr, vc, x);
-        cell_num(wb, si, tr, tc).map(|v| v - goal)
-    };
-    let commit_solution = |ctx: &mut WhatIfFormulaCtx<'_>, sol: f64| -> Result<f64, String> {
-        let live_deps = if ctx.calc.deps_built {
-            ctx.calc.deps.clone()
-        } else {
-            trial_deps.clone()
-        };
-        poke_cell(ctx.wb, si, &live_deps, vr, vc, sol);
-        if let Some(cell) = ctx.wb.sheet(si).get(tr, tc).map(|c| c.into_owned()) {
-            ctx.wb.sheet_mut(si).set(tr, tc, cell);
-        }
-        Ok(sol)
-    };
-    let mut ctx = ctx;
-    let mut x0 = orig;
-    let Some(mut f0) = f(ctx.wb, x0) else {
-        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        return Err(t(
-            "目标单元格不是数字（公式可能出错）",
-            "Set cell is not a number (formula may contain an error)",
-        )
-        .into());
-    };
-    if f0.abs() < 1e-9 {
-        return commit_solution(&mut ctx, x0);
-    }
-    let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
-    let mut x1 = x0 + step;
-    let Some(mut f1) = f(ctx.wb, x1) else {
-        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        return Err(t("目标单元格不是数字", "Set cell is not a number").into());
-    };
-    let mut lo = f64::NAN;
-    let mut hi = f64::NAN;
-    for _ in 0..60 {
-        if f1.abs() < 1e-9 {
-            return commit_solution(&mut ctx, x1);
-        }
-        if f0.abs() < 1e-9 {
-            return commit_solution(&mut ctx, x0);
-        }
-        // 记下括住根的区间，割线法跳飞时用二分
-        if f0 * f1 < 0.0 {
-            lo = x0;
-            hi = x1;
-        }
-        let denom = f1 - f0;
-        let mut next = if denom.abs() > 1e-15 {
-            x1 - f1 * (x1 - x0) / denom
-        } else {
-            f64::NAN
-        };
-        if !next.is_finite()
-            || (lo.is_finite() && hi.is_finite() && (next < lo.min(hi) || next > lo.max(hi)))
-        {
-            next = if lo.is_finite() && hi.is_finite() {
-                (lo + hi) * 0.5
-            } else {
-                x1 + step
-            };
-        }
-        x0 = x1;
-        f0 = f1;
-        x1 = next;
-        let Some(val) = f(ctx.wb, x1) else {
-            poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-            return Err(t("目标单元格不是数字", "Set cell is not a number").into());
-        };
-        f1 = val;
-        if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
-            break;
-        }
-    }
-    if f1.abs() < 1e-6 {
-        commit_solution(&mut ctx, x1)
-    } else {
-        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        Err(if en {
-            format!("No solution found (last residual {:.6})", f1)
-        } else {
-            format!("未找到可行解（末次偏差 {:.6}）", f1)
-        })
-    }
+    poke_cell(ctx.wb, si, &live_deps, vr, vc, sol);
+    Ok(sol)
 }
 
 pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
@@ -367,65 +412,50 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
         (open, solve, accept_preview, revert_preview)
     };
     if accept_preview {
-        let pending = {
-            let ctx = host.ctx_mut();
-            ctx.what_if.goal_preview.take().map(|(si, vr, vc, orig, found_x, _)| {
-                let after = ctx
-                    .wb
-                    .sheet(si)
-                    .get(vr, vc)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_default();
-                let st_id = ctx.wb.sheet(si).style_of(vr, vc);
-                let delta = sheetcore::undo::CellDelta {
-                    dynamic: None,
-                    sheet: si,
-                    row: vr,
-                    col: vc,
-                    before: orig.unwrap_or_default(),
-                    after,
-                    before_style: st_id,
-                    after_style: st_id,
-                };
-                (vr, vc, found_x, delta)
-            })
-        };
-        if let Some((vr, vc, found_x, delta)) = pending {
-            host.record_deltas(tr("单变量求解", "Goal Seek"), vec![delta]);
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            *ctx.status = if en {
-                format!("Goal Seek accepted: {} = {:.6}", cell_name(vr, vc), found_x)
+        let pending = host.ctx_mut().what_if.goal_preview.take();
+        if let Some((si, vr, vc, _orig, found_x, _achieved)) = pending {
+            let valid_sheet = si < host.ctx_mut().wb.sheets.len();
+            if !valid_sheet {
+                let msg = tr("目标工作表已不存在", "Target worksheet no longer exists");
+                let ctx = host.ctx_mut();
+                ctx.what_if.goal_msg = msg.into();
+                *ctx.status = msg.into();
+            } else if host.cell_in_any_pivot(si, vr, vc) {
+                let msg = tr(
+                    "可变单元格位于数据透视表内，不能修改",
+                    "Changing cell is inside a PivotTable and cannot be modified",
+                );
+                let ctx = host.ctx_mut();
+                ctx.what_if.goal_msg = msg.into();
+                *ctx.status = msg.into();
+            } else if !host.write_preflight_on(si, &[(vr, vc)], tr("单变量求解", "Goal Seek")) {
+                let ctx = host.ctx_mut();
+                ctx.what_if.goal_msg = ctx.status.clone();
             } else {
-                format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x)
-            };
-            ctx.what_if.goal_dlg = false;
+                match host.commit_goal_seek_value(si, vr, vc, found_x, tr("单变量求解", "Goal Seek"))
+                {
+                    Ok(_) => {
+                        let ctx = host.ctx_mut();
+                        *ctx.status = if en {
+                            format!("Goal Seek accepted: {} = {:.6}", cell_name(vr, vc), found_x)
+                        } else {
+                            format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x)
+                        };
+                        ctx.what_if.goal_dlg = false;
+                    }
+                    Err(e) => {
+                        let ctx = host.ctx_mut();
+                        ctx.what_if.goal_msg = if e.is_empty() { ctx.status.clone() } else { e };
+                    }
+                }
+            }
         }
         return;
     }
     let has_preview_now = host.ctx_mut().what_if.goal_preview.is_some();
     if revert_preview || (!open && has_preview_now) {
-        let reverted = {
-            let ctx = host.ctx_mut();
-            if let Some((si, vr, vc, orig, _, _)) = ctx.what_if.goal_preview.take() {
-                let sh = ctx.wb.sheet_mut(si);
-                match orig {
-                    Some(c) => sh.set(vr, vc, c),
-                    None => {
-                        sh.remove(vr, vc);
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if reverted {
-            host.recalc_all_and_deps_adaptive();
-            let prev_gen = *host.ctx_mut().doc_gen;
-            let ctx = host.ctx_mut();
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        let ctx = host.ctx_mut();
+        if ctx.what_if.goal_preview.take().is_some() {
             ctx.what_if.goal_msg = tr(
                 "已还原可变单元格原值",
                 "Restored original value of changing cell",
@@ -436,10 +466,8 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                 "Goal Seek canceled and original value restored",
             )
             .into();
-            host.preserve_shared_gen_after_doc_gen_bump(prev_gen);
         }
         if !open {
-            let ctx = host.ctx_mut();
             ctx.calc.bg_goal_seek_rx = None;
             ctx.what_if.goal_dlg = false;
         }
@@ -464,6 +492,9 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         "Changing cell is inside a PivotTable and cannot be modified",
                     )
                     .into();
+                } else if !host.write_preflight(&[(vr, vc)], tr("单变量求解", "Goal Seek")) {
+                    let ctx = host.ctx_mut();
+                    ctx.what_if.goal_msg = ctx.status.clone();
                 } else if big_wb {
                     let shared_deps = host.fresh_deps_for_worker();
                     let ctx = host.ctx_mut();
@@ -603,18 +634,18 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         wake.request_repaint();
                     });
                 } else {
-                    let (si, orig_cell) = {
+                    let (si, orig_cell, solve_res) = {
                         let ctx = host.ctx_mut();
                         let si = *ctx.sheet_idx;
-                        (si, ctx.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()))
+                        let orig_cell = ctx.wb.sheet(si).get(vr, vc).map(|c| c.into_owned());
+                        let deps_opt = ctx.calc.deps_built.then(|| ctx.calc.deps.as_ref());
+                        let res =
+                            goal_seek_solve_isolated(ctx.wb, deps_opt, si, tr_row, tc, g, vr, vc);
+                        (si, orig_cell, res)
                     };
-                    match goal_seek_run(host, tr_row, tc, g, vr, vc) {
-                        Ok(x) => {
+                    match solve_res {
+                        Ok((x, achieved)) => {
                             let ctx = host.ctx_mut();
-                            let achieved = match ctx.wb.sheet(si).value(tr_row, tc) {
-                                Value::Number(v) => v,
-                                _ => g,
-                            };
                             ctx.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
                             ctx.what_if.goal_msg = if en {
                                 format!(
@@ -633,7 +664,6 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                                     achieved
                                 )
                             };
-                            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
                             *ctx.status = if en {
                                 format!("Goal Seek preview: {} = {:.6}", cell_name(vr, vc), x)
                             } else {
@@ -1978,8 +2008,7 @@ pub(crate) fn open_evaluate_formula<H: WhatIfFormulaHost>(host: &mut H) {
     let (r, c) = *ctx.sel;
     let si = *ctx.sheet_idx;
     {
-        let sh = ctx.wb.sheet(si);
-        if sh.protection.is_some() && ctx.wb.styles.get(sh.style_of(r, c)).hidden {
+        if ctx.wb.is_formula_hidden(si, r, c) {
             *ctx.status = tr(
                 "该单元格已设置为隐藏公式，工作表受保护时无法求值",
                 "This cell has a hidden formula and cannot be evaluated while the sheet is protected",
@@ -2087,26 +2116,30 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
         (open, jump)
     };
     if let Some((si, r1, c1, r2, c2)) = jump {
-        let need_switch = {
-            let ctx = host.ctx_mut();
-            let cur_si = *ctx.sheet_idx;
-            ctx.analysis.goto_history.push((cur_si, ctx.sel.0, ctx.sel.1));
-            if ctx.analysis.goto_history.len() > 64 {
-                ctx.analysis.goto_history.remove(0);
+        let valid_sheet = si < host.ctx_mut().wb.sheets.len();
+        if !valid_sheet {
+            host.ctx_mut().analysis.cross_trace_popup = None;
+        } else if host.rect_sel_blocked_on(si, (r1, c1), (r2, c2)) {
+            host.block_selection();
+        } else {
+            let need_switch = {
+                let ctx = host.ctx_mut();
+                let cur_si = *ctx.sheet_idx;
+                ctx.analysis.goto_history.push((cur_si, ctx.sel.0, ctx.sel.1));
+                if ctx.analysis.goto_history.len() > 64 {
+                    ctx.analysis.goto_history.remove(0);
+                }
+                si != cur_si
+            };
+            if !need_switch || host.switch_sheet_view(si) {
+                if host.apply_selection_span((r1, c1), (r2, c2)) {
+                    let ctx = host.ctx_mut();
+                    ctx.view.extra_sel.clear();
+                    ctx.analysis.cross_trace_popup = None;
+                    host.ensure_visible();
+                }
             }
-            si < ctx.wb.sheets.len() && si != cur_si
-        };
-        if need_switch {
-            host.switch_sheet_view(si);
         }
-        {
-            let ctx = host.ctx_mut();
-            ctx.view.extra_sel.clear();
-            *ctx.sel = (r1, c1);
-            *ctx.sel_end = (r2, c2);
-            ctx.analysis.cross_trace_popup = None;
-        }
-        host.ensure_visible();
     } else if !open {
         host.ctx_mut().analysis.cross_trace_popup = None;
     }
@@ -2436,14 +2469,14 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
 /// 监视窗口缓存快照（避免非模态窗口打开时每帧扫描 40 万稠密网格坐标）。
 #[derive(Clone)]
 struct WatchWindowCache {
-    key: (u64, u64, u64, u64, u64, u64, sheetcore::model::DateSystem, usize),
+    key: (u64, u64, u64, u64, u64, u64, sheetcore::model::DateSystem, usize, bool),
     rows: std::sync::Arc<Vec<(u32, u32, String, String)>>,
     truncated: bool,
 }
 
 const WATCH_WINDOW_MAX_ROWS: usize = 500;
 
-fn collect_watch_window_rows(
+pub(crate) fn collect_watch_window_rows(
     sh: &sheetcore::Sheet,
     styles: &sheetcore::style::StyleTable,
     date_system: sheetcore::model::DateSystem,
@@ -2468,10 +2501,15 @@ fn collect_watch_window_rows(
         if let Some(cell) = sh.get_view(r, c)
             && let Some(f) = cell.formula()
         {
+            let formula_display = if sh.is_formula_hidden(styles, r, c) {
+                String::new()
+            } else {
+                f.to_owned()
+            };
             out.push((
                 r,
                 c,
-                f.to_owned(),
+                formula_display,
                 sheetcore::style::format_cell_value_display(
                     cell.value().as_ref(),
                     sh.style_of(r, c),
@@ -2506,6 +2544,7 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                 sh.display_style_revision(),
                 ctx.wb.date_system,
                 ctx.wb.styles.len(),
+                sh.protection.as_ref().is_some_and(|p| p.sheet),
             );
             if let Some(hit) = egui_ctx.data(|d| {
                 d.get_temp::<WatchWindowCache>(cache_id)
@@ -2597,12 +2636,10 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
         (open, jump)
     };
     if let Some((r, c)) = jump {
-        {
-            let ctx = host.ctx_mut();
-            *ctx.sel = (r, c);
-            *ctx.sel_end = (r, c);
+        if host.apply_selection_span((r, c), (r, c)) {
+            host.ctx_mut().view.extra_sel.clear();
+            host.ensure_visible();
         }
-        host.ensure_visible();
     }
     host.ctx_mut().formula_dlg.watch_open = open;
 }
@@ -3126,6 +3163,9 @@ mod tests {
         fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {
             true
         }
+        fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _label: &str) -> bool {
+            true
+        }
         fn write_preflight_op(
             &mut self,
             _keys: &[(u32, u32)],
@@ -3134,6 +3174,33 @@ mod tests {
         ) -> bool {
             true
         }
+        fn commit_goal_seek_value(
+            &mut self,
+            sheet: usize,
+            r: u32,
+            c: u32,
+            val: f64,
+            _label: &str,
+        ) -> Result<bool, String> {
+            let live_deps = if self.calc.deps_built {
+                self.calc.deps.clone()
+            } else {
+                Arc::new(sheetcore::formula::deps::Deps::build(&self.wb))
+            };
+            poke_cell(&mut self.wb, sheet, &live_deps, r, c, val);
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok(true)
+        }
+        fn rect_sel_blocked_on(&self, _sheet: usize, _a: (u32, u32), _b: (u32, u32)) -> bool {
+            false
+        }
+        fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool {
+            self.sel = anchor;
+            self.sel_end = target;
+            true
+        }
+        fn block_selection(&mut self) {}
         fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
             sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
         }
@@ -4012,5 +4079,173 @@ mod tests {
         let (_, count) = data_table_run(&mut host, None, Some((0, 0))).expect("clean data table");
         assert_eq!(count, 2);
         assert_eq!(host.wb.sheet(0).arrays.len(), 1);
+    }
+
+    #[test]
+    fn c6_goal_seek_enforces_protection_and_isolates_preview_from_live_wb() {
+        let _env = crate::test_env::TestEnv::new("c6-goal-seek-protection");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(2.0), formula: None }); // A1
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3+4".into()) }); // B1
+        }
+        app.recalc_all_and_deps_adaptive();
+        app.wb.dirty = false;
+
+        // Protect sheet with A1 locked (default style has locked = true).
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+        assert!(
+            goal_seek_run(&mut *app, 0, 1, 25.0, 0, 0).is_err(),
+            "goal_seek_run must reject locked changing cell on protected sheet"
+        );
+        assert_eq!(cell_num(&app.wb, 0, 0, 0), Some(2.0));
+        assert_eq!(cell_num(&app.wb, 0, 0, 1), Some(10.0));
+        assert!(!app.wb.dirty);
+
+        // Helper to click a button in `goal_window`.
+        let click_goal_btn = |app: &mut crate::SheetApp, label: &str| {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let run = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |c| goal_window(app, c));
+                let mut seen = Vec::new();
+                out.shapes.iter().for_each(|s| walk(&s.shape, &mut seen));
+                seen
+            };
+            let _ = run(app, vec![]);
+            let seen = run(app, vec![]);
+            let pos = seen
+                .iter()
+                .rfind(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("button `{label}` not found in {seen:?}"))
+                .1;
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = run(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+
+        let solve_lbl = crate::i18n::pick("求解", "Solve");
+        let accept_lbl = crate::i18n::pick("接受结果", "Accept");
+
+        // 1) Locked changing cell in goal_window: Solve rejects with zero live mutation.
+        app.dialogs.what_if.goal_dlg = true;
+        app.dialogs.what_if.goal_target = "B1".into();
+        app.dialogs.what_if.goal_goal = "25".into();
+        app.dialogs.what_if.goal_input = "A1".into();
+        click_goal_btn(&mut app, solve_lbl);
+        assert!(app.dialogs.what_if.goal_preview.is_none());
+        assert_eq!(cell_num(&app.wb, 0, 0, 0), Some(2.0));
+        assert!(!app.wb.dirty);
+
+        // 2) Unlock A1: Solve produces preview WITHOUT mutating live workbook!
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_style(0, 0, unlocked_sid);
+        click_goal_btn(&mut app, solve_lbl);
+        let prev = app
+            .dialogs
+            .what_if
+            .goal_preview
+            .as_ref()
+            .expect("unlocked changing cell should yield goal_preview");
+        assert!((prev.4 - 7.0).abs() < 1e-6);
+        assert_eq!(
+            cell_num(&app.wb, 0, 0, 0),
+            Some(2.0),
+            "trial iterations must run on isolated clone without mutating live A1 before Accept"
+        );
+        assert_eq!(cell_num(&app.wb, 0, 0, 1), Some(10.0));
+
+        // 3) Re-lock A1 mid-preview: clicking Accept must reject without mutating live A1!
+        app.wb.sheet_mut(0).set_style(0, 0, 0);
+        click_goal_btn(&mut app, accept_lbl);
+        assert_eq!(cell_num(&app.wb, 0, 0, 0), Some(2.0));
+        assert!(!app.wb.dirty);
+
+        // 4) Unlock A1 again, Solve and Accept -> commits atomically with Undo!
+        app.wb.sheet_mut(0).set_style(0, 0, unlocked_sid);
+        click_goal_btn(&mut app, solve_lbl);
+        assert!(app.dialogs.what_if.goal_preview.is_some());
+        click_goal_btn(&mut app, accept_lbl);
+        assert!(!app.dialogs.what_if.goal_dlg);
+        assert!((cell_num(&app.wb, 0, 0, 0).unwrap() - 7.0).abs() < 1e-6);
+        assert!((cell_num(&app.wb, 0, 0, 1).unwrap() - 25.0).abs() < 1e-6);
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.apply_undo(false));
+        assert!((cell_num(&app.wb, 0, 0, 0).unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h9_watch_window_redacts_hidden_formulas_and_m3_guards_jumps() {
+        let _env = crate::test_env::TestEnv::new("h9-watch-and-m3-jumps");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let hidden_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(10.0), formula: Some("=A1*2".into()) });
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(1, 1, Cell { value: Value::Number(15.0), formula: Some("=A1+10".into()) });
+            sh.set_style(2, 2, unlocked_sid);
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.perms.select_locked = false;
+            sh.protection = Some(prot);
+        }
+
+        // H9(b): Watch Window blanks formula column for hidden formula while showing cached value & visible formula.
+        let (rows, _) = collect_watch_window_rows(app.wb.sheet(0), &app.wb.styles, app.wb.date_system);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].0, rows[0].1, rows[0].2.as_str(), rows[0].3.as_str()), (0, 1, "", "10"));
+        assert_eq!((rows[1].0, rows[1].1, rows[1].2.as_str(), rows[1].3.as_str()), (1, 1, "=A1+10", "15"));
+
+        // M3: cross-sheet trace jump and watch jump respect `select_locked == false`.
+        app.sel = (2, 2);
+        app.sel_end = (2, 2);
+        assert!(app.rect_sel_blocked_on(0, (0, 1), (0, 1)));
+        assert!(!app.apply_selection_span((0, 1), (0, 1), false));
+        assert_eq!(app.sel, (2, 2), "selection must stay on unlocked C3");
+
+        // Unprotecting restores formula text in Watch Window.
+        app.wb.sheet_mut(0).protection = None;
+        let (rows2, _) = collect_watch_window_rows(app.wb.sheet(0), &app.wb.styles, app.wb.date_system);
+        assert_eq!(rows2[0].2, "=A1*2");
     }
 }

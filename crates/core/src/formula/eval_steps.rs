@@ -136,6 +136,9 @@ impl FormulaEvaluator {
         let Some((si, r, c)) = cur.step_in_target else {
             return false;
         };
+        if wb.is_formula_hidden(si, r, c) {
+            return false;
+        }
         let Some(f) = wb
             .sheets
             .get(si)
@@ -889,7 +892,9 @@ fn render_node(
                 if let Some(si) = resolve_sheet(wb, r.sheet.as_deref(), sheet) {
                     let row = r.row.max(0) as u32;
                     let col = r.col.max(0) as u32;
-                    if wb.sheets.get(si).and_then(|s| s.formula_ref_of(row, col)).is_some() {
+                    if wb.sheets.get(si).and_then(|s| s.formula_ref_of(row, col)).is_some()
+                        && !wb.is_formula_hidden(si, row, col)
+                    {
                         *step_in_target = Some((si, row, col));
                     }
                 }
@@ -1204,5 +1209,43 @@ mod tests {
         let mut ev_sh = FormulaEvaluator::new(&wb, 0, 0, 2, "=SHEET(Sheet2!A1)");
         while ev_sh.step(&wb) {}
         assert_eq!(ev_sh.current(&wb).expr, "2");
+    }
+
+    #[test]
+    fn h9_eval_steps_refuses_step_in_to_hidden_formula_on_protected_sheet() {
+        let mut wb = Workbook::new_blank();
+        let hidden_sid = wb.styles.intern(crate::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None }); // A1
+            sh.set(0, 1, Cell { value: Value::Number(20.0), formula: Some("=A1*2".into()) }); // B1 hidden
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(1, 1, Cell { value: Value::Number(13.0), formula: Some("=A1+3".into()) }); // B2 visible
+            sh.set(0, 2, Cell { value: Value::Number(33.0), formula: Some("=B1+B2".into()) }); // C1
+            sh.protection = Some(crate::protection::SheetProtection::default());
+        }
+        let mut ev = FormulaEvaluator::new(&wb, 0, 0, 2, "=B1+B2");
+        let s0 = ev.current(&wb);
+        assert_eq!(s0.step_in_target, None, "hidden formula B1 must not expose step_in_target");
+        assert!(!ev.step_in(&wb), "step_in must refuse hidden formula on protected sheet");
+        assert_eq!(ev.depth(), 1);
+
+        // Stepping evaluates B1 to its value; next redex is visible B2 which CAN be stepped into.
+        assert!(ev.step(&wb));
+        let s1 = ev.current(&wb);
+        assert_eq!(s1.step_in_target, Some((0, 1, 1)));
+        assert!(ev.step_in(&wb));
+        assert_eq!(ev.depth(), 2);
+        assert_eq!(ev.current(&wb).expr, "=A1+3");
+
+        // Unprotecting allows stepping into B1 again.
+        wb.sheet_mut(0).protection = None;
+        let mut ev2 = FormulaEvaluator::new(&wb, 0, 0, 2, "=B1+B2");
+        assert_eq!(ev2.current(&wb).step_in_target, Some((0, 0, 1)));
+        assert!(ev2.step_in(&wb));
+        assert_eq!(ev2.current(&wb).expr, "=A1*2");
     }
 }

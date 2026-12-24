@@ -1154,7 +1154,7 @@ impl SheetApp {
             .merge_at(r, c)
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
-        if !self.write_preflight_on(sheet, &[(r, c)], "设置批注") {
+        if !self.preflight_comment_write_on(sheet, &[(r, c)], "设置批注") {
             return Err(self.status.clone());
         }
         let cleaned = text.trim_end_matches(&['\r', '\n'][..]).to_string();
@@ -1323,7 +1323,7 @@ impl SheetApp {
             .merge_at(r, c)
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
-        if !self.write_preflight_on(sheet, &[(r, c)], "回复批注") {
+        if !self.preflight_comment_write_on(sheet, &[(r, c)], "回复批注") {
             return Err(self.status.clone());
         }
         let key = CellRef::new(r, c);
@@ -1471,7 +1471,7 @@ impl SheetApp {
             .merge_at(r, c)
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
-        if !self.write_preflight_on(sheet, &[(r, c)], "更新批注状态") {
+        if !self.preflight_comment_write_on(sheet, &[(r, c)], "更新批注状态") {
             return Err(self.status.clone());
         }
         let key = CellRef::new(r, c);
@@ -1606,7 +1606,7 @@ impl SheetApp {
         for (si, mut coords) in by_sheet {
             coords.sort_unstable();
             coords.dedup();
-            if !self.write_preflight_on(si, &coords, "批量更新批注状态") {
+            if !self.preflight_comment_write_on(si, &coords, "批量更新批注状态") {
                 continue;
             }
             let mut note_diffs = Vec::new();
@@ -1731,7 +1731,7 @@ impl SheetApp {
         for (si, mut coords) in by_sheet {
             coords.sort_unstable();
             coords.dedup();
-            if !self.write_preflight_on(si, &coords, label) {
+            if !self.preflight_comment_write_on(si, &coords, label) {
                 continue;
             }
             let sid = self.wb.sheet(si).identity;
@@ -1882,7 +1882,7 @@ impl SheetApp {
                 return Err(err);
             }
         }
-        if !self.write_preflight_on(sheet, &[(r, c)], "替换批注") {
+        if !self.preflight_comment_write_on(sheet, &[(r, c)], "替换批注") {
             return Err(self.status.clone());
         }
         {
@@ -2025,10 +2025,10 @@ impl SheetApp {
         for changes in by_sheet.values_mut() {
             changes.sort_unstable_by_key(|change| change.0);
         }
-        // 原子预检：在修改任何工作表或发送任何广播之前，检查全部涉及工作表的写入权限与协作锁。
+        // 原子预检：在修改任何工作表或发送任何广播之前，检查全部涉及工作表的对象权限、写入权限与协作锁。
         for (&si, changes) in &by_sheet {
             let coords: Vec<_> = changes.iter().map(|change| change.0).collect();
-            if !self.write_preflight_on(si, &coords, "全部替换批注") {
+            if !self.preflight_comment_write_on(si, &coords, "全部替换批注") {
                 return 0;
             }
         }
@@ -3350,26 +3350,31 @@ impl SheetApp {
                     self.close_non_ai_sidebar(RightSidebarSlot::Comments, CloseReason::UserDismiss);
                 }
                 PanelAction::Jump(si, r, c) => {
-                    if si != self.sheet_idx {
-                        let _ = self.switch_sheet_view(si);
+                    if self.sel_blocked_at_on(si, r, c) {
+                        self.block_selection();
+                    } else if si == self.sheet_idx || self.switch_sheet_view(si) {
+                        if self.apply_selection_span((r, c), (r, c), false) {
+                            self.doc.view.extra_sel.clear();
+                            self.ensure_visible();
+                            let sid = self.wb.sheet(self.sheet_idx).identity;
+                            let (ar, ac) = self.note_anchor(r, c);
+                            self.reveal_comment_display(sid, CellRef::new(ar, ac));
+                        }
                     }
-                    self.sel = (r, c);
-                    self.sel_end = (r, c);
-                    self.doc.view.extra_sel.clear();
-                    self.ensure_visible();
-                    let sid = self.wb.sheet(self.sheet_idx).identity;
-                    let (ar, ac) = self.note_anchor(r, c);
-                    self.reveal_comment_display(sid, CellRef::new(ar, ac));
                 }
                 PanelAction::Edit(si, r, c) => {
-                    if si != self.sheet_idx {
-                        let _ = self.switch_sheet_view(si);
+                    if !self.preflight_comment_write_on(si, &[(r, c)], "编辑批注") {
+                        continue;
                     }
-                    self.sel = (r, c);
-                    self.sel_end = (r, c);
-                    self.doc.view.extra_sel.clear();
-                    self.ensure_visible();
-                    self.open_note_editor(Some(ctx));
+                    if self.sel_blocked_at_on(si, r, c) {
+                        self.block_selection();
+                    } else if si == self.sheet_idx || self.switch_sheet_view(si) {
+                        if self.apply_selection_span((r, c), (r, c), false) {
+                            self.doc.view.extra_sel.clear();
+                            self.ensure_visible();
+                            self.open_note_editor(Some(ctx));
+                        }
+                    }
                 }
                 PanelAction::TogglePin(si, r, c) => {
                     if si != self.sheet_idx {
@@ -3637,5 +3642,116 @@ mod ux_safety_onboarding_tests {
         assert_eq!(app.undo.depth(), (1, 0));
         assert_eq!(app.wb.sheet(0).notes.get(&k0).unwrap().text, "beta-1");
         assert_eq!(app.wb.sheet(1).threads.get(&k1).unwrap().entries[0].text, "beta-thread");
+    }
+
+    #[test]
+    fn h10_edit_objects_blocks_local_comment_thread_and_paste_comment_ops() {
+        let _env = crate::test_env::TestEnv::new("h10-edit-objects-comments");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Tester".into();
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        let k0 = CellRef::new(0, 0);
+        let k1 = CellRef::new(0, 1);
+        let k2 = CellRef::new(0, 2);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("src".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("plain".into()), formula: None });
+            sh.set_style(0, 0, unlocked_sid);
+            sh.set_style(0, 1, unlocked_sid);
+            sh.set_style(0, 2, unlocked_sid);
+            let tc = ThreadedComment {
+                r: 0,
+                c: 0,
+                resolved: false,
+                entries: vec![ThreadEntry {
+                    id: "e1".into(),
+                    author: "Tester".into(),
+                    timestamp: "2026-08-10T09:00:00Z".into(),
+                    text: "orig-comment".into(),
+                }],
+            };
+            sh.notes.insert(k0, tc.summary_note());
+            sh.threads.insert(k0, tc);
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.perms.edit_objects = false;
+            sh.protection = Some(prot);
+        }
+        app.wb.dirty = false;
+
+        // 1) All local comment/thread mutations on unlocked A1/B1 blocked when EditObjects == false.
+        assert!(app.set_comment_cell(0, 0, 1, "new note", None, false).is_err());
+        assert!(!app.wb.sheet(0).notes.contains_key(&k1));
+        assert!(app.reply_comment_cell(0, 0, 0, "reply", None).is_err());
+        assert_eq!(app.wb.sheet(0).threads.get(&k0).unwrap().entries.len(), 1);
+        assert!(app.set_comment_resolved(0, 0, 0, true).is_err());
+        assert!(!app.wb.sheet(0).threads.get(&k0).unwrap().resolved);
+        assert_eq!(app.batch_set_comments_resolved(&[(0, 0, 0)], true), 0);
+        assert_eq!(app.batch_delete_comments(&[(0, 0, 0)], "删除批注"), 0);
+        assert!(app.replace_comment_text_at(0, 0, 0, "orig", "hacked", false, false).is_err());
+        app.find.in_comments = true;
+        app.find.find = "orig".into();
+        app.find.replace = "hacked".into();
+        assert_eq!(app.replace_all_comments_with_opts(), 0);
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.delete_comments_in_selection("删除批注");
+        assert!(app.wb.sheet(0).notes.contains_key(&k0));
+        app.open_note_editor(None);
+        assert!(app.dialogs.note.note_edit.is_none());
+
+        // 2) Direct NoteDialogAction dispatch also enforces EditObjects.
+        let target = crate::note_editor_dialog::NoteDialogTarget {
+            sheet_idx: 0,
+            row: 0,
+            col: 0,
+        };
+        crate::note_editor_dialog::apply_note_dialog_actions(
+            &mut *app,
+            None,
+            target,
+            vec![crate::note_editor_dialog::NoteDialogAction::DeleteNote],
+        );
+        assert!(app.wb.sheet(0).notes.contains_key(&k0));
+        crate::note_editor_dialog::apply_note_dialog_actions(
+            &mut *app,
+            None,
+            target,
+            vec![crate::note_editor_dialog::NoteDialogAction::SendReply {
+                text: "orig-comment".into(),
+                reply_text: "blocked-reply".into(),
+            }],
+        );
+        assert_eq!(app.wb.sheet(0).threads.get(&k0).unwrap().entries.len(), 1);
+
+        // 3) PasteComments onto unlocked B1 blocked when EditObjects == false.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.dialogs.cell_sheet.ps_kind = 4; // Comments only
+        app.paste_special_apply(&ctx);
+        assert!(!app.wb.sheet(0).notes.contains_key(&k1));
+        assert!(!app.wb.dirty);
+
+        // 4) Plain value paste without comments (C1 -> B1) STILL succeeds when EditObjects == false.
+        app.sel = (0, 2);
+        app.sel_end = (0, 2);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("plain".into()));
+        assert!(!app.wb.sheet(0).notes.contains_key(&k2));
+
+        // 5) Enabling EditObjects == true allows comment edits on unlocked cells!
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
+        assert!(app.set_comment_cell(0, 0, 1, "allowed note", None, false).unwrap());
+        assert_eq!(app.wb.sheet(0).notes.get(&k1).unwrap().text, "allowed note");
     }
 }

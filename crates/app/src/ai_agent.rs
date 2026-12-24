@@ -1724,8 +1724,10 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &st.format,
                         );
                         let desc = match &cell.formula {
-                            Some(f) => format!("{}=[={f} -> {disp}]", cell_name(rr, cc)),
-                            None => format!("{}={disp}", cell_name(rr, cc)),
+                            Some(f) if !app.wb.is_formula_hidden(sheet_idx, rr, cc) => {
+                                format!("{}=[={f} -> {disp}]", cell_name(rr, cc))
+                            }
+                            _ => format!("{}={disp}", cell_name(rr, cc)),
                         };
                         sel_items.push(desc);
                         if sel_items.len() >= 32 {
@@ -1765,8 +1767,10 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &st.format,
                         );
                         cols.push(match &cell.formula {
-                            Some(f) => format!("{}:{} [={f}]", cell_name(rr, cc), disp),
-                            None => format!("{}:{}", cell_name(rr, cc), disp),
+                            Some(f) if !app.wb.is_formula_hidden(sheet_idx, rr, cc) => {
+                                format!("{}:{} [={f}]", cell_name(rr, cc), disp)
+                            }
+                            _ => format!("{}:{}", cell_name(rr, cc), disp),
                         });
                     }
                 }

@@ -346,27 +346,31 @@ impl Range {
         if !self.source_has_formulas {
             return false;
         }
-        let scan = |sh: &sheetcore::Sheet| -> bool {
+        let scan = |sh: &sheetcore::Sheet, styles: &sheetcore::style::StyleTable| -> bool {
             match &self.visible_rows {
                 Some(rows) => {
                     let vis: std::collections::HashSet<u32> = rows.iter().copied().collect();
-                    sh.iter_rect_views(self.rect)
-                        .any(|(k, view)| view.formula().is_some() && vis.contains(&k.row))
+                    sh.iter_rect_views(self.rect).any(|(k, view)| {
+                        view.formula().is_some()
+                            && vis.contains(&k.row)
+                            && !sh.is_formula_hidden(styles, k.row, k.col)
+                    })
                 }
-                None => sh
-                    .iter_rect_views(self.rect)
-                    .any(|(_, view)| view.formula().is_some()),
+                None => sh.iter_rect_views(self.rect).any(|(k, view)| {
+                    view.formula().is_some() && !sh.is_formula_hidden(styles, k.row, k.col)
+                }),
             }
         };
         if let Some(book) = self.book.get() {
-            return scan(book.sheet(0));
+            return scan(book.sheet(0), &book.styles);
         }
         let guard = self.raw.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(raw) = guard.as_ref() {
-            return scan(&raw.source);
+            return scan(&raw.source, &raw.styles);
         }
         drop(guard);
-        scan(self.book().sheet(0))
+        let book = self.book();
+        scan(book.sheet(0), &book.styles)
     }
 
     fn exceeds_exit_persist_cap(&self) -> bool {
@@ -743,10 +747,17 @@ impl Range {
 
         compact_and_check(&mut coords)?;
 
+        let book = self.book();
+        let sh = book.sheet(0);
         let mut out = Vec::with_capacity(coords.len());
         for (rel_r, rel_c, src_r) in coords {
             let src_c = c1 + rel_c;
-            let cell = sh.get(src_r, src_c).map(|c| c.into_owned());
+            let mut cell = sh.get(src_r, src_c).map(|c| c.into_owned());
+            if let Some(ref mut c) = cell
+                && book.is_formula_hidden(0, src_r, src_c)
+            {
+                c.formula = None;
+            }
             let style = sh.style_of(src_r, src_c);
             if cell.as_ref().is_some_and(|c| !c.is_blank()) || style != 0 {
                 out.push((rel_r, rel_c, src_r, cell, style));
@@ -790,10 +801,17 @@ impl Range {
     pub fn cells(&self) -> &Matrix {
         self.cells.get_or_init(|| {
             let (r1, c1, r2, c2) = self.rect;
-            let sh = self.book().sheet(0);
+            let book = self.book();
+            let sh = book.sheet(0);
             let build_row = |r: u32| -> Vec<(sheetcore::Cell, u16)> {
                 (c1..=c2)
-                    .map(|c| (sh.get(r, c).map(|cell| cell.into_owned()).unwrap_or_default(), sh.style_of(r, c)))
+                    .map(|c| {
+                        let mut cell = sh.get(r, c).map(|cell| cell.into_owned()).unwrap_or_default();
+                        if book.is_formula_hidden(0, r, c) {
+                            cell.formula = None;
+                        }
+                        (cell, sh.style_of(r, c))
+                    })
                     .collect()
             };
             match &self.visible_rows {

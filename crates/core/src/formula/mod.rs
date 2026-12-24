@@ -7036,6 +7036,12 @@ impl<'a> Calc<'a> {
                 if r1 == r2 && c1 == c2 {
                     let formula = self.wb.sheets[idx].formula_of(r1 as u32, c1 as u32);
                     match formula {
+                        Some(_)
+                            if id == FuncId::FormulaText
+                                && self.wb.is_formula_hidden(idx, r1 as u32, c1 as u32) =>
+                        {
+                            FValue::Error(ErrKind::Na)
+                        }
                         Some(f) if id == FuncId::FormulaText => {
                             FValue::Text(crate::model::CellText::from_interned_owned(format!(
                                 "={}",
@@ -7057,6 +7063,12 @@ impl<'a> Calc<'a> {
                         for c in c1..=c2 {
                             let formula = self.wb.sheets[idx].formula_of(r as u32, c as u32);
                             out.push(match formula {
+                                Some(_)
+                                    if id == FuncId::FormulaText
+                                        && self.wb.is_formula_hidden(idx, r as u32, c as u32) =>
+                                {
+                                    FValue::Error(ErrKind::Na)
+                                }
                                 Some(f) if id == FuncId::FormulaText => {
                                     FValue::Text(crate::model::CellText::from_interned_owned(format!(
                                         "={}",
@@ -31407,5 +31419,41 @@ mod calc_sheet_tests {
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
         assert_eq!(wb.sheet(0).value(4, 1), Value::Number(110.0));
+    }
+
+    #[test]
+    fn h9_formulatext_redacts_hidden_formulas_on_protected_sheet() {
+        let mut wb = Workbook::new_blank();
+        let hidden_sid = wb.styles.intern(crate::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None }); // A1 = 10
+            sh.set(0, 1, f("=A1*2")); // B1 hidden formula
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(1, 1, f("=A1+5")); // B2 visible formula
+            sh.set(0, 2, f("=FORMULATEXT(B1)")); // C1
+            sh.set(1, 2, f("=ISFORMULA(B1)")); // C2
+            sh.set(2, 2, f("=FORMULATEXT(B2)")); // C3
+            sh.set(0, 3, f("=FORMULATEXT(B1:B2)")); // D1:D2 array spill
+            sh.set(0, 4, f("=ISFORMULA(B1:B2)")); // E1:E2 array spill
+            sh.protection = Some(crate::protection::SheetProtection::default());
+        }
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Error(ErrKind::Na));
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Bool(true));
+        assert_eq!(wb.sheet(0).value(2, 2), Value::Text("=A1+5".into()));
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Error(ErrKind::Na));
+        assert_eq!(wb.sheet(0).value(1, 3), Value::Text("=A1+5".into()));
+        assert_eq!(wb.sheet(0).value(0, 4), Value::Bool(true));
+        assert_eq!(wb.sheet(0).value(1, 4), Value::Bool(true));
+
+        // When sheet protection is inactive (`sheet: false` or `None`), FORMULATEXT works again.
+        wb.sheets[0].protection.as_mut().unwrap().sheet = false;
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Text("=A1*2".into()));
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Text("=A1*2".into()));
     }
 }

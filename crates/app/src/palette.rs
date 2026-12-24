@@ -10,12 +10,15 @@ use crate::SheetApp;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub action: String,
+    pub ctl_id: String,
     pub label: String,
     pub group: String,
     pub tab: String,
     pub icon: Option<Icon>,
     pub shortcut: String,
     pub order: usize,
+    pub enabled: bool,
+    pub disabled_tip: Option<String>,
 }
 
 impl AsRef<str> for Entry {
@@ -164,15 +167,31 @@ fn push(app: &SheetApp, c: &crate::ribbon::Ctl, tab: &str, group: &str, out: &mu
     }
     let icon = c.image.as_deref().and_then(crate::ribbon::ui::icon_of);
     let shortcut = crate::command::shortcut_for_action(action).unwrap_or_default();
+    let action_st = if action == c.id {
+        None
+    } else {
+        Some(app.ctl_state(action))
+    };
+    let enabled = st.enabled && action_st.as_ref().is_none_or(|a| a.enabled);
+    let disabled_tip = if enabled {
+        None
+    } else {
+        st.tip
+            .clone()
+            .or_else(|| action_st.and_then(|a| a.tip))
+    };
     let order = out.len();
     out.push(Entry {
         action: action.to_string(),
+        ctl_id: c.id.clone(),
         label,
         group: group.to_string(),
         tab: tab.to_string(),
         icon,
         shortcut,
         order,
+        enabled,
+        disabled_tip,
     });
 }
 
@@ -236,9 +255,9 @@ mod tests {
 
     fn sample() -> Vec<Entry> {
         vec![
-            Entry { action: "Bold".into(), label: "加粗".into(), group: "字体".into(), tab: "开始".into(), icon: None, shortcut: "Ctrl+B".into(), order: 0 },
-            Entry { action: "CenterAlign".into(), label: "居中".into(), group: "对齐方式".into(), tab: "开始".into(), icon: None, shortcut: String::new(), order: 1 },
-            Entry { action: "FreezePanes".into(), label: "冻结窗格".into(), group: "窗口".into(), tab: "视图".into(), icon: None, shortcut: String::new(), order: 2 },
+            Entry { action: "Bold".into(), ctl_id: "Bold".into(), label: "加粗".into(), group: "字体".into(), tab: "开始".into(), icon: None, shortcut: "Ctrl+B".into(), order: 0, enabled: true, disabled_tip: None },
+            Entry { action: "CenterAlign".into(), ctl_id: "CenterAlign".into(), label: "居中".into(), group: "对齐方式".into(), tab: "开始".into(), icon: None, shortcut: String::new(), order: 1, enabled: true, disabled_tip: None },
+            Entry { action: "FreezePanes".into(), ctl_id: "FreezePanes".into(), label: "冻结窗格".into(), group: "窗口".into(), tab: "视图".into(), icon: None, shortcut: String::new(), order: 2, enabled: true, disabled_tip: None },
         ]
     }
 

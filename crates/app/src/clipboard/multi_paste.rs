@@ -1009,6 +1009,12 @@ pub(super) fn build_multi_paste(
     if !intent.col_widths.is_empty() {
         req = req.with_format_cols();
     }
+    if policy.op == TransferOpKind::PasteComments
+        || !intent.notes.is_empty()
+        || !intent.threads.is_empty()
+    {
+        req = req.with_edit_objects();
+    }
 
     Ok(BuiltMultiPaste {
         intent,
