@@ -24,6 +24,7 @@ pub(crate) const CFEX: u16 = 0x087B;
 
 const BOF: u16 = 0x0809;
 const EOF: u16 = 0x000A;
+const CONTINUE: u16 = 0x003C;
 
 const MAX_BIFF_BODY: usize = 8224;
 const BIFF8_MAX_ROW: u32 = 65_535;
@@ -872,12 +873,30 @@ pub(crate) fn decode_sheet_cf(
 
         match tag {
             CONDFMT => {
+                let mut combined: Option<Vec<u8>> = None;
+                while pos + 4 <= sheet_stream.len() && u16le(sheet_stream, pos) == Some(CONTINUE) {
+                    let Some(cont_len) = u16le(sheet_stream, pos + 2).map(usize::from) else {
+                        break;
+                    };
+                    let cont_start = pos + 4;
+                    let Some(cont_end) = cont_start
+                        .checked_add(cont_len)
+                        .filter(|&e| e <= sheet_stream.len())
+                    else {
+                        all_modeled = false;
+                        break;
+                    };
+                    let buf = combined.get_or_insert_with(|| body.to_vec());
+                    buf.extend_from_slice(&sheet_stream[cont_start..cont_end]);
+                    pos = cont_end;
+                }
+                let full_body = combined.as_deref().unwrap_or(body);
                 if let Some(prev) = active.take()
                     && prev.seen != prev.expected
                 {
                     all_modeled = false;
                 }
-                match parse_condfmt(body) {
+                match parse_condfmt(full_body) {
                     Some(parsed) => {
                         let anchor = (parsed.ranges[0].0, parsed.ranges[0].1);
                         let block_idx = cf_sheet.blocks.len();
@@ -2694,5 +2713,51 @@ mod tests {
             Some(want_bdr),
             "CFEx theme top border"
         );
+    }
+
+    #[test]
+    fn h18_decode_sheet_cf_reassembles_continued_condfmt() {
+        let palette = crate::xls_style::DEFAULT_PALETTE;
+        let count: u16 = 1030;
+        let mut condfmt = Vec::with_capacity(14 + usize::from(count) * 8);
+        condfmt.extend_from_slice(&1u16.to_le_bytes()); // ccf = 1
+        condfmt.extend_from_slice(&((1u16 << 1) | 1).to_le_bytes()); // nid = 1
+        push_ref8u(&mut condfmt, (0, 0, u32::from(count - 1), 0));
+        condfmt.extend_from_slice(&count.to_le_bytes());
+        for r in 0..u32::from(count) {
+            push_ref8u(&mut condfmt, (r, 0, r, 0));
+        }
+        assert_eq!(condfmt.len(), 14 + 1030 * 8);
+
+        let f1 = [0x1Eu8, 10, 0]; // PtgInt(10)
+        let mut cf_body = Vec::new();
+        cf_body.push(1); // ct = cellIs
+        cf_body.push(5); // cp = greaterThan
+        cf_body.extend_from_slice(&(f1.len() as u16).to_le_bytes());
+        cf_body.extend_from_slice(&0u16.to_le_bytes());
+        cf_body.extend_from_slice(&DXFN_FLAGS1_BASE.to_le_bytes());
+        cf_body.extend_from_slice(&DXFN_FLAGS2_BASE.to_le_bytes());
+        cf_body.extend_from_slice(&f1);
+
+        let mut stream = Vec::new();
+        for (tag, part) in [
+            (CONDFMT, &condfmt[..8222]),
+            (CONTINUE, &condfmt[8222..]),
+            (CF, cf_body.as_slice()),
+        ] {
+            stream.extend_from_slice(&tag.to_le_bytes());
+            stream.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            stream.extend_from_slice(part);
+        }
+
+        let mut ctx = DecodeContext::default();
+        ctx.sheets = vec!["BigCF".into()];
+        let (decoded, ok) = decode_sheet_cf(&stream, &palette, &[], &ctx);
+        assert!(ok, "continued CONDFMT + CF must decode cleanly as fully modeled");
+        assert_eq!(decoded.blocks.len(), 1);
+        assert_eq!(decoded.blocks[0].ranges.len(), 1030);
+        assert_eq!(decoded.blocks[0].ranges[0], (0, 0, 0, 0));
+        assert_eq!(decoded.blocks[0].ranges[1029], (1029, 0, 1029, 0));
+        assert_eq!(decoded.blocks[0].rules.len(), 1);
     }
 }

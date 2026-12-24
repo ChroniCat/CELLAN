@@ -1008,7 +1008,7 @@ fn load_document_contents(
                 || diag.has_fatal()
                 || (is_biff8_xls
                     && (pf.has_wps_ext || pf.has_extra_streams || pf.needs_office));
-            if needs_biff8_source && biff8::known_diagnostics(&diag) {
+            if !pf.uses_default_password && needs_biff8_source && biff8::known_diagnostics(&diag) {
                 match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
@@ -5927,11 +5927,26 @@ fn save_atomic_model_inner(
                     && !is_orig_biff
                     && !wb.has_vba
                     && !biff8::objects::has_reports(wb)
+                    && !(wb.has_biff8_unmodeled_objects()
+                        && will_preserve_biff8_container(wb, path))
                     && !biff8_stage_err_forbids_rebuild(&err) =>
             {
                 let _ = std::fs::remove_file(&staged);
                 crate::xls_write::write_atomic_payload(&staged, wb)?;
                 office::simple_biff_receipt(&staged, path, wb)?
+            }
+            Err(err)
+                if !is_orig_biff
+                    && !wb.has_vba
+                    && !biff8::objects::has_reports(wb)
+                    && wb.has_biff8_unmodeled_objects()
+                    && will_preserve_biff8_container(wb, path)
+                    && !biff8_stage_err_forbids_rebuild(&err) =>
+            {
+                let objs = wb.biff8_unmodeled_objects.join("、");
+                return Err(err.context(format!(
+                    "原包增量写回失败，已中止另存以避免静默丢失原 .xls 中的未建模对象（{objs}）；如需导出仅含表格数据的副本，请另存为 .xlsx"
+                )));
             }
             Err(err) if !is_orig_biff && wb.has_vba => {
                 return Err(err.context(
@@ -8132,6 +8147,7 @@ fn biff8_stage_err_forbids_rebuild(err: &anyhow::Error) -> bool {
     msg.contains("来源已被其他进程修改")
         || msg.contains("工作簿含整份文档数字签名")
         || msg.contains("文件含访问控制或加密")
+        || msg.contains("文件含加密或写入保留设置")
 }
 
 /// True when `wb` carries a legacy binary BIFF8 VBA project (`/_VBA_PROJECT_CUR`) without an
@@ -8173,8 +8189,18 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
     if biff8::objects::patch_source(wb, target).is_none() {
         return false;
     }
+    let file_sharing_same = match (&wb.file_sharing, &wb.biff8_source_file_sharing) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_policy(b),
+        _ => false,
+    };
     if wb.names_dirty
         || wb.links_removed
+        || wb.protection_dirty
+        || wb.protection.is_some()
+        || wb.encryption.is_some()
+        || wb.source_encryption.is_some()
+        || !file_sharing_same
         || !wb.cell_images.is_empty()
         || !wb.chart_edits.is_empty()
         || wb.audit.log.is_some()
