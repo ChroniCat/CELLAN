@@ -1729,6 +1729,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
             after: None,
             before_hidden: None,
             after_hidden: None,
+            after_adv: None,
         }
     )));
     assert!(syncs.iter().any(|(_, k)| matches!(k, SheetMetaKind::Hyperlink { target: None, .. })));

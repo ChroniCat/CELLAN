@@ -470,6 +470,10 @@ pub enum SheetMetaKind {
         before_hidden: Option<Vec<(u32, u32)>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_hidden: Option<Vec<(u32, u32)>>,
+        /// Whether `after_hidden` belongs to an in-place Advanced Filter. Row positions
+        /// cannot tell when a filtered table occupies the same rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_adv: Option<bool>,
     },
     SheetTab(SheetTabSync),
     /// Conditional edit, including the traditional note restored on demotion.
@@ -656,7 +660,16 @@ impl SheetMetaKind {
             after: after.map(OverlayFilter::capture).map(Box::new),
             before_hidden: before_hidden.map(|h| h.intervals().to_vec()),
             after_hidden: after_hidden.map(|h| h.intervals().to_vec()),
+            after_adv: None,
         }
+    }
+
+    /// State explicitly whether the carried hidden rows are an in-place Advanced Filter.
+    pub fn with_after_adv(mut self, adv: Option<bool>) -> Self {
+        if let Self::SheetFilter { after_hidden: Some(_), after_adv, .. } = &mut self {
+            *after_adv = adv;
+        }
+        self
     }
 
     #[inline]
@@ -860,8 +873,9 @@ impl SheetMetaKind {
                     && before.iter().chain(after).all(|f| f.valid_for_table(*range))
                     && before.iter().chain(after).map(|f| f.item_count()).sum::<usize>() <= MAX_BATCH_ITEMS
             }
-            SheetMetaKind::SheetFilter { before, after, before_hidden, after_hidden } => {
+            SheetMetaKind::SheetFilter { before, after, before_hidden, after_hidden, after_adv } => {
                 before.iter().chain(after).all(|f| f.valid_for_sheet())
+                    && (after_adv.is_none() || after_hidden.is_some())
                     && (before_hidden.is_none() || after_hidden.is_some())
                     && before_hidden
                         .as_deref()
@@ -10881,6 +10895,7 @@ mod tests {
             after: None,
             before_hidden: Some(vec![(1, 2)]),
             after_hidden: None,
+            after_adv: None,
         };
         assert!(!bad_pair.valid(0));
 
@@ -10891,6 +10906,7 @@ mod tests {
                 after: None,
                 before_hidden: None,
                 after_hidden: Some(bad_ivs),
+                after_adv: None,
             };
             assert!(!bad.valid(0));
         }

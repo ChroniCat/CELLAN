@@ -1738,6 +1738,8 @@ fn conditional_paste_wire_identical(
         && a.sheets.iter().zip(b.sheets.iter()).all(|(sa, sb)| {
             sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
                 wa.0 == wb.0 && wa.1.to_bits() == wb.1.to_bits() && wa.2.to_bits() == wb.2.to_bits()
+            }) && sa.row_heights.iter().zip(sb.row_heights.iter()).all(|(ha, hb)| {
+                ha.1.0.to_bits() == hb.1.0.to_bits() && ha.2.0.to_bits() == hb.2.0.to_bits()
             })
         })
 }
@@ -3085,6 +3087,20 @@ impl CellShiftHost {
                                 s.widths
                                     .iter()
                                     .map(|(c, a, b)| (*c, if forward { *b } else { *a }))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if !s.row_heights.is_empty() {
+                        wm.record_sheet_meta(
+                            s.sheet,
+                            sheetcore::sync::SheetMetaKind::RowHeightsAuto(
+                                s.row_heights
+                                    .iter()
+                                    .map(|&(r, a, b)| {
+                                        let (height, auto) = if forward { b } else { a };
+                                        (r, height, auto)
+                                    })
                                     .collect(),
                             ),
                         );

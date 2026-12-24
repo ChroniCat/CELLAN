@@ -2237,7 +2237,11 @@ fn restore_hidden_rows_in_workbook(
         .and_then(|m| m.get(&wb.sheets[sheet_idx].name))
         .cloned()
         .unwrap_or_default();
-    let mut restored_saved_adv = false;
+    // Rows still hidden by a stale table filter look the same as Advanced Filter rows,
+    // so only the saved marker may claim them.
+    let saved_adv = manual.is_some_and(|m| {
+        m.contains_key(&crate::patch::adv_filter_marker_key(&wb.sheets[sheet_idx].name))
+    });
     let has_active = wb.sheets[sheet_idx].filters().any(|f| f.has_any_active());
     if has_active {
         let fast_plain = manual.is_some()
@@ -2266,11 +2270,7 @@ fn restore_hidden_rows_in_workbook(
                 if !residual.is_empty() {
                     let mut ivs = filtered.intervals().to_vec();
                     ivs.extend(residual);
-                    let merged = HiddenIndices::from_intervals(ivs);
-                    if sheet.ordinary_filter().is_none() && merged != filtered {
-                        restored_saved_adv = true;
-                    }
-                    filtered = merged;
+                    filtered = HiddenIndices::from_intervals(ivs);
                 }
             }
             sheet.hidden_rows = filtered;
@@ -2296,8 +2296,9 @@ fn restore_hidden_rows_in_workbook(
         wb.sheets[sheet_idx].hidden_rows_user = HiddenIndices::from_intervals(saved);
     }
     wb.sync_in_place_advanced_filter_flag(sheet_idx);
-    if restored_saved_adv {
-        wb.sheets[sheet_idx].in_place_advanced_filter = true;
+    let sheet = &mut wb.sheets[sheet_idx];
+    if saved_adv && sheet.ordinary_filter().is_none() && !sheet.hidden_rows.is_empty() {
+        sheet.in_place_advanced_filter = true;
     }
 }
 
@@ -9507,20 +9508,14 @@ fn save_plain_at(
         || prepared_base.path != original_base
         || wb.sheets.iter().any(|s| {
             s.source_part.is_none()
+                // The Advanced Filter marker can change while the hidden rows stay equal.
+                || s.filter_dirty
                 || s.source_cells
                     .as_ref()
                     .is_none_or(|src| !src.manual_hidden_unchanged(s))
         });
     if need_manual_hidden_check {
-        let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = wb
-            .sheets
-            .iter()
-            .filter(|s| {
-                !s.hidden_rows_user.is_empty()
-                    || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
-            })
-            .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
-            .collect();
+        let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = crate::patch::manual_hidden_payload(wb);
         let skip_noop_manual_hidden = !fail_step_active
             && crate::patch::stage_read_part(path, "xl/workbook.xml")
                 .and_then(|b| String::from_utf8(b).ok())
@@ -11764,6 +11759,46 @@ mod tests {
         assert!(!cleared.has_in_place_advanced_filter(0));
         assert!(cleared.sheets[0].hidden_rows.is_empty());
         assert!(cleared.sheets[0].hidden_rows_user.is_empty());
+    }
+
+    #[test]
+    fn stale_table_filter_beside_manual_hidden_rows_reopens_as_table_filter() {
+        let dir = std::env::temp_dir().join("sheets_native_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("stale_table_filter_rt_{}.xlsx", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            for (r, v) in [(0, "Tag"), (1, "Keep"), (2, "Drop"), (3, "Keep")] {
+                sh.set(r, 0, Cell { value: Value::Text(v.into()), formula: None });
+            }
+            let mut tf = crate::sort_filter::Filter::new(0, 0, 3, 0);
+            tf.allows.insert(0, ["Keep".to_string()].into_iter().collect());
+            sh.tables.push(crate::table::Table {
+                name: "T1".into(),
+                display: "T1".into(),
+                range: tf.range,
+                columns: vec!["Tag".into()],
+                column_ids: vec![1],
+                header_row: true,
+                filter: Some(Box::new(tf)),
+                ..Default::default()
+            });
+            sh.hidden_rows_user.insert(9);
+        }
+        wb.refresh_table_filter_rows(0);
+        // The hidden row now passes the filter, but nobody reapplied it before saving.
+        wb.sheets[0].set(2, 0, Cell { value: Value::Text("Keep".into()), formula: None });
+        save(&path, &wb).expect("save stale table filter");
+
+        let mut back = load(&path).expect("reload stale table filter");
+        assert_eq!(back.sheets[0].hidden_rows.intervals(), &[(2, 2)]);
+        assert!(back.sheets[0].hidden_rows_user.contains(&9));
+        assert!(!back.sheets[0].in_place_advanced_filter);
+        assert!(!back.has_in_place_advanced_filter(0));
+        back.refresh_table_filter_rows(0);
+        assert!(back.sheets[0].hidden_rows.is_empty(), "the table filter must still recompute");
     }
 
     #[test]

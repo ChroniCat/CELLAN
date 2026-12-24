@@ -4600,6 +4600,7 @@ fn record_sheet_filter_undo_inner(
                     Some(&before_hidden),
                     Some(&after_hidden),
                 )
+                .with_after_adv(Some(after_adv))
             } else {
                 SheetMetaKind::sheet_filter(before_filter.as_ref(), after_filter.as_ref())
             };

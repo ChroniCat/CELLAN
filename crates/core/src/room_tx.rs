@@ -1855,6 +1855,20 @@ pub fn validate_delete_row_intervals_on_workbook(
     {
         return Err("工作表已受保护，不允许删除行".to_string());
     }
+    validate_row_removal_splits_nothing(wb, sheet, intervals)
+}
+
+/// The part of the row deletion check that ignores protection, for an undo which takes back
+/// rows the same edit inserted.
+pub(crate) fn validate_row_removal_splits_nothing(
+    wb: &Workbook,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+) -> Result<(), String> {
+    let sh = wb
+        .sheets
+        .get(sheet)
+        .ok_or_else(|| "目标工作表不存在".to_string())?;
     let del = crate::structural::RowDeleteMap::from_intervals(intervals)
         .ok_or_else(|| "无效的批量删行区间".to_string())?;
     let pivot_partial = wb

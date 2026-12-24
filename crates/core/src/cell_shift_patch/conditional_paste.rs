@@ -25,6 +25,9 @@ pub struct PasteSheet {
     pub widths: Vec<(u32, f32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_rows_user: Vec<(u32, bool, bool)>,
+    /// `(row, before, after)` with each state as `(height, auto_fitted)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights: Vec<(u32, (f32, bool), (f32, bool))>,
 }
 
 /// The table and its attached filter move together with the edited cells. Tracking
@@ -595,6 +598,7 @@ impl PasteSheet {
                 .sum::<usize>()
             + self.widths.capacity() * size_of::<(u32, f32, f32)>()
             + self.hidden_rows_user.capacity() * size_of::<(u32, bool, bool)>()
+            + self.row_heights.capacity() * size_of::<(u32, (f32, bool), (f32, bool))>()
     }
 
     pub fn changed_format_ranges(&self) -> Vec<Rect> {
@@ -914,6 +918,7 @@ impl ConditionalPastePatch {
                     hyperlinks,
                     widths,
                     hidden_rows_user: Vec::new(),
+                    row_heights: Vec::new(),
                 });
             }
         }
@@ -971,6 +976,32 @@ impl ConditionalPastePatch {
         Some(self)
     }
 
+    /// Carry the listed rows' height changes on the destination sheet, so they are accepted,
+    /// refused and undone together with the cells.
+    pub fn with_row_heights(mut self, before: &Workbook, after: &Workbook, rows: &[u32]) -> Option<Self> {
+        let (a, b) = (before.sheet(self.destination), after.sheet(self.destination));
+        let mut rows = rows.to_vec();
+        rows.sort_unstable();
+        rows.dedup();
+        let changes: Vec<_> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r,
+                    (a.rows.size(r), a.auto_row_heights.contains(&r)),
+                    (b.rows.size(r), b.auto_row_heights.contains(&r)),
+                )
+            })
+            .filter(|(_, x, y)| x != y)
+            .collect();
+        if changes.is_empty() {
+            return Some(self);
+        }
+        let destination = self.destination;
+        self.sheets.iter_mut().find(|s| s.sheet == destination)?.row_heights = changes;
+        self.wire_valid().then_some(self)
+    }
+
     pub fn move_range(&self) -> Option<&PortableMoveRange> {
         self.move_range.as_deref()
     }
@@ -1020,6 +1051,7 @@ impl ConditionalPastePatch {
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.hidden_rows_user.iter().any(|&(row, ..)| row == r)
+            || s.row_heights.iter().any(|&(row, ..)| row == r)
             || s.changed_format_ranges().iter().any(covers)
             || s.changed_validation_ranges().iter().any(covers)
     }
@@ -1142,6 +1174,13 @@ impl ConditionalPastePatch {
                     && s.hidden_rows_user
                         .iter()
                         .all(|&(r, a, b)| r < crate::sync::MAX_ROWS && a != b)
+                    && s.row_heights.len() <= MAX_ENTRIES
+                    && s.row_heights.windows(2).all(|w| w[0].0 < w[1].0)
+                    && s.row_heights.iter().all(|&(r, a, b)| {
+                        r < crate::sync::MAX_ROWS
+                            && a != b
+                            && [a.0, b.0].iter().all(|h| h.is_finite() && *h >= 0.)
+                    })
             })
     }
     // A computed DISPIMG id depends on other cells, including cells updated in this
@@ -1229,6 +1268,11 @@ impl ConditionalPastePatch {
                         .all(|(c, a, b)| sh.cols.size(*c) == *pick(a, b, !forward))
                     && s.hidden_rows_user.iter().all(|&(r, a, b)| {
                         sh.hidden_rows_user.contains(&r) == *pick(&a, &b, !forward)
+                    })
+                    && s.row_heights.iter().all(|(r, a, b)| {
+                        let &(height, auto) = pick(a, b, !forward);
+                        (sh.rows.size(*r) - height).abs() < 0.02
+                            && sh.auto_row_heights.contains(r) == auto
                     })
             })
     }
@@ -1358,6 +1402,17 @@ impl ConditionalPastePatch {
                 sh.layout_dirty = true;
                 sh.bump_display_style_revision();
             }
+            if !s.row_heights.is_empty() {
+                let updates: Vec<_> = s
+                    .row_heights
+                    .iter()
+                    .map(|(r, a, b)| {
+                        let &(height, auto) = pick(a, b, forward);
+                        (*r, height, auto)
+                    })
+                    .collect();
+                wb.apply_row_height_changes(s.sheet, &updates);
+            }
         }
         self.references.apply(wb, forward);
         wb.dirty = true;
@@ -1377,6 +1432,7 @@ impl ConditionalPastePatch {
                     && s.rich.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
+                    && s.row_heights.is_empty()
             })
     }
     pub fn label(&self) -> &'static str {
@@ -1401,6 +1457,7 @@ impl ConditionalPastePatch {
                     && s.rich.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
+                    && s.row_heights.is_empty()
             })
         {
             "数据验证"
@@ -1415,6 +1472,7 @@ impl ConditionalPastePatch {
                     && s.rich.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
+                    && s.row_heights.is_empty()
             })
         {
             "条件格式"
@@ -1989,6 +2047,7 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         hyperlinks: Vec::new(),
         widths: Vec::new(),
         hidden_rows_user: Vec::new(),
+        row_heights: Vec::new(),
     };
 
     // Duplicates: [R, R] -> [R] must report R's range instead of empty.

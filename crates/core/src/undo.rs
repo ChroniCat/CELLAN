@@ -1998,6 +1998,9 @@ impl MetaEdit {
                                 new.as_ref(),
                                 Some(old_h),
                                 Some(new_h),
+                            )
+                            .with_after_adv(
+                                self.filter_adv_flags.map(|(b, a)| if redo { a } else { b }),
                             ),
                         ));
                     } else {
@@ -13773,7 +13776,10 @@ impl UndoStack {
                                     check_sheet_op(wb, si, ProtOp::EditObjects, "编辑对象")?;
                                 }
                             } else {
-                                match (expected.shift.axis, expected.shift.delete) {
+                                // Undo only takes back the edit's own rows or columns, so it
+                                // needs the permission that allowed the edit.
+                                let delete = expected.shift.delete == redo;
+                                match (expected.shift.axis, delete) {
                                     (crate::refs::Axis::Row, false) => {
                                         check_sheet_op(wb, si, ProtOp::InsertRows, "插入行")?;
                                     }

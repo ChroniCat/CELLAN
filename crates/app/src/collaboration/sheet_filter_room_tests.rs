@@ -639,6 +639,7 @@ fn collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo
             p.iter().all(|a| {
                 let sh = a.wb.sheet(0);
                 sh.ordinary_filter().is_none()
+                    && sh.in_place_advanced_filter
                     && sh.hidden_rows.contains(&2)
                     && sh.hidden_rows.contains(&3)
                     && sh.hidden_rows.contains(&4)

@@ -8000,12 +8000,14 @@ impl WorkbookTx {
                 SheetMetaKind::SheetFilter {
                     after,
                     after_hidden,
+                    after_adv,
                     ..
                 } => {
                     if let Some(vis_changed) = wb.apply_sheet_filter_wire(
                         *si,
                         after.as_deref(),
                         after_hidden.as_deref(),
+                        *after_adv,
                     ) {
                         filter_changed |= vis_changed;
                         changed = true;

@@ -326,6 +326,8 @@ struct OverlayLayout {
     cols: OverlayAxis,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden_rows: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    in_place_adv: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden_rows_user: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +359,7 @@ impl Default for OverlayLayout {
             auto_row_heights: None,
             cols: default_col_axis(),
             hidden_rows: Vec::new(),
+            in_place_adv: false,
             hidden_rows_user: Vec::new(),
             hidden_cols: Vec::new(),
             row_levels: Vec::new(),
@@ -483,6 +486,7 @@ impl OverlayLayout {
                 .copied()
                 .filter(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_ROWS)
                 .collect(),
+            in_place_adv: sh.has_active_in_place_advanced_filter(),
             hidden_rows_user: sh
                 .hidden_rows_user
                 .intervals()
@@ -4103,6 +4107,13 @@ impl CellShiftOverlay {
                 for si in 0..self.sheets.len().min(wb.sheets.len()) {
                     if full || !self.sheets[si].layout.is_default() {
                         wb.sync_in_place_advanced_filter_flag(si);
+                        let sh = &mut wb.sheets[si];
+                        if self.sheets[si].layout.in_place_adv
+                            && sh.ordinary_filter().is_none()
+                            && !sh.hidden_rows.is_empty()
+                        {
+                            sh.in_place_advanced_filter = true;
+                        }
                     }
                 }
             }

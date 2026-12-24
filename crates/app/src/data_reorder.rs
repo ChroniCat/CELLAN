@@ -893,6 +893,24 @@ impl Operation {
         rect
     }
 
+    /// The cells this operation may move, without the header row or column kept in place.
+    fn moved_rect(&self, sheet: &Sheet, rect: Rect) -> Rect {
+        let (r1, c1, r2, c2) = rect;
+        match self {
+            Self::Rows { .. } => self.row_data_rect(sheet, rect, self.declared_header(sheet, rect)),
+            Self::Multi { header: true, horizontal: false, .. } => {
+                let skip = sort_filter::sort_header_rows(sheet, rect).max(1);
+                (r1.saturating_add(skip), c1, r2, c2)
+            }
+            Self::Multi { header: true, horizontal: true, .. } => (r1, c1.saturating_add(1), r2, c2),
+            Self::Columns { .. } => {
+                let header = sort_filter::has_header_col(sheet, r1, c1, r2, c2);
+                (r1, c1 + u32::from(header), r2, c2)
+            }
+            _ => rect,
+        }
+    }
+
     fn plan(
         &self,
         sheet: &Sheet,
@@ -1314,14 +1332,17 @@ impl SheetApp {
         if !self.write_preflight_on_op(sheet, &[], label, op) {
             return false;
         }
-        if op.is_none()
-            && let Some(p) = self.wb.sheet(sheet).protection.as_ref()
-        {
-            if self.rect_has_locked_cell(sheet, rect) {
+        // The Sort permission alone does not open locked cells. Headers stay in place.
+        let moved = operation.moved_rect(self.wb.sheet(sheet), rect);
+        if let Some(p) = self.wb.sheet(sheet).protection.as_ref() {
+            if moved.0 <= moved.2
+                && moved.1 <= moved.3
+                && self.rect_has_locked_cell(sheet, moved)
+            {
                 self.status = format!("工作表受保护：目标区域含锁定单元格，不能{label}");
                 return false;
             }
-            if !p.can(sheetcore::protection::ProtOp::FormatRows)
+            if op.is_none() && !p.can(sheetcore::protection::ProtOp::FormatRows)
                 && self.wb.sheet(sheet).hidden_rows_user.intersects_range(r1, r2)
             {
                 self.status = format!("工作表受保护：不允许隐藏或取消隐藏行，不能{label}");
@@ -1334,21 +1355,7 @@ impl SheetApp {
         );
         if is_vertical_sort && self.wb.sheet(sheet).has_active_in_place_advanced_filter() {
             let sh = self.wb.sheet(sheet);
-            let (data_r1, data_r2) = match operation {
-                Operation::Rows { .. } => {
-                    let dr = operation.row_data_rect(sh, rect, operation.declared_header(sh, rect));
-                    (dr.0, dr.2)
-                }
-                Operation::Multi { header, .. } => {
-                    let skip = if *header {
-                        sort_filter::sort_header_rows(sh, rect).max(1)
-                    } else {
-                        0
-                    };
-                    (rect.0.saturating_add(skip), rect.2)
-                }
-                _ => (rect.0, rect.2),
-            };
+            let (data_r1, data_r2) = (moved.0, moved.2);
             if data_r1 <= data_r2 && sh.hidden_rows.intersects_range(data_r1, data_r2) {
                 let msg = crate::i18n::pick(
                     "当前区域包含就地高级筛选隐藏行，请先清除高级筛选后再排序",
@@ -1885,6 +1892,9 @@ impl SheetApp {
             self.status = operation.completed(count);
             return ReorderResult::Unchanged;
         }
+        if matches!(operation, Operation::Columns { .. } | Operation::Multi { horizontal: true, .. }) {
+            patch.mark_horizontal_reorder();
+        }
         if let Operation::Multi { keys, horizontal, .. } = operation
             && operation.uses_sort_formatting()
             && !patch.guard_sort_formatting(&self.wb, *horizontal,
@@ -2374,6 +2384,55 @@ mod track_d_sort_tests {
         assert!(app.apply_undo(true), "redo dedup: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(4, 0), Value::Empty);
         assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2), (4, 4)]);
+    }
+
+    #[test]
+    fn protected_sort_moves_only_unlocked_or_granted_cells() {
+        use sheetcore::data_tools::SortKey;
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+        let _env = crate::test_env::TestEnv::new("protected-sort-locked-cells");
+        let mut app = super::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        for (r, v) in [(1, 30.), (2, 10.), (3, 20.)] {
+            app.wb.sheet_mut(0).set(r, 0, Cell { value: Value::Number(v), formula: None });
+        }
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("Amount".into()), formula: None });
+        let mut prot = SheetProtection::default();
+        prot.perms.sort = true;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        let multi = || Operation::Multi {
+            keys: vec![SortKey::text(0, true)],
+            header: true,
+            horizontal: false,
+            styles: None,
+            cf_book: None,
+        };
+        let rows = || Operation::Rows { col: 0, asc: true, detect_header: true };
+        for op in [multi(), rows()] {
+            app.run_reorder((0, 0, 3, 0), op);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(30.));
+            assert!(app.status.contains("锁定"), "{}", app.status);
+        }
+        assert_eq!(app.undo.depth(), (0, 0));
+
+        // A header that stays in place may remain locked.
+        for r in 1..=3 {
+            app.wb.sheet_mut(0).set_style(r, 0, unlocked);
+        }
+        app.run_reorder((0, 0, 3, 0), multi());
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.));
+        assert!(app.apply_undo(false), "{}", app.status);
+
+        // Unlocking a protected range by password opens the same cells.
+        for r in 1..=3 {
+            app.wb.sheet_mut(0).set_style(r, 0, 0);
+        }
+        app.wb.sheet_mut(0).protected_ranges.push(ProtectedRange::new("Data", vec![(1, 0, 3, 0)], "pw"));
+        app.run_reorder((0, 0, 3, 0), rows());
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(30.));
+        app.request_protected_range_unlock(0, "Data", "pw").expect("unlock range");
+        app.run_reorder((0, 0, 3, 0), rows());
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.));
     }
 
     #[test]
