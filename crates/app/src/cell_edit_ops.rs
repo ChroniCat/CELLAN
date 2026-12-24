@@ -5101,6 +5101,59 @@ mod tests {
         );
     }
 
+    /// 大选区刷格式的耗时。用 release 配置运行，改动样式入口时前后各跑几次对比：
+    /// `cargo test --release -p app ... -- --ignored --nocapture perf_style_large_selection`
+    #[test]
+    #[ignore = "performance measurement"]
+    fn perf_style_large_selection() {
+        type Rect = (u32, u32, u32, u32);
+        fn measure(name: &str, rect: Rect, run: impl Fn(&mut MockCellStyleHost, bool) -> bool) {
+            let mut host = MockCellStyleHost::new();
+            // 混入多种既有样式，避免只测到整页统一的最快路径。
+            let ids: Vec<u16> = (0..16u8)
+                .map(|i| {
+                    let mut st = host.wb.styles.get(0).clone();
+                    st.color = [i, 1, 2];
+                    host.wb.styles.intern(st)
+                })
+                .collect();
+            for r in 0..20_000 {
+                for c in 0..4 {
+                    host.wb.sheet_mut(0).set_style(r, c, ids[((r * 7 + c) % 16) as usize]);
+                }
+            }
+            (host.sel, host.sel_end) = ((rect.0, rect.1), (rect.2, rect.3));
+            let mut ms: Vec<f64> = (0..9)
+                .map(|i| {
+                    let started = std::time::Instant::now();
+                    assert!(run(&mut host, i % 2 == 0));
+                    started.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("STYLE_PERF {name} median_ms={:.3} min_ms={:.3}", ms[4], ms[0]);
+        }
+        let last_row = sheetcore::sync::MAX_ROWS - 1;
+        let uniform = |h: &mut MockCellStyleHost, on| apply_style_uniform(h, move |st| st.bold = on);
+        let xy = |h: &mut MockCellStyleHost, on| {
+            apply_style_xy(h, move |st, r, _| st.italic = on == (r % 2 == 0))
+        };
+        measure("uniform_1m_cells", (0, 0, 99_999, 9), uniform);
+        measure("uniform_1k_cells", (0, 0, 249, 3), uniform);
+        measure("uniform_full_cols", (0, 0, last_row, 3), uniform);
+        measure("xy_400k_cells", (0, 0, 99_999, 3), xy);
+        measure("xy_1k_cells", (0, 0, 249, 3), xy);
+        measure("xy_full_cols", (0, 0, last_row, 3), xy);
+        measure("edges_1m_cells", (0, 0, 99_999, 9), |h, on| {
+            apply_style_rect_edges(h, move |st, edges| {
+                if edges[2] {
+                    st.bold = on;
+                }
+                st.italic = on;
+            })
+        });
+    }
+
     #[test]
     fn apply_style_rect_edges_large_selection_matches_per_cell_borders_and_undo() {
         let mut host = MockCellStyleHost::new();
