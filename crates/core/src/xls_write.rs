@@ -2761,7 +2761,10 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
         match crate::document_sign::signature_status(path)? {
             crate::document_sign::SignatureStatus::Signed => bail!("目标文件带有整簿签名"),
             crate::document_sign::SignatureStatus::EncryptedUninspectable => {
-                bail!("目标文件已加密，无法核验是否带有整簿签名")
+                crate::document_sign::ensure_encrypted_target_replaceable(
+                    path,
+                    [wb.source_encryption.as_ref(), wb.encryption.as_ref()],
+                )?;
             }
             crate::document_sign::SignatureStatus::Unsigned => {}
         }

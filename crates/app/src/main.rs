@@ -211,6 +211,8 @@ mod hang_guard_tests;
 #[cfg(test)]
 mod password_files_tests;
 #[cfg(test)]
+mod sec_rereview_tests;
+#[cfg(test)]
 mod arch_guard_tests;
 #[cfg(test)]
 mod test_env;
@@ -6526,7 +6528,9 @@ impl SheetApp {
         let raw = self.sel_rect();
         let table = (tab == 0).then(|| self.selected_table_sort_range()).flatten();
         let (r1, c1, r2, c2) =
-            if let Some(reg) = table {
+            if let Some(reg) =
+                table.filter(|t| !self.rect_sel_blocked((t.0, t.1), (t.2, t.3)))
+            {
                 self.sel = (reg.0, reg.1);
                 self.sel_end = (reg.2, reg.3);
                 reg
@@ -6536,7 +6540,9 @@ impl SheetApp {
                     raw.0,
                     raw.1,
                 );
-                if reg.2 > reg.0 || reg.3 > reg.1 {
+                if (reg.2 > reg.0 || reg.3 > reg.1)
+                    && !self.rect_sel_blocked((reg.0, reg.1), (reg.2, reg.3))
+                {
                     self.sel = (reg.0, reg.1);
                     self.sel_end = (reg.2, reg.3);
                     reg
@@ -7277,8 +7283,12 @@ impl SheetApp {
                     row: r,
                     col: c,
                 } => {
-                    if sh < self.wb.sheets.len() && sh != self.sheet_idx {
-                        let _ = self.switch_sheet_view(sh);
+                    if sh >= self.wb.sheets.len() || self.sel_blocked_on(sh, r, c) {
+                        self.block_selection();
+                        continue;
+                    }
+                    if sh != self.sheet_idx && !self.switch_sheet_view(sh) {
+                        continue;
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
@@ -7581,6 +7591,10 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::GotoRanges(ranges) => {
+                    let ranges = self.filter_selectable_rects(ranges);
+                    if ranges.is_empty() {
+                        self.block_selection();
+                    }
                     if let Some(&(r1, c1, r2, c2)) = ranges.first() {
                         self.sel = (r1, c1);
                         self.sel_end = (r2, c2);
@@ -12649,19 +12663,19 @@ impl SheetApp {
                 self.toggle_pin_comment(si, r, c);
             }
         } else {
-            let first = self
+            let keys: Vec<_> = self
                 .wb
                 .sheets
                 .get(si)
-                .and_then(|sh| {
-                    sh.notes
-                        .keys()
-                        .chain(sh.threads.keys())
-                        .map(|k| (k.row, k.col))
-                        .min()
-                });
+                .map(|sh| sh.notes.keys().chain(sh.threads.keys()).map(|k| (k.row, k.col)).collect())
+                .unwrap_or_default();
+            let first = keys.iter().copied().filter(|&(r, c)| !self.sel_blocked_on(si, r, c)).min();
             let Some(t) = first else {
-                self.status = "当前表没有批注".into();
+                if keys.is_empty() {
+                    self.status = "当前表没有批注".into();
+                } else {
+                    self.block_selection();
+                }
                 return;
             };
             self.sel = t;
@@ -19425,6 +19439,9 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     fn edit_blocked(&mut self) -> bool {
         SheetApp::edit_blocked(self)
     }
+    fn edit_blocked_non_lock(&mut self) -> bool {
+        SheetApp::edit_blocked_non_lock(self)
+    }
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
@@ -21210,41 +21227,25 @@ impl doc_io::DocIoHost for SheetApp {
     fn on_doc_renamed(&mut self, doc_uid: u64, old_path: PathBuf, new_path: PathBuf) {
         self.app
             .backup_center
-            .on_doc_renamed(None, old_path, new_path.clone());
+            .on_doc_renamed(None, old_path.clone(), new_path.clone());
         if self.doc_uid == doc_uid {
             let is_open =
                 self.app.non_ai_sidebar() == Some(app_state::RightSidebarSlot::VersionHistory);
             self.app
                 .version_history
                 .sync_source_path(is_open, Some(new_path.as_path()));
-            if let Some(log) = self.wb.audit.log.as_ref()
-                && self
-                    .doc
-                    .audit
-                    .audit_state
-                    .verification
-                    .as_ref()
-                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
-            {
-                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
-            }
+            audit_ui::move_audit_watermark(
+                &self.wb, &self.doc.audit.audit_state, old_path, new_path,
+            );
         } else if let Some(TabSlot::Parked(doc)) = self
             .workspace
             .tabs
             .iter()
             .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
         {
-            if let Some(log) = doc.core.wb.audit.log.as_ref()
-                && doc
-                    .state
-                    .audit
-                    .audit_state
-                    .verification
-                    .as_ref()
-                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
-            {
-                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
-            }
+            audit_ui::move_audit_watermark(
+                &doc.core.wb, &doc.state.audit.audit_state, old_path, new_path,
+            );
         }
     }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }

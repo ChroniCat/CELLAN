@@ -597,6 +597,10 @@ impl SheetApp {
             self.status = "选区太大（超过 50 万格），请缩小区域或使用整列复制".into();
             return;
         }
+        if cut && self.wb.sheet(si).has_hidden_formula_in(&self.wb.styles, rect) {
+            self.status = "工作表受保护：选区含已隐藏的公式，不能剪切。请先撤销工作表保护".into();
+            return;
+        }
         if !full_columns && !cut && self.net.is_some() && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
             let non_empty = self
                 .wb

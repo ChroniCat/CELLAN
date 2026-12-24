@@ -336,7 +336,9 @@ impl SheetApp {
                 raw.0,
                 raw.1,
             );
-            if reg.2 > reg.0 || reg.3 > reg.1 {
+            if (reg.2 > reg.0 || reg.3 > reg.1)
+                && !self.rect_sel_blocked((reg.0, reg.1), (reg.2, reg.3))
+            {
                 self.sel = (reg.0, reg.1);
                 self.sel_end = (reg.2, reg.3);
                 reg

@@ -441,6 +441,12 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         } else {
                             format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x)
                         };
+                        if ctx.wb.calc_manual {
+                            ctx.status.push_str(tr(
+                                "（手动计算模式，按 F9 更新目标单元格）",
+                                " (manual calculation: press F9 to update the target cell)",
+                            ));
+                        }
                         ctx.what_if.goal_dlg = false;
                     }
                     Err(e) => {

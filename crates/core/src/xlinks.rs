@@ -4440,6 +4440,16 @@ impl BreakLinkUndoDelta {
 /// Preview all `(sheet_idx, coords)` cells that [`break_link_with_undo`] will mutate
 /// (including spilled tail cells of dynamic arrays referencing `link_idx`), for preflight checks.
 pub fn break_link_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, Vec<(u32, u32)>)> {
+    link_cells(wb, link_idx, true)
+}
+
+/// Cells whose results come from `link_idx`. Changing its source keeps every link number, so
+/// cells that use other links are not affected.
+pub fn link_source_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, Vec<(u32, u32)>)> {
+    link_cells(wb, link_idx, false)
+}
+
+fn link_cells(wb: &Workbook, link_idx: usize, renumbers: bool) -> Vec<(usize, Vec<(u32, u32)>)> {
     if link_idx >= wb.links.len() {
         return Vec::new();
     }
@@ -4467,7 +4477,7 @@ pub fn break_link_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, 
                 };
                 if idx == link_idx {
                     hits_target = true;
-                } else if idx > link_idx && book.parse::<usize>().is_ok() {
+                } else if renumbers && idx > link_idx && book.parse::<usize>().is_ok() {
                     hits_higher = true;
                 }
             }

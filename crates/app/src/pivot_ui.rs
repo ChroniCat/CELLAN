@@ -9925,6 +9925,7 @@ impl SheetApp {
                     && self.editing.is_none()
                     && self.pivot_ui.bg_rx.is_none()
                     && !self.pivot_auto_refresh_blocked()
+                    && self.wb.document_signature_source.is_none()
                     && !self.is_pivot_sync_deferred_guest()
                     && self.wb.sheet(sheet_idx).protection.is_none()
                     && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&rev);

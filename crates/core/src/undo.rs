@@ -13401,11 +13401,18 @@ impl UndoStack {
                     // Content edits on unlocked cells (e.g. typing a date, %, 'text, Alt+Enter)
                     // may auto-format without `FormatCells`; pure style edits and locked-cell
                     // formatting must enforce `FormatCells`.
-                    if !changes_content || prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
-                        check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
-                    }
+                    // Typing `15%` over 0.15 keeps the value and only sets the number format.
                     let before_st = wb.styles.get(d.before_style);
                     let after_st = wb.styles.get(d.after_style);
+                    let typed_format = !d.after.is_blank() && {
+                        let mut same = after_st.clone();
+                        same.format.clone_from(&before_st.format);
+                        same.wrap = before_st.wrap;
+                        same == *before_st
+                    };
+                    if !(changes_content || typed_format) || prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
+                        check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                    }
                     if before_st.locked != after_st.locked || before_st.hidden != after_st.hidden {
                         return Err(format!("工作表「{}」受保护，不能更改单元格保护属性", sh.name));
                     }

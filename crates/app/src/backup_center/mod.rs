@@ -1485,7 +1485,9 @@ impl BackupCenterState {
             .map(|e| {
                 let p = e.snapshot_path();
                 let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let is_encrypted = p.is_file() && sheetcore::crypto::needs_password(&p);
+                let is_encrypted = p.is_file()
+                    && sheetcore::crypto::needs_password(&p)
+                    && !crate::recovery::draft_has_local_key(&p);
                 CrashDraftItem {
                     token: e.token.clone(),
                     title: e.title.clone(),

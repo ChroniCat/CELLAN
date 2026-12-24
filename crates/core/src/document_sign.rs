@@ -145,6 +145,22 @@ pub fn is_signed_with_password(path: &Path, password: &str) -> Result<bool> {
     }
 }
 
+/// Lets an existing encrypted target be replaced only once a password in hand shows that it
+/// carries no whole-workbook signature.
+pub(crate) fn ensure_encrypted_target_replaceable<'a>(
+    path: &Path,
+    passwords: impl IntoIterator<Item = Option<&'a crate::crypto::EncryptionSettings>>,
+) -> Result<()> {
+    for credentials in passwords.into_iter().flatten() {
+        match is_signed_with_password(path, &credentials.password) {
+            Ok(true) => anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」"),
+            Ok(false) => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    anyhow::bail!("目标文件设有其他打开密码，无法核验是否带有整簿签名。请换一个文件名，或先删除该文件再保存")
+}
+
 fn digest_reader(reader: &mut impl Read) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -1614,6 +1630,48 @@ mod replacement_tests {
             .expect("in-place save of opened unsigned encrypted OOXML must succeed");
         let (reopened, _) = xlsx::load_with_password_diag(&user_unsigned, "user-secret-pw").unwrap();
         assert_eq!(reopened.sheets[0].value(0, 0), crate::Value::Number(42.0));
+    }
+
+    #[test]
+    fn h13_encrypted_target_with_a_known_password_can_be_replaced() {
+        use crate::{Workbook, crypto::EncryptionSettings, patch, xlsx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.xlsx");
+        xlsx::save_atomic(&plain, &Workbook::new_blank()).unwrap();
+        let unsigned = std::fs::read(&plain).unwrap();
+        patch::append_entry(&plain, "_xmlsignatures/origin.sigs", b"").unwrap();
+        let signed = std::fs::read(&plain).unwrap();
+        let key = EncryptionSettings { password: "pw-1".into(), spin: 1000 };
+        let other = EncryptionSettings { password: "pw-2".into(), spin: 1000 };
+        let target = dir.path().join("target.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.encryption = Some(key.clone());
+        crate::crypto::encrypt(&target, &unsigned, &key).unwrap();
+        xlsx::save_atomic(&target, &wb).expect("same password, no signature");
+
+        crate::crypto::encrypt(&target, &signed, &key).unwrap();
+        assert!(xlsx::save_atomic(&target, &wb).is_err(), "signed file must stay");
+        crate::crypto::encrypt(&target, &unsigned, &other).unwrap();
+        assert!(xlsx::save_atomic(&target, &wb).is_err(), "unknown password must stay");
+    }
+
+    #[test]
+    fn m5_disk_digest_follows_the_signature_after_signing_again() {
+        use crate::{Workbook, xlsx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed.xlsx");
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        wb.path = Some(path);
+        let opened = wb.shared_disk_digest_for_current_path().expect("package digest");
+        let resigned = [0x42; 32];
+        assert_ne!(opened, resigned);
+        wb.document_signature_source = Some(resigned);
+        assert_eq!(wb.shared_disk_digest_for_current_path(), Some(resigned));
+        assert_eq!(wb.try_shared_disk_digest_for_current_path(), Some(resigned));
     }
 
     #[test]

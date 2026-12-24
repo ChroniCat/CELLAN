@@ -1807,6 +1807,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let previous = saved_host
             .filter(|_| c.wb.biff8_source.is_none())
             .and_then(|_| c.wb.shared_disk_digest_for_current_path());
+        c.tasks.save_in_room = c.net.is_some();
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
@@ -2059,6 +2060,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let previous = saved_host
                 .filter(|_| doc.core.wb.biff8_source.is_none())
                 .and_then(|_| doc.core.wb.shared_disk_digest_for_current_path());
+            doc.core.tasks.save_in_room = doc.core.net.is_some();
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {

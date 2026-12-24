@@ -578,8 +578,7 @@ impl SheetApp {
             self.doc_gen,
             self.wb.dirty,
             self.tasks.open_rx.is_some(),
-        ) && !self.wb.lacks_local_open_password()
-            && !is_synced_collab_guest_fast(
+        ) && !is_synced_collab_guest_fast(
             self.doc_uid,
             self.doc_gen,
             &self.wb,
@@ -638,8 +637,7 @@ impl SheetApp {
                 doc.core.doc_gen,
                 doc.core.wb.dirty,
                 doc.core.tasks.open_rx.is_some(),
-            ) && !doc.core.wb.lacks_local_open_password()
-                && !is_synced_collab_guest_fast(
+            ) && !is_synced_collab_guest_fast(
                 doc.core.doc_uid,
                 doc.core.doc_gen,
                 &doc.core.wb,
@@ -900,7 +898,10 @@ impl SheetApp {
                 self.app.recovery_orphans.retain(|o| o.token != entry.token);
                 recovery::remove_entry(&entry);
                 self.app.recovery_pw = None;
-                self.on_workbook_recovered_audit(entry.original_path.as_deref());
+                self.on_workbook_recovered_audit(
+                    entry.original_path.as_deref(),
+                    crate::audit_ui::RECOVERY_GAP_NOTE,
+                );
                 self.recalc_all_and_deps_adaptive();
                 self.set_notice(NoticeBanner {
                     level: NoticeLevel::Info,

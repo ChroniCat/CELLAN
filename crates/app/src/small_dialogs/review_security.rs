@@ -43,6 +43,7 @@ pub(crate) trait ReviewSecurityHost {
     fn trim_error_whitespace(&mut self) -> bool;
     fn focus_error_cell(&mut self, row: u32, col: u32);
     fn edit_blocked(&mut self) -> bool;
+    fn edit_blocked_non_lock(&mut self) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool;
     fn write_preflight_on_op(
@@ -675,7 +676,7 @@ pub(crate) fn open_proof<H: ReviewSecurityHost>(host: &mut H) {
 pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, mut cells: Vec<(u32, u32)>) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    if host.edit_blocked() || cells.is_empty() {
+    if host.edit_blocked_non_lock() || cells.is_empty() {
         return;
     }
     cells.sort_unstable();
@@ -749,7 +750,7 @@ pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, mut cells: Ve
 pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: bool) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    if host.edit_blocked() {
+    if host.edit_blocked_non_lock() {
         return;
     }
     let (si, cur_sel, mut targets) = {
@@ -2780,7 +2781,8 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
 pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    if host.edit_blocked() {
+    // 目标单元格另行核对锁定状态，与当前选中了哪里无关。
+    if host.edit_blocked_non_lock() {
         let ctx = host.ctx_mut();
         ctx.review.rev_msg = ctx.status.clone();
         return;
@@ -3121,6 +3123,9 @@ mod tests {
             self.sel_end = self.sel;
         }
         fn edit_blocked(&mut self) -> bool {
+            false
+        }
+        fn edit_blocked_non_lock(&mut self) -> bool {
             false
         }
         fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {

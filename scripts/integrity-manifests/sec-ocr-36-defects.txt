@@ -1,4 +1,4 @@
-# Security, sheet-protection, e-signature & audit-chain 36-defect OCR remediation suite (C1-C12, H1-H18, M1-M6; 54 required regressions).
+# Security, sheet-protection, e-signature & audit-chain 36-defect OCR remediation suite (C1-C12, H1-H18, M1-M6; 68 required regressions).
 # --- Crypto, Password, Backup, Recovery & Temp-file Isolation (C1-C2, H1-H3, H5, M1-M2; 7 core-lib + 6 app-bin) ---
 core-lib backup::recovery_wal::tests::c1_host_open_password_blocks_wal_delta_and_password_protected_flag
 core-lib backup::vault::perf_w3_tests::c1_vault_rejects_host_open_password_without_local_password
@@ -57,3 +57,18 @@ app-bin audit_ui::tests::h18_undo_preserves_remote_authors_pops_interleaved_bulk
 app-bin audit_ui::tests::m6_pending_bulk_op_resolves_live_sheet_id_after_rename_and_recreate
 app-bin document_sign_ui::tests::m5_signed_resign_respects_watermark_cursor_and_rejects_guest_save_on_cancel_or_parked
 app-bin open_formula_tests::h14_signed_workbook_skips_auto_open_and_idle_xlinks_and_pivot_refresh
+# --- Re-review: fixes must not break ordinary use (3 core-lib + 11 app-bin) ---
+core-lib document_sign::replacement_tests::h13_encrypted_target_with_a_known_password_can_be_replaced
+core-lib document_sign::replacement_tests::m5_disk_digest_follows_the_signature_after_signing_again
+core-lib peer_meta::tests::h9_protecting_a_sheet_recalculates_formulatext
+app-bin password_files_tests::c1_saving_an_own_copy_ends_the_host_password_state
+app-bin sec_rereview_tests::c3_quick_symbol_does_not_replace_a_hidden_formula
+app-bin sec_rereview_tests::c4_fill_up_left_paste_variants_and_grouped_typing_keep_protection_bits
+app-bin sec_rereview_tests::c7_c10_revert_and_proofing_ignore_the_lock_of_the_current_cell
+app-bin sec_rereview_tests::h6_unlocked_cells_stay_editable_and_undoable_without_format_permission
+app-bin sec_rereview_tests::h9_hidden_formulas_cannot_be_filled_dragged_or_cut_into_view
+app-bin sec_rereview_tests::h12_change_source_only_checks_cells_that_use_the_link
+app-bin sec_rereview_tests::h15_confirmed_replacement_and_rename_do_not_raise_a_permanent_alarm
+app-bin sec_rereview_tests::h16_takeover_realigns_to_the_last_saved_version
+app-bin sec_rereview_tests::h17_h18_room_edits_and_structural_undo_keep_the_real_author
+app-bin sec_rereview_tests::m3_dedup_does_not_expand_the_selection_onto_locked_cells

@@ -2643,7 +2643,12 @@ pub(crate) fn jump_precedents_or_dependents(
 
     let (si, ar, ac, grouped) = jump_plan;
     let mut selected_target: Option<(usize, Vec<(u32, u32, u32, u32)>)> = None;
+    let mut only_hidden = true;
     for (tsi, rects) in grouped {
+        if host.ctx_mut().wb.sheet(tsi).is_hidden() {
+            continue;
+        }
+        only_hidden = false;
         let filtered = host.filter_selectable_rects_on(tsi, rects);
         if !filtered.is_empty() {
             selected_target = Some((tsi, filtered));
@@ -2651,7 +2656,11 @@ pub(crate) fn jump_precedents_or_dependents(
         }
     }
     let Some((target_sheet, on_sheet)) = selected_target else {
-        host.block_selection();
+        if only_hidden {
+            *host.ctx_mut().status = "相关单元格都在隐藏的工作表里，请先取消隐藏".into();
+        } else {
+            host.block_selection();
+        }
         return;
     };
     if target_sheet != host.ctx_mut().sheet_idx && !host.switch_sheet_view(target_sheet) {

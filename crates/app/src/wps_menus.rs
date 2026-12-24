@@ -2675,6 +2675,7 @@ impl SheetApp {
                     touched_cells.push((si, r, c));
                 }
                 if let Some(nsid) = new_style_id {
+                    let nsid = self.paste_only_format_id_on(si, dst_sid, nsid);
                     self.wb.sheet_mut(si).set_style(r, c, nsid);
                     if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(nsid).clone()));
@@ -3201,12 +3202,19 @@ impl SheetApp {
         }
         let sh = self.wb.sheet(si);
         let rich_change = crate::fill_ops::fill_runs_change(sh, &vis_rows, c1, c2, src_row, true);
-        let formats = rich_change || crate::fill_ops::fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_rows);
+        let formats = rich_change || crate::fill_ops::fill_down_rect_styles_change(&self.wb.styles, sh, src_row, c1, c2, &vis_rows);
         let req = crate::fill_ops::fill_access_requirements(si, &vis_rows, c1, c2, true, formats);
         if self.preflight_access(&req, "向上填充").is_err() {
             return;
         }
-        if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        let sh = self.wb.sheet(si);
+        if sh.copy_reveals_hidden_formula(&self.wb.styles, (src_row, c1, src_row, c2), (r1, c1, src_row - 1, c2)) {
+            self.status = crate::fill_ops::HIDDEN_FORMULA_COPY_MSG.into();
+            return;
+        }
+        // 受保护的表要逐格保留目标原有的锁定和隐藏属性，走逐格写入。
+        let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        if self.net.is_none() && !protected && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             let w = c2 - c1 + 1;
             let dv_clip = crate::clipboard::CopiedValidations::capture(
                 self.wb.sheet(si),
@@ -3362,6 +3370,7 @@ impl SheetApp {
                 if has_hidden && self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
                     continue;
                 }
+                let sid = self.paste_only_format_id_on(si, self.wb.sheet(si).style_of(r, c), sid);
                 let sh = self.wb.sheet_mut(si);
                 if let Some(ref s) = src {
                     let mut cell = s.clone();
@@ -3459,12 +3468,19 @@ impl SheetApp {
         }
         let sh = self.wb.sheet(si);
         let rich_change = crate::fill_ops::fill_runs_change(sh, &vis_rows, c1, c2 - 1, c2, false);
-        let formats = rich_change || crate::fill_ops::multi_col_fill_right_styles_change(sh, c2, c1, c2 - 1, &vis_rows);
+        let formats = rich_change || crate::fill_ops::multi_col_fill_right_styles_change(&self.wb.styles, sh, c2, c1, c2 - 1, &vis_rows);
         let req = crate::fill_ops::fill_access_requirements(si, &vis_rows, c1, c2 - 1, true, formats);
         if self.preflight_access(&req, "向左填充").is_err() {
             return;
         }
-        if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        let sh = self.wb.sheet(si);
+        if sh.copy_reveals_hidden_formula(&self.wb.styles, (r1, c2, r2, c2), (r1, c1, r2, c2 - 1)) {
+            self.status = crate::fill_ops::HIDDEN_FORMULA_COPY_MSG.into();
+            return;
+        }
+        // 受保护的表要逐格保留目标原有的锁定和隐藏属性，走逐格写入。
+        let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        if self.net.is_none() && !protected && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             let carry_dv = crate::clipboard::CopiedValidations::touches_horizontal_intervals(
                 self.wb.sheet(si),
                 c2,
@@ -3615,6 +3631,7 @@ impl SheetApp {
             let src = self.wb.sheet(self.sheet_idx).authored_input(r, c2).map(|c| c.into_owned());
             let sid = self.wb.sheet(self.sheet_idx).style_of(r, c2);
             for c in c1..c2 {
+                let sid = self.paste_only_format_id_on(si, self.wb.sheet(si).style_of(r, c), sid);
                 let sh = self.wb.sheet_mut(si);
                 if let Some(ref s) = src {
                     let mut cell = s.clone();
@@ -8069,6 +8086,15 @@ impl SheetApp {
     }
 
     pub(crate) fn insert_quick_symbol(&mut self, ch: char) {
+        if self.editing.is_none() {
+            let (r, c) = self.sel;
+            let has_formula = self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some();
+            if has_formula && self.wb.is_formula_hidden(self.sheet_idx, r, c) {
+                // 编辑框看不到隐藏的公式，直接提交会用符号把它整个换掉。
+                self.status = "工作表受保护：此单元格的公式已隐藏，不能插入符号".into();
+                return;
+            }
+        }
         self.insert_symbol(ch);
         if self.editing.is_none() {
             return;

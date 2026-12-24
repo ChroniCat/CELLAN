@@ -100,8 +100,25 @@ mod cross_process_lock {
             Ok(Self { file })
         }
 
-        pub(super) fn acquire_blocking(lock_path: &Path) -> std::io::Result<Self> {
-            Self::acquire(lock_path, 0)
+        /// Waits briefly for another CELLAN process. A stuck process must not leave every save
+        /// here unfinished, so the caller then goes on without the cross-process lock.
+        pub(super) fn acquire_timeout(
+            lock_path: &Path,
+            timeout: std::time::Duration,
+        ) -> std::io::Result<Self> {
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match Self::acquire(lock_path, LOCKFILE_FAIL_IMMEDIATELY) {
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    result => return result,
+                }
+            }
         }
     }
 
@@ -139,7 +156,11 @@ impl AuditStoreLockGuard {
     fn lock_dir(dir: &Path) -> Self {
         let mem = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(windows)]
-        let file = cross_process_lock::FileLock::acquire_blocking(&dir.join(STORE_LOCK_FILE)).ok();
+        let file = cross_process_lock::FileLock::acquire_timeout(
+            &dir.join(STORE_LOCK_FILE),
+            std::time::Duration::from_secs(3),
+        )
+        .ok();
         #[cfg(not(windows))]
         let _ = dir;
         Self {
@@ -445,6 +466,18 @@ static WATERMARK_STORE_CACHE: std::sync::Mutex<Option<WatermarkStoreCacheEntry>>
 #[cfg(test)]
 static WATERMARK_DISK_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// 因损坏而重置过的水印文件，等界面提示一次。
+static RESET_WATERMARK_STORE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 本机见证记录是否刚因损坏被重置。重置后旧版本回退暂时查不出来，需要告诉用户。
+pub fn take_watermark_store_reset() -> bool {
+    RESET_WATERMARK_STORE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|path| *path == audit_path(WATERMARKS_FILE))
+        .is_some()
+}
+
 impl WatermarkStore {
     /// Callers must hold `AUDIT_STORE_IO_LOCK`.
     fn load() -> Self {
@@ -523,6 +556,8 @@ impl WatermarkStore {
             // Corrupt JSON/UTF-8 or non-object payload: quarantine the raw bytes before
             // initializing a fresh store; if quarantine fails, refuse to overwrite disk.
             if quarantine_corrupt_store_file(path).is_some() {
+                *RESET_WATERMARK_STORE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(path.to_path_buf());
                 return Self::default();
             }
             return Self {
@@ -610,7 +645,13 @@ impl WatermarkStore {
 }
 
 fn normalized_path_hash(path: &Path) -> String {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // A renamed or not yet written file no longer resolves; its folder still does.
+    let canon = path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(dir, name)| Some(dir.canonicalize().ok()?.join(name)))
+            .unwrap_or_else(|| path.to_path_buf())
+    });
     let raw = canon.to_string_lossy().replace('\\', "/");
     let mut s = sheetcore::path_norm::normalize_nfc_owned(&raw);
     if cfg!(windows) {
@@ -642,19 +683,84 @@ pub fn has_path_watermark(path: Option<&Path>) -> bool {
 
 /// 推进本机防回滚水印（仅在保存成功或通过验签的正常打开/协作同步时调用）
 pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
-    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, false);
+    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, PathRebind::Never);
 }
 
-/// 仅在普通编辑审计（非严格防篡改）被外部软件清理后、用户主动在原路径重新开启审计并就地保存时，
-/// 允许将本机路径水印从旧的非严格 `doc_id` 重新绑定到新生成的创世链；严格防篡改路径绝不允许覆盖。
-pub fn record_rebound_non_strict_watermark(path: Option<&Path>, log: &AuditLog) {
-    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, true);
+/// 路径水印属于另一条审计链时，本次写入能否改绑到当前文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRebind {
+    Never,
+    /// 普通编辑审计被外部软件清理后，用户在原路径重新开启审计：只能替换非严格的旧记录。
+    NonStrict,
+    /// 用户在软件内确认过这个路径换成当前文件（另存为覆盖、改名、信任此文件）。
+    Confirmed,
+}
+
+impl PathRebind {
+    fn allows(self, prev_strict: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::NonStrict => !prev_strict,
+            Self::Confirmed => true,
+        }
+    }
+}
+
+pub fn record_rebound_watermark(path: Option<&Path>, log: &AuditLog, rebind: PathRebind) {
+    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, rebind);
+}
+
+/// 两个路径是否指向同一份文件（大小写、网络盘写法等差异不算）。
+pub fn same_document_path(a: Option<&Path>, b: &Path) -> bool {
+    a.is_some_and(|a| a == b || normalized_path_hash(a) == normalized_path_hash(b))
+}
+
+/// 用户确认当前文件就是该路径应有的文件，本机不再按旧的审计链比对。
+pub fn trust_current_file(path: &Path, log: Option<&AuditLog>) {
+    if let Some(log) = log {
+        record_rebound_watermark(Some(path), log, PathRebind::Confirmed);
+    } else if has_path_watermark(Some(path)) {
+        update_path_watermarks(&audit_path(WATERMARKS_FILE), |paths| {
+            paths.remove(&normalized_path_hash(path));
+        });
+    }
+}
+
+fn update_path_watermarks(store_path: &Path, change: impl FnOnce(&mut HashMap<String, PathWatermark>)) {
+    let _guard = AuditStoreLockGuard::lock_for_file(store_path);
+    let mut store = WatermarkStore::load_at(store_path);
+    if !store.unwritable {
+        change(&mut store.by_path_hash);
+        store.save_at(store_path);
+    }
 }
 
 struct WatermarkJob {
     store_path: PathBuf,
     doc_path: PathBuf,
-    log: std::sync::Arc<AuditLog>,
+    /// 改名前的路径：旧记录跟着文件走，腾出来的文件名不再绑定原来的审计链。
+    renamed_from: Option<PathBuf>,
+    log: Option<std::sync::Arc<AuditLog>>,
+}
+
+impl WatermarkJob {
+    fn run(&self) {
+        let rebind = if let Some(old) = &self.renamed_from {
+            let (from, to) = (normalized_path_hash(old), normalized_path_hash(&self.doc_path));
+            update_path_watermarks(&self.store_path, |paths| {
+                match paths.remove(&from) {
+                    Some(entry) => paths.insert(to, entry),
+                    None => paths.remove(&to),
+                };
+            });
+            PathRebind::Confirmed
+        } else {
+            PathRebind::Never
+        };
+        if let Some(log) = &self.log {
+            record_verified_watermark_at_inner(&self.store_path, Some(&self.doc_path), log, rebind);
+        }
+    }
 }
 
 enum WatermarkWork {
@@ -675,11 +781,7 @@ fn watermark_worker() -> Option<std::sync::mpsc::Sender<WatermarkWork>> {
                 .spawn(move || {
                     for work in rx {
                         match work {
-                            WatermarkWork::Record(job) => record_verified_watermark_at(
-                                &job.store_path,
-                                Some(&job.doc_path),
-                                &job.log,
-                            ),
+                            WatermarkWork::Record(job) => job.run(),
                             WatermarkWork::Flush(done) => {
                                 let _ = done.send(());
                             }
@@ -697,7 +799,27 @@ fn watermark_worker() -> Option<std::sync::mpsc::Sender<WatermarkWork>> {
 /// the write lands in the same profile directory as a synchronous call. Jobs run in FIFO order
 /// on one worker; the watermark update itself is monotonic, so a delayed write never lowers it.
 pub fn record_verified_watermark_in_background(path: PathBuf, log: std::sync::Arc<AuditLog>) {
-    let job = WatermarkJob { store_path: audit_path(WATERMARKS_FILE), doc_path: path, log };
+    queue_watermark_job(WatermarkJob {
+        store_path: audit_path(WATERMARKS_FILE),
+        doc_path: path,
+        renamed_from: None,
+        log: Some(log),
+    });
+}
+
+/// 软件内改名后让水印跟着文件走。`log` 为当前核验通过的审计链，没有时只移动旧记录。
+pub fn move_watermark_in_background(
+    old: PathBuf,
+    new: PathBuf,
+    log: Option<std::sync::Arc<AuditLog>>,
+) {
+    let store_path = audit_path(WATERMARKS_FILE);
+    if log.is_some() || store_path.is_file() {
+        queue_watermark_job(WatermarkJob { store_path, doc_path: new, renamed_from: Some(old), log });
+    }
+}
+
+fn queue_watermark_job(job: WatermarkJob) {
     let job = match watermark_worker() {
         Some(tx) => match tx.send(WatermarkWork::Record(job)) {
             Ok(()) => return,
@@ -706,7 +828,7 @@ pub fn record_verified_watermark_in_background(path: PathBuf, log: std::sync::Ar
         },
         None => job,
     };
-    record_verified_watermark_at(&job.store_path, Some(&job.doc_path), &job.log);
+    job.run();
 }
 
 /// Waits until every watermark write queued before this call has finished.
@@ -721,15 +843,11 @@ pub fn flush_background_watermarks() {
     }
 }
 
-fn record_verified_watermark_at(store_path: &Path, path: Option<&Path>, log: &AuditLog) {
-    record_verified_watermark_at_inner(store_path, path, log, false);
-}
-
 fn record_verified_watermark_at_inner(
     store_path: &Path,
     path: Option<&Path>,
     log: &AuditLog,
-    allow_rebind_non_strict_path: bool,
+    rebind: PathRebind,
 ) {
     let path_hash = path.map(normalized_path_hash).unwrap_or_default();
     let _guard = AuditStoreLockGuard::lock_for_file(store_path);
@@ -778,7 +896,7 @@ fn record_verified_watermark_at_inner(
             if prev.doc_id == log.doc_id {
                 seq > prev.max_seq || (seq == prev.max_seq && head_hash == prev.head_hash)
             } else {
-                allow_rebind_non_strict_path && !prev.strict
+                rebind.allows(prev.strict)
             }
         });
         if path_ok {
@@ -1107,7 +1225,7 @@ pub fn verify_workbook_full(
             if prev.strict {
                 v.push_issue(AuditIssue {
                     severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
+                    kind: AuditIssueKind::PathReplaced,
                     seq: None,
                     message: format!(
                         "高危告警：此路径文件曾启用严格防篡改审计（本机记录至第 #{} 版），但当前文件不含任何审计记录！可能被外部软件清除了审计数据，或被启用审计前的旧备份覆盖。",
@@ -1225,7 +1343,7 @@ pub fn verify_workbook_full(
                 verification.strict_tamper_alert = true;
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
+                    kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
                         "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前文件却换成了全新的审计链！疑似被剥离后重建审计链或被其他文件覆盖。",
@@ -1235,7 +1353,7 @@ pub fn verify_workbook_full(
             } else {
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Warning,
-                    kind: AuditIssueKind::RollbackDetected,
+                    kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
                         "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致（可能被其他副本覆盖，或经外部软件清除后重新开启了审计）",
@@ -1412,7 +1530,7 @@ pub fn verify_after_clean_save(
     current_state_hash: String,
     my_pubkey: Option<&str>,
 ) -> AuditVerification {
-    verify_after_clean_save_with_rebind(path, log, current_state_hash, my_pubkey, false)
+    verify_after_clean_save_with_rebind(path, log, current_state_hash, my_pubkey, PathRebind::Never)
 }
 
 pub fn verify_after_clean_save_with_rebind(
@@ -1420,7 +1538,7 @@ pub fn verify_after_clean_save_with_rebind(
     log: &AuditLog,
     current_state_hash: String,
     my_pubkey: Option<&str>,
-    allow_rebind_non_strict_path: bool,
+    rebind: PathRebind,
 ) -> AuditVerification {
     let path_hash = path.map(normalized_path_hash);
     let embedded_bytes = log.encoded_compact_len().unwrap_or(0);
@@ -1496,23 +1614,25 @@ pub fn verify_after_clean_save_with_rebind(
         .and_then(|ph| wm_store.by_path_hash.get(ph))
     {
         if prev_path.doc_id != log.doc_id {
-            if prev_path.strict {
+            if rebind.allows(prev_path.strict) {
+                // The user chose this file name in the save dialog, so the old entry is retired.
+            } else if prev_path.strict {
                 allow_path_watermark_update = false;
                 verification.strict_tamper_alert = true;
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
+                    kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
                         "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前保存的文档属于另一条审计链，未覆盖原有严格路径水印。",
                         prev_path.max_seq
                     ),
                 });
-            } else if !allow_rebind_non_strict_path {
+            } else {
                 allow_path_watermark_update = false;
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Warning,
-                    kind: AuditIssueKind::RollbackDetected,
+                    kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
                         "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致",
@@ -1624,7 +1744,7 @@ pub fn verify_after_clean_save_with_rebind(
                 if p.doc_id == log.doc_id {
                     seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash)
                 } else {
-                    allow_rebind_non_strict_path && !p.strict
+                    rebind.allows(p.strict)
                 }
             });
             if path_ok {
@@ -1964,7 +2084,7 @@ mod tests {
         assert_eq!(sv_strip.severity, AuditSeverity::Tampered);
         assert!(sv_strip.strict_tamper_alert);
         assert!(sv_strip.should_show_top_banner());
-        assert!(sv_strip.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        assert!(sv_strip.issues.iter().any(|i| i.kind == AuditIssueKind::PathReplaced));
 
         // 策略降级检测：同一 doc_id 在本机曾见证为 strict=true，企图加载非 strict 日志必报 Tampered
         let mut downgraded_wb = swb.clone();
@@ -2013,7 +2133,7 @@ mod tests {
         #[cfg(windows)]
         {
             let lock_path = app_dir.join(STORE_LOCK_FILE);
-            let guard1 = cross_process_lock::FileLock::acquire_blocking(&lock_path)
+            let guard1 = cross_process_lock::FileLock::acquire(&lock_path, 0)
                 .expect("first lock acquisition must succeed");
             let second = cross_process_lock::FileLock::acquire(
                 &lock_path,
@@ -2163,7 +2283,7 @@ mod tests {
         assert!(v_bypass.strict_tamper_alert);
         assert!(v_bypass.should_show_top_banner());
         assert!(
-            v_bypass.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected),
+            v_bypass.issues.iter().any(|i| i.kind == AuditIssueKind::PathReplaced),
             "replacing strict-audited path with new doc_id must raise RollbackDetected"
         );
 
@@ -2175,7 +2295,7 @@ mod tests {
             None,
         );
         assert_eq!(v_save.severity, AuditSeverity::Tampered);
-        assert!(v_save.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        assert!(v_save.issues.iter().any(|i| i.kind == AuditIssueKind::PathReplaced));
 
         record_verified_watermark(Some(&strict_path), &log_b);
         let ph = normalized_path_hash(&strict_path);
@@ -2226,7 +2346,7 @@ mod tests {
 
         let v_norm_swap = verify_workbook_full(Some(&normal_path), &wb_b, None).unwrap();
         assert_eq!(v_norm_swap.severity, AuditSeverity::Warning);
-        assert!(v_norm_swap.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        assert!(v_norm_swap.issues.iter().any(|i| i.kind == AuditIssueKind::PathReplaced));
         let ph_norm = normalized_path_hash(&normal_path);
         {
             let _g = AuditStoreLockGuard::lock_default();

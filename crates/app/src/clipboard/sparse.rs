@@ -1681,7 +1681,9 @@ impl SheetApp {
                             .or_else(|| use_cow.then_some(0))
                     })
                     .collect();
-                let cleared = super::format_access::inherited_changes(sh, &plan, &columns, &Default::default());
+                let cleared = super::format_access::inherited_changes(
+                    sh, &plan, &columns, &Default::default(), |id| id,
+                );
                 let mut restored = std::collections::HashSet::new();
                 let inherited = |r, c| {
                     if let Some(&sid) = preview_col_styles.get(&(c - c0)) {

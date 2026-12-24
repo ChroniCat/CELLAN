@@ -308,6 +308,63 @@ fn read_meta_wal_epoch(meta_path: &Path) -> Option<u64> {
     None
 }
 
+const DRAFT_KEY_ENTROPY: &[u8] = b"CELLAN-RECOVERY-DRAFT-KEY-V1";
+
+/// 草稿元数据里登记的本机密钥（DPAPI 密文的十六进制）。有这一项的草稿恢复时不用问密码。
+fn read_draft_key_field(meta_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("draft_key="))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn open_draft_key(field: &str) -> anyhow::Result<String> {
+    let plain = sheetcore::audit::dpapi_unprotect(&hex::decode(field)?, DRAFT_KEY_ENTROPY)
+        .map_err(|_| anyhow::anyhow!("此恢复草稿由另一个 Windows 用户加密，当前用户无法打开"))?;
+    Ok(String::from_utf8(plain)?)
+}
+
+/// 该草稿用本机密钥加密，恢复时无需用户输入密码。
+pub(crate) fn draft_has_local_key(snapshot: &Path) -> bool {
+    read_draft_key_field(&snapshot.with_extension("meta")).is_some()
+}
+
+/// 主持人原文件有打开密码而本机不知道：草稿改用随机密钥加密，密钥交给 DPAPI 保管，
+/// 既不留明文，断线或接管后崩溃也还能恢复。返回要写进元数据的密钥字段。
+fn seal_draft_with_local_key(
+    entry: &RecoveryEntry,
+    wb: Workbook,
+) -> anyhow::Result<(Workbook, Option<String>)> {
+    if !wb.lacks_local_open_password() {
+        return Ok((wb, None));
+    }
+    let meta = entry.meta_path();
+    let existing = read_draft_key_field(&meta)
+        .and_then(|field| open_draft_key(&field).ok().map(|key| (key, field)));
+    let (key, field) = match existing {
+        Some(pair) => pair,
+        None => {
+            let mut raw = [0u8; 32];
+            getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let key = hex::encode(raw);
+            let field =
+                hex::encode(sheetcore::audit::dpapi_protect(key.as_bytes(), DRAFT_KEY_ENTROPY)?);
+            // 密钥先落盘再换草稿。反过来的话，两步之间崩溃会留下打不开的草稿。
+            let mut text = std::fs::read_to_string(&meta)
+                .unwrap_or_else(|_| entry.encode_meta_with_epoch(0));
+            text.push_str(&format!("draft_key={field}\n"));
+            write_metadata_text(&meta, &text)?;
+            (key, field)
+        }
+    };
+    let encryption = Some(sheetcore::crypto::EncryptionSettings::new(key));
+    let mut sealed = wb;
+    sealed.encryption = encryption;
+    Ok((sealed, Some(field)))
+}
+
 fn latest_valid_wal_timestamp(entry: &RecoveryEntry) -> Option<u64> {
     let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
     recovery_wal::latest_valid_wal_timestamp(
@@ -331,7 +388,28 @@ pub(crate) fn load_recovery_workbook(
     let path = entry.snapshot_path();
     // 加密草稿没有增量日志。用默认密码加密的不用问密码，但同样是密文。
     let encrypted = sheetcore::crypto::is_encrypted(&path);
-    let (loaded, diag) = if sheetcore::crypto::needs_password(&path) {
+    let needs_password = sheetcore::crypto::needs_password(&path);
+    let local = needs_password
+        .then(|| read_draft_key_field(&entry.meta_path()))
+        .flatten()
+        .map(|field| open_draft_key(&field))
+        .transpose()?
+        .map(|key| sheetcore::xlsx::load_with_password_diag(&path, &key));
+    let local = match local {
+        // 用户后来给副本设了自己的密码，元数据还没来得及更新：照常询问密码。
+        Some(Err(e)) if OpenDenied::of(&e) == Some(OpenDenied::WrongPassword) => None,
+        Some(opened) => {
+            let (mut wb, diag) = opened?;
+            // 临时密钥不是用户设的密码。另存时仍要问副本是否加密，因此恢复成原来的状态。
+            wb.encryption = None;
+            wb.host_has_open_password = true;
+            Some((wb, diag))
+        }
+        None => None,
+    };
+    let (loaded, diag) = if let Some(opened) = local {
+        opened
+    } else if needs_password {
         let Some(pw) = password.filter(|p| !p.is_empty()) else {
             return Ok(LoadRecoveryOutcome::Password(String::new()));
         };
@@ -372,6 +450,11 @@ pub(crate) fn export_crash_draft_if_wal(
     source_snapshot: &Path,
     dest: &Path,
 ) -> Result<bool, String> {
+    if draft_has_local_key(source_snapshot) && sheetcore::crypto::needs_password(source_snapshot) {
+        return Err(
+            "此草稿来自设有打开密码的协作文件，只能在本机打开。请先恢复草稿，再使用「另存为」保存副本".into(),
+        );
+    }
     let wal_path = source_snapshot.with_extension("wal");
     if !wal_path.is_file() || sheetcore::crypto::is_encrypted(source_snapshot) {
         return Ok(false);
@@ -447,12 +530,6 @@ fn cleanup_other_recovery_exts(dir: &Path, token: &str, active_ext: &str) {
 /// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_checkpoint_owned`）。
 #[cfg(test)]
 pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
-    if wb.lacks_local_open_password() {
-        remove_recovery(&entry.token);
-        anyhow::bail!(
-            "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入明文自动恢复草稿；请先使用「另存为」为副本设置打开密码"
-        );
-    }
     let dir = recovery_dir();
     note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
@@ -460,6 +537,8 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     if entry.ext != "xls" && wb.biff8_source.is_some() {
         entry.ext = "xls".into();
     }
+    let (sealed, draft_key) = seal_draft_with_local_key(&entry, wb.clone())?;
+    let wb = &sealed;
     let write_for = |e: &RecoveryEntry, book: &Workbook| -> anyhow::Result<()> {
         let snap = e.snapshot_path();
         if book.document_signature_source.is_some() || snap.is_file() {
@@ -494,7 +573,7 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     } else {
         write_for(&entry, wb)?;
     }
-    publish_metadata(&entry)?;
+    publish_metadata_with_epoch(&entry, 0, draft_key.as_deref())?;
     let _ = std::fs::remove_file(entry.wal_path());
     cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
     Ok(())
@@ -511,13 +590,6 @@ fn write_recovery_checkpoint_owned(
     journals: &mut HashMap<String, DraftJournalState>,
     seq_counter: &mut u64,
 ) -> anyhow::Result<()> {
-    if wb.lacks_local_open_password() {
-        journals.remove(&entry.token);
-        remove_recovery(&entry.token);
-        anyhow::bail!(
-            "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入明文自动恢复草稿；请先使用「另存为」为副本设置打开密码"
-        );
-    }
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
     let mut entry = resolve_entry_provenance(entry);
@@ -525,6 +597,10 @@ fn write_recovery_checkpoint_owned(
         entry.ext = "xls".into();
     }
     let wal = entry.wal_path();
+    let (wb, draft_key) = seal_draft_with_local_key(&entry, wb)?;
+    if draft_key.is_some() {
+        journals.remove(&entry.token);
+    }
 
     // Fast path: incremental checksummed WAL append when an eligible base snapshot is active.
     if let Some(state) = journals.get_mut(&entry.token)
@@ -667,7 +743,7 @@ fn write_recovery_checkpoint_owned(
     // Publish the updated `.meta` (new `ext` + strictly bumped `wal_epoch`) BEFORE removing
     // stale `.wal` or previous-extension snapshot files so a crash at any point either recovers
     // the full prior snapshot+WAL or the full new snapshot (never a dangling `.meta`).
-    publish_metadata_with_epoch(&entry, next_epoch)?;
+    publish_metadata_with_epoch(&entry, next_epoch, draft_key.as_deref())?;
     let _ = std::fs::remove_file(&wal);
     cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
 
@@ -699,18 +775,26 @@ fn write_recovery_checkpoint_owned(
     Ok(())
 }
 
-fn publish_metadata(entry: &RecoveryEntry) -> anyhow::Result<()> {
-    publish_metadata_with_epoch(entry, 0)
+fn publish_metadata_with_epoch(
+    entry: &RecoveryEntry,
+    wal_epoch: u64,
+    draft_key: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut text = entry.encode_meta_with_epoch(wal_epoch);
+    if let Some(field) = draft_key {
+        text.push_str(&format!("draft_key={field}\n"));
+    }
+    write_metadata_text(&entry.meta_path(), &text)
 }
 
-fn publish_metadata_with_epoch(entry: &RecoveryEntry, wal_epoch: u64) -> anyhow::Result<()> {
+fn write_metadata_text(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = entry.meta_path().with_extension("meta.tmp");
+    let tmp = path.with_extension("meta.tmp");
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(entry.encode_meta_with_epoch(wal_epoch).as_bytes())?;
+    file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    replace_file_atomic(&tmp, &entry.meta_path())?;
+    replace_file_atomic(&tmp, path)?;
     Ok(())
 }
 
@@ -771,7 +855,8 @@ fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::
     };
 
     let source_epoch = read_meta_wal_epoch(&source.meta_path()).unwrap_or(0);
-    if let Err(error) = publish_metadata_with_epoch(&adopted, source_epoch) {
+    let draft_key = read_draft_key_field(&source.meta_path());
+    if let Err(error) = publish_metadata_with_epoch(&adopted, source_epoch, draft_key.as_deref()) {
         let _ = std::fs::remove_file(&to);
         if copied_wal {
             let _ = std::fs::remove_file(&to_wal);
@@ -792,6 +877,22 @@ pub fn remove_recovery(token: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta.json")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta.tmp")));
+    // 换名前中断会留下写到一半的草稿，内容与正式草稿相同，一并删掉。
+    let prefix = format!("{token}.draft-");
+    for item in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if item.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+            let _ = std::fs::remove_file(item.path());
+        }
+    }
+}
+
+/// 从 `<token>.draft-<nonce>.<ext>` 认出它属于哪份草稿。
+fn draft_staging_owner(name: &str) -> Option<RecoveryEntry> {
+    let (token, _) = name.split_once(".draft-")?;
+    let mut parts = token.strip_prefix("rec-")?.split('-');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let doc_uid: u64 = parts.next()?.parse().ok()?;
+    RecoveryEntry::decode_meta(&format!("token={token}\npid={pid}\ndoc_uid={doc_uid}\n"))
 }
 
 pub fn remove_for_doc(doc_uid: u64) {
@@ -835,6 +936,9 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
             continue;
         };
         if !name.ends_with(".meta") {
+            if draft_staging_owner(name).is_some_and(|owner| !draft_owner_alive(&owner)) {
+                let _ = std::fs::remove_file(&p);
+            }
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&p) else {
@@ -1501,6 +1605,7 @@ mod tests {
         publish_metadata_with_epoch(
             &orphan_wal,
             read_meta_wal_epoch(&entry.meta_path()).unwrap_or(1),
+            None,
         )
         .unwrap();
         adopt_draft(&orphan_wal, 0, 60_003).unwrap();

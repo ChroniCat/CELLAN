@@ -539,20 +539,21 @@ fn c1_host_open_password_blocks_autorecover_backup_and_templates() {
     assert!(app.wb.password_protected());
     assert!(app.wb.lacks_local_open_password());
 
-    // 1. AutoRecover: direct snapshot write refuses & tick_recovery skips without creating any files.
+    // 1. AutoRecover: the draft is sealed with a machine-local key, never written as plaintext,
+    //    and opens again without asking for the host's password.
     let entry = crate::recovery::build_entry(app.doc_uid, "机密薪资", None, false);
-    let rec_err = crate::recovery::write_recovery_snapshot(&entry, &app.wb)
-        .expect_err("write_recovery_snapshot must reject host_has_open_password without local password");
-    assert!(rec_err.to_string().contains("打开密码"), "{rec_err:#}");
-    assert!(!entry.snapshot_path().exists() && !entry.meta_path().exists() && !entry.wal_path().exists());
-
-    app.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
-    app.tick_recovery(&ctx);
-    assert!(
-        app.app.recovery_inflight_gen.is_empty() && app.app.recovery_saved_gen.is_empty(),
-        "tick_recovery must skip workbooks with host_has_open_password and no local password"
-    );
-    assert!(!entry.snapshot_path().exists());
+    crate::recovery::write_recovery_snapshot(&entry, &app.wb).unwrap();
+    let draft = entry.snapshot_path();
+    assert!(crypto::needs_password(&draft), "the draft must not be plaintext");
+    assert!(crate::recovery::draft_has_local_key(&draft));
+    assert!(!entry.wal_path().exists(), "a plaintext delta log must not exist");
+    match crate::recovery::load_recovery_workbook(&entry, None).unwrap() {
+        crate::recovery::LoadRecoveryOutcome::Ready(wb) => {
+            assert_eq!(wb.sheet(0).value(1, 0), Value::text("机密薪资"));
+            assert!(wb.encryption.is_none() && wb.lacks_local_open_password());
+        }
+        crate::recovery::LoadRecoveryOutcome::Password(why) => panic!("asked for a password: {why}"),
+    }
 
     // 2. Backup Center: manual backup, timed backup, and pre-slim backup all refuse / skip.
     app.trigger_manual_backup_now("手动尝试".into());
@@ -594,6 +595,25 @@ fn c1_host_open_password_blocks_autorecover_backup_and_templates() {
         .expect_err("save_workbook must reject host_has_open_password");
     assert!(save_err.contains("密码"), "{save_err}");
     assert!(crate::my_templates::store::list(&tpl_dir).is_empty());
+}
+
+#[test]
+fn c1_saving_an_own_copy_ends_the_host_password_state() {
+    let env = TestEnv::new("c1-own-copy");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.wb = book("受邀机密", None);
+    app.wb.host_has_open_password = true;
+    app.wb.dirty = true;
+    let path = env.path("own.xlsx");
+    let target = xlsx::SaveTarget::for_workbook(&app.wb, &path).unwrap();
+    doc_io::save::save_guest_copy(&mut *app, true, target, None);
+    until(&mut app, |a| {
+        a.poll_save();
+        a.tasks.saving.is_none()
+    });
+    assert!(path.is_file(), "{}", app.status);
+    assert!(!app.wb.lacks_local_open_password(), "backups must work again for the saved copy");
 }
 
 #[test]

@@ -8345,31 +8345,20 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
                 anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
             }
             crate::document_sign::SignatureStatus::EncryptedUninspectable => {
-                let same_opened_encrypted = wb
-                    .path
-                    .as_deref()
-                    .is_some_and(|source| same_file(source, target))
-                    && wb.source_encryption.is_some();
-                if same_opened_encrypted {
-                    let has_verified_base = wb
+                // The opened original was inspected on load; its retained digest proves that these
+                // are still the same bytes.
+                let verified_original = wb.source_encryption.is_some()
+                    && wb.path.as_deref().is_some_and(|source| same_file(source, target))
+                    && wb
                         .package_revision
                         .snapshot(Some(target))
                         .and_then(|s| s.expected_digest())
                         .is_some();
-                    if !has_verified_base {
-                        let pw = &wb.source_encryption.as_ref().unwrap().password;
-                        match crate::document_sign::is_signed_with_password(target, pw) {
-                            Ok(true) => {
-                                anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
-                            }
-                            Ok(false) => {}
-                            Err(_) => {
-                                anyhow::bail!("目标文件已加密，无法核验是否带有整簿签名；请先打开目标文件或另选其他文件名");
-                            }
-                        }
-                    }
-                } else {
-                    anyhow::bail!("目标文件已加密，无法核验是否带有整簿签名；请先打开目标文件或另选其他文件名");
+                if !verified_original {
+                    crate::document_sign::ensure_encrypted_target_replaceable(
+                        target,
+                        [wb.source_encryption.as_ref(), wb.encryption.as_ref()],
+                    )?;
                 }
             }
             crate::document_sign::SignatureStatus::Unsigned => {}

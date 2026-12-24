@@ -1139,6 +1139,17 @@ impl StyleTable {
         inner.record_in_place_mutation(i);
     }
 
+    /// Whether two styles format a cell alike, ignoring the locked and hidden flags that a
+    /// protected destination always keeps.
+    pub fn same_except_protection(&self, a: u16, b: u16) -> bool {
+        a == b || (self.quote_of(a) == self.quote_of(b) && {
+            let (x, y) = (self.get(a), self.get(b));
+            let mut y = y.clone();
+            (y.locked, y.hidden) = (x.locked, x.hidden);
+            *x == y
+        })
+    }
+
     pub fn quote_of(&self, id: u16) -> bool {
         self.0.quotes.get(id as usize).copied().unwrap_or(false)
     }

@@ -1701,6 +1701,7 @@ impl SheetApp {
         }
         let ops = crate::net::cell_shift_ops(site, first_ts, &patch, phase);
         let mut newer_on_target = std::collections::HashSet::new();
+        let mut changed = Vec::new();
         for (cell, op) in patch.cells.iter().zip(ops) {
             let value = sheetcore::Cell {
                 value: (&op.value).into(),
@@ -1713,6 +1714,7 @@ impl SheetApp {
                     .map_or_else(|| value.is_blank(), |old| old.same_input(&value))
                 {
                     sheet.set(cell.row, cell.col, value);
+                    changed.push((cell.sheet, cell.row, cell.col));
                 }
                 cell.apply_style(&mut self.wb, forward);
             } else if cell.sheet == sheet {
@@ -1722,6 +1724,7 @@ impl SheetApp {
         patch.replay_metadata_for_cells(&mut self.wb, forward, |row, col| {
             !newer_on_target.contains(&(row, col))
         });
+        self.audit_note_room_cells(site, &changed);
         self.finish_shift_edit();
         let ext_changes: Vec<_> =
             sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, forward)
@@ -4094,6 +4097,7 @@ impl SheetApp {
                 }
                 let mut newer = std::collections::HashSet::new();
                 let mut local_deltas = Vec::new();
+                let mut changed = Vec::new();
                 for (i, (c, op)) in p
                     .cells
                     .iter()
@@ -4118,6 +4122,7 @@ impl SheetApp {
                             || (carries_formula_values && value.formula.is_some() && prev.value != value.value);
                         if changed_cell {
                             sh.set(c.row, c.col, value.clone());
+                            changed.push((c.sheet, c.row, c.col));
                         }
                         c.apply_style(&mut self.wb, forward);
                         let after_sid = self.wb.sheet(c.sheet).style_of(c.row, c.col);
@@ -4137,6 +4142,7 @@ impl SheetApp {
                         newer.insert((c.sheet, c.row, c.col));
                     }
                 }
+                self.audit_note_room_cells(site, &changed);
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
                 if p.uses_validations() {
                     self.caches.invalid_gen = u64::MAX;

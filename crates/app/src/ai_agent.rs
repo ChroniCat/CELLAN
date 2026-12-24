@@ -7855,10 +7855,17 @@ impl SheetApp {
         }
         if jump_preview && self.ai_session_matches_active_doc() {
             if let Some(prev) = self.ai.pending_preview.clone() {
-                if prev.sheet_idx < self.wb.sheets.len() && prev.sheet_idx != self.sheet_idx {
-                    self.switch_sheet_view(prev.sheet_idx);
+                let blocked = prev.rects.first().is_some_and(|&(r1, c1, r2, c2)| {
+                    self.rect_sel_blocked_on(prev.sheet_idx, (r1, c1), (r2, c2))
+                });
+                let shown = !blocked
+                    && (prev.sheet_idx == self.sheet_idx
+                        || (prev.sheet_idx < self.wb.sheets.len()
+                            && self.switch_sheet_view(prev.sheet_idx)));
+                if blocked {
+                    self.block_selection();
                 }
-                if let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
+                if shown && let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
                     self.doc.view.extra_sel.clear();
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);

@@ -1226,7 +1226,7 @@ impl PendingAuditDelta {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditSeverity {
     Verified,
     Warning,
@@ -1243,6 +1243,8 @@ pub enum AuditIssueKind {
     AuditStripped,
     CorruptPayload,
     RollbackDetected,
+    /// The file at this path now belongs to another audit chain (or has none).
+    PathReplaced,
     ForkDetected,
     ClockRollback,
     IdentityKeyChanged,
@@ -1309,6 +1311,15 @@ impl AuditVerification {
             self.severity = AuditSeverity::Warning;
         }
         self.issues.push(issue);
+    }
+
+    /// True when the only alarm is that another file took over this path. The user can vouch
+    /// for such a file; rollbacks, forks and broken chains can never be waved through.
+    pub fn path_replacement_can_be_trusted(&self) -> bool {
+        self.issues.iter().any(|i| i.kind == AuditIssueKind::PathReplaced)
+            && !self.issues.iter().any(|i| {
+                i.severity == AuditSeverity::Tampered && i.kind != AuditIssueKind::PathReplaced
+            })
     }
 
     pub fn short_badge(&self) -> &'static str {

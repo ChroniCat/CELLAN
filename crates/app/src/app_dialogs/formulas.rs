@@ -1071,7 +1071,7 @@ impl SheetApp {
         let tr = crate::i18n::pick;
         if crate::doc_io::xlinks::is_offline_binary_xlinks(&self.wb)
             || i >= self.wb.links.len()
-            || self.edit_blocked()
+            || self.edit_blocked_non_lock()
         {
             return false;
         }
@@ -1084,7 +1084,7 @@ impl SheetApp {
             return false;
         }
         let change_lbl = tr("更改外部链接源", "Change External Link Source");
-        let affected_by_sheet = sheetcore::xlinks::break_link_affected_cells(&self.wb, i);
+        let affected_by_sheet = sheetcore::xlinks::link_source_affected_cells(&self.wb, i);
         for (si, coords) in &affected_by_sheet {
             if !self.write_preflight_on(*si, coords, change_lbl) {
                 return false;

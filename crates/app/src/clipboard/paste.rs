@@ -714,10 +714,14 @@ impl SheetApp {
             }
             let needs_fmt = (use_internal && self.needs_copied_runs_permission(&oversized_plan))
                 || (policy.writes_styles()
-                    && self.needs_format_cells_permission(si, |sh, _| {
+                    && self.needs_format_cells_permission(si, |sh, styles| {
+                        let canon = super::format_access::ids_ignoring_protection(styles);
+                        let canon = |id: u16| canon.get(id as usize).copied().unwrap_or(id);
                         let columns: Vec<_> = (0..sel_w)
                             .map(|j| {
-                                Some(rows[0].get((j % clip_base_w) as usize).map_or(0, |cell| cell.1))
+                                let sid =
+                                    rows[0].get((j % clip_base_w) as usize).map_or(0, |cell| cell.1);
+                                Some(canon(sid))
                             })
                             .collect();
                         super::format_access::inherited_changes(
@@ -725,6 +729,7 @@ impl SheetApp {
                             &oversized_plan,
                             &columns,
                             &Default::default(),
+                            canon,
                         ) != 0
                     }));
             let mut sparse_keys: Vec<(u32, u32)> = Vec::new();

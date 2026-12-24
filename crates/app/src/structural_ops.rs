@@ -4111,7 +4111,7 @@ pub(crate) fn apply_sort_warn(host: &mut impl StructuralOpsHost, dlg: SortWarnDl
     } else {
         dlg.current_rect
     };
-    if dlg.expand {
+    if dlg.expand && !host.rect_sel_blocked((target.0, target.1), (target.2, target.3)) {
         let ctx = host.ctx_mut();
         *ctx.sel = (target.0, target.1);
         *ctx.sel_end = (target.2, target.3);

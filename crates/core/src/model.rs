@@ -3649,6 +3649,31 @@ impl Sheet {
             && styles.get(self.style_of(row, col)).hidden
     }
 
+    /// Whether `rect` holds a formula that sheet protection currently hides.
+    pub fn has_hidden_formula_in(
+        &self,
+        styles: &crate::style::StyleTable,
+        rect: (u32, u32, u32, u32),
+    ) -> bool {
+        self.protection.as_ref().is_some_and(|p| p.sheet)
+            && self.iter_rect_views(rect).any(|(k, view)| {
+                view.formula_ref().is_some() && self.is_formula_hidden(styles, k.row, k.col)
+            })
+    }
+
+    /// Whether copying the formulas of `src` into `dst` would reveal one that is hidden: the
+    /// destination of a protected sheet keeps its own hidden flags.
+    pub fn copy_reveals_hidden_formula(
+        &self,
+        styles: &crate::style::StyleTable,
+        src: (u32, u32, u32, u32),
+        dst: (u32, u32, u32, u32),
+    ) -> bool {
+        self.has_hidden_formula_in(styles, src)
+            && (dst.0..=dst.2)
+                .any(|r| (dst.1..=dst.3).any(|c| !self.is_formula_hidden(styles, r, c)))
+    }
+
     /// Keep cell data, formula declarations and number formats for background search and replace.
     pub fn search_snapshot(&self) -> Self {
         let mut snapshot = Self::new(&self.name);
@@ -6436,8 +6461,9 @@ impl Workbook {
     /// BIFF8, XLSB, Office-backed (`.xls`/`.et`/`.ett`), and signed workbooks.
     pub fn shared_disk_digest_for_current_path(&self) -> Option<[u8; 32]> {
         self.path.as_ref()?;
-        self.package_digest_for_current_path()
-            .or(self.document_signature_source)
+        // Later signed saves only move the signature digest forward.
+        self.document_signature_source
+            .or_else(|| self.package_digest_for_current_path())
             .or(self.biff8_source)
             .or(self.xlsb_source)
             .or_else(|| self.office_source.as_ref().map(|s| s.original_digest))
@@ -6446,8 +6472,8 @@ impl Workbook {
     /// Non-blocking version of [`Self::shared_disk_digest_for_current_path`] (safe on the UI thread).
     pub fn try_shared_disk_digest_for_current_path(&self) -> Option<[u8; 32]> {
         self.path.as_ref()?;
-        self.try_package_digest_for_current_path()
-            .or(self.document_signature_source)
+        self.document_signature_source
+            .or_else(|| self.try_package_digest_for_current_path())
             .or(self.biff8_source)
             .or(self.xlsb_source)
             .or_else(|| self.office_source.as_ref().map(|s| s.original_digest))

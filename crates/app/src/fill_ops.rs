@@ -342,6 +342,7 @@ fn visible_row_count(vis_rows: &[(u32, u32)]) -> u64 {
 
 /// 稀疏判断单列向右填充是否会改变任意目标格（或整列默认）样式，零百万行展开。
 fn col_fill_right_styles_change(
+    styles: &sheetcore::style::StyleTable,
     sh: &sheetcore::Sheet,
     src_col: u32,
     dst_col: u32,
@@ -350,14 +351,14 @@ fn col_fill_right_styles_change(
 ) -> bool {
     let src_col_st = sh.col_styles.get(&src_col).copied().unwrap_or(0);
     let dst_col_st = sh.col_styles.get(&dst_col).copied().unwrap_or(0);
-    if whole_col_copy && src_col_st != dst_col_st {
+    if whole_col_copy && !styles.same_except_protection(src_col_st, dst_col_st) {
         return true;
     }
     let total_vis = visible_row_count(vis_rows);
     if total_vis == 0 {
         return false;
     }
-    if src_col_st != dst_col_st {
+    if !styles.same_except_protection(src_col_st, dst_col_st) {
         let mut sparse_rows = BTreeSet::new();
         for &(vr1, vr2) in vis_rows {
             for (&r, _) in &sh.row_styles {
@@ -377,16 +378,16 @@ fn col_fill_right_styles_change(
         }
         return sparse_rows
             .into_iter()
-            .any(|r| sh.style_of(r, src_col) != sh.style_of(r, dst_col));
+            .any(|r| !styles.same_except_protection(sh.style_of(r, src_col), sh.style_of(r, dst_col)));
     }
     for &(vr1, vr2) in vis_rows {
         for (k, _) in sh.styles.iter_rect((vr1, src_col, vr2, src_col)) {
-            if sh.style_of(k.row, src_col) != sh.style_of(k.row, dst_col) {
+            if !styles.same_except_protection(sh.style_of(k.row, src_col), sh.style_of(k.row, dst_col)) {
                 return true;
             }
         }
         for (k, _) in sh.styles.iter_rect((vr1, dst_col, vr2, dst_col)) {
-            if sh.style_of(k.row, src_col) != sh.style_of(k.row, dst_col) {
+            if !styles.same_except_protection(sh.style_of(k.row, src_col), sh.style_of(k.row, dst_col)) {
                 return true;
             }
         }
@@ -396,6 +397,7 @@ fn col_fill_right_styles_change(
 
 /// 稀疏判断多列向下填充是否会改变任意目标格样式，零百万行展开。
 pub(crate) fn fill_down_rect_styles_change(
+    styles: &sheetcore::style::StyleTable,
     sh: &sheetcore::Sheet,
     src_row: u32,
     c1: u32,
@@ -420,10 +422,10 @@ pub(crate) fn fill_down_rect_styles_change(
                 sparse_rows.insert(k.row);
             }
         }
-        if col_st != src_sid && (sparse_rows.len() as u64) < total_vis {
+        if !styles.same_except_protection(col_st, src_sid) && (sparse_rows.len() as u64) < total_vis {
             return true;
         }
-        if sparse_rows.into_iter().any(|r| sh.style_of(r, col) != src_sid) {
+        if sparse_rows.into_iter().any(|r| !styles.same_except_protection(sh.style_of(r, col), src_sid)) {
             return true;
         }
     }
@@ -432,13 +434,14 @@ pub(crate) fn fill_down_rect_styles_change(
 
 /// 稀疏判断多列向右填充是否会改变任意目标格样式，零百万行展开。
 pub(crate) fn multi_col_fill_right_styles_change(
+    styles: &sheetcore::style::StyleTable,
     sh: &sheetcore::Sheet,
     src_col: u32,
     dst_c1: u32,
     dst_c2: u32,
     vis_rows: &[(u32, u32)],
 ) -> bool {
-    (dst_c1..=dst_c2).any(|col| col_fill_right_styles_change(sh, src_col, col, vis_rows, false))
+    (dst_c1..=dst_c2).any(|col| col_fill_right_styles_change(styles, sh, src_col, col, vis_rows, false))
 }
 
 /// Generate each lane in drag order. Both format preflight and the writer
@@ -514,6 +517,7 @@ pub(crate) fn cache_smart_fill_styles_change(
 /// Take the one-shot cached `smart_fill_styles_change` result if the sheet and geometry match,
 /// otherwise compute it directly.
 pub(crate) fn take_or_compute_smart_fill_styles_change(
+    styles: &sheetcore::style::StyleTable,
     sh: &sheetcore::Sheet,
     src_rect: (u32, u32, u32, u32),
     fill_rect: (u32, u32, u32, u32),
@@ -526,11 +530,12 @@ pub(crate) fn take_or_compute_smart_fill_styles_change(
     {
         return result;
     }
-    smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical)
+    smart_fill_styles_change(styles, sh, src_rect, fill_rect, target, vertical)
 }
 
 /// 判断 4 向智能拖拽填充是否会改变任意目标单元格样式（与智能填充采样窗口和可见行映射一致）。
 pub(crate) fn smart_fill_styles_change(
+    styles: &sheetcore::style::StyleTable,
     sh: &sheetcore::Sheet,
     src_rect: (u32, u32, u32, u32),
     fill_rect: (u32, u32, u32, u32),
@@ -579,7 +584,7 @@ pub(crate) fn smart_fill_styles_change(
                 continue;
             }
             for (idx, tr) in smart_fill_steps(sh, fill_rect, true, down, col).enumerate() {
-                if sh.style_of(tr, col) != src_styles[idx % src_styles.len()] {
+                if !styles.same_except_protection(sh.style_of(tr, col), src_styles[idx % src_styles.len()]) {
                     return true;
                 }
             }
@@ -606,13 +611,30 @@ pub(crate) fn smart_fill_styles_change(
                 src_styles.push(sh.style_of(row, sc));
             }
             for (idx, tc) in smart_fill_steps(sh, fill_rect, false, right, row).enumerate() {
-                if sh.style_of(row, tc) != src_styles[idx % src_styles.len()] {
+                if !styles.same_except_protection(sh.style_of(row, tc), src_styles[idx % src_styles.len()]) {
                     return true;
                 }
             }
         }
         false
     }
+}
+
+pub(crate) const HIDDEN_FORMULA_COPY_MSG: &str =
+    "源单元格的公式已隐藏，写到其他单元格后会显示出来。请先撤销工作表保护";
+
+fn hidden_formula_copy_blocked(
+    host: &mut impl FillOpHost,
+    src: (u32, u32, u32, u32),
+    dst: (u32, u32, u32, u32),
+) -> bool {
+    let ctx = host.ctx_mut();
+    let blocked =
+        ctx.wb.sheet(ctx.sheet_idx).copy_reveals_hidden_formula(&ctx.wb.styles, src, dst);
+    if blocked {
+        *ctx.status = HIDDEN_FORMULA_COPY_MSG.into();
+    }
+    blocked
 }
 
 pub(crate) fn fill_access_requirements(
@@ -1155,10 +1177,16 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 *host.ctx_mut().status = "不能在数据透视表区域内填充".into();
                 return;
             }
-            let sh = host.ctx_mut().wb.sheet(si);
+            if hidden_formula_copy_blocked(host, (src_row, c1, src_row, c2), (r1, c1, r1, c2)) {
+                return;
+            }
+            let ctx = host.ctx_mut();
+            let (styles, sh) = (&ctx.wb.styles, ctx.wb.sheet(si));
             let runs_change = fill_runs_change(sh, &[(r1, r1)], c1, c2, src_row, true);
             let styles_change = runs_change || (policy.writes_styles()
-                && (c1..=c2).any(|col| sh.style_of(r1, col) != sh.style_of(src_row, col)));
+                && (c1..=c2).any(|col| {
+                    !styles.same_except_protection(sh.style_of(r1, col), sh.style_of(src_row, col))
+                }));
             let req = fill_access_requirements(
                 si,
                 &[(r1, r1)],
@@ -1342,6 +1370,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 *host.ctx_mut().status = "填充源或目标包含合并单元格的非首格，请调整选区".into();
                 return;
             }
+            if hidden_formula_copy_blocked(host, (r1, src_col, r2, src_col), (r1, c1, r2, c1)) {
+                return;
+            }
             let row_count = (r2 - r1 + 1) as u64;
             let in_room = host.in_room();
             if in_room && row_count > 200_000 {
@@ -1390,6 +1421,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     fill_runs_change(sh, &vis_rows, c1, c1, src_col, false)
                         || policy.writes_styles()
                             && col_fill_right_styles_change(
+                                &ctx.wb.styles,
                                 sh,
                                 src_col,
                                 c1,
@@ -1811,6 +1843,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         *host.ctx_mut().status = "不能在数据透视表区域内填充".into();
         return;
     }
+    let source = if down { (src_row, c1, src_row, c2) } else { (r1, c1, r2, c1) };
+    if hidden_formula_copy_blocked(host, source, fill_rect_check) {
+        return;
+    }
     if !in_room && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
         let fill_rect = fill_rect_check;
         if {
@@ -1839,9 +1875,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 sh, &vis_rows, if down { c1 } else { c1 + 1 }, c2, if down { src_row } else { c1 }, down,
             ) || policy.writes_styles()
                 && if down {
-                    fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_rows)
+                    fill_down_rect_styles_change(&ctx.wb.styles, sh, src_row, c1, c2, &vis_rows)
                 } else {
-                    multi_col_fill_right_styles_change(sh, c1, c1 + 1, c2, &vis_rows)
+                    multi_col_fill_right_styles_change(&ctx.wb.styles, sh, c1, c1 + 1, c2, &vis_rows)
                 };
             let mut mask = fill_validation_mask(sh, fill_rect, (src_row, c1, r2, c2), &vis_rows, down);
             let mut down_plan = down
@@ -2616,7 +2652,7 @@ pub(crate) fn smart_fill_to_mode_checked(
         let intervals = mapped.intervals();
         let styles_change = writes_styles
             && (!writes_cells || {
-                let chg = smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical);
+                let chg = smart_fill_styles_change(&ctx.wb.styles, sh, src_rect, fill_rect, target, vertical);
                 cache_smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical, chg);
                 chg
             });
@@ -3988,7 +4024,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
     let styles_change = runs_change || policy.writes_styles() && {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
-        fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_intervals)
+        fill_down_rect_styles_change(&ctx.wb.styles, sh, src_row, c1, c2, &vis_intervals)
     };
     let req = fill_access_requirements(
         si,
@@ -4390,6 +4426,9 @@ pub(crate) fn move_selection_with_history(
             Some((si, (nr1, nc1, nr2, nc2))),
         )
     };
+    if hidden_formula_copy_blocked(host, (r1, c1, r2, c2), (nr1, nc1, nr2, nc2)) {
+        return false;
+    }
     let (drag_palette, dst_styles) = drag_styles(host.ctx_mut().wb, si, (r1, c1, r2, c2));
     let (src_styles_change, dst_styles_change) = {
         let ctx = host.ctx_mut();
@@ -5091,6 +5130,9 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         }
     };
     let merges_change = !merge_plan.src_merges.is_empty() || !merge_plan.dst_merges.is_empty();
+    if hidden_formula_copy_blocked(host, (r1, c1, r2, c2), (nr1, nc1, nr2, nc2)) {
+        return;
+    }
     let policy = CellTransferPolicy::for_op(TransferOpKind::DragCopy);
     let (drag_palette, dst_styles) = drag_styles(host.ctx_mut().wb, si, (r1, c1, r2, c2));
     let (styles_change, runs_change, links_change) = {

@@ -245,6 +245,7 @@ pub(crate) struct AuditRecoveryAsyncResult {
     pub baseline: std::sync::Arc<Workbook>,
     pub verification: Option<sheetcore::audit::AuditVerification>,
     pub external_gap_hash: Option<String>,
+    pub gap_note: &'static str,
     pub rev_count_at_last_save: usize,
 }
 
@@ -637,6 +638,8 @@ pub(crate) struct DocumentTasks {
     pub(crate) save_concurrent_edits: Vec<sheetcore::formula::deps::CellKey>,
     /// Set if an untracked, structural, or >2048-cell mutation occurred during a recalculating save.
     pub(crate) save_concurrent_edits_overflow: bool,
+    /// 正在协作中。此时另存的副本仍会收到主持人的内容，下次另存还要询问是否加密。
+    pub(crate) save_in_room: bool,
     /// Optional fresh `Deps` supplied by `doc_io/save.rs` for the current `poll_save` call so
     /// concurrent edits during save can adopt untainted cross-sheet results without changing
     /// `poll_save`'s public signature.
@@ -2410,8 +2413,10 @@ impl DocumentTasks {
                 committed_rev_len: usize,
                 compacted_this_save: bool,
                 clean_state_hash: Option<String>,
-                rebind_non_strict_path: bool,
+                path_rebind: crate::audit_store::PathRebind,
             }
+            let saved_elsewhere = !automatic_history_save
+                && !crate::audit_store::same_document_path(snapshot.path.as_deref(), &target);
             let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
             if is_xls {
                 if let Some(ctx) = audit_ctx {
@@ -2427,7 +2432,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save: false,
                         clean_state_hash: None,
-                        rebind_non_strict_path: false,
+                        path_rebind: crate::audit_store::PathRebind::Never,
                     });
                 }
             } else if let Some(ctx) = audit_ctx
@@ -2445,8 +2450,13 @@ impl DocumentTasks {
                         .stripped_marker
                         .as_deref()
                         .is_none_or(|m| !m.ends_with("|strict"));
-                let rebind_non_strict_path =
-                    can_init_from_opt_in && snapshot.path.as_deref() == Some(target.as_path());
+                let path_rebind = if saved_elsewhere {
+                    crate::audit_store::PathRebind::Confirmed
+                } else if can_init_from_opt_in {
+                    crate::audit_store::PathRebind::NonStrict
+                } else {
+                    crate::audit_store::PathRebind::Never
+                };
                 if can_init_from_opt_in {
                     let strict_mode = ctx.strict_tamper_alert;
                     let enable_res = if let Some(base) = ctx.baseline.as_deref() {
@@ -2713,7 +2723,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save,
                         clean_state_hash,
-                        rebind_non_strict_path,
+                        path_rebind,
                     });
                 }
             }
@@ -2882,6 +2892,12 @@ impl DocumentTasks {
                             ));
                         }
                     }
+                    if saved_elsewhere
+                        && audit_saved_meta.as_ref().is_none_or(|m| m.cleared_for_xls)
+                    {
+                        // 覆盖后的文件不带审计记录，旧文件在这个路径上的见证随之作废。
+                        crate::audit_store::trust_current_file(&target, None);
+                    }
                     let mut precomputed_verification = None;
                     if let (Some(_), Some(meta)) = (audit_base_tx.as_ref(), audit_saved_meta.as_ref()) {
                         if !meta.cleared_for_xls && let Some(log) = snapshot.audit.log.as_ref() {
@@ -2891,20 +2907,14 @@ impl DocumentTasks {
                                     log,
                                     clean_hash.clone(),
                                     audit_my_pubkey.as_deref(),
-                                    meta.rebind_non_strict_path,
+                                    meta.path_rebind,
                                 ))
                             } else {
-                                if meta.rebind_non_strict_path {
-                                    crate::audit_store::record_rebound_non_strict_watermark(
-                                        Some(&target),
-                                        log,
-                                    );
-                                } else {
-                                    crate::audit_store::record_verified_watermark(
-                                        Some(&target),
-                                        log,
-                                    );
-                                }
+                                crate::audit_store::record_rebound_watermark(
+                                    Some(&target),
+                                    log,
+                                    meta.path_rebind,
+                                );
                                 crate::audit_store::verify_workbook_full(
                                     Some(&target),
                                     &snapshot,
@@ -3132,6 +3142,7 @@ impl DocumentTasks {
                 let room_pivots_before = (pending.host.is_some()
                     && !(wb.pivots.is_empty() && wb.pivots_removed_parts.is_empty()))
                 .then(|| sheetcore::pivot_sync::pivots_digest(wb));
+                let saved_own_copy = pending.changes_path(wb.path.as_deref());
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,
@@ -3141,6 +3152,10 @@ impl DocumentTasks {
                     && wb.encryption.is_none()
                 {
                     wb.encryption = Some(enc);
+                }
+                if saved_own_copy && !self.save_in_room {
+                    // 副本是否加密已由用户决定，不再受主持人原文件的密码约束。
+                    wb.host_has_open_password = false;
                 }
                 self.last_save_pivots_rebase = room_pivots_before
                     .map(|before| (before, sheetcore::pivot_sync::pivots_digest(wb)));

@@ -2369,6 +2369,7 @@ impl SheetApp {
                 reapply.is_some_and(|last| last.before.iter().any(|&(r,c,_,sid)| sh.style_of(r,c) != sid))
             } else {
                 crate::fill_ops::take_or_compute_smart_fill_styles_change(
+                    &self.wb.styles,
                     sh,
                     (r1, c1, r2, c2),
                     fill_rect,
@@ -2381,6 +2382,15 @@ impl SheetApp {
             si, &intervals, fc1, fc2, writes_cells, writes_styles,
         );
         if self.preflight_access(&req, preflight_label).is_err() {
+            return false;
+        }
+        if mode != FillMode::FormatsOnly
+            && !flash
+            && self.wb.sheet(si).copy_reveals_hidden_formula(
+                &self.wb.styles, (r1, c1, r2, c2), fill_rect,
+            )
+        {
+            self.status = crate::fill_ops::HIDDEN_FORMULA_COPY_MSG.into();
             return false;
         }
 

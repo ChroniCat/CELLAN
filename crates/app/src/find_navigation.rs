@@ -951,7 +951,11 @@ impl SheetApp {
                 })
                 .map(|h| h.sheet.min(self.wb.sheets.len().saturating_sub(1)));
             let Some(next_sheet) = first_selectable_sheet else {
-                self.block_selection();
+                if hits.iter().all(|h| self.wb.sheets.get(h.sheet).is_none_or(|s| s.is_hidden())) {
+                    self.status = "可见的工作表中没有命中，命中单元格都在隐藏的工作表里".into();
+                } else {
+                    self.block_selection();
+                }
                 return 0;
             };
             if next_sheet != self.sheet_idx && !self.switch_sheet_view(next_sheet) {

@@ -1386,6 +1386,9 @@ impl LocalArchives {
     }
 }
 
+/// 单人编辑时逐格登记作者的上限。更大的批量改动按提交者归属，避免白占内存。
+const SOLO_CELL_AUTHOR_LIMIT: usize = 10_000;
+
 /// 单份文档标签页专属的审计运行态（与 `ParkedDoc` 一同停放/恢复）
 #[derive(Clone, Default)]
 pub(crate) struct DocAuditState {
@@ -1393,6 +1396,8 @@ pub(crate) struct DocAuditState {
     pub baseline: Option<Arc<Workbook>>,
     /// 最近一次完整核验结果（哈希链 + 签名 + 状态根 + 本机水印 + TOFU）
     pub verification: Option<AuditVerification>,
+    /// 收到主持人的新签名链、但当时本机内容已有别的改动，基线没能跟上时的事件序号。
+    pub(crate) unmatched_sync_seq: Option<u64>,
     /// 打开或恢复时若检测到绕过审计的外部修改/基线缺口，暂存当时观察到的正文哈希，下次合规保存永久写入链中
     pub pending_external_gap: Option<String>,
     /// 本轮未保存期间每个单元格的真实修改者归属：(sheet_identity, row, col) -> 驻留 AuditAuthor
@@ -2036,6 +2041,24 @@ pub(crate) fn sync_audit_notice_for(
     }
 }
 
+pub(crate) const RECOVERY_GAP_NOTE: &str = "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口";
+const TAKEOVER_GAP_NOTE: &str = "接管共享工作簿：原主持人最后一次保存之后的改动无法取得签名基线逐格回溯，已永久标记状态缺口";
+
+/// 软件内改名后让本机水印跟着文件走。核验异常的文件只移动旧记录，不登记新的见证。
+pub(crate) fn move_audit_watermark(
+    wb: &Workbook,
+    audit_state: &DocAuditState,
+    old_path: std::path::PathBuf,
+    new_path: std::path::PathBuf,
+) {
+    let trusted = audit_state
+        .verification
+        .as_ref()
+        .is_none_or(|v| v.severity != AuditSeverity::Tampered);
+    let log = wb.audit.log.as_ref().filter(|_| trusted).map(Arc::clone);
+    audit_store::move_watermark_in_background(old_path, new_path, log);
+}
+
 impl SheetApp {
     /// 懒加载或首次生成本机 DPAPI 保护的 ECDSA P-256 签名密钥对
     pub(crate) fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> {
@@ -2086,7 +2109,11 @@ impl SheetApp {
     /// - 若原磁盘文件可读且状态根与草稿所携审计链头一致，直接以其作为精确基线，另存时完整记录逐格净变更；
     /// - 否则（原文件不可得或已偏离）以当前草稿为后续基线，并显式标记「恢复缺口」与 `pending_external_gap`，
     ///   杜绝另存后签出“0 格修改 / 核验通过”的失真提交。
-    pub(crate) fn on_workbook_recovered_audit(&mut self, original_path: Option<&str>) {
+    pub(crate) fn on_workbook_recovered_audit(
+        &mut self,
+        original_path: Option<&str>,
+        gap_note: &'static str,
+    ) {
         self.doc.audit.audit_state = DocAuditState::default();
         self.dialogs.review.audit_archive_msg = None;
 
@@ -2145,6 +2172,7 @@ impl SheetApp {
                         baseline,
                         verification: ver,
                         external_gap_hash,
+                        gap_note,
                         rev_count_at_last_save: rev_count,
                     });
                     crate::recalc_sched::collect_current_thread_heap_light();
@@ -2194,17 +2222,76 @@ impl SheetApp {
                 "(工作簿)".into(),
                 author,
                 "恢复缺口",
-                "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口",
+                gap_note,
             );
         }
         self.doc.audit.audit_state.verification = ver;
         self.doc.audit.audit_state.rev_count_at_last_save = self.doc.audit.rev.len();
     }
 
+    /// 访客接管共享工作簿：如果主持人最后一次保存时本机正好有别的改动，签名链已前进而基线还是旧的。
+    /// 直接沿用会把已保存的改动再记一遍，插删行列还会错位，因此先对齐到最后一次保存的版本。
+    pub(crate) fn realign_audit_after_takeover(&mut self) {
+        let Some(synced_seq) = self.doc.audit.audit_state.unmatched_sync_seq.take() else {
+            return;
+        };
+        let old = std::mem::take(&mut self.doc.audit.audit_state);
+        // 磁盘版本之后又插删过行列时，无法判断哪些已包含在内，只能如实登记缺口。
+        let path = self
+            .wb
+            .path
+            .as_ref()
+            .filter(|_| old.pending_structural_ops.is_empty())
+            .map(|p| p.display().to_string());
+        self.on_workbook_recovered_audit(path.as_deref(), TAKEOVER_GAP_NOTE);
+        let state = &mut self.doc.audit.audit_state;
+        state.peer_identities = old.peer_identities;
+        state.rev_dropped = old.rev_dropped;
+        state.next_event_seq = state.next_event_seq.max(old.next_event_seq);
+        if path.is_some() {
+            state.dirty_cell_authors = old.dirty_cell_authors;
+            state.dirty_merge_authors = old.dirty_merge_authors;
+            let newer = old.dirty_bulk_ops.into_iter().filter(|e| e.seq > synced_seq);
+            state.dirty_bulk_ops.splice(0..0, newer);
+            state.pending_steps = old.pending_steps;
+            state.pending_steps.retain(|s| s.seq > synced_seq);
+        }
+        state.step_cursor = old.step_cursor;
+    }
+
     /// 打开「编辑与防篡改记录」统一面板
     pub(crate) fn open_audit_panel(&mut self) {
         self.dialogs.review.rev_open = true;
         self.refresh_audit_verification_now();
+    }
+
+    /// 用户确认替换到此路径的文件可信：本机改按当前文件核对，不再反复告警。
+    pub(crate) fn trust_replaced_audit_file(&mut self) {
+        let Some(path) = self.wb.path.clone() else {
+            return;
+        };
+        let Some(ver) = self.doc.audit.audit_state.verification.as_mut() else {
+            return;
+        };
+        if !ver.path_replacement_can_be_trusted() {
+            return;
+        }
+        let log = self.wb.audit.log.clone();
+        audit_store::trust_current_file(&path, log.as_deref());
+        ver.issues.retain(|i| i.kind != AuditIssueKind::PathReplaced);
+        ver.severity =
+            ver.issues.iter().map(|i| i.severity).max().unwrap_or(AuditSeverity::Verified);
+        ver.strict_tamper_alert = log.as_ref().is_some_and(|l| l.is_strict_tamper_alert());
+        if log.is_none() && ver.issues.is_empty() {
+            self.doc.audit.audit_state.verification = None;
+        }
+        sync_audit_notice_for(
+            &mut self.doc.load.notice,
+            self.doc.audit.audit_state.verification.as_ref(),
+            self.doc_uid,
+        );
+        self.refresh_audit_verification_now();
+        self.status = "已信任此文件，今后以当前文件为准核对".into();
     }
 
     /// 重新核算当前审计状态（不含未保存改动时做完整比对；大工作簿走后台线程防止卡顿主线程）
@@ -2251,6 +2338,11 @@ impl SheetApp {
 
     pub(crate) fn poll_audit_async_with_ctx(&mut self, ctx: Option<&egui::Context>) {
         self.audit_sync_undo_steps();
+        if audit_store::take_watermark_store_reset() {
+            self.set_status_warn(
+                "本机审计见证记录已损坏并重新建立，旧文件另行保留。此前见过的版本暂时无法核对是否被回退",
+            );
+        }
         if let Some(rx) = &self.tasks.audit_verify_rx {
             match rx.try_recv() {
                 Ok((uid, doc_gen, ver)) => {
@@ -2346,7 +2438,7 @@ impl SheetApp {
                                 "(工作簿)".into(),
                                 author,
                                 "恢复缺口",
-                                "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口",
+                                res.gap_note,
                             );
                         }
                         if res.doc_gen == self.doc_gen {
@@ -2505,7 +2597,7 @@ impl SheetApp {
                                     "(工作簿)".into(),
                                     author,
                                     "恢复缺口",
-                                    "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口",
+                                    res.gap_note,
                                 );
                             }
                             if res.doc_gen == doc.core.doc_gen {
@@ -2763,8 +2855,10 @@ impl SheetApp {
                 .audit_sync_verifier
                 .last_accepted_cell_authors_id
                 .take();
+            audit_state.unmatched_sync_seq = Some(synced_event_seq);
             return;
         };
+        audit_state.unmatched_sync_seq = None;
         replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
         if !had_concurrent_edits {
             if !audit_state.dirty_cell_authors.is_empty() {
@@ -3388,7 +3482,12 @@ impl SheetApp {
         let sheet_id = sh.identity;
         let mut changed_cells = 0usize;
         let mut author_idx: Option<u16> = None;
+        let limit = if self.audit_edits_all_mine(&author) { SOLO_CELL_AUTHOR_LIMIT } else { usize::MAX };
         sheetcore::audit::for_each_changed_cell(before, sh, |r, c| {
+            if changed_cells >= limit {
+                changed_cells += 1;
+                return;
+            }
             let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
             let idx = *author_idx.get_or_insert_with(|| map.intern_author(&author));
             map.insert_idx((sheet_id, r, c), idx);
@@ -3400,6 +3499,12 @@ impl SheetApp {
             self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
         }
         changed_cells
+    }
+
+    /// 只有本人在编辑时，没登记的格子保存时本来就算在本人名下，不必逐格记录。
+    fn audit_edits_all_mine(&self, author: &AuditAuthor) -> bool {
+        self.net.is_none()
+            && !self.doc.audit.audit_state.dirty_cell_authors.has_other_authors(author)
     }
 
     /// 本地大批量 CoW 单表编辑（粘贴/排序/去重/填充/导入，可能超过 200 格采样上限）全量审计归属：
@@ -3644,6 +3749,28 @@ impl SheetApp {
             }),
         };
         self.doc.audit.audit_state.record_merge_author(sheet_id, rect, author);
+    }
+
+    /// 协作事务（排序、去重、粘贴、单元格位移及其撤销重做）实际改动的格子，按发起人登记。
+    pub(crate) fn audit_note_room_cells(&mut self, site: u32, cells: &[(usize, u32, u32)]) {
+        if cells.is_empty() || !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        let author = if self.net.as_ref().is_some_and(|n| n.site == site) {
+            self.local_audit_author_lightweight()
+        } else {
+            Some(self.audit_author_for_site(site))
+        };
+        let Some(author) = author else {
+            return;
+        };
+        let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
+        let idx = map.intern_author(&author);
+        for &(si, r, c) in cells {
+            if let Some(sh) = self.wb.sheets.get(si) {
+                map.insert_idx((sh.identity, r, c), idx);
+            }
+        }
     }
 
     /// 远端协作单元格编辑归属登记
@@ -4094,9 +4221,12 @@ impl SheetApp {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return;
         }
-        if !applied.style_only {
+        // 插删行列的撤销由 `audit_on_undo` / `audit_on_redo` 平移作者；这里再登记会把别人的改动记成自己的。
+        if !applied.style_only && !applied.structural {
             let mut recorded_cells = false;
             if let Some(author) = self.local_audit_author_lightweight() {
+                let limit =
+                    if self.audit_edits_all_mine(&author) { SOLO_CELL_AUTHOR_LIMIT } else { usize::MAX };
                 if let Some((si, journal)) = applied.recalc_journal.as_ref() {
                     if !journal.is_empty()
                         && let Some(sh) = self.wb.sheets.get(*si)
@@ -4106,7 +4236,7 @@ impl SheetApp {
                             &mut self.doc.audit.audit_state.dirty_cell_authors,
                         );
                         let idx = map.intern_author(&author);
-                        for cell_ref in journal.iter() {
+                        for cell_ref in journal.iter().take(limit) {
                             map.insert_idx((sheet_id, cell_ref.row, cell_ref.col), idx);
                             recorded_cells = true;
                         }
@@ -5669,6 +5799,7 @@ impl SheetApp {
         let mut do_export_archive = false;
         let mut do_verify_archive = false;
         let mut do_reverify = false;
+        let mut do_trust = false;
         let mut do_opt_in_normal = false;
         let mut do_opt_in_strict = false;
         let mut do_upgrade_strict = false;
@@ -5731,6 +5862,18 @@ impl SheetApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui_kit::compact_button(ui, "重新核验").clicked() {
                                 do_reverify = true;
+                            }
+                            if ver.path_replacement_can_be_trusted() {
+                                let confirm_id = ui.id().with("trust_replaced_audit_file");
+                                let confirming = ui.data(|d| d.get_temp(confirm_id).unwrap_or(false));
+                                let label = if confirming { "确认信任？" } else { "信任此文件" };
+                                if ui_kit::compact_button(ui, label)
+                                    .on_hover_text("确认同事或您本人替换了这份文件时使用。之后本机以当前文件为准核对，不再提示审计链不一致")
+                                    .clicked()
+                                {
+                                    do_trust = confirming;
+                                    ui.data_mut(|d| d.insert_temp(confirm_id, !confirming));
+                                }
                             }
                             if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb)
                             {
@@ -6549,6 +6692,9 @@ impl SheetApp {
             }
         }
 
+        if do_trust {
+            self.trust_replaced_audit_file();
+        }
         if do_reverify {
             self.refresh_audit_verification_now();
         }
@@ -7717,7 +7863,10 @@ mod tests {
         let mut app_a = SheetApp::new_with_context(&egui::Context::default(), None);
         app_a.app.my_name = "财务甲".into();
         app_a.wb = draft_wb.clone();
-        app_a.on_workbook_recovered_audit(Some(missing_path.to_string_lossy().as_ref()));
+        app_a.on_workbook_recovered_audit(
+            Some(missing_path.to_string_lossy().as_ref()),
+            RECOVERY_GAP_NOTE,
+        );
         assert!(app_a.doc.audit.audit_state.pending_external_gap.is_some());
         app_a.wb.path = Some(save_a.clone());
         app_a.save(false);
@@ -7739,7 +7888,10 @@ mod tests {
         let mut app_b = SheetApp::new_with_context(&egui::Context::default(), None);
         app_b.app.my_name = "财务甲".into();
         app_b.wb = draft_wb;
-        app_b.on_workbook_recovered_audit(Some(orig_path.to_string_lossy().as_ref()));
+        app_b.on_workbook_recovered_audit(
+            Some(orig_path.to_string_lossy().as_ref()),
+            RECOVERY_GAP_NOTE,
+        );
         assert!(app_b.doc.audit.audit_state.pending_external_gap.is_none());
         app_b.wb.path = Some(save_b.clone());
         app_b.save(false);

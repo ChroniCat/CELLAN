@@ -40,7 +40,8 @@ pub(super) fn matrix_changes(
                 return false;
             }
             let old = sheet.style_of(r, left + j as u32);
-            old != projected_style(&mut preview, mode, old, *sid)
+            let new = projected_style(&mut preview, mode, old, *sid);
+            !preview.same_except_protection(old, new)
         })
     })
 }
@@ -76,14 +77,31 @@ pub(super) fn option_changes(
                 .get(y as usize)
                 .and_then(|row| row.get(x as usize))
                 .map_or(0, |cell| cell.1);
-            if current != projected_style(&mut preview, style, old, sid) {
+            let new = projected_style(&mut preview, style, old, sid);
+            if !preview.same_except_protection(current, new) {
                 return true;
             }
         }
     }
     original
         .into_iter()
-        .any(|((r, c), sid)| sheet.style_of(r, c) != sid)
+        .any(|((r, c), sid)| !styles.same_except_protection(sheet.style_of(r, c), sid))
+}
+
+/// One representative id per style for comparing formats on a protected sheet, whose cells
+/// keep their own locked and hidden flags whatever is pasted.
+pub(super) fn ids_ignoring_protection(styles: &StyleTable) -> Vec<u16> {
+    let mut table = styles.clone();
+    (0..styles.len() as u16)
+        .map(|id| {
+            let mut style = styles.get(id).clone();
+            if style.locked && !style.hidden {
+                return id;
+            }
+            (style.locked, style.hidden) = (true, false);
+            table.intern_with_quote(style, styles.quote_of(id))
+        })
+        .collect()
 }
 
 /// Count differences against an incoming row/column style grid before
@@ -95,6 +113,7 @@ pub(super) fn inherited_changes(
     plan: &CellTransferPlan,
     columns: &[Option<u16>],
     rows: &std::collections::HashMap<u32, u16>,
+    canon: impl Fn(u16) -> u16,
 ) -> u64 {
     use std::collections::HashMap;
     let width = u64::from(plan.dest_width());
@@ -108,7 +127,7 @@ pub(super) fn inherited_changes(
             .col_styles
             .get(&(left + j as u32))
             .copied()
-            .unwrap_or(0);
+            .map_or_else(|| canon(0), &canon);
         *existing.entry(old).or_default() += 1;
         if let Some(sid) = sid {
             *incoming.entry(sid).or_default() += 1;
@@ -122,6 +141,7 @@ pub(super) fn inherited_changes(
         if !plan.dst_rows.contains(r) {
             continue;
         }
+        let old = canon(old);
         remaining -= 1;
         count += match rows.get(&r) {
             Some(&sid) => {
@@ -150,14 +170,14 @@ pub(super) fn inherited_changes(
             .get(&k.row)
             .or_else(|| dest.col_styles.get(&k.col))
             .copied()
-            .unwrap_or(0);
+            .map_or_else(|| canon(0), &canon);
         let sid = rows
             .get(&k.row)
             .copied()
             .or(columns[(k.col - left) as usize])
             .unwrap_or(inherited);
         count -= u64::from(sid != inherited);
-        count += u64::from(sid != old);
+        count += u64::from(sid != canon(old));
     }
     count
 }
@@ -238,7 +258,18 @@ pub(super) fn deferred_styles_change(
             (sid != 0).then(|| (plan.dst_rows.at(i), map(sid)))
         })
         .collect();
-    let mut count = inherited_changes(dest, plan, &columns, &rows);
+    for (_, sid) in src.styles.iter_rect(rect) {
+        if sid != 0 {
+            map(sid);
+        }
+    }
+    let canon_ids = ids_ignoring_protection(&preview);
+    let canon = |id: u16| canon_ids.get(id as usize).copied().unwrap_or(id);
+    let map = |id: u16| canon(mapped[&id]);
+    let columns: Vec<_> = columns.into_iter().map(|sid| sid.map(canon)).collect();
+    let rows: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|(r, sid)| (r, canon(sid))).collect();
+    let mut count = inherited_changes(dest, plan, &columns, &rows, canon);
     for (k, sid) in src.styles.iter_rect(rect) {
         // Only the partial-range streaming writer skips explicit zero overrides.
         if clear_to_default && !full_column_styles && sid == 0 {
@@ -249,17 +280,17 @@ pub(super) fn deferred_styles_change(
         };
         let j = k.col - rect.1;
         let (r, c) = (plan.dst_rows.at(i), plan.dst_col + j);
-        let old = dest.style_of(r, c);
+        let old = canon(dest.style_of(r, c));
         let inherited = dest
             .row_styles
             .get(&r)
             .or_else(|| dest.col_styles.get(&c))
             .copied()
-            .unwrap_or(0);
+            .map_or_else(|| canon(0), canon);
         let after = if sid != 0 {
             map(sid)
         } else if full_column_styles {
-            0
+            canon(0)
         } else {
             inherited
         };
