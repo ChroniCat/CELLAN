@@ -1,3 +1,4 @@
+use super::sheet_results::CalcLiveToken;
 use super::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::TryRecvError;
@@ -631,12 +632,269 @@ impl SheetApp {
         default_unsaved_ai_export_dir().map(|p| (p, false))
     }
 
+    /// Exact document/session binding tuple: `(doc_uid, doc.instance_epoch, doc.collab.collab_session_epoch)`.
+    pub(crate) fn ai_session_binding_key(&self) -> (u64, u64, u64) {
+        (
+            self.doc_uid,
+            self.doc.instance_epoch,
+            self.doc.collab.collab_session_epoch,
+        )
+    }
+
+    /// Returns `true` iff `self.ai` is bound to the active document AND (when a session key
+    /// was recorded) to the active workbook instance and collaboration session epoch.
+    pub(crate) fn ai_session_matches_active_doc(&self) -> bool {
+        self.ai.bound_doc_uid == Some(self.doc_uid)
+            && self
+                .ai
+                .bound_session_key
+                .is_none_or(|key| key == self.ai_session_binding_key())
+    }
+
+    fn fail_all_pending_host_ops(&mut self, reason: &str) {
+        let pending_ops = std::mem::take(&mut self.ai.runtime_pending_host_ops);
+        for op in pending_ops {
+            match op {
+                PendingHostOp::ReadCalc { reply, .. }
+                | PendingHostOp::VerifyAfterCalc { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_owned()));
+                }
+                PendingHostOp::SandboxSnapshotCalc { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_owned()));
+                }
+                PendingHostOp::Reorder { reply, .. }
+                | PendingHostOp::RoomReceipt { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_owned()));
+                }
+                PendingHostOp::PreviewCalcBeforePatch { reply, .. }
+                | PendingHostOp::PreviewReorder { reply, .. }
+                | PendingHostOp::PreviewObjectAfterCalc { reply, .. }
+                | PendingHostOp::PreviewObject { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_owned()));
+                }
+                PendingHostOp::WriteCalcReadback {
+                    mut receipt,
+                    reply,
+                    ..
+                } => {
+                    receipt.details["readback_warning"] =
+                        json!(format!("写入已提交，{reason}"));
+                    let _ = reply.send(Ok(receipt));
+                }
+                PendingHostOp::FillFormulaPrep { state, reply, .. }
+                | PendingHostOp::StyleRangePrep { state, reply, .. }
+                | PendingHostOp::InsertImagesPrep { state, reply, .. }
+                | PendingHostOp::CommitObjectAfterCalc { state, reply, .. }
+                | PendingHostOp::CommitObject { state, reply, .. } => {
+                    let msg = self.fail_compound_patch_state(&state, reason.to_owned());
+                    let _ = reply.send(Err(msg));
+                }
+                PendingHostOp::DriftCheck { cont, .. } => match cont {
+                    DriftCheckCont::PreviewPatch { reply, .. } => {
+                        let _ = reply.send(Err(reason.to_owned()));
+                    }
+                    DriftCheckCont::CommitPatch { reply, .. } => {
+                        let _ = reply.send(Err(reason.to_owned()));
+                    }
+                    DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                        if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
+                            cb.monty().reject_last_exec();
+                        }
+                        let _ = reply.send(Err(reason.to_owned()));
+                    }
+                },
+            }
+        }
+    }
+
+    /// Unified invalidation entry point for collaboration boundary transitions, in-place
+    /// backup restores, and disk reloads.
+    ///
+    /// Parked-tab transitions (`polling_parked_collab == true`) and transitions on tabs not
+    /// bound to `self.ai` never disrupt an unrelated active tab's AI session.
+    pub(crate) fn on_ai_session_boundary_changed(&mut self, reason: &str, reset_session: bool) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
+        let is_bound_doc = self.ai.bound_doc_uid == Some(self.doc_uid)
+            || self.ai.runtime_session_doc_uid == Some(self.doc_uid);
+        if !is_bound_doc {
+            return;
+        }
+        let was_busy = self.ai.busy;
+        let had_pending_approval =
+            self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
+        let had_pending_preview = self.ai.pending_preview.is_some();
+        let had_session_rules = self.ai.session_approval_count > 0;
+
+        self.fail_all_pending_host_ops(reason);
+        if reset_session {
+            self.reset_ai_runtime_session();
+        } else {
+            if let Some(handle) = self.ai.runtime_session.as_ref() {
+                let _ = handle.submit(Op::Interrupt);
+            }
+            if let Some(orch) = self.ai.runtime_orchestrator.as_ref() {
+                orch.approval_store().clear();
+            }
+            self.ai.session_approval_count = 0;
+            self.ai.runtime_pending_room_edits.clear();
+            self.ai.runtime_turn_view = None;
+            self.ai.runtime_turn_reads.clear();
+            self.ai.runtime_read_fence = None;
+            self.ai.runtime_write_recalc_rev = None;
+            self.ai.runtime_stop_after_receipt = false;
+            self.ai.runtime_sandbox_running = false;
+            self.ai.runtime_can_retry = false;
+            self.ai.pending_approval = None;
+            self.ai.deny_reason_draft.clear();
+        }
+
+        self.ai.confirmation_label = None;
+        self.ai.pending_python = None;
+        self.ai.pending_preview = None;
+        self.ai.pending_preview_index = 0;
+        self.ai.pending_command_revision = None;
+        self.ai.pending_objects.clear();
+        self.ai.structure_receipt = None;
+        self.ai.pending_canvas_room_tx = None;
+        self.ai.calc_base = None;
+        self.ai.runtime_python_snapshot = None;
+        if self
+            .ai
+            .pending_rollout_resume
+            .as_ref()
+            .is_some_and(|p| p.doc_uid == self.doc_uid)
+        {
+            self.ai.pending_rollout_resume = None;
+        }
+        self.ai.bound_doc_uid = None;
+        self.ai.bound_session_key = None;
+        self.ai.busy = false;
+
+        if was_busy || had_pending_approval {
+            finalize_aborted_timeline_in_ai(&mut self.ai);
+            self.ai.status_hint = reason.to_owned();
+            if let Some(last) = self.ai.messages.last_mut()
+                && last.role == AiRole::Assistant
+                && last.error.is_none()
+            {
+                last.error = Some(reason.to_owned());
+            }
+        } else if had_pending_preview || had_session_rules {
+            self.ai.status_hint = reason.to_owned();
+        }
+    }
+
+    /// Bumps the current document's `collab_session_epoch` (safe for both active and parked
+    /// tabs because `DocCollabState` lives inside `DocSession`) and resets active-tab AI if
+    /// it was bound to this document.
+    pub(crate) fn on_collab_session_boundary_changed(&mut self, reason: &str) {
+        self.doc.collab.bump_collab_session_epoch();
+        self.on_ai_session_boundary_changed(reason, true);
+    }
+
+    /// Immediately clears AI previews, approvals, in-flight turns, and live runtime RPC
+    /// channels on document switch (`switch_tab`, `swap_active_tab_preserving_edit`,
+    /// `park_current_inner`, `activate_parked_inner`, `reset_editor_state`), ensuring zero
+    /// cross-tab leaks or stale grid overlays on the same frame.
+    pub(crate) fn on_doc_switch_clear_ai(&mut self) {
+        let had_active = self.ai.busy
+            || self.ai.pending_approval.is_some()
+            || self.ai.confirmation_label.is_some()
+            || self.ai.pending_python.is_some()
+            || self.ai.pending_preview.is_some()
+            || !self.ai.runtime_pending_host_ops.is_empty()
+            || !self.ai.runtime_pending_room_edits.is_empty()
+            || self.ai.runtime_session.is_some()
+            || self.ai.runtime_rpc_rx.is_some()
+            || self.ai.runtime_orchestrator.is_some()
+            || self.ai.session_approval_count > 0
+            || self.ai.calc_base.is_some()
+            || self.ai.runtime_python_snapshot.is_some()
+            || !self.ai.pending_objects.is_empty()
+            || self.ai.pending_rollout_resume.is_some();
+        if !had_active {
+            return;
+        }
+        let reason = "活动工作簿已切换，本轮已终止。";
+        let was_busy = self.ai.busy;
+        let had_pending_approval =
+            self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
+
+        self.fail_all_pending_host_ops(reason);
+        self.reset_ai_runtime_session();
+        self.ai.confirmation_label = None;
+        self.ai.pending_python = None;
+        self.ai.pending_preview = None;
+        self.ai.pending_preview_index = 0;
+        self.ai.pending_command_revision = None;
+        self.ai.pending_objects.clear();
+        self.ai.structure_receipt = None;
+        self.ai.pending_canvas_room_tx = None;
+        self.ai.calc_base = None;
+        self.ai.runtime_python_snapshot = None;
+        self.ai.pending_rollout_resume = None;
+        self.ai.busy = false;
+
+        if was_busy || had_pending_approval {
+            finalize_aborted_timeline_in_ai(&mut self.ai);
+            self.ai.status_hint = reason.to_owned();
+            if let Some(last) = self.ai.messages.last_mut()
+                && last.role == AiRole::Assistant
+                && last.error.is_none()
+            {
+                last.error = Some(reason.to_owned());
+            }
+        }
+    }
+
+    /// Cleans up AI runtime binding if a closed tab (active or parked) owned `self.ai`.
+    pub(crate) fn on_closed_doc_clear_ai(&mut self, closing_uid: u64) {
+        if self.ai.bound_doc_uid == Some(closing_uid)
+            || self.ai.runtime_session_doc_uid == Some(closing_uid)
+        {
+            let reason = "目标工作簿标签页已关闭，本轮已终止。";
+            let was_busy = self.ai.busy;
+            let had_pending_approval =
+                self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
+            self.fail_all_pending_host_ops(reason);
+            self.reset_ai_runtime_session();
+            self.ai.confirmation_label = None;
+            self.ai.pending_python = None;
+            self.ai.pending_preview = None;
+            self.ai.pending_preview_index = 0;
+            self.ai.pending_command_revision = None;
+            self.ai.pending_objects.clear();
+            self.ai.structure_receipt = None;
+            self.ai.pending_canvas_room_tx = None;
+            self.ai.calc_base = None;
+            self.ai.runtime_python_snapshot = None;
+            self.ai.bound_doc_uid = None;
+            self.ai.bound_session_key = None;
+            self.ai.busy = false;
+            if was_busy || had_pending_approval {
+                finalize_aborted_timeline_in_ai(&mut self.ai);
+                self.ai.status_hint = reason.to_owned();
+                if let Some(last) = self.ai.messages.last_mut()
+                    && last.role == AiRole::Assistant
+                    && last.error.is_none()
+                {
+                    last.error = Some(reason.to_owned());
+                }
+            }
+        }
+        if self.ai.bound_doc_uid.is_none() {
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        }
+    }
+
     /// Invalidates cached Python snapshots when live workbook recalculation finishes,
     /// and advances read baselines when that recalculation completes an AI write.
     pub(crate) fn ai_recalculated(&mut self, previous_gen: u64) {
         self.ai.runtime_python_snapshot = None;
-        if self.ai.bound_doc_uid == Some(self.doc_uid)
-            && self.ai.runtime_write_recalc_rev == Some((previous_gen, self.workspace.wb_epoch))
+        if self.ai_session_matches_active_doc()
+            && self.ai.runtime_write_recalc_rev == Some((previous_gen, self.ai_revision_epoch()))
         {
             self.refresh_runtime_read_baselines();
         }
@@ -695,10 +953,11 @@ impl SheetApp {
             return;
         }
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-        if self.ai.bound_doc_uid != Some(self.doc_uid) {
+        if !self.ai_session_matches_active_doc() {
             self.reset_ai_runtime_session();
         }
         self.ai.bound_doc_uid = Some(self.doc_uid);
+        self.ai.bound_session_key = Some(self.ai_session_binding_key());
         self.ai.calc_base = None;
         self.ai.runtime_python_snapshot = None;
         let ingested =
@@ -746,8 +1005,8 @@ impl SheetApp {
 
     pub(super) fn can_retry_ai_round(&self) -> bool {
         !self.ai.busy
-            && !self.tasks.awaiting_open_workbook()
-            && self.ai.bound_doc_uid == Some(self.doc_uid)
+            && self.check_ai_workbook_ready().is_ok()
+            && self.ai_session_matches_active_doc()
             && self.ai.runtime_can_retry
             && self.ai.runtime_session.is_some()
             && self.ai.runtime_last_prompt.is_some()
@@ -828,26 +1087,48 @@ impl SheetApp {
         self.ai.record_live_python_exports();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         self.poll_pending_rollout_resume(ctx);
-        if self.ai.runtime_session.is_some()
+        let has_runtime = self.ai.runtime_session.is_some()
             || !self.ai.runtime_pending_host_ops.is_empty()
-            || self.ai.runtime_rpc_rx.is_some()
-        {
-            if self.ai.busy && self.ai.bound_doc_uid != Some(self.doc_uid) {
-                self.reset_ai_runtime_session();
-                self.ai.busy = false;
-                self.ai.runtime_sandbox_running = false;
-                self.ai.pending_approval = None;
-                self.ai.confirmation_label = None;
-                self.ai.pending_python = None;
-                self.ai.pending_preview = None;
+            || self.ai.runtime_rpc_rx.is_some();
+        let has_stale_session_artifacts = self.ai.pending_preview.is_some()
+            || self.ai.confirmation_label.is_some()
+            || self.ai.pending_approval.is_some()
+            || self.ai.pending_python.is_some()
+            || self.ai.runtime_orchestrator.is_some()
+            || self.ai.session_approval_count > 0;
+        if (has_runtime || has_stale_session_artifacts) && !self.ai_session_matches_active_doc() {
+            let reason = "活动工作簿已切换，本轮已终止。";
+            let was_busy = self.ai.busy;
+            let had_pending_approval =
+                self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
+            self.fail_all_pending_host_ops(reason);
+            self.reset_ai_runtime_session();
+            self.ai.busy = false;
+            self.ai.runtime_sandbox_running = false;
+            self.ai.pending_approval = None;
+            self.ai.confirmation_label = None;
+            self.ai.pending_python = None;
+            self.ai.pending_preview = None;
+            self.ai.pending_preview_index = 0;
+            self.ai.pending_command_revision = None;
+            self.ai.pending_objects.clear();
+            self.ai.structure_receipt = None;
+            self.ai.pending_canvas_room_tx = None;
+            self.ai.calc_base = None;
+            self.ai.runtime_python_snapshot = None;
+            if was_busy || had_pending_approval {
                 finalize_aborted_timeline_in_ai(&mut self.ai);
-                let msg = "活动工作簿已切换，本轮已终止。".to_owned();
-                self.ai.status_hint = msg.clone();
-                if let Some(last) = self.ai.messages.last_mut() {
-                    last.error = Some(msg);
+                self.ai.status_hint = reason.to_owned();
+                if let Some(last) = self.ai.messages.last_mut()
+                    && last.role == AiRole::Assistant
+                    && last.error.is_none()
+                {
+                    last.error = Some(reason.to_owned());
                 }
-                return;
             }
+            return;
+        }
+        if has_runtime {
             // One shared per-frame budget for both drains: requests left over
             // stay queued in FIFO order and are answered on the next frame.
             let deadline = std::time::Instant::now() + AI_HOST_RPC_FRAME_BUDGET;
@@ -1608,6 +1889,7 @@ pub(super) enum PendingHostOp {
     },
     CommitObjectAfterCalc {
         job: AiToolCalculation,
+        before_token: CalcLiveToken,
         spec: ToolCallSpec,
         has_trailing: bool,
         state: Box<CompoundCommitState>,
@@ -1640,8 +1922,7 @@ pub(super) enum PendingHostOp {
     PreviewCalcBeforePatch {
         job: AiToolCalculation,
         patch: WorkbookPatch,
-        before_rev: (u64, u64, u64),
-        before_undo_cp: u64,
+        before_token: CalcLiveToken,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
     },
@@ -1654,6 +1935,7 @@ pub(super) enum PendingHostOp {
     },
     PreviewObjectAfterCalc {
         job: AiToolCalculation,
+        before_token: CalcLiveToken,
         spec: ToolCallSpec,
         op_idx: usize,
         state: Box<CompoundPreviewState>,
@@ -2650,8 +2932,10 @@ impl SheetApp {
 
     pub(crate) fn ensure_ai_runtime_session(&mut self) {
         let desired_sig = self.runtime_session_cfg_sig();
+        let desired_key = self.ai_session_binding_key();
         let needs_rebuild = self.ai.runtime_session.is_none()
             || self.ai.runtime_session_doc_uid != Some(self.doc_uid)
+            || self.ai.bound_session_key != Some(desired_key)
             || self.ai.runtime_session_cfg_sig.as_ref() != Some(&desired_sig);
         if !needs_rebuild {
             return;
@@ -2663,6 +2947,8 @@ impl SheetApp {
         let deps = self.build_runtime_deps(&session_id, None);
         let handle = AgentSession::spawn(session_id, deps);
         self.ai.runtime_session = Some(handle);
+        self.ai.bound_doc_uid = Some(self.doc_uid);
+        self.ai.bound_session_key = Some(desired_key);
     }
 
     fn current_attachment_refs(&self) -> Vec<AttachmentRef> {
@@ -2778,6 +3064,10 @@ impl SheetApp {
         if trimmed.is_empty() || !self.ai.busy {
             return;
         }
+        if !self.ai_session_matches_active_doc() {
+            self.ai.status_hint = "活动工作簿或会话已切换，无法向原会话发送插话".into();
+            return;
+        }
         if self.ai.runtime_session.is_none() {
             return;
         }
@@ -2819,13 +3109,14 @@ impl SheetApp {
         if matches!(decision, ApprovalDecision::Deny { .. }) {
             self.ai.pending_preview = None;
         }
-        if self.ai.bound_doc_uid != Some(self.doc_uid) {
+        if !self.ai_session_matches_active_doc() || self.check_ai_workbook_ready().is_err() {
+            self.fail_all_pending_host_ops("工作簿或协作会话在等待确认时已变更，操作已终止。");
             self.reset_ai_runtime_session();
             self.ai.busy = false;
             self.ai.runtime_sandbox_running = false;
             self.ai.pending_preview = None;
             finalize_aborted_timeline_in_ai(&mut self.ai);
-            let msg = "工作簿在等待确认时已切换，操作已终止。".to_owned();
+            let msg = "工作簿或协作会话在等待确认时已变更，操作已终止。".to_owned();
             self.ai.status_hint = msg.clone();
             if let Some(last) = self.ai.messages.last_mut() {
                 last.error = Some(msg);
@@ -2859,6 +3150,10 @@ impl SheetApp {
     /// Triggers an explicit context compaction pass (`Op::Compact`) on the live session.
     pub(crate) fn compact_ai_session(&mut self) {
         if self.ai.busy {
+            return;
+        }
+        if !self.ai_session_matches_active_doc() {
+            self.ai.status_hint = "请切回原工作簿后再压缩会话上下文".into();
             return;
         }
         let Some(handle) = self.ai.runtime_session.as_ref() else {
@@ -3014,6 +3309,7 @@ impl SheetApp {
         self.ai.pending_python = None;
         self.ai.pending_preview = None;
         self.ai.bound_doc_uid = Some(self.doc_uid);
+        self.ai.bound_session_key = Some(self.ai_session_binding_key());
 
         // Enforce `DISPLAY_TURNS` on UI replay so long resumed rollouts never materialize
         // unbounded UI message cards while the full transcript remains in `resumed`.
@@ -3255,7 +3551,7 @@ impl SheetApp {
 
     fn stop_ai_runtime_turn(&mut self) {
         // Preserve authoritative collab receipt tracking if a room tx already left this client.
-        if self.ai.bound_doc_uid == Some(self.doc_uid) {
+        if self.ai_session_matches_active_doc() {
             // A room transaction may have been sent but the worker has not
             // enqueued AwaitRoomReceipt yet. Preserve that handoff as well.
             let mut deferred_room = !self.ai.runtime_pending_room_edits.is_empty();
@@ -3294,51 +3590,7 @@ impl SheetApp {
         } else if let Some(handle) = self.ai.runtime_session.as_ref() {
             let _ = handle.submit(Op::Interrupt);
         }
-        let pending_ops = std::mem::take(&mut self.ai.runtime_pending_host_ops);
-        for op in pending_ops {
-            match op {
-                PendingHostOp::ReadCalc { reply, .. }
-                | PendingHostOp::VerifyAfterCalc { reply, .. } => {
-                    let _ = reply.send(Err("已停止生成".to_owned()));
-                }
-                PendingHostOp::SandboxSnapshotCalc { reply, .. } => {
-                    let _ = reply.send(Err("已停止生成".to_owned()));
-                }
-                PendingHostOp::WriteCalcReadback { mut receipt, reply, .. } => {
-                    receipt.details["readback_warning"] = json!("写入已提交，已停止后续核对");
-                    let _ = reply.send(Ok(receipt));
-                }
-                PendingHostOp::FillFormulaPrep { state, reply, .. }
-                | PendingHostOp::StyleRangePrep { state, reply, .. }
-                | PendingHostOp::InsertImagesPrep { state, reply, .. }
-                | PendingHostOp::CommitObjectAfterCalc { state, reply, .. }
-                | PendingHostOp::CommitObject { state, reply, .. } => {
-                    let msg = self.fail_compound_patch_state(&state, "已停止生成".to_owned());
-                    let _ = reply.send(Err(msg));
-                }
-                PendingHostOp::Reorder { reply, .. } => {
-                    let _ = reply.send(Err("已停止生成".to_owned()));
-                }
-                PendingHostOp::RoomReceipt { reply, .. } => {
-                    let _ = reply.send(Err("已停止生成".to_owned()));
-                }
-                PendingHostOp::PreviewCalcBeforePatch { reply, .. }
-                | PendingHostOp::PreviewReorder { reply, .. }
-                | PendingHostOp::PreviewObjectAfterCalc { reply, .. }
-                | PendingHostOp::PreviewObject { reply, .. } => {
-                    let _ = reply.send(Err("已停止生成".to_owned()));
-                }
-                PendingHostOp::DriftCheck { cont, .. } => match cont {
-                    DriftCheckCont::PreviewPatch { reply, .. } => {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
-                    }
-                    DriftCheckCont::CommitPatch { reply, .. }
-                    | DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
-                    }
-                },
-            }
-        }
+        self.fail_all_pending_host_ops("已停止生成");
         self.ai.runtime_pending_room_edits.clear();
         self.ai.pending_approval = None;
         self.ai.confirmation_label = None;
@@ -3466,7 +3718,7 @@ impl SheetApp {
     fn check_ai_attempt(&self, cancel: &CancelToken) -> Result<(), String> {
         cancel.check()?;
         self.check_ai_workbook_ready()?;
-        if self.ai.bound_doc_uid != Some(self.doc_uid)
+        if !self.ai_session_matches_active_doc()
             || self.ai.runtime_session.as_ref().is_some_and(|session| {
                 session.current_attempt().attempt() != cancel.attempt()
             })
@@ -3522,9 +3774,25 @@ impl SheetApp {
             handled += 1;
             match req.op {
                 HostRpcOp::CurrentRevision { reply } => {
+                    if !self.ai_session_matches_active_doc() {
+                        let _ = reply.send(Err("活动工作簿或会话已变更".to_owned()));
+                        continue;
+                    }
+                    if let Err(reason) = self.check_ai_workbook_ready() {
+                        let _ = reply.send(Err(reason.to_owned()));
+                        continue;
+                    }
                     let _ = reply.send(Ok(WorkbookRevision::from_triple(self.ai_calc_revision())));
                 }
                 HostRpcOp::EnvironmentSnapshot { reply } => {
+                    if !self.ai_session_matches_active_doc() {
+                        let _ = reply.send(Err("活动工作簿或会话已变更".to_owned()));
+                        continue;
+                    }
+                    if let Err(reason) = self.check_ai_workbook_ready() {
+                        let _ = reply.send(Err(reason.to_owned()));
+                        continue;
+                    }
                     let snapshot = if self.ai.runtime_turn_view.is_some_and(|v| self.ai_sheet_by_identity(v.sheet).is_none()) {
                         Err("原目标工作表已失效，请重新选择目标。".into())
                     } else {
@@ -3534,10 +3802,13 @@ impl SheetApp {
                 }
                 HostRpcOp::CheckStaleness { expected, reply } => {
                     let cur = WorkbookRevision::from_triple(self.ai_calc_revision());
-                    let doc_switched = self.ai.bound_doc_uid.is_some_and(|u| u != self.doc_uid);
-                    let is_stale = doc_switched || cur != expected;
-                    let reason = if doc_switched {
-                        Some("活动工作簿已切换".to_owned())
+                    let session_mismatch = !self.ai_session_matches_active_doc();
+                    let not_ready = self.check_ai_workbook_ready().err();
+                    let is_stale = session_mismatch || not_ready.is_some() || cur != expected;
+                    let reason = if session_mismatch {
+                        Some("活动工作簿或协作会话已变更".to_owned())
+                    } else if let Some(msg) = not_ready {
+                        Some(msg.to_owned())
                     } else if cur != expected {
                         Some("等待确认期间工作簿已发生变更，请重新核对后再提交".to_owned())
                     } else {
@@ -3587,7 +3858,7 @@ impl SheetApp {
                             cancel.note_source_refresh();
                         }
                         if reads.len() > 64 {
-                            self.ai.runtime_read_fence.get_or_insert((self.doc_gen, self.workspace.wb_epoch));
+                            self.ai.runtime_read_fence.get_or_insert((self.doc_gen, self.ai_revision_epoch()));
                         }
                         self.record_runtime_python_reads(&reads, None);
                         Ok(())
@@ -3644,6 +3915,10 @@ impl SheetApp {
         if self.ai.runtime_pending_host_ops.is_empty() {
             return;
         }
+        if !self.ai_session_matches_active_doc() {
+            self.fail_all_pending_host_ops("活动工作簿或会话已变更，操作已终止。");
+            return;
+        }
         // The reorder completion callback needs the original pending slot
         // even if the AI pump polls before the document scheduler.
         if self.ai.runtime_pending_host_ops.iter().any(|op| matches!(op, PendingHostOp::Reorder { .. })) {
@@ -3659,8 +3934,8 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     match self.poll_ai_calculation(&mut job, ctx) {
@@ -3698,8 +3973,8 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     match self.poll_ai_calculation(&mut job, ctx) {
@@ -3742,8 +4017,8 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     match self.poll_ai_calculation(&mut job, ctx) {
@@ -3770,8 +4045,9 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        receipt.details["readback_warning"] = json!("写入已提交，已停止后续核对");
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        receipt.details["readback_warning"] =
+                            json!(format!("写入已提交，{reason}"));
                         let _ = reply.send(Ok(receipt));
                         continue;
                     }
@@ -3989,15 +4265,22 @@ impl SheetApp {
                             match staged_patch.commit_to_app(self) {
                                 Ok(receipt) => {
                                     state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
-                                    if self.apply_sandbox_receipt_to_compound_state(
+                                    match self.apply_sandbox_receipt_to_compound_state(
                                         &mut state,
                                         receipt,
                                         has_trailing,
                                     ) {
-                                        self.finalize_compound_commit(*state, cancel, reply, ctx);
-                                    } else {
-                                        state.next_op_idx += 1;
-                                        self.advance_compound_commit(*state, cancel, reply, ctx);
+                                        Ok(true) => {
+                                            self.finalize_compound_commit(*state, cancel, reply, ctx);
+                                        }
+                                        Ok(false) => {
+                                            state.next_op_idx += 1;
+                                            self.advance_compound_commit(*state, cancel, reply, ctx);
+                                        }
+                                        Err(err) => {
+                                            let msg = self.fail_compound_patch_state(&state, err);
+                                            let _ = reply.send(Err(msg));
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -4010,6 +4293,7 @@ impl SheetApp {
                 }
                 PendingHostOp::CommitObjectAfterCalc {
                     mut job,
+                    before_token,
                     spec,
                     has_trailing,
                     state,
@@ -4026,6 +4310,7 @@ impl SheetApp {
                             self.ai.status_hint = "正在核对分析数据的公式结果…".into();
                             remaining.push(PendingHostOp::CommitObjectAfterCalc {
                                 job,
+                                before_token,
                                 spec,
                                 has_trailing,
                                 state,
@@ -4038,6 +4323,11 @@ impl SheetApp {
                             let _ = reply.send(Err(msg));
                         }
                         CalcPoll::Ready(_, _) => {
+                            if let Err(err) = self.verify_calc_live_token(before_token) {
+                                let msg = self.fail_compound_patch_state(&state, err);
+                                let _ = reply.send(Err(msg));
+                                continue;
+                            }
                             match workbook_commands::prepare_ai_object(self, &spec, ctx) {
                                 Ok(rx) => {
                                     self.ai.status_hint =
@@ -4139,6 +4429,8 @@ impl SheetApp {
                     // and must never roll back across intervening manual edits.
                     if Arc::weak_count(&ticket) == 0 {
                         let _ = reply.send(Err("数据操作已中止，请重新核对工作簿。".into()));
+                    } else if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                     } else {
                         remaining.push(PendingHostOp::Reorder {
                             ticket,
@@ -4162,13 +4454,41 @@ impl SheetApp {
                         let _ = reply.send(Err("已停止生成".to_owned()));
                         continue;
                     }
+                    if !self.ai_session_matches_active_doc() {
+                        let _ = reply.send(Err(
+                            "活动工作簿或协作会话已变更，无法核实协作操作，请先核对工作簿".into(),
+                        ));
+                        continue;
+                    }
                     let polled: Option<Result<Option<u64>, String>> = match &mut edit {
                         StashedRoomEdit::Room { edit: room_edit, .. } => {
                             let res = match room_edit {
-                                RoomEdit::Image { .. } => self.poll_sandbox_image_receipt(room_tx_id),
+                                RoomEdit::Image { doc, room, .. } => {
+                                    if self.doc_uid != *doc
+                                        || self.doc.collab.room_lost
+                                        || !self.net.as_ref().is_some_and(|n| {
+                                            n.is_live() && n.outbox_session_id() == *room
+                                        })
+                                    {
+                                        Some(Err(
+                                            "协作会话已断开或已变更，无法核实插图操作，请先核对工作簿"
+                                                .into(),
+                                        ))
+                                    } else {
+                                        self.poll_sandbox_image_receipt(room_tx_id)
+                                    }
+                                }
                                 RoomEdit::DataOperation { doc, room } => {
-                                    if self.doc_uid != *doc || !self.net.as_ref().is_some_and(|n| n.outbox_session_id() == *room) {
-                                        Some(Err("协作会话已变更，无法核实数据操作，请先核对工作簿".into()))
+                                    if self.doc_uid != *doc
+                                        || self.doc.collab.room_lost
+                                        || !self.net.as_ref().is_some_and(|n| {
+                                            n.is_live() && n.outbox_session_id() == *room
+                                        })
+                                    {
+                                        Some(Err(
+                                            "协作会话已断开或已变更，无法核实数据操作，请先核对工作簿"
+                                                .into(),
+                                        ))
                                     } else {
                                         self.poll_conditional_paste_receipt(room_tx_id, "数据操作")
                                     }
@@ -4210,7 +4530,7 @@ impl SheetApp {
                                 } => {
                                     let switch = match &room_edit {
                                         RoomEdit::DataOperation { .. } => None,
-                                        RoomEdit::Image { switch_to }
+                                        RoomEdit::Image { switch_to, .. }
                                         | RoomEdit::CanvasObjects { switch_to, .. } => {
                                             switch_to.map(|id| self.ai_sheet_by_identity(id))
                                         }
@@ -4342,8 +4662,8 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     if job.revision != self.ai_calc_revision() {
@@ -4381,13 +4701,12 @@ impl SheetApp {
                 PendingHostOp::PreviewCalcBeforePatch {
                     mut job,
                     patch,
-                    before_rev,
-                    before_undo_cp,
+                    before_token,
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     match self.poll_ai_calculation(&mut job, ctx) {
@@ -4396,8 +4715,7 @@ impl SheetApp {
                             remaining.push(PendingHostOp::PreviewCalcBeforePatch {
                                 job,
                                 patch,
-                                before_rev,
-                                before_undo_cp,
+                                before_token,
                                 cancel,
                                 reply,
                             });
@@ -4406,17 +4724,15 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         CalcPoll::Ready(_, _) => {
-                            let cur_rev = self.ai_calc_revision();
-                            if cur_rev.0 != before_rev.0
-                                || cur_rev.2 != before_rev.2
-                                || self.undo.checkpoint() != before_undo_cp
-                            {
-                                let _ = reply.send(Err(
-                                    "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
-                                ));
-                                continue;
-                            }
-                            let settled_calc = cur_rev != before_rev;
+                            let settled_calc = match self.verify_calc_live_token(before_token) {
+                                Ok(settled) => settled,
+                                Err(_) => {
+                                    let _ = reply.send(Err(
+                                        "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                    ));
+                                    continue;
+                                }
+                            };
                             self.execute_host_preview_patch_after_calc(
                                 patch,
                                 settled_calc,
@@ -4429,14 +4745,15 @@ impl SheetApp {
                 }
                 PendingHostOp::PreviewObjectAfterCalc {
                     mut job,
+                    before_token,
                     spec,
                     op_idx,
                     mut state,
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     match self.poll_ai_calculation(&mut job, ctx) {
@@ -4444,6 +4761,7 @@ impl SheetApp {
                             self.ai.status_hint = "正在核对分析数据的公式结果…".into();
                             remaining.push(PendingHostOp::PreviewObjectAfterCalc {
                                 job,
+                                before_token,
                                 spec,
                                 op_idx,
                                 state,
@@ -4455,10 +4773,20 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         CalcPoll::Ready(_, _) => {
+                            let settled_calc = match self.verify_calc_live_token(before_token) {
+                                Ok(settled) => settled,
+                                Err(_) => {
+                                    let _ = reply.send(Err(
+                                        "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                    ));
+                                    continue;
+                                }
+                            };
                             let cur_rev = self.ai_calc_revision();
                             if cur_rev != state.rev_triple {
-                                if op_idx == 0 {
+                                if op_idx == 0 && settled_calc {
                                     state.rev_triple = cur_rev;
+                                    state.settled_pending_calc = true;
                                 } else {
                                     let _ = reply.send(Err(
                                         "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
@@ -4495,8 +4823,8 @@ impl SheetApp {
                     cancel,
                     reply,
                 } => {
-                    if cancel.is_cancelled() {
-                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let _ = reply.send(Err(reason));
                         continue;
                     }
                     if job.revision != self.ai_calc_revision() {
@@ -4548,19 +4876,19 @@ impl SheetApp {
                     cont,
                     cancel,
                 } => {
-                    if cancel.is_cancelled() {
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
                         match cont {
                             DriftCheckCont::PreviewPatch { reply, .. } => {
-                                let _ = reply.send(Err("已停止生成".to_owned()));
+                                let _ = reply.send(Err(reason));
                             }
                             DriftCheckCont::CommitPatch { reply, .. } => {
-                                let _ = reply.send(Err("已停止生成".to_owned()));
+                                let _ = reply.send(Err(reason));
                             }
                             DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
                                 if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
                                     cb.monty().reject_last_exec();
                                 }
-                                let _ = reply.send(Err("已停止生成".to_owned()));
+                                let _ = reply.send(Err(reason));
                             }
                         }
                         continue;
@@ -4767,7 +5095,7 @@ impl SheetApp {
         };
         // The evicted source may have changed before this new read. Never
         // advance a stale fence until our own validated write is acknowledged.
-        let current = (self.doc_gen, self.workspace.wb_epoch);
+        let current = (self.doc_gen, self.ai_revision_epoch());
         if self.ai.runtime_read_fence.is_none_or(|rev| rev == current) {
             self.ai.runtime_read_fence = Some(evicted_rev);
         }
@@ -4808,7 +5136,7 @@ impl SheetApp {
         let Some(spec) = spec else {
             return;
         };
-        let read_rev = (self.doc_gen, self.workspace.wb_epoch);
+        let read_rev = (self.doc_gen, self.ai_revision_epoch());
         match spec {
             PendingReadObsSpec::InspectWindow {
                 sheet_id,
@@ -5021,7 +5349,7 @@ impl SheetApp {
     }
 
     pub(super) fn record_runtime_python_reads(&mut self, reads: &[(usize, Rect, u64)], used_sheet: Option<usize>) {
-        let read_rev = (self.doc_gen, self.workspace.wb_epoch);
+        let read_rev = (self.doc_gen, self.ai_revision_epoch());
         for &(si, rect, hash) in reads {
             let Some(sh) = self.wb.sheets.get(si) else {
                 continue;
@@ -5111,7 +5439,7 @@ impl SheetApp {
     }
 
     fn check_runtime_read_drift_plan(&self) -> Result<Option<Vec<AsyncDriftWork>>, String> {
-        let cur_rev = (self.doc_gen, self.workspace.wb_epoch);
+        let cur_rev = (self.doc_gen, self.ai_revision_epoch());
         if self.ai.runtime_read_fence.is_some_and(|rev| rev != cur_rev) {
             return Err("本轮读取范围较多且工作簿已变更，无法核对全部来源，请重新发起任务。".into());
         }
@@ -5511,7 +5839,7 @@ impl SheetApp {
     /// rejects dependent writes and asks for a new search instead of trusting
     /// an unverified baseline.
     fn refresh_runtime_read_baselines_until(&mut self, search_deadline: std::time::Instant) {
-        let cur_rev = (self.doc_gen, self.workspace.wb_epoch);
+        let cur_rev = (self.doc_gen, self.ai_revision_epoch());
         let mut updated = Vec::with_capacity(self.ai.runtime_turn_reads.len());
         for obs in std::mem::take(&mut self.ai.runtime_turn_reads) {
             match obs {
@@ -5970,8 +6298,7 @@ impl SheetApp {
             .iter()
             .any(|op| matches!(op, PatchOp::Chart { .. } | PatchOp::Pivot { .. }));
         if needs_calc && self.ai_calculated_workbook().is_none() {
-            let before_rev = self.ai_calc_revision();
-            let before_undo_cp = self.undo.checkpoint();
+            let before_token = self.capture_calc_live_token();
             if let AiToolOutput::Calculating(job) =
                 self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
             {
@@ -5981,8 +6308,7 @@ impl SheetApp {
                     .push(PendingHostOp::PreviewCalcBeforePatch {
                         job,
                         patch,
-                        before_rev,
-                        before_undo_cp,
+                        before_token,
                         cancel,
                         reply,
                     });
@@ -6296,24 +6622,26 @@ impl SheetApp {
                         state.next_op_idx += 1;
                         continue;
                     };
-                    if self.ai_calculated_workbook().is_none()
-                        && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
+                    if self.ai_calculated_workbook().is_none() {
+                        let before_token = self.capture_calc_live_token();
+                        if let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
                             ctx,
                             Box::new(|_| (String::new(), JsonValue::Null)),
-                        )
-                    {
-                        self.ai.status_hint = "正在核对分析数据的公式结果…".into();
-                        self.ai
-                            .runtime_pending_host_ops
-                            .push(PendingHostOp::PreviewObjectAfterCalc {
-                                job,
-                                spec,
-                                op_idx,
-                                state: Box::new(state),
-                                cancel,
-                                reply,
-                            });
-                        return;
+                        ) {
+                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                            self.ai
+                                .runtime_pending_host_ops
+                                .push(PendingHostOp::PreviewObjectAfterCalc {
+                                    job,
+                                    before_token,
+                                    spec,
+                                    op_idx,
+                                    state: Box::new(state),
+                                    cancel,
+                                    reply,
+                                });
+                            return;
+                        }
                     }
                     match workbook_commands::prepare_ai_object(self, &spec, ctx) {
                         Ok(rx) => {
@@ -6725,22 +7053,22 @@ impl SheetApp {
         })
     }
 
-    /// Returns `true` if a pending room echo was registered and the compound loop must stop.
+    /// Returns `Ok(true)` if a pending room echo was registered and the compound loop must stop.
     fn apply_sandbox_receipt_to_compound_state(
         &mut self,
         state: &mut CompoundCommitState,
         receipt: crate::ai_sandbox::host_ops::CommitReceipt,
         has_trailing: bool,
-    ) -> bool {
+    ) -> Result<bool, String> {
         state.stats.images_inserted = state
             .stats
             .images_inserted
             .saturating_add(receipt.stats.images_inserted);
         if let Some(tx_id) = receipt.pending_room_tx {
+            let Some(net) = &self.net else {
+                return Err("协作会话已结束，无法确认协作操作".to_owned());
+            };
             let (kind, edit) = if receipt.pending_canvas_objects {
-                let Some(net) = &self.net else {
-                    return false;
-                };
                 (
                     PendingRoomTxKind::CanvasObjects,
                     RoomEdit::CanvasObjects {
@@ -6754,6 +7082,8 @@ impl SheetApp {
                 (
                     PendingRoomTxKind::Image,
                     RoomEdit::Image {
+                        doc: self.doc_uid,
+                        room: net.outbox_session_id(),
                         switch_to: receipt.pending_room_sheet,
                     },
                 )
@@ -6780,7 +7110,7 @@ impl SheetApp {
             );
             state.pending_collab = Some((tx_id, kind));
             state.last_details = details;
-            return true;
+            return Ok(true);
         }
         state.last_details = json!({
             "ok": true,
@@ -6788,7 +7118,7 @@ impl SheetApp {
             "row_heights_set": receipt.stats.row_heights_set,
             "col_widths_set": receipt.stats.col_widths_set,
         });
-        false
+        Ok(false)
     }
 
     /// Returns `true` to continue / finalize, or `false` if already replied with error.
@@ -7033,7 +7363,7 @@ impl SheetApp {
                     };
                     if writtens.len() == 1 {
                         let written = writtens.pop().unwrap();
-                        match self.with_calculated_ai_view(
+                        match self.with_calculated_ai_view_for_write_readback(
                             ctx,
                             Box::new(move |view| written.result(view.wb)),
                         ) {
@@ -7420,24 +7750,26 @@ impl SheetApp {
                         self.ai.pending_objects.clear();
                         self.ai.pending_command_revision = None;
                         // Prepare off-UI-thread when no matching cached preview object exists.
-                        if self.ai_calculated_workbook().is_none()
-                            && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
+                        if self.ai_calculated_workbook().is_none() {
+                            let before_token = self.capture_calc_live_token();
+                            if let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
                                 ctx,
                                 Box::new(|_| (String::new(), JsonValue::Null)),
-                            )
-                        {
-                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
-                            self.ai.runtime_pending_host_ops.push(
-                                PendingHostOp::CommitObjectAfterCalc {
-                                    job,
-                                    spec,
-                                    has_trailing,
-                                    state: Box::new(state),
-                                    cancel,
-                                    reply,
-                                },
-                            );
-                            return;
+                            ) {
+                                self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                                self.ai.runtime_pending_host_ops.push(
+                                    PendingHostOp::CommitObjectAfterCalc {
+                                        job,
+                                        before_token,
+                                        spec,
+                                        has_trailing,
+                                        state: Box::new(state),
+                                        cancel,
+                                        reply,
+                                    },
+                                );
+                                return;
+                            }
                         }
                         match workbook_commands::prepare_ai_object(self, &spec, ctx) {
                             Ok(rx) => {
@@ -7504,15 +7836,19 @@ impl SheetApp {
                 } => {
                     match self.commit_patch_layout_direct(sheet.as_deref(), row_heights, col_widths)
                     {
-                        Ok(receipt) => {
-                            if self.apply_sandbox_receipt_to_compound_state(
-                                &mut state,
-                                receipt,
-                                has_trailing,
-                            ) {
-                                break;
+                        Ok(receipt) => match self.apply_sandbox_receipt_to_compound_state(
+                            &mut state,
+                            receipt,
+                            has_trailing,
+                        ) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => {
+                                let msg = self.fail_compound_patch_state(&state, err);
+                                let _ = reply.send(Err(msg));
+                                return;
                             }
-                        }
+                        },
                         Err(err) => {
                             let msg = self.fail_compound_patch_state(&state, err);
                             let _ = reply.send(Err(msg));
@@ -7590,7 +7926,10 @@ impl SheetApp {
             details: state.last_details,
         };
         if let Some(written) = state.readback_written {
-            match self.with_calculated_ai_view(ctx, Box::new(move |view| written.result(view.wb))) {
+            match self.with_calculated_ai_view_for_write_readback(
+                ctx,
+                Box::new(move |view| written.result(view.wb)),
+            ) {
                 AiToolOutput::Ready(_, val) => {
                     receipt.details = val;
                     let _ = reply.send(Ok(receipt));
@@ -7614,7 +7953,10 @@ impl SheetApp {
         }
         if state.needs_calc_flush && state.pending_collab.is_none() {
             if let AiToolOutput::Calculating(calc_job) =
-                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+                self.with_calculated_ai_view_for_write_readback(
+                    ctx,
+                    Box::new(|_| (String::new(), JsonValue::Null)),
+                )
             {
                 self.ai.status_hint = "正在核对表格计算结果…".into();
                 self.ai
@@ -8196,15 +8538,20 @@ impl SheetApp {
     }
 
     fn fail_compound_patch_state(&mut self, state: &CompoundCommitState, err: String) -> String {
-        let remaining = self.rollback_internal_ai_commits(
-            &state.committed_undo_ids,
-            state.orig_sheet_idx,
-            state.orig_sheet_id,
-            state.was_dirty,
-            state.orig_undo_top,
-            None,
-        );
-        if remaining.is_empty() {
+        let same_doc = self.ai_session_matches_active_doc();
+        let remaining = if same_doc {
+            self.rollback_internal_ai_commits(
+                &state.committed_undo_ids,
+                state.orig_sheet_idx,
+                state.orig_sheet_id,
+                state.was_dirty,
+                state.orig_undo_top,
+                None,
+            )
+        } else {
+            state.committed_undo_ids.clone()
+        };
+        if same_doc && remaining.is_empty() {
             self.ai.runtime_turn_view = state.orig_turn_view;
         }
         self.ai.calc_base = None;
@@ -8425,9 +8772,17 @@ impl SheetApp {
                             },
                         )
                     } else {
+                        let Some(net) = &self.net else {
+                            let _ = reply.send(Err(
+                                "协作会话已结束，无法确认插图操作".to_owned(),
+                            ));
+                            return;
+                        };
                         (
                             PendingRoomTxKind::Image,
                             RoomEdit::Image {
+                                doc: self.doc_uid,
+                                room: net.outbox_session_id(),
                                 switch_to: receipt.pending_room_sheet,
                             },
                         )
@@ -8489,6 +8844,10 @@ impl SheetApp {
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
         ctx: &egui::Context,
     ) {
+        if !self.ai_session_matches_active_doc() {
+            let _ = reply.send(Err("活动工作簿或协作会话已变更，无法核实协作事务回执".to_owned()));
+            return;
+        }
         let Some(edit) = self.ai.runtime_pending_room_edits.remove(&room_tx_id) else {
             let _ = reply.send(Err("未找到待确认的协作事务回执".to_owned()));
             return;
@@ -8511,6 +8870,9 @@ impl SheetApp {
     }
 
     fn poll_ai_runtime_events(&mut self, ctx: &egui::Context) {
+        if !self.ai_session_matches_active_doc() {
+            return;
+        }
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(handle) = self.ai.runtime_session.as_ref() {
@@ -9571,6 +9933,7 @@ mod tests {
             app.ai.runtime_orchestrator = Some(Arc::clone(&orchestrator));
             app.ai.runtime_code_backend = Some(Arc::clone(&code_backend));
             app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.bound_session_key = Some(app.ai_session_binding_key());
             app.ai.runtime_turn_view = Some(app.ai_view_now());
             app.ai.busy = true;
             if app.ai.messages.is_empty() {
@@ -11498,6 +11861,282 @@ mod tests {
     }
 
     #[test]
+    fn c3_collab_transitions_invalidate_ai_session_approvals_and_block_in_snapshot_reads() {
+        let env = crate::test_env::TestEnv::new("c3_collab_ai_session_binding");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+
+        // 1) Offline AI turn with remembered SessionApprovalStore rule + pending approval/preview:
+        //    starting host must bump collab_session_epoch, invalidate revision, abort AI, and clear
+        //    SessionApprovalStore so offline approvals can never broadcast to peers.
+        {
+            let server = MockLlmServer::bind();
+            let mut app = runtime_app(&ctx, &server.base_url);
+            let path = env.path("host_transition.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            app.wb.path = Some(path);
+            app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+            app.ai.cfg.confirm_blank_writes = true;
+
+            app.start_ai_prompt("写入 A1".into());
+            let (s1, _) = server.accept(&mut app, &ctx);
+            MockLlmServer::send_tool_call(
+                s1,
+                "call_offline",
+                "set_cells",
+                &json!({"edits": [{"cell": "A1", "value": 99}]}),
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.ai.pending_approval.is_none() && Instant::now() < deadline {
+                app.poll_ai(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.ai.pending_approval.is_some());
+            assert!(app.ai.pending_preview.is_some());
+            let orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            let rev_before = app.ai_calc_revision();
+            let epoch_before = app.doc.collab.collab_session_epoch;
+
+            app.start_host();
+            assert!(app.net.as_ref().is_some_and(|n| n.hosting), "{}", app.status);
+            assert!(app.doc.collab.collab_session_epoch > epoch_before);
+            assert_ne!(app.ai_calc_revision(), rev_before);
+            assert!(!app.ai.busy, "starting host must abort offline AI turn");
+            assert!(app.ai.pending_approval.is_none());
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.confirmation_label.is_none());
+            assert!(app.ai.runtime_session.is_none());
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(
+                orch.approval_store().len(),
+                0,
+                "SessionApprovalStore must be cleared on entering collaboration"
+            );
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+
+            // Leaving collaboration must also bump epoch and reset any AI started while hosting.
+            app.start_ai_prompt("在共享房中回答".into());
+            let (s2, _) = server.accept(&mut app, &ctx);
+            MockLlmServer::send_text(s2, "共享房内回答正常。");
+            poll_until_done(&mut app, &ctx);
+            assert!(app.ai.runtime_session.is_some());
+            let host_orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            host_orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            let rev_hosting = app.ai_calc_revision();
+            let epoch_hosting = app.doc.collab.collab_session_epoch;
+
+            app.leave_session();
+            assert!(app.net.is_none());
+            assert!(app.doc.collab.collab_session_epoch > epoch_hosting);
+            assert_ne!(app.ai_calc_revision(), rev_hosting);
+            assert!(app.ai.runtime_session.is_none());
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(host_orch.approval_store().len(), 0);
+        }
+
+        // 2) Established collab guest: normal in-room AI works, `in_snapshot` / `!joined_doc`
+        //    blocks readiness & RPC reads, and disconnect (`HostClosing`/drop) resets AI.
+        {
+            let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+                wb.sheet_mut(0).set(0, 0, number(42.0));
+            });
+            guest.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
+            assert!(guest.check_ai_workbook_ready().is_ok());
+
+            // In-room read succeeds normally (does NOT falsely abort).
+            let harness = RuntimeToolHarness::attach(&mut guest, &ctx);
+            let ok_read = harness.run_tool(
+                &mut guest,
+                &ctx,
+                "room_read",
+                "inspect_sheet",
+                json!({"sheet": "Sheet1", "range": "A1:A1"}),
+            );
+            assert!(ok_read.ok, "in-room read must succeed: {:?}", ok_read.output);
+
+            // Simulate `Welcome` snapshot sync (`in_snapshot = true` / `!joined_doc`):
+            // check_ai_workbook_ready and HostRpcOp reads must reject immediately.
+            guest.doc.collab.in_snapshot = true;
+            assert!(guest.check_ai_workbook_ready().is_err());
+            let (tx, rx) = mpsc::channel();
+            let (rev_tx, rev_rx) = mpsc::sync_channel(1);
+            let (env_tx, env_rx) = mpsc::sync_channel(1);
+            tx.send(HostRpcRequest {
+                op: HostRpcOp::CurrentRevision { reply: rev_tx },
+            })
+            .unwrap();
+            tx.send(HostRpcRequest {
+                op: HostRpcOp::EnvironmentSnapshot { reply: env_tx },
+            })
+            .unwrap();
+            guest.ai.runtime_rpc_rx = Some(rx);
+            guest.drain_ai_host_rpc(&ctx);
+            assert!(
+                rev_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err(),
+                "CurrentRevision must reject during in_snapshot"
+            );
+            assert!(
+                env_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err(),
+                "EnvironmentSnapshot must reject during in_snapshot"
+            );
+
+            guest.doc.collab.in_snapshot = false;
+            guest.doc.collab.joined_doc = false;
+            assert!(
+                guest.check_ai_workbook_ready().is_err(),
+                "guest with !joined_doc must be blocked by check_ai_workbook_ready"
+            );
+            guest.doc.collab.joined_doc = true;
+
+            // Host closes room -> guest receives HostClosing/Disconnected -> epoch bumps & AI resets.
+            let guest_orch = guest.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            guest_orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            guest.ai.session_approval_count = 1;
+            guest.ai.busy = true;
+            let epoch_before_dc = guest.doc.collab.collab_session_epoch;
+            host.leave_session();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while guest.doc.collab.collab_session_epoch == epoch_before_dc
+                && Instant::now() < deadline
+            {
+                guest.poll_net();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                guest.doc.collab.collab_session_epoch > epoch_before_dc,
+                "disconnect must bump collab_session_epoch"
+            );
+            assert!(!guest.ai.busy, "disconnect must abort active AI turn");
+            assert_eq!(guest.ai.session_approval_count, 0);
+            assert_eq!(guest_orch.approval_store().len(), 0);
+        }
+
+        // 3) Parked-tab collab transition (`polling_parked_collab == true`) must NOT disrupt
+        //    an unrelated active tab's AI session.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let uid = app.doc_uid;
+            let epoch_before = app.doc.collab.collab_session_epoch;
+            app.workspace.polling_parked_collab = true;
+            app.on_collab_session_boundary_changed("parked tab event");
+            app.workspace.polling_parked_collab = false;
+            assert!(app.doc.collab.collab_session_epoch > epoch_before);
+            assert!(app.ai.busy, "parked collab event must not abort active tab AI");
+            assert_eq!(app.ai.bound_doc_uid, Some(uid));
+        }
+
+        // 4) Host lease demotion (`demote_lost_lease_host`), direct protocol mismatch
+        //    rejection, and reconnect `Welcome { delta_sync: true, .. }` while `room_lost`
+        //    must all bump `collab_session_epoch`, abort AI, and clear `SessionApprovalStore`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let path = env.path("demote_host.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            app.wb.path = Some(path);
+            app.start_host();
+            assert!(app.net.as_ref().is_some_and(|n| n.hosting));
+
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            app.ai.confirmation_label = Some("待确认".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "".into(), "1".into())],
+            }));
+            let epoch_before = app.doc.collab.collab_session_epoch;
+            app.demote_lost_lease_host("lease expired");
+            assert!(app.net.is_none());
+            assert!(
+                app.doc.collab.collab_session_epoch > epoch_before,
+                "demote_lost_lease_host must bump collab_session_epoch"
+            );
+            assert!(!app.ai.busy, "demote_lost_lease_host must abort AI turn");
+            assert!(app.ai.confirmation_label.is_none());
+            assert!(app.ai.pending_preview.is_none());
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+
+            // Direct `handle_protocol_mismatch_rejection` (outside NetEvent::Denied)
+            let _harness2 = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orch2 = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch2.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            let epoch_before_proto = app.doc.collab.collab_session_epoch;
+            app.handle_protocol_mismatch_rejection("protocol gen mismatch".into());
+            assert!(app.doc.collab.collab_session_epoch > epoch_before_proto);
+            assert!(!app.ai.busy);
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch2.approval_store().len(), 0);
+        }
+
+        {
+            // Reconnecting guest with AI turn started while `room_lost == true`:
+            // `NetEvent::Welcome { delta_sync: true, .. }` must STILL bump epoch & reset AI!
+            let (_host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+            guest.doc.collab.room_lost = true;
+            let _harness = RuntimeToolHarness::attach(&mut guest, &ctx);
+            let orch = guest.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            guest.ai.session_approval_count = 1;
+            guest.ai.confirmation_label = Some("离线期间待确认".into());
+            let epoch_before = guest.doc.collab.collab_session_epoch;
+            let room_id = guest.doc.collab.shift_intro.room_id.clone();
+            guest.net.as_ref().unwrap().inject_event_for_test(
+                crate::net::NetEvent::Welcome {
+                    room_id,
+                    peers: vec![],
+                    delta_sync: true,
+                    clock: 10,
+                },
+            );
+            guest.poll_net();
+            assert!(
+                guest.doc.collab.collab_session_epoch > epoch_before,
+                "Welcome with delta_sync=true must bump collab_session_epoch"
+            );
+            assert!(
+                !guest.ai.busy,
+                "Welcome with delta_sync=true must abort AI started while room_lost"
+            );
+            assert!(guest.ai.confirmation_label.is_none());
+            assert_eq!(guest.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+        }
+    }
+
+    #[test]
     fn tx_perm_m6_overlapping_set_cells_style_merge_and_single_ctrl_z_compound_undo() {
         let _env = crate::test_env::TestEnv::new("tx_perm_m6_style_merge_and_ctrl_z");
         let ctx = egui::Context::default();
@@ -11598,6 +12237,621 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(2, 2), Value::Empty);
         assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(2, 3)).bold);
         assert!((app.wb.sheet(0).rows.size(2) - orig_row_h).abs() < 0.01);
+    }
+
+    #[test]
+    fn c4_cross_tab_unconditional_poll_ai_rpc_ui_and_overlay_isolation() {
+        let _env = crate::test_env::TestEnv::new("c4_cross_tab_isolation");
+        let ctx = egui::Context::default();
+
+        // 1) Stopped/idle session on Tab A must NEVER drain CurrentRevision/EnvironmentSnapshot
+        //    or runtime events when Tab B is active, and poll_ai must clean it up unconditionally.
+        {
+            let server = MockLlmServer::bind();
+            let mut app = runtime_app(&ctx, &server.base_url);
+            app.wb.sheets[0].name = "TabASheet".into();
+            app.start_ai_prompt("你好".into());
+            let (s1, _) = server.accept(&mut app, &ctx);
+            MockLlmServer::send_text(s1, "Tab A 已完成。");
+            poll_until_done(&mut app, &ctx);
+            assert!(!app.ai.busy);
+            assert!(app.ai.runtime_session.is_some());
+            let tab_a_uid = app.doc_uid;
+
+            // Simulate Tab B becoming active directly (without going through switch_tab yet)
+            // while Tab A's idle runtime_session and RPC queue still exist.
+            app.doc_uid = tab_a_uid.wrapping_add(100);
+            app.wb.sheets[0].name = "SecretTabB".into();
+
+            let (tx, rx) = mpsc::channel();
+            let (rev_tx, rev_rx) = mpsc::sync_channel(1);
+            let (env_tx, env_rx) = mpsc::sync_channel(1);
+            tx.send(HostRpcRequest {
+                op: HostRpcOp::CurrentRevision { reply: rev_tx },
+            })
+            .unwrap();
+            tx.send(HostRpcRequest {
+                op: HostRpcOp::EnvironmentSnapshot { reply: env_tx },
+            })
+            .unwrap();
+            app.ai.runtime_rpc_rx = Some(rx);
+            app.drain_ai_host_rpc(&ctx);
+            assert!(
+                rev_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err(),
+                "CurrentRevision must reject mismatched doc_uid even when !busy"
+            );
+            assert!(
+                env_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err(),
+                "EnvironmentSnapshot must reject mismatched doc_uid even when !busy"
+            );
+
+            // Re-attach an RPC channel and verify steer/compact/UI/poll_ai all isolate Tab B.
+            let (tx2, rx2) = mpsc::channel();
+            let (env_tx2, env_rx2) = mpsc::sync_channel(1);
+            tx2.send(HostRpcRequest {
+                op: HostRpcOp::EnvironmentSnapshot { reply: env_tx2 },
+            })
+            .unwrap();
+            app.ai.runtime_rpc_rx = Some(rx2);
+
+            app.compact_ai_session();
+            assert!(app.ai.status_hint.contains("原工作簿"), "{}", app.ai.status_hint);
+
+            app.ai.busy = true;
+            let logs_before = app.ai.messages.last().unwrap().tool_logs.len();
+            app.steer_ai_turn("偷偷改 Tab B".into());
+            assert_eq!(app.ai.messages.last().unwrap().tool_logs.len(), logs_before);
+            app.ai.busy = false;
+
+            // Confirmation card & Compact button must NOT render on mismatched tab.
+            app.ai.open = true;
+            app.ai.confirmation_label = Some("Tab A 待确认操作".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "1".into(), "2".into())],
+            }));
+            assert!(!app.ai_session_matches_active_doc());
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| app.draw_ai_panel(c));
+            fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+                for s in shapes {
+                    match s {
+                        egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                        egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                        _ => {}
+                    }
+                }
+            }
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(
+                !joined.contains("Tab A 待确认操作"),
+                "mismatched tab must not render Tab A confirmation card:\n{joined}"
+            );
+            assert!(
+                !joined.contains("压缩上下文"),
+                "mismatched tab must not render Tab A Compact button:\n{joined}"
+            );
+
+            // Unconditional poll_ai mismatch guard even when `!busy`: drops runtime_session &
+            // runtime_rpc_rx without returning Tab B data.
+            app.poll_ai(&ctx);
+            assert!(app.ai.runtime_session.is_none());
+            assert!(app.ai.runtime_rpc_rx.is_none());
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.confirmation_label.is_none());
+            assert!(
+                env_rx2.try_recv().is_err(),
+                "poll_ai must never answer Tab A RPC with Tab B snapshot"
+            );
+        }
+
+        // 2) Switching tabs (both normal `switch_tab` AND cross-book formula picking
+        //    `swap_active_tab_preserving_edit` with `preserve_edit == true`) clears busy turn
+        //    & previews on the SAME frame via `clear_transient_state_on_doc_switch`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.open_in_new_tab(std::path::PathBuf::new());
+            app.switch_tab(0);
+
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            app.ai.busy = true;
+            app.ai.confirmation_label = Some("Tab 0 修改".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "".into(), "X".into())],
+            }));
+            // Cross-book formula picking (`preserve_edit == true`)
+            app.begin_edit(Some("=SUM(".into()));
+            assert!(app.swap_active_tab_preserving_edit(1));
+            assert!(
+                !app.ai.busy,
+                "swap_active_tab_preserving_edit must abort departing doc AI on same frame"
+            );
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.confirmation_label.is_none());
+            assert!(app.ai.runtime_session.is_none());
+            app.cancel_edit();
+        }
+
+        // 3) `on_doc_switch_clear_ai` clears session approval rules even when `runtime_session`
+        //    is already `None`, and `poll_ai` clears mismatched stale preview/approval artifacts
+        //    even when `runtime_session`/`runtime_rpc_rx` are `None` (e.g. untouched-blank replace).
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let orch = Arc::new(ToolOrchestrator::new());
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.runtime_orchestrator = Some(Arc::clone(&orch));
+            app.ai.session_approval_count = 1;
+            assert!(app.ai.runtime_session.is_none());
+            app.on_doc_switch_clear_ai();
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+            assert!(app.ai.runtime_orchestrator.is_none());
+
+            // Mismatched `doc_uid` with no runtime_session, only stale preview + confirmation_label.
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.confirmation_label = Some("空白页残留确认".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "".into(), "X".into())],
+            }));
+            app.doc_uid = app.doc_uid.wrapping_add(77);
+            app.poll_ai(&ctx);
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.confirmation_label.is_none());
+        }
+    }
+
+    #[test]
+    fn h3_in_place_backup_restore_aborts_and_resets_ai_while_preserving_doc_uid() {
+        let env = crate::test_env::TestEnv::new("h3_in_place_restore_ai_reset");
+        let ctx = egui::Context::default();
+        let server = MockLlmServer::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+        app.ai.cfg.confirm_blank_writes = true;
+
+        let mount_dir = env.path("mounted_docs");
+        let out_dir = env.path("custom_out");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        app.ai.add_sandbox_mount(app.doc_uid, mount_dir);
+        app.ai.set_sandbox_output_dir(app.doc_uid, Some(out_dir));
+
+        app.start_ai_prompt("写入 A1".into());
+        let (s1, _) = server.accept(&mut app, &ctx);
+        MockLlmServer::send_tool_call(
+            s1,
+            "restore_c1",
+            "set_cells",
+            &json!({"edits": [{"cell": "A1", "value": 55}]}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.ai.pending_approval.is_none() && Instant::now() < deadline {
+            app.poll_ai(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.ai.pending_approval.is_some());
+        let orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+        orch.approval_store().remember(
+            crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                category: "set_cells".into(),
+            },
+        );
+        app.ai.session_approval_count = 1;
+
+        let uid_before = app.doc_uid;
+        let inst_before = app.doc.instance_epoch;
+        let rev_before = app.ai_calc_revision();
+
+        let mut restored = sheetcore::Workbook::new_blank();
+        restored.sheet_mut(0).set(0, 0, number(777.0));
+        crate::doc_io::tabs::replace_active_workbook_with_restored(
+            &mut *app,
+            restored,
+            "已从恢复副本恢复".into(),
+            None,
+        );
+
+        assert_eq!(app.doc_uid, uid_before, "doc_uid must be preserved for untitled backup lineage");
+        assert_ne!(app.doc.instance_epoch, inst_before, "instance_epoch must advance on in-place restore");
+        assert_ne!(app.ai_calc_revision(), rev_before, "ai_calc_revision must change on in-place restore");
+        assert!(!app.ai.busy, "in-place restore must abort active AI turn");
+        assert!(app.ai.runtime_session.is_none());
+        assert!(app.ai.pending_approval.is_none());
+        assert!(app.ai.pending_preview.is_none());
+        assert!(app.ai.confirmation_label.is_none());
+        assert!(app.ai.pending_python.is_none());
+        assert_eq!(app.ai.session_approval_count, 0);
+        assert_eq!(orch.approval_store().len(), 0);
+        assert!(app.ai.sandbox_mounts.is_empty(), "pre-restore sandbox mounts must be cleared");
+        assert!(app.ai.sandbox_output_dir.is_none(), "pre-restore sandbox output dir must be cleared");
+        assert!(app.ai.bound_doc_uid.is_none());
+        assert!(app.ai.bound_session_key.is_none());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(777.0));
+    }
+
+    #[test]
+    fn h4_calc_live_remote_edit_pending_ops_and_reload_tab_guards() {
+        let env = crate::test_env::TestEnv::new("h4_calc_live_and_pending_ops");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+
+        // 1) CalcKind::Live & PreviewCalcBeforePatch reject remote collab edits that bump
+        //    `doc_gen` without advancing `undo.checkpoint()`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            {
+                let sh = app.wb.sheet_mut(0);
+                sh.set(0, 0, Cell { value: Value::Text("项".into()), formula: None });
+                sh.set(0, 1, Cell { value: Value::Text("值".into()), formula: None });
+                sh.set(1, 0, Cell { value: Value::Text("甲".into()), formula: None });
+                sh.set(1, 1, Cell { value: Value::Empty, formula: Some("10+5".into()) });
+            }
+            app.wb.calc_manual = false;
+            app.wb.calc_pending = true;
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+            // (a) CalcKind::Live detects remote doc_gen bump with unchanged undo.checkpoint().
+            let AiToolOutput::Calculating(mut live_job) =
+                app.with_calculated_ai_view(&ctx, Box::new(|_| ("ok".into(), json!({"ok": true}))))
+            else {
+                panic!("expected CalcKind::Live when calc_pending is true in auto-calc mode");
+            };
+            let undo_cp = app.undo.checkpoint();
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            assert_eq!(app.undo.checkpoint(), undo_cp);
+            assert!(
+                matches!(
+                    app.poll_ai_calculation(&mut live_job, &ctx),
+                    super::sheet_results::CalcPoll::Failed(_)
+                ),
+                "CalcKind::Live must fail on remote non-recalc doc_gen bump"
+            );
+
+            // (b) PreviewCalcBeforePatch rejects remote collab edit even when undo.checkpoint() is unchanged.
+            app.wb.calc_pending = true;
+            let patch = WorkbookPatch::new(
+                "生成图表",
+                vec![PatchOp::Chart {
+                    sheet: "Sheet1".into(),
+                    range: "A1:B2".into(),
+                    spec: ChartOpSpec::Create {
+                        kind: "column".into(),
+                        title: Some("图".into()),
+                    },
+                }],
+            );
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::sync_channel(1);
+            app.handle_host_preview_patch(patch, cancel, tx, &ctx);
+            assert!(app.ai.runtime_pending_host_ops.iter().any(|op| {
+                matches!(op, PendingHostOp::PreviewCalcBeforePatch { .. })
+            }));
+            // Simulate remote edit: bump doc_gen without touching undo.checkpoint().
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            assert_eq!(app.undo.checkpoint(), undo_cp);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let res = loop {
+                app.advance_pending_host_ops(&ctx);
+                if let Ok(r) = rx.try_recv() {
+                    break r;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert!(
+                res.is_err(),
+                "PreviewCalcBeforePatch must reject remote edit instead of treating it as settled_calc: {res:?}"
+            );
+        }
+
+        // 2) PendingHostOp arms (`ReadCalc`, `SandboxSnapshotCalc`, `WriteCalcReadback`, `DriftCheck`)
+        //    enforce `check_ai_attempt(&cancel)` (e.g. when `in_snapshot` becomes true), and
+        //    `WriteCalcReadback` preserves committed receipt undo_ids cleanly.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.calc_manual = false;
+            app.wb.calc_pending = true;
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let cancel = CancelToken::new();
+
+            let AiToolOutput::Calculating(job1) =
+                app.with_calculated_ai_view(&ctx, Box::new(|_| ("r".into(), json!({"ok": true}))))
+            else {
+                panic!("expected calc job");
+            };
+            let AiToolOutput::Calculating(job2) =
+                app.with_calculated_ai_view(&ctx, Box::new(|_| ("s".into(), json!({"ok": true}))))
+            else {
+                panic!("expected calc job");
+            };
+            let AiToolOutput::Calculating(job3) = app.with_calculated_ai_view_for_write_readback(
+                &ctx,
+                Box::new(|_| ("w".into(), json!({"ok": true}))),
+            ) else {
+                panic!("expected calc job");
+            };
+            let (r_tx, r_rx) = mpsc::sync_channel(1);
+            let (s_tx, s_rx) = mpsc::sync_channel(1);
+            let (w_tx, w_rx) = mpsc::sync_channel(1);
+            let (d_tx, d_rx) = mpsc::sync_channel(1);
+            let (_drift_tx, drift_rx) = mpsc::channel();
+            app.ai.runtime_pending_host_ops.push(PendingHostOp::ReadCalc {
+                job: job1,
+                obs: None,
+                cancel: cancel.clone(),
+                reply: r_tx,
+            });
+            app.ai
+                .runtime_pending_host_ops
+                .push(PendingHostOp::SandboxSnapshotCalc {
+                    job: job2,
+                    cancel: cancel.clone(),
+                    reply: s_tx,
+                });
+            app.ai
+                .runtime_pending_host_ops
+                .push(PendingHostOp::WriteCalcReadback {
+                    job: job3,
+                    receipt: PatchCommitReceipt {
+                        summary: "已提交".into(),
+                        mutated_workbook: true,
+                        undo_ids: vec![42],
+                        collab: CollabDeliveryStatus::LocalCommitted,
+                        revision_after: WorkbookRevision::from_triple(app.ai_calc_revision()),
+                        active_sheet: "Sheet1".into(),
+                        stats: Default::default(),
+                        details: json!({"ok": true}),
+                    },
+                    cancel: cancel.clone(),
+                    reply: w_tx,
+                });
+            app.ai.runtime_pending_host_ops.push(PendingHostOp::DriftCheck {
+                rx: drift_rx,
+                revision: app.ai_calc_revision(),
+                cont: DriftCheckCont::CommitPatch {
+                    patch: WorkbookPatch::new("noop", vec![]),
+                    reply: d_tx,
+                },
+                cancel,
+            });
+
+            // Trigger readiness failure (`in_snapshot = true`) -> every PendingHostOp arm checks
+            // `check_ai_attempt(&cancel)` immediately.
+            app.doc.collab.in_snapshot = true;
+            app.advance_pending_host_ops(&ctx);
+            assert!(r_rx.try_recv().unwrap().is_err(), "ReadCalc must fail check_ai_attempt");
+            assert!(
+                s_rx.try_recv().unwrap().is_err(),
+                "SandboxSnapshotCalc must fail check_ai_attempt"
+            );
+            assert!(d_rx.try_recv().unwrap().is_err(), "DriftCheck must fail check_ai_attempt");
+            let wb_receipt = w_rx
+                .try_recv()
+                .unwrap()
+                .expect("WriteCalcReadback must preserve committed receipt");
+            assert_eq!(wb_receipt.undo_ids, vec![42]);
+            assert!(wb_receipt.details.get("readback_warning").is_some());
+        }
+
+        // 3) `reload_tab_from_disk` immediately aborts active AI turn & clears approvals
+        //    BEFORE `open::open_path` completes (closing the async open window).
+        {
+            let server = MockLlmServer::bind();
+            let mut app = runtime_app(&ctx, &server.base_url);
+            app.workspace.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+            app.ai.cfg.confirm_blank_writes = true;
+            let path = env.path("reload_abort.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            app.wb = sheetcore::xlsx::load(&path).unwrap();
+
+            app.start_ai_prompt("写入 A1".into());
+            let (s1, _) = server.accept(&mut app, &ctx);
+            MockLlmServer::send_tool_call(
+                s1,
+                "reload_c1",
+                "set_cells",
+                &json!({"edits": [{"cell": "A1", "value": 88}]}),
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.ai.pending_approval.is_none() && Instant::now() < deadline {
+                app.poll_ai(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.ai.busy && app.ai.pending_approval.is_some());
+            let uid = app.doc_uid;
+            assert!(app.reload_doc_tab_from_disk(uid), "{}", app.status);
+            assert!(app.tasks.open_rx.is_some());
+            // Immediately (before poll_open finishes!), AI must already be aborted and reset.
+            assert!(!app.ai.busy, "reload_tab_from_disk must abort active AI turn immediately");
+            assert!(app.ai.pending_approval.is_none());
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.runtime_session.is_none());
+            assert_eq!(app.ai.session_approval_count, 0);
+        }
+    }
+
+    #[test]
+    fn m4_room_edit_image_and_data_op_enforce_doc_room_and_live_connection() {
+        let env = crate::test_env::TestEnv::new("m4_room_edit_image_binding");
+        let ctx = egui::Context::default();
+        let (_host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+        let _harness = RuntimeToolHarness::attach(&mut guest, &ctx);
+
+        let doc_uid = guest.doc_uid;
+        let room_id = guest.net.as_ref().unwrap().outbox_session_id();
+
+        // Submit a real pending forward conditional paste (host hasn't polled/echoed yet)
+        // so `conditional_queue` holds an unconfirmed forward transaction for `doc_uid`.
+        let original = guest.wb.clone();
+        guest.wb.sheet_mut(0).set(0, 0, number(321.0));
+        assert!(guest.submit_room_paste(original, false, true));
+        let tx_id = guest
+            .last_forward_paste_tx()
+            .expect("real forward conditional paste tx");
+
+        let enqueue_room_op = |app: &mut SheetApp, edit: RoomEdit, kind: PendingRoomTxKind| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            app.ai.runtime_pending_host_ops.push(PendingHostOp::RoomReceipt {
+                room_tx_id: tx_id,
+                kind,
+                edit: StashedRoomEdit::Room {
+                    submitted_at: WorkbookRevision::from_triple(app.ai_calc_revision()),
+                    edit,
+                    summary: "协作测试".into(),
+                    details: json!({"ok": true}),
+                    stats: Default::default(),
+                    from_sandbox: false,
+                },
+                stop_after_receipt: false,
+                cancel: CancelToken::new(),
+                reply: tx,
+            });
+            rx
+        };
+
+        // 1) Matching live room -> stays Pending (None).
+        let rx_live = enqueue_room_op(
+            &mut guest,
+            RoomEdit::Image {
+                doc: doc_uid,
+                room: room_id.clone(),
+                switch_to: None,
+            },
+            PendingRoomTxKind::Image,
+        );
+        guest.advance_pending_host_ops(&ctx);
+        assert!(rx_live.try_recv().is_err(), "live matching RoomEdit::Image must stay pending");
+        guest.ai.runtime_pending_host_ops.clear();
+
+        // 2) Mismatched room ID -> immediately RejectedByRoom.
+        let rx_wrong_room = enqueue_room_op(
+            &mut guest,
+            RoomEdit::Image {
+                doc: doc_uid,
+                room: "wrong-room-session".into(),
+                switch_to: None,
+            },
+            PendingRoomTxKind::Image,
+        );
+        guest.advance_pending_host_ops(&ctx);
+        let rec = rx_wrong_room.try_recv().unwrap().unwrap();
+        assert!(
+            matches!(rec.collab, CollabDeliveryStatus::RejectedByRoom { .. }),
+            "mismatched room must reject RoomEdit::Image: {rec:?}"
+        );
+
+        // 3) Mismatched doc_uid -> immediately RejectedByRoom.
+        let rx_wrong_doc = enqueue_room_op(
+            &mut guest,
+            RoomEdit::Image {
+                doc: doc_uid.wrapping_add(1),
+                room: room_id.clone(),
+                switch_to: None,
+            },
+            PendingRoomTxKind::Image,
+        );
+        guest.advance_pending_host_ops(&ctx);
+        let rec = rx_wrong_doc.try_recv().unwrap().unwrap();
+        assert!(
+            matches!(rec.collab, CollabDeliveryStatus::RejectedByRoom { .. }),
+            "mismatched doc must reject RoomEdit::Image: {rec:?}"
+        );
+
+        // 4) `room_lost == true` -> BOTH RoomEdit::Image and RoomEdit::DataOperation reject immediately!
+        guest.doc.collab.room_lost = true;
+        let rx_img_lost = enqueue_room_op(
+            &mut guest,
+            RoomEdit::Image {
+                doc: doc_uid,
+                room: room_id.clone(),
+                switch_to: None,
+            },
+            PendingRoomTxKind::Image,
+        );
+        let rx_data_lost = enqueue_room_op(
+            &mut guest,
+            RoomEdit::DataOperation {
+                doc: doc_uid,
+                room: room_id.clone(),
+            },
+            PendingRoomTxKind::Reorder,
+        );
+        guest.advance_pending_host_ops(&ctx);
+        assert!(matches!(
+            rx_img_lost.try_recv().unwrap().unwrap().collab,
+            CollabDeliveryStatus::RejectedByRoom { .. }
+        ));
+        assert!(matches!(
+            rx_data_lost.try_recv().unwrap().unwrap().collab,
+            CollabDeliveryStatus::RejectedByRoom { .. }
+        ));
+        assert!(
+            matches!(guest.poll_conditional_paste_receipt(tx_id, "图片"), Some(Err(_))),
+            "poll_conditional_paste_receipt must reject when room_lost"
+        );
+        guest.doc.collab.room_lost = false;
+
+        // 5) Dead connection (`net.shutdown()` -> `!net.is_live()`) -> BOTH reject immediately!
+        guest.net.as_ref().unwrap().shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guest.net.as_ref().unwrap().is_live() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!guest.net.as_ref().unwrap().is_live());
+        let rx_img_dead = enqueue_room_op(
+            &mut guest,
+            RoomEdit::Image {
+                doc: doc_uid,
+                room: room_id.clone(),
+                switch_to: None,
+            },
+            PendingRoomTxKind::Image,
+        );
+        let rx_data_dead = enqueue_room_op(
+            &mut guest,
+            RoomEdit::DataOperation {
+                doc: doc_uid,
+                room: room_id,
+            },
+            PendingRoomTxKind::Reorder,
+        );
+        guest.advance_pending_host_ops(&ctx);
+        assert!(matches!(
+            rx_img_dead.try_recv().unwrap().unwrap().collab,
+            CollabDeliveryStatus::RejectedByRoom { .. }
+        ));
+        assert!(matches!(
+            rx_data_dead.try_recv().unwrap().unwrap().collab,
+            CollabDeliveryStatus::RejectedByRoom { .. }
+        ));
+        assert!(
+            matches!(guest.poll_conditional_paste_receipt(tx_id, "图片"), Some(Err(_))),
+            "poll_conditional_paste_receipt must reject when !net.is_live()"
+        );
     }
 }
 

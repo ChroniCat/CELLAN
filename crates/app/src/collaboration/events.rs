@@ -2640,6 +2640,11 @@ impl SheetApp {
                             sh.clear();
                         }
                     }
+                    self.on_collab_session_boundary_changed(if delta_sync {
+                        "协作会话正在重连增量同步，当前 AI 会话已重置。"
+                    } else {
+                        "协作会话正在同步全量快照，当前 AI 会话已重置。"
+                    });
                     if let Some(peer) = self.doc.collab.peer.as_mut() {
                         if peer.cells.keys().len() >= 4096 || peer.cells.baseline().is_some() {
                             crate::recalc_sched::dispose_large_value(std::mem::take(&mut peer.cells));
@@ -3758,6 +3763,7 @@ impl SheetApp {
                             self.promote_to_host();
                         }
                     }
+                    self.on_collab_session_boundary_changed("协作连接已断开，当前 AI 会话已重置。");
                 }
                 net::NetEvent::ProtocolUpgradeNotice { negotiation, message } => {
                     let peer_gen = negotiation.peer_gen();
@@ -3867,6 +3873,7 @@ impl SheetApp {
                         self.status = err_msg.clone();
                         self.revert_pending_home_join(Some(err_msg));
                     }
+                    self.on_collab_session_boundary_changed("协作加入被拒绝，当前 AI 会话已重置。");
                 }
                 net::NetEvent::SaveRequested { site, name } => {
                     let refreshing = if self.workspace.polling_parked_collab {

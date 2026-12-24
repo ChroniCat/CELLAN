@@ -517,7 +517,7 @@ impl SheetApp {
         }
 
         // AI 待确认修改的网格高亮预览：在表格上直接标出受影响区域，悬停显示「原值 → 新值」对比
-        if !readonly {
+        if !readonly && self.ai_session_matches_active_doc() {
             if let Some(preview) = self
                 .ai
                 .pending_preview
