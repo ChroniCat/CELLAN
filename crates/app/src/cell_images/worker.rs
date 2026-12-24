@@ -144,9 +144,52 @@ impl<T: Send + 'static> BgJob<T> {
 // Stamp / Guard captured before background decode & verified before commit
 // ============================================================================
 
+fn pictures_fingerprint(pics: &[Picture]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pics.len().hash(&mut h);
+    for p in pics {
+        p.rect.hash(&mut h);
+        p.off.hash(&mut h);
+        p.part.hash(&mut h);
+        p.ext.hash(&mut h);
+        p.name.hash(&mut h);
+        let rot = if p.rot_deg == 0.0 {
+            0u32
+        } else {
+            p.rot_deg.to_bits()
+        };
+        rot.hash(&mut h);
+        for c in p.crop {
+            let bits = if c == 0.0 { 0u32 } else { c.to_bits() };
+            bits.hash(&mut h);
+        }
+        match &p.data {
+            Some(bytes) => {
+                true.hash(&mut h);
+                bytes.len().hash(&mut h);
+                bytes.as_slice().hash(&mut h);
+            }
+            None => false.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    charts.len().hash(&mut h);
+    for ch in charts {
+        ch.uid.raw().hash(&mut h);
+        ch.picture_depth.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Immutable workbook/sheet state fingerprint verified on the UI thread immediately
 /// before committing a background-decoded batch edit (M6/M7/M10).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SheetCommitStamp {
     pub(crate) doc_uid: u64,
     pub(crate) wb_epoch: u64,
@@ -156,7 +199,14 @@ pub(crate) struct SheetCommitStamp {
     pub(crate) coord_rev: u64,
     pub(crate) hidden_rev: u64,
     pub(crate) hidden_user_rev: u64,
+    pub(crate) merges_rev: u64,
+    pub(crate) rows_rev: u64,
+    pub(crate) cols_rev: u64,
     pub(crate) pic_count: usize,
+    pub(crate) pictures_fp: u64,
+    pub(crate) charts_fp: u64,
+    pub(crate) protection: Option<sheetcore::protection::SheetProtection>,
+    pub(crate) protected_ranges: Vec<sheetcore::protection::ProtectedRange>,
 }
 
 impl SheetCommitStamp {
@@ -171,7 +221,14 @@ impl SheetCommitStamp {
             coord_rev: sh.coordinate_revision(),
             hidden_rev: sh.hidden_rows.revision(),
             hidden_user_rev: sh.hidden_rows_user.revision(),
+            merges_rev: sh.merges_revision(),
+            rows_rev: sh.rows.revision(),
+            cols_rev: sh.cols.revision(),
             pic_count: sh.pictures.len(),
+            pictures_fp: pictures_fingerprint(&sh.pictures),
+            charts_fp: charts_fingerprint(&sh.charts),
+            protection: sh.protection.clone(),
+            protected_ranges: sh.protected_ranges.clone(),
         })
     }
 
@@ -187,7 +244,14 @@ impl SheetCommitStamp {
             && sh.coordinate_revision() == self.coord_rev
             && sh.hidden_rows.revision() == self.hidden_rev
             && sh.hidden_rows_user.revision() == self.hidden_user_rev
+            && sh.merges_revision() == self.merges_rev
+            && sh.rows.revision() == self.rows_rev
+            && sh.cols.revision() == self.cols_rev
             && sh.pictures.len() == self.pic_count
+            && pictures_fingerprint(&sh.pictures) == self.pictures_fp
+            && charts_fingerprint(&sh.charts) == self.charts_fp
+            && sh.protection == self.protection
+            && sh.protected_ranges == self.protected_ranges
     }
 }
 
@@ -387,6 +451,9 @@ pub(crate) struct PreparedMatchCommit {
     pub(crate) stamp: SheetCommitStamp,
     pub(crate) mode: BatchInsertMode,
     pub(crate) intent: ImageBatchIntent,
+    /// Purely additive floating pictures built in background and appended onto live `sh.pictures`
+    /// at commit time (never replacing live `sh.pictures` from a stale background snapshot).
+    pub(crate) appended_pictures: Vec<Picture>,
     pub(crate) inserted_count: usize,
     pub(crate) failed_items: Vec<(String, String)>,
 }
@@ -536,14 +603,6 @@ pub(crate) fn spawn_match_decode_job(
                 .unwrap_or_else(|| "所有匹配图片均解码失败".into())
         );
 
-        let pictures_after = if is_floating {
-            let mut after = sh.pictures.clone();
-            after.extend(new_pictures);
-            Some((after, Vec::new()))
-        } else {
-            None
-        };
-
         let label = if is_floating {
             format!("批量匹配插入 {inserted_count} 张浮动图片")
         } else {
@@ -556,7 +615,7 @@ pub(crate) fn spawn_match_decode_job(
             cell_writes,
             added_cell_images,
             retire_cell_image_ids: Vec::new(),
-            pictures_after,
+            pictures_after: None,
             hydrated_before_pictures: None,
             row_heights,
         };
@@ -566,6 +625,7 @@ pub(crate) fn spawn_match_decode_job(
             stamp,
             mode: opts.insert_mode,
             intent,
+            appended_pictures: new_pictures,
             inserted_count,
             failed_items,
         })
@@ -611,6 +671,9 @@ pub(crate) struct PreparedConvertCommit {
     pub(crate) direction: ConvertDirection,
     pub(crate) clear_source_cell: bool,
     pub(crate) intent: ImageBatchIntent,
+    /// Purely additive floating pictures for `EmbeddedToFloating`, appended onto live `sh.pictures`
+    /// at commit time rather than overwriting from a stale background snapshot.
+    pub(crate) appended_pictures: Vec<Picture>,
     pub(crate) converted_count: usize,
     pub(crate) single_collab_embed: Option<SingleCollabEmbed>,
     pub(crate) failed_items: Vec<(String, String)>,
@@ -785,6 +848,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     direction: ConvertDirection::FloatingToEmbedded,
                     clear_source_cell: false,
                     intent,
+                    appended_pictures: Vec::new(),
                     converted_count,
                     single_collab_embed: single_embed_candidate,
                     failed_items,
@@ -877,8 +941,6 @@ pub(crate) fn spawn_convert_prepare_job(
                         .unwrap_or_else(|| "没有图片转换成功".into())
                 );
 
-                let mut after_pics = sh.pictures.clone();
-                after_pics.extend(new_pics);
                 let label = if converted_count == 1 {
                     "单元格图片转为浮动图片".into()
                 } else {
@@ -891,7 +953,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     cell_writes,
                     added_cell_images: BTreeMap::new(),
                     retire_cell_image_ids: retire_ids,
-                    pictures_after: Some((after_pics, Vec::new())),
+                    pictures_after: None,
                     hydrated_before_pictures: None,
                     row_heights: Vec::new(),
                 };
@@ -902,6 +964,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     direction: ConvertDirection::EmbeddedToFloating,
                     clear_source_cell: opts.clear_source_cell,
                     intent,
+                    appended_pictures: new_pics,
                     converted_count,
                     single_collab_embed: None,
                     failed_items,
@@ -968,7 +1031,71 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn atomic_write_bytes(dir: &Path, final_path: &Path, bytes: &[u8], ctl: &WorkerControl) -> Result<()> {
+fn is_already_exists_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(err.raw_os_error(), Some(80 | 183))
+}
+
+fn persist_noclobber(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        // The raw call has no long-path support of its own, unlike `std::fs`.
+        let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+            let full = std::path::absolute(path)?;
+            let text: Vec<u16> = full.as_os_str().encode_wide().collect();
+            let sep = u16::from(b'\\');
+            let mut out: Vec<u16> = Vec::with_capacity(text.len() + 9);
+            if text.starts_with(&[sep, sep, u16::from(b'?'), sep])
+                || text.starts_with(&[sep, sep, u16::from(b'.'), sep])
+            {
+                out.extend_from_slice(&text);
+            } else if text.starts_with(&[sep, sep]) {
+                out.extend(r"\\?\UNC".encode_utf16());
+                out.extend_from_slice(&text[1..]);
+            } else {
+                out.extend(r"\\?\".encode_utf16());
+                out.extend_from_slice(&text);
+            }
+            out.push(0);
+            Ok(out)
+        };
+        let (src_w, dst_w) = (wide(src)?, wide(dst)?);
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) != 0 };
+        if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(src, dst)?;
+        let _ = std::fs::remove_file(src);
+        Ok(())
+    }
+}
+
+fn suffixed_export_path(dir: &Path, file_name: &str, idx: u32) -> PathBuf {
+    let p = Path::new(file_name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or(std::borrow::Cow::Borrowed(file_name));
+    match p.extension().map(|e| e.to_string_lossy()) {
+        Some(ext) if !ext.is_empty() => dir.join(format!("{stem}_{idx}.{ext}")),
+        _ => dir.join(format!("{stem}_{idx}")),
+    }
+}
+
+pub(super) fn atomic_write_bytes(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    avoid_existing_overwrite: bool,
+    ctl: &WorkerControl,
+) -> Result<PathBuf> {
     ensure!(!ctl.is_cancelled(), "已取消导出");
     let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(
@@ -982,15 +1109,39 @@ fn atomic_write_bytes(dir: &Path, final_path: &Path, bytes: &[u8], ctl: &WorkerC
         for chunk in bytes.chunks(64 * 1024) {
             ensure!(!ctl.is_cancelled(), "已取消导出");
             file.write_all(chunk)
-                .with_context(|| format!("写入文件失败：{}", final_path.display()))?;
+                .with_context(|| format!("写入文件失败：{file_name}"))?;
         }
         file.flush()?;
+        file.sync_all()?;
     }
     ensure!(!ctl.is_cancelled(), "已取消导出");
-    std::fs::rename(&tmp_path, final_path)
-        .with_context(|| format!("落盘重命名失败：{}", final_path.display()))?;
-    guard.disarm();
-    Ok(())
+    let final_path = dir.join(file_name);
+    if !avoid_existing_overwrite {
+        std::fs::rename(&tmp_path, &final_path)
+            .with_context(|| format!("落盘重命名失败：{}", final_path.display()))?;
+        guard.disarm();
+        return Ok(final_path);
+    }
+    for idx in 0u32..=10_000 {
+        ensure!(!ctl.is_cancelled(), "已取消导出");
+        let candidate = if idx == 0 {
+            final_path.clone()
+        } else {
+            suffixed_export_path(dir, file_name, idx)
+        };
+        match persist_noclobber(&tmp_path, &candidate) {
+            Ok(()) => {
+                guard.disarm();
+                return Ok(candidate);
+            }
+            Err(err) if is_already_exists_err(&err) => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("落盘重命名失败：{}", candidate.display()));
+            }
+        }
+    }
+    bail!("落盘重命名失败：目标目录中「{file_name}」重名文件过多")
 }
 
 /// Spawn background atomic export of all items in `plan`.
@@ -1079,9 +1230,14 @@ pub(crate) fn spawn_export_run_job(
                 }
             };
 
-            let final_path = dir.join(&item.file_name);
-            match atomic_write_bytes(&dir, &final_path, &out_bytes, ctl) {
-                Ok(()) => exported_count += 1,
+            match atomic_write_bytes(
+                &dir,
+                &item.file_name,
+                &out_bytes,
+                opts.avoid_existing_overwrite,
+                ctl,
+            ) {
+                Ok(_) => exported_count += 1,
                 Err(_) if ctl.is_cancelled() => {
                     cancelled = true;
                     break;

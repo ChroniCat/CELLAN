@@ -246,15 +246,18 @@ impl PdfImportPanel {
     fn refresh_preview(&mut self, view: &SplitView<'_>) {
         let wanted = self.plan_key(view);
         if let Some((key, job)) = &self.planning {
-            let Some(res) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
-                }
+            let current = Some(key) == wanted.as_ref();
+            let res = job.poll();
+            if res.is_none() && current {
                 return;
-            };
+            }
+            if !current {
+                // 选项已改，不必等旧任务停下来。
+                job.cancel();
+            }
             let key = key.clone();
             self.planning = None;
-            if Some(&key) == wanted.as_ref() {
+            if current && let Some(res) = res {
                 let inner = match res {
                     Ok(r) => r,
                     Err(msg) => Err(PdfImportError::CorruptStructure(msg)),

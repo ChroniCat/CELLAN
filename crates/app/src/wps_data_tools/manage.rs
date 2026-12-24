@@ -4,7 +4,7 @@
 //! 由宿主经统一事务（单步撤销、保护预检、协同房间补丁）提交；
 //! 按工作表拆分导出为独立 `.xlsx` 文件在后台线程并行执行并支持进度与取消。
 
-use super::split::{POLL, SplitView};
+use super::split::{POLL, SplitView, export_password_notice, host_password_unavailable};
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 use eframe::egui;
@@ -164,8 +164,9 @@ impl ExportJob {
 
 #[derive(Clone, PartialEq, Eq)]
 struct WorkbookStamp {
-    sheets: Vec<(u64, String, SheetVisibility, Option<[u8; 3]>, u64)>,
+    sheets: Vec<(u64, String, SheetVisibility, Option<[u8; 3]>, u64, bool)>,
     pivot_count: usize,
+    external_pivot_count: usize,
 }
 
 impl WorkbookStamp {
@@ -181,10 +182,12 @@ impl WorkbookStamp {
                         s.visibility(),
                         s.tab_color,
                         s.cell_revision(),
+                        s.protection.as_ref().is_some_and(|p| p.sheet),
                     )
                 })
                 .collect(),
             pivot_count: book.pivots.len(),
+            external_pivot_count: book.external_pivots.len(),
         }
     }
 }
@@ -219,6 +222,7 @@ pub(super) struct ManagePanel {
     pub export_template: String,
     pub export_mode: ExportContentMode,
     pub book_title: String,
+    pub confirm_plaintext_export: bool,
     // 目录选项
     pub dir_name: String,
     pub dir_replace_existing: bool,
@@ -264,6 +268,7 @@ impl ManagePanel {
             export_template: "{表名}".into(),
             export_mode: ExportContentMode::PreserveFormulas,
             book_title,
+            confirm_plaintext_export: false,
             dir_name: DIRECTORY_SHEET_NAME.to_owned(),
             dir_replace_existing: true,
             dir_insert_first: true,
@@ -457,6 +462,13 @@ impl ManagePanel {
                 if self.folder.is_none() {
                     return Err(pick("请选择导出文件夹", "Choose an output folder").into());
                 }
+                if host_password_unavailable(view.book) && !self.confirm_plaintext_export {
+                    return Err(pick(
+                        "请先勾选确认明文导出",
+                        "Confirm unencrypted export first",
+                    )
+                    .into());
+                }
                 Ok(if is_en() {
                     format!("Export {} Files", entries.len())
                 } else {
@@ -638,6 +650,9 @@ impl ManagePanel {
 
     /// 启动后台「按工作表拆分导出为独立 `.xlsx`」任务。
     pub(super) fn start_export(&mut self, view: &SplitView<'_>) -> Result<(), String> {
+        if host_password_unavailable(view.book) && !self.confirm_plaintext_export {
+            return Err(pick("请先勾选确认明文导出", "Confirm unencrypted export first").into());
+        }
         self.refresh_summaries(view.book);
         let ids = self.selected_ids_ordered(view.book);
         let entries = sheet_manage::plan_export_files(
@@ -1933,6 +1948,8 @@ impl ManagePanel {
         ui.add(
             egui::Label::new(egui::RichText::new(hint).size(11.0).color(pal.text_weak)).wrap(),
         );
+
+        export_password_notice(ui, view.book, &mut self.confirm_plaintext_export);
 
         let ids = self.selected_ids_ordered(view.book);
         let preview_h = (list_h - 104.0).clamp(84.0, 180.0);

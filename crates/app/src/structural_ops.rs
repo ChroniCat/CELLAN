@@ -6095,7 +6095,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let my_site = site.unwrap_or(0);
         if let Some(net_ref) = ctx.net {
             let locks = &ctx.collab.locks;
-            let lock_hit = ctx.undo.next_transient_lock_conflict(
+            let lock_hit = ctx.undo.next_transient_lock_conflict_in(
+                ctx.wb,
                 redo,
                 |sheet, row, col| {
                     locks.is_locked_by_other(sheet, row, col, my_site)

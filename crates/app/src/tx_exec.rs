@@ -591,6 +591,14 @@ impl SheetApp {
             return self.execute_cell_batch_tx_opts(batch, label, focus, false, true);
         }
         let intent = match intent {
+            TxIntent::SheetTab(SheetTabIntent::Replace { index, sheet })
+                if (self.net.is_some() || self.doc.collab.room_lost)
+                    && !self.doc.collab.shift_intro.applying_room_sheet_tab =>
+            {
+                return self
+                    .submit_room_replace_sheet_in_place(index, *sheet, label)
+                    .map(|_| (0, TxEffects::default()));
+            }
             TxIntent::SheetTab(tab)
                 if self.net.is_some() && !self.doc.collab.shift_intro.applying_room_sheet_tab =>
             {
@@ -600,7 +608,8 @@ impl SheetApp {
             }
             other => other,
         };
-        let is_sheet_tab = matches!(intent, TxIntent::SheetTab(_));
+        let is_sheet_tab =
+            matches!(intent, TxIntent::SheetTab(_) | TxIntent::SheetTabPatchLocal(_));
         let is_data_table = matches!(intent, TxIntent::DataTable { .. });
         let is_break_link = matches!(intent, TxIntent::BreakLink { .. });
         let is_cell_shift = matches!(
@@ -618,6 +627,11 @@ impl SheetApp {
             TxIntent::SheetTab(SheetTabIntent::DeleteMany { indices }) => indices
                 .iter()
                 .filter_map(|&idx| self.wb.sheets.get(idx).map(|s| s.identity))
+                .collect(),
+            TxIntent::SheetTabPatchLocal(patch) => patch
+                .deleted_sheets_pre_tx(true)
+                .into_iter()
+                .filter_map(|(idx, _)| self.wb.sheets.get(idx).map(|s| s.identity))
                 .collect(),
             _ => Vec::new(),
         };
@@ -652,6 +666,13 @@ impl SheetApp {
         };
 
         // Preflight before touching view caches or workbook state so failures are 100% atomic.
+        if let TxIntent::SheetTab(SheetTabIntent::Replace { index, .. }) = &intent
+            && let Some(sh) = self.wb.sheets.get(*index)
+            && sh.protection.as_ref().is_some_and(|p| p.sheet)
+        {
+            self.status = format!("工作表「{}」受保护，无法原位替换内容", sh.name);
+            return Err(TxError::WriteBlocked);
+        }
         WorkbookTx::preflight(&self.wb, &intent)?;
         if save_view_before {
             self.remember_sheet_view();
@@ -694,6 +715,138 @@ impl SheetApp {
             self.doc.load.push_notice(banner);
         }
         Ok((outcome.entry_id, outcome.effects))
+    }
+
+    /// Replace an existing worksheet's contents IN PLACE inside a collaboration room via a
+    /// single reversible `ConditionalPastePatch` targeted at `index`, preserving `sheet.identity`,
+    /// `biff8_origin`, and all cross-sheet formulas/CF/DV/charts/defined names with 1-step Undo.
+    fn submit_room_replace_sheet_in_place(
+        &mut self,
+        index: usize,
+        mut replacement: sheetcore::model::Sheet,
+        label: Option<String>,
+    ) -> Result<(), TxError> {
+        use sheetcore::cell_shift_patch::{ConditionalPastePatch, MAX_CONDITIONAL_PASTE_ENTRIES};
+        use sheetcore::room_tx::RoomTxPatch;
+        use sheetcore::sync::CellShiftPhase;
+
+        let op_label = label.as_deref().unwrap_or("更新工作表");
+        if self.waiting_for_shared_snapshot() {
+            return Err(TxError::CollabRejected);
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            self.status = "正在等待宿主确认插删操作".into();
+            return Err(TxError::CollabRejected);
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return Err(TxError::CollabRejected);
+        }
+        if self.doc.collab.room_lost || self.net.is_none() {
+            self.status = format!("协作连接已断开，请重连后再{op_label}");
+            return Err(TxError::CollabRejected);
+        }
+        if !self.net.as_ref().is_some_and(|n| n.supports_conditional_paste()) {
+            self.status = "协作主持人版本较旧，请升级后再执行此操作".into();
+            return Err(TxError::CollabRejected);
+        }
+        if let Some(sh) = self.wb.sheets.get(index)
+            && sh.protection.as_ref().is_some_and(|p| p.sheet)
+        {
+            self.status = format!("工作表「{}」受保护，无法原位替换内容", sh.name);
+            return Err(TxError::WriteBlocked);
+        }
+        // Flatten any axis styles on the replacement sheet onto cell styles before diffing.
+        sheetcore::room_tx::flatten_sheet_axis_styles(&mut replacement);
+        let check_intent = TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+            index,
+            sheet: Box::new(replacement.clone()),
+        });
+        if let Err(msg) =
+            crate::doc_io::xls_bounds_guard::check_tx_intent_bounds(&self.wb, &check_intent, op_label)
+        {
+            self.status = msg.clone();
+            self.doc.load.push_notice(
+                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
+            );
+            return Err(TxError::WriteBlocked);
+        }
+        WorkbookTx::preflight(&self.wb, &check_intent)?;
+
+        let existing = &self.wb.sheets[index];
+        if !existing.charts.is_empty()
+            || !existing.pictures.is_empty()
+            || !existing.textboxes.is_empty()
+            || !existing.tables.is_empty()
+            || !existing.sparklines.is_empty()
+            || existing.filter.is_some()
+            || !existing.row_styles.is_empty()
+            || !existing.col_styles.is_empty()
+            || !existing.row_levels.is_empty()
+            || !existing.col_levels.is_empty()
+            || !existing.hidden_rows_user.is_empty()
+            || !existing.hidden_cols.is_empty()
+            || existing.visibility() != replacement.visibility()
+        {
+            self.status =
+                "目标工作表包含图表、图片、形状、超级表、筛选或行列样式，协作房间暂不支持原位替换，请取消勾选「更新已有目录表」以新建工作表"
+                    .into();
+            return Err(TxError::CollabRejected);
+        }
+
+        let mut height_rows: Vec<u32> = Vec::new();
+        for spans in [existing.rows.spans(), replacement.rows.spans()] {
+            for span in spans {
+                let len = span.end.saturating_sub(span.start).saturating_add(1) as usize;
+                if height_rows.len().saturating_add(len) > MAX_CONDITIONAL_PASTE_ENTRIES {
+                    self.status = "目标工作表自定义行高数量超出协作原位替换上限，请改用新建工作表".into();
+                    return Err(TxError::CollabRejected);
+                }
+                height_rows.extend(span.start..=span.end);
+            }
+        }
+        height_rows.sort_unstable();
+        height_rows.dedup();
+
+        let mut draft = self.wb.clone();
+        WorkbookTx::execute_with_label(
+            &mut draft,
+            TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                index,
+                sheet: Box::new(replacement),
+            }),
+            None,
+            (index, 0, 0),
+        )?;
+
+        let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
+            &self.wb, &draft, index, false, false, [],
+        )
+        .and_then(|p| p.with_row_heights(&self.wb, &draft, &height_rows)) else {
+            self.status = "工作表原位替换超出协作事务上限，请改用新建工作表".into();
+            return Err(TxError::CollabRejected);
+        };
+        if patch.is_empty() {
+            self.status = format!("{op_label}已是最新内容，无需更新");
+            return Ok(());
+        }
+        let Ok(id) = getrandom::u64() else {
+            self.status = "无法创建协作事务，请重试".into();
+            return Err(TxError::CollabRejected);
+        };
+        if self.queue_room_paste(
+            id,
+            CellShiftPhase::Forward,
+            std::sync::Arc::new(RoomTxPatch::ConditionalPaste(patch)),
+            None,
+        ) {
+            if let Some(lbl) = label {
+                self.status = format!("正在等待主持人确认{lbl}");
+            }
+            Ok(())
+        } else {
+            Err(TxError::CollabRejected)
+        }
     }
 
     fn local_tx_delivery_state(&self) -> TxDeliveryState {
@@ -3886,7 +4039,9 @@ impl SheetApp {
         }
     }
 
-    /// Update workbook `fileSharing` policy (modify password / read-only recommended) cleanly.
+    /// Update workbook `fileSharing` policy (modify password / read-only recommended) atomically
+    /// through `WorkbookTx` / `UndoStack` (single-step Undo/Redo, BIFF8 baseline safety, and
+    /// stale `"file_sharing"` notice cleanup).
     pub(crate) fn apply_workbook_file_sharing(
         &mut self,
         sharing: Option<sheetcore::file_sharing::FileSharing>,
@@ -3900,10 +4055,42 @@ impl SheetApp {
             .into();
             return;
         }
-        self.wb.file_sharing = sharing;
-        self.wb.protection_dirty = true;
-        self.finish_post_mutation_effects(&RecalcScope::None, false, false, false, None);
-        self.status = status;
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        match self.execute_local_tx(
+            TxIntent::FileSharing {
+                after: sharing.map(Box::new),
+            },
+            Some("修改文件共享权限".into()),
+            focus,
+        ) {
+            Ok(_) => {
+                let requires_pw = self
+                    .wb
+                    .file_sharing
+                    .as_ref()
+                    .is_some_and(sheetcore::file_sharing::FileSharing::requires_password);
+                let warns_or_blocks = requires_pw
+                    || self
+                        .wb
+                        .file_sharing
+                        .as_ref()
+                        .is_some_and(|s| s.read_only_recommended);
+                if !warns_or_blocks
+                    || (!requires_pw
+                        && self.doc.load.notice.as_ref().is_some_and(|n| {
+                            n.tag == Some("file_sharing") && n.title.contains("修改密码")
+                        }))
+                {
+                    self.clear_notice_tag("file_sharing");
+                }
+                self.status = status;
+            }
+            Err(TxError::NoOp) => {}
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
+            Err(err) => {
+                self.status = err.message().into();
+            }
+        }
     }
 
     /// Shared images travel in the existing conditional paste protocol. Never publish
@@ -7956,5 +8143,404 @@ mod tests {
         assert_eq!(app.wb.sheet(0).arrays, vec![(CellRef::new(1, 5), (1, 5, 2, 5))]);
         assert!(app.apply_undo(true));
         assert!(app.wb.sheet(0).arrays.is_empty());
+    }
+
+    #[test]
+    fn h11_sheet_tab_patch_local_clears_selected_sheets_and_flags_vba_and_xls_bounds() {
+        use sheetcore::model::{Cell, Sheet, Value};
+        use sheetcore::room_tx::SheetTabPatch;
+        use sheetcore::tx::{SheetTabIntent, SheetTabOp, TxError, TxIntent};
+
+        let _env = crate::test_env::TestEnv::new("h11-sheet-tab-patch-local");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.wb.sheets.push(Sheet::new("Sheet3"));
+        app.wb.biff8_source = Some([3u8; 32]);
+        app.wb.has_vba = true;
+        app.interaction.selected_sheets = [0, 1].into_iter().collect();
+
+        let move_patch =
+            SheetTabPatch::prepare_ops(&app.wb, vec![SheetTabOp::Move { from: 0, to: 2 }]).unwrap();
+        app.execute_local_tx(
+            TxIntent::from_local_sheet_tab_patch(std::sync::Arc::new(move_patch)),
+            Some("排序工作表".into()),
+            (0, 0, 0),
+        )
+        .expect("local sheet tab patch commits in memory");
+        assert!(
+            app.interaction.selected_sheets.is_empty(),
+            "SheetTabPatchLocal must clear selected_sheets just like SheetTab"
+        );
+        assert!(
+            app.doc
+                .load
+                .notice
+                .iter()
+                .chain(app.doc.load.notice_queue.iter())
+                .any(|n| n.tag == Some("biff8_struct_ceiling")),
+            "VBA .xls SheetTabPatchLocal must trigger biff8_struct_ceiling notice"
+        );
+
+        // AppendMany with out-of-bounds `.xls` row (> 65536) must be blocked cleanly.
+        let mut tall = Sheet::new("TallOut");
+        tall.set(
+            crate::doc_io::xls_bounds_guard::XLS_MAX_ROWS,
+            0,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        let sheet_count_before = app.wb.sheets.len();
+        let err = app
+            .execute_local_tx(
+                TxIntent::from_sheet_tab(SheetTabIntent::AppendMany { sheets: vec![tall] }),
+                Some("追加越界表".into()),
+                (0, 0, 0),
+            )
+            .unwrap_err();
+        assert_eq!(err, TxError::WriteBlocked);
+        assert_eq!(app.wb.sheets.len(), sheet_count_before);
+        assert!(
+            app.doc
+                .load
+                .notice
+                .iter()
+                .chain(app.doc.load.notice_queue.iter())
+                .any(|n| n.tag == Some("xls_bounds_limit"))
+        );
+    }
+
+    #[test]
+    fn h9_batch_tab_colors_undo_respects_collab_room_lost_and_gen6_meta_guard() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::model::Sheet;
+
+        let env = crate::test_env::TestEnv::new("h9-batch-tab-colors-undo-guard");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets.push(Sheet::new("Sheet2"));
+        });
+
+        let c0 = Some([68, 114, 196]);
+        let c1 = Some([192, 0, 0]);
+        assert_eq!(
+            host.commit_batch_tab_colors(&[(0, c0), (1, c1)], "批量标签颜色")
+                .unwrap(),
+            2
+        );
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].tab_color == c0
+                && h.wb.sheets[1].tab_color == c1
+                && g.wb.sheets[0].tab_color == c0
+                && g.wb.sheets[1].tab_color == c1
+        });
+        assert!(host.undo.next_changes_peer_eq_meta(false));
+        assert!(host.undo.next_changes_gen6_meta(false));
+
+        // While disconnected (`room_lost`), undo MUST be refused with zero local divergence.
+        host.doc.collab.room_lost = true;
+        assert!(!host.apply_undo(false), "room_lost must block batch tab color undo");
+        assert_eq!(host.wb.sheets[0].tab_color, c0);
+        assert_eq!(host.wb.sheets[1].tab_color, c1);
+
+        // Once connected again, undo reverts both peers, and redo is likewise guarded under `room_lost`.
+        host.doc.collab.room_lost = false;
+        assert!(host.apply_undo(false), "{}", host.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].tab_color.is_none()
+                && h.wb.sheets[1].tab_color.is_none()
+                && g.wb.sheets[0].tab_color.is_none()
+                && g.wb.sheets[1].tab_color.is_none()
+        });
+        assert!(host.undo.next_changes_peer_eq_meta(true));
+        assert!(host.undo.next_changes_gen6_meta(true));
+
+        host.doc.collab.room_lost = true;
+        assert!(!host.apply_undo(true), "room_lost must block batch tab color redo");
+        assert_eq!(host.wb.sheets[0].tab_color, None);
+    }
+
+    #[test]
+    fn h8_collab_replace_sheet_in_place_preserves_identity_cross_sheet_formulas_and_single_undo() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::model::{Cell, Sheet, Value};
+        use sheetcore::tx::{SheetTabIntent, TxError, TxIntent};
+
+        let env = crate::test_env::TestEnv::new("h8-collab-replace-in-place");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets[0].name = "工作表目录".into();
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::text("序号"),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                1,
+                1,
+                Cell {
+                    value: Value::text("旧目录"),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                9,
+                0,
+                Cell {
+                    value: Value::text("旧残留行"),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].freeze = Some((1, 0));
+
+            let mut s1 = Sheet::new("一月");
+            s1.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=工作表目录!B2".into()),
+                },
+            );
+            wb.sheets.push(s1);
+            wb.sheets.push(Sheet::new("二月"));
+        });
+
+        sheetcore::formula::recalc_all_force(&mut host.wb);
+        sheetcore::formula::recalc_all_force(&mut guest.wb);
+        assert_eq!(host.wb.sheets[1].value(0, 0), Value::text("旧目录"));
+        let host_dir_id = host.wb.sheets[0].identity;
+        let guest_dir_id = guest.wb.sheets[0].identity;
+
+        // Switch active tab to Sheet 1 so target sheet != active sheet.
+        host.switch_sheet_view(1);
+        let all_ids: Vec<u64> = host.wb.sheets.iter().map(|s| s.identity).collect();
+        let built = sheetcore::sheet_manage::build_directory(
+            &host.wb,
+            &all_ids,
+            &sheetcore::sheet_manage::DirectoryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(built.replace_index, Some(0));
+        let mut repl = built.sheet;
+        let prev_styles = host.wb.styles.clone();
+        host.wb.remap_sheet_styles_from(&mut repl, &built.styles);
+        let (entry_id, _) = host
+            .execute_local_tx(
+                TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(repl),
+                }),
+                Some("更新工作表目录".into()),
+                (1, 0, 0),
+            )
+            .expect("collab in-place replace queued");
+        assert_eq!(entry_id, 0);
+        host.wb.styles = prev_styles;
+
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 1) == Value::text("一月")
+                && g.wb.sheets[0].value(1, 1) == Value::text("一月")
+        });
+
+        for (label, app, expected_id) in [
+            ("host", &mut host, host_dir_id),
+            ("guest", &mut guest, guest_dir_id),
+        ] {
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(
+                app.wb.sheets[0].identity, expected_id,
+                "{label}: identity must stay intact"
+            );
+            assert_eq!(
+                app.wb.sheets[0].value(9, 0),
+                Value::Empty,
+                "{label}: stale trailing directory row must be cleared"
+            );
+            assert!(
+                app.wb.sheets[0].hyperlinks.contains_key(&(1, 1)),
+                "{label}: directory hyperlink must sync"
+            );
+            assert_eq!(
+                app.wb.sheets[1].formula_of(0, 0),
+                Some("=工作表目录!B2"),
+                "{label}: cross-sheet formula must NEVER become #REF!"
+            );
+            assert_eq!(
+                app.wb.sheets[1].value(0, 0),
+                Value::text("一月"),
+                "{label}: cross-sheet formula must recalculate to new directory entry"
+            );
+        }
+
+        // 1-step Undo in collaboration room restores old directory AND preserves cross-sheet formula!
+        assert!(host.apply_undo(false), "{}", host.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 1) == Value::text("旧目录")
+                && g.wb.sheets[0].value(1, 1) == Value::text("旧目录")
+        });
+        for app in [&mut host, &mut guest] {
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(app.wb.sheets[0].value(9, 0), Value::text("旧残留行"));
+            assert_eq!(app.wb.sheets[1].formula_of(0, 0), Some("=工作表目录!B2"));
+            assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("旧目录"));
+        }
+
+        // Protected-sheet Replace sets a clear non-empty status in both collab and offline modes,
+        // and deps_pending rejects cleanly in collab mode.
+        host.doc.calc.deps_pending = true;
+        host.status.clear();
+        let deps_err = host
+            .execute_local_tx(
+                TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("工作表目录")),
+                }),
+                Some("更新工作表目录".into()),
+                (1, 0, 0),
+            )
+            .unwrap_err();
+        assert_eq!(deps_err, TxError::CollabRejected);
+        assert!(host.status.contains("依赖图"), "status={}", host.status);
+        host.doc.calc.deps_pending = false;
+
+        host.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::default());
+        host.status.clear();
+        let collab_prot_err = host
+            .execute_local_tx(
+                TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("工作表目录")),
+                }),
+                Some("更新工作表目录".into()),
+                (1, 0, 0),
+            )
+            .unwrap_err();
+        assert_eq!(collab_prot_err, TxError::WriteBlocked);
+        assert!(
+            host.status.contains("受保护"),
+            "collab protected Replace must set clear status, got: {}",
+            host.status
+        );
+
+        let mut offline = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        offline.wb.sheets[0].name = "工作表目录".into();
+        offline.wb.sheets.push(Sheet::new("一月"));
+        offline.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::default());
+        offline.status.clear();
+        let offline_prot_err = offline
+            .execute_local_tx(
+                TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("工作表目录")),
+                }),
+                Some("更新工作表目录".into()),
+                (0, 0, 0),
+            )
+            .unwrap_err();
+        assert_eq!(offline_prot_err, TxError::WriteBlocked);
+        assert!(
+            offline.status.contains("受保护"),
+            "offline protected Replace must set clear status, got: {}",
+            offline.status
+        );
+    }
+
+    #[test]
+    fn m9_diagonal_header_apply_undo_checks_lock_on_moved_sheet_index() {
+        use sheetcore::diagonal_header::DiagonalHeaderPlan;
+        use sheetcore::model::{Cell, Sheet, Value};
+        use sheetcore::protection::SheetProtection;
+
+        let _env = crate::test_env::TestEnv::new("m9-diag-apply-undo-moved-sheet");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::text("旧"),
+                formula: None,
+            },
+        );
+        let plan = DiagonalHeaderPlan {
+            anchor: (0, 0),
+            rect: (0, 0, 0, 0),
+            anchor_style: sheetcore::style::CellStyle::default(),
+            cell_text: Some("新斜线".into()),
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (80.0, 40.0),
+            is_clear: false,
+        };
+        app.execute_diagonal_header_tx(0, plan)
+            .expect("offline diagonal header succeeds");
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::text("新斜线"));
+
+        // Insert a front sheet referencing `=Sheet1!A1` so the original target sheet moves to index 1!
+        let mut front = Sheet::new("Front");
+        front.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Sheet1!A1".into()),
+            },
+        );
+        app.wb.sheets.insert(0, front);
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::text("新斜线"));
+        app.switch_sheet_view(0);
+
+        // 1) Transient lock check via workbook-aware API resolves sheet 1 (NOT stale sheet 0).
+        assert_eq!(
+            app.undo.next_transient_lock_conflict_in(
+                &app.wb,
+                false,
+                |si, r, c| (si, r, c) == (1, 0, 0),
+                |_, _| None
+            ),
+            Some((1, 0, 0))
+        );
+        assert_eq!(
+            app.undo.next_transient_lock_conflict_in(
+                &app.wb,
+                false,
+                |si, r, c| (si, r, c) == (0, 0, 0),
+                |_, _| None
+            ),
+            None
+        );
+
+        // 2) Protecting moved sheet 1 MUST block production `apply_undo`; protecting stale sheet 0 MUST NOT.
+        app.wb.sheets[1].protection = Some(SheetProtection::default());
+        assert!(
+            !app.apply_undo(false),
+            "protection on moved sheet 1 must block DiagonalHeader undo"
+        );
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("新斜线"));
+
+        app.wb.sheets[1].protection = None;
+        app.wb.sheets[0].protection = Some(SheetProtection::default());
+        assert!(
+            app.apply_undo(false),
+            "stale sheet 0 protection must not block moved sheet 1 undo: {}",
+            app.status
+        );
+        assert_eq!(app.sheet_idx, 1, "apply_undo must focus resolved sheet 1");
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("旧"));
+        assert_eq!(
+            app.wb.sheets[0].value(0, 0),
+            Value::text("旧"),
+            "cross-sheet formula on Front!A1 must recalculate via resolved touched (1, 0, 0)"
+        );
+
+        // 3) Redo likewise targets moved sheet 1 and restores both value and dependent formula.
+        assert!(app.apply_undo(true), "redo failed: {}", app.status);
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("新斜线"));
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::text("新斜线"));
     }
 }

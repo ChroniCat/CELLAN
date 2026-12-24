@@ -195,13 +195,16 @@ pub fn decode_option_colors_attr(raw: &str) -> Vec<(String, [u8; 3])> {
             continue;
         };
         let hex = hex.trim();
-        if hex.len() != 6 {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
+        let (Some(h0), Some(h1), Some(h2)) = (hex.get(0..2), hex.get(2..4), hex.get(4..6)) else {
+            continue;
+        };
         let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
+            u8::from_str_radix(h0, 16),
+            u8::from_str_radix(h1, 16),
+            u8::from_str_radix(h2, 16),
         ) else {
             continue;
         };
@@ -211,14 +214,19 @@ pub fn decode_option_colors_attr(raw: &str) -> Vec<(String, [u8; 3])> {
         while i < bytes.len() {
             if bytes[i] == b'%'
                 && i + 2 < bytes.len()
-                && let Ok(code) = u8::from_str_radix(&k_enc[i + 1..i + 3], 16)
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && let Some(sub) = k_enc.get(i + 1..i + 3)
+                && let Ok(code) = u8::from_str_radix(sub, 16)
                 && code < 0x80
             {
                 label.push(code as char);
                 i += 3;
                 continue;
             }
-            let ch = k_enc[i..].chars().next().unwrap();
+            let Some(ch) = k_enc.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             label.push(ch);
             i += ch.len_utf8();
         }
@@ -3023,5 +3031,33 @@ mod wave5_dv_cache_tests {
         assert!(parsed[0].pill_style);
         assert!(parsed[0].cascade_clear);
         assert_eq!(parsed[0].option_colors, dv_iferr.option_colors);
+    }
+
+    #[test]
+    fn decode_option_colors_attr_rejects_malformed_non_ascii_without_panic() {
+        // M13: 6-byte non-ASCII UTF-8 hex ("中文") and percent-escape slicing into multi-byte UTF-8
+        // must never panic on char boundary violations.
+        assert!(decode_option_colors_attr("A=中文").is_empty());
+        assert!(decode_option_colors_attr("A=+1+2+3").is_empty());
+        assert_eq!(
+            decode_option_colors_attr("%中=FF0000"),
+            vec![("%中".to_string(), [0xFF, 0x00, 0x00])]
+        );
+        assert_eq!(
+            decode_option_colors_attr("A%2中=00FF00"),
+            vec![("A%2中".to_string(), [0x00, 0xFF, 0x00])]
+        );
+        assert_eq!(
+            decode_option_colors_attr("高%FF值=112233"),
+            vec![("高%FF值".to_string(), [0x11, 0x22, 0x33])]
+        );
+        // Mixed malformed + valid entries: malformed entries skipped cleanly, valid entries decoded!
+        assert_eq!(
+            decode_option_colors_attr("坏=中文,测试%2C标签%3D1=1A2B3C,%25正常=00FF00"),
+            vec![
+                ("测试,标签=1".to_string(), [0x1A, 0x2B, 0x3C]),
+                ("%正常".to_string(), [0x00, 0xFF, 0x00]),
+            ]
+        );
     }
 }

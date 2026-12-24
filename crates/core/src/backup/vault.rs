@@ -553,6 +553,11 @@ pub fn workbook_fingerprint(wb: &crate::model::Workbook) -> u64 {
     mix(&mut h, u64::from(wb.dirty));
     mix(&mut h, u64::from(wb.names_dirty));
     mix(&mut h, u64::from(wb.protection_dirty));
+    mix(&mut h, u64::from(wb.file_sharing_dirty));
+    if let Some(policy) = &wb.file_sharing {
+        // 连续改两次策略时脏标记不变，内容也要计入，否则定时备份会漏掉第二次。
+        mix_bytes(&mut h, format!("{policy:?}").as_bytes());
+    }
     mix(&mut h, u64::from(wb.calc_manual));
     mix(&mut h, u64::from(wb.calc_pending));
     mix(&mut h, u64::from(wb.encryption.is_some()));

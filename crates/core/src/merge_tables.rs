@@ -316,6 +316,10 @@ pub struct MergeResult {
     pub skipped_hidden: usize,
     pub skipped_duplicates: usize,
     pub warnings: Vec<String>,
+    /// 所有参与合并的受密来源共享同一打开密码时自动继承；多密码冲突或来源为协作受邀副本时留空并置位 `host_has_open_password`。
+    pub inherited_encryption: Option<crate::crypto::EncryptionSettings>,
+    /// 任一参与合并的来源设了打开密码但无法统一继承（如主持人协作加密副本或多种不同打开密码），新建工作簿保存前须提示设密。
+    pub host_has_open_password: bool,
 }
 
 /// 一张参与合并的源工作表引用（供同步核心 API 与测试直接调用）。
@@ -351,7 +355,10 @@ pub fn is_supported_spreadsheet(path: &Path) -> bool {
         .is_some_and(|ext| other_book::EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s)))
 }
 
-/// 扫描文件夹中所有可合并的表格文件，自动跳过临时锁文件（`~$*` / `.~CELLAN`），受 [`MAX_FOLDER_FILES`] 保护。
+/// 文件夹递归扫描最大目录深度，防止深层嵌套或符号链接/联接点环导致无限递归。
+const MAX_SCAN_DEPTH: usize = 64;
+
+/// 扫描文件夹中所有可合并的表格文件，自动跳过临时锁文件（`~$*` / `.~CELLAN`），受 [`MAX_FOLDER_FILES`]、深度上限与目录/文件环检测保护。
 pub fn scan_folder_files(
     dir: &Path,
     recursive: bool,
@@ -361,9 +368,12 @@ pub fn scan_folder_files(
     ensure!(dir.is_dir(), "所选路径不是文件夹：{}", dir.display());
 
     let mut out = FolderScanResult::default();
-    let mut stack = vec![dir.to_path_buf()];
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    seen_dirs.insert(crate::batch_convert::path_dedup_key(dir));
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
 
-    while let Some(cur) = stack.pop() {
+    while let Some((cur, depth)) = stack.pop() {
         ensure!(!ctl.is_cancelled(), "已取消扫描");
         let rd = match std::fs::read_dir(&cur) {
             Ok(rd) => rd,
@@ -396,8 +406,24 @@ pub fn scan_folder_files(
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
             if path.is_dir() {
-                if recursive && !is_ignored_dir(&name) {
-                    subdirs.push(path);
+                if is_ignored_dir(&name) {
+                    if is_temp_or_ignored_entry(&name) {
+                        out.skipped_temp += 1;
+                    }
+                    continue;
+                }
+                if recursive {
+                    if depth >= MAX_SCAN_DEPTH {
+                        out.warnings.push(format!(
+                            "文件夹层级超过 {MAX_SCAN_DEPTH} 层上限，已跳过 {}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    let dir_key = crate::batch_convert::path_dedup_key(&path);
+                    if seen_dirs.insert(dir_key) {
+                        subdirs.push((path, depth + 1));
+                    }
                 }
                 continue;
             }
@@ -406,6 +432,10 @@ pub fn scan_folder_files(
                 continue;
             }
             if !is_supported_spreadsheet(&path) {
+                continue;
+            }
+            let file_key = crate::batch_convert::path_dedup_key(&path);
+            if !seen_files.insert(file_key) {
                 continue;
             }
             if out.files.len() >= MAX_FOLDER_FILES {
@@ -1607,6 +1637,31 @@ pub fn execute_sources(
     )
 }
 
+fn compute_merge_security(
+    sources: &[MergeSource<'_>],
+) -> (Option<crate::crypto::EncryptionSettings>, bool) {
+    let mut single_enc: Option<crate::crypto::EncryptionSettings> = None;
+    let mut multiple_or_unknown = false;
+    for src in sources {
+        if let Some(enc) = src.book.encryption.as_ref().filter(|e| !e.is_default()) {
+            match &single_enc {
+                None => single_enc = Some(enc.clone()),
+                Some(prev) if prev.password != enc.password => {
+                    multiple_or_unknown = true;
+                }
+                Some(_) => {}
+            }
+        } else if src.book.host_has_open_password {
+            multiple_or_unknown = true;
+        }
+    }
+    if multiple_or_unknown {
+        (None, true)
+    } else {
+        (single_enc, false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_sources_with_base(
     sources: &[MergeSource<'_>],
@@ -1622,7 +1677,9 @@ fn execute_sources_with_base(
     ensure!(!sources.is_empty(), "请至少选择一张源工作表");
     ensure!(!ctl.is_cancelled(), "已取消合并");
 
-    match opts.mode {
+    let (inherited_encryption, host_has_open_password) = compute_merge_security(sources);
+
+    let mut result = match opts.mode {
         MergeMode::ByHeaderName => execute_by_header(
             sources,
             &mut dest_styles,
@@ -1683,10 +1740,13 @@ fn execute_sources_with_base(
             r.images = dest_assets;
             r
         }),
-    }
+    }?;
+    result.inherited_encryption = inherited_encryption;
+    result.host_has_open_password = host_has_open_password;
+    Ok(result)
 }
 
-/// 将 [`MergeResult`] 封装为独立的新工作簿（主题色转为实色、仅保留引用到的图片资产）。
+/// 将 [`MergeResult`] 封装为独立的新工作簿（主题色转为实色、仅保留引用到的图片资产，并传播打开密码策略）。
 pub fn build_detached_workbook(
     result: MergeResult,
     date_system: DateSystem,
@@ -1694,6 +1754,8 @@ pub fn build_detached_workbook(
 ) -> Workbook {
     let mut carrier = Workbook::new_blank();
     carrier.date_system = date_system;
+    carrier.encryption = result.inherited_encryption;
+    carrier.host_has_open_password = result.host_has_open_password;
     carrier.styles = result.styles;
     carrier.cell_images = result.images;
     let mut out = sheet_split::detached_workbook(&carrier, result.sheets);
@@ -1920,6 +1982,8 @@ fn execute_by_header(
         skipped_hidden,
         skipped_duplicates,
         warnings,
+        inherited_encryption: None,
+        host_has_open_password: false,
     })
 }
 
@@ -2159,6 +2223,8 @@ fn execute_by_position(
         skipped_hidden,
         skipped_duplicates,
         warnings,
+        inherited_encryption: None,
+        host_has_open_password: false,
     })
 }
 
@@ -2538,6 +2604,8 @@ fn execute_aggregate(
         skipped_hidden,
         skipped_duplicates: 0,
         warnings,
+        inherited_encryption: None,
+        host_has_open_password: false,
     })
 }
 
@@ -2595,7 +2663,8 @@ fn execute_combine_as_sheets(
 
     let mut out_sheets = Vec::with_capacity(sources.len());
     let mut total_rows = 0usize;
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
+    let mut media_sources: HashMap<usize, Option<crate::pic::MediaZipSource>> = HashMap::new();
 
     for src in sources {
         ensure!(!ctl.is_cancelled(), "已取消合并");
@@ -2696,24 +2765,38 @@ fn execute_combine_as_sheets(
         // 样式表重映射到目标工作簿
         remap_sheet_styles_into(&mut sheet, &src.book.styles, dest_styles);
 
-        // 延迟加载的外部浮动图片物化到内存（依次查 decrypted -> base_package -> path），避免保存时去目标 ZIP 里找不到部件
+        // 延迟加载的外部浮动图片通过统一 `open_media_zip_source()` 物化到内存
+        // （支持明文 `.xlsx`、解密缓存、`office_source` 归一化包、基准包与加密 OLE 容器），避免静默丢图。
         if !sheet.pictures.is_empty() {
-            let pkg_path = src
-                .book
-                .decrypted
-                .as_deref()
-                .or_else(|| src.book.base_package.as_ref().map(|b| b.path.as_path()))
-                .or(src.book.path.as_deref());
-            if let Some(src_path) = pkg_path {
-                for pic in &mut sheet.pictures {
-                    if pic.data.is_none() && !pic.part.is_empty() {
-                        if let Some(bytes) = crate::pic::read_part(src_path, &pic.part) {
-                            pic.data = Some(Arc::new(bytes));
+            const LOCAL_MEDIA_LIMIT: usize = 256 * 1024 * 1024;
+            let needs_hydrate = sheet
+                .pictures
+                .iter()
+                .any(|p| p.data.is_none() && !p.part.is_empty());
+            if needs_hydrate {
+                let book_key = src.book as *const Workbook as usize;
+                let media_src = media_sources
+                    .entry(book_key)
+                    .or_insert_with(|| src.book.open_media_zip_source());
+                if let Some(zip_src) = media_src.as_mut() {
+                    for pic in &mut sheet.pictures {
+                        if pic.data.is_none() && !pic.part.is_empty() {
+                            if let Some(bytes) = zip_src.read_part(&pic.part, LOCAL_MEDIA_LIMIT) {
+                                pic.data = Some(Arc::new(bytes));
+                            }
                         }
                     }
                 }
             }
+            let before_pics = sheet.pictures.len();
             sheet.pictures.retain(|p| p.data.is_some());
+            let dropped_pics = before_pics.saturating_sub(sheet.pictures.len());
+            if dropped_pics > 0 {
+                warnings.push(format!(
+                    "工作表「{} / {}」有 {dropped_pics} 张延迟浮动图片未能读取",
+                    src.book_label, orig_name
+                ));
+            }
             sheet.pictures_dirty = !sheet.pictures.is_empty();
         }
 
@@ -2791,6 +2874,8 @@ fn execute_combine_as_sheets(
         skipped_hidden: 0,
         skipped_duplicates: 0,
         warnings,
+        inherited_encryption: None,
+        host_has_open_password: false,
     })
 }
 
@@ -3550,5 +3635,222 @@ mod tests {
         let sh_agg = &agg.sheets[0];
         assert!(sh_agg.cols.size(0) >= crate::layout::DEFAULT_COL_W);
         assert!(sh_agg.cols.size(1) >= crate::layout::DEFAULT_COL_W);
+    }
+
+    #[test]
+    fn combine_as_sheets_hydrates_lazy_pictures_from_encrypted_xlsx_and_office_source() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = SplitControl::default();
+
+        // 1. 加密 .xlsx：移除 decrypted 缓存且 pic.data == None，验证通过 open_media_zip_source() 解密水合图片
+        let enc_path = dir.path().join("encrypted_pic.xlsx");
+        let mut enc_wb = Workbook::new_blank();
+        enc_wb.sheets[0].name = "机密图".into();
+        enc_wb.sheets[0].set(0, 0, text_cell("编号"));
+        enc_wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (1, 1, 3, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "EncPic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        enc_wb.sheets[0].pictures_dirty = true;
+        enc_wb.encryption = Some(crate::crypto::EncryptionSettings::new("secret99"));
+        crate::xlsx::save_atomic(&enc_path, &enc_wb).unwrap();
+
+        let mut loaded_enc =
+            crate::xlsx::load_with_password(&enc_path, "secret99").unwrap();
+        loaded_enc.decrypted = None;
+        loaded_enc.base_package = None;
+        for pic in &mut loaded_enc.sheets[0].pictures {
+            pic.data = None;
+        }
+        assert_eq!(loaded_enc.sheets[0].pictures.len(), 1);
+        assert!(loaded_enc.sheets[0].pictures[0].data.is_none());
+
+        // 2. office_source 归一化包：wb.path 指向非 xlsx 原文件（如 .ods/.xls），真实媒体位于 office_source.normalized
+        let norm_path = dir.path().join("normalized_office.xlsx");
+        let mut norm_wb = Workbook::new_blank();
+        norm_wb.sheets[0].name = "兼容图".into();
+        norm_wb.sheets[0].set(0, 0, text_cell("来源"));
+        norm_wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (1, 1, 3, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "OfficePic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        norm_wb.sheets[0].pictures_dirty = true;
+        crate::xlsx::save_atomic(&norm_path, &norm_wb).unwrap();
+
+        let dummy_xls = dir.path().join("legacy_source.xls");
+        std::fs::write(&dummy_xls, b"not-a-zip-cfb-placeholder").unwrap();
+        let mut office_wb = crate::xlsx::load(&norm_path).unwrap();
+        office_wb.path = Some(dummy_xls);
+        office_wb.decrypted = None;
+        office_wb.base_package = None;
+        office_wb.office_source = Some(Arc::new(crate::office_compat::Source {
+            original_digest: [0u8; 32],
+            normalized: norm_path.clone(),
+            has_normalized: true,
+            attachments: None,
+            native_properties: None,
+            simple_biff_source: false,
+            wps_origin: false,
+            password_mode: None,
+            delegated_full_rewrite: false,
+            _directory: None,
+        }));
+        for pic in &mut office_wb.sheets[0].pictures {
+            pic.data = None;
+        }
+
+        let sources = [
+            src("encrypted_pic.xlsx", "encrypted_pic", &loaded_enc, 0),
+            src("legacy_source.xls", "legacy_source", &office_wb, 0),
+        ];
+        let opts = MergeOptions {
+            mode: MergeMode::CombineAsSheets,
+            sheet_name_prefix: true,
+            ..Default::default()
+        };
+        let res = execute_sources(&sources, DateSystem::D1900, &opts, &ctl).unwrap();
+        assert_eq!(res.sheets.len(), 2);
+        assert!(res.warnings.is_empty(), "不应丢图告警：{:?}", res.warnings);
+        assert_eq!(
+            res.sheets[0].pictures.len(),
+            1,
+            "加密 .xlsx 延迟浮动图片必须被水合保留"
+        );
+        assert_eq!(
+            res.sheets[0].pictures[0].data.as_deref().map(Vec::as_slice),
+            Some(PNG_1X1)
+        );
+        assert_eq!(
+            res.sheets[1].pictures.len(),
+            1,
+            "office_source 延迟浮动图片必须被水合保留"
+        );
+        assert_eq!(
+            res.sheets[1].pictures[0].data.as_deref().map(Vec::as_slice),
+            Some(PNG_1X1)
+        );
+    }
+
+    #[test]
+    fn merge_build_detached_workbook_propagates_encryption_and_host_password() {
+        let ctl = SplitControl::default();
+
+        // 1. 单一打开密码来源 -> 新工作簿继承相同打开密码
+        let mut enc_a = make_book(vec![make_sheet("一月", 0, &[&["项", "金额"], &["A", "10"]])]);
+        enc_a.encryption = Some(crate::crypto::EncryptionSettings::new("pw-alpha"));
+        let plain_b = make_book(vec![make_sheet("二月", 0, &[&["项", "金额"], &["B", "20"]])]);
+        let res_single = execute_sources(
+            &[src("a.xlsx", "a", &enc_a, 0), src("b.xlsx", "b", &plain_b, 0)],
+            DateSystem::D1900,
+            &MergeOptions::default(),
+            &ctl,
+        )
+        .unwrap();
+        let out_single = build_detached_workbook(res_single, DateSystem::D1900, "合并".into());
+        assert_eq!(
+            out_single.encryption.as_ref().map(|e| e.password.as_str()),
+            Some("pw-alpha")
+        );
+        assert!(!out_single.host_has_open_password);
+
+        // 2. 协作受邀加密来源（host_has_open_password == true）-> 新工作簿保留 host_has_open_password
+        let mut guest_wb = make_book(vec![make_sheet("共享", 0, &[&["项", "金额"], &["C", "30"]])]);
+        guest_wb.host_has_open_password = true;
+        let res_guest = execute_sources(
+            &[src("shared.xlsx", "shared", &guest_wb, 0)],
+            DateSystem::D1900,
+            &MergeOptions::default(),
+            &ctl,
+        )
+        .unwrap();
+        let out_guest = build_detached_workbook(res_guest, DateSystem::D1900, "合并".into());
+        assert!(out_guest.encryption.is_none());
+        assert!(out_guest.host_has_open_password);
+
+        // 3. 两个不同打开密码来源 -> 不静默降级明文，标记 host_has_open_password 迫使保存前确认加密
+        let mut enc_b = make_book(vec![make_sheet("二月", 0, &[&["项", "金额"], &["D", "40"]])]);
+        enc_b.encryption = Some(crate::crypto::EncryptionSettings::new("pw-beta"));
+        let res_multi = execute_sources(
+            &[src("a.xlsx", "a", &enc_a, 0), src("b.xlsx", "b", &enc_b, 0)],
+            DateSystem::D1900,
+            &MergeOptions::default(),
+            &ctl,
+        )
+        .unwrap();
+        let out_multi = build_detached_workbook(res_multi, DateSystem::D1900, "合并".into());
+        assert!(out_multi.encryption.is_none());
+        assert!(out_multi.host_has_open_password);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_folder_files_handles_directory_junction_cycle_without_looping_or_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("a.xlsx"), b"x").unwrap();
+        std::fs::write(sub.join("b.csv"), b"k,v\n1,2\n").unwrap();
+
+        // 在 sub 下创建指回 root 的 NTFS 联接点环，以及指回 sub 的重复联接点
+        let loop_back = sub.join("loop_to_root");
+        let alias_sub = root.join("alias_sub");
+        let ok1 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &loop_back.to_string_lossy(),
+                &root.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        let ok2 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &alias_sub.to_string_lossy(),
+                &sub.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok1 && ok2, "creating NTFS junction for cycle test failed");
+
+        let ctl = SplitControl::default();
+        let scan = scan_folder_files(&root, true, &ctl).unwrap();
+        assert!(!scan.truncated);
+        assert_eq!(
+            scan.files.len(),
+            2,
+            "带联接点环与别名目录时每个文件最多只应扫入一次：{:?}",
+            scan.files
+        );
+        // 清理联接点避免 tempdir 删除异常
+        let _ = std::fs::remove_dir(&loop_back);
+        let _ = std::fs::remove_dir(&alias_sub);
     }
 }

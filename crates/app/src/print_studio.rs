@@ -1675,7 +1675,7 @@ impl SheetApp {
             test_on_step: None,
         });
         let state = self.print_studio.image_export.get_or_insert_with(Box::default);
-        state.bg_jobs.insert(doc_uid, job);
+        state.push_bg_job(job);
         self.status = crate::i18n::pick(
             "正在后台生成选区高清图并复制到剪贴板…",
             "Rendering selection HD image to clipboard in background…",
@@ -1768,7 +1768,7 @@ impl SheetApp {
             if let Some(job) = panel.job.take()
                 && let Some(st) = self.print_studio.image_export.as_mut()
             {
-                st.bg_jobs.insert(job.doc_uid, job);
+                st.push_bg_job(job);
             }
             return;
         }
@@ -1790,7 +1790,7 @@ impl SheetApp {
                 if let Some(job) = panel.job.take()
                     && let Some(st) = self.print_studio.image_export.as_mut()
                 {
-                    st.bg_jobs.insert(job.doc_uid, job);
+                    st.push_bg_job(job);
                 }
                 self.status = crate::i18n::pick(
                     "图片导出已转入后台运行，完成后将自动提示",
@@ -1810,43 +1810,91 @@ impl SheetApp {
                 }
             }
             crate::image_export::ImageExportEvent::StartSingleSave => {
-                let en = crate::i18n::is_en();
-                let default_name = crate::image_export::default_single_filename(
-                    &self.wb,
-                    self.sheet_idx,
-                    &panel.config,
-                );
-                let (filter_name, exts): (&str, &[&str]) = match panel.config.format {
-                    crate::image_export::ImageFormat::Png => (
-                        if en { "PNG Image" } else { "PNG 高清图片" },
-                        &["png"],
-                    ),
-                    crate::image_export::ImageFormat::Jpeg => (
-                        if en { "JPEG Image" } else { "JPEG 图片" },
-                        &["jpg", "jpeg"],
-                    ),
-                };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(&default_name)
-                    .add_filter(filter_name, exts)
-                    .save_file()
+                if self
+                    .print_studio
+                    .image_export
+                    .as_ref()
+                    .is_some_and(|st| {
+                        st.bg_job_count_for(self.doc_uid)
+                            >= crate::image_export::MAX_BG_JOBS_PER_DOC
+                    })
                 {
-                    if let Some(target) = self.selected_export_target(&path) {
-                        let view = self.image_export_view();
-                        panel.start_single_file(&view, target);
-                        ctx.request_repaint();
+                    panel.error = crate::i18n::pick(
+                        "当前工作簿已有过多图片导出任务正在后台运行，请等待部分完成后重试",
+                        "Too many background image exports running for this workbook; wait for one to finish",
+                    )
+                    .into();
+                } else {
+                    let en = crate::i18n::is_en();
+                    let default_name = crate::image_export::default_single_filename(
+                        &self.wb,
+                        self.sheet_idx,
+                        &panel.config,
+                    );
+                    let (filter_name, exts): (&str, &[&str]) = match panel.config.format {
+                        crate::image_export::ImageFormat::Png => (
+                            if en { "PNG Image" } else { "PNG 高清图片" },
+                            &["png"],
+                        ),
+                        crate::image_export::ImageFormat::Jpeg => (
+                            if en { "JPEG Image" } else { "JPEG 图片" },
+                            &["jpg", "jpeg"],
+                        ),
+                    };
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter(filter_name, exts)
+                        .save_file()
+                    {
+                        if let Some(target) = self.selected_export_target(&path) {
+                            let view = self.image_export_view();
+                            panel.start_single_file(&view, target);
+                            ctx.request_repaint();
+                        }
                     }
                 }
             }
             crate::image_export::ImageExportEvent::StartClipboardCopy => {
-                let view = self.image_export_view();
-                panel.start_clipboard(&view);
-                ctx.request_repaint();
+                if self
+                    .print_studio
+                    .image_export
+                    .as_ref()
+                    .is_some_and(|st| {
+                        st.bg_job_count_for(self.doc_uid)
+                            >= crate::image_export::MAX_BG_JOBS_PER_DOC
+                    })
+                {
+                    panel.error = crate::i18n::pick(
+                        "当前工作簿已有过多图片导出任务正在后台运行，请等待部分完成后重试",
+                        "Too many background image exports running for this workbook; wait for one to finish",
+                    )
+                    .into();
+                } else {
+                    let view = self.image_export_view();
+                    panel.start_clipboard(&view);
+                    ctx.request_repaint();
+                }
             }
             crate::image_export::ImageExportEvent::StartBatchFolder => {
-                let view = self.image_export_view();
-                panel.start_batch_folder(&view);
-                ctx.request_repaint();
+                if self
+                    .print_studio
+                    .image_export
+                    .as_ref()
+                    .is_some_and(|st| {
+                        st.bg_job_count_for(self.doc_uid)
+                            >= crate::image_export::MAX_BG_JOBS_PER_DOC
+                    })
+                {
+                    panel.error = crate::i18n::pick(
+                        "当前工作簿已有过多图片导出任务正在后台运行，请等待部分完成后重试",
+                        "Too many background image exports running for this workbook; wait for one to finish",
+                    )
+                    .into();
+                } else {
+                    let view = self.image_export_view();
+                    panel.start_batch_folder(&view);
+                    ctx.request_repaint();
+                }
             }
             crate::image_export::ImageExportEvent::OpenFile(path) => {
                 if let Err(err) = crate::image_export::open_file_in_shell(&path) {

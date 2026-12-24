@@ -723,6 +723,16 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn cancelled_file_sharing_change_does_not_block_native_xlsb_save() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let (mut wb, _) = load_xlsb(&src, false, None).unwrap();
+        wb.file_sharing_dirty = true;
+        let dir = tempfile::tempdir().unwrap();
+        stage(&src, &dir.path().join("out.xlsb"), &wb).expect("no policy is left to write");
+    }
+
+    #[test]
     fn xlsb_native_stage_numeric_and_text_edits_roundtrip_with_buffered_zip() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/office-compat/real.xlsb");

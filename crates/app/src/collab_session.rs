@@ -884,11 +884,12 @@ pub(crate) fn doc_room_has_every_edit(
             .is_some_and(|(uid, names, hidden)| {
                 *uid == doc_uid && *names == wb.names && *hidden == wb.hidden_names
             });
-    let wb_protection_covered = !wb.protection_dirty
-        || collab
-            .synced_wb_protection
-            .as_ref()
-            .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+    let wb_protection_covered = !wb.file_sharing_dirty
+        && (!wb.protection_dirty
+            || collab
+                .synced_wb_protection
+                .as_ref()
+                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection));
     let encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
         == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
         || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));

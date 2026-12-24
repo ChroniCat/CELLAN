@@ -1585,6 +1585,7 @@ impl DialogsState {
         self.security.resign_dialog = None;
         self.security.native_edit_dialog = None;
         self.security.enc_dlg = None;
+        self.security.file_sharing_dlg = None;
 
         self.collab_chart_app.tb_dlg = None;
         self.collab_chart_app.shape_studio_pending_undo = None;

@@ -72,6 +72,7 @@ struct SheetStamp {
     hidden_rev: u64,
     hidden_user_rev: u64,
     merges_rev: u64,
+    date_system: sheetcore::model::DateSystem,
     protection: Option<sheetcore::protection::SheetProtection>,
     protected_ranges_len: usize,
     tables_len: usize,
@@ -91,6 +92,7 @@ impl SheetStamp {
             hidden_rev: sh.hidden_rows.revision(),
             hidden_user_rev: sh.hidden_rows_user.revision(),
             merges_rev: sh.merges.revision(),
+            date_system: view.book.date_system,
             protection: sh.protection.clone(),
             protected_ranges_len: sh.protected_ranges.len(),
             tables_len: sh.tables.len(),
@@ -129,7 +131,11 @@ struct ScopeStamp {
     cell_rev: u64,
     style_rev: u64,
     hidden_rev: u64,
+    hidden_user_rev: u64,
     merges_rev: u64,
+    date_system: sheetcore::model::DateSystem,
+    has_filter: bool,
+    include_trailing_hidden: bool,
     active: (u32, u32),
     rects: Vec<Rect>,
     skip_header: bool,
@@ -138,6 +144,7 @@ struct ScopeStamp {
 struct ScopeInfo {
     scope: RowScope,
     columns: Vec<SplitColumn>,
+    has_filter_or_hidden: bool,
 }
 
 pub(super) struct CleanPanel {
@@ -154,6 +161,8 @@ pub(super) struct CleanPanel {
     pub insert_key_col: u32,
     pub insert_count_key: f64,
     pub insert_skip_header: bool,
+    pub insert_visible_only: bool,
+    insert_visible_user_set: bool,
     // Mode 3: 按条件批量删行
     pub delete_cond: DeleteCondKind,
     pub delete_col: u32,
@@ -162,6 +171,8 @@ pub(super) struct CleanPanel {
     pub case_sensitive: bool,
     pub delete_skip_header: bool,
     pub invert_delete: bool,
+    pub delete_visible_only: bool,
+    delete_visible_user_set: bool,
 
     scope_cache: Option<(ScopeStamp, Option<ScopeInfo>)>,
     preview: Option<Preview>,
@@ -185,6 +196,8 @@ impl CleanPanel {
             insert_key_col: active.1,
             insert_count_key: 1.0,
             insert_skip_header: true,
+            insert_visible_only: false,
+            insert_visible_user_set: false,
             delete_cond: DeleteCondKind::AllBlank,
             delete_col: active.1,
             text_match_kind: TextMatchKind::Contains,
@@ -192,6 +205,8 @@ impl CleanPanel {
             case_sensitive: false,
             delete_skip_header: true,
             invert_delete: false,
+            delete_visible_only: false,
+            delete_visible_user_set: false,
             scope_cache: None,
             preview: None,
             planning: None,
@@ -221,12 +236,19 @@ impl CleanPanel {
             return;
         };
         let skip_header = self.current_skip_header();
+        let include_trailing_hidden =
+            self.mode == CleanMode::DeleteRows && self.delete_cond == DeleteCondKind::HiddenByFilter;
+        let has_filter = sh.filter.is_some();
         let stamp = ScopeStamp {
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
             style_rev: sh.display_style_revision(),
             hidden_rev: sh.hidden_rows.revision(),
+            hidden_user_rev: sh.hidden_rows_user.revision(),
             merges_rev: sh.merges.revision(),
+            date_system: view.book.date_system,
+            has_filter,
+            include_trailing_hidden,
             active,
             rects: rects.to_vec(),
             skip_header,
@@ -238,16 +260,37 @@ impl CleanPanel {
             .scope_cache
             .as_ref()
             .is_none_or(|(s, _)| s.sheet_id != sh.identity);
-        let info = row_col_clean::resolve_row_scope(sh, active, rects).map(|scope| {
-            let columns = row_col_clean::scope_columns(
-                sh,
-                &view.book.styles,
-                view.book.date_system,
-                &scope,
-                skip_header,
-            );
-            ScopeInfo { scope, columns }
-        });
+        let default_visible = row_col_clean::default_visible_only(sh);
+        let has_filter_or_hidden =
+            has_filter || !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty();
+        if fresh_sheet {
+            self.insert_visible_only = default_visible;
+            self.delete_visible_only = default_visible;
+            self.insert_visible_user_set = false;
+            self.delete_visible_user_set = false;
+        } else {
+            if !self.insert_visible_user_set {
+                self.insert_visible_only = default_visible;
+            }
+            if !self.delete_visible_user_set {
+                self.delete_visible_only = default_visible;
+            }
+        }
+        let info = row_col_clean::resolve_row_scope_ex(sh, active, rects, include_trailing_hidden)
+            .map(|scope| {
+                let columns = row_col_clean::scope_columns(
+                    sh,
+                    &view.book.styles,
+                    view.book.date_system,
+                    &scope,
+                    skip_header,
+                );
+                ScopeInfo {
+                    scope,
+                    columns,
+                    has_filter_or_hidden,
+                }
+            });
         if let Some(info) = &info
             && !info.columns.is_empty()
         {
@@ -298,6 +341,7 @@ impl CleanPanel {
             header_row: scope.header_row,
             skip_header: self.insert_skip_header,
             kind,
+            visible_only: self.insert_visible_only,
         }
     }
 
@@ -328,6 +372,8 @@ impl CleanPanel {
             skip_header: self.delete_skip_header,
             condition,
             invert: self.invert_delete,
+            visible_only: self.delete_visible_only
+                && self.delete_cond != DeleteCondKind::HiddenByFilter,
         }
     }
 
@@ -806,6 +852,22 @@ impl CleanPanel {
                 ui_kit::checkbox(ui, &mut self.insert_skip_header, &label);
             });
         }
+        if self.scope_info().is_some_and(|s| s.has_filter_or_hidden) {
+            ui_kit::field(ui, "", |ui| {
+                if ui_kit::checkbox(
+                    ui,
+                    &mut self.insert_visible_only,
+                    pick(
+                        "仅处理可见行（跳过筛选与手动隐藏行）",
+                        "Visible rows only (skip filtered & hidden rows)",
+                    ),
+                )
+                .changed()
+                {
+                    self.insert_visible_user_set = true;
+                }
+            });
+        }
     }
 
     fn delete_body(&mut self, ui: &mut egui::Ui) {
@@ -900,6 +962,24 @@ impl CleanPanel {
                 ),
             );
         });
+        if self.delete_cond != DeleteCondKind::HiddenByFilter
+            && self.scope_info().is_some_and(|s| s.has_filter_or_hidden)
+        {
+            ui_kit::field(ui, "", |ui| {
+                if ui_kit::checkbox(
+                    ui,
+                    &mut self.delete_visible_only,
+                    pick(
+                        "仅处理可见行（保护筛选与手动隐藏行）",
+                        "Visible rows only (protect filtered & hidden rows)",
+                    ),
+                )
+                .changed()
+                {
+                    self.delete_visible_user_set = true;
+                }
+            });
+        }
     }
 
     fn scope_row(&self, ui: &mut egui::Ui) {
@@ -964,6 +1044,14 @@ impl CleanPanel {
                         ui_kit::dialog_section_title(ui, &header);
                         insert_sample_rows(ui, p);
                     });
+                }
+                if p.skipped_hidden > 0 {
+                    let line = if is_en() {
+                        format!("Skipped {} hidden row(s)", p.skipped_hidden)
+                    } else {
+                        format!("已跳过 {} 个隐藏行", p.skipped_hidden)
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(line).color(pal.text_weak)).wrap());
                 }
                 if view.room && p.single_spot().is_none() && !p.positions.is_empty() {
                     ui_kit::state_banner(
@@ -1197,6 +1285,13 @@ fn delete_sample_rows(ui: &mut egui::Ui, plan: &DeletePlan) {
 fn delete_warning_lines(plan: &DeletePlan) -> Vec<String> {
     let en = is_en();
     let mut lines = Vec::new();
+    if plan.skipped_hidden > 0 {
+        lines.push(if en {
+            format!("Protected {} hidden row(s) (visible rows only)", plan.skipped_hidden)
+        } else {
+            format!("已跳过并保护 {} 个隐藏行（仅处理可见行）", plan.skipped_hidden)
+        });
+    }
     if plan.partial_merges > 0 {
         lines.push(if en {
             format!(

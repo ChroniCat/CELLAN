@@ -322,6 +322,7 @@ fn is_synced_collab_guest_fast(
     }
     if wb.names_dirty
         || wb.protection_dirty
+        || wb.file_sharing_dirty
         || !wb.chart_edits.is_empty()
         || !wb.pivots.is_empty()
         || !wb.pivots_removed_parts.is_empty()

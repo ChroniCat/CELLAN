@@ -387,7 +387,8 @@ fn build_substitute_expr(cell_ref: &str, illegal: &[char]) -> String {
 }
 
 fn pick_absent_delimiter<'a>(keys: impl Iterator<Item = &'a str>) -> char {
-    const CANDIDATES: &[char] = &['|', '§', '¶', '~', '^', '\u{241F}', '\u{00B7}'];
+    // Never include `'~'`, `'*'`, or `'?'` because `MATCH(..., ..., 0)` treats them as wildcards/escapes.
+    const CANDIDATES: &[char] = &['|', '§', '¶', '^', '¦', '\u{241F}', '\u{00B7}'];
     let all: Vec<&str> = keys.collect();
     for &ch in CANDIDATES {
         if !all.iter().any(|k| k.contains(ch)) {
@@ -395,6 +396,37 @@ fn pick_absent_delimiter<'a>(keys: impl Iterator<Item = &'a str>) -> char {
         }
     }
     '\u{241F}'
+}
+
+/// Escape Excel `MATCH(..., ..., 0)` wildcard characters (`~`, `*`, `?`) via nested `SUBSTITUTE`
+/// so literal parent labels (e.g. `"1~3月"`, `"A*B"`, `"X?Y"`) match exact lookup keys instead
+/// of acting as wildcard patterns.
+fn build_match_literal_expr(expr: &str) -> String {
+    format!(
+        "SUBSTITUTE(SUBSTITUTE(SUBSTITUTE({expr},\"~\",\"~~\"),\"*\",\"~*\"),\"?\",\"~?\")"
+    )
+}
+
+#[inline]
+fn pivot_contains_cell(
+    p: &crate::pivot_engine::PivotTableModel,
+    sheet: usize,
+    r: u32,
+    c: u32,
+) -> bool {
+    if p.target_sheet != sheet {
+        return false;
+    }
+    if p.contains_cell(sheet, r, c) || p.anchor == (r, c) {
+        return true;
+    }
+    if p.last_meta.rect != (0, 0, 0, 0) && p.last_meta.contains(r, c) {
+        return true;
+    }
+    p.last_meta
+        .filter_buttons
+        .iter()
+        .any(|b| b.row == r && b.col == c)
 }
 
 // ============================================================================
@@ -711,6 +743,9 @@ pub fn build_tree_from_grouped(
             return Err("三级分组区域至少需要 2 行（首行为二级父项，下方为三级子项）".into());
         }
         let eff_a2 = sh23.used_bounds().map(|u| a2.min(u.2)).unwrap_or(a2);
+        if eff_a2 <= a1 {
+            return Err("三级分组区域没有子项数据".into());
+        }
         if eff_a2 - a1 >= MAX_CASCADE_SCAN_ROWS {
             return Err(format!(
                 "三级分组区域超过 {} 行上限",
@@ -889,7 +924,8 @@ fn plan_level2_names(
         .collect();
     let key_name = format!("{prefix}M2K");
     let val_name = format!("{prefix}M2V");
-    let formula = format!("=INDIRECT(INDEX({val_name},MATCH({anchor_l1_ref},{key_name},0)))");
+    let lookup_expr = build_match_literal_expr(&format!("{anchor_l1_ref}&\"\""));
+    let formula = format!("=INDIRECT(INDEX({val_name},MATCH({lookup_expr},{key_name},0)))");
     Level2NamingPlan {
         uses_index_match: true,
         formula,
@@ -969,9 +1005,9 @@ fn plan_level3_names(
     let key_name = format!("{prefix}M3K");
     let val_name = format!("{prefix}M3V");
     let delim_lit = quote_excel_str(&delim.to_string());
-    let formula = format!(
-        "=INDIRECT(INDEX({val_name},MATCH({anchor_l1_ref}&{delim_lit}&{anchor_l2_ref},{key_name},0)))"
-    );
+    let lookup_expr =
+        build_match_literal_expr(&format!("{anchor_l1_ref}&{delim_lit}&{anchor_l2_ref}"));
+    let formula = format!("=INDIRECT(INDEX({val_name},MATCH({lookup_expr},{key_name},0)))");
     Level3NamingPlan {
         uses_index_match: true,
         formula,
@@ -1200,7 +1236,7 @@ pub fn plan_cascade_validation(
             if !*allow_overwrite {
                 let occupied = hsh
                     .iter_rect_views(area_rect)
-                    .any(|(_, cell)| !cell.value().is_empty());
+                    .any(|(_, cell)| cell.has_formula() || !cell.value().is_empty());
                 if occupied {
                     return Err(format!(
                         "辅助区域 {} 已有数据，请更换空白区域或勾选允许覆盖",
@@ -1235,7 +1271,7 @@ pub fn plan_cascade_validation(
                     if wb
                         .pivots
                         .iter()
-                        .any(|p| p.target_sheet == *sheet && p.last_meta.contains(r, c))
+                        .any(|p| pivot_contains_cell(p, *sheet, r, c))
                         || wb
                             .external_pivots
                             .iter()
@@ -1464,11 +1500,10 @@ impl CascadeValidationIntent {
                     }
                 }
                 if wb.pivots.iter().any(|p| {
-                    p.target_sheet == batch.sheet
-                        && batch
-                            .writes
-                            .iter()
-                            .any(|w| p.last_meta.contains(w.row, w.col))
+                    batch
+                        .writes
+                        .iter()
+                        .any(|w| pivot_contains_cell(p, batch.sheet, w.row, w.col))
                 }) {
                     return Err(TxError::WriteBlocked);
                 }
@@ -1641,8 +1676,47 @@ impl CascadeValidationDelta {
             .sheets
             .iter()
             .position(|s| s.identity == self.target_sheet_id)
-            .or_else(|| (self.target_sheet < wb.sheets.len()).then_some(self.target_sheet))
+            .or_else(|| {
+                (self.target_sheet_id == 0 && self.target_sheet < wb.sheets.len())
+                    .then_some(self.target_sheet)
+            })
             .ok_or(TxError::InvalidSheet)?;
+
+        // Defensive protection & workbook structure checks BEFORE any mutation so direct replay
+        // callers or reordered sheets can never bypass protection.
+        if wb.sheets[target_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet)
+        {
+            return Err(TxError::WriteBlocked);
+        }
+        let resolved_helper_si = match &self.helper {
+            CascadeHelperUndo::AppendedSheet { .. } => {
+                if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    return Err(TxError::WriteBlocked);
+                }
+                None
+            }
+            CascadeHelperUndo::AreaCells {
+                sheet, sheet_id, ..
+            } => {
+                let h_si = wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == *sheet_id)
+                    .or_else(|| (*sheet_id == 0 && *sheet < wb.sheets.len()).then_some(*sheet))
+                    .ok_or(TxError::InvalidSheet)?;
+                if wb.sheets[h_si]
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                {
+                    return Err(TxError::WriteBlocked);
+                }
+                Some(h_si)
+            }
+        };
 
         let mut touched_sheets = vec![target_idx];
         let mut structural = false;
@@ -1660,17 +1734,11 @@ impl CascadeValidationDelta {
                     coord_changed = true;
                 }
                 CascadeHelperUndo::AreaCells {
-                    sheet,
-                    sheet_id,
                     deltas,
                     before_rich,
+                    ..
                 } => {
-                    let h_si = wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.identity == *sheet_id)
-                        .or_else(|| (*sheet < wb.sheets.len()).then_some(*sheet))
-                        .ok_or(TxError::InvalidSheet)?;
+                    let h_si = resolved_helper_si.ok_or(TxError::InvalidSheet)?;
                     let hsh = &mut wb.sheets[h_si];
                     for d in deltas.iter() {
                         hsh.restore_cell_from_history(d.row, d.col, Some(d.after.clone()), None);
@@ -1719,17 +1787,11 @@ impl CascadeValidationDelta {
                     }
                 }
                 CascadeHelperUndo::AreaCells {
-                    sheet,
-                    sheet_id,
                     deltas,
                     before_rich,
+                    ..
                 } => {
-                    let h_si = wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.identity == *sheet_id)
-                        .or_else(|| (*sheet < wb.sheets.len()).then_some(*sheet))
-                        .ok_or(TxError::InvalidSheet)?;
+                    let h_si = resolved_helper_si.ok_or(TxError::InvalidSheet)?;
                     let hsh = &mut wb.sheets[h_si];
                     for d in deltas.iter().rev() {
                         hsh.restore_cell_from_history(d.row, d.col, Some(d.before.clone()), None);
@@ -1758,9 +1820,32 @@ impl CascadeValidationDelta {
                 .position(|s| s.identity == self.target_sheet_id)
                 .unwrap_or(0)
                 .min(wb.sheets.len().saturating_sub(1));
-            Some((live_target, 0, 0))
+            // 停在规则所在位置，不要跳到 A1。
+            let (row, col) = self
+                .dv_after
+                .iter()
+                .find(|d| !self.dv_before.contains(d))
+                .and_then(|d| d.ranges.first())
+                .map_or((0, 0), |&(r1, c1, _, _)| (r1, c1));
+            Some((live_target, row, col))
         } else {
             None
+        };
+
+        let revision_deltas = match (&self.helper, resolved_helper_si) {
+            (CascadeHelperUndo::AreaCells { sheet, deltas, .. }, Some(h_si)) if h_si != *sheet => {
+                let remapped: Vec<CellDelta> = deltas
+                    .iter()
+                    .map(|d| {
+                        let mut c = d.clone();
+                        c.sheet = h_si;
+                        c
+                    })
+                    .collect();
+                Arc::new(remapped)
+            }
+            (CascadeHelperUndo::AreaCells { deltas, .. }, _) => Arc::clone(deltas),
+            (CascadeHelperUndo::AppendedSheet { .. }, _) => Arc::default(),
         };
 
         wb.dirty = true;
@@ -1771,10 +1856,7 @@ impl CascadeValidationDelta {
             coord_changed,
             structural,
             detached_sources: false,
-            revision_deltas: match &self.helper {
-                CascadeHelperUndo::AreaCells { deltas, .. } => Arc::clone(deltas),
-                CascadeHelperUndo::AppendedSheet { .. } => Arc::default(),
-            },
+            revision_deltas,
             touched_sheets,
             new_focus,
             external_ref_changes: Vec::new(),
@@ -1852,6 +1934,60 @@ pub fn dv_same_sheet_parent_cells(
         }
     }
     coords
+}
+
+/// Returns `true` when `(pr, pc)` is referenced as an upstream parent cell by any dynamic/cascade
+/// list validation rule on sheet `si` (including rules where `cascade_clear` is unchecked).
+pub fn is_cascade_parent_cell(wb: &Workbook, si: usize, pr: u32, pc: u32) -> bool {
+    let Some(sh) = wb.sheets.get(si) else {
+        return false;
+    };
+    for dv in &sh.dv {
+        if dv.kind != DvKind::List || dv.ranges.is_empty() {
+            continue;
+        }
+        let expr = dv.f1.trim().trim_start_matches('=').trim();
+        if expr.is_empty()
+            || crate::dv::inline_list_literal(&dv.f1).is_some()
+            // 向导生成的来源公式都引用 `_LD<n>_` 名称；用户自己写的 INDIRECT 规则不改变录入方式。
+            || (!dv.cascade_clear && !expr.contains("_LD"))
+        {
+            continue;
+        }
+        let Ok(ast) = crate::formula::parse(expr) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        collect_same_sheet_refs(&ast, &sh.name, &mut refs);
+        if refs.is_empty() {
+            continue;
+        }
+        for &(r1, c1, r2, c2) in &dv.ranges {
+            let ar = r1 as i64;
+            let ac = c1 as i64;
+            for re in &refs {
+                let row_hits = if re.row_abs {
+                    re.row == pr as i64
+                } else {
+                    let cr = pr as i64 - (re.row - ar);
+                    cr >= r1 as i64 && cr <= r2 as i64
+                };
+                if !row_hits {
+                    continue;
+                }
+                let col_hits = if re.col_abs {
+                    re.col == pc as i64
+                } else {
+                    let cc = pc as i64 - (re.col - ac);
+                    cc >= c1 as i64 && cc <= c2 as i64
+                };
+                if col_hits {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` when `dv` is a dynamic/cascade list whose parent cell(s) on the same sheet
@@ -2350,5 +2486,399 @@ mod tests {
         delta.replay(&mut wb, true).unwrap();
         assert!(!wb.sheets[0].rich.contains_key(&(1, 10)));
         assert_eq!(wb.display_cell(0, 1, 10), "华东");
+    }
+
+    #[test]
+    fn cascade_wildcard_numeric_boolean_and_no_tilde_delimiter_work_in_index_match() {
+        // 1) `pick_absent_delimiter` must never choose `'~'`, `'*'`, or `'?'` even when |, §, ¶ are present.
+        let delim = pick_absent_delimiter(["a|b", "c§d", "e¶f"].into_iter());
+        assert!(!matches!(delim, '~' | '*' | '?'), "got wildcard delimiter {delim:?}");
+
+        // 2) Wildcard labels ("1~3月", "AXB", "A*B", "X?Y"), numeric ("2026"), and boolean ("TRUE")
+        //    under the INDEX/MATCH fallback path (forced by "A-B" vs "A B" collision).
+        let mut wb = Workbook::new_blank();
+        let rows = [
+            ("AXB", "普通AXB", "明细1"),
+            ("A*B", "星号子项", "星号三级"),
+            ("1~3月", "波浪子项", "波浪三级"),
+            ("X?Y", "问号子项", "问号三级"),
+            ("2026", "数字子项", "数字三级"),
+            ("TRUE", "布尔子项", "布尔三级"),
+            ("A-B", "横杠子项", "横杠三级"),
+            ("A B", "空格子项", "空格三级"),
+        ];
+        for (r, (a, b, c)) in rows.iter().enumerate() {
+            put_text(&mut wb.sheets[0], r as u32, 0, a);
+            put_text(&mut wb.sheets[0], r as u32, 1, b);
+            put_text(&mut wb.sheets[0], r as u32, 2, c);
+        }
+        let tree = build_tree_from_detail(
+            &wb,
+            &DetailSourceSpec {
+                sheet: 0,
+                rect: (0, 0, (rows.len() - 1) as u32, 2),
+                has_header: false,
+                col_l1: 0,
+                col_l2: 1,
+                col_l3: Some(2),
+            },
+        )
+        .unwrap();
+        let opts = CascadeApplyOptions {
+            target_sheet: 0,
+            range_l1: (0, 4, 5, 4),
+            range_l2: (0, 5, 5, 5),
+            range_l3: Some((0, 6, 5, 6)),
+            helper: CascadeHelperPlacement::NewHiddenSheet {
+                name: "通配符联动".into(),
+            },
+            cascade_clear: true,
+            pill_style: false,
+            allow_blank: true,
+            show_dropdown: true,
+        };
+        let (intent, preview) = plan_cascade_validation(&wb, &tree, &opts).unwrap();
+        assert!(preview.uses_index_match_l2);
+        assert!(preview.uses_index_match_l3);
+        intent.apply(&mut wb).unwrap();
+
+        let dv2 = crate::dv::find(&wb.sheets[0].dv, 0, 5).unwrap().clone();
+        let dv3 = crate::dv::find(&wb.sheets[0].dv, 0, 6).unwrap().clone();
+
+        for (p1, p2, p3) in [
+            ("A*B", "星号子项", "星号三级"),
+            ("1~3月", "波浪子项", "波浪三级"),
+            ("X?Y", "问号子项", "问号三级"),
+        ] {
+            put_text(&mut wb.sheets[0], 0, 4, p1);
+            assert_eq!(
+                crate::dv::list_items_wb(&wb, 0, &dv2, 0, 5).as_deref(),
+                Some(&[p2.to_string()][..]),
+                "L2 mismatch for wildcard parent {p1:?}"
+            );
+            put_text(&mut wb.sheets[0], 0, 5, p2);
+            assert_eq!(
+                crate::dv::list_items_wb(&wb, 0, &dv3, 0, 6).as_deref(),
+                Some(&[p3.to_string()][..]),
+                "L3 mismatch for wildcard parent {p1:?}/{p2:?}"
+            );
+        }
+
+        // Literal "*" typed into L1 must NOT spuriously match "AXB" via wildcard expansion!
+        put_text(&mut wb.sheets[0], 0, 4, "*");
+        assert_eq!(
+            crate::dv::list_items_wb(&wb, 0, &dv2, 0, 5).unwrap_or_default(),
+            Vec::<String>::new(),
+            "raw wildcard '*' must not match non-literal keys"
+        );
+
+        // Numeric scalar 2026 and Boolean scalar TRUE in L1 must coerce via `&""` and match!
+        wb.sheets[0].set(
+            0,
+            4,
+            Cell {
+                value: Value::Number(2026.0),
+                formula: None,
+            },
+        );
+        assert_eq!(
+            crate::dv::list_items_wb(&wb, 0, &dv2, 0, 5).as_deref(),
+            Some(&["数字子项".to_string()][..])
+        );
+        wb.sheets[0].set(
+            0,
+            4,
+            Cell {
+                value: Value::Bool(true),
+                formula: None,
+            },
+        );
+        assert_eq!(
+            crate::dv::list_items_wb(&wb, 0, &dv2, 0, 5).as_deref(),
+            Some(&["布尔子项".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn build_tree_from_grouped_empty_l3_below_used_bounds_returns_err_without_underflow() {
+        let mut wb = Workbook::new_blank();
+        put_text(&mut wb.sheets[0], 0, 0, "华东");
+        put_text(&mut wb.sheets[0], 1, 0, "上海");
+        // Sheet used_bounds ends at row 1; rect_l23 starts at row 10 (> used_bounds.2) -> eff_a2 < a1!
+        let err = build_tree_from_grouped(
+            &wb,
+            &GroupedSourceSpec {
+                sheet: 0,
+                rect_l12: (0, 0, 1, 0),
+                rect_l23: Some((0, (10, 4, 20, 6))),
+            },
+        )
+        .expect_err("empty L3 region below used_bounds must return clean error without underflow");
+        assert!(
+            err.contains("三级分组区域没有子项数据"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_cascade_validation_rejects_empty_cached_formula_and_unrefreshed_pivot_rect() {
+        let mut wb = detail_workbook();
+        let tree = build_tree_from_detail(
+            &wb,
+            &DetailSourceSpec {
+                sheet: 0,
+                rect: (0, 0, 5, 1),
+                has_header: true,
+                col_l1: 0,
+                col_l2: 1,
+                col_l3: None,
+            },
+        )
+        .unwrap();
+        let opts = CascadeApplyOptions {
+            target_sheet: 0,
+            range_l1: (1, 4, 5, 4),
+            range_l2: (1, 5, 5, 5),
+            range_l3: None,
+            helper: CascadeHelperPlacement::ExistingArea {
+                sheet: 0,
+                start_row: 2,
+                start_col: 10,
+                allow_overwrite: false,
+            },
+            cascade_clear: true,
+            pill_style: false,
+            allow_blank: true,
+            show_dropdown: true,
+        };
+
+        // 1) Formula cell with Value::Empty cache (e.g. manual calc mode) must NOT be treated as empty!
+        wb.sheets[0].set(
+            2,
+            10,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=1+1".into()),
+            },
+        );
+        assert!(
+            plan_cascade_validation(&wb, &tree, &opts).is_err(),
+            "allow_overwrite=false must reject helper area containing formula with empty cache"
+        );
+        wb.sheets[0].set(2, 10, Cell::default());
+
+        // 2) Unrefreshed PivotTableModel whose `rect` overlaps helper area while `last_meta` is default
+        //    must be rejected by BOTH `plan_cascade_validation` AND `CascadeValidationIntent::preflight`.
+        let (intent_before_pivot, _) = plan_cascade_validation(&wb, &tree, &opts).unwrap();
+        let pivot = crate::pivot_engine::PivotTableModel {
+            id: 1,
+            name: "Pivot1".into(),
+            source_sheet: "Sheet1".into(),
+            source_sheet_id: Some(wb.sheets[0].identity),
+            target_sheet: 0,
+            anchor: (2, 10),
+            rect: (2, 10, 6, 12),
+            spec: crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 5, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: Default::default(),
+            },
+            options: Default::default(),
+            last_source_rev: 0,
+            imported_part: None,
+            imported_cache: None,
+            source_name: None,
+            modified: false,
+            preserved_formats_xml: None,
+            preserved_cf_xml: None,
+            preserved_chart_formats_xml: None,
+            last_meta: Default::default(),
+        };
+        wb.pivots.push(pivot);
+        assert!(
+            plan_cascade_validation(&wb, &tree, &opts).is_err(),
+            "plan_cascade_validation must block overlap with unrefreshed pivot rect"
+        );
+        assert_eq!(
+            intent_before_pivot.preflight(&wb),
+            Err(TxError::WriteBlocked),
+            "preflight must block overlap with unrefreshed pivot rect"
+        );
+
+        // Meanwhile an area at (0, 20) outside pivot rect (2,10,6,12) must NOT be falsely blocked by
+        // default `last_meta.rect == (0,0,0,0)`!
+        let opts_far = CascadeApplyOptions {
+            helper: CascadeHelperPlacement::ExistingArea {
+                sheet: 0,
+                start_row: 0,
+                start_col: 0,
+                allow_overwrite: true,
+            },
+            ..opts
+        };
+        assert!(
+            plan_cascade_validation(&wb, &tree, &opts_far).is_ok(),
+            "unrefreshed pivot at (2,10,6,12) must not falsely block unrelated (0,0)"
+        );
+    }
+
+    #[test]
+    fn cascade_validation_undo_after_sheet_reorder_enforces_protection_and_returns_new_focus() {
+        let mut wb = detail_workbook();
+        let target_id = wb.sheets[0].identity;
+        let tree = build_tree_from_detail(
+            &wb,
+            &DetailSourceSpec {
+                sheet: 0,
+                rect: (0, 0, 5, 1),
+                has_header: true,
+                col_l1: 0,
+                col_l2: 1,
+                col_l3: None,
+            },
+        )
+        .unwrap();
+        let opts = CascadeApplyOptions {
+            target_sheet: 0,
+            range_l1: (1, 4, 5, 4),
+            range_l2: (1, 5, 5, 5),
+            range_l3: None,
+            helper: CascadeHelperPlacement::NewVisibleSheet {
+                name: "联动辅表".into(),
+            },
+            cascade_clear: true,
+            pill_style: false,
+            allow_blank: true,
+            show_dropdown: true,
+        };
+        let (intent, _) = plan_cascade_validation(&wb, &tree, &opts).unwrap();
+        let mut undo = crate::undo::UndoStack::new();
+        let commit = crate::tx::WorkbookTx::execute(
+            &mut wb,
+            crate::tx::TxIntent::CascadeValidation(Box::new(intent)),
+            (0, 1, 4),
+        )
+        .unwrap();
+        let applied_delta = match &commit.delta {
+            crate::tx::TxDelta::CascadeValidation(d) => (**d).clone(),
+            other => panic!("expected CascadeValidation delta, got {other:?}"),
+        };
+        undo.push_tx(commit);
+        assert_eq!(wb.sheets.len(), 2);
+
+        // Reorder sheets by inserting a new sheet at index 0 -> original target sheet moves 0 -> 1!
+        assert!(crate::sheet_ops::insert_sheet(
+            &mut wb,
+            0,
+            Sheet::new("前置表")
+        ));
+        assert_eq!(wb.sheets[1].identity, target_id);
+
+        // Protect moved target sheet (now at index 1): Undo MUST be blocked by both UndoStack and direct replay!
+        wb.sheets[1].protection = Some(crate::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        assert!(
+            undo.check_next_protection(&wb, false, |_, _| false).is_err(),
+            "H18: check_protection must locate target sheet by identity after reorder"
+        );
+        assert!(
+            undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "H18: undo_workbook must refuse to bypass moved protected sheet"
+        );
+        assert!(
+            matches!(
+                applied_delta.replay(&mut wb, false),
+                Err(TxError::WriteBlocked)
+            ),
+            "H18: direct CascadeValidationDelta::replay must enforce target sheet protection"
+        );
+        assert_eq!(wb.sheets.len(), 3);
+        assert!(!wb.sheets[1].dv.is_empty());
+
+        // Unprotect sheet 1, lock workbook structure -> both UndoStack and direct replay must refuse!
+        wb.sheets[1].protection = None;
+        wb.protection = Some(crate::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(undo.check_next_protection(&wb, false, |_, _| false).is_err());
+        assert!(
+            matches!(
+                applied_delta.replay(&mut wb, false),
+                Err(TxError::WriteBlocked)
+            ),
+            "H18: direct CascadeValidationDelta::replay must enforce workbook lock_structure"
+        );
+
+        // Unlock workbook structure -> Undo succeeds and returns M9 `fx.new_focus` = (1, 1, 4)!
+        wb.protection = None;
+        let undone = undo
+            .undo_workbook(&mut wb, |_, _, _, _| true)
+            .expect("undo must succeed once unlocked");
+        assert_eq!(
+            undone.focus,
+            (1, 1, 4),
+            "M9: TxDelta::CascadeValidation undo must forward fx.new_focus for live target sheet"
+        );
+        assert_eq!(wb.sheets.len(), 2);
+        assert!(wb.sheets[1].dv.is_empty());
+        assert!(wb.names.is_empty());
+
+        // Also verify AreaCells helper sheet protection after reordering helper sheet!
+        let mut wb2 = detail_workbook();
+        wb2.sheets.push(Sheet::new("辅助区表"));
+        let helper_id = wb2.sheets[1].identity;
+        let opts_area = CascadeApplyOptions {
+            target_sheet: 0,
+            range_l1: (1, 4, 5, 4),
+            range_l2: (1, 5, 5, 5),
+            range_l3: None,
+            helper: CascadeHelperPlacement::ExistingArea {
+                sheet: 1,
+                start_row: 0,
+                start_col: 0,
+                allow_overwrite: true,
+            },
+            cascade_clear: true,
+            pill_style: false,
+            allow_blank: true,
+            show_dropdown: true,
+        };
+        let (intent2, _) = plan_cascade_validation(&wb2, &tree, &opts_area).unwrap();
+        let mut undo2 = crate::undo::UndoStack::new();
+        let commit2 = crate::tx::WorkbookTx::execute(
+            &mut wb2,
+            crate::tx::TxIntent::CascadeValidation(Box::new(intent2)),
+            (0, 1, 4),
+        )
+        .unwrap();
+        let delta2_clone = match &commit2.delta {
+            crate::tx::TxDelta::CascadeValidation(d) => (**d).clone(),
+            other => panic!("expected CascadeValidation delta, got {other:?}"),
+        };
+        undo2.push_tx(commit2);
+        // Move helper sheet from index 1 to index 2 by inserting a sheet at index 0.
+        assert!(crate::sheet_ops::insert_sheet(&mut wb2, 0, Sheet::new("前置2")));
+        assert_eq!(wb2.sheets[2].identity, helper_id);
+        wb2.sheets[2].protection = Some(crate::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        assert!(
+            undo2.check_next_protection(&wb2, false, |_, _| false).is_err(),
+            "H18: moved protected helper sheet must block AreaCells undo"
+        );
+        assert!(
+            matches!(
+                delta2_clone.replay(&mut wb2, false),
+                Err(TxError::WriteBlocked)
+            ),
+            "H18: direct replay must block moved protected helper sheet"
+        );
     }
 }

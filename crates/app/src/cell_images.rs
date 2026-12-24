@@ -367,46 +367,84 @@ impl SheetApp {
             return count;
         }
 
-        let mut inserted = 0usize;
+        let mut cell_writes = Vec::with_capacity(count);
+        let mut added_cell_images = sheetcore::cell_images::Assets::new();
+        let mut local_ids: std::collections::BTreeMap<String, Arc<Vec<u8>>> = self
+            .wb
+            .cell_images
+            .iter()
+            .map(|(k, v)| (k.clone(), v.data.clone()))
+            .collect();
         for (&target, asset) in targets.iter().zip(loaded.into_iter()) {
-            match self.insert_cell_image_at(target, asset) {
-                Ok(()) => inserted += 1,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e.to_string());
-                    }
-                }
+            let base = allocate_cell_image_id(&self.wb, &asset);
+            let mut id = base.clone();
+            let mut suffix = 1u32;
+            while local_ids
+                .get(&id)
+                .is_some_and(|existing| existing.as_slice() != asset.data.as_slice())
+            {
+                id = format!("{base}_{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
+            local_ids
+                .entry(id.clone())
+                .or_insert_with(|| asset.data.clone());
+            let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+            let cell = sheetcore::model::Cell {
+                formula: Some(formula.into()),
+                value: sheetcore::model::Value::Text(asset.alt.clone().into()),
+            };
+            cell_writes.push(sheetcore::tx::CellWrite::cell(target.0, target.1, cell));
+            added_cell_images.entry(id).or_insert(asset);
+        }
+        let label = if count == 1 {
+            "插入单元格图片".to_owned()
+        } else {
+            format!("批量插入 {count} 张单元格图片")
+        };
+        let intent = sheetcore::image_batch::ImageBatchIntent {
+            sheet: self.sheet_idx,
+            label,
+            cell_writes,
+            added_cell_images,
+            retire_cell_image_ids: Vec::new(),
+            pictures_after: None,
+            hydrated_before_pictures: None,
+            row_heights: Vec::new(),
+        };
+        match self.execute_image_batch_tx(intent, (self.sheet_idx, first_target.0, first_target.1))
+        {
+            Ok(_) => {
+                self.sel = first_target;
+                self.sel_end = first_target;
+                self.doc.view.extra_sel.clear();
+                self.clear_canvas_focus();
+                self.status = if count == 1 && failed == 0 {
+                    format!(
+                        "已将图片嵌入单元格 {}（可撤销）",
+                        crate::cell_name(first_target.0, first_target.1)
+                    )
+                } else if failed == 0 {
+                    format!(
+                        "已从 {} 起嵌入 {} 张单元格图片（可撤销）",
+                        crate::cell_name(first_target.0, first_target.1),
+                        count
+                    )
+                } else {
+                    format!(
+                        "已从 {} 起嵌入 {} 张单元格图片（{} 张失败，可撤销）",
+                        crate::cell_name(first_target.0, first_target.1),
+                        count,
+                        failed
+                    )
+                };
+                count
+            }
+            Err(e) => {
+                self.status = e.message().to_owned();
+                0
             }
         }
-        if inserted > 0 {
-            self.sel = first_target;
-            self.sel_end = first_target;
-            self.doc.view.extra_sel.clear();
-            self.clear_canvas_focus();
-            let total_failed = paths.len().saturating_sub(inserted);
-            self.status = if inserted == 1 && total_failed == 0 {
-                format!(
-                    "已将图片嵌入单元格 {}（可撤销）",
-                    crate::cell_name(first_target.0, first_target.1)
-                )
-            } else if total_failed == 0 {
-                format!(
-                    "已从 {} 起嵌入 {} 张单元格图片（可撤销）",
-                    crate::cell_name(first_target.0, first_target.1),
-                    inserted
-                )
-            } else {
-                format!(
-                    "已从 {} 起嵌入 {} 张单元格图片（{} 张失败，可撤销）",
-                    crate::cell_name(first_target.0, first_target.1),
-                    inserted,
-                    total_failed
-                )
-            };
-        } else if let Some(err) = first_err {
-            self.status = err;
-        }
-        inserted
     }
     pub(super) fn enable_image_links(&mut self) {
         self.caches.image_links.allowed.insert(self.doc_uid);
@@ -599,7 +637,7 @@ impl SheetApp {
     /// Pre-verified commit entry for Tool 1 (Batch Match & Insert).
     pub(crate) fn commit_prepared_match_images(
         &mut self,
-        prepared: worker::PreparedMatchCommit,
+        mut prepared: worker::PreparedMatchCommit,
     ) -> std::result::Result<String, String> {
         if !prepared
             .stamp
@@ -642,47 +680,47 @@ impl SheetApp {
             format!("（{} 张解码失败已跳过）", prepared.failed_items.len())
         };
 
-        if self.net.is_some() {
-            match prepared.mode {
-                sheetcore::image_batch::BatchInsertMode::Embedded => {
-                    if !prepared.intent.row_heights.is_empty() {
-                        return Err(
-                            "协作模式下插图暂不支持同时自动调整行高，请取消勾选后重试".into(),
-                        );
-                    }
-                    self.submit_cell_image_batch_in_room(
-                        sheet,
-                        prepared.intent.cell_writes,
-                        prepared.intent.added_cell_images,
-                    )?;
-                    let msg = format!(
-                        "已提交协作批量插入 {} 张单元格图片，等待主持人确认…{failed_tail}",
-                        prepared.inserted_count
-                    );
-                    self.status = msg.clone();
-                    return Ok(msg);
-                }
-                sheetcore::image_batch::BatchInsertMode::Floating => {
-                    let Some((after_pics, _)) = prepared.intent.pictures_after else {
-                        return Err("没有可插入的浮动图片".into());
-                    };
-                    let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
-                        &self.wb,
-                        sheet,
-                        &after_pics,
-                        Vec::new(),
-                        &prepared.intent.label,
-                    )
-                    .map_err(|e| e.message())?;
-                    self.submit_canvas_objects_in_room(patch)?;
-                    let msg = format!(
-                        "已提交协作批量插入 {} 张浮动图片，等待主持人确认…{failed_tail}",
-                        prepared.inserted_count
-                    );
-                    self.status = msg.clone();
-                    return Ok(msg);
-                }
+        if prepared.mode == sheetcore::image_batch::BatchInsertMode::Floating {
+            if prepared.appended_pictures.is_empty() {
+                return Err("没有可插入的浮动图片".into());
             }
+            let mut after_pics = self.wb.sheet(sheet).pictures.clone();
+            after_pics.extend(std::mem::take(&mut prepared.appended_pictures));
+            if self.net.is_some() {
+                let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+                    &self.wb,
+                    sheet,
+                    &after_pics,
+                    Vec::new(),
+                    &prepared.intent.label,
+                )
+                .map_err(|e| e.message())?;
+                self.submit_canvas_objects_in_room(patch)?;
+                let msg = format!(
+                    "已提交协作批量插入 {} 张浮动图片，等待主持人确认…{failed_tail}",
+                    prepared.inserted_count
+                );
+                self.status = msg.clone();
+                return Ok(msg);
+            }
+            prepared.intent.pictures_after = Some((after_pics, Vec::new()));
+        } else if self.net.is_some() {
+            if !prepared.intent.row_heights.is_empty() {
+                return Err(
+                    "协作模式下插图暂不支持同时自动调整行高，请取消勾选后重试".into(),
+                );
+            }
+            self.submit_cell_image_batch_in_room(
+                sheet,
+                prepared.intent.cell_writes,
+                prepared.intent.added_cell_images,
+            )?;
+            let msg = format!(
+                "已提交协作批量插入 {} 张单元格图片，等待主持人确认…{failed_tail}",
+                prepared.inserted_count
+            );
+            self.status = msg.clone();
+            return Ok(msg);
         }
 
         let focus = coords
@@ -709,7 +747,7 @@ impl SheetApp {
     /// Pre-verified commit entry for Tool 2 (Floating <-> Embedded Atomic Conversion).
     pub(crate) fn commit_prepared_convert_images(
         &mut self,
-        prepared: worker::PreparedConvertCommit,
+        mut prepared: worker::PreparedConvertCommit,
     ) -> std::result::Result<String, String> {
         if !prepared
             .stamp
@@ -736,59 +774,59 @@ impl SheetApp {
             return Err(self.status.clone());
         }
 
-        if self.net.is_some() {
-            match prepared.direction {
-                sheetcore::image_batch::ConvertDirection::FloatingToEmbedded => {
-                    if prepared.converted_count == 1
-                        && let Some(single) = prepared.single_collab_embed
-                    {
-                        let patch =
-                            sheetcore::canvas_sync::CanvasObjectsPatch::prepare_embed_picture_to_cell(
-                                &self.wb,
-                                sheet,
-                                single.pic_index,
-                                single.anchor,
-                                single.image_id,
-                                single.image_asset,
-                                &prepared.intent.label,
-                            )
-                            .map_err(|e| e.message())?;
-                        self.submit_canvas_objects_in_room(patch)?;
-                        let msg = "已提交协作浮图转嵌图，等待主持人确认…".to_owned();
-                        self.status = msg.clone();
-                        return Ok(msg);
-                    }
-                    return Err(
-                        "协作模式下暂不支持单次批量转换多张浮动图片，请先退出协作或逐张嵌入".into(),
-                    );
-                }
-                sheetcore::image_batch::ConvertDirection::EmbeddedToFloating => {
-                    if prepared.clear_source_cell {
-                        return Err(
-                            "协作模式下清除原单元格的嵌图转浮图请先退出协作，或改选「保留原格内嵌图」"
-                                .into(),
-                        );
-                    }
-                    let Some((after_pics, _)) = prepared.intent.pictures_after else {
-                        return Err("没有可转换的图片".into());
-                    };
-                    let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+        if prepared.direction == sheetcore::image_batch::ConvertDirection::EmbeddedToFloating {
+            if self.net.is_some() && prepared.clear_source_cell {
+                return Err(
+                    "协作模式下清除原单元格的嵌图转浮图请先退出协作，或改选「保留原格内嵌图」"
+                        .into(),
+                );
+            }
+            if prepared.appended_pictures.is_empty() {
+                return Err("没有可转换的图片".into());
+            }
+            let mut after_pics = self.wb.sheet(sheet).pictures.clone();
+            after_pics.extend(std::mem::take(&mut prepared.appended_pictures));
+            if self.net.is_some() {
+                let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+                    &self.wb,
+                    sheet,
+                    &after_pics,
+                    Vec::new(),
+                    &prepared.intent.label,
+                )
+                .map_err(|e| e.message())?;
+                self.submit_canvas_objects_in_room(patch)?;
+                let msg = format!(
+                    "已提交协作生成 {} 张浮动图片，等待主持人确认…",
+                    prepared.converted_count
+                );
+                self.status = msg.clone();
+                return Ok(msg);
+            }
+            prepared.intent.pictures_after = Some((after_pics, Vec::new()));
+        } else if self.net.is_some() {
+            if prepared.converted_count == 1
+                && let Some(single) = prepared.single_collab_embed
+            {
+                let patch =
+                    sheetcore::canvas_sync::CanvasObjectsPatch::prepare_embed_picture_to_cell(
                         &self.wb,
                         sheet,
-                        &after_pics,
-                        Vec::new(),
+                        single.pic_index,
+                        single.anchor,
+                        single.image_id,
+                        single.image_asset,
                         &prepared.intent.label,
                     )
                     .map_err(|e| e.message())?;
-                    self.submit_canvas_objects_in_room(patch)?;
-                    let msg = format!(
-                        "已提交协作生成 {} 张浮动图片，等待主持人确认…",
-                        prepared.converted_count
-                    );
-                    self.status = msg.clone();
-                    return Ok(msg);
-                }
+                self.submit_canvas_objects_in_room(patch)?;
+                let msg = "已提交协作浮图转嵌图，等待主持人确认…".to_owned();
+                self.status = msg.clone();
+                return Ok(msg);
             }
+            return Err(
+                "协作模式下暂不支持单次批量转换多张浮动图片，请先退出协作或逐张嵌入".into(),
+            );
         }
 
         let focus = coords

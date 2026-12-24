@@ -506,6 +506,10 @@ pub enum TxIntent {
     BreakLink {
         link_idx: usize,
     },
+    /// Atomic, reversible workbook `<fileSharing>` (modify password / read-only recommended) edit.
+    FileSharing {
+        after: Option<Box<crate::file_sharing::FileSharing>>,
+    },
 }
 
 impl From<SubtotalIntent> for TxIntent {
@@ -770,6 +774,7 @@ impl TxIntent {
                 }
             }
             Self::BreakLink { .. } => "断开外部链接".into(),
+            Self::FileSharing { .. } => "修改文件共享权限".into(),
         }
     }
 }
@@ -1377,7 +1382,8 @@ impl TxPatch {
             | TxIntent::WorkbookSlim(_)
             | TxIntent::CascadeValidation(_)
             | TxIntent::DiagonalHeader { .. }
-            | TxIntent::BreakLink { .. } => None,
+            | TxIntent::BreakLink { .. }
+            | TxIntent::FileSharing { .. } => None,
         }
     }
 
@@ -1800,6 +1806,36 @@ pub enum TxDelta {
     DiagonalHeader(Box<DiagonalHeaderUndoDelta>),
     /// Reversible single-step external link break delta (`wb.links`, `wb.names`, cells, spills, CF/DV).
     BreakLink(Box<crate::xlinks::BreakLinkUndoDelta>),
+    /// Reversible single-step workbook `file_sharing` delta (`file_sharing_dirty` is always marked true on apply/undo/redo).
+    FileSharing(Box<FileSharingUndoDelta>),
+}
+
+/// Atomic undo/redo delta for [`TxIntent::FileSharing`].
+#[derive(Clone, Debug)]
+pub struct FileSharingUndoDelta {
+    pub before: Option<crate::file_sharing::FileSharing>,
+    pub after: Option<crate::file_sharing::FileSharing>,
+}
+
+impl FileSharingUndoDelta {
+    pub fn is_empty(&self) -> bool {
+        crate::file_sharing::FileSharing::same_option_policy(&self.before, &self.after)
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + 128
+    }
+
+    pub fn replay(&self, wb: &mut Workbook, redo: bool) {
+        wb.file_sharing = if redo {
+            self.after.clone()
+        } else {
+            self.before.clone()
+        };
+        // Always mark `file_sharing_dirty = true` on apply, undo, and redo so Save -> Undo -> Save
+        // always persists the reverted `<fileSharing>` state without touching `wb.protection_dirty`.
+        wb.file_sharing_dirty = true;
+    }
 }
 
 /// Atomic undo/redo delta for [`TxIntent::DiagonalHeader`].
@@ -1838,7 +1874,7 @@ impl DiagonalHeaderUndoDelta {
         bytes
     }
 
-    pub fn replay(&self, wb: &mut Workbook, redo: bool) -> Result<bool, TxError> {
+    pub fn replay(&self, wb: &mut Workbook, redo: bool) -> Result<(usize, bool), TxError> {
         let si = wb
             .sheets
             .iter()
@@ -1901,7 +1937,7 @@ impl DiagonalHeaderUndoDelta {
         }
         sh.bump_display_style_revision();
         wb.dirty = true;
-        Ok(cell_changed)
+        Ok((si, cell_changed))
     }
 }
 
@@ -1938,6 +1974,7 @@ impl TxDelta {
             Self::CascadeValidation(edit) => edit.is_empty(),
             Self::DiagonalHeader(edit) => edit.is_empty(),
             Self::BreakLink(edit) => edit.is_empty(),
+            Self::FileSharing(edit) => edit.is_empty(),
         }
     }
 
@@ -1955,6 +1992,7 @@ impl TxDelta {
                 | Self::WorkbookSlim(_)
                 | Self::CascadeValidation(_)
                 | Self::DiagonalHeader(_)
+                | Self::FileSharing(_)
         )
     }
 }
@@ -3415,10 +3453,19 @@ impl WorkbookTx {
                     if *index >= wb.sheets.len() {
                         return Err(TxError::InvalidSheet);
                     }
-                    if !crate::sheet_ops::valid_name(wb, Some(*index), &sheet.name) {
+                    if !crate::sheet_ops::valid_name(wb, Some(*index), &sheet.name)
+                        || !wb.sheets[*index].name.eq_ignore_ascii_case(&sheet.name)
+                    {
                         return Err(TxError::InvalidSheetName);
                     }
                     let target_id = wb.sheets[*index].identity;
+                    if wb.sheets[*index]
+                        .protection
+                        .as_ref()
+                        .is_some_and(|p| p.sheet)
+                    {
+                        return Err(TxError::WriteBlocked);
+                    }
                     if wb.pivots.iter().any(|p| p.target_sheet == *index)
                         || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                     {
@@ -4090,6 +4137,22 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::FileSharing { after } => {
+                if let Some(fs) = after.as_deref()
+                    && !fs.is_valid()
+                {
+                    return Err(TxError::WriteBlocked);
+                }
+                let same = match (&wb.file_sharing, after.as_deref()) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => x.same_policy(y),
+                    _ => false,
+                };
+                if same {
+                    return Err(TxError::NoOp);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -4518,6 +4581,42 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
+            TxIntent::FileSharing { after } => {
+                let after = after.map(|b| *b);
+                if let Some(fs) = &after
+                    && !fs.is_valid()
+                {
+                    return Err(TxError::WriteBlocked);
+                }
+                if crate::file_sharing::FileSharing::same_option_policy(&wb.file_sharing, &after) {
+                    return Err(TxError::NoOp);
+                }
+                let before = wb.file_sharing.clone();
+                let delta = FileSharingUndoDelta { before, after };
+                delta.replay(wb, true);
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::FileSharing(Box::new(delta)),
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
+                    effects: TxEffects {
+                        recalc: RecalcScope::None,
+                        invalidate_deps: false,
+                        invalidate_render_caches: false,
+                        coord_changed: false,
+                        structural: false,
+                        detached_sources: false,
+                        revision_deltas: Arc::new(Vec::new()),
+                        touched_sheets: Vec::new(),
+                        new_focus: None,
+                        external_ref_changes: Vec::new(),
+                        ..TxEffects::default()
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
         }
     }
 
@@ -4552,7 +4651,14 @@ impl WorkbookTx {
             if !prot.perms.format_cells {
                 return Err(TxError::WriteBlocked);
             }
-            if plan.cell_text.is_some() && wb.styles.get(sh.style_of(r, c)).locked {
+            let in_allow_edit_range = sh
+                .protected_ranges
+                .iter()
+                .any(|pr| !pr.has_password() && pr.contains(r, c));
+            if plan.cell_text.is_some()
+                && wb.styles.get(sh.style_of(r, c)).locked
+                && !in_allow_edit_range
+            {
                 return Err(TxError::WriteBlocked);
             }
             if plan.col_width.is_some() && !prot.perms.format_columns {
@@ -4641,7 +4747,7 @@ impl WorkbookTx {
         if delta.is_empty() {
             return Err(TxError::NoOp);
         }
-        let cell_changed = delta.replay(wb, true)?;
+        let (_, cell_changed) = delta.replay(wb, true)?;
         let recalc = if cell_changed {
             RecalcScope::Full
         } else {
@@ -6283,14 +6389,23 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
-            SheetTabIntent::Replace { index, sheet } => {
+            SheetTabIntent::Replace { index, mut sheet } => {
                 if index >= wb.sheets.len() {
                     return Err(TxError::InvalidSheet);
                 }
-                if !crate::sheet_ops::valid_name(wb, Some(index), &sheet.name) {
+                if !crate::sheet_ops::valid_name(wb, Some(index), &sheet.name)
+                    || !wb.sheets[index].name.eq_ignore_ascii_case(&sheet.name)
+                {
                     return Err(TxError::InvalidSheetName);
                 }
                 let target_id = wb.sheets[index].identity;
+                if wb.sheets[index]
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                {
+                    return Err(TxError::WriteBlocked);
+                }
                 if wb.pivots.iter().any(|p| p.target_sheet == index)
                     || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                 {
@@ -6305,9 +6420,23 @@ impl WorkbookTx {
                 {
                     return Err(TxError::CannotDeleteLastSheet);
                 }
-                let new_identity = sheet.identity;
+                // 原位保留工作表身份、BIFF8 原槽位与精确名称，防止破坏跨表公式/透视表源引用/切片器/视图与 .xls 原包保存。
+                sheet.identity = target_id;
+                sheet.name = wb.sheets[index].name.clone();
+                let old = &wb.sheets[index];
+                if old.biff8_origin.is_some() {
+                    // .xls 原位保存不能改默认行高列宽，沿用原表的值。
+                    sheet.rows.set_default(old.rows.default_size());
+                    sheet.cols.set_default(old.cols.default_size());
+                    // 其余元数据也相同才能继续占用原槽位，否则按删旧建新保存。
+                    sheet.biff8_origin = old
+                        .biff8_origin
+                        .filter(|_| crate::xlsx::same_biff8_unchanged_metadata(old, &sheet));
+                } else {
+                    // 新表的“未改动”标记与原文件部件无关，保存时必须整表重写。
+                    crate::xlsx::rewrite_shared_sheet(&mut sheet);
+                }
                 let old_sheet = std::mem::replace(&mut wb.sheets[index], *sheet);
-                let old_identity = old_sheet.identity;
                 wb.calc_pending_sheets.remove(&index);
                 wb.dirty = true;
                 wb.bump_coord_epoch();
@@ -6316,11 +6445,11 @@ impl WorkbookTx {
                     focus,
                     delta: TxDelta::SheetTab {
                         index,
-                        identity: new_identity,
+                        identity: target_id,
                         previous_focus: focus,
                         change: SheetTabChange::Replace {
                             other: Box::new(old_sheet),
-                            other_identity: old_identity,
+                            other_identity: target_id,
                         },
                     },
                     changes: TxChangeSet::default(),
@@ -9987,5 +10116,209 @@ mod tests {
         assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert!(!wb.sheets[0].is_declared_dynamic_formula(1, 0));
         assert!(wb.sheets[0].is_declared_dynamic_formula(2, 0));
+    }
+
+    #[test]
+    fn h8_offline_sheet_tab_replace_preserves_identity_and_biff8_origin_and_guards_protection() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "工作表目录".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        wb.sheets[0].biff8_origin = Some(([9u8; 32], 0));
+        // .xls sheets have their own default row height, which an in-place save cannot change.
+        wb.sheets[0].rows.set_default(19.0);
+        let orig_id = wb.sheets[0].identity;
+        wb.sheets.push(Sheet::new("明细"));
+
+        // Protected sheet cannot be replaced.
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert_eq!(
+            WorkbookTx::preflight(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("工作表目录")),
+                }),
+            ),
+            Err(TxError::WriteBlocked)
+        );
+        wb.sheets[0].protection = None;
+
+        // Different sheet name is rejected so cross-sheet formulas are never orphaned.
+        assert_eq!(
+            WorkbookTx::preflight(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("改名目录")),
+                }),
+            ),
+            Err(TxError::InvalidSheetName)
+        );
+
+        // Replacing preserves identity and biff8_origin across execute, undo, and redo!
+        let mut repl = Sheet::new("工作表目录");
+        repl.set(0, 0, Cell { value: Value::text("新"), formula: None });
+        let mut undo = crate::undo::UndoStack::new();
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                index: 0,
+                sheet: Box::new(repl),
+            }),
+            (0, 0, 0),
+        )
+        .expect("replace succeeds");
+        undo.push_tx(commit);
+
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].rows.default_size(), 19.0);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+
+        // Protecting the replaced sheet afterwards MUST block Undo so Ctrl+Z cannot unprotect/overwrite it!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "undo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+        wb.sheets[0].protection = None;
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+
+        // Protecting the restored sheet afterwards MUST likewise block Redo!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "redo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+        wb.sheets[0].protection = None;
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+    }
+
+    /// The replacement is a new sheet: neither format may write it as if it still matched the
+    /// original part. Covers replace, save, undo and saving again.
+    #[test]
+    fn h8_replaced_sheet_survives_native_xls_and_xlsx_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let xls = dir.path().join("book.xls");
+        std::fs::copy(fixtures.join("xls-m0/wps_invoice_ledger.xls"), &xls).unwrap();
+        let xlsx = dir.path().join("book.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        seed.sheets[0].rows.set(3, 55.0);
+        seed.sheets[0].merges.merge_range(4, 0, 5, 1);
+        seed.sheets[0].merges_dirty = true;
+        crate::xlsx::save_atomic(&xlsx, &seed).unwrap();
+
+        // The real case: a sheet directory that was added earlier and is now rebuilt.
+        let mut ledger = crate::xlsx::load(&xls).unwrap();
+        let mut directory = Sheet::new("目录");
+        directory.set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        directory.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+        ledger.sheets.push(directory);
+        crate::xlsx::save_atomic(&xls, &ledger).unwrap();
+
+        for path in [xls, xlsx] {
+            let mut wb = crate::xlsx::load(&path).unwrap();
+            let native = wb.biff8_source.is_some();
+            let at = wb.sheets.len() - 1;
+            assert_eq!(wb.sheets[at].biff8_origin.is_some(), native);
+            let original = wb.sheets[at].value(0, 0);
+            let mut repl = Sheet::new(&wb.sheets[at].name);
+            repl.set(0, 0, Cell { value: Value::text("新"), formula: None });
+            repl.rows.set(2, 40.0);
+            let mut undo = crate::undo::UndoStack::new();
+            undo.push_tx(
+                WorkbookTx::execute(
+                    &mut wb,
+                    TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                        index: at,
+                        sheet: Box::new(repl),
+                    }),
+                    (0, 0, 0),
+                )
+                .unwrap(),
+            );
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            receipt.adopt_document(&mut wb, &path, true);
+            let saved = crate::xlsx::load(&path).unwrap();
+            assert_eq!(saved.biff8_source.is_some(), native, "{}", path.display());
+            assert_eq!(saved.sheets[at].value(0, 0), Value::text("新"));
+            assert_eq!(saved.sheets[at].iter().count(), 1, "old cells must be gone");
+            assert!(saved.sheets[at].merges.is_empty());
+            assert_eq!(saved.sheets[at].rows.custom_size_at(3), None);
+
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+                .unwrap_or_else(|e| panic!("undo {}: {e:#}", path.display()));
+            receipt.adopt_document(&mut wb, &path, true);
+            let restored = crate::xlsx::load(&path).unwrap();
+            assert_eq!(restored.sheets[at].value(0, 0), original, "{}", path.display());
+            if !native {
+                assert_eq!(restored.sheets[at].merges.iter().count(), 1);
+                assert_eq!(restored.sheets[at].rows.custom_size_at(3), Some(55.0));
+            }
+
+            // The other direction: undo was saved, now redo.
+            assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            crate::xlsx::save_atomic(&path, &wb)
+                .unwrap_or_else(|e| panic!("redo {}: {e:#}", path.display()));
+            let redone = crate::xlsx::load(&path).unwrap();
+            assert_eq!(redone.sheets[at].value(0, 0), Value::text("新"));
+            assert_eq!(redone.sheets[at].iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn m9_diagonal_header_preflight_honors_protected_ranges() {
+        let mut wb = Workbook::new_blank();
+        let mut prot = crate::protection::SheetProtection::default();
+        prot.perms.format_cells = true;
+        wb.sheets[0].protection = Some(prot);
+        let plan = crate::diagonal_header::DiagonalHeaderPlan {
+            anchor: (0, 0),
+            rect: (0, 0, 0, 0),
+            anchor_style: crate::style::CellStyle::default(),
+            cell_text: Some("A\nB".into()),
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (80.0, 40.0),
+            is_clear: false,
+        };
+        let intent = TxIntent::DiagonalHeader {
+            sheet: 0,
+            plan: Box::new(plan.clone()),
+        };
+
+        // Without protected_ranges, locked cell (0,0) is rejected.
+        assert_eq!(WorkbookTx::preflight(&wb, &intent), Err(TxError::WriteBlocked));
+
+        // Passwordless ProtectedRange covering (0,0) allows DiagonalHeader commit.
+        wb.sheets[0]
+            .protected_ranges
+            .push(crate::protection::ProtectedRange::new(
+                "AllowA1",
+                vec![(0, 0, 0, 0)],
+                "",
+            ));
+        assert!(WorkbookTx::preflight(&wb, &intent).is_ok());
+        let commit = WorkbookTx::execute(&mut wb, intent, (0, 0, 0)).expect("allow-edit succeeds");
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("A\nB"));
+        let TxDelta::DiagonalHeader(delta) = commit.delta else {
+            panic!("expected DiagonalHeader delta");
+        };
+        assert_eq!(delta.replay(&mut wb, false).unwrap(), (0, true));
     }
 }

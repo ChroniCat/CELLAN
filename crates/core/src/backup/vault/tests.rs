@@ -738,6 +738,15 @@ fn untitled_workbook_capture_fingerprint_and_rekey_migration() {
     );
     let fp2 = workbook_fingerprint(&wb);
     assert_ne!(fp1, fp2, "cell edit must change workbook_fingerprint");
+    // Two different write-reservation policies in a row leave the same dirty flag behind.
+    wb.file_sharing_dirty = true;
+    wb.file_sharing = Some(crate::file_sharing::FileSharing::new(true, "甲".into(), None));
+    let fp_policy = workbook_fingerprint(&wb);
+    wb.file_sharing = Some(crate::file_sharing::FileSharing::new(false, "乙".into(), None));
+    assert_ne!(fp_policy, workbook_fingerprint(&wb));
+    wb.file_sharing = None;
+    wb.file_sharing_dirty = false;
+    assert_eq!(fp2, workbook_fingerprint(&wb));
 
     let uid = "untitled-session-42";
     let c1 = vault

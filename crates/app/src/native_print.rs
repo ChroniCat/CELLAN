@@ -609,6 +609,7 @@ mod win_gdi {
                 out,
                 fill_white_bg.then_some([255, 255, 255]),
                 None,
+                None,
                 CLEARTYPE_QUALITY,
                 monochrome,
                 true,
@@ -630,6 +631,7 @@ mod win_gdi {
         off_y: i32,
         out: &Out,
         bg_fill: Option<[u8; 3]>,
+        band_w_px: Option<i32>,
         band_h_px: Option<i32>,
         font_quality: u32,
         monochrome: bool,
@@ -662,7 +664,7 @@ mod win_gdi {
                 let r = RectI {
                     left: 0,
                     top: 0,
-                    right: (pw_pt * sx).round() as i32,
+                    right: band_w_px.unwrap_or_else(|| (pw_pt * sx).round() as i32),
                     bottom: band_h_px.unwrap_or_else(|| (ph_pt * sy).round() as i32),
                 };
                 FillRect(hdc, &r, bg);
@@ -1453,6 +1455,7 @@ fn rasterize_out_banded_raw(
             }
             let y0 = (band_idx as u32) * band_max_h;
             let cur_h = (px_h - y0).min(band_max_h);
+            let px_w_i32 = px_w as i32;
             let cur_h_i32 = cur_h as i32;
             let off_y = y0 as i32;
 
@@ -1469,6 +1472,7 @@ fn rasterize_out_banded_raw(
                         off_y,
                         out,
                         Some([0, 0, 0]),
+                        Some(px_w_i32),
                         Some(cur_h_i32),
                         win_gdi::ANTIALIASED_QUALITY,
                         monochrome,
@@ -1485,6 +1489,7 @@ fn rasterize_out_banded_raw(
                         off_y,
                         out,
                         Some([255, 255, 255]),
+                        Some(px_w_i32),
                         Some(cur_h_i32),
                         win_gdi::ANTIALIASED_QUALITY,
                         monochrome,
@@ -1517,6 +1522,7 @@ fn rasterize_out_banded_raw(
                             off_y,
                             out,
                             Some([0, 0, 0]),
+                            Some(px_w_i32),
                             Some(cur_h_i32),
                             win_gdi::ANTIALIASED_QUALITY,
                             monochrome,
@@ -1533,6 +1539,7 @@ fn rasterize_out_banded_raw(
                             off_y,
                             out,
                             Some([255, 255, 255]),
+                            Some(px_w_i32),
                             Some(cur_h_i32),
                             win_gdi::ANTIALIASED_QUALITY,
                             monochrome,
@@ -1563,6 +1570,7 @@ fn rasterize_out_banded_raw(
                         off_y,
                         out,
                         Some([255, 255, 255]),
+                        Some(px_w_i32),
                         Some(cur_h_i32),
                         win_gdi::CLEARTYPE_QUALITY,
                         monochrome,

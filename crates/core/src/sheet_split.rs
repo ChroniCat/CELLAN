@@ -1798,10 +1798,13 @@ fn detach_styles(sheets: &mut [Sheet], src: &StyleTable) -> StyleTable {
 }
 
 /// 把结果表装进一个独立的、尚未保存的新工作簿，只带用到的样式和单元格图片。
+/// 继承源工作簿的打开密码策略与 `host_has_open_password`，避免拆分导出或新建工作簿时静默降级为明文。
 pub fn detached_workbook(book: &Workbook, mut sheets: Vec<Sheet>) -> Workbook {
     let mut out = Workbook::new_blank();
     out.dirty = true;
     out.date_system = book.date_system;
+    out.encryption = book.encryption.clone().filter(|e| !e.is_default());
+    out.host_has_open_password = book.host_has_open_password && !out.has_open_password();
     out.styles = detach_styles(&mut sheets, &book.styles);
     out.sheets = sheets;
     if !book.cell_images.is_empty() {

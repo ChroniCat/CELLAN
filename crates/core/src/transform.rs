@@ -352,6 +352,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         runtime_cycle_cells_valid,
         recalc_cell_revs,
         protection_dirty,
+        file_sharing_dirty,
         active_sheet_dirty,
         dirty,
         chart_edits,
@@ -419,6 +420,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(runtime_cycle_cells_valid, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(recalc_cell_revs, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(protection_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(file_sharing_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(active_sheet_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(chart_edits, FieldCoordPolicy::DerivedOrDirty);

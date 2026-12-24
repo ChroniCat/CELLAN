@@ -1,6 +1,6 @@
 //! 「生成工资条」从功能区按钮到结果落地、撤销重做、保存重开与实时协作的真实路径测试。
 
-use super::payslip::{PayslipPanel, PayslipTarget};
+use super::payslip::{PayslipOutput, PayslipPanel, PayslipTarget};
 use super::split_tests::{click, draw, fill, frames_until};
 use super::*;
 use crate::data_reorder::{sort_apps_with_baseline, until};
@@ -274,6 +274,39 @@ fn payslip_per_person_files_real_clicks_stays_open_and_exports_cleanly() {
     let wb_zhang = sheetcore::xlsx::load(&out_dir.join("12月工资_张三_工资条.xlsx")).unwrap();
     assert_eq!(wb_zhang.sheets[0].value(2, 0).display(), "张三");
     assert_eq!(wb_zhang.sheets[0].value(2, 5), Value::Number(13500.0));
+}
+
+#[test]
+fn payslip_files_state_their_password_and_can_be_left_open() {
+    let env = TestEnv::new("payslip-file-password");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    seed_payroll_sheet(&mut app.wb);
+    app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("payroll-master"));
+    let mut export = |app: &mut SheetApp, name: &str, plain: bool| -> Result<bool, String> {
+        let folder = env.path(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut d = open_payslip(app, &ctx);
+        let panel = d.payslip.as_mut().unwrap();
+        panel.target = PayslipTarget::PerPersonFiles;
+        panel.folder = Some(folder);
+        panel.plaintext_files = plain;
+        panel.settle(&app.split_view());
+        app.start_payslip(panel)?;
+        let PayslipOutput::Files { folder, .. } = panel.job.take().unwrap().wait()? else {
+            panic!("files expected")
+        };
+        let file = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
+        Ok(sheetcore::crypto::needs_password(&file))
+    };
+    assert_eq!(export(&mut app, "sealed", false), Ok(true));
+    assert_eq!(export(&mut app, "open", true), Ok(false));
+    assert!(app.wb.has_open_password(), "the workbook itself keeps its password");
+
+    app.wb.encryption = None;
+    app.wb.host_has_open_password = true;
+    assert!(export(&mut app, "guest", false).unwrap_err().contains("明文"));
+    assert_eq!(export(&mut app, "guest-ok", true), Ok(false));
 }
 
 #[test]

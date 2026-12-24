@@ -3366,6 +3366,31 @@ fn extract_top_level_style_section<'a>(xml: &'a str, tag_name: &str) -> Option<&
     None
 }
 
+/// Namespace declarations and `mc:Ignorable` of the original `<styleSheet>` root. Sections copied
+/// verbatim (`dxfs`, `tableStyles`, `colors`, `extLst`) may use prefixes such as `x:` or `xr9:`
+/// that only the root declares; without them the rebuilt part is not well-formed.
+fn style_root_namespace_attrs(xml: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key.starts_with("xmlns:") || key.ends_with(":Ignorable") {
+                        let value = attr.value.replace('"', "&quot;");
+                        let _ = write!(out, " {key}=\"{value}\"");
+                    }
+                }
+                return out;
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return out,
+            _ => {}
+        }
+    }
+}
+
 fn extract_dxfs_slice(xml: &str) -> Option<&str> {
     extract_top_level_style_section(xml, "dxfs")
 }
@@ -3719,6 +3744,207 @@ impl XmlInternPool {
     }
 }
 
+fn parse_base_num_fmts(styles_xml: &str) -> std::collections::BTreeMap<u16, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let trimmed = styles_xml.trim_start_matches('\u{feff}');
+    if let Ok(doc) = roxmltree::Document::parse(trimmed) {
+        if let Some(nf_node) = doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "numFmts")
+        {
+            for ch in nf_node
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
+            {
+                if let (Some(id_s), Some(code)) =
+                    (ch.attribute("numFmtId"), ch.attribute("formatCode"))
+                    && let Ok(id) = id_s.trim().parse::<u16>()
+                {
+                    out.insert(id, code.to_owned());
+                }
+            }
+        }
+        return out;
+    }
+    // Fallback streaming scan if `xl/styles.xml` contains non-strict markup elsewhere.
+    let mut reader = quick_xml::Reader::from_str(trimmed);
+    let mut in_num_fmts = false;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let local = e.local_name();
+                if local.as_ref() == "numFmts" {
+                    in_num_fmts = true;
+                } else if in_num_fmts && local.as_ref() == "numFmt" {
+                    let mut id_opt = None;
+                    let mut code_opt = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "numFmtId" => id_opt = attr.value.trim().parse::<u16>().ok(),
+                            "formatCode" => {
+                                code_opt = quick_xml::escape::unescape(&attr.value)
+                                    .ok()
+                                    .map(|c| c.into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(id), Some(code)) = (id_opt, code_opt) {
+                        out.insert(id, code);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                if in_num_fmts && e.local_name().as_ref() == "numFmt" {
+                    let mut id_opt = None;
+                    let mut code_opt = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "numFmtId" => id_opt = attr.value.trim().parse::<u16>().ok(),
+                            "formatCode" => {
+                                code_opt = quick_xml::escape::unescape(&attr.value)
+                                    .ok()
+                                    .map(|c| c.into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(id), Some(code)) = (id_opt, code_opt) {
+                        out.insert(id, code);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                if e.local_name().as_ref() == "numFmts" {
+                    break;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn scan_xml_num_fmt_ids(xml: &str, out: &mut std::collections::BTreeSet<u16>) -> bool {
+    let mut reader = quick_xml::Reader::from_str(xml.trim_start_matches('\u{feff}'));
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+                for attr in e.attributes() {
+                    let Ok(attr) = attr else {
+                        return false;
+                    };
+                    let key = attr.key.as_ref();
+                    let local = key.rsplit_once(':').map_or(key, |(_, l)| l);
+                    if local == "numFmtId"
+                        && let Ok(id) = attr.value.trim().parse::<u16>()
+                    {
+                        out.insert(id);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => return true,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// Collect `numFmtId` values referenced by untouched pivot tables, pivot caches,
+/// external pivots, and preserved `<dxfs>` so compacting `xl/styles.xml` never
+/// breaks or renumbers custom number formats used by passthrough parts.
+fn collect_preserved_num_fmt_ids(
+    zip: Option<&mut ZipArchive<File>>,
+    wb: &Workbook,
+    dxfs_xml: &str,
+) -> (std::collections::BTreeSet<u16>, bool) {
+    let mut referenced = std::collections::BTreeSet::new();
+    let mut preserve_all = !scan_xml_num_fmt_ids(dxfs_xml, &mut referenced);
+
+    let Some(z) = zip else {
+        return (referenced, preserve_all);
+    };
+
+    let mut candidate_parts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for i in 0..z.len() {
+        let Ok(raw) = z.by_index_raw(i) else {
+            preserve_all = true;
+            continue;
+        };
+        let name = raw.name();
+        let lower = name.to_ascii_lowercase();
+        // Cache records hold only data, can be very large and never carry a `numFmtId`.
+        if lower.ends_with(".xml")
+            && !lower.contains("/_rels/")
+            && lower.contains("pivot")
+            && !lower.contains("pivotcacherecords")
+        {
+            candidate_parts.insert(name.to_owned());
+        }
+    }
+    for pv in &wb.pivots {
+        if let Some(p) = pv.imported_part.as_deref() {
+            let norm = p.trim_start_matches('/');
+            if !norm.is_empty() && z.index_for_name(norm).is_some() {
+                candidate_parts.insert(norm.to_owned());
+            }
+        }
+        if let Some(c) = pv.imported_cache.as_deref() {
+            let norm = c.trim_start_matches('/');
+            if !norm.is_empty() && z.index_for_name(norm).is_some() {
+                candidate_parts.insert(norm.to_owned());
+            }
+        }
+    }
+    for ep in &wb.external_pivots {
+        let norm = ep.part.trim_start_matches('/');
+        if !norm.is_empty() && z.index_for_name(norm).is_some() {
+            candidate_parts.insert(norm.to_owned());
+        }
+    }
+
+    for part in candidate_parts {
+        match super::read_zip_text(z, &part) {
+            Ok(xml) => {
+                if !scan_xml_num_fmt_ids(&xml, &mut referenced) {
+                    preserve_all = true;
+                }
+            }
+            Err(_) => {
+                preserve_all = true;
+            }
+        }
+    }
+    (referenced, preserve_all)
+}
+
+fn alloc_custom_num_fmt_id(
+    next_id: &mut u16,
+    used_ids: &mut HashSet<u16>,
+) -> Result<u16> {
+    let mut cand = (*next_id).max(164);
+    loop {
+        if !used_ids.contains(&cand) {
+            used_ids.insert(cand);
+            *next_id = cand.saturating_add(1);
+            return Ok(cand);
+        }
+        if cand == u16::MAX {
+            break;
+        }
+        cand += 1;
+    }
+    for gap in 164..(*next_id).max(164) {
+        if !used_ids.contains(&gap) {
+            used_ids.insert(gap);
+            return Ok(gap);
+        }
+    }
+    anyhow::bail!("数字格式数量超限")
+}
+
 struct FreshStyles {
     sid_to_xf: Vec<Option<u16>>,
     xml: Vec<u8>,
@@ -3728,7 +3954,7 @@ struct FreshStyles {
 
 impl FreshStyles {
     fn build(
-        zip: Option<&mut ZipArchive<File>>,
+        mut zip: Option<&mut ZipArchive<File>>,
         wb: &Workbook,
         ordered_sheets: &[(&str, &Sheet)],
     ) -> Result<Self> {
@@ -3758,6 +3984,7 @@ impl FreshStyles {
         }
 
         let existing_styles = zip
+            .as_deref_mut()
             .filter(|z| z.index_for_name(STYLES_PART).is_some())
             .and_then(|z| super::read_zip_text(z, STYLES_PART).ok());
         let dxfs_xml = existing_styles
@@ -3780,8 +4007,39 @@ impl FreshStyles {
         let active_count = used.iter().filter(|&&u| u).count();
         let mut num_fmts_xml = String::new();
         let mut num_fmt_count = 0usize;
-        let mut num_fmt_map: FxHashMap<&str, u16> = FxHashMap::default();
+        let mut preserved_num_fmts: Vec<(u16, String)> = Vec::new();
+        let mut used_num_fmt_ids: HashSet<u16> = HashSet::new();
         let mut next_num_fmt_id: u16 = 164;
+
+        if let Some(styles_xml) = existing_styles.as_deref() {
+            let base_num_fmts = parse_base_num_fmts(styles_xml);
+            if !base_num_fmts.is_empty() {
+                let (referenced_ids, preserve_all) =
+                    collect_preserved_num_fmt_ids(zip.as_deref_mut(), wb, dxfs_xml);
+                for (id, code) in base_num_fmts {
+                    if preserve_all || referenced_ids.contains(&id) {
+                        let escaped = encode_xml_attr(&code);
+                        let _ = write!(
+                            num_fmts_xml,
+                            "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
+                        );
+                        num_fmt_count += 1;
+                        used_num_fmt_ids.insert(id);
+                        if id >= next_num_fmt_id {
+                            next_num_fmt_id = id.saturating_add(1);
+                        }
+                        preserved_num_fmts.push((id, code));
+                    }
+                }
+            }
+        }
+
+        let mut num_fmt_map: FxHashMap<&str, u16> = FxHashMap::default();
+        for (id, code) in &preserved_num_fmts {
+            if !code.is_empty() && code != "General" && code != "@" {
+                num_fmt_map.entry(code.as_str()).or_insert(*id);
+            }
+        }
 
         let mut fonts = XmlInternPool::with_capacity(512, active_count.min(64).max(8));
         fonts.intern(
@@ -3822,8 +4080,7 @@ impl FreshStyles {
             } else if let Some(&id) = num_fmt_map.get(st.format.as_str()) {
                 id
             } else {
-                let id = next_num_fmt_id;
-                next_num_fmt_id = next_num_fmt_id.checked_add(1).context("数字格式数量超限")?;
+                let id = alloc_custom_num_fmt_id(&mut next_num_fmt_id, &mut used_num_fmt_ids)?;
                 num_fmt_map.insert(st.format.as_str(), id);
                 let escaped = encode_xml_attr(&st.format);
                 let _ = write!(
@@ -3881,7 +4138,11 @@ impl FreshStyles {
             + cell_xfs_xml.len()
             + dxfs_xml.len();
         let mut xml = String::with_capacity(est);
-        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"");
+        if let Some(original) = existing_styles.as_deref() {
+            xml.push_str(&style_root_namespace_attrs(original));
+        }
+        xml.push('>');
         if num_fmt_count > 0 {
             let _ = write!(xml, "<numFmts count=\"{num_fmt_count}\">");
             xml.push_str(&num_fmts_xml);
@@ -3906,6 +4167,10 @@ impl FreshStyles {
         xml.push_str(colors_xml);
         xml.push_str(ext_lst_xml);
         xml.push_str("</styleSheet>");
+        if existing_styles.is_some() {
+            // Copied sections come from the source file. Never publish a part Excel cannot parse.
+            roxmltree::Document::parse(&xml).context("重建样式表失败，原文件的样式扩展无法保留")?;
+        }
 
         let bytes = xml.into_bytes();
         let mut crc = flate2::Crc::new();
@@ -7439,6 +7704,100 @@ fn collect_orig_col_xfs(
     out
 }
 
+/// Remove every non-zero `style="..."` attribute on `<col>` elements in `header`.
+/// Required whenever `xl/styles.xml` is compacted or no longer matches the source
+/// worksheet's original XF table, because `<col style="N"/>` entries whose original
+/// `N` mapped to default style `sid == 0` on load are absent from `sheet.col_styles`
+/// and would otherwise survive with out-of-bounds XF indices.
+fn strip_nonzero_col_styles_in_header(header: &str, root_qname: &str) -> Result<(String, bool)> {
+    let closed = format!("{header}</{root_qname}>");
+    let doc = roxmltree::Document::parse(&closed)?;
+    let root = doc.root_element();
+    let named = |n: roxmltree::Node, local: &str| {
+        n.is_element()
+            && n.tag_name().name() == local
+            && n.tag_name().namespace() == root.tag_name().namespace()
+    };
+    let mut removals: Vec<Range<usize>> = Vec::new();
+    for cols in root.children().filter(|n| named(*n, "cols")) {
+        for col in cols.children().filter(|n| named(*n, "col")) {
+            if let Some(attr) = col.attribute_node("style") {
+                if attr.value().trim() != "0" {
+                    let mut r = attr.range();
+                    if r.start > 0 && header.as_bytes()[r.start - 1].is_ascii_whitespace() {
+                        r.start -= 1;
+                    }
+                    removals.push(r);
+                }
+            }
+        }
+    }
+    if removals.is_empty() {
+        return Ok((header.to_owned(), false));
+    }
+    removals.sort_by_key(|r| (r.start, r.end));
+    let mut out = String::with_capacity(header.len());
+    let mut last = 0usize;
+    for r in removals {
+        ensure!(last <= r.start && r.end <= header.len(), "列样式剥离区间重叠");
+        out.push_str(&header[last..r.start]);
+        last = r.end;
+    }
+    out.push_str(&header[last..]);
+    Ok((out, true))
+}
+
+/// Drop `<col min="..." max="..."/>` entries that became completely attribute-less
+/// after stripping stale column styles (and drop empty `<cols>` containers so OOXML
+/// schema `minOccurs="1"` on `<cols>` is always upheld).
+fn prune_empty_cols_in_header(header: &str, root_qname: &str) -> Result<String> {
+    let closed = format!("{header}</{root_qname}>");
+    let doc = roxmltree::Document::parse(&closed)?;
+    let root = doc.root_element();
+    let named = |n: roxmltree::Node, local: &str| {
+        n.is_element()
+            && n.tag_name().name() == local
+            && n.tag_name().namespace() == root.tag_name().namespace()
+    };
+    let mut removals: Vec<Range<usize>> = Vec::new();
+    for cols in root.children().filter(|n| named(*n, "cols")) {
+        let mut col_removals = Vec::new();
+        let mut kept_any = false;
+        for col in cols.children().filter(|n| named(*n, "col")) {
+            let is_bare = !col.has_children()
+                && col
+                    .attributes()
+                    .all(|a| a.namespace().is_none() && matches!(a.name(), "min" | "max"));
+            if is_bare {
+                col_removals.push(col.range());
+            } else {
+                kept_any = true;
+            }
+        }
+        if !kept_any
+            && !col_removals.is_empty()
+            && cols.children().all(|n| !n.is_element() || named(n, "col"))
+        {
+            removals.push(cols.range());
+        } else {
+            removals.extend(col_removals);
+        }
+    }
+    if removals.is_empty() {
+        return Ok(header.to_owned());
+    }
+    removals.sort_by_key(|r| (r.start, r.end));
+    let mut out = String::with_capacity(header.len());
+    let mut last = 0usize;
+    for r in removals {
+        ensure!(last <= r.start && r.end <= header.len(), "空列定义清理区间重叠");
+        out.push_str(&header[last..r.start]);
+        last = r.end;
+    }
+    out.push_str(&header[last..]);
+    Ok(out)
+}
+
 fn row_tag_has_non_r_attrs(open_tag: &str) -> bool {
     let mut r = quick_xml::Reader::from_str(open_tag);
     if let Ok(
@@ -7911,18 +8270,33 @@ fn write_rebuilt_sheet(
         base_xml[scanned.footer_start..].to_owned()
     };
 
-    if sheet.source_needs_dom_repair || sheet.col_styles_dirty {
+    let need_col_repair = sheet.source_needs_dom_repair
+        || sheet.col_styles_dirty
+        || (style_src.is_none() && header.contains("cols"));
+    if need_col_repair {
         header = crate::patch::layout_xml::repair_column_bounds(&header)?;
         header = crate::patch::layout_xml::strip_col_children(&header)?;
     }
 
-    let orig_col_xf = collect_orig_col_xfs(&header, &scanned.root_qname, &sheet.col_styles);
+    let stripped_stale_col_styles = if style_src.is_none() {
+        let (next_header, stripped) = strip_nonzero_col_styles_in_header(&header, &scanned.root_qname)?;
+        header = next_header;
+        stripped
+    } else {
+        false
+    };
+
+    let orig_col_xf = if style_src.is_some() {
+        collect_orig_col_xfs(&header, &scanned.root_qname, &sheet.col_styles)
+    } else {
+        HashMap::new()
+    };
     let mut col_xf_map: HashMap<u32, u16> = HashMap::with_capacity(sheet.col_styles.len());
     let mut col_updates: BTreeMap<u32, Option<u16>> = BTreeMap::new();
     let update_cols = sheet.col_styles_dirty
         || (is_new_sheet && !sheet.col_styles.is_empty())
-        || (style_src.is_none() && (!sheet.col_styles.is_empty() || !orig_col_xf.is_empty()));
-    if update_cols && let Some(s) = src {
+        || (style_src.is_none() && !sheet.col_styles.is_empty());
+    if update_cols && style_src.is_some() && let Some(s) = src {
         for &c in s.col_styles.keys() {
             if !sheet.col_styles.contains_key(&c) {
                 col_updates.insert(c, None);
@@ -7968,6 +8342,9 @@ fn write_rebuilt_sheet(
             &scanned.root_qname,
             &layout_changes.cols,
         )?;
+    }
+    if stripped_stale_col_styles {
+        header = prune_empty_cols_in_header(&header, &scanned.root_qname)?;
     }
 
     let bounds = sheet_styled_bounds(sheet);
@@ -10362,5 +10739,613 @@ mod tests {
                 assert!(out_wb.contains(r#"fullCalcOnLoad="1""#), "{out_wb}");
             }
         }
+    }
+
+    #[test]
+    fn c1_slim_style_compaction_preserves_pivot_and_external_pivot_num_fmts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1_pivot_numfmt_slim.xlsx");
+
+        // Build 25 bloated XFs + custom numFmts:
+        // - 164 & 180: unused bloated formats (should be pruned)
+        // - 165: used by untouched imported pivotTable1 dataField (`"¥"#,##0.00`)
+        // - 172: used by untouched pivotCacheDefinition1 cacheField AND external pivotTable2 (`0.000%`)
+        // - 166: live cell format (`#,##0.0`) on Sheet2 (should be allocated above preserved max 172)
+        let mut xfs = String::from(r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#);
+        for _ in 1..=22 {
+            xfs.push_str(r#"<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#);
+        }
+        // xf=23: `"¥"#,##0.00` (165), xf=24: `#,##0.0` (166)
+        xfs.push_str(r#"<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#);
+        xfs.push_str(r#"<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#);
+
+        let styles_xml = format!(
+            r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="5">
+    <numFmt numFmtId="164" formatCode="0.00000"/>
+    <numFmt numFmtId="165" formatCode="&quot;¥&quot;#,##0.00"/>
+    <numFmt numFmtId="166" formatCode="#,##0.0"/>
+    <numFmt numFmtId="172" formatCode="0.000%"/>
+    <numFmt numFmtId="180" formatCode="0.000000"/>
+  </numFmts>
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="25">{xfs}</cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+  <dxfs count="0"/>
+  <tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>
+</styleSheet>"##
+        );
+
+        let parts: Vec<(&str, String)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/connections.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+</Types>"#.into(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="透视表" sheetId="1" r:id="rId1"/>
+    <sheet name="源数据" sheetId="2" r:id="rId2"/>
+    <sheet name="外部透视" sheetId="3" r:id="rId3"/>
+  </sheets>
+  <pivotCaches>
+    <pivotCache cacheId="1" r:id="rId5"/>
+    <pivotCache cacheId="2" r:id="rId6"/>
+  </pivotCaches>
+</workbook>"#.into(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition2.xml"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections" Target="connections.xml"/>
+</Relationships>"#.into(),
+            ),
+            ("xl/styles.xml", styles_xml),
+            (
+                "xl/connections.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<connections xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <connection id="1" name="ExternalModel" type="5"/>
+</connections>"#.into(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:B3"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>部门</t></is></c><c r="B1" t="inlineStr"><is><t>求和项:金额</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>研发</t></is></c><c r="B2" s="23"><v>1200</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>总计</t></is></c><c r="B3" s="23"><v>1200</v></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:C3"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>部门</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c><c r="C1" t="inlineStr"><is><t>比率</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>研发</t></is></c><c r="B2" s="23"><v>500</v></c><c r="C2" s="24"><v>12.5</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>研发</t></is></c><c r="B3" s="23"><v>700</v></c><c r="C3" s="24"><v>25.5</v></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet3.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable2.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/worksheets/sheet3.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:B2"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>指标</t></is></c><c r="B1" t="inlineStr"><is><t>占比</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>华东</t></is></c><c r="B2"><v>0.125</v></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/pivotTables/_rels/pivotTable1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords" Target="pivotCacheRecords1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheDefinition1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1" createdVersion="5" refreshedVersion="5" minRefreshableVersion="3" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:C3" sheet="源数据"/></cacheSource>
+  <cacheFields count="3">
+    <cacheField name="部门" numFmtId="0"><sharedItems count="1"><s v="研发"/></sharedItems></cacheField>
+    <cacheField name="金额" numFmtId="165"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="500" maxValue="700"/></cacheField>
+    <cacheField name="比率" numFmtId="172"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="12.5" maxValue="25.5"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#.into(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheRecords1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2">
+  <r><x v="0"/><n v="500"/><n v="12.5"/></r>
+  <r><x v="0"/><n v="700"/><n v="25.5"/></r>
+</pivotCacheRecords>"#.into(),
+            ),
+            (
+                "xl/pivotTables/pivotTable1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="1" dataCaption="值">
+  <location ref="A1:B3" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="3">
+    <pivotField axis="axisRow" showAll="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+    <pivotField showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <rowItems count="2"><i><x/></i><i t="grand"><x/></i></rowItems>
+  <colItems count="1"><i/></colItems>
+  <dataFields count="1"><dataField name="求和项:金额" fld="1" subtotal="sum" numFmtId="165"/></dataFields>
+</pivotTableDefinition>"#.into(),
+            ),
+            (
+                "xl/pivotTables/_rels/pivotTable2.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition2.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheDefinition2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" createdVersion="5" refreshedVersion="5" minRefreshableVersion="3">
+  <cacheSource type="external" connectionId="1"/>
+  <cacheFields count="2">
+    <cacheField name="指标" numFmtId="0"/>
+    <cacheField name="占比" numFmtId="172"/>
+  </cacheFields>
+</pivotCacheDefinition>"#.into(),
+            ),
+            (
+                "xl/pivotTables/pivotTable2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="ExternalPivot1" cacheId="2" dataCaption="值">
+  <location ref="A1:B2" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"/>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <dataFields count="1"><dataField name="占比" fld="1" numFmtId="172"/></dataFields>
+</pivotTableDefinition>"#.into(),
+            ),
+        ];
+
+        {
+            let mut zw = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, body) in &parts {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let mut wb = crate::xlsx::load(&path).expect("load pivot workbook");
+        assert_eq!(wb.pivots.len(), 1);
+        assert_eq!(wb.external_pivots.len(), 1);
+        assert!(!wb.pivots[0].needs_rebuild(&wb));
+        assert_eq!(
+            wb.pivots[0].options.val_ext[0].num_format.as_deref(),
+            Some("\"¥\"#,##0.00")
+        );
+
+        let analysis = crate::workbook_slim::analyze_workbook_with_disk(&wb);
+        assert!(analysis.disk_xf_bloat > 15);
+        let opts = crate::workbook_slim::SlimOptions {
+            clean_ghost_ranges: false,
+            clean_broken_names: false,
+            clean_unreferenced_names: false,
+            clean_styles: true,
+            compress_images: false,
+            dedup_media: false,
+            clean_orphan_cell_images: false,
+            ..Default::default()
+        };
+        let intent = crate::workbook_slim::build_slim_intent(&wb, &analysis, &opts, &[]);
+        crate::tx::WorkbookTx::execute_with_label(
+            &mut wb,
+            crate::tx::TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("slim".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(wb.save_compaction.styles);
+
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &path, true);
+
+        let out_styles =
+            String::from_utf8(crate::xlsx::read_part(&path, STYLES_PART).unwrap()).unwrap();
+        let doc = roxmltree::Document::parse(&out_styles).unwrap();
+        let num_fmts: BTreeMap<u16, String> = doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "numFmts")
+            .unwrap()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
+            .map(|n| {
+                (
+                    n.attribute("numFmtId").unwrap().parse::<u16>().unwrap(),
+                    n.attribute("formatCode").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(num_fmts.get(&165).map(String::as_str), Some("\"¥\"#,##0.00"));
+        assert_eq!(num_fmts.get(&172).map(String::as_str), Some("0.000%"));
+        assert!(!num_fmts.contains_key(&164), "unused 164 should be pruned: {num_fmts:?}");
+        assert!(!num_fmts.contains_key(&180), "unused 180 should be pruned: {num_fmts:?}");
+        let cell_fmt_id = num_fmts
+            .iter()
+            .find_map(|(&id, code)| (code == "#,##0.0").then_some(id))
+            .expect("live cell custom format must be present");
+        assert!(
+            cell_fmt_id > 172,
+            "new custom numFmtId must allocate above preserved max 172, got {cell_fmt_id}"
+        );
+
+        let cell_xfs_count = doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "cellXfs")
+            .unwrap()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "xf")
+            .count();
+        assert!(
+            cell_xfs_count <= 5,
+            "cellXfs should still be compacted (<=5), got {cell_xfs_count}"
+        );
+
+        // Reload and verify untouched PivotTable + ExternalPivot + live cell formats survive 100%
+        let reloaded = crate::xlsx::load(&path).expect("reload slimmed pivot workbook");
+        assert_eq!(reloaded.pivots.len(), 1);
+        assert_eq!(
+            reloaded.pivots[0].options.val_ext[0]
+                .num_format
+                .as_deref(),
+            Some("\"¥\"#,##0.00"),
+            "untouched imported PivotTable custom number format must survive style compaction"
+        );
+        assert_eq!(reloaded.external_pivots.len(), 1);
+        assert_eq!(
+            reloaded.styles.get(reloaded.sheets[1].style_of(1, 1)).format,
+            "\"¥\"#,##0.00"
+        );
+        assert_eq!(
+            reloaded.styles.get(reloaded.sheets[1].style_of(1, 2)).format,
+            "#,##0.0"
+        );
+    }
+
+    #[test]
+    fn style_compaction_keeps_prefixed_and_extension_namespaces_well_formed() {
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const XR9: &str = "http://schemas.microsoft.com/office/spreadsheetml/2016/revision9";
+        let dir = tempfile::tempdir().unwrap();
+        for prefixed in [false, true] {
+            let path = dir.path().join(format!("ns_{prefixed}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            // Same content as Excel (default namespace + `xr9:`) and as .NET tools (`x:` everywhere).
+            let body = r#"<fonts count="1"><font><sz val="11"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs><dxfs count="1"><dxf><font><b/></font></dxf></dxfs><tableStyles count="1"><tableStyle name="T1" pivot="0" count="0" xr9:uid="{00000000-0011-0000-FFFF-FFFF00000000}"/></tableStyles>"#;
+            let decl = format!(r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="xr9" xmlns:xr9="{XR9}""#);
+            let styles = if prefixed {
+                let body = body.replace("</", "\u{1}").replace('<', "<x:").replace('\u{1}', "</x:");
+                format!(r#"<x:styleSheet xmlns:x="{MAIN}" {decl}>{body}</x:styleSheet>"#)
+            } else {
+                format!(r#"<styleSheet xmlns="{MAIN}" {decl}>{body}</styleSheet>"#)
+            };
+            roxmltree::Document::parse(&styles).unwrap();
+            let mut src = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let patched = dir.path().join(format!("ns_{prefixed}_src.xlsx"));
+            let mut out = ZipWriter::new(File::create(&patched).unwrap());
+            for i in 0..src.len() {
+                let mut part = src.by_index(i).unwrap();
+                let name = part.name().to_string();
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut part, &mut data).unwrap();
+                if name == STYLES_PART {
+                    data = styles.clone().into_bytes();
+                }
+                out.start_file(name, SimpleFileOptions::default()).unwrap();
+                out.write_all(&data).unwrap();
+            }
+            out.finish().unwrap();
+
+            let mut wb = crate::xlsx::load(&patched).unwrap();
+            wb.save_compaction.styles = true;
+            wb.dirty = true;
+            wb.sheets[0].set(1, 0, crate::Cell { value: Value::Number(2.0), formula: None });
+            crate::xlsx::save_atomic(&patched, &wb).unwrap();
+            let saved =
+                String::from_utf8(crate::xlsx::read_part(&patched, STYLES_PART).unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&saved)
+                .unwrap_or_else(|e| panic!("prefixed={prefixed}: {e}\n{saved}"));
+            let find = |name: &str| doc.descendants().find(|n| n.has_tag_name((MAIN, name)));
+            assert!(find("dxf").is_some(), "{saved}");
+            assert!(find("tableStyle").unwrap().attribute((XR9, "uid")).is_some(), "{saved}");
+            assert_eq!(crate::xlsx::load(&patched).unwrap().sheets[0].value(1, 0), Value::Number(2.0));
+        }
+    }
+
+    #[test]
+    fn c2_slim_style_compaction_strips_default_mapped_col_styles_and_keeps_valid_xfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c2_col_style_compaction.xlsx");
+
+        // Build xl/styles.xml with 27 XFs:
+        // - xf 0..=25 are all identical to default Normal (load to sid == 0)
+        // - xf 26 is bold + RGB fill (loads to non-zero sid)
+        let mut xfs = String::new();
+        for _ in 0..=25 {
+            xfs.push_str(r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#);
+        }
+        xfs.push_str(
+            r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>"#,
+        );
+
+        let styles_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><color rgb="FF000000"/></font>
+    <font><b/><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFEEAA"/></patternFill></fill>
+  </fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="27">{xfs}</cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>"#
+        );
+
+        let parts: Vec<(&str, String)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#.into(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+    <sheet name="Sheet2" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#.into(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#.into(),
+            ),
+            ("xl/styles.xml", styles_xml),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:R2"/>
+  <cols>
+    <col min="1" max="10" width="14" customWidth="1" style="25"/>
+    <col min="11" max="15" style="25"/>
+    <col min="16" max="18" width="18" customWidth="1" style="26"/>
+    <col min="19" max="16384" width="9" style="25"/>
+  </cols>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c><c r="P1" s="26"><v>42</v></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1"/>
+  <cols>
+    <col min="1" max="10" style="25"/>
+  </cols>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>plain</t></is></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+        ];
+
+        {
+            let mut zw = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, body) in &parts {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let mut wb = crate::xlsx::load(&path).expect("load workbook with default-mapped col styles");
+        assert!(
+            !wb.sheets[0].col_styles.contains_key(&0),
+            "xf=25 maps to sid==0 and must not be stored in sheet.col_styles"
+        );
+        assert!(
+            wb.sheets[0].col_styles.contains_key(&15),
+            "xf=26 is non-default and must be stored in sheet.col_styles"
+        );
+        assert!(wb.sheets[1].col_styles.is_empty());
+
+        let analysis = crate::workbook_slim::analyze_workbook_with_disk(&wb);
+        let opts = crate::workbook_slim::SlimOptions {
+            clean_ghost_ranges: false,
+            clean_broken_names: false,
+            clean_unreferenced_names: false,
+            clean_styles: true,
+            compress_images: false,
+            dedup_media: false,
+            clean_orphan_cell_images: false,
+            ..Default::default()
+        };
+        let intent = crate::workbook_slim::build_slim_intent(&wb, &analysis, &opts, &[]);
+        crate::tx::WorkbookTx::execute_with_label(
+            &mut wb,
+            crate::tx::TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("slim".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(wb.save_compaction.styles);
+
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &path, true);
+
+        let out_styles =
+            String::from_utf8(crate::xlsx::read_part(&path, STYLES_PART).unwrap()).unwrap();
+        let styles_doc = roxmltree::Document::parse(&out_styles).unwrap();
+        let xf_count = styles_doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "cellXfs")
+            .unwrap()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "xf")
+            .count();
+        assert!(xf_count <= 4, "expected compacted cellXfs <= 4, got {xf_count}");
+
+        for part in ["xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"] {
+            let xml = String::from_utf8(crate::xlsx::read_part(&path, part).unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            for cols in doc
+                .root_element()
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "cols")
+            {
+                let col_nodes: Vec<_> = cols
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "col")
+                    .collect();
+                assert!(!col_nodes.is_empty(), "{part}: empty <cols/> is invalid OOXML: {xml}");
+                for col in col_nodes {
+                    if let Some(st) = col.attribute("style") {
+                        let idx: usize = st.parse().expect("numeric col style");
+                        assert!(
+                            idx < xf_count,
+                            "{part}: out-of-bounds <col style=\"{idx}\"/> >= cellXfs count {xf_count} in {xml}"
+                        );
+                    }
+                    let only_min_max = col
+                        .attributes()
+                        .all(|a| matches!(a.name(), "min" | "max"));
+                    assert!(!only_min_max, "{part}: bare <col min max/> must be pruned: {xml}");
+                }
+            }
+        }
+
+        let s2_xml =
+            String::from_utf8(crate::xlsx::read_part(&path, "xl/worksheets/sheet2.xml").unwrap())
+                .unwrap();
+        assert!(
+            !s2_xml.contains("<cols"),
+            "sheet2 had only default-mapped style-only <col>; entire <cols> must be pruned: {s2_xml}"
+        );
+
+        let reloaded = crate::xlsx::load(&path).expect("reload compacted sheet");
+        assert_eq!(reloaded.sheets[0].col_styles.get_value(0), None);
+        let p_sid = reloaded.sheets[0]
+            .col_styles
+            .get_value(15)
+            .expect("styled col P must keep its non-default style after compaction");
+        assert_ne!(p_sid, 0);
+        assert!(reloaded.styles.get(p_sid).bold);
+        assert_eq!(reloaded.styles.get(p_sid).fill, Some([0xFF, 0xEE, 0xAA]));
+        assert!(reloaded.sheets[0].cols.custom_size_at(0).is_some());
+        assert!(reloaded.sheets[0].cols.custom_size_at(15).is_some());
     }
 }

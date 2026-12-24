@@ -3010,6 +3010,18 @@ impl Rules {
         }
     }
 
+    /// Return `(wb_epoch, doc_gen)` matching `SheetApp::dv_find_cached` so `retained.rs` and
+    /// `main.rs` share the same `DvIndexCacheKey` without per-frame eviction thrashing.
+    #[inline]
+    pub(crate) fn dv_cache_epoch(&self) -> (u64, u64) {
+        let doc_gen = self
+            .grid
+            .epoch
+            .as_ref()
+            .map_or(self.active_doc_gen, |e| e.doc_gen);
+        (self.lru_wb_epoch, doc_gen)
+    }
+
     /// Convenience wrapper reading `(fonts_gen, font_atlas)` from the active `grid.epoch`
     /// so hot cell loops never lock `ctx.fonts` per cell.
     #[allow(clippy::too_many_arguments)]

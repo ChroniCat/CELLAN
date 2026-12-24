@@ -1296,19 +1296,20 @@ pub fn build_standalone_workbook(
         }
     }
 
-    // 4. 实体化浮动图片字节（原文件加载时可能只存 zip 部件路径），丢失媒体则安全剥离
+    // 4. 实体化浮动图片字节（原文件加载时可能只存 zip 部件路径），支持加密 .xlsx 与 office_source 归一化包
     if !sh.pictures.is_empty() {
-        let pkg_path = book
-            .decrypted
-            .as_deref()
-            .or_else(|| book.base_package.as_ref().map(|b| b.path.as_path()))
-            .or(book.path.as_deref());
+        const LOCAL_READ_LIMIT: usize = 256 * 1024 * 1024;
+        let need_zip = sh
+            .pictures
+            .iter()
+            .any(|p| p.data.is_none() && !p.part.is_empty());
+        let mut media_src = need_zip.then(|| book.open_media_zip_source()).flatten();
         let mut kept_pics = Vec::with_capacity(sh.pictures.len());
         for mut pic in std::mem::take(&mut sh.pictures) {
             if pic.data.is_none()
                 && !pic.part.is_empty()
-                && let Some(p) = pkg_path
-                && let Some(bytes) = crate::xlsx::read_part(p, &pic.part)
+                && let Some(src) = media_src.as_mut()
+                && let Some(bytes) = src.read_part(&pic.part, LOCAL_READ_LIMIT)
             {
                 pic.data = Some(std::sync::Arc::new(bytes));
             }
@@ -1387,6 +1388,9 @@ pub fn build_standalone_workbook(
     // 8. 构造独立工作簿，剥离主题色依赖并仅保留本表用到的样式与内嵌图片
     let mut out = Workbook::new_blank();
     out.date_system = book.date_system;
+    // 与按列拆分一致：原工作簿设了打开密码，拆出的文件不能变成明文。
+    out.encryption = book.encryption.clone().filter(|e| !e.is_default());
+    out.host_has_open_password = book.host_has_open_password && !out.has_open_password();
     out.styles = detach_sheet_styles(&mut sh, &book.styles);
     out.sheets = vec![sh];
     out.pivots = kept_pivots;
@@ -1621,7 +1625,10 @@ pub fn preview_directory_rows(
         .position(|s| s.name.eq_ignore_ascii_case(&dir_name));
     let can_replace = opts.replace_existing
         && existing_idx.is_some_and(|idx| {
-            !wb.pivots.iter().any(|p| p.target_sheet == idx)
+            let target_id = wb.sheets[idx].identity;
+            !wb.sheets[idx].protection.as_ref().is_some_and(|p| p.sheet)
+                && !wb.pivots.iter().any(|p| p.target_sheet == idx)
+                && !wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                 && wb
                     .sheets
                     .iter()
@@ -1664,8 +1671,8 @@ pub fn build_directory(
     let base_name = sanitize_sheet_name(&opts.sheet_name)
         .map(|(s, _)| s)
         .unwrap_or_else(|| DIRECTORY_SHEET_NAME.to_owned());
-    let final_name = if replace_index.is_some() {
-        base_name
+    let final_name = if let Some(idx) = replace_index {
+        wb.sheets[idx].name.clone()
     } else {
         let mut taken: HashSet<String> = wb.sheets.iter().map(|s| s.name.to_lowercase()).collect();
         unique_sheet_name(&base_name, &mut taken)
@@ -2404,5 +2411,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback_dir.file_name().unwrap().to_string_lossy(), "拆分工作簿结果");
+    }
+
+    #[test]
+    fn standalone_workbook_keeps_open_password_policy() {
+        let mut wb = Workbook::new_blank();
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new("one-file"));
+        let out = build_standalone_workbook(&wb, 0, ExportContentMode::ValuesOnly).unwrap();
+        assert!(out.has_open_password());
+        wb.encryption = None;
+        wb.host_has_open_password = true;
+        let out = build_standalone_workbook(&wb, 0, ExportContentMode::PreserveFormulas).unwrap();
+        assert!(out.host_has_open_password && !out.has_open_password());
+    }
+
+    #[test]
+    fn h4_build_standalone_workbook_hydrates_lazy_pictures_from_encrypted_xlsx() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc_path = dir.path().join("encrypted_pic.xlsx");
+
+        // Minimal valid 1x1 PNG bytes.
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut wb = sample_workbook(&["带图加密表", "明细"]);
+        wb.sheets[0].set(0, 0, text_cell("印章"));
+        let pic = crate::pic::Picture {
+            rect: (0, 1, 2, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(std::sync::Arc::new(png_bytes.clone())),
+            ext: "png".into(),
+            name: "stamp".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        };
+        wb.sheets[0].pictures.push(pic);
+        wb.sheets[0].pictures_dirty = true;
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new("secret123"));
+        crate::xlsx::save_atomic(&enc_path, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load_with_password(&enc_path, "secret123").unwrap();
+        // Force lazy state (decrypted temp cleared, pic.data = None) to prove open_media_zip_source decrypts OLE.
+        loaded.decrypted = None;
+        assert_eq!(loaded.sheets[0].pictures.len(), 1);
+        loaded.sheets[0].pictures[0].data = None;
+        assert!(!loaded.sheets[0].pictures[0].part.is_empty());
+
+        let standalone =
+            build_standalone_workbook(&loaded, 0, ExportContentMode::PreserveFormulas).unwrap();
+        assert_eq!(
+            standalone.sheets[0].pictures.len(),
+            1,
+            "lazy floating picture in encrypted .xlsx must be hydrated, not silently dropped"
+        );
+        assert_eq!(
+            standalone.sheets[0].pictures[0]
+                .data
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(png_bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn h8_preview_directory_rows_skips_external_pivot_host_sheet() {
+        let mut wb = sample_workbook(&["工作表目录", "明细表"]);
+        let dir_id = wb.sheets[0].identity;
+        wb.external_pivots.push(
+            crate::pivot_parse::external::ExternalPivot::stub_for_test(
+                dir_id,
+                "ExtPivot1".into(),
+                "xl/pivotTables/pivotTable1.xml".into(),
+                (0, 0, 5, 3),
+            ),
+        );
+        let opts = DirectoryOptions::default();
+        let (rows, replace_idx) = preview_directory_rows(&wb, &all_ids(&wb), &opts);
+        assert_eq!(
+            replace_idx, None,
+            "external_pivots host sheet must not be selected for directory replacement"
+        );
+        assert_eq!(rows.len(), 2);
+        let built = build_directory(&wb, &all_ids(&wb), &opts).unwrap();
+        assert_eq!(built.replace_index, None);
+        assert_eq!(built.sheet.name, "工作表目录 (2)");
+
+        // Worksheet-protected directory sheet is likewise skipped for in-place replacement.
+        wb.external_pivots.clear();
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        let (_, prot_replace_idx) = preview_directory_rows(&wb, &all_ids(&wb), &opts);
+        assert_eq!(
+            prot_replace_idx, None,
+            "worksheet-protected sheet must not be selected for directory replacement"
+        );
     }
 }

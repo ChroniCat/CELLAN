@@ -877,6 +877,10 @@ impl SheetApp {
     /// `park_current_inner`, `activate_parked_inner`, `reset_editor_state`), ensuring zero
     /// cross-tab leaks or stale grid overlays on the same frame.
     pub(crate) fn on_doc_switch_clear_ai(&mut self) {
+        // Always purge staged composer vision images and cancel any in-flight image load
+        // on document switch — even when no session is active or the session is idle — so
+        // Tab A's screenshots can never leak onto Tab B.
+        self.ai.clear_pending_images();
         let had_active = self.ai.busy
             || self.ai.pending_approval.is_some()
             || self.ai.confirmation_label.is_some()
@@ -935,6 +939,15 @@ impl SheetApp {
 
     /// Cleans up AI runtime binding if a closed tab (active or parked) owned `self.ai`.
     pub(crate) fn on_closed_doc_clear_ai(&mut self, closing_uid: u64) {
+        if self.ai.pending_images_doc_uid == Some(closing_uid)
+            || self
+                .ai
+                .pending_image_load
+                .as_ref()
+                .is_some_and(|load| load.doc_uid == closing_uid)
+        {
+            self.ai.clear_pending_images();
+        }
         if self.ai.bound_doc_uid == Some(closing_uid)
             || self.ai.runtime_session_doc_uid == Some(closing_uid)
         {
@@ -1005,8 +1018,28 @@ impl SheetApp {
         display_text: String,
         wire_override: Option<String>,
     ) {
+        self.start_ai_prompt_with_options(display_text, wire_override, true);
+    }
+
+    pub(crate) fn start_ai_prompt_with_options(
+        &mut self,
+        display_text: String,
+        wire_override: Option<String>,
+        include_pending_images: bool,
+    ) {
         let display_prompt = display_text.trim().to_owned();
         if display_prompt.is_empty() || self.ai.busy {
+            return;
+        }
+        if include_pending_images && self.ai.pending_image_load.is_some() {
+            self.ai.status_hint = crate::i18n::pick(
+                "图片仍在后台处理中，请稍候完成后再发送",
+                "Image is still preparing in the background; please wait before sending",
+            )
+            .to_owned();
+            if self.ai.draft.trim().is_empty() {
+                self.ai.draft = display_prompt;
+            }
             return;
         }
         let raw_wire = wire_override
@@ -1055,7 +1088,12 @@ impl SheetApp {
         };
         self.ai.last_quick_action_wire =
             has_override.then(|| (display_prompt.clone(), wire_prompt.clone()));
-        self.start_ai_runtime_prompt(display_prompt, wire_prompt, has_override);
+        self.start_ai_runtime_prompt(
+            display_prompt,
+            wire_prompt,
+            has_override,
+            include_pending_images,
+        );
     }
 
     fn append_ai_exchange(&mut self, display_prompt: String, answer: String) {
@@ -1175,6 +1213,7 @@ impl SheetApp {
         }
         self.ai.record_live_python_exports();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        self.ai.poll_pending_vision_image_load(self.doc_uid, ctx);
         self.poll_pending_rollout_resume(ctx);
         let has_runtime = self.ai.runtime_session.is_some()
             || !self.ai.runtime_pending_host_ops.is_empty()
@@ -3089,16 +3128,24 @@ impl SheetApp {
         display_prompt: String,
         wire_prompt: String,
         has_override: bool,
+        include_pending_images: bool,
     ) {
         self.ensure_ai_runtime_session();
         let active_sheet_name = self.wb.sheet(self.sheet_idx).name.clone();
         let (r1, c1, r2, c2) = self.sel_rect();
         let selection_a1 = range_label((r1, c1), (r2, c2));
+        let images = if include_pending_images {
+            self.ai.sync_pending_images_for_doc(self.doc_uid);
+            self.ai.pending_images_doc_uid = None;
+            std::mem::take(&mut self.ai.pending_images)
+        } else {
+            Vec::new()
+        };
         let input = UserInput {
             display_text: display_prompt.clone(),
             wire_text: wire_prompt.clone(),
             attachments: self.current_attachment_refs(),
-            images: std::mem::take(&mut self.ai.pending_images),
+            images,
             output_dir: self.effective_ai_output_dir().map(|(d, _)| d),
             active_sheet: Some(active_sheet_name),
             selection_a1: Some(selection_a1),

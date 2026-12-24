@@ -1033,6 +1033,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         if source.delegated_full_rewrite {
             copy.names_dirty = true;
             copy.protection_dirty = true;
+            copy.file_sharing_dirty = true;
             for sheet in &mut copy.sheets {
                 sheet.saved_cells = None;
                 sheet.source_cells = None;

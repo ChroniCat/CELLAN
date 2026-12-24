@@ -213,6 +213,10 @@ pub struct PayslipPlan {
     pub output_cols: u32,
     /// 协作房间预检用的估算单元格/样式写入数。
     pub estimated_cells: usize,
+    /// 协作房间预检用的估算合并单元格数。
+    pub estimated_merges: usize,
+    /// 协作房间预检用的估算不重复单元格图片数（`DISPIMG`）。
+    pub estimated_images: usize,
     pub skipped_totals: usize,
     pub skipped_blank: usize,
     pub skipped_hidden: usize,
@@ -723,6 +727,79 @@ pub fn plan_payslip(
         .saturating_mul(est_per_record)
         .min(usize::MAX as u64) as usize;
 
+    let (h0, h1) = layout.header_rows;
+    let banner_merges = usize::from(req.normalized_banner().is_some() && output_cols > 1);
+    let mut header_merge_count = 0usize;
+    let mut relocated_header_anchors: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    for (mr1, mc1, mr2, mc2) in sh.merges.overlapping_rect(h0, layout.cols.0, h1, layout.cols.1) {
+        let cr1 = mr1.max(h0);
+        let cr2 = mr2.min(h1);
+        if cr1 > cr2 {
+            continue;
+        }
+        let Some((dc1, dc2)) = project_col_span(&req.included_cols, mc1, mc2) else {
+            continue;
+        };
+        if cr2 > cr1 || dc2 > dc1 {
+            header_merge_count += 1;
+        }
+        let dst_src_col = req.included_cols[dc1 as usize];
+        if mr1 != cr1 || mc1 != dst_src_col {
+            relocated_header_anchors.insert((cr1 - h0, dc1), (mr1, mc1));
+        }
+    }
+    let mut data_row_merges = 0usize;
+    if !sh.merges.is_empty() {
+        for &src_row in &record_rows {
+            let mut seen_h: HashSet<(u32, u32)> = HashSet::new();
+            for (mr1, mc1, _, mc2) in
+                sh.merges
+                    .overlapping_rect(src_row, layout.cols.0, src_row, layout.cols.1)
+            {
+                if mr1 >= first_data
+                    && mc2 > mc1
+                    && let Some((dc1, dc2)) = project_col_span(&req.included_cols, mc1, mc2)
+                    && dc2 > dc1
+                    && seen_h.insert((dc1, dc2))
+                {
+                    data_row_merges = data_row_merges.saturating_add(1);
+                }
+            }
+        }
+    }
+    let estimated_merges = record_rows
+        .len()
+        .saturating_mul(banner_merges.saturating_add(header_merge_count))
+        .saturating_add(data_row_merges);
+
+    let mut image_ids: HashSet<String> = HashSet::new();
+    if sh.has_formulas() {
+        let mut observe_dispimg = |r: u32, c: u32| {
+            if let Some(view) = sh.get_view(r, c)
+                && let Some(f) = view.formula_cow()
+            {
+                crate::cell_images::referenced_ids(&f, r, c, &mut image_ids);
+            }
+        };
+        for rel_r in 0..header_row_count {
+            let src_r = h0 + rel_r;
+            for (dst_c, &src_c) in req.included_cols.iter().enumerate() {
+                let (er, ec) = relocated_header_anchors
+                    .get(&(rel_r, dst_c as u32))
+                    .copied()
+                    .unwrap_or((src_r, src_c));
+                observe_dispimg(er, ec);
+            }
+        }
+        for &src_row in &record_rows {
+            for &src_c in &req.included_cols {
+                let (er, ec) = resolve_data_anchor(sh, src_row, src_c, first_data);
+                observe_dispimg(er, ec);
+            }
+        }
+    }
+    let estimated_images = image_ids.len();
+
     // 计算前若干条记录的紧凑预览样本（含独立文件命名预览）。
     let sample_count = record_rows.len().min(MAX_PREVIEW_SAMPLES);
     let mut preview_taken = HashSet::new();
@@ -772,6 +849,8 @@ pub fn plan_payslip(
         total_output_rows,
         output_cols,
         estimated_cells,
+        estimated_merges,
+        estimated_images,
         skipped_totals,
         skipped_blank,
         skipped_hidden,
@@ -2162,5 +2241,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("1048576") && err.contains("独立文件"), "{err}");
+    }
+
+    #[test]
+    fn h12_plan_payslip_counts_estimated_merges_and_images() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            put(sh, 0, &["姓名", "应发", "", "照片"]);
+            put(sh, 1, &["", "基本", "绩效", ""]);
+            sh.merges.merge_range(0, 0, 1, 0);
+            sh.merges.merge_range(0, 1, 0, 2);
+            sh.merges.merge_range(0, 3, 1, 3);
+            put(sh, 2, &["张三", "100", "20", ""]);
+            sh.set(
+                2,
+                3,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=_xlfn.DISPIMG(\"EMP_1\",1)".into()),
+                },
+            );
+            put(sh, 3, &["李四", "200", "30", ""]);
+            sh.set(
+                3,
+                3,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=_xlfn.DISPIMG(\"EMP_2\",1)".into()),
+                },
+            );
+        }
+        let layout = detect_layout(&wb.sheets[0], &wb.styles, wb.date_system, (2, 0)).unwrap();
+        let mut req = base_req(layout);
+        req.banner = Some("工资条标题".into());
+        let ctl = PayslipControl::default();
+        let plan = plan_payslip(&wb.sheets[0], &wb.styles, wb.date_system, &req, &ctl).unwrap();
+        // 2 records * (1 banner merge + 3 header merges) = 8 merges; 2 unique DISPIMG IDs.
+        assert_eq!(plan.estimated_merges, 8);
+        assert_eq!(plan.estimated_images, 2);
     }
 }

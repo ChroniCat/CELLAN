@@ -592,6 +592,56 @@ fn files_are_independent_and_reopen_with_only_their_own_rows_styles_and_photos()
 }
 
 #[test]
+fn detached_workbook_and_export_files_preserve_open_password_and_host_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbook::new_blank();
+    put(&mut wb.sheets[0], 0, &["部门", "金额"]);
+    put(&mut wb.sheets[0], 1, &["市场", "100"]);
+    put(&mut wb.sheets[0], 2, &["研发", "200"]);
+
+    // 1. 设了打开密码的工作簿：detached_workbook 与 export_files 均保留加密
+    wb.encryption = Some(crate::crypto::EncryptionSettings::new("split-secret"));
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    let p = plan(&wb, &request(layout, by(&[0])));
+    let detached_enc = detached_workbook(&wb, build(&wb, &p));
+    assert_eq!(
+        detached_enc.encryption.as_ref().map(|e| e.password.as_str()),
+        Some("split-secret")
+    );
+    assert!(!detached_enc.host_has_open_password);
+
+    let stems = name_files(&p, &[0, 1], "", "表");
+    let parts = name_parts(&p, &[0, 1], "", "表", &mut HashSet::new());
+    export_files(&wb, &wb.sheets[0], &p, &parts, &stems, dir.path(), &SplitControl::default())
+        .unwrap();
+    let out_file = dir.path().join(format!("{}.xlsx", stems[0]));
+    assert!(
+        crate::crypto::needs_password(&out_file),
+        "加密工作簿拆分导出的独立 .xlsx 必须保持加密，不得明文落盘"
+    );
+    assert!(crate::xlsx::load_with_password(&out_file, "wrong").is_err());
+    let loaded = crate::xlsx::load_with_password(&out_file, "split-secret").unwrap();
+    assert_eq!(shown(&loaded.sheets[0], 1, 0), "市场");
+
+    // 2. 协作受邀者（host_has_open_password == true，无本地明文密码）：必须传播给新建工作簿
+    wb.encryption = None;
+    wb.host_has_open_password = true;
+    let detached_guest = detached_workbook(&wb, build(&wb, &p));
+    assert!(detached_guest.encryption.is_none());
+    assert!(
+        detached_guest.host_has_open_password,
+        "detached_workbook 必须传播 host_has_open_password 以便保存时触发设密提醒"
+    );
+
+    // 3. Office 默认密码 VelvetSweatshop 视作未设密码，不传播
+    wb.host_has_open_password = false;
+    wb.encryption = Some(crate::crypto::EncryptionSettings::new("VelvetSweatshop"));
+    let detached_default = detached_workbook(&wb, build(&wb, &p));
+    assert!(detached_default.encryption.is_none());
+    assert!(!detached_default.host_has_open_password);
+}
+
+#[test]
 fn cancelled_and_oversized_splits_stop_with_a_clear_reason() {
     let mut wb = Workbook::new_blank();
     put(&mut wb.sheets[0], 0, &["流水号", "金额"]);

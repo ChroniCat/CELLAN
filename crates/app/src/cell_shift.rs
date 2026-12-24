@@ -3286,6 +3286,13 @@ impl SheetApp {
                 if !st.matches(&self.wb, forward) {
                     return Err("工作表已变更或该步骤已不可撤销，请刷新后重试".into());
                 }
+                if forward {
+                    crate::doc_io::xls_bounds_guard::check_sheet_tab_patch_bounds(
+                        &self.wb,
+                        st,
+                        st.label(),
+                    )?;
+                }
                 for (pre_idx, name) in st.deleted_sheets_pre_tx(forward) {
                     if let Some(((r, c), holder)) =
                         self.doc

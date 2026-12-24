@@ -71,7 +71,7 @@ pub(super) type RoomTxPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<RoomT
 pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
-    "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式或断开外部链接";
+    "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
     "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
 /// Another edit landed while the host was checking this one. Nothing was written.
@@ -631,6 +631,7 @@ pub(super) fn workbook_overlay_hash(
         hash_debug(&mut h, &wb.biff8_row_ops);
     }
     wb.protection_dirty.hash(&mut h);
+    wb.file_sharing_dirty.hash(&mut h);
     wb.protection.is_some().hash(&mut h);
     if let Some(p) = &wb.protection {
         hash_debug(&mut h, p);
@@ -1130,6 +1131,7 @@ fn workbook_fast_sync_stamp(
     wb.try_shared_disk_digest_for_current_path().hash(&mut h);
     wb.biff8_row_ops.len().hash(&mut h);
     wb.protection_dirty.hash(&mut h);
+    wb.file_sharing_dirty.hash(&mut h);
     wb.protection.is_some().hash(&mut h);
     wb.file_sharing.is_some().hash(&mut h);
     wb.sheets.len().hash(&mut h);

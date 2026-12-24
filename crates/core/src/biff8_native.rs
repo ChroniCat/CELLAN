@@ -1017,7 +1017,7 @@ pub(super) fn only_drops_rich_text(before: &RichText, after: &RichText) -> bool 
 
 type RichText = crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>;
 
-fn same_biff8_unchanged_metadata(
+pub(crate) fn same_biff8_unchanged_metadata(
     before: &Sheet,
     after: &Sheet,
 ) -> bool {
@@ -4161,6 +4161,7 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
         snap.pivots.clear();
     }
     snap.protection_dirty = false;
+    snap.file_sharing_dirty = false;
     snap.links_removed = false;
     snap.names_dirty = false;
     snap.dirty = false;

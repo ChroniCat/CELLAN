@@ -29,11 +29,19 @@ use crate::store::CellStyles;
 use crate::sync::{MAX_COLS, MAX_ROWS};
 use crate::tx::{RecalcScope, TxChangeSet, TxCollabSync, TxCommit, TxDelta, TxEffects, TxError};
 
-/// 紧邻真实数据边界、连续存在可见边框或底色的空白模板区保护宽限（行）。
-/// 保护常见财务报表/发票预留的空白填写区，避免误删用户有意留出的表格线模板。
+/// 紧邻真实数据边界、存在可见边框或底色的空白模板区保护宽限（行）。
+/// 保护常见财务报表/发票预留的空白填写区与隔行审批签字栏，避免误删用户有意留出的表格线模板。
 pub const TEMPLATE_ROW_GRACE: u32 = 64;
-/// 紧邻真实数据边界、连续存在可见边框或底色的空白模板区保护宽限（列）。
+/// 紧邻真实数据边界、存在可见边框或底色的空白模板区保护宽限（列）。
 pub const TEMPLATE_COL_GRACE: u32 = 16;
+/// 模板区探测允许与数据正文之间存在的小型空白分隔行（如 1–3 行空行后接签字栏/备注框）。
+const TEMPLATE_MAX_GAP_ROWS: u32 = 3;
+/// 模板区探测允许与数据正文之间存在的小型空白分隔列。
+const TEMPLATE_MAX_GAP_COLS: u32 = 2;
+/// 整列打印区域（如 `$A:$D`）内保守保留有限可见框线模板块的最大行数上限（防万行级幽灵边框失控）。
+const PRINT_AREA_VISIBLE_ROW_CAP: u32 = 512;
+/// 整行打印区域（如 `$1:$20`）内保守保留有限可见框线模板块的最大列数上限。
+const PRINT_AREA_VISIBLE_COL_CAP: u32 = 64;
 
 /// 工作簿保存紧缩标记（随 `WorkbookSlimUndo` 单步可逆，保存回执应用后清除）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,6 +260,8 @@ pub struct SlimAnalysis {
     pub total_ghost_row_heights: usize,
     pub total_ghost_col_widths: usize,
     pub broken_names: Vec<SlimNameItem>,
+    /// 包含 `#REF!` 但仍被活公式/验证/条件格式/图表/超链接等引用的定义名称（默认跳过，避免引用方变为 `#NAME?`）。
+    pub referenced_broken_names: Vec<SlimNameItem>,
     pub unreferenced_names: Vec<SlimNameItem>,
     pub has_indirect_formulas: bool,
     pub total_style_entries: usize,
@@ -912,8 +922,9 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
         });
     }
 
-    // 3. 定义名称分析（#REF! 失效名称 vs 未引用孤立名称，含传递闭包与系统名称豁免）
-    let (broken_names, unreferenced_names) = classify_defined_names(wb, &ref_collector);
+    // 3. 定义名称分析（#REF! 失效名称 vs 仍有活引用的局部 #REF! 名称 vs 未引用孤立名称，含传递闭包与系统名称豁免）
+    let (broken_names, referenced_broken_names, unreferenced_names) =
+        classify_defined_names(wb, &ref_collector);
 
     // 4. 样式表分析（已用数、未用数、严格等价重复组、磁盘 XF 膨胀）
     let style_stats = analyze_styles(wb, media.disk_xf_count);
@@ -1021,6 +1032,7 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
         total_ghost_row_heights,
         total_ghost_col_widths,
         broken_names,
+        referenced_broken_names,
         unreferenced_names,
         has_indirect_formulas: ref_collector.has_indirect,
         total_style_entries: style_stats.total_entries,
@@ -1099,6 +1111,25 @@ fn compute_sheet_content_bounds(
     }
     for ch in sh.charts.iter() {
         extend_bound(&mut bound, ch.anchor.0.max(ch.anchor.2), ch.anchor.1.max(ch.anchor.3));
+        if let crate::charts::ChartPlacement::FreeSize {
+            col_off,
+            row_off,
+            width_emu,
+            height_emu,
+        } = ch.placement
+        {
+            let x2 = (sh.cols.pos(ch.anchor.1)
+                + (col_off.max(0) as f32 + width_emu.max(0) as f32)
+                    / crate::charts::EMU_PER_PX as f32)
+                .max(0.0);
+            let y2 = (sh.rows.pos(ch.anchor.0)
+                + (row_off.max(0) as f32 + height_emu.max(0) as f32)
+                    / crate::charts::EMU_PER_PX as f32)
+                .max(0.0);
+            if x2.is_finite() && y2.is_finite() {
+                extend_bound(&mut bound, sh.rows.index_at(y2), sh.cols.index_at(x2));
+            }
+        }
     }
     // 注意：TextBox / DisplayShape / ForeignAnchor 坐标元组为 (col, col_off, row, row_off)
     for tb in &sh.textboxes {
@@ -1134,8 +1165,8 @@ fn compute_sheet_content_bounds(
     for k in sh.threads.keys() {
         extend_bound(&mut bound, k.row, k.col);
     }
-    for &(r, c) in sh.hyperlinks.keys() {
-        extend_bound(&mut bound, r, c);
+    for (&pos, hl) in sh.hyperlinks.iter() {
+        extend_smart_rect(&mut bound, hl.rect(pos));
     }
     for &(r, c) in sh.ignored_errors.iter() {
         extend_bound(&mut bound, r, c);
@@ -1175,7 +1206,7 @@ fn compute_sheet_content_bounds(
             }
         }
     }
-    // 透视表目标区与数据源区
+    // 透视表目标区、数据源区与切片器/日程表占位区域（支持跨表独立仪表盘切片器）
     for pv in &wb.pivots {
         if pv.target_sheet == si {
             extend_bound(&mut bound, pv.anchor.0, pv.anchor.1);
@@ -1186,10 +1217,67 @@ fn compute_sheet_content_bounds(
         if is_source {
             extend_smart_rect(&mut bound, pv.spec.source);
         }
+        for slicer in &pv.options.slicers {
+            let on_this_sheet = match slicer.display_sheet {
+                Some(id) => id == sh.identity,
+                None => pv.target_sheet == si,
+            };
+            if !on_this_sheet {
+                continue;
+            }
+            let x1 = if slicer.pos[0].is_finite() { slicer.pos[0].max(0.0) } else { 0.0 };
+            let y1 = if slicer.pos[1].is_finite() { slicer.pos[1].max(0.0) } else { 0.0 };
+            let w = if slicer.width.is_finite() { slicer.width.max(0.0) } else { 0.0 };
+            let h = if slicer.height.is_finite() { slicer.height.max(0.0) } else { 0.0 };
+            let x2 = x1 + w;
+            let y2 = y1 + h;
+            if x2.is_finite() && y2.is_finite() {
+                let r_axis = sh.rows.index_at(y2);
+                let c_axis = sh.cols.index_at(x2);
+                let r_ooxml = (y2 / 20.0).floor().clamp(0.0, (MAX_ROWS - 1) as f32) as u32;
+                let c_ooxml = (x2 / 64.0).floor().clamp(0.0, (MAX_COLS - 1) as f32) as u32;
+                extend_bound(&mut bound, r_axis.max(r_ooxml), c_axis.max(c_ooxml));
+            }
+        }
     }
     for ep in &wb.external_pivots {
         if ep.sheet_id == sh.identity {
             extend_smart_rect(&mut bound, ep.rect);
+        }
+    }
+    // 冻结窗格、分级大纲与手动分页符
+    if let Some((fr, fc)) = sh.freeze {
+        if fr > 0 {
+            let cur_c = bound.map_or(0, |(_, c)| c);
+            extend_bound(&mut bound, fr - 1, cur_c);
+        }
+        if fc > 0 {
+            let cur_r = bound.map_or(0, |(r, _)| r);
+            extend_bound(&mut bound, cur_r, fc - 1);
+        }
+    }
+    for (&r, &lv) in sh.row_levels.iter() {
+        if lv > 0 && r < MAX_ROWS {
+            let cur_c = bound.map_or(0, |(_, c)| c);
+            extend_bound(&mut bound, r, cur_c);
+        }
+    }
+    for (&c, &lv) in sh.col_levels.iter() {
+        if lv > 0 && c < MAX_COLS {
+            let cur_r = bound.map_or(0, |(r, _)| r);
+            extend_bound(&mut bound, cur_r, c);
+        }
+    }
+    for &r in &sh.page.row_breaks {
+        if r > 0 && r < MAX_ROWS {
+            let cur_c = bound.map_or(0, |(_, c)| c);
+            extend_bound(&mut bound, r, cur_c);
+        }
+    }
+    for &c in &sh.page.col_breaks {
+        if c > 0 && c < MAX_COLS {
+            let cur_r = bound.map_or(0, |(r, _)| r);
+            extend_bound(&mut bound, cur_r, c);
         }
     }
     // 页面打印区域与重复标题行列
@@ -1261,7 +1349,8 @@ fn compute_template_protected_bounds(
         return (None, 0, 0);
     };
 
-    // 探测紧邻 `base_r + 1 ..= base_r + TEMPLATE_ROW_GRACE + 1`（宽限 + 1 作为失控哨兵）的可见样式行
+    // 探测紧邻 `base_r + 1 ..= base_r + TEMPLATE_ROW_GRACE + 1`（宽限 + 1 作为失控哨兵）的可见样式行；
+    // 允许正文与签字栏/备注区之间存在最多 `TEMPLATE_MAX_GAP_ROWS` 行空白分隔。
     let row_probe_hi = base_r.saturating_add(TEMPLATE_ROW_GRACE + 1).min(MAX_ROWS - 1);
     let mut row_has_visible = vec![false; (row_probe_hi.saturating_sub(base_r)) as usize];
     if base_r < MAX_ROWS - 1 {
@@ -1281,27 +1370,91 @@ fn compute_template_protected_bounds(
             }
         }
     }
-    let mut contiguous_rows = 0u32;
-    for &v in &row_has_visible {
+    // 失控的那一段不保护，但它前面隔着空行、紧邻正文的小块模板仍要保留。
+    let mut rows_before_last_gap: u32 = 0;
+    let mut last_visible_row_offset: Option<u32> = None;
+    let mut blank_row_run: u32 = 0;
+    let mut row_runaway = false;
+    for (idx, &v) in row_has_visible.iter().enumerate() {
         if v {
-            contiguous_rows += 1;
+            if blank_row_run > 0 {
+                rows_before_last_gap = last_visible_row_offset.unwrap_or(0);
+            }
+            blank_row_run = 0;
+            if idx as u32 >= TEMPLATE_ROW_GRACE {
+                row_runaway = true;
+                break;
+            }
+            last_visible_row_offset = Some(idx as u32 + 1);
         } else {
-            break;
+            blank_row_run += 1;
+            if blank_row_run > TEMPLATE_MAX_GAP_ROWS {
+                break;
+            }
         }
     }
-    // 超过 TEMPLATE_ROW_GRACE 的连续空白有边框行视为失控整列刷格式（不保护）
-    let kept_template_rows = if contiguous_rows <= TEMPLATE_ROW_GRACE {
-        contiguous_rows
+    // 超过 TEMPLATE_ROW_GRACE 的可见边框行视为失控整列刷格式（不保护）
+    let mut kept_template_rows = if row_runaway {
+        rows_before_last_gap
     } else {
-        0
+        last_visible_row_offset.unwrap_or(0)
     };
+
+    // 整列打印区域（如 `$A:$D`）在 `extend_smart_rect` 中折叠了 `keep_r`；
+    // 若打印列内存在有限可见框线/底色模板（<= PRINT_AREA_VISIBLE_ROW_CAP 行且其后无失控框线），保守予以保留。
+    if let Some((pa_r1, pa_c1, pa_r2, pa_c2)) = sh.page.print_area {
+        let (pa_r1, pa_r2) = (pa_r1.min(pa_r2), pa_r1.max(pa_r2));
+        let (pa_c1, pa_c2) = (pa_c1.min(pa_c2), pa_c1.max(pa_c2));
+        if pa_r2 >= MAX_ROWS - 1 && base_r < MAX_ROWS - 1 {
+            let r_start = base_r + 1;
+            let cap_r = base_r
+                .saturating_add(PRINT_AREA_VISIBLE_ROW_CAP)
+                .min(MAX_ROWS - 1);
+            let runaway_past_cap = if cap_r < MAX_ROWS - 1 {
+                let cell_past = sh.styles.max_coords().is_some_and(|(sr, _)| {
+                    sr > cap_r
+                        && sh
+                            .styles
+                            .iter_rect((cap_r + 1, pa_c1, sr, pa_c2))
+                            .any(|(_, sid)| style_has_visible_empty_appearance(wb, sid))
+                });
+                let row_past = sh
+                    .row_styles
+                    .spans_in_range(cap_r + 1, MAX_ROWS - 1)
+                    .any(|sp| style_has_visible_empty_appearance(wb, sp.style_id));
+                cell_past || row_past
+            } else {
+                false
+            };
+            if !runaway_past_cap {
+                let mut max_vis_r: Option<u32> = None;
+                for (pos, sid) in sh.styles.iter_rect((r_start, pa_c1, cap_r, pa_c2)) {
+                    if style_has_visible_empty_appearance(wb, sid) {
+                        max_vis_r = Some(max_vis_r.map_or(pos.row, |m| m.max(pos.row)));
+                    }
+                }
+                for sp in sh.row_styles.spans_in_range(r_start, cap_r) {
+                    if style_has_visible_empty_appearance(wb, sp.style_id) {
+                        let hi = sp.end.min(cap_r);
+                        max_vis_r = Some(max_vis_r.map_or(hi, |m| m.max(hi)));
+                    }
+                }
+                if let Some(vr) = max_vis_r
+                    && vr >= pa_r1
+                {
+                    kept_template_rows = kept_template_rows.max(vr.saturating_sub(base_r));
+                }
+            }
+        }
+    }
 
     // 对称探测紧邻 `base_c + 1 ..= base_c + TEMPLATE_COL_GRACE + 1` 的可见样式列
     let col_probe_hi = base_c.saturating_add(TEMPLATE_COL_GRACE + 1).min(MAX_COLS - 1);
+    let col_probe_max_r = base_r.saturating_add(kept_template_rows).min(MAX_ROWS - 1);
     let mut col_has_visible = vec![false; (col_probe_hi.saturating_sub(base_c)) as usize];
     if base_c < MAX_COLS - 1 {
         let c_start = base_c + 1;
-        for (pos, sid) in sh.styles.iter_rect((0, c_start, base_r, col_probe_hi)) {
+        for (pos, sid) in sh.styles.iter_rect((0, c_start, col_probe_max_r, col_probe_hi)) {
             if style_has_visible_empty_appearance(wb, sid) {
                 col_has_visible[(pos.col - c_start) as usize] = true;
             }
@@ -1316,19 +1469,80 @@ fn compute_template_protected_bounds(
             }
         }
     }
-    let mut contiguous_cols = 0u32;
-    for &v in &col_has_visible {
+    let mut cols_before_last_gap: u32 = 0;
+    let mut last_visible_col_offset: Option<u32> = None;
+    let mut blank_col_run: u32 = 0;
+    let mut col_runaway = false;
+    for (idx, &v) in col_has_visible.iter().enumerate() {
         if v {
-            contiguous_cols += 1;
+            if blank_col_run > 0 {
+                cols_before_last_gap = last_visible_col_offset.unwrap_or(0);
+            }
+            blank_col_run = 0;
+            if idx as u32 >= TEMPLATE_COL_GRACE {
+                col_runaway = true;
+                break;
+            }
+            last_visible_col_offset = Some(idx as u32 + 1);
         } else {
-            break;
+            blank_col_run += 1;
+            if blank_col_run > TEMPLATE_MAX_GAP_COLS {
+                break;
+            }
         }
     }
-    let kept_template_cols = if contiguous_cols <= TEMPLATE_COL_GRACE {
-        contiguous_cols
+    let mut kept_template_cols = if col_runaway {
+        cols_before_last_gap
     } else {
-        0
+        last_visible_col_offset.unwrap_or(0)
     };
+
+    // 整行打印区域（如 `$1:$20`）的对称保守模板保护
+    if let Some((pa_r1, pa_c1, pa_r2, pa_c2)) = sh.page.print_area {
+        let (pa_r1, pa_r2) = (pa_r1.min(pa_r2), pa_r1.max(pa_r2));
+        let (pa_c1, pa_c2) = (pa_c1.min(pa_c2), pa_c1.max(pa_c2));
+        if pa_c2 >= MAX_COLS - 1 && base_c < MAX_COLS - 1 {
+            let c_start = base_c + 1;
+            let cap_c = base_c
+                .saturating_add(PRINT_AREA_VISIBLE_COL_CAP)
+                .min(MAX_COLS - 1);
+            let runaway_past_cap = if cap_c < MAX_COLS - 1 {
+                let cell_past = sh.styles.max_coords().is_some_and(|(_, sc)| {
+                    sc > cap_c
+                        && sh
+                            .styles
+                            .iter_rect((pa_r1, cap_c + 1, pa_r2, sc))
+                            .any(|(_, sid)| style_has_visible_empty_appearance(wb, sid))
+                });
+                let col_past = sh
+                    .col_styles
+                    .spans_in_range(cap_c + 1, MAX_COLS - 1)
+                    .any(|sp| style_has_visible_empty_appearance(wb, sp.style_id));
+                cell_past || col_past
+            } else {
+                false
+            };
+            if !runaway_past_cap {
+                let mut max_vis_c: Option<u32> = None;
+                for (pos, sid) in sh.styles.iter_rect((pa_r1, c_start, pa_r2, cap_c)) {
+                    if style_has_visible_empty_appearance(wb, sid) {
+                        max_vis_c = Some(max_vis_c.map_or(pos.col, |m| m.max(pos.col)));
+                    }
+                }
+                for sp in sh.col_styles.spans_in_range(c_start, cap_c) {
+                    if style_has_visible_empty_appearance(wb, sp.style_id) {
+                        let hi = sp.end.min(cap_c);
+                        max_vis_c = Some(max_vis_c.map_or(hi, |m| m.max(hi)));
+                    }
+                }
+                if let Some(vc) = max_vis_c
+                    && vc >= pa_c1
+                {
+                    kept_template_cols = kept_template_cols.max(vc.saturating_sub(base_c));
+                }
+            }
+        }
+    }
 
     (
         Some((
@@ -1594,8 +1808,49 @@ impl<'a> NameRefCollector<'a> {
         flush(self, &mut tok);
     }
 
+    fn is_current_workbook_qualifier(&self, qualifier: &str) -> bool {
+        let q = qualifier.trim();
+        if q.is_empty() {
+            return false;
+        }
+        if q == "0" {
+            return true;
+        }
+        if let Some(cur_name) = self
+            .wb
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            && q.eq_ignore_ascii_case(cur_name)
+        {
+            return true;
+        }
+        let lower = q.to_ascii_lowercase();
+        let looks_like_workbook = [
+            ".xlsx", ".xlsm", ".xlsb", ".xls", ".xltx", ".xltm", ".ods",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+        if !looks_like_workbook {
+            return false;
+        }
+        // 若该文件名明确登记在外部工作簿链接表中，则属于外部引用而非本工作簿自限定名称
+        let is_external_link = self.wb.links.iter().any(|link| {
+            let tail = link
+                .target
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(link.target.as_str());
+            !tail.is_empty() && tail.eq_ignore_ascii_case(q)
+        });
+        !is_external_link
+    }
+
     fn resolve_ref_sheets(&self, r: &RefExpr, default_sheet: Option<usize>) -> Vec<usize> {
-        if r.book.is_some() {
+        if let Some(book) = r.book.as_deref()
+            && !self.is_current_workbook_qualifier(book)
+        {
             return Vec::new();
         }
         match (&r.sheet, &r.sheet2) {
@@ -1653,20 +1908,27 @@ impl<'a> NameRefCollector<'a> {
                     self.mark_name_hit(from_name_idx, n, sheet_ctx, false);
                 }
             }
-            Node::ScopedName {
-                book: None,
-                sheet,
-                name,
-            } => {
+            Node::ScopedName { book, sheet, name } => {
+                if let Some(bk) = book.as_deref()
+                    && !self.is_current_workbook_qualifier(bk)
+                {
+                    return;
+                }
                 if let Some(sh_name) = sheet {
                     if let Some(&target_si) = self
                         .sheet_index_by_lower
                         .get(&sh_name.to_ascii_lowercase())
                     {
-                        self.mark_name_hit(from_name_idx, name, Some(target_si), true);
+                        // 优先命中工作表级名称，不存在时回退工作簿级（兼容 Excel 动态图表 `Sheet1!WorkbookName`）
+                        self.mark_name_hit(from_name_idx, name, Some(target_si), false);
+                    } else if book.is_none() && self.is_current_workbook_qualifier(sh_name) {
+                        // 兼容 Excel 动态图表 `<c:f>Book1.xlsx!MySeries</c:f>` / `'Report.xlsx'!MySeries`
+                        self.mark_name_hit(from_name_idx, name, None, false);
                     }
                 } else {
-                    self.mark_name_hit(from_name_idx, name, sheet_ctx, false);
+                    // 兼容 `[0]!MySeries` / `[Book1.xlsx]!MySeries`
+                    let ctx = if book.is_some() { None } else { sheet_ctx };
+                    self.mark_name_hit(from_name_idx, name, ctx, false);
                 }
             }
             Node::Func(fname, args) => {
@@ -1707,11 +1969,42 @@ impl<'a> NameRefCollector<'a> {
                     bound_locals.truncate(base);
                     return;
                 }
+                // HYPERLINK("#名称", …) 跳转到工作簿内的名称，删掉名称链接就失效。
+                if short.eq_ignore_ascii_case("HYPERLINK")
+                    && let Some(Node::Text(lit)) = args.first()
+                    && let Some(target) = lit.trim().strip_prefix('#')
+                    && !target.is_empty()
+                {
+                    self.mark_name_hit(from_name_idx, target, sheet_ctx, false);
+                }
                 if short.eq_ignore_ascii_case("INDIRECT") {
                     self.has_indirect = true;
-                    // 若首参数是静态字面量（如 INDIRECT("MyList")），顺手记录直接命中
+                    // 若首参数是静态字面量（如 INDIRECT("MyList") / INDIRECT("Sheet1!A1:B20")），记录直接命中与边界
                     if let Some(Node::Text(lit)) = args.first() {
-                        self.mark_name_hit(from_name_idx, lit.trim(), sheet_ctx, false);
+                        let target = lit.trim();
+                        if !target.is_empty() {
+                            self.mark_name_hit(from_name_idx, target, sheet_ctx, false);
+                            if !target.contains('(')
+                                && let Ok(ast) = crate::formula::compile_at(target, 0, 0)
+                            {
+                                match ast.as_ref() {
+                                    Node::Ref(_)
+                                    | Node::Spill(_)
+                                    | Node::Range(_, _)
+                                    | Node::Name(_)
+                                    | Node::ScopedName { .. } => {
+                                        self.walk_node(
+                                            ast.as_ref(),
+                                            sheet_ctx,
+                                            from_name_idx,
+                                            bound_locals,
+                                            bounds_out,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
                 // 支持将自定义 LAMBDA 名称作为函数调用（如 `=TaxCalc(A1)`）
@@ -1826,13 +2119,21 @@ fn collect_workbook_references(
             }
         }
         for ch in sh.charts.iter() {
-            if !ch.source_range.trim().is_empty() {
-                collector.scan_formula_str(&ch.source_range, Some(si), 0, 0, None, bounds_out);
+            for field in crate::charts::ChartFormula::fields(ch) {
+                if let Some(r) = field.get(ch)
+                    && !r.trim().is_empty()
+                {
+                    collector.scan_formula_str(r, Some(si), 0, 0, None, bounds_out);
+                }
             }
-            for s in &ch.series {
-                for r in [&s.name_ref, &s.cat_ref, &s.val_ref, &s.size_ref] {
-                    if !r.trim().is_empty() {
-                        collector.scan_formula_str(r, Some(si), 0, 0, None, bounds_out);
+        }
+        for (&pos, hl) in sh.hyperlinks.iter() {
+            if !hl.external && hl.target.is_empty() {
+                let loc = hl.location.trim().trim_start_matches('#').trim();
+                if !loc.is_empty() && !loc.starts_with('/') {
+                    collector.scan_formula_str(loc, Some(si), pos.0, pos.1, None, bounds_out);
+                    if !loc.contains('!') && !loc.contains(':') {
+                        collector.mark_name_hit(None, loc, Some(si), false);
                     }
                 }
             }
@@ -1846,7 +2147,7 @@ fn collect_workbook_references(
         }
     }
 
-    // 2. 透视表数据源名称与计算字段公式
+    // 2. 透视表数据源名称、计算字段/项公式与切片器/日程表缓存定义名称
     for pv in &wb.pivots {
         let src_si = pv
             .source_sheet_id
@@ -1854,6 +2155,12 @@ fn collect_workbook_references(
             .or_else(|| sheet_index_by_lower.get(&pv.source_sheet.to_ascii_lowercase()).copied());
         if let Some(sn) = pv.source_name.as_deref() {
             collector.mark_name_hit(None, sn.trim(), src_si, false);
+        }
+        for slicer in &pv.options.slicers {
+            let cn = slicer.cache_name.trim();
+            if !cn.is_empty() {
+                collector.mark_name_hit(None, cn, None, false);
+            }
         }
         for (_, expr) in &pv.options.calc_fields {
             collector.scan_formula_str(expr, src_si, 0, 0, None, bounds_out);
@@ -1935,7 +2242,7 @@ fn formula_contains_unquoted_ref_error(formula: &str) -> bool {
 fn classify_defined_names(
     wb: &Workbook,
     collector: &NameRefCollector<'_>,
-) -> (Vec<SlimNameItem>, Vec<SlimNameItem>) {
+) -> (Vec<SlimNameItem>, Vec<SlimNameItem>, Vec<SlimNameItem>) {
     // 从全部根引用出发做 BFS，计算传递可达的定义名称集合
     let mut reachable: HashSet<usize> = collector.root_referenced.clone();
     let mut queue: std::collections::VecDeque<usize> =
@@ -1951,6 +2258,7 @@ fn classify_defined_names(
     }
 
     let mut broken = Vec::new();
+    let mut referenced_broken = Vec::new();
     let mut unreferenced = Vec::new();
 
     for (idx, (name, scope, formula)) in wb.names.iter().enumerate() {
@@ -1967,8 +2275,9 @@ fn classify_defined_names(
         };
         let invalid_scope = scope.is_some_and(|si| si >= wb.sheets.len());
         let has_ref_err = formula_contains_unquoted_ref_error(formula);
+        let is_referenced = reachable.contains(&idx);
 
-        if invalid_scope || has_ref_err {
+        if invalid_scope || (has_ref_err && !is_referenced) {
             broken.push(SlimNameItem {
                 index: idx,
                 name: name.clone(),
@@ -1978,10 +2287,19 @@ fn classify_defined_names(
                 reason: if invalid_scope {
                     "作用域工作表已不存在".into()
                 } else {
-                    "引用已失效 (#REF!)".into()
+                    "引用已失效 (#REF!) 且未被引用".into()
                 },
             });
-        } else if !reachable.contains(&idx) {
+        } else if has_ref_err && is_referenced {
+            referenced_broken.push(SlimNameItem {
+                index: idx,
+                name: name.clone(),
+                scope: *scope,
+                scope_label,
+                formula: formula.clone(),
+                reason: "含 #REF! 但仍被活公式/对象引用（已保护跳过，删除将导致 #NAME?）".into(),
+            });
+        } else if !is_referenced {
             unreferenced.push(SlimNameItem {
                 index: idx,
                 name: name.clone(),
@@ -1993,7 +2311,7 @@ fn classify_defined_names(
         }
     }
 
-    (broken, unreferenced)
+    (broken, referenced_broken, unreferenced)
 }
 
 // ============================================================================
@@ -3490,5 +3808,387 @@ mod tests {
         };
         assert_eq!(preflight_slim(&wb, &bad_intent), Err(TxError::WriteBlocked));
         assert_eq!(wb.sheets[0].explicit_style_of(500, 0), Some(st));
+    }
+
+    #[test]
+    fn h1_referenced_ref_error_names_protected_from_default_and_unref_deletion() {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        );
+        wb.names
+            .push(("TaxRate".into(), None, "IFERROR(OldSheet!#REF!, 0.06)".into()));
+        wb.names
+            .push(("CondBranch".into(), None, "IF(Sheet1!$A$1=1, 42, #REF!)".into()));
+        wb.names
+            .push(("TransitiveBroken".into(), None, "OldSheet!#REF!".into()));
+        wb.names.push((
+            "OuterSafe".into(),
+            None,
+            "IFERROR(TransitiveBroken, 7)".into(),
+        ));
+        wb.names
+            .push(("DeadUnrefBroken".into(), None, "Sheet1!#REF!".into()));
+
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=TaxRate*100".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            2,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=CondBranch".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            3,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=OuterSafe".into()),
+            },
+        );
+
+        let analysis = analyze_workbook(&wb, None);
+        assert_eq!(
+            analysis.broken_names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["DeadUnrefBroken"]
+        );
+        let ref_broken: BTreeSet<&str> = analysis
+            .referenced_broken_names
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(
+            ref_broken,
+            BTreeSet::from(["TaxRate", "CondBranch", "TransitiveBroken"])
+        );
+        assert!(analysis.unreferenced_names.is_empty());
+
+        let opts = SlimOptions {
+            clean_ghost_ranges: false,
+            clean_broken_names: true,
+            clean_unreferenced_names: true,
+            clean_styles: false,
+            compress_images: false,
+            dedup_media: false,
+            clean_orphan_cell_images: false,
+            ..Default::default()
+        };
+        let intent = build_slim_intent(&wb, &analysis, &opts, &[]);
+        WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("slim".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+
+        let remaining: BTreeSet<&str> = wb.names.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(!remaining.contains("DeadUnrefBroken"));
+        assert!(remaining.contains("TaxRate"));
+        assert!(remaining.contains("CondBranch"));
+        assert!(remaining.contains("TransitiveBroken"));
+        assert!(remaining.contains("OuterSafe"));
+
+        // Recalculate and verify ZERO #NAME? errors on live formulas!
+        assert_eq!(crate::formula::eval_cell(&wb, 0, 1, 0), crate::formula::FValue::number(6.0));
+        assert_eq!(crate::formula::eval_cell(&wb, 0, 2, 0), crate::formula::FValue::number(42.0));
+        assert_eq!(crate::formula::eval_cell(&wb, 0, 3, 0), crate::formula::FValue::number(7.0));
+    }
+
+    #[test]
+    fn slim_keeps_signature_block_when_distant_borders_run_away() {
+        let mut wb = Workbook::new_blank();
+        let bordered = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([200, 220, 240]),
+            ..Default::default()
+        });
+        let sh = &mut wb.sheets[0];
+        for r in 0..10 {
+            sh.set(r, 0, Cell { value: Value::Number(1.0), formula: None });
+        }
+        // A blank row, a small form, another gap, then thousands of filled rows.
+        sh.set_style_rect(11, 0, 14, 0, bordered);
+        sh.set_style_rect(17, 0, 9_000, 0, bordered);
+        let report = &analyze_workbook(&wb, None).sheet_reports[0];
+        let (row, _) = report.protected_bounds.unwrap();
+        assert!((14..17).contains(&row), "{:?}", report.protected_bounds);
+        assert!(report.ghost_style_cells > 0);
+    }
+
+    #[test]
+    fn slim_keeps_names_reached_by_hyperlink_formulas() {
+        let mut wb = Workbook::new_blank();
+        wb.names.push(("GoHere".into(), None, "=Sheet1!$C$3".into()));
+        wb.names.push(("Unused".into(), None, "=Sheet1!$C$4".into()));
+        wb.sheets[0].name = "Sheet1".into();
+        wb.sheets[0].set(0, 0, Cell {
+            value: Value::text("跳转"),
+            formula: Some("=HYPERLINK(\"#GoHere\",\"跳转\")".into()),
+        });
+        let names: Vec<_> = analyze_workbook(&wb, None)
+            .unreferenced_names
+            .iter()
+            .map(|n| n.name.clone())
+            .collect();
+        assert_eq!(names, ["Unused"]);
+    }
+
+    #[test]
+    fn h2_chart_refs_workbook_names_slicers_breaks_levels_freeze_hyperlinks_and_template_gaps() {
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(std::path::PathBuf::from("D:/Reports/Book1.xlsx"));
+        wb.sheets.push(crate::model::Sheet::new("Dashboard"));
+        wb.sheets.push(crate::model::Sheet::new("PrintTemplate"));
+
+        let mut bordered_style = CellStyle::default_dark();
+        bordered_style.set_all_borders(1, [0, 0, 0]);
+        let bordered = wb.styles.intern(bordered_style);
+        let fill_style = wb.styles.intern(CellStyle {
+            fill: Some([240, 240, 240]),
+            ..CellStyle::default_dark()
+        });
+        let invisible_font = wb.styles.intern(CellStyle {
+            bold: true,
+            ..CellStyle::default_dark()
+        });
+
+        // Defined names referenced via Chart title/axis/extra_refs, workbook-qualified chart syntax,
+        // hyperlink #Bookmark, and slicer cache_name.
+        wb.names
+            .push(("ChartTitleName".into(), None, "Sheet1!$A$1".into()));
+        wb.names
+            .push(("AxisTitleName".into(), None, "Sheet1!$A$2".into()));
+        wb.names
+            .push(("ExtraChartName".into(), None, "Sheet1!$A$3".into()));
+        wb.names
+            .push(("ChartByBookFile".into(), None, "Sheet1!$B$1:$B$5".into()));
+        wb.names
+            .push(("ChartByZeroBook".into(), None, "Sheet1!$C$1:$C$5".into()));
+        wb.names
+            .push(("ChartGlobalViaSheet".into(), None, "Sheet1!$D$1:$D$5".into()));
+        wb.names
+            .push(("BookmarkArea".into(), None, "Sheet1!$A$1:$B$2".into()));
+        wb.names
+            .push(("Slicer_Region".into(), None, "#N/A".into()));
+        wb.names
+            .push(("TrulyUnusedName".into(), None, "Sheet1!$Z$1".into()));
+
+        // Sheet1: data + chart + spanned hyperlink + internal hyperlink + breaks + levels + freeze
+        //         + 1-row blank gap followed by bordered signature box + distant ghost styles.
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("标题"), formula: None });
+            sh.set(5, 3, Cell { value: Value::Number(10.0), formula: None });
+
+            // Chart referencing title_ref, x/y/y2 axis title_ref, extra_refs, and Excel workbook-qualified names
+            let mut chart = crate::charts::Chart {
+                title_ref: "ChartTitleName".into(),
+                extra_refs: vec!["ExtraChartName".into(), "[0]Sheet1!$A$1:$A$18".into()],
+                anchor: (0, 0, 4, 3),
+                ..Default::default()
+            };
+            chart.x_axis.title_ref = "AxisTitleName".into();
+            chart.y_axis.title_ref = "Sheet1!$E$15".into();
+            chart.y2_axis.title_ref = "Sheet1!$F$16".into();
+            chart.series.push(crate::charts::Series {
+                name_ref: "Book1.xlsx!ChartByBookFile".into(),
+                cat_ref: "[0]!ChartByZeroBook".into(),
+                val_ref: "Sheet1!ChartGlobalViaSheet".into(),
+                ..Default::default()
+            });
+            sh.charts.push(chart);
+
+            // Spanned hyperlink covering rows 2..=6, cols 1..=3 & internal jump to #Dashboard!C45 and #BookmarkArea
+            sh.hyperlinks.insert(
+                (2, 1),
+                crate::hyperlinks::Hyperlink {
+                    target: String::new(),
+                    location: "#Dashboard!C45".into(),
+                    span: (4, 2),
+                    ..Default::default()
+                },
+            );
+            sh.hyperlinks.insert(
+                (1, 0),
+                crate::hyperlinks::Hyperlink {
+                    target: String::new(),
+                    location: "#BookmarkArea".into(),
+                    ..Default::default()
+                },
+            );
+
+            // Freeze panes, outline levels, manual page breaks
+            sh.freeze = Some((2, 1));
+            sh.row_levels.insert(20, 1);
+            sh.col_levels.insert(7, 1);
+            sh.page.row_breaks = vec![22];
+            sh.page.col_breaks = vec![8];
+
+            // Content bound on Sheet1 reaches row 22, col 8.
+            // Leave 1 blank gap row (row 23), then bordered signature block at rows 24..=27 with custom height!
+            sh.set_style_rect(24, 0, 27, 4, bordered);
+            sh.rows.set(25, 34.0);
+            // Distant ghost invisible styles at row 5000 must still be cleaned!
+            sh.set_style_rect(5000, 0, 5010, 2, invisible_font);
+            sh.rows.set(5005, 40.0);
+        }
+
+        // Dashboard (sheet 1): holds a cross-sheet PivotSlicer (`display_sheet`) + receives #Dashboard!C45
+        let dash_id = wb.sheets[1].identity;
+        {
+            let sh1 = wb.sheet_mut(1);
+            // Put background fill under slicer area & under #Dashboard!C45 (row 44, col 2)
+            sh1.set_style(18, 10, fill_style);
+            sh1.set_style(44, 2, fill_style);
+            sh1.set_style(5000, 0, invisible_font);
+        }
+        let mut pv = crate::pivot_engine::PivotTableModel::new(
+            "PV1".into(),
+            "Sheet1".into(),
+            Some(wb.sheets[0].identity),
+            0,
+            (0, 0),
+            crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 5, 3),
+                rows: vec![],
+                cols: vec![],
+                values: vec![],
+                filters: vec![],
+                layout: crate::pivot_multi::PivotLayout::default(),
+            },
+        );
+        pv.options.slicers.push(crate::pivot_engine::PivotSlicerSpec {
+            id: 101,
+            col: 0,
+            title: "地区".into(),
+            pos: [520.0, 210.0],
+            width: 224.0,
+            height: 196.0,
+            cache_name: "Slicer_Region".into(),
+            display_sheet: Some(dash_id),
+            ..Default::default()
+        });
+        wb.pivots.push(pv);
+
+        // PrintTemplate (sheet 2): whole-column print area `$A:$D` with finite bordered form in rows 0..=80
+        // plus distant invisible ghost styles at row 5000.
+        {
+            let sh2 = wb.sheet_mut(2);
+            sh2.page.print_area = Some((0, 0, MAX_ROWS - 1, 3));
+            sh2.set_style_rect(2, 0, 80, 3, bordered);
+            sh2.set_style_rect(5000, 0, 5020, 3, invisible_font);
+        }
+
+        let analysis = analyze_workbook(&wb, None);
+
+        // 1. All chart/hyperlink/slicer names must be recognized as referenced (only TrulyUnusedName is unreferenced!)
+        assert!(
+            analysis.broken_names.is_empty(),
+            "unexpected broken names: {:?}",
+            analysis.broken_names
+        );
+        assert_eq!(
+            analysis
+                .unreferenced_names
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TrulyUnusedName"],
+            "all chart/workbook-qualified/hyperlink/slicer names must stay referenced"
+        );
+
+        // 2. Sheet1 bounds include breaks(22,8) + 1-row gap signature box(24..=27) -> protected_bounds >= (27, 8)
+        let rep0 = &analysis.sheet_reports[0];
+        assert!(
+            rep0.content_bounds.unwrap().0 >= 22 && rep0.content_bounds.unwrap().1 >= 8,
+            "Sheet1 content_bounds must include breaks/levels/chart/hyperlink refs: {:?}",
+            rep0.content_bounds
+        );
+        assert!(
+            rep0.protected_bounds.unwrap().0 >= 27,
+            "Sheet1 signature box after 1-row blank gap must be protected: {:?}",
+            rep0.protected_bounds
+        );
+        assert!(rep0.ghost_style_cells > 0);
+
+        // 3. Dashboard bounds include both slicer area (col >= 10, row >= 18) and #Dashboard!C45 (row >= 44)
+        let rep1 = &analysis.sheet_reports[1];
+        assert!(
+            rep1.content_bounds.unwrap().0 >= 44 && rep1.content_bounds.unwrap().1 >= 10,
+            "Dashboard content_bounds must protect slicer area and #Dashboard!C45: {:?}",
+            rep1.content_bounds
+        );
+
+        // 4. PrintTemplate whole-column print area `$A:$D` protects finite bordered form rows 2..=80,
+        //    while cleaning distant invisible ghost styles at row 5000.
+        let rep2 = &analysis.sheet_reports[2];
+        assert!(
+            rep2.protected_bounds.unwrap().0 >= 80 && rep2.protected_bounds.unwrap().1 >= 3,
+            "whole-column print area must protect finite visible bordered block: {:?}",
+            rep2.protected_bounds
+        );
+        assert!(rep2.ghost_style_cells > 0);
+
+        // Execute ghost cleanup + unreferenced names cleanup and verify everything protected survives!
+        let opts = SlimOptions {
+            clean_ghost_ranges: true,
+            clean_broken_names: true,
+            clean_unreferenced_names: true,
+            clean_styles: false,
+            compress_images: false,
+            dedup_media: false,
+            clean_orphan_cell_images: false,
+            ..Default::default()
+        };
+        let intent = build_slim_intent(&wb, &analysis, &opts, &[]);
+        WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::WorkbookSlim(Box::new(intent)),
+            Some("slim".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+
+        // Protected items intact
+        assert_eq!(wb.sheets[0].style_of(27, 4), bordered);
+        assert_eq!(wb.sheets[0].rows.custom_size_at(25), Some(34.0));
+        assert_eq!(wb.sheets[1].style_of(18, 10), fill_style);
+        assert_eq!(wb.sheets[1].style_of(44, 2), fill_style);
+        assert_eq!(wb.sheets[2].style_of(80, 3), bordered);
+        // Distant ghost items removed
+        assert_eq!(wb.sheets[0].explicit_style_of(5000, 0), None);
+        assert_eq!(wb.sheets[0].rows.custom_size_at(5005), None);
+        assert_eq!(wb.sheets[1].explicit_style_of(5000, 0), None);
+        assert_eq!(wb.sheets[2].explicit_style_of(5000, 0), None);
+        // Referenced names intact, truly unused removed
+        assert!(wb.names.iter().all(|(n, _, _)| n != "TrulyUnusedName"));
+        for keep in [
+            "ChartTitleName",
+            "AxisTitleName",
+            "ExtraChartName",
+            "ChartByBookFile",
+            "ChartByZeroBook",
+            "ChartGlobalViaSheet",
+            "BookmarkArea",
+            "Slicer_Region",
+        ] {
+            assert!(
+                wb.names.iter().any(|(n, _, _)| n == keep),
+                "referenced name {keep} must not be deleted"
+            );
+        }
     }
 }

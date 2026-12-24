@@ -5433,9 +5433,8 @@ impl SheetApp {
     }
 
     pub(crate) fn toggle_grid_watermark(&mut self) {
-        let next = !self.app.prefs.grid_watermark;
-        self.app.prefs.grid_watermark = next;
-        self.app.prefs.save();
+        let prev = self.app.prefs.grid_watermark;
+        let next = !prev;
         let mut seeded = false;
         let si = self.sheet_idx;
         if next && !self.wb.sheet(si).page.watermark.is_active() {
@@ -5446,19 +5445,26 @@ impl SheetApp {
                 &mut after.watermark,
                 &user_name,
             ) {
-                seeded = matches!(
-                    self.commit_peer_eq_meta(
-                        si,
-                        "启用编辑区水印",
-                        sheetcore::sync::SheetMetaKind::PageSetup {
-                            before: Box::new(before),
-                            after: Box::new(after),
-                        },
-                    ),
-                    Ok(true)
-                );
+                match self.commit_peer_eq_meta(
+                    si,
+                    "启用编辑区水印",
+                    sheetcore::sync::SheetMetaKind::PageSetup {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
+                ) {
+                    Ok(changed) => seeded = changed,
+                    Err(_) => {
+                        if !self.wb.sheet(si).page.watermark.is_active() {
+                            self.app.prefs.grid_watermark = prev;
+                        }
+                        return;
+                    }
+                }
             }
         }
+        self.app.prefs.grid_watermark = next;
+        self.app.prefs.save();
         self.status = crate::grid::watermark_overlay::grid_watermark_status_hint(
             next,
             seeded,
@@ -5470,6 +5476,9 @@ impl SheetApp {
         let Some(mut dlg) = self.dialogs.security.file_sharing_dlg.take() else {
             return;
         };
+        if dlg.doc_uid != self.doc_uid {
+            return;
+        }
         match dlg.show(ctx) {
             file_sharing_ui::FileSharingEvent::None => {
                 self.dialogs.security.file_sharing_dlg = Some(dlg);
@@ -6049,7 +6058,24 @@ impl SheetApp {
                 return false;
             }
             (if text.is_empty() { Value::Empty } else { Value::Text(text.into()) }, None)
-        } else { self.parse_input_for_cell(self.sheet_idx, dr, dc, v) };
+        } else if let Some(rule) = rule.filter(|r| r.kind == sheetcore::dv::DvKind::List) {
+            // 选项与手输同样解析，13%、日期、1,000 都能参与计算。联动上级例外：下级按原文查找，
+            // 转成数值后会变样的选项（001、80%、日期）保留文本。
+            let is_parent = sheetcore::cascade_dv::is_cascade_parent_cell(
+                &self.wb,
+                self.sheet_idx,
+                dr,
+                dc,
+            );
+            let parsed = self.parse_input_for_cell(self.sheet_idx, dr, dc, v);
+            if is_parent && !v.is_empty() && !parsed.0.with_display_str(|s| s == v) {
+                (Value::Text(v.into()), None)
+            } else {
+                parsed
+            }
+        } else {
+            self.parse_input_for_cell(self.sheet_idx, dr, dc, v)
+        };
         let cell = Cell {
             value,
             formula: None,
@@ -10452,7 +10478,7 @@ impl SheetApp {
                     .saturating_mul(u64::from(c2.saturating_sub(c1)) + 1)
             })
             .sum();
-        if total_cells > 0 && total_cells <= 256 {
+        if self.interaction.selected_sheets.len() <= 1 && total_cells > 0 && total_cells <= 256 {
             let mut coords = Vec::with_capacity(total_cells as usize);
             let sh = self.wb.sheet(self.sheet_idx);
             for &(r1, c1, r2, c2) in &rects {
@@ -14921,7 +14947,12 @@ impl SheetApp {
                     self.doc.calc.bg_consolidate_rx.is_some()
                         || self.dialogs.data.cs_dlg.as_ref().is_some_and(|d| d.ext_load.is_some())
                 }
-                Reader::DataTool => self.dialogs.data.wps_data_dialog.is_some(),
+                Reader::DataTool => self
+                    .dialogs
+                    .data
+                    .wps_data_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.has_uncancelled_external_reader()),
             },
             |uid| doc_io::tabs::find_tab_by_uid(self, uid).is_some(),
         );

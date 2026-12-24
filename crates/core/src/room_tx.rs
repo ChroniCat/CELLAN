@@ -33,8 +33,8 @@ use crate::tx::{DefinedNameIntent, SheetTabIntent, TxIntent, TxPatch, WorkbookTx
 const MAX_DEFINED_NAMES: usize = 16_384;
 pub const MAX_SHEET_TAB_OPS: usize = 256;
 pub const MAX_SHEET_TAB_CELLS: usize = 200_000;
-const MAX_SHEET_TAB_MERGES: usize = 65_536;
-const MAX_SHEET_TAB_IMAGES: usize = 512;
+pub const MAX_SHEET_TAB_MERGES: usize = 65_536;
+pub const MAX_SHEET_TAB_IMAGES: usize = 512;
 const MAX_SHEET_TAB_AXIS_SIZE: f32 = 100_000.0;
 pub const MAX_DELETE_ROW_INTERVALS: usize = 100_000;
 
@@ -512,6 +512,8 @@ pub struct PortableNewSheet {
     pub tab_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cell_images: Vec<(String, crate::cell_images::CellImage)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<crate::page::PageSetup>,
 }
 
 impl PortableNewSheet {
@@ -531,6 +533,7 @@ impl PortableNewSheet {
             filter: None,
             tab_color: None,
             cell_images: Vec::new(),
+            page: None,
         }
     }
 
@@ -681,6 +684,7 @@ impl PortableNewSheet {
             .into_iter()
             .filter_map(|id| cell_images_pool.get(&id).cloned().map(|img| (id, img)))
             .collect();
+        let page = (sh.page != crate::page::PageSetup::default()).then(|| sh.page.clone());
 
         Self {
             name: sh.name.clone(),
@@ -696,6 +700,7 @@ impl PortableNewSheet {
             filter,
             tab_color: sh.tab_color,
             cell_images,
+            page,
         }
     }
 
@@ -753,6 +758,11 @@ impl PortableNewSheet {
             if !f.valid() {
                 return false;
             }
+        }
+        if let Some(p) = &self.page
+            && !crate::cell_shift_patch::valid_page_setup(p)
+        {
+            return false;
         }
         if !self.cell_images.iter().all(|(id, img)| {
             !id.is_empty()
@@ -872,6 +882,10 @@ impl PortableNewSheet {
             sh.tab_color = Some(tc);
             sh.tab_color_dirty = true;
         }
+        if let Some(page) = &self.page {
+            sh.page = page.clone();
+            sh.page_dirty = true;
+        }
         for (id, asset) in &self.cell_images {
             wb.cell_image_catalog.insert(id.clone());
             wb.cell_images
@@ -902,6 +916,7 @@ impl PortableNewSheet {
             || !sh.protected_ranges.is_empty()
             || sh.freeze != self.freeze
             || sh.tab_color != self.tab_color
+            || sh.page != self.page.as_ref().cloned().unwrap_or_default()
             || sh.filter.as_ref().map(OverlayFilter::capture) != self.filter
             || !sh.row_styles.is_empty()
             || !sh.col_styles.is_empty()
@@ -980,6 +995,91 @@ impl PortableNewSheet {
         }
         true
     }
+}
+
+/// 将整行/整列继承样式拍平到有内容的单元格上，并清空 `row_styles` / `col_styles`。
+/// 协作房间新建表与原位替换路径均以单元格显式样式为真源，不单独传输行列级样式。
+pub fn flatten_sheet_axis_styles(sh: &mut Sheet) {
+    if sh.row_styles.is_empty() && sh.col_styles.is_empty() {
+        return;
+    }
+    let inherited: Vec<_> = sh
+        .iter_views()
+        .map(|(p, _)| p)
+        .filter(|p| sh.explicit_style_of(p.row, p.col).is_none())
+        .map(|p| (p, sh.style_of(p.row, p.col)))
+        .filter(|&(_, id)| id != 0)
+        .collect();
+    for (p, id) in inherited {
+        sh.set_style(p.row, p.col, id);
+    }
+    sh.row_styles = Default::default();
+    sh.col_styles = Default::default();
+}
+
+/// 校验并整理一批待新建的协作房间工作表：
+/// 1. 将整行/整列继承样式拍平到有内容的单元格上（协作新建表只传单元格显式样式）；
+/// 2. 提前校验表数、单元格数、合并区数、内嵌图片数、自定义行高数与页面设置上限，
+///    避免在 `SheetTabPatch::prepare_intent` 阶段被笼统映射为 `InvalidSheetName`。
+pub fn prepare_sheets_for_room(mut sheets: Vec<Sheet>) -> anyhow::Result<Vec<Sheet>> {
+    for sh in &mut sheets {
+        flatten_sheet_axis_styles(sh);
+    }
+    anyhow::ensure!(
+        sheets.len() <= MAX_SHEET_TAB_OPS,
+        "协作房间一次最多新增 {MAX_SHEET_TAB_OPS} 张表（当前 {} 张）；请减少勾选，或改为输出到「新工作簿」/独立文件",
+        sheets.len()
+    );
+    let cells: usize = sheets.iter().map(|s| s.cells.len().max(s.styles.len())).sum();
+    anyhow::ensure!(
+        cells <= MAX_SHEET_TAB_CELLS,
+        "协作房间一次最多新增 {MAX_SHEET_TAB_CELLS} 个单元格（当前约 {cells} 个）；请减少数据量，或改为输出到「新工作簿」/独立文件"
+    );
+    for sh in &sheets {
+        anyhow::ensure!(
+            sh.merges.len() <= MAX_SHEET_TAB_MERGES,
+            "协作房间单张新建工作表最多包含 {MAX_SHEET_TAB_MERGES} 个合并单元格（工作表「{}」包含 {} 个）；请减少数据量，或改为输出到「新工作簿」/独立文件",
+            sh.name,
+            sh.merges.len()
+        );
+        let mut image_ids: HashSet<String> = HashSet::new();
+        for (k, _) in sh.iter() {
+            let st_state = sh.input_state(k.row, k.col);
+            if st_state.origin == InputOrigin::SpillTail {
+                continue;
+            }
+            if let Some(cell) = st_state.input
+                && let Some(f) = cell.formula.as_deref()
+            {
+                crate::cell_images::referenced_ids(f, k.row, k.col, &mut image_ids);
+            }
+        }
+        anyhow::ensure!(
+            image_ids.len() <= MAX_SHEET_TAB_IMAGES,
+            "协作房间单张新建工作表最多包含 {MAX_SHEET_TAB_IMAGES} 张单元格图片（工作表「{}」包含 {} 张）；请减少数据量，或改为输出到「新工作簿」/独立文件",
+            sh.name,
+            image_ids.len()
+        );
+        let row_height_count: usize = sh
+            .rows
+            .spans()
+            .iter()
+            .map(|span| span.end.saturating_sub(span.start).saturating_add(1) as usize)
+            .sum();
+        anyhow::ensure!(
+            row_height_count <= 100_000,
+            "协作房间单张新建工作表自定义行高数量超过上限（工作表「{}」包含 {row_height_count} 行）；请改为输出到「新工作簿」/独立文件",
+            sh.name
+        );
+        if sh.page != crate::page::PageSetup::default() {
+            anyhow::ensure!(
+                crate::cell_shift_patch::valid_page_setup(&sh.page),
+                "工作表「{}」的打印页面设置超出协作同步上限，请减少手动分页符或改为输出到「新工作簿」",
+                sh.name
+            );
+        }
+    }
+    Ok(sheets)
 }
 
 /// 单条工作表标签结构原子操作。
@@ -1079,37 +1179,10 @@ impl SheetTabPatch {
                 index: *index,
                 sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
             },
-            SheetTabIntent::Replace { index, sheet } => {
-                if wb.sheets.len() <= 1 || *index >= wb.sheets.len() {
-                    return None;
-                }
-                let target_id = wb.sheets[*index].identity;
-                if wb.pivots.iter().any(|p| p.target_sheet == *index)
-                    || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
-                {
-                    return None;
-                }
-                if sheet.is_hidden()
-                    && !wb
-                        .sheets
-                        .iter()
-                        .enumerate()
-                        .any(|(i, s)| i != *index && !s.is_hidden())
-                {
-                    return None;
-                }
-                let old_name = wb.sheets[*index].name.clone();
-                let ops = vec![
-                    SheetTabOp::Delete {
-                        index: *index,
-                        name: old_name,
-                    },
-                    SheetTabOp::Insert {
-                        index: *index,
-                        sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
-                    },
-                ];
-                return Self::prepare_ops(wb, ops);
+            SheetTabIntent::Replace { .. } => {
+                // 原位替换工作表不得降级为 `[Delete, Insert]`（那会永久破坏跨表公式为 `#REF!` 且失去撤销）。
+                // 协作房间内的原位替换应通过保真单元格/布局补丁（`ConditionalPastePatch`）执行。
+                return None;
             }
             SheetTabIntent::Delete { index } => SheetTabOp::Delete {
                 index: *index,
@@ -2395,9 +2468,17 @@ impl RoomTxPatch {
     }
 
     /// True for pastes that replace array formulas and for broken external links, which clients
-    /// below `PROTOCOL_GEN_PASTE_ARRAYS_LINKS` would apply only in part.
+    /// below `PROTOCOL_GEN_PASTE_ARRAYS_LINKS` would apply only in part. The same holds for new
+    /// sheets with print settings: those clients drop the page breaks and orientation.
     pub fn needs_arrays_links_gen13(&self) -> bool {
-        matches!(self, Self::ConditionalPaste(p) if p.needs_arrays_links_gen13())
+        match self {
+            Self::ConditionalPaste(p) => p.needs_arrays_links_gen13(),
+            Self::SheetTab(p) => p
+                .ops
+                .iter()
+                .any(|op| matches!(op, SheetTabOp::Insert { sheet, .. } if sheet.page.is_some())),
+            _ => false,
+        }
     }
 
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
@@ -3266,5 +3347,96 @@ mod sheet_tab_tests {
         assert_eq!(dst_wb.sheets.len(), 3);
         assert!(patch.apply(&mut dst_wb, true));
         assert_eq!(dst_wb.sheets[1].name, "Transferred");
+    }
+
+    #[test]
+    fn h8_sheet_tab_patch_refuses_destructive_replace_lowering() {
+        let wb = make_wb();
+        let repl = Sheet::new("Alpha");
+        assert!(
+            SheetTabPatch::prepare_intent(
+                &wb,
+                &SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(repl),
+                },
+            )
+            .is_none(),
+            "Replace must never be lowered to destructive [Delete, Insert]"
+        );
+    }
+
+    #[test]
+    fn h12_portable_new_sheet_preserves_page_setup_wire_compat_and_room_caps() {
+        let mut src_wb = Workbook::new_blank();
+        {
+            let sh = &mut src_wb.sheets[0];
+            sh.name = "工资条".into();
+            sh.set(0, 0, Cell { value: Value::text("张三"), formula: None });
+            sh.page.landscape = true;
+            sh.page.fit_to_page = true;
+            sh.page.fit_width = 1;
+            sh.page.fit_height = 0;
+            sh.page.row_breaks = vec![6, 12];
+            sh.page_dirty = true;
+        }
+        let portable = PortableNewSheet::capture(&src_wb, &src_wb.sheets[0]);
+        assert!(portable.wire_valid());
+        assert_eq!(portable.page.as_ref().map(|p| &p.row_breaks), Some(&vec![6, 12]));
+
+        // Clients before Gen 13 drop `page`, so such an insert needs every member upgraded.
+        let insert = |sheet: PortableNewSheet| {
+            RoomTxPatch::SheetTab(
+                SheetTabPatch::prepare_ops(
+                    &Workbook::new_blank(),
+                    vec![SheetTabOp::Insert { index: 1, sheet: Box::new(sheet) }],
+                )
+                .unwrap(),
+            )
+        };
+        assert!(insert(portable.clone()).needs_arrays_links_gen13());
+        assert!(!insert(PortableNewSheet::blank("空表")).needs_arrays_links_gen13());
+
+        // JSON wire roundtrip preserves PageSetup, and legacy JSON without `page` deserializes cleanly.
+        let json = serde_json::to_string(&portable).unwrap();
+        let decoded: PortableNewSheet = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, portable);
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        val.as_object_mut().unwrap().remove("page");
+        let legacy: PortableNewSheet = serde_json::from_value(val).unwrap();
+        assert!(legacy.page.is_none());
+
+        // `to_sheet` restores PageSetup + `matches_sheet_contents` detects post-insert page edits.
+        let mut dst_wb = Workbook::new_blank();
+        let restored = decoded.to_sheet(&mut dst_wb);
+        assert!(restored.page.landscape);
+        assert_eq!(restored.page.row_breaks, vec![6, 12]);
+        assert!(restored.page_dirty);
+        assert!(decoded.matches_sheet(&dst_wb, &restored));
+        let mut modified = restored.clone();
+        modified.page.row_breaks.push(18);
+        assert!(!decoded.matches_sheet(&dst_wb, &modified));
+
+        // `prepare_sheets_for_room` enforces MAX_SHEET_TAB_MERGES and MAX_SHEET_TAB_IMAGES with clear errors.
+        let mut merge_sheet = Sheet::new("TooManyMerges");
+        for r in 0..=(MAX_SHEET_TAB_MERGES as u32) {
+            merge_sheet.merges.push((r, 0, r, 1));
+        }
+        let err_m = prepare_sheets_for_room(vec![merge_sheet]).unwrap_err().to_string();
+        assert!(err_m.contains("合并单元格"), "{err_m}");
+
+        let mut img_sheet = Sheet::new("TooManyImages");
+        for r in 0..=(MAX_SHEET_TAB_IMAGES as u32) {
+            img_sheet.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=_xlfn.DISPIMG(\"IMG_{r}\",1)").into()),
+                },
+            );
+        }
+        let err_i = prepare_sheets_for_room(vec![img_sheet]).unwrap_err().to_string();
+        assert!(err_i.contains("单元格图片"), "{err_i}");
     }
 }
