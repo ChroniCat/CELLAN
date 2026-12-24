@@ -139,13 +139,69 @@ fn structural_examples(
         .collect()
 }
 
+pub(super) fn rect_lock_conflict_error(
+    app: &SheetApp,
+    sheet: usize,
+    rect: Region,
+    include_sheet_name: bool,
+) -> Result<(), String> {
+    let norm = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    if let Some((holder_site, holder_name, r, c)) = app
+        .net
+        .as_ref()
+        .and_then(|n| n.host_lock_conflict_rect(sheet, norm))
+    {
+        if holder_site == 0 {
+            return Err(format!("{holder_name}，请稍后再试"));
+        }
+        return Err(if include_sheet_name {
+            format!(
+                "{} 正在编辑 {}!{}",
+                holder_name,
+                app.wb.sheet(sheet).name,
+                crate::cell_name(r, c)
+            )
+        } else {
+            format!("{} 正在编辑 {}", holder_name, crate::cell_name(r, c))
+        });
+    }
+    if !app.doc.collab.locks.is_empty() {
+        let site = app.net.as_ref().map_or(0, |n| n.site);
+        if let Some(((r, c), holder)) = app.doc.collab.locks.conflicts_rect(
+            sheet,
+            norm.0,
+            norm.1,
+            norm.2,
+            norm.3,
+            site,
+            app.lock_now(),
+        ) {
+            return Err(if include_sheet_name {
+                format!(
+                    "{} 正在编辑 {}!{}",
+                    holder.name,
+                    app.wb.sheet(sheet).name,
+                    crate::cell_name(r, c)
+                )
+            } else {
+                format!("{} 正在编辑 {}", holder.name, crate::cell_name(r, c))
+            });
+        }
+    }
+    Ok(())
+}
+
 fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize, Region), String> {
     let sheet_name = text(args, "sheet")?;
     let sheet = app
         .resolve_sheet_index(Some(sheet_name))
         .ok_or("未找到指定工作表")?;
     let rect = checked_ai_range(text(args, "range")?).ok_or("range 必须是有效的 A1 范围")?;
-    let (r1, c1, r2, c2) = rect;
     if app.editing.is_some() || app.editor.dv_alert.is_some() {
         return Err("请先完成当前单元格输入，再更改工作簿结构或规则".into());
     }
@@ -164,12 +220,7 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
     {
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
     }
-    let site = app.net.as_ref().map_or(0, |n| n.site);
-    if let Some(((.., r, c), h)) = app.doc.collab.locks.iter().find(|((s, r, c), h)| {
-        *s == sheet && h.site != site && (r1..=r2).contains(r) && (c1..=c2).contains(c)
-    }) {
-        return Err(format!("{} 正在编辑 {}", h.name, crate::cell_name(r, c)));
-    }
+    rect_lock_conflict_error(app, sheet, rect, false)?;
 
     Ok((sheet, rect))
 }
@@ -329,7 +380,19 @@ impl Plan {
                     }));
                 }
             }
-            Command::Rule(rule) => rule.apply(app, self.range)?,
+            Command::Rule(rule) => {
+                let queued_before = app.last_forward_paste_tx();
+                rule.apply(app, self.range)?;
+                if let Some(tx_id) = app.last_forward_paste_tx()
+                    && queued_before != Some(tx_id)
+                {
+                    return Ok(json!({
+                        "pending_room_tx": tx_id,
+                        "pending_conditional_paste": true,
+                        "range": range_label((r1, c1), (r2, c2))
+                    }));
+                }
+            }
             Command::Structure(op) => {
                 if native_consent_needed(app) {
                     return Err("请先确认原生文件私有部件的结构编辑提示".into());

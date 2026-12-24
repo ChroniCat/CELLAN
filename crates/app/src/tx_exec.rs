@@ -3074,9 +3074,8 @@ impl SheetApp {
     ) -> Result<PreparedEdit, TxError> {
         let sheet = intent.sheet;
         let existing_sheet = sheet < self.wb.sheets.len();
-        if existing_sheet
-            && let Err(msg) =
-                crate::doc_io::xls_bounds_guard::check_cell_batch(&self.wb, &intent, label)
+        if let Err(msg) =
+            crate::doc_io::xls_bounds_guard::check_cell_batch(&self.wb, &intent, label)
         {
             self.status = msg.clone();
             self.doc.load.push_notice(
@@ -3955,6 +3954,21 @@ impl SheetApp {
         let result = self.commit_prepared_cell_batch_tx(batch, Some(label.into()), focus, false, true)
             .map_err(|err| err.message().to_owned())?;
         Ok((result.entry_id > 0).then_some(result.entry_id))
+    }
+
+    pub(crate) fn commit_sandbox_cell_batches(
+        &mut self,
+        batches: Vec<PreparedCellBatch>,
+        label: &str,
+    ) -> Result<Option<u64>, String> {
+        let mut iter = batches.into_iter();
+        let Some(mut combined) = iter.next() else {
+            return Ok(None);
+        };
+        for extra in iter {
+            combined.more.push((extra.guard, extra.intent));
+        }
+        self.commit_sandbox_cell_batch(combined, label)
     }
 
     pub(crate) fn is_delegated_or_live_remote_guest(&self) -> bool {

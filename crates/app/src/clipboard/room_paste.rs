@@ -277,7 +277,9 @@ impl SheetApp {
         let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else { return };
         if matches!(
             &*patch,
-            sheetcore::tx::TxPatch::SheetTab(_) | sheetcore::tx::TxPatch::CanvasObjects(_)
+            sheetcore::tx::TxPatch::SheetTab(_)
+                | sheetcore::tx::TxPatch::CanvasObjects(_)
+                | sheetcore::tx::TxPatch::AxisStructural(_)
         ) {
             self.doc.collab.shift_intro.sheet_ai_undo = Some((tx, message, entry));
             return;

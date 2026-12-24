@@ -3235,16 +3235,33 @@ impl SheetApp {
                                 phase,
                                 std::sync::Arc::new(patch.to_tx_patch()),
                             );
+                            if matches!(phase, sheetcore::sync::CellShiftPhase::Forward)
+                                && !self.workspace.polling_parked_collab
+                                && let sheetcore::tx::RoomTxPatch::AxisStructural(ap) = &*patch
+                            {
+                                let eff = ap.effective_structural(true);
+                                self.ai_structural_reply(
+                                    Some((ap.sheet(), &eff, self.undo.room_tx_undo_id(id))),
+                                    None,
+                                );
+                            }
                         }
-                    } else if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
-                        let verb = if pending.copy { "复制" } else { "移动" };
-                        self.doc.collab.transfer_move_rejected = Some((
-                            format!(
-                                "{verb}工作表「{}」到「{}」",
-                                pending.placed_name, pending.dst_title
-                            ),
-                            "重连后宿主未确认该工作表写入".into(),
-                        ));
+                    } else {
+                        if !self.workspace.polling_parked_collab
+                            && !self.net.as_ref().is_some_and(crate::net::Net::pending_structure)
+                        {
+                            self.ai_structural_reply(None, Some("重连后宿主未确认该结构操作"));
+                        }
+                        if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+                            let verb = if pending.copy { "复制" } else { "移动" };
+                            self.doc.collab.transfer_move_rejected = Some((
+                                format!(
+                                    "{verb}工作表「{}」到「{}」",
+                                    pending.placed_name, pending.dst_title
+                                ),
+                                "重连后宿主未确认该工作表写入".into(),
+                            ));
+                        }
                     }
                     if self.doc.collab.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
                         // Offline pivot edits (including potential sheet insertions) must replay

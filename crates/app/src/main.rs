@@ -6953,7 +6953,9 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
-                data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
+                data_dialogs_ui::CfManagerAction::ClearSelection => {
+                    let _ = self.clear_cf();
+                }
                 data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
                 data_dialogs_ui::CfManagerAction::EditRule { members } => {
                     self.open_cf_edit_rule_group_dlg(&members);
@@ -7510,8 +7512,13 @@ impl SheetApp {
         applied
     }
 
-    /// True when the complete entry was applied without a conflict.
+    /// True when the complete entry (or offline atomic undo group) was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
+        self.settle_pivot_refresh_before_undo();
+        structural_ops::apply_undo_atomic(self, redo)
+    }
+
+    pub(crate) fn apply_undo_single(&mut self, redo: bool) -> bool {
         self.settle_pivot_refresh_before_undo();
         structural_ops::apply_undo(self, redo)
     }
@@ -13978,7 +13985,7 @@ impl SheetApp {
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
         let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
-        self.add_cf_with_opts(ranges, kind, false);
+        let _ = self.add_cf_with_opts(ranges, kind, false);
     }
 
     pub(crate) fn add_cf_with_opts(
@@ -13986,11 +13993,11 @@ impl SheetApp {
         ranges: Vec<(u32, u32, u32, u32)>,
         kind: sheetcore::cf::CfKind,
         stop: bool,
-    ) {
+    ) -> bool {
         if ranges.is_empty() {
-            return;
+            return false;
         }
-        if self.mutate_cf("添加条件格式", |cf| {
+        let ok = self.mutate_cf("添加条件格式", |cf| {
             let next = cf
                 .blocks
                 .iter()
@@ -14004,14 +14011,16 @@ impl SheetApp {
                 pivot: false,
             });
             true
-        }) && self.net.is_none()
-        {
+        });
+        if ok && self.net.is_none() {
             self.status = "已添加条件格式".into();
         }
+        ok
     }
 
     /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
-    fn clear_cf(&mut self) {
+    /// Returns `true` on success or harmless no-op (no CF rules in selection), `false` on rejection/submit failure.
+    pub(crate) fn clear_cf(&mut self) -> bool {
         let cuts = self.sel_rects();
         let mut ran = false;
         let mut any = false;
@@ -14039,8 +14048,12 @@ impl SheetApp {
             if self.net.is_none() {
                 self.status = "已清除所选范围的条件格式".into();
             }
+            true
         } else if ran && !any {
             self.status = "所选范围没有条件格式".into();
+            true
+        } else {
+            false
         }
     }
 
@@ -18624,7 +18637,7 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
         SheetApp::open_cf_new_rule_dlg(self);
     }
     fn clear_cf(&mut self) {
-        SheetApp::clear_cf(self);
+        let _ = SheetApp::clear_cf(self);
     }
     fn show_invalid(&mut self, ctx: &egui::Context) {
         SheetApp::show_invalid(self, ctx);

@@ -346,10 +346,29 @@ impl RulePlan {
                     return Err(app.status.clone());
                 }
             }
-            Self::Conditional(Some(kind)) => app.add_cf_with_opts(vec![rect], kind, false),
-            Self::Conditional(None) => app.clear_cf(),
+            Self::Conditional(Some(kind)) => {
+                if !app.add_cf_with_opts(vec![rect], kind, false) {
+                    return Err(if app.status.is_empty() {
+                        "添加条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
+            Self::Conditional(None) => {
+                if !app.clear_cf() {
+                    return Err(if app.status.is_empty() {
+                        "清除条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
             Self::Validation(rule) => {
-                app.replace_validation_rule(rect, rule);
+                if app.doc.collab.room_lost {
+                    return Err("协作连接已断开，请重连后再修改数据验证".into());
+                }
+                let _ = app.replace_validation_rule_checked(rect, rule)?;
             }
         }
         Ok(())

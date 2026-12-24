@@ -6793,7 +6793,9 @@ impl SheetApp {
             "CfIcon3Symbols" => self.add_cf_iconset("3Symbols", 3),
             "CfIcon4Rating" => self.add_cf_iconset("4Rating", 4),
             "CfIcon5Quarters" => self.add_cf_iconset("5Quarters", 5),
-            "CfClearSel" => self.clear_cf(),
+            "CfClearSel" => {
+                let _ = self.clear_cf();
+            }
             "CfClearSheet" => {
                 let mut ran = false;
                 if self.mutate_cf(

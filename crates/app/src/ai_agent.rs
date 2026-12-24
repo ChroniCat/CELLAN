@@ -1821,6 +1821,7 @@ struct AiSelectionScope<'a> {
     app: &'a mut SheetApp,
     saved: (usize, (u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>),
     saved_nav_rect: Option<(u32, u32, u32, u32)>,
+    saved_selected_sheets: std::collections::BTreeSet<usize>,
 }
 
 impl<'a> AiSelectionScope<'a> {
@@ -1831,11 +1832,20 @@ impl<'a> AiSelectionScope<'a> {
             app.sel_end,
             std::mem::take(&mut app.doc.view.extra_sel),
         );
+        let mut isolated_sheets = std::collections::BTreeSet::new();
+        isolated_sheets.insert(si);
+        let saved_selected_sheets =
+            std::mem::replace(&mut app.interaction.selected_sheets, isolated_sheets);
         app.sheet_idx = si;
         app.sel = (r1, c1);
         app.sel_end = (r2, c2);
         let saved_nav_rect = app.interaction.nav_rect.take();
-        Self { app, saved, saved_nav_rect }
+        Self {
+            app,
+            saved,
+            saved_nav_rect,
+            saved_selected_sheets,
+        }
     }
 }
 
@@ -1846,6 +1856,7 @@ impl Drop for AiSelectionScope<'_> {
         self.app.sel_end = self.saved.2;
         self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.3);
         self.app.interaction.nav_rect = self.saved_nav_rect;
+        self.app.interaction.selected_sheets = std::mem::take(&mut self.saved_selected_sheets);
     }
 }
 
@@ -2193,7 +2204,7 @@ impl SheetApp {
                 self.ai.status_hint = "撤销历史已变更".into();
                 return;
             }
-            let complete = self.apply_undo(false);
+            let complete = self.apply_undo_single(false);
             if self.undo.next_undo_id() == Some(id) {
                 if complete {
                     self.bind_queued_ai_undo(msg_idx, id);
@@ -3034,40 +3045,93 @@ impl SheetApp {
         let default_author = self.comment_author_default();
         let ts = crate::comments_panel::iso_utc_now();
         let sheet_id = self.wb.sheet(si).identity;
-        let (applied,skipped,errors,removed) = comment_plan::apply(self.wb.sheet_mut(si),parsed_ops,&default_author,&ts);
-        for key in removed {
-            self.doc.comments.pinned_comments.remove(&(sheet_id,key));
-            self.doc.comments.comment_card_offsets.remove(&(sheet_id,key));
-            self.doc.comments.hidden_in_show_all.remove(&(sheet_id,key));
+        let mut draft = sheetcore::Sheet::new(&self.wb.sheet(si).name);
+        for (&(r, c), note) in &before_notes {
+            if let Some(n) = note {
+                draft.notes.insert(sheetcore::model::CellRef::new(r, c), n.clone());
+            }
         }
+        for (&(r, c), thread) in &before_threads {
+            if let Some(tc) = thread {
+                draft.threads.insert(sheetcore::model::CellRef::new(r, c), tc.clone());
+            }
+        }
+        let (applied, skipped, errors, removed) =
+            comment_plan::apply(&mut draft, parsed_ops, &default_author, &ts);
 
         let mut note_diffs = Vec::new();
         let mut thread_diffs = Vec::new();
         for &(r, c) in &unique_coords {
             let key = sheetcore::model::CellRef::new(r, c);
             let old_n = before_notes.get(&(r, c)).cloned().flatten();
-            let new_n = self.wb.sheet(si).notes.get(&key).cloned();
+            let new_n = draft.notes.get(&key).cloned();
             if old_n != new_n {
                 note_diffs.push(((r, c), old_n, new_n));
             }
             let old_t = before_threads.get(&(r, c)).cloned().flatten();
-            let new_t = self.wb.sheet(si).threads.get(&key).cloned();
+            let new_t = draft.threads.get(&key).cloned();
             if old_t != new_t {
                 thread_diffs.push(((r, c), old_t, new_t));
             }
         }
-        if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+
+        let thread_cells: std::collections::HashSet<(u32, u32)> =
+            thread_diffs.iter().map(|(pos, _, _)| *pos).collect();
+        for &(pos, _, ref new_n) in &note_diffs {
+            if !thread_cells.contains(&pos)
+                && let Some(n) = new_n
+                && let Err(msg) =
+                    Self::validate_thread_limits(0, &[n.text.as_str()], &[n.author.as_str()])
             {
-                let sh = self.wb.sheet_mut(si);
-                if !note_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                }
-                if !thread_diffs.is_empty() {
-                    sh.threads_dirty = true;
-                }
-                sh.bump_display_style_revision();
+                self.status = msg.clone();
+                return (
+                    format!("管理批注被拒绝：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
             }
-            self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
+        }
+        for &(_, ref old_t, ref new_t) in &thread_diffs {
+            if let Some(tc) = new_t {
+                let texts: Vec<&str> = tc.entries.iter().map(|e| e.text.as_str()).collect();
+                let authors: Vec<&str> = tc.entries.iter().map(|e| e.author.as_str()).collect();
+                if let Err(msg) = Self::validate_thread_limits(tc.entries.len(), &texts, &authors) {
+                    self.status = msg.clone();
+                    return (
+                        format!("管理批注被拒绝：{msg}"),
+                        json!({"ok": false, "error": msg}),
+                    );
+                }
+            }
+            if !self.thread_edit_fits(old_t.as_ref(), new_t.as_ref()) {
+                let msg = self.status.clone();
+                return (
+                    format!("管理批注被拒绝：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
+            }
+        }
+
+        if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+            let delegated_scope = self
+                .net
+                .is_some()
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
+            let synced = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs);
+            if !synced {
+                drop(delegated_scope);
+                let msg = "批注未能同步到协作成员，已撤回本地修改".to_owned();
+                self.status = msg.clone();
+                return (
+                    format!("管理批注失败：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
+            }
+            self.wb.apply_comment_diffs(si, &note_diffs, &thread_diffs);
+            for key in removed {
+                self.doc.comments.pinned_comments.remove(&(sheet_id, key));
+                self.doc.comments.comment_card_offsets.remove(&(sheet_id, key));
+                self.doc.comments.hidden_in_show_all.remove(&(sheet_id, key));
+            }
             let focus = (si, unique_coords[0].0, unique_coords[0].1);
             self.commit_meta_tx(
                 "AI 管理批注",
@@ -3082,6 +3146,7 @@ impl SheetApp {
                 false,
                 Vec::new(),
             );
+            drop(delegated_scope);
         }
 
         let sh_name = self.wb.sheet(si).name.clone();

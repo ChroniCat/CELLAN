@@ -5698,7 +5698,39 @@ pub(crate) fn do_undo(host: &mut impl StructuralOpsHost, redo: bool) {
             ctx.calc.open_edited_keys_overflow = true;
         }
     }
-    apply_undo(host, redo);
+    apply_undo_atomic(host, redo);
+}
+
+/// Apply one undo/redo step, or an entire offline atomic undo group sharing a non-zero
+/// `group_id` (rolling back partial progress on conflict).
+pub(crate) fn apply_undo_atomic(host: &mut impl StructuralOpsHost, redo: bool) -> bool {
+    let offline_group = {
+        let ctx = host.ctx_mut();
+        (ctx.net.is_none() && !ctx.collab.room_lost)
+            .then(|| ctx.undo.next_group_id(redo))
+            .flatten()
+    };
+    let Some(gid) = offline_group else {
+        return apply_undo(host, redo);
+    };
+    if !apply_undo(host, redo) {
+        return false;
+    }
+    let mut applied_count = 1usize;
+    while host.ctx_mut().undo.next_group_id(redo) == Some(gid) {
+        if !apply_undo(host, redo) {
+            let failure_status = host.ctx_mut().status.clone();
+            for _ in 0..applied_count {
+                if !apply_undo(host, !redo) {
+                    break;
+                }
+            }
+            *host.ctx_mut().status = failure_status;
+            return false;
+        }
+        applied_count += 1;
+    }
+    true
 }
 
 /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
@@ -5709,7 +5741,7 @@ pub(crate) fn apply_undo_steps(
 ) -> usize {
     let mut done = 0usize;
     for _ in 0..count {
-        if !apply_undo(host, redo) {
+        if !apply_undo_atomic(host, redo) {
             break;
         }
         done += 1;

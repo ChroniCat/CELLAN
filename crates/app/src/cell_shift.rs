@@ -3639,6 +3639,12 @@ impl SheetApp {
             if !self.with_active_room_tx_xlink(id, phase, |app| {
                 app.apply_room_axis_structural_locally(&patch, forward, &label)
             }) {
+                if local
+                    && matches!(phase, CellShiftPhase::Forward)
+                    && !self.workspace.polling_parked_collab
+                {
+                    self.ai_structural_reply(None, Some("工作表与主持人快照不一致，正在重新同步"));
+                }
                 self.resync_room_cell_shift();
                 return false;
             }
@@ -3668,9 +3674,13 @@ impl SheetApp {
                     net.finish_structure();
                 }
                 self.finish_room_tx_history_owned(id, phase, patch, true);
-                let undo_id = self.undo.top_undo_id();
+                let tx_undo_id = self.undo.room_tx_undo_id(id);
+                let undo_id = tx_undo_id.or_else(|| self.undo.top_undo_id());
                 if matches!(phase, CellShiftPhase::Forward) {
                     self.audit_note_structural(None, sheet, &eff, undo_id);
+                    if !self.workspace.polling_parked_collab {
+                        self.ai_structural_reply(Some((sheet, &eff, tx_undo_id)), None);
+                    }
                 }
                 self.status = match phase {
                     CellShiftPhase::Forward => format!("已{label}（可 Ctrl+Z 撤销）"),
@@ -5120,7 +5130,9 @@ impl SheetApp {
         if !matches!(phase, CellShiftPhase::Forward) {
             let is_sheet_or_canvas = matches!(
                 &*patch,
-                RoomTxPatch::SheetTab(_) | RoomTxPatch::CanvasObjects(_)
+                RoomTxPatch::SheetTab(_)
+                    | RoomTxPatch::CanvasObjects(_)
+                    | RoomTxPatch::AxisStructural(_)
             );
             self.finish_room_tx_history_replay_only(id, phase, is_sheet_or_canvas);
             return;
@@ -5191,7 +5203,12 @@ impl SheetApp {
         let preverified = std::mem::take(&mut self.doc.collab.shift_intro.history_patch_preverified);
         let image_redo = self.queued_local_image_redo(id);
         let ai_undo = if phase == CellShiftPhase::Undo
-            && matches!(&*patch, TxPatch::SheetTab(_) | TxPatch::CanvasObjects(_))
+            && matches!(
+                &*patch,
+                TxPatch::SheetTab(_)
+                    | TxPatch::CanvasObjects(_)
+                    | TxPatch::AxisStructural(_)
+            )
         {
             self.doc.collab.shift_intro.sheet_ai_undo.take()
                 .filter(|(tx, _, _)| *tx == id)

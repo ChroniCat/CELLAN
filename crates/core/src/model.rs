@@ -9175,6 +9175,59 @@ impl Workbook {
         crate::wps_data::remap_sheet_styles_into(sheet, src_styles, &mut self.styles);
     }
 
+    /// Mark the workbook clean after an internal rollback restores the exact pre-edit state.
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Apply pre-validated note and threaded-comment diffs to `sheet` and bump its
+    /// dirty/display revisions.
+    pub fn apply_comment_diffs(
+        &mut self,
+        sheet: usize,
+        note_diffs: &[((u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)],
+        thread_diffs: &[(
+            (u32, u32),
+            Option<crate::notes::ThreadedComment>,
+            Option<crate::notes::ThreadedComment>,
+        )],
+    ) {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return;
+        };
+        for &((r, c), _, ref new_n) in note_diffs {
+            let key = CellRef::new(r, c);
+            match new_n {
+                Some(n) => {
+                    sh.notes.insert(key, n.clone());
+                }
+                None => {
+                    sh.notes.remove(&key);
+                }
+            }
+        }
+        for &((r, c), _, ref new_t) in thread_diffs {
+            let key = CellRef::new(r, c);
+            match new_t {
+                Some(tc) => {
+                    sh.threads.insert(key, tc.clone());
+                }
+                None => {
+                    sh.threads.remove(&key);
+                }
+            }
+        }
+        if !note_diffs.is_empty() {
+            sh.notes_dirty = true;
+        }
+        if !thread_diffs.is_empty() {
+            sh.threads_dirty = true;
+        }
+        if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+            sh.bump_display_style_revision();
+        }
+    }
+
     /// Clear destination cells and/or reset explicit styles to their inherited axis style
     /// across sparse target coordinates before writing a paste payload.
     pub fn clear_paste_targets(

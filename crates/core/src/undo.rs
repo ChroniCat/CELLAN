@@ -562,6 +562,16 @@ enum BudgetAnchor {
 const HISTORY_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
 
 static NEXT_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_group_id_raw() -> u32 {
+    loop {
+        let id = NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 /// Single row height delta (with auto-height ownership tracking) attached to a cell/style undo entry
 /// so Wrap Text / editing / pasting undoes both content/style and automatic row-height adjustment in one step.
@@ -590,12 +600,13 @@ struct EntryStamp {
     sort_created: Option<u64>,
     sort_replay: Option<(u64, bool, Option<u64>)>,
     recalc_filter_on_undo: bool,
+    group_id: u32,
     id: u64,
     payload_bytes: usize,
 }
 
 fn next_entry(payload_bytes: usize) -> EntryStamp {
-    EntryStamp { added_images: None, link_source: None, move_refs: None, row_heights: None, sort_created: None, sort_replay: None, recalc_filter_on_undo: false, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
+    EntryStamp { added_images: None, link_source: None, move_refs: None, row_heights: None, sort_created: None, sort_replay: None, recalc_filter_on_undo: false, group_id: 0, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
 }
 
 impl EntryStamp {
@@ -12366,19 +12377,29 @@ impl UndoStack {
     /// Returns true if the next undo (`redo == false`) or redo (`redo == true`) entry
     /// mutates workbook picture/cell-image payloads and should invalidate GPU image caches.
     pub fn next_touches_media(&self, redo: bool) -> bool {
-        let top = if redo {
-            self.undone.last()
-        } else {
-            self.done.last()
+        let stack: &[Entry] = if redo { &self.undone } else { &self.done };
+        let Some(top) = stack.last() else {
+            return false;
         };
-        matches!(
-            top,
-            Some(Entry::Tx(_, tx))
-                if matches!(
-                    tx.delta,
-                    crate::tx::TxDelta::WorkbookSlim(_) | crate::tx::TxDelta::ImageBatch(_)
-                )
-        )
+        let is_media = |entry: &Entry| {
+            matches!(
+                entry,
+                Entry::Tx(_, tx)
+                    if matches!(
+                        tx.delta,
+                        crate::tx::TxDelta::WorkbookSlim(_) | crate::tx::TxDelta::ImageBatch(_)
+                    )
+            )
+        };
+        let gid = top.stamp().group_id;
+        if gid == 0 {
+            return is_media(top);
+        }
+        stack
+            .iter()
+            .rev()
+            .take_while(|e| e.stamp().group_id == gid)
+            .any(is_media)
     }
 
     /// If the top undo entry is a CoW batch with at most `max_keys` cell changes,
@@ -12805,6 +12826,71 @@ impl UndoStack {
 
     pub fn ids_since(&self, checkpoint: u64) -> Vec<u64> {
         self.done.iter().map(Entry::id).filter(|id| *id >= checkpoint).collect()
+    }
+
+    /// Tag all entries created since `checkpoint` with a shared non-zero group ID
+    /// when 2 or more entries were recorded, so offline `Ctrl+Z` / `Ctrl+Y` steps
+    /// the entire multi-category commit atomically while preserving individual IDs.
+    pub fn tag_group_since(&mut self, checkpoint: u64) -> Option<u32> {
+        let count = self.done.iter().filter(|e| e.id() >= checkpoint).count();
+        if count < 2 {
+            return None;
+        }
+        let gid = next_group_id_raw();
+        for entry in self.done.as_mut_vec().iter_mut() {
+            if entry.id() >= checkpoint {
+                entry.stamp_mut().group_id = gid;
+            }
+        }
+        Some(gid)
+    }
+
+    /// Tag the specified entry IDs currently on the undo stack with a shared non-zero
+    /// group ID when 2 or more matching entries exist.
+    pub fn tag_group_ids(&mut self, ids: &[u64]) -> Option<u32> {
+        if ids.len() < 2 {
+            return None;
+        }
+        let wanted: HashSet<u64> = ids.iter().copied().collect();
+        let count = self.done.iter().filter(|e| wanted.contains(&e.id())).count();
+        if count < 2 {
+            return None;
+        }
+        let gid = next_group_id_raw();
+        for entry in self.done.as_mut_vec().iter_mut() {
+            if wanted.contains(&entry.id()) {
+                entry.stamp_mut().group_id = gid;
+            }
+        }
+        Some(gid)
+    }
+
+    /// Return the non-zero group ID of the top entry on the undo (`redo == false`)
+    /// or redo (`redo == true`) stack, if it belongs to a multi-entry atomic group.
+    pub fn next_group_id(&self, redo: bool) -> Option<u32> {
+        let top = if redo {
+            self.undone.last()
+        } else {
+            self.done.last()
+        };
+        top.and_then(|e| {
+            let gid = e.stamp().group_id;
+            (gid != 0).then_some(gid)
+        })
+    }
+
+    /// Remove specific aborted entry IDs from the redo stack (e.g. after internal
+    /// rollback of a failed compound commit) so `Ctrl+Y` cannot resurrect them.
+    pub fn discard_redo_entries_by_ids(&mut self, ids: &[u64]) {
+        if ids.is_empty() || self.undone.is_empty() {
+            return;
+        }
+        let wanted: HashSet<u64> = ids.iter().copied().collect();
+        let before = self.undone.len();
+        self.undone.retain(|e| !wanted.contains(&e.id()));
+        if self.undone.len() != before {
+            Self::inflate_top_pivot_in(&mut self.undone);
+        }
     }
 
     /// Read-only check mirroring `prepare_group_undo`: returns `true` iff every id in `ids`
