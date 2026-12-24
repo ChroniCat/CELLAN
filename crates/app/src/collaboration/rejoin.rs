@@ -1140,11 +1140,12 @@ impl SheetApp {
                     changed = true;
                 }
             }
-            SheetMetaKind::SheetFilter { after, after_hidden, .. } => {
+            SheetMetaKind::SheetFilter { after, after_hidden, after_adv, .. } => {
                 if let Some(vis_changed) = self.wb.apply_sheet_filter_wire(
                     sheet,
                     after.as_deref(),
                     after_hidden.as_deref(),
+                    after_adv,
                 ) {
                     self.mark_sheet_filter_synced(sheet);
                     if let Some((anchor, range_hint)) = remote_filter_anchor.take() {

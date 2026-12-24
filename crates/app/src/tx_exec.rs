@@ -3002,6 +3002,24 @@ impl SheetApp {
         Ok(())
     }
 
+    /// Keys whose replacement takes the cell out of its legacy array. Rewriting the text of
+    /// a single-cell `{=...}` formula edits that array in place and keeps its braces.
+    fn array_clearing_keys(
+        arrays: &[(sheetcore::model::CellRef, (u32, u32, u32, u32))],
+        replaced: &sheetcore::Sheet,
+        keys: &[(u32, u32)],
+    ) -> Vec<(u32, u32)> {
+        let single: std::collections::HashSet<(u32, u32)> = arrays
+            .iter()
+            .filter(|&&(_, (r1, c1, r2, c2))| (r1, c1) == (r2, c2))
+            .map(|&(a, _)| (a.row, a.col))
+            .collect();
+        keys.iter()
+            .copied()
+            .filter(|k| !single.contains(k) || replaced.formula_of(k.0, k.1).is_none())
+            .collect()
+    }
+
     fn content_coords_clear_any_array(&self, sheet: usize, content_coords: &[(u32, u32)]) -> bool {
         if sheet >= self.wb.sheets.len()
             || self.wb.sheet(sheet).arrays.is_empty()
@@ -3820,95 +3838,29 @@ impl SheetApp {
                 self.status = msg.clone();
                 return Err(msg);
             }
-            let mut paste = sheetcore::tx::SheetPasteIntent::new(sheet);
-            let cell = plan.cell_text.as_ref().map(|t| {
-                if t.is_empty() {
-                    sheetcore::model::Cell::default()
-                } else {
-                    sheetcore::model::Cell {
-                        value: sheetcore::model::Value::text(t.as_str()),
-                        formula: None,
-                    }
-                }
-            });
-            paste.writes.push(sheetcore::tx::PasteCellWrite {
-                row: plan.anchor.0,
-                col: plan.anchor.1,
-                cell,
-                dynamic: None,
-                style: Some(sheetcore::tx::PasteStyleWrite::Style {
-                    style: plan.anchor_style.clone(),
-                    quote_prefix: false,
-                }),
-                rich: if plan.cell_text.is_some() {
-                    sheetcore::tx::PasteRichWrite::Clear
-                } else {
-                    sheetcore::tx::PasteRichWrite::Preserve
-                },
-            });
-            if let Some((col_idx, w)) = plan.col_width {
-                paste.col_widths.push((col_idx, w));
+            if sheet != self.sheet_idx {
+                return Err(format!("请先切换到目标工作表再{label}"));
             }
-            let outcome = self
-                .execute_sheet_paste_edit(
-                    paste,
-                    &req,
-                    label,
-                    (sheet, plan.anchor.0, plan.anchor.1),
-                )
-                .map_err(|e| match e {
-                    TxError::WriteBlocked | TxError::CollabRejected => self.status.clone(),
-                    TxError::NoOp => "当前斜线表头配置未产生变化".into(),
-                    other => format!("{label}失败：{other:?}"),
-                })?;
-            let mut row_height_applied = false;
-            if let Some((row_idx, after_h)) = plan.row_height
-                && after_h.is_finite()
-                && after_h > 0.0
-                && row_idx < sheetcore::sync::MAX_ROWS
-            {
-                let def_h = self.wb.sheet(sheet).rows.default_size();
-                let changes = self
-                    .wb
-                    .apply_row_height_changes(sheet, &[(row_idx, after_h, false)]);
-                let mut row_heights = Vec::new();
-                let mut row_height_auto = Vec::new();
-                let mut wire_updates = Vec::new();
-                for ch in &changes {
-                    let prev_h = ch.before.unwrap_or(def_h);
-                    let next_h = ch.after.unwrap_or(def_h);
-                    if (next_h - prev_h).abs() > 0.01 {
-                        row_heights.push((ch.row, ch.before, ch.after));
-                    }
-                    if ch.before_auto != ch.after_auto {
-                        row_height_auto.push((ch.row, ch.before_auto, ch.after_auto));
-                    }
-                    if (next_h - prev_h).abs() > 0.01 || ch.before_auto != ch.after_auto {
-                        wire_updates.push((ch.row, next_h, ch.after_auto));
-                    }
-                }
-                if !wire_updates.is_empty() {
-                    let edit = MetaEdit {
-                        sheet,
-                        row_heights,
-                        row_height_auto,
-                        ..MetaEdit::default()
-                    };
-                    let _ = self.commit_meta_tx(
-                        label,
-                        (sheet, plan.anchor.0, plan.anchor.1),
-                        edit,
-                        RecalcScope::None,
-                        true,
-                        vec![(sheet, SheetMetaKind::RowHeightsAuto(wire_updates))],
-                    );
-                    row_height_applied = true;
-                }
+            if self.preflight_access(&req, label).is_err() {
+                return Err(self.status.clone());
             }
-            if matches!(outcome, ValuesBatchOutcome::NoOp) && !row_height_applied {
-                return Err("当前斜线表头配置未产生变化".into());
-            }
-            return Ok(());
+            // The row height travels in the same room transaction as the cell, so a refusal
+            // leaves nothing behind and one undo reverts both.
+            let rows: Vec<u32> = plan.row_height.iter().map(|&(row, _)| row).collect();
+            let focus = (sheet, plan.anchor.0, plan.anchor.1);
+            let mut draft = self.wb.clone();
+            WorkbookTx::execute_with_label(
+                &mut draft,
+                TxIntent::DiagonalHeader { sheet, plan: Box::new(plan) },
+                Some(label.into()),
+                focus,
+            )
+            .map_err(|e| Self::diagonal_header_error(e, label))?;
+            return if self.submit_room_draft_with_row_heights(draft, &rows) {
+                Ok(())
+            } else {
+                Err(self.status.clone())
+            };
         }
         if self.preflight_access(&req, label).is_err() {
             return Err(self.status.clone());
@@ -3923,7 +3875,11 @@ impl SheetApp {
             focus,
         )
         .map(|_| ())
-        .map_err(|e| match e {
+        .map_err(|e| Self::diagonal_header_error(e, label))
+    }
+
+    fn diagonal_header_error(err: TxError, label: &str) -> String {
+        match err {
             TxError::WriteBlocked => "工作表或目标单元格受保护，无法修改斜线表头".into(),
             TxError::NoOp => "当前斜线表头配置未产生变化".into(),
             TxError::Conflict(sheetcore::structural::CellShiftConflict::Pivot) => {
@@ -3933,7 +3889,7 @@ impl SheetApp {
                 format!("不能修改数组公式区域，不能{label}")
             }
             other => format!("{label}失败：{other:?}"),
-        })
+        }
     }
 
     /// Update workbook `fileSharing` policy (modify password / read-only recommended) cleanly.
@@ -4763,6 +4719,13 @@ impl SheetApp {
         new_cell: sheetcore::Cell,
         new_style: Option<u16>,
     ) -> Result<bool, TxError> {
+        if new_cell.formula.is_some()
+            && self.wb.sheets.get(sheet).is_some_and(|sh| {
+                sh.arrays.iter().any(|&(_, rect)| rect == (r, c, r, c))
+            })
+        {
+            return self.replace_single_cell_array_formula(sheet, r, c, new_cell, new_style);
+        }
         let write = match new_style {
             Some(sid) => sheetcore::tx::CellWrite::cell_and_style(r, c, new_cell, sid),
             None => sheetcore::tx::CellWrite::cell(r, c, new_cell),
@@ -4780,6 +4743,65 @@ impl SheetApp {
             let _ = self.sync_edited_cells_for_wrap(&[(r, c)], None, Some(outcome.entry_id));
         }
         Ok(outcome.entry_id > 0)
+    }
+
+    /// Replace text inside a single-cell legacy array formula through the Replace All commit,
+    /// which keeps the array. An ordinary cell batch would turn it into a plain formula.
+    fn replace_single_cell_array_formula(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        after: sheetcore::Cell,
+        new_style: Option<u16>,
+    ) -> Result<bool, TxError> {
+        let guard = self.capture_replacement_guard(None);
+        let mut staged = self.wb.sheet(sheet).clone();
+        let before = staged.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
+        let before_style = staged.style_of(r, c);
+        let after_style = new_style.unwrap_or(before_style);
+        if before.same_input(&after) && before_style == after_style {
+            return Ok(false);
+        }
+        staged.set(r, c, after.clone());
+        staged.set_style(r, c, after_style);
+        let deltas = vec![CellDelta {
+            dynamic: None,
+            sheet,
+            row: r,
+            col: c,
+            before,
+            after,
+            before_style,
+            after_style,
+        }];
+        let history = sheetcore::undo::Action {
+            label: "替换".into(),
+            deltas: deltas.clone(),
+            focus: (sheet, r, c),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        }
+        .prepare();
+        let snapshot = std::sync::Arc::new(self.wb.clone());
+        let prepared = self.prepare_replacement_tx(
+            &guard,
+            false,
+            snapshot,
+            std::collections::BTreeMap::from([(sheet, (staged, vec![(r, c)]))]),
+            Some(history),
+            deltas,
+            1,
+            true,
+            new_style,
+            self.status.clone(),
+        )?;
+        self.commit_prepared_replacement_tx(prepared).map(|(changes, _)| changes > 0)
     }
 
     /// Capture an anti-drift [`ReplacementGuard`] bound to `doc_uid` and live sheet identities
@@ -4861,7 +4883,7 @@ impl SheetApp {
         }
 
         let mut guards = Vec::with_capacity(sheets.len());
-        for (&si, (_, keys)) in &sheets {
+        for (&si, (staged, keys)) in &sheets {
             let Some(live_sh) = self.wb.sheets.get(si) else {
                 drop_on_err(large, before, sheets, history);
                 return Err(TxError::InvalidSheet);
@@ -4879,7 +4901,8 @@ impl SheetApp {
                 drop_on_err(large, before, sheets, history);
                 return Err(err);
             }
-            if let Err(err) = self.preflight_clear_covered_arrays_in_room(si, keys, "全部替换") {
+            let clearing = Self::array_clearing_keys(&self.wb.sheet(si).arrays, staged, keys);
+            if let Err(err) = self.preflight_clear_covered_arrays_in_room(si, &clearing, "全部替换") {
                 drop_on_err(large, before, sheets, history);
                 return Err(err);
             }
@@ -4998,7 +5021,7 @@ impl SheetApp {
                 }
             }
             if !sh.arrays.is_empty() && !keys.is_empty() {
-                let mut sorted_keys = keys.clone();
+                let mut sorted_keys = Self::array_clearing_keys(&sh.arrays, sh, keys);
                 sorted_keys.sort_unstable();
                 sorted_keys.dedup();
                 let before_arrays = sh.arrays.clone();
@@ -7689,6 +7712,96 @@ mod tests {
             (g.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05
                 && g.wb.sheet(0).value(0, 0) == Value::Text("项目 / 金额".into())
         });
+    }
+
+    #[test]
+    fn room_diagonal_header_is_one_undo_step_and_leaves_no_height_when_refused() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::model::{Cell, Value};
+        let plan = || sheetcore::diagonal_header::DiagonalHeaderPlan {
+            rect: (0, 0, 0, 0),
+            anchor: (0, 0),
+            is_clear: false,
+            cell_text: Some("项目 / 金额".into()),
+            anchor_style: Default::default(),
+            col_width: Some((0, 140.0)),
+            row_height: Some((0, 58.0)),
+            next_textboxes: None,
+            effective_size_px: (140.0, 58.0),
+        };
+        let env = crate::test_env::TestEnv::new("room-diagonal-single-step");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let height = |a: &crate::SheetApp| a.wb.sheet(0).rows.size(0);
+        let original = height(&guest);
+
+        // The host's copy of A1 has moved on, so it refuses the guest's request.
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(77.0), formula: None });
+        guest.execute_diagonal_header_tx(0, plan()).expect("submitted");
+        assert_eq!(height(&guest), original, "nothing may change before the host confirms");
+        until(&mut host, &mut guest, |_, g| {
+            !g.net.as_ref().is_some_and(crate::net::Net::pending_structure)
+                && g.doc.collab.shift_intro.conditional_queue.is_empty()
+        });
+        assert_eq!(height(&guest), original);
+        assert_eq!(height(&host), original);
+        assert_eq!(guest.undo.depth(), (0, 0));
+
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        guest.execute_diagonal_header_tx(0, plan()).expect("submitted");
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| (height(a) - 58.0).abs() < 0.05)
+        });
+        assert_eq!(guest.undo.depth(), (1, 0));
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| {
+                (height(a) - original).abs() < 0.05 && a.wb.sheet(0).value(0, 0) == Value::Number(2.0)
+            })
+        });
+        assert_eq!(guest.undo.depth(), (0, 1));
+    }
+
+    #[test]
+    fn replacing_text_in_a_single_cell_array_formula_keeps_the_array() {
+        use sheetcore::model::{Cell, CellRef, Value};
+        let _env = crate::test_env::TestEnv::new("replace-keeps-single-cse");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        for r in 0..4u32 {
+            app.wb.sheet_mut(0).set(r, 0, Cell { value: Value::Number(f64::from(r + 1)), formula: None });
+        }
+        let array = vec![(CellRef::new(0, 2), (0, 2, 0, 2))];
+        app.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Empty, formula: Some("=SUM(A1:A3*2)".into()) });
+        app.wb.sheet_mut(0).arrays = array.clone();
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.find = crate::find_replace::FindState {
+            open: true,
+            tab: 1,
+            find: "A3".into(),
+            replace: "A4".into(),
+            in_formula: true,
+            ..Default::default()
+        };
+
+        app.replace_current();
+        assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM(A1:A4*2)"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).arrays, array, "Replace must keep the braces");
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(20.0));
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM(A1:A3*2)"));
+
+        app.start_replace_scan();
+        let start = std::time::Instant::now();
+        while app.wb.sheet(0).formula_of(0, 2) != Some("=SUM(A1:A4*2)") {
+            app.poll_find_scan();
+            assert!(start.elapsed().as_secs() < 10, "{}", app.status);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.wb.sheet(0).arrays, array, "Replace All must keep the braces");
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).arrays, array);
     }
 
     #[test]

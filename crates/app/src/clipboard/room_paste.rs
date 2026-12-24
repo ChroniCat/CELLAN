@@ -84,7 +84,7 @@ impl SheetApp {
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets)
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets, &[])
     }
 
     pub(crate) fn submit_room_paste_draft(
@@ -93,7 +93,13 @@ impl SheetApp {
         cut: bool,
         rich_edit: bool,
     ) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [])
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [], &[])
+    }
+
+    /// Submit an edit on the active sheet together with the height of `rows`, so a refusal
+    /// or an undo covers both.
+    pub(crate) fn submit_room_draft_with_row_heights(&mut self, draft: Workbook, rows: &[u32]) -> bool {
+        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows)
     }
 
     fn submit_room_paste_draft_to_cells(
@@ -103,6 +109,7 @@ impl SheetApp {
         rich_edit: bool,
         badge: Option<LastPasteState>,
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
+        height_rows: &[u32],
     ) -> bool {
         let move_range = self.doc.collab.shift_intro.pending_room_move_range.take();
         let Some(net) = &self.net else {
@@ -116,7 +123,8 @@ impl SheetApp {
         let Some(p) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, cut, rich_edit, cut_targets,
         )
-        .and_then(|patch| patch.with_move_range(move_range)) else {
+        .and_then(|patch| patch.with_move_range(move_range))
+        .and_then(|patch| patch.with_row_heights(&self.wb, &draft, height_rows)) else {
             self.status = "编辑超出协作事务范围，未写入".into();
             return false;
         };

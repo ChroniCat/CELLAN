@@ -825,15 +825,7 @@ fn build_fresh_package_xmls(
                 }
             }
         }
-        let manual_hidden: BTreeMap<String, Vec<(u32, u32)>> = wb
-            .sheets
-            .iter()
-            .filter(|s| {
-                !s.hidden_rows_user.is_empty()
-                    || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
-            })
-            .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
-            .collect();
+        let manual_hidden: BTreeMap<String, Vec<(u32, u32)>> = crate::patch::manual_hidden_payload(wb);
         if !manual_hidden.is_empty() {
             let encoded = crate::patch::encode_manual_hidden_intervals(&manual_hidden)?;
             let _ = write!(

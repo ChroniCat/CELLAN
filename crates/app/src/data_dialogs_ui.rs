@@ -4095,6 +4095,23 @@ pub(crate) fn sort_column_label(
     }
 }
 
+/// Initial "My data has headers" state for the sort direction. The user may still change it.
+pub(crate) fn default_sort_header(
+    sheet: &sheetcore::Sheet,
+    selection: (u32, u32, u32, u32),
+    by_row: bool,
+) -> bool {
+    let rect = sheetcore::data_tools::record_move_bounds(sheet, selection).unwrap_or(selection);
+    let (r1, c1, r2, c2) = rect;
+    if by_row {
+        return sheetcore::sort_filter::has_header_col(sheet, r1, c1, r2, c2);
+    }
+    let in_table = sheet.tables.iter().any(|t| {
+        t.header_row && t.range.0 == r1 && t.range.1 <= c1 && t.range.3 >= c2
+    });
+    in_table || sheetcore::sort_filter::sort_header_rows(sheet, rect) > 0
+}
+
 /// 渲染「多级排序」/「分列」弹窗并返回待派发动作。
 pub(crate) fn show_data_dialog(
     ctx: &egui::Context,
@@ -4137,13 +4154,18 @@ pub(crate) fn show_data_dialog(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
-                        ui.checkbox(
+                        let direction = ui.checkbox(
                             &mut dlg.sort_by_row,
                             tr(
                                 "按行排序（以光标所在行为关键字，重排各列）",
                                 "Sort left to right (use the active row as the sort key)",
                             ),
                         );
+                        if direction.changed() {
+                            // The header is a column when sorting left to right.
+                            let sh = state.wb.sheet(state.sheet_idx);
+                            dlg.header = default_sort_header(sh, state.sel_rect, dlg.sort_by_row);
+                        }
                     });
                 ui.label(
                     egui::RichText::new(tr(
@@ -4671,6 +4693,32 @@ pub(crate) fn show_data_dialog(
 mod tests {
     use super::*;
     use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn sort_header_default_follows_the_sort_direction() {
+        let mut sh = sheetcore::Sheet::new("S");
+        let text = |s: &str| sheetcore::Cell { value: sheetcore::Value::Text(s.into()), formula: None };
+        let num = |n: f64| sheetcore::Cell { value: sheetcore::Value::Number(n), formula: None };
+        // A label column and no header row: only the left-to-right sort has a header.
+        for (r, label) in [(0, "一月"), (1, "二月")] {
+            sh.set(r, 0, text(label));
+            sh.set(r, 1, num(30.0 + f64::from(r)));
+            sh.set(r, 2, num(10.0 + f64::from(r)));
+        }
+        let rect = (0, 0, 1, 2);
+        assert!(super::default_sort_header(&sh, rect, true));
+        assert!(!super::default_sort_header(&sh, rect, false));
+        // A header row and no label column: the other way round.
+        let mut sh = sheetcore::Sheet::new("S");
+        for c in 0..3u32 {
+            sh.set(0, c, text("列"));
+            sh.set(1, c, num(f64::from(c)));
+            sh.set(2, c, num(f64::from(c)));
+        }
+        let rect = (0, 0, 2, 2);
+        assert!(!super::default_sort_header(&sh, rect, true));
+        assert!(super::default_sort_header(&sh, rect, false));
+    }
 
     #[test]
     fn format_cf_ranges_and_sort_column_labels_respect_merges() {

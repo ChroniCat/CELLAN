@@ -2344,6 +2344,32 @@ pub fn insert_auto_filter(xml: &str, af: &str) -> String {
 /// 可以恢复手动行，包括同时被筛选遮住的 overlap 行。
 pub const MANUAL_HIDDEN_NAME: &str = "_sc_manual_hidden";
 
+/// Key prefix inside the `MANUAL_HIDDEN_NAME` payload marking a sheet whose hidden rows
+/// come from an in-place Advanced Filter. `[` and `]` are illegal in sheet names, so
+/// readers that predate the marker never look the entry up.
+const ADV_FILTER_KEY_PREFIX: &str = "[adv]";
+
+pub(crate) fn adv_filter_marker_key(sheet: &str) -> String {
+    format!("{ADV_FILTER_KEY_PREFIX}{sheet}")
+}
+
+/// Manual hidden rows per sheet plus Advanced Filter markers, as saved in the workbook.
+pub(crate) fn manual_hidden_payload(
+    wb: &crate::Workbook,
+) -> std::collections::BTreeMap<String, Vec<(u32, u32)>> {
+    let mut out = std::collections::BTreeMap::new();
+    for s in &wb.sheets {
+        let adv = s.has_in_place_advanced_filter(&wb.styles, wb.date_system);
+        if adv || !s.hidden_rows_user.is_empty() {
+            out.insert(s.name.clone(), s.hidden_rows_user.intervals().to_vec());
+        }
+        if adv {
+            out.insert(adv_filter_marker_key(&s.name), Vec::new());
+        }
+    }
+    out
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2425,6 +2451,7 @@ pub(crate) fn manual_hidden_from_names(
     Some(
         intervals
             .into_iter()
+            .filter(|(sheet, _)| !sheet.starts_with(ADV_FILTER_KEY_PREFIX))
             .map(|(sheet, ivs)| {
                 let total: usize = ivs.iter().map(|&(a, b)| (b.saturating_sub(a) as usize) + 1).sum();
                 let mut set = std::collections::HashSet::with_capacity(total);

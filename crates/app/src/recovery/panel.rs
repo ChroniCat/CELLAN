@@ -2148,6 +2148,7 @@ mod stagger_tests {
                 after: None,
                 before_hidden: None,
                 after_hidden: None,
+                after_adv: None,
             },
         );
         guest.sel = (1, 0);
@@ -2231,6 +2232,7 @@ mod stagger_tests {
                 after: None,
                 before_hidden: None,
                 after_hidden: None,
+                after_adv: None,
             },
         );
         guest.sel = (1, 0);

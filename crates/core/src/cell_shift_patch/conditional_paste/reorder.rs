@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 pub(super) struct ReorderGuard {
     pub rect: Rect,
     pub dedup: bool,
+    /// Columns move, so hidden rows keep their records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    horizontal: bool,
     before: [u8; 32],
     after: [u8; 32],
     formula_values: [u8; 32],
@@ -306,6 +309,7 @@ impl ConditionalPastePatch {
         patch.reorder = Some(ReorderGuard {
             rect,
             dedup,
+            horizontal: false,
             before: prior,
             after: next,
             formula_values: formula_values(before.sheet(si), rect),
@@ -325,6 +329,17 @@ impl ConditionalPastePatch {
         g.sort_basis = Some(SortBasis::Format { horizontal, keys });
         g.formula_values = digest;
         true
+    }
+
+    pub fn mark_horizontal_reorder(&mut self) {
+        if let Some(g) = &mut self.reorder {
+            g.horizontal = true;
+        }
+    }
+
+    /// True for a sort which moves whole records between rows.
+    pub fn reorder_moves_rows(&self) -> bool {
+        self.reorder.as_ref().is_some_and(|g| !g.dedup && !g.horizontal)
     }
 
     pub fn reorder_is_sort(&self) -> bool {

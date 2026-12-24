@@ -456,7 +456,8 @@ impl crate::Workbook {
             cur,
             None,
             after_hidden,
-        ))
+        )
+        .with_after_adv(Some(sh.has_active_in_place_advanced_filter())))
     }
 
     /// Apply a local ordinary worksheet AutoFilter change and recompute `hidden_rows`.
@@ -483,6 +484,7 @@ impl crate::Workbook {
         sheet: usize,
         after: Option<&OverlayFilter>,
         after_hidden: Option<&[(u32, u32)]>,
+        after_adv: Option<bool>,
     ) -> Option<bool> {
         let target = after.map(OverlayFilter::to_filter);
         if !self.sheets.get_mut(sheet)?.set_ordinary_filter(target) {
@@ -502,7 +504,12 @@ impl crate::Workbook {
             vis_changed
         };
         if after.is_none() && after_hidden.is_some() {
-            self.sync_in_place_advanced_filter_flag(sheet);
+            if let Some(adv) = after_adv {
+                let sh = self.sheets.get_mut(sheet)?;
+                sh.in_place_advanced_filter = adv && !sh.hidden_rows.is_empty();
+            } else {
+                self.sync_in_place_advanced_filter_flag(sheet);
+            }
         }
         Some(vis_changed)
     }
@@ -1099,7 +1106,7 @@ mod tests {
         ord.criteria.insert(3, Criterion::new(CmpOp::Gt, "80"));
         let ord_ov = OverlayFilter::capture(&ord);
         assert!(wb.check_sheet_filter_cas(0, None, Some(&ord_ov), None));
-        assert_eq!(wb.apply_sheet_filter_wire(0, Some(&ord_ov), None), Some(true));
+        assert_eq!(wb.apply_sheet_filter_wire(0, Some(&ord_ov), None, None), Some(true));
         assert_eq!(wb.sheets[0].ordinary_filter(), Some(&ord));
         assert!(
             wb.sheets[0].tables[0].filter.is_some(),
@@ -1169,6 +1176,7 @@ mod tests {
                 after: None,
                 before_hidden: None,
                 after_hidden: Some(ivs),
+                after_adv: Some(true),
             } => assert_eq!(ivs, vec![(2, 3)]),
             other => panic!("expected explicit correction, got {other:?}"),
         }
@@ -1269,7 +1277,7 @@ mod tests {
         let syncs = undo.take_meta_sync();
         assert!(matches!(
             syncs.as_slice(),
-            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: None, after_hidden: None })]
+            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: None, after_hidden: None, .. })]
         ));
 
         // 4. Stale redo is refused if a peer changed the ordinary filter concurrently.
@@ -1339,7 +1347,7 @@ mod tests {
         let replace_syncs = undo.take_meta_sync();
         assert!(matches!(
             replace_syncs.as_slice(),
-            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: Some(_), after_hidden: Some(_) })]
+            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: Some(_), after_hidden: Some(_), .. })]
         ));
     }
 
@@ -1619,6 +1627,33 @@ mod tests {
     }
 
     #[test]
+    fn advanced_filter_flag_reaches_peers_when_a_filtered_table_covers_the_same_rows() {
+        let mut host = sample_table_and_ordinary_wb();
+        let mut guest = sample_table_and_ordinary_wb();
+        // Both the table filter and the Advanced Filter hide rows inside 1..=3, so the row
+        // positions alone look like an ordinary table filter.
+        guest.sheets[0].in_place_advanced_filter = true;
+        guest.sheets[0].hidden_rows = HiddenIndices::from_intervals([(2, 3)]);
+
+        let frame = guest.capture_sheet_filter_correction(0).unwrap();
+        let SheetMetaKind::SheetFilter { after, after_hidden, after_adv, .. } = &frame else {
+            panic!("expected SheetFilter")
+        };
+        assert_eq!(*after_adv, Some(true));
+        host.apply_sheet_filter_wire(0, after.as_deref(), after_hidden.as_deref(), *after_adv)
+            .unwrap();
+        assert!(host.has_in_place_advanced_filter(0));
+        host.refresh_table_filter_rows(0);
+        assert_eq!(host.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+
+        // A member joining later gets the same flag from the snapshot.
+        let mut late = sample_table_and_ordinary_wb();
+        assert!(crate::cell_shift_patch::CellShiftOverlay::capture(&host).apply_to(&mut late));
+        assert!(late.sheets[0].in_place_advanced_filter);
+        assert_eq!(late.sheets[0].hidden_rows.intervals(), &[(2, 3)]);
+    }
+
+    #[test]
     fn c2_stale_table_filter_not_misclassified_as_in_place_advanced_filter() {
         let mut wb = sample_table_and_ordinary_wb();
         // Table `TblLeft` at A1:A4 filters Tag == "Keep", hiding row 2 ("Drop").
@@ -1640,7 +1675,7 @@ mod tests {
         //    must NEVER latch `in_place_advanced_filter = true`.
         wb.sync_in_place_advanced_filter_flag(0);
         assert!(!wb.sheets[0].in_place_advanced_filter);
-        assert_eq!(wb.apply_sheet_filter_wire(0, None, Some(&[(2, 2)])), Some(false));
+        assert_eq!(wb.apply_sheet_filter_wire(0, None, Some(&[(2, 2)]), Some(false)), Some(false));
         assert!(!wb.sheets[0].in_place_advanced_filter);
         assert!(!wb.has_in_place_advanced_filter(0));
 

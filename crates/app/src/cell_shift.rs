@@ -3104,8 +3104,20 @@ impl SheetApp {
                     if p.reorder_is_sort() && sh.protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
                         return Err("工作表受保护，不能排序".into());
                     }
-                    if sh.protection.is_some() && crate::column_clip::rect_has_any_locked(&self.wb, sh, rect) {
+                    if sh.protection.is_some()
+                        && crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, sh, rect, |pr| {
+                            self.range_edit_allowed_for_site(site, sh.identity, pr)
+                        })
+                    {
                         return Err("数据重排选区包含受保护单元格".into());
+                    }
+                    // The rows hidden by an Advanced Filter stay in place, so moving records
+                    // under them would hide the wrong ones.
+                    if p.reorder_moves_rows()
+                        && sh.has_active_in_place_advanced_filter()
+                        && sh.hidden_rows.intersects_range(rect.0, rect.2)
+                    {
+                        return Err("排序区域包含就地高级筛选隐藏行，请先清除高级筛选".into());
                     }
                     if phase == CellShiftPhase::Forward && (self.reorder_formula_results_pending(p.destination, rect)
                         || (!skip_wb_matches && !p.reorder_formula_values_match(&self.wb))) {
@@ -3169,6 +3181,11 @@ impl SheetApp {
                             && !protection.can(sheetcore::protection::ProtOp::FormatColumns)
                         {
                             return Err("工作表受保护，不能更改列宽".into());
+                        }
+                        if !s.row_heights.is_empty()
+                            && !protection.can(sheetcore::protection::ProtOp::FormatRows)
+                        {
+                            return Err("工作表受保护，不能更改行高".into());
                         }
                         if !s.hidden_rows_user.is_empty()
                             && !protection.can(sheetcore::protection::ProtOp::FormatRows)
@@ -3682,13 +3699,16 @@ impl SheetApp {
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
                 let record_move = patch.needs_record_move_sync();
-                let has_hidden_rows_user = p.sheets.iter().any(|s| !s.hidden_rows_user.is_empty());
+                let has_row_layout = p
+                    .sheets
+                    .iter()
+                    .any(|s| !s.hidden_rows_user.is_empty() || !s.row_heights.is_empty());
                 let carries_formula_values = p.carries_formula_values();
                 let previously_shared = (p.uses_table_or_image()
                     || p.uses_validations()
                     || p.uses_cf()
                     || record_move
-                    || has_hidden_rows_user)
+                    || has_row_layout)
                     && crate::collab_session::doc_room_has_every_edit(
                         self.doc_uid, self.doc_gen, &self.wb, &self.doc.collab,
                     );
@@ -3805,7 +3825,7 @@ impl SheetApp {
                             let sh = self.wb.sheet(s.sheet);
                             self.doc.collab.synced_cf.insert((self.doc_uid, sh.identity), sh.cf.clone());
                         }
-                        if !s.hidden_rows_user.is_empty() {
+                        if !s.hidden_rows_user.is_empty() || !s.row_heights.is_empty() {
                             let sh = self.wb.sheet(s.sheet);
                             self.doc.collab.synced_layout_revs.insert(
                                 (self.doc_uid, sh.identity),
@@ -5337,6 +5357,67 @@ mod track_d_tests {
                 }
             }
         }
+    }
+
+    fn reorder_patch(
+        app: &SheetApp,
+        rect: (u32, u32, u32, u32),
+        edit: impl FnOnce(&mut sheetcore::Sheet),
+    ) -> sheetcore::cell_shift_patch::ConditionalPastePatch {
+        let mut after = app.wb.clone();
+        edit(after.sheet_mut(0));
+        sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb, &after, 0, rect, false,
+        )
+        .expect("reorder patch")
+    }
+
+    #[test]
+    fn host_refuses_row_sort_across_advanced_filter_rows() {
+        let _env = crate::test_env::TestEnv::new("host-sort-advanced-filter");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        for (r, c, v) in [(0, 0, 2.), (0, 1, 1.), (1, 0, 1.), (1, 1, 2.)] {
+            app.wb.sheet_mut(0).set(r, c, num_cell(v));
+        }
+        app.wb.sheet_mut(0).hidden_rows.insert(1);
+        app.wb.sheet_mut(0).in_place_advanced_filter = true;
+        let swap_rows = reorder_patch(&app, (0, 0, 1, 1), |sh| {
+            for (r, c, v) in [(0, 0, 1.), (0, 1, 2.), (1, 0, 2.), (1, 1, 1.)] {
+                sh.set(r, c, num_cell(v));
+            }
+        });
+        let mut swap_cols = swap_rows.clone();
+        swap_cols.mark_horizontal_reorder();
+        let check = |app: &SheetApp, p| {
+            app.check_room_tx_inner(2, CellShiftPhase::Forward, &RoomTxPatch::ConditionalPaste(p), false)
+        };
+        assert!(check(&app, swap_rows.clone()).unwrap_err().contains("高级筛选"));
+        // Moving whole columns leaves every record on its row.
+        check(&app, swap_cols).expect("left-to-right sort");
+        app.wb.sheet_mut(0).in_place_advanced_filter = false;
+        check(&app, swap_rows).expect("no Advanced Filter");
+    }
+
+    #[test]
+    fn host_accepts_sort_only_for_the_site_that_unlocked_the_range() {
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+        let _env = crate::test_env::TestEnv::new("host-sort-range-grant");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheet_mut(0).set(0, 0, num_cell(2.));
+        app.wb.sheet_mut(0).set(1, 0, num_cell(1.));
+        let mut prot = SheetProtection::default();
+        prot.perms.sort = true;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        let range = ProtectedRange::new("Data", vec![(0, 0, 1, 0)], "pw");
+        app.wb.sheet_mut(0).protected_ranges.push(range.clone());
+        let patch = RoomTxPatch::ConditionalPaste(reorder_patch(&app, (0, 0, 1, 0), |sh| {
+            sh.set(0, 0, num_cell(1.));
+            sh.set(1, 0, num_cell(2.));
+        }));
+        let identity = app.wb.sheet(0).identity;
+        app.doc.collab.peer_range_grants.insert((2, identity), vec![range]);
+        assert!(app.check_room_tx_inner(2, CellShiftPhase::Forward, &patch, false).is_ok());
+        assert!(app.check_room_tx_inner(3, CellShiftPhase::Forward, &patch, false).is_err());
     }
 
     #[test]

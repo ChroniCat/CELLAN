@@ -4918,24 +4918,33 @@ impl SubtotalPatch {
             let undo_dels = Self::undo_delete_intervals_for(&self.insert_positions);
             let reinserts = Self::undo_reinsert_positions_for(&self.delete_intervals);
             if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
-                if !undo_dels.is_empty() && !prot.can(ProtOp::DeleteRows) {
+                // Undo only takes back this subtotal's own rows, so it needs the same
+                // permissions as Apply rather than the opposite ones.
+                if !undo_dels.is_empty() && !prot.can(ProtOp::InsertRows) {
                     return Err("工作表已受保护，不允许撤销分类汇总插入的行".into());
                 }
-                if !reinserts.is_empty() && !prot.can(ProtOp::InsertRows) {
+                if !reinserts.is_empty() && !prot.can(ProtOp::DeleteRows) {
                     return Err("工作表已受保护，不允许恢复被删除的分类汇总行".into());
                 }
-                if !undo_dels.is_empty()
-                    && crate::subtotal::row_intervals_have_any_locked_cell(wb, sh, &undo_dels)
-                {
-                    return Err("待撤销的分类汇总行包含锁定单元格，无法撤销".into());
+                // `matches` proves the inserted rows hold nothing but this subtotal. The lock
+                // check therefore covers the user's own rows, as it did on Apply.
+                let (r1, c1, r2, c2) = region;
+                let end = r2
+                    .saturating_sub(self.removed_rows as u32)
+                    .saturating_add(self.insert_positions.len() as u32)
+                    .saturating_add(1)
+                    .min(MAX_ROWS);
+                let mut top = r1;
+                for (lo, hi) in undo_dels.iter().copied().chain([(end, end)]) {
+                    let stop = lo.min(end);
+                    if stop > top && rect_has_any_locked_cell(wb, sh, (top, c1, stop - 1, c2)) {
+                        return Err("分类汇总区域包含锁定单元格，无法撤销".into());
+                    }
+                    top = top.max(hi.saturating_add(1));
                 }
             }
             if !undo_dels.is_empty() {
-                crate::room_tx::validate_delete_row_intervals_on_workbook(
-                    wb,
-                    self.sheet,
-                    &undo_dels,
-                )?;
+                crate::room_tx::validate_row_removal_splits_nothing(wb, self.sheet, &undo_dels)?;
             }
             if !reinserts.is_empty() {
                 let tx = CoordTransform::from_multi_insert(self.sheet, Axis::Row, reinserts.clone());
@@ -5776,6 +5785,64 @@ mod tests {
         assert_eq!(offline.sheets[0].value(6, 0), Value::Text("After".into()));
         assert!(undo.redo_workbook(&mut offline, |_, _, _, _| true).is_some());
         assert_eq!(offline.sheets[0].value(7, 0), Value::Text("总计".into()));
+    }
+
+    #[test]
+    fn subtotal_on_protected_sheet_can_be_undone_with_the_permissions_that_applied_it() {
+        use crate::protection::{ProtectedRange, SheetProtection};
+        let mut wb = Workbook::new_blank();
+        for (r, (k, v)) in [("K", 0.), ("a", 1.), ("a", 2.), ("b", 3.)].into_iter().enumerate() {
+            let sh = &mut wb.sheets[0];
+            sh.set(r as u32, 0, Cell { value: Value::Text(k.into()), formula: None });
+            sh.set(r as u32, 1, Cell { value: Value::Number(v), formula: None });
+        }
+        // Only A1:B4 is open for editing. Columns C:XFD of every row stay locked.
+        let mut prot = SheetProtection::default();
+        prot.perms.insert_rows = true;
+        wb.sheets[0].protection = Some(prot);
+        wb.sheets[0]
+            .protected_ranges
+            .push(ProtectedRange::new("Data", vec![(0, 0, 3, 1)], ""));
+        let intent = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 3, 1),
+            key_col: 0,
+            value_cols: vec![1],
+            func: crate::subtotal::SubFn::Sum,
+            opts: Default::default(),
+        };
+
+        // In a room.
+        let patch = SubtotalPatch::prepare(&wb, &intent).expect("prepare on protected sheet");
+        let mut room = wb.clone();
+        assert!(patch.apply(&mut room, true));
+        patch.check_protection_and_conflicts(&room, false).expect("undo must be allowed");
+        let applied = room.clone();
+        assert!(patch.apply(&mut room, false));
+        assert_eq!(room.sheets[0].value(3, 1), Value::Number(3.));
+        assert_eq!(room.sheets[0].value(4, 1), Value::Empty);
+
+        // Locking the user's own rows afterwards still blocks the undo.
+        let mut relocked = applied.clone();
+        relocked.sheets[0].protected_ranges.clear();
+        assert!(patch.check_protection_and_conflicts(&relocked, false).is_err());
+        // So does another member's text on a subtotal row, even outside the region.
+        let mut annotated = applied;
+        annotated.sheets[0].set(3, 5, Cell { value: Value::Text("note".into()), formula: None });
+        assert!(!patch.matches(&annotated, false));
+
+        // Offline.
+        let mut undo = crate::undo::UndoStack::new();
+        let commit = crate::tx::WorkbookTx::execute(
+            &mut wb,
+            crate::tx::TxIntent::from_subtotal(intent),
+            (0, 0, 0),
+        )
+        .expect("offline subtotal");
+        undo.push_tx(commit);
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(3, 1), Value::Number(3.));
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
     }
 
     #[test]

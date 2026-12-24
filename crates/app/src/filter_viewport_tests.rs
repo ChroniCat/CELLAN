@@ -832,6 +832,7 @@ fn remote_collab_filter_gently_reanchors_without_yanking_or_stealing_selection()
             after: Some(Box::new(OverlayFilter::capture(&after))),
             before_hidden: None,
             after_hidden: None,
+            after_adv: None,
         };
         app.apply_remote_sheet_meta(0, kind, false, false, false);
 
@@ -867,6 +868,7 @@ fn remote_collab_filter_gently_reanchors_without_yanking_or_stealing_selection()
             after: Some(Box::new(OverlayFilter::capture(&after))),
             before_hidden: None,
             after_hidden: None,
+            after_adv: None,
         };
         app.apply_remote_sheet_meta(0, kind, false, false, false);
 
@@ -1125,6 +1127,7 @@ fn page_layout_and_page_break_preview_do_not_map_page_canvas_scroll_through_row_
             after: Some(Box::new(OverlayFilter::capture(&Filter::new(0, 0, 2_000, 2)))),
             before_hidden: None,
             after_hidden: None,
+            after_adv: None,
         };
         app.doc.view.scroll = egui::vec2(95.0, 777.0);
         app.sel = (1_500, 0);

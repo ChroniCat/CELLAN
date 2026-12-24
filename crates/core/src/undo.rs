@@ -1998,6 +1998,9 @@ impl MetaEdit {
                                 new.as_ref(),
                                 Some(old_h),
                                 Some(new_h),
+                            )
+                            .with_after_adv(
+                                self.filter_adv_flags.map(|(b, a)| if redo { a } else { b }),
                             ),
                         ));
                     } else {
