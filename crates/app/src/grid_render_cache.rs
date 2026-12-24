@@ -3435,12 +3435,6 @@ impl Rules {
                 } else {
                     crate::recalc_sched::dispose_large_value(done);
                 }
-                if self
-                    .cf_stats_deferred
-                    .is_some_and(|(uid, sid, _)| uid == self.active_doc_uid && sid == sh.identity)
-                {
-                    self.cf_stats_deferred = None;
-                }
             } else {
                 crate::recalc_sched::dispose_large_value(done);
             }
@@ -3533,10 +3527,9 @@ impl Rules {
                         && f.cells == *sh.cell_version()
                         && f.cf == sh.cf
                 });
-                let same_sheet_busy = !already_in_flight
+                let same_sheet_busy = (!already_in_flight || force_formula_cfvos)
                     && !definitions_changed
                     && !forced
-                    && !force_formula_cfvos
                     && !deferred_due
                     && worker.in_flight.as_ref().is_some_and(|f| {
                         f.doc_uid == self.active_doc_uid
@@ -3546,9 +3539,9 @@ impl Rules {
                 if already_in_flight && !force_formula_cfvos {
                     self.cf_stats_deferred = None;
                 } else if same_sheet_busy {
-                    // Coalesce rapid edits on the same sheet while an earlier scan is still
-                    // running so we avoid synchronous per-edit `wb.clone_for_calc()` /
-                    // `sh.search_snapshot()` storms on the UI thread.
+                    // Coalesce rapid edits (including cross-sheet/named-range `CfvoKind::Formula`
+                    // refreshes that clone `wb.clone_for_calc()`) while an earlier scan for the
+                    // same sheet is still running on the worker thread.
                     let (_, _, since) = self.cf_stats_deferred.get_or_insert((
                         self.active_doc_uid,
                         sh.identity,
@@ -8708,10 +8701,12 @@ mod tests {
             "queue must hold at most one pending job"
         );
 
-        // 2. Rapid edits via `refresh_responsive` defer cloning while an earlier scan for the
-        //    same sheet is in flight, then settle cleanly to the latest value once ready.
+        // 2a. Deterministic burst deferral on regular edits via `CfStatsWorker::new_detached()`:
+        //     zero extra clones/submissions while an earlier scan for the same sheet is in flight,
+        //     then settles cleanly to the latest value (215.0) on the live worker.
         let mut rules = Rules::default();
         rules.active_doc_uid = 42;
+        rules.cf_worker = Some(CfStatsWorker::new_detached());
         let mut stats = cf::CfStats::default();
         let mut doc_gen = 1u64;
         wb.sheet_mut(0)
@@ -8727,19 +8722,12 @@ mod tests {
             &ctx,
             &mut stats,
         );
-        let submits_after_first = rules
-            .cf_worker
-            .as_ref()
-            .unwrap()
-            .queue
-            .0
-            .lock()
-            .unwrap()
-            .submit_count;
-        assert_eq!(submits_after_first, 1);
+        assert_eq!(
+            rules.cf_worker.as_ref().unwrap().queue.0.lock().unwrap().submit_count,
+            1
+        );
+        assert!(rules.cf_stats_deferred.is_none());
 
-        // Hold a detached in-flight sentinel to deterministically verify zero extra submissions
-        // during a 15-edit burst on the same sheet, then switch back to the real worker to settle.
         for i in 1..=15u32 {
             doc_gen += 1;
             wb.sheet_mut(0).set(
@@ -8762,19 +8750,19 @@ mod tests {
                 &mut stats,
             );
         }
-        let submits_after_burst = rules
-            .cf_worker
-            .as_ref()
-            .unwrap()
-            .queue
-            .0
-            .lock()
-            .unwrap()
-            .submit_count;
-        assert!(
-            submits_after_burst <= 3,
-            "rapid 15-edit burst must coalesce instead of cloning every edit (got {submits_after_burst})"
+        assert_eq!(
+            rules.cf_worker.as_ref().unwrap().queue.0.lock().unwrap().submit_count,
+            1,
+            "rapid 15-edit burst must defer instead of cloning on every edit"
         );
+        assert!(
+            rules.cf_stats_deferred.is_some(),
+            "burst edits while in-flight must mark cf_stats_deferred"
+        );
+
+        // Swap to a live worker (idle `in_flight == None`): `deferred_due` fires immediately on
+        // the next frame, submits one fresh job for 215.0, and settles cleanly.
+        rules.cf_worker = Some(CfStatsWorker::new());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let _ = rules.refresh_responsive(
@@ -8801,6 +8789,151 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+
+        // 2b. Cross-sheet `CfvoKind::Formula` (`has_formula_cfvo && ext_expr`, which triggers
+        //     `wb.clone_for_calc()`) must ALSO defer during an in-flight burst and immediately
+        //     resubmit once the earlier same-`cell_version` scan completes.
+        let mut wb_x = Workbook::new_blank();
+        wb_x.sheets.push(Sheet::new("Sheet2"));
+        wb_x.sheet_mut(1)
+            .set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        wb_x.sheet_mut(0)
+            .set(0, 0, Cell { value: Value::Number(0.0), formula: None });
+        wb_x.sheet_mut(0)
+            .set(9_500, 0, Cell { value: Value::Number(50.0), formula: None });
+        wb_x.sheet_mut(0).cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 9_500, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::Bar {
+                    color: [99, 142, 198],
+                    neg_color: None,
+                    min: cf::Cfvo::min(),
+                    max: cf::Cfvo {
+                        kind: cf::CfvoKind::Formula,
+                        val: 0.0,
+                        formula: "=Sheet2!$A$1".into(),
+                    },
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+        let mut rules_x = Rules::default();
+        rules_x.active_doc_uid = 43;
+        rules_x.cf_worker = Some(CfStatsWorker::new_detached());
+        let mut stats_x = cf::CfStats::default();
+        let _ = rules_x.refresh_responsive(
+            &wb_x,
+            0,
+            wb_x.date_system,
+            (1, wb_x.coord_epoch()),
+            false,
+            false,
+            false,
+            &ctx,
+            &mut stats_x,
+        );
+        assert!(rules_x.has_formula_cfvo && rules_x.cross_expressions);
+        assert_eq!(
+            rules_x.cf_worker.as_ref().unwrap().queue.0.lock().unwrap().submit_count,
+            1
+        );
+        assert!(rules_x.cf_stats_deferred.is_none());
+
+        for i in 1..=10u32 {
+            wb_x.sheet_mut(1).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(100.0 + i as f64),
+                    formula: None,
+                },
+            );
+            let _ = rules_x.refresh_responsive(
+                &wb_x,
+                0,
+                wb_x.date_system,
+                (1 + u64::from(i), wb_x.coord_epoch()),
+                false,
+                false,
+                false,
+                &ctx,
+                &mut stats_x,
+            );
+        }
+        assert_eq!(
+            rules_x.cf_worker.as_ref().unwrap().queue.0.lock().unwrap().submit_count,
+            1,
+            "cross-sheet formula CFVO edits while in-flight must defer wb.clone_for_calc()"
+        );
+        assert!(
+            rules_x.cf_stats_deferred.is_some(),
+            "cross-sheet burst edits must keep cf_stats_deferred armed"
+        );
+
+        // Deliver the earlier scan's result (matching Sheet 0's unchanged `cell_version`):
+        // `take_ready()` must NOT drop `cf_stats_deferred`, so `deferred_due` fires immediately
+        // and submits one fresh `wb.clone_for_calc()` job reflecting Sheet2!$A$1 = 110.0.
+        let mut cache_x = CfStatsCache::default();
+        let first_job = rules_x
+            .cf_worker
+            .as_ref()
+            .unwrap()
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .drain_into(&mut cache_x)
+            .expect("first cross-sheet job queued");
+        let mut done_stats = cf::CfStats::default();
+        done_stats.bump_visual_rev();
+        first_job
+            .reply
+            .send(CfStatsDone {
+                sheet_id: first_job.sheet_id,
+                cells: first_job.cells,
+                cf: first_job.cf,
+                stats: done_stats,
+            })
+            .unwrap();
+        let _ = rules_x.refresh_responsive(
+            &wb_x,
+            0,
+            wb_x.date_system,
+            (11, wb_x.coord_epoch()),
+            false,
+            false,
+            false,
+            &ctx,
+            &mut stats_x,
+        );
+        assert_eq!(
+            rules_x.cf_worker.as_ref().unwrap().queue.0.lock().unwrap().submit_count,
+            2,
+            "completing the earlier scan must immediately submit the deferred cross-sheet refresh"
+        );
+        assert!(rules_x.cf_stats_deferred.is_none());
+        let second_job = rules_x
+            .cf_worker
+            .as_ref()
+            .unwrap()
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .drain_into(&mut cache_x)
+            .expect("deferred cross-sheet job queued");
+        assert_eq!(
+            second_job
+                .calc_wb
+                .as_ref()
+                .expect("calc_wb cloned for formula cfvo")
+                .sheet(1)
+                .value(0, 0),
+            Value::Number(110.0)
+        );
 
         // 3. Stale & unchanged `CfStatsDone`, `cancel_cf_worker_in_flight`, `clear_sheet_lru`,
         //    and `PageBreaks::reset_compare_cache` offload discarded values via `dispose_large_value`.
