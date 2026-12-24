@@ -2341,6 +2341,7 @@ impl Rows {
         out.xfs.extend(self.local.xfs);
         out.row_layout.extend(self.row_layout);
         out.sheet.rich.extend(self.local.sheet.rich);
+        out.sheet.rich_vm.extend(self.local.sheet.rich_vm);
         out.sheet.arrays.extend(self.local.sheet.arrays);
         out.sheet
             .declared_dynamic_formulas
@@ -3253,6 +3254,7 @@ mod tests {
         assert_eq!(a.sheet.styles, b.sheet.styles, "{label}: styles eq");
         assert_eq!(a.non_canonical_xfs, b.non_canonical_xfs, "{label}: non_canonical_xfs");
         assert_eq!(a.sheet.rich, b.sheet.rich, "{label}: rich");
+        assert_eq!(a.sheet.rich_vm, b.sheet.rich_vm, "{label}: rich_vm");
         assert_eq!(a.sheet.arrays, b.sheet.arrays, "{label}: arrays");
         assert_eq!(
             a.sheet.declared_dynamic_formulas, b.sheet.declared_dynamic_formulas,

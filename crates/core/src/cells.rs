@@ -33,6 +33,9 @@ fn used(sheet: &Sheet) -> Option<(u32, u32)> {
     for &(r, c) in sheet.rich.keys() {
         bump(r, c);
     }
+    for k in sheet.rich_vm.keys() {
+        bump(k.row, k.col);
+    }
     for (&(r, c), link) in sheet.hyperlinks.iter() {
         bump(r.saturating_add(link.span.0), c.saturating_add(link.span.1));
     }
@@ -133,6 +136,28 @@ fn shift_ray_metadata(
         }
     }
 
+    if !sheet.rich_vm.is_empty() {
+        let keys: Vec<CellRef> = sheet
+            .rich_vm
+            .keys()
+            .filter(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+            .copied()
+            .collect();
+        if !keys.is_empty() {
+            let mut moved = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(vm) = sheet.rich_vm.remove(&k)
+                    && let Some((nr, nc)) = map_coord(k.row, k.col)
+                {
+                    moved.push((CellRef::new(nr, nc), vm));
+                }
+            }
+            for (nk, vm) in moved {
+                sheet.rich_vm.insert(nk, vm);
+            }
+        }
+    }
+
     if !sheet.hyperlinks.is_empty() {
         let keys: Vec<(u32, u32)> = sheet
             .hyperlinks
@@ -217,9 +242,10 @@ fn shift_sparse_ray(
         .iter_rect_views(ray)
         .map(|(k, c)| (k, c.to_cell()))
         .collect();
-    // Ordinary cell writes invalidate rich text. Keep runs with their old
+    // Ordinary cell writes invalidate rich text & rich_vm. Keep them with their old
     // coordinates until the metadata pass remaps them along with the cells.
     let rich = std::mem::take(&mut sheet.rich);
+    let rich_vm = std::mem::take(&mut sheet.rich_vm);
     let declarations = std::mem::take(&mut sheet.declared_dynamic_formulas);
     for (k, _) in &cells {
         sheet.remove(k.row, k.col);
@@ -231,6 +257,7 @@ fn shift_sparse_ray(
     }
 
     sheet.rich = rich;
+    sheet.rich_vm = rich_vm;
     sheet.declared_dynamic_formulas = declarations;
     let styles: Vec<(CellRef, u16)> = sheet.styles.iter_rect(ray).collect();
     if !styles.is_empty() {
@@ -345,6 +372,7 @@ pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), s
         || style_overflow
         || sheet.notes.keys().chain(sheet.threads.keys()).any(|k| inside(k.row, k.col))
         || sheet.rich.keys().any(|&(r, c)| inside(r, c))
+        || sheet.rich_vm.keys().any(|k| inside(k.row, k.col))
         || sheet.ignored_errors.iter().any(|&(r, c)| inside(r, c))
         || sheet.sparklines.iter().any(|sp| inside(sp.r, sp.c))
         || sheet.hyperlinks.iter().any(|(&(r, c), link)| {

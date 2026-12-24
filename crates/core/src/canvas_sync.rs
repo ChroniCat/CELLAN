@@ -415,6 +415,8 @@ impl PortableTextBox {
             wrap: self.wrap,
             shadow: self.shadow,
             lock_aspect: self.lock_aspect,
+            textlink: String::new(),
+            macro_name: String::new(),
         }
     }
 

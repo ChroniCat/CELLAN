@@ -519,24 +519,29 @@ fn patch_cells(
         });
         let attr = cell.attribute_node("vm");
         let present = attr.and_then(|a| a.value().parse::<u32>().ok());
-        let original = previous.get(&key).copied();
-        let unchanged = original.is_some()
-            && sheet
-                .source_cells
-                .as_ref()
-                .is_some_and(|s| s.same_cell(sheet, key));
+        // Tracked per-cell `vm` follows row/col inserts, deletes, shifts, moves, and sorts.
+        // Fall back to `previous` only if a legacy/synthetic caller never populated `rich_vm`.
+        let tracked = sheet.rich_vm.get(&key).copied().or_else(|| {
+            if sheet.rich_vm.is_empty()
+                && sheet
+                    .source_cells
+                    .as_ref()
+                    .is_some_and(|s| s.rich_vm.is_empty() && s.same_cell(sheet, key))
+            {
+                previous.get(&key).copied()
+            } else {
+                None
+            }
+        });
         let vm = match desired {
             Some(kind) => {
-                let preserved =
-                    original.filter(|i| unchanged && tables.indices.known.get(i) == Some(&kind));
+                let preserved = tracked.filter(|i| tables.indices.known.get(i) == Some(&kind));
                 Some(match preserved {
                     Some(i) => i,
                     None => tables.vm(kind)?,
                 })
             }
-            None if unchanged => original,
-            None if original.is_some() => None,
-            None => present.filter(|i| !tables.indices.known.contains_key(i)),
+            None => tracked.filter(|i| !tables.indices.known.contains_key(i)),
         };
         if vm != present {
             if let Some(a) = attr {
@@ -621,7 +626,8 @@ pub(super) fn sync(
         src_parts = part_paths(&part(b, RELS)?)?;
     }
     let has_base_rich = src_parts[1].is_some();
-    if !has_base_rich && !has_modern.iter().any(|v| *v) {
+    let has_sheet_rich_vm = wb.sheets.iter().any(|s| !s.rich_vm.is_empty());
+    if !has_base_rich && !has_modern.iter().any(|v| *v) && !has_sheet_rich_vm {
         return Ok(Vec::new());
     }
     let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
@@ -671,12 +677,16 @@ pub(super) fn sync(
         && files[1].0.is_some();
     let mut changes = BTreeMap::new();
     for (sheet, has_modern) in wb.sheets.iter().zip(has_modern) {
-        if !has_modern && !has_base_rich {
+        if !has_modern && !has_base_rich && sheet.rich_vm.is_empty() {
             continue;
         }
         let name = targets.get(&sheet.name).context("无法定位富值工作表")?;
-        let can_skip_unchanged =
-            !has_modern || (output_has_base_rich && !sheet.cell_data_needs_save());
+        let rich_vm_unchanged = sheet
+            .source_cells
+            .as_ref()
+            .map_or(sheet.rich_vm.is_empty(), |s| s.rich_vm == sheet.rich_vm);
+        let can_skip_unchanged = rich_vm_unchanged
+            && (!has_modern || (output_has_base_rich && !sheet.cell_data_needs_save()));
         if can_skip_unchanged
             && let (Some(src), Some(p)) = (&mut base, &sheet.source_part)
             && let Some(before) = signature(src, p)
@@ -692,7 +702,7 @@ pub(super) fn sync(
         } else {
             HashMap::new()
         };
-        if !has_modern && previous.is_empty() {
+        if !has_modern && previous.is_empty() && sheet.rich_vm.is_empty() {
             continue;
         }
         let xml = super::read_zip_text(&mut zip, name)?;

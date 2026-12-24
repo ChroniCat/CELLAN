@@ -117,9 +117,94 @@ pub(super) fn check_shared_asset(asset: &CellImage) -> Result<()> {
     Ok(())
 }
 
+fn decode_ico_embedded_png(data: &[u8]) -> Option<image::DynamicImage> {
+    if data.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([data[0], data[1]]);
+    let ty = u16::from_le_bytes([data[2], data[3]]);
+    let count = usize::from(u16::from_le_bytes([data[4], data[5]]));
+    if reserved != 0 || ty != 1 || count == 0 || data.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = if data[base] == 0 { 256u32 } else { u32::from(data[base]) };
+        let h = if data[base + 1] == 0 { 256u32 } else { u32::from(data[base + 1]) };
+        let size = u32::from_le_bytes([
+            data[base + 8],
+            data[base + 9],
+            data[base + 10],
+            data[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            data[base + 12],
+            data[base + 13],
+            data[base + 14],
+            data[base + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(size) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        let slice = &data[offset..end];
+        if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let area = w * h;
+            if best.is_none_or(|(best_area, _)| area > best_area) {
+                best = Some((area, slice));
+            }
+        }
+    }
+    let (_, png_slice) = best?;
+    image::load_from_memory_with_format(png_slice, image::ImageFormat::Png).ok()
+}
+
+pub(crate) fn decode_image_for_transcode(
+    data: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Result<image::DynamicImage> {
+    match image::load_from_memory(data) {
+        Ok(img) => Ok(img),
+        Err(err) => {
+            if format == Some(image::ImageFormat::Ico)
+                && let Some(img) = decode_ico_embedded_png(data)
+            {
+                return Ok(img);
+            }
+            Err(err.into())
+        }
+    }
+}
+
 pub(super) fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
     ensure!(data.len() <= LIMIT, "图片大于 32 MiB");
     let (ext, width, height) = image_header(&data)?;
+    // WebP/TIFF/ICO 在 WPS/Excel 及 PDF 打印链路中不受普遍支持，嵌入时统一转为 PNG。
+    if matches!(ext, "webp" | "tiff" | "ico") {
+        let fmt = match ext {
+            "webp" => Some(image::ImageFormat::WebP),
+            "tiff" => Some(image::ImageFormat::Tiff),
+            "ico" => Some(image::ImageFormat::Ico),
+            _ => None,
+        };
+        let decoded = decode_image_for_transcode(&data, fmt)?;
+        let (w, h) = (decoded.width().max(1), decoded.height().max(1));
+        ensure!(u64::from(w) * u64::from(h) <= 64 * 1024 * 1024, "图片像素数过大");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        decoded.write_to(&mut cursor, image::ImageFormat::Png)?;
+        let png = cursor.into_inner();
+        ensure!(png.len() <= LIMIT, "转码后的 PNG 图片大于 32 MiB");
+        return Ok(CellImage {
+            data: Arc::new(png),
+            ext: "png".into(),
+            width: w,
+            height: h,
+            alt,
+        });
+    }
     Ok(CellImage {
         data: Arc::new(data),
         ext: ext.into(),
@@ -951,22 +1036,32 @@ mod tests {
             16,
             image::Rgb([209, 0, 86]),
         ));
-        for (format, ext) in [
+        for (format, expected_ext) in [
             (image::ImageFormat::Png, "png"),
             (image::ImageFormat::Jpeg, "jpeg"),
             (image::ImageFormat::Gif, "gif"),
             (image::ImageFormat::Bmp, "bmp"),
-            (image::ImageFormat::Ico, "ico"),
-            (image::ImageFormat::Tiff, "tiff"),
-            (image::ImageFormat::WebP, "webp"),
+            (image::ImageFormat::Ico, "png"),
+            (image::ImageFormat::Tiff, "png"),
+            (image::ImageFormat::WebP, "png"),
         ] {
             let mut cursor = std::io::Cursor::new(Vec::new());
             image.write_to(&mut cursor, format).unwrap();
             let asset = make_asset(cursor.into_inner(), String::new()).unwrap();
             assert_eq!(
                 (asset.ext.as_str(), asset.width, asset.height),
-                (ext, 16, 16)
+                (expected_ext, 16, 16)
             );
+            if matches!(
+                format,
+                image::ImageFormat::Ico | image::ImageFormat::Tiff | image::ImageFormat::WebP
+            ) {
+                assert!(
+                    asset.data.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "{format:?} must be transcoded to valid PNG bytes"
+                );
+            }
+            check_shared_asset(&asset).unwrap();
         }
     }
 
@@ -1181,5 +1276,35 @@ mod tests {
         assert_eq!(drawn(&mut app, 1.0), ["红", "蓝", "红", "红"]);
         assert_eq!(drawn(&mut app, 2.0), ["蓝", "蓝", "蓝", "蓝"]);
         assert_eq!(drawn(&mut app, 3.0), ["蓝"]);
+    }
+
+    #[test]
+    fn m7_embedded_cell_image_worker_transcodes_webp_tiff_ico_to_png() {
+        let env = crate::test_env::TestEnv::new("m7-worker-transcode");
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([20, 120, 210]),
+        ));
+        for (format, file_name) in [
+            (image::ImageFormat::WebP, "sample.webp"),
+            (image::ImageFormat::Tiff, "sample.tiff"),
+            (image::ImageFormat::Ico, "sample.ico"),
+        ] {
+            let file_path = env.path(file_name);
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cursor, format).unwrap();
+            std::fs::write(&file_path, cursor.into_inner()).unwrap();
+
+            // Even with floating_compat=false (embedded mode), WebP/TIFF/ICO must transcode to PNG.
+            let (bytes, ext, w, h) = worker::load_and_prepare_image(&file_path, None, false).unwrap();
+            assert_eq!((ext.as_str(), w, h), ("png", 16, 16), "failed for {file_name}");
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{file_name} must transcode to valid PNG bytes"
+            );
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (16, 16));
+        }
     }
 }

@@ -660,8 +660,18 @@ fn build_primitives(
                 Pos2::new(0.0, h),
             ]))]
         }
-        ShapeKind::Parallelogram | ShapeKind::FlowData => {
+        ShapeKind::Parallelogram => {
             let skew = (w * a1.clamp(0.0, 0.48)).min(w * 0.48);
+            vec![ShapePrimitive::Polygon(map_pts(vec![
+                Pos2::new(skew, 0.0),
+                Pos2::new(w, 0.0),
+                Pos2::new(w - skew, h),
+                Pos2::new(0.0, h),
+            ]))]
+        }
+        ShapeKind::FlowData => {
+            // ECMA-376 `flowChartInputOutput` has fixed 1/5 slant and no `<a:avLst>` guide.
+            let skew = w * 0.20;
             vec![ShapePrimitive::Polygon(map_pts(vec![
                 Pos2::new(skew, 0.0),
                 Pos2::new(w, 0.0),
@@ -1707,7 +1717,7 @@ pub(crate) fn adj_handle_points(rect: Rect, tb: &TextBox) -> Vec<AdjHandlePoint>
             slot: 0,
             pos: f.uv_to_world(a1.clamp(0.0, 1.0), 0.0),
         }],
-        ShapeKind::Parallelogram | ShapeKind::FlowData => vec![AdjHandlePoint {
+        ShapeKind::Parallelogram => vec![AdjHandlePoint {
             slot: 0,
             pos: f.uv_to_world(a1.clamp(0.0, 0.48), 0.0),
         }],
@@ -1865,7 +1875,7 @@ pub(crate) fn apply_adj_drag(rect: Rect, tb: &mut TextBox, slot: u8, world_pos: 
         ShapeKind::Triangle => {
             tb.adj1 = Some(uv.x.clamp(0.0, 1.0));
         }
-        ShapeKind::Parallelogram | ShapeKind::FlowData => {
+        ShapeKind::Parallelogram => {
             tb.adj1 = Some(uv.x.clamp(0.0, 0.48));
         }
         ShapeKind::Trapezoid | ShapeKind::Hexagon | ShapeKind::Octagon => {

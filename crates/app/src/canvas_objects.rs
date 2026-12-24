@@ -94,7 +94,7 @@ fn load_floating_image_payload(p: &std::path::Path) -> Result<LoadedFloatingImag
         image::ImageFormat::Bmp => (bytes, "bmp".to_string()),
         // Excel 旧版 drawing 对 WebP/TIFF/ICO 支持不稳定，转为 PNG 以保证跨 Excel/WPS 100% 兼容
         image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico => {
-            let decoded = image::load_from_memory(&bytes)
+            let decoded = crate::cell_images::decode_image_for_transcode(&bytes, Some(format))
                 .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
             let mut png = std::io::Cursor::new(Vec::new());
             decoded
@@ -994,6 +994,7 @@ impl SheetApp {
             self.status = "无法读取原工作簿中的图片数据".into();
             return;
         };
+        let undo_raw = pic.data.is_none().then(|| raw.clone());
         let alt = if pic.name.trim().is_empty() {
             format!("图片 {}", i + 1)
         } else {
@@ -1038,7 +1039,13 @@ impl SheetApp {
         let si = self.sheet_idx;
         let (before_pics, after_pics, depths, before_cell, before_style, before_dynamic) = {
             let sh = self.wb.sheet_mut(si);
-            let before_pics = sh.pictures.clone();
+            let mut before_pics = sh.pictures.clone();
+            if let Some(raw_bytes) = undo_raw
+                && let Some(slot) = before_pics.get_mut(i)
+                && slot.data.is_none()
+            {
+                slot.data = Some(std::sync::Arc::new(raw_bytes));
+            }
             let before_cell = sh
                 .get(anchor.0, anchor.1)
                 .map(|c| c.as_ref().clone())
@@ -1127,7 +1134,7 @@ impl SheetApp {
         if !self.object_edit_allowed("删除图片") {
             return;
         }
-        let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+        let mut before = self.wb.sheet(self.sheet_idx).pictures.clone();
         if i >= before.len() {
             return;
         }
@@ -1150,6 +1157,13 @@ impl SheetApp {
                 depths,
             );
             return;
+        }
+        // 离线删除前补水延迟加载图片字节，确保 删除 -> 瘦身/保存 -> 撤销 -> 再保存 不丢失图片数据。
+        if before[i].data.is_none()
+            && !before[i].part.is_empty()
+            && let Some(raw) = self.read_picture_bytes(&before[i])
+        {
+            before[i].data = Some(std::sync::Arc::new(raw));
         }
         let depths = {
             let sh = self.wb.sheet_mut(self.sheet_idx);
@@ -1744,6 +1758,21 @@ impl SheetApp {
         self.tb_create_kind(x, y, w, h, sheetcore::textbox::ShapeKind::TextBox);
     }
 
+    /// 为新建/复制/粘贴形状分配不与当前表已有形状重名的唯一名称。
+    fn next_unique_shape_name(
+        tbs: &[sheetcore::textbox::TextBox],
+        kind: sheetcore::textbox::ShapeKind,
+    ) -> String {
+        let label = kind.label();
+        let mut seq = tbs.len().saturating_add(1).max(1);
+        let mut candidate = format!("{label} {seq}");
+        while tbs.iter().any(|t| t.name == candidate) {
+            seq = seq.saturating_add(1);
+            candidate = format!("{label} {seq}");
+        }
+        candidate
+    }
+
     /// 新建指定几何类型的矢量形状或文本框（全部 52 种 WPS 形状，可撤销）
     pub(crate) fn tb_create_kind(
         &mut self,
@@ -1761,6 +1790,7 @@ impl SheetApp {
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
         let mut tb = Self::tb_build_default_shape(kind, next_id, before.len() + 1);
+        tb.name = Self::next_unique_shape_name(&before, kind);
         let (dw, dh) = if kind.is_line_like() {
             (w.max(0.0), h.max(0.0))
         } else {
@@ -2382,7 +2412,7 @@ impl SheetApp {
                 let mut dup = orig.clone();
                 dup.id = next_id;
                 next_id += 1;
-                dup.name = format!("{} {}", dup.kind.label(), after.len() + 1);
+                dup.name = Self::next_unique_shape_name(&after, dup.kind);
                 let (x, y, w, h) = dup.rect_px(&cols, &rows);
                 dup.set_rect_px(&cols, &rows, x + 18.0, y + 18.0, w, h);
                 after.push(dup);
@@ -2442,7 +2472,7 @@ impl SheetApp {
         for mut tb in self.clipboard.tb_clip_objs.clone() {
             tb.id = next_id;
             next_id += 1;
-            tb.name = format!("{} {}", tb.kind.label(), after.len() + 1);
+            tb.name = Self::next_unique_shape_name(&after, tb.kind);
             let (x, y, w, h) = tb.rect_px(&cols, &rows);
             tb.set_rect_px(&cols, &rows, x + 18.0, y + 18.0, w, h);
             after.push(tb);
@@ -2565,6 +2595,7 @@ impl SheetApp {
             let kind = d.draw_kind.unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
             let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
             let mut tb = Self::tb_build_default_shape(kind, next_id, next.len() + 1);
+            tb.name = Self::next_unique_shape_name(&next, kind);
             tb.set_rect_px(&cols, &rows, x0, y0, x1 - x0, y1 - y0);
             next.push(tb);
             let new_idx = next.len() - 1;
@@ -4473,5 +4504,120 @@ mod collab_canvas_ui_tests {
                 && h.wb.sheet(0).textboxes.len() == 1
                 && g.wb.sheet(0).textboxes.len() == 1
         });
+    }
+
+    #[test]
+    fn c6_shape_create_duplicate_paste_after_delete_generates_unique_names() {
+        let _env = crate::test_env::TestEnv::new("c6-unique-shape-names");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.tb_create_kind(10.0, 10.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        app.tb_create_kind(130.0, 10.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 2);
+
+        // Delete the first shape so "矩形 2" remains, then create another Rect: must not collide!
+        app.tb_select_single(Some(0));
+        app.tb_delete_selected();
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 1);
+        app.tb_create_kind(250.0, 10.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 2);
+
+        // Duplicate both shapes and paste them too; every name on the sheet must stay unique.
+        app.focus_shape_multi(Some(0), vec![0, 1]);
+        app.tb_duplicate_selected();
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 4);
+        assert!(app.tb_copy_selected(false));
+        assert!(app.tb_paste_clipboard());
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 6);
+
+        let names: std::collections::HashSet<&str> = app
+            .wb
+            .sheet(0)
+            .textboxes
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names.len(),
+            app.wb.sheet(0).textboxes.len(),
+            "duplicate shape names created: {:?}",
+            app.wb.sheet(0).textboxes.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn h16_pic_delete_and_embed_hydrate_lazy_bytes_for_save_undo_resave() {
+        let env = crate::test_env::TestEnv::new("h16-lazy-pic-app");
+        let path = env.path("lazy_pics.xlsx");
+        let ctx = egui::Context::default();
+
+        let png1 = sample_png_2x2();
+        let mut png2 = sample_png_2x2();
+        png2.extend_from_slice(b"second");
+
+        // Save workbook with 2 floating pictures so reloading makes them lazy (data == None).
+        let mut wb = sheetcore::Workbook::new_blank();
+        let part1 = sheetcore::pic_write::memory_part(&png1, "png");
+        let part2 = sheetcore::pic_write::memory_part(&png2, "png");
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            part: part1.clone(),
+            data: Some(std::sync::Arc::new(png1.clone())),
+            ext: "png".into(),
+            name: "图A".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (4, 0, 6, 2),
+            part: part2.clone(),
+            data: Some(std::sync::Arc::new(png2.clone())),
+            ext: "png".into(),
+            name: "图B".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+
+        // 1) Lazy pic_delete -> save (prunes part1) -> undo -> save -> reload must restore png1!
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        assert!(app.wb.sheet(0).pictures[0].data.is_none());
+        app.pic_delete(0);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        app.wb.save_compaction.media = true;
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        assert!(!sheetcore::fixups::parts(&path).contains(&part1));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 2);
+        assert_eq!(
+            app.wb.sheet(0).pictures[0].data.as_deref().map(Vec::as_slice),
+            Some(png1.as_slice()),
+            "pic_delete undo must restore hydrated lazy bytes"
+        );
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].pictures.len(), 2);
+        assert_eq!(reopened.read_picture_bytes(&reopened.sheets[0].pictures[0]), Some(png1.clone()));
+
+        // 2) Lazy pic_embed_in_cell -> save (prunes floating part1) -> undo -> save -> reload must restore png1!
+        let mut app2 = SheetApp::new_with_context(&ctx, None);
+        app2.wb = sheetcore::xlsx::load(&path).unwrap();
+        assert!(app2.wb.sheet(0).pictures[0].data.is_none());
+        app2.pic_embed_in_cell(0);
+        assert_eq!(app2.wb.sheet(0).pictures.len(), 1);
+        app2.wb.save_compaction.media = true;
+        sheetcore::xlsx::save_atomic(&path, &app2.wb).unwrap();
+        assert!(!sheetcore::fixups::parts(&path).contains(&part1));
+        app2.do_undo(false);
+        assert_eq!(app2.wb.sheet(0).pictures.len(), 2);
+        assert_eq!(
+            app2.wb.sheet(0).pictures[0].data.as_deref().map(Vec::as_slice),
+            Some(png1.as_slice()),
+            "pic_embed_in_cell undo must restore hydrated lazy floating bytes"
+        );
+        sheetcore::xlsx::save_atomic(&path, &app2.wb).unwrap();
+        let reopened2 = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(reopened2.sheets[0].pictures.len(), 2);
+        assert_eq!(reopened2.read_picture_bytes(&reopened2.sheets[0].pictures[0]), Some(png1));
     }
 }
