@@ -423,6 +423,15 @@ pub(crate) trait StructuralOpsHost {
     }
     fn sel_blocked_at(&self, r: u32, c: u32) -> bool;
     fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool;
+    fn filter_selectable_rects(
+        &self,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        rects
+    }
+    fn local_has_any_locked_on(&self, _sheet: usize, _rect: (u32, u32, u32, u32)) -> bool {
+        false
+    }
     fn extend_selection_to(&mut self, target: (u32, u32)) -> bool;
     fn block_selection(&mut self);
     fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool;
@@ -2154,6 +2163,62 @@ pub(crate) fn move_axis_headers(
     let Some(intent) = TxIntent::from_axis_move(idx, axis, from, n, drop) else {
         return false;
     };
+    if let TxIntent::Transform(sheetcore::transform::CoordTransform::AxisPermute {
+        axis: mv_axis,
+        from: mv_from,
+        n: mv_n,
+        at: mv_at,
+        ..
+    }) = &intent
+    {
+        let prot_active = host
+            .ctx_mut()
+            .wb
+            .sheet(idx)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        if prot_active {
+            let (ins_op, del_op, perm_msg, lock_msg) = match mv_axis {
+                sheetcore::refs::Axis::Row => (
+                    ProtOp::InsertRows,
+                    ProtOp::DeleteRows,
+                    "工作表受保护：移动行需要同时授予「插入行」和「删除行」权限",
+                    "工作表受保护：移动范围包含锁定单元格，不能移动行",
+                ),
+                sheetcore::refs::Axis::Col => (
+                    ProtOp::InsertColumns,
+                    ProtOp::DeleteColumns,
+                    "工作表受保护：移动列需要同时授予「插入列」和「删除列」权限",
+                    "工作表受保护：移动范围包含锁定单元格，不能移动列",
+                ),
+            };
+            let perms_ok = host
+                .ctx_mut()
+                .wb
+                .sheet(idx)
+                .protection
+                .as_ref()
+                .is_none_or(|p| p.can(ins_op) && p.can(del_op));
+            if !perms_ok {
+                *host.ctx_mut().status = perm_msg.into();
+                return false;
+            }
+            let lo = (*mv_from).min(*mv_at);
+            let hi = mv_from
+                .saturating_add(*mv_n)
+                .max(mv_at.saturating_add(*mv_n))
+                .saturating_sub(1);
+            let span_rect = match mv_axis {
+                sheetcore::refs::Axis::Row => (lo, 0, hi, sheetcore::sync::MAX_COLS - 1),
+                sheetcore::refs::Axis::Col => (0, lo, sheetcore::sync::MAX_ROWS - 1, hi),
+            };
+            if host.local_has_any_locked_on(idx, span_rect) {
+                *host.ctx_mut().status = lock_msg.into();
+                return false;
+            }
+        }
+    }
     if is_rows && n > 0 {
         let lo = from.min(drop);
         let hi = from.saturating_add(n).max(drop);
@@ -7605,7 +7670,8 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
     host.commit_edit();
     let pivot_idx = host.pivot_at_sel();
     let cur = host.sel_rect();
-    let need_visible = {
+    let cur_extra = host.ctx_mut().view.extra_sel.clone();
+    let (region, is_pivot) = {
         let ctx = host.ctx_mut();
         let pivot_rect = pivot_idx
             .map(|pi| ctx.wb.pivots[pi].rect)
@@ -7624,37 +7690,85 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
                     })
                     .map(|ep| ep.rect)
             });
-        let (r1, c1, r2, c2) = pivot_rect.unwrap_or_else(|| {
-            sheetcore::sort_filter::current_region(ctx.wb.sheet(*ctx.sheet_idx), ctx.sel.0, ctx.sel.1)
+        let r = pivot_rect.unwrap_or_else(|| {
+            sheetcore::sort_filter::current_region(
+                ctx.wb.sheet(*ctx.sheet_idx),
+                ctx.sel.0,
+                ctx.sel.1,
+            )
         });
-        let already = cur == (r1, c1, r2, c2);
-        ctx.view.extra_sel.clear();
-        ctx.view.bump_extra_sel_rev();
-        *ctx.nav_rect = None;
-        if already {
+        (r, pivot_rect.is_some())
+    };
+    let (r1, c1, r2, c2) = region;
+    let region_blocked = host.rect_sel_blocked((r1, c1), (r2, c2));
+    let filtered_region = if region_blocked {
+        host.filter_selectable_rects(vec![region])
+    } else {
+        vec![region]
+    };
+    let already_region = if !region_blocked {
+        cur == region
+    } else if let Some((&first, rest)) = filtered_region.split_first() {
+        cur == first && cur_extra == rest
+    } else {
+        true
+    };
+    let whole_sheet = (0, 0, 1_048_575, 16_383);
+    if already_region {
+        if !host.rect_sel_blocked((whole_sheet.0, whole_sheet.1), (whole_sheet.2, whole_sheet.3)) {
+            let ctx = host.ctx_mut();
+            ctx.view.extra_sel.clear();
+            ctx.view.bump_extra_sel_rev();
+            *ctx.nav_rect = None;
             *ctx.sel = (0, 0);
             *ctx.sel_end = (1_048_575, 16_383);
             ctx.view.scroll = Vec2::ZERO;
             *ctx.status = "已选择整个工作表".into();
-            false
         } else {
-            *ctx.sel = (r1, c1);
-            *ctx.sel_end = (r2, c2);
-            *ctx.status = if pivot_rect.is_some() {
+            let filtered_sheet = host.filter_selectable_rects(vec![whole_sheet]);
+            if let Some((&first, rest)) = filtered_sheet.split_first() {
+                let ctx = host.ctx_mut();
+                *ctx.sel = (first.0, first.1);
+                *ctx.sel_end = (first.2, first.3);
+                ctx.view.extra_sel = rest.to_vec();
+                ctx.view.bump_extra_sel_rev();
+                *ctx.nav_rect = None;
+                *ctx.status = "已选择工作表中允许选择的单元格".into();
+                ensure_visible(host);
+            } else {
+                host.block_selection();
+            }
+        }
+        return;
+    }
+    if let Some((&first, rest)) = filtered_region.split_first() {
+        {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (first.0, first.1);
+            *ctx.sel_end = (first.2, first.3);
+            ctx.view.extra_sel = rest.to_vec();
+            ctx.view.bump_extra_sel_rev();
+            *ctx.nav_rect = None;
+            *ctx.status = if region_blocked {
+                "已选择当前区域中允许选择的单元格".into()
+            } else if is_pivot {
                 format!("已选择整个透视表 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
             } else {
                 format!("已选择当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
             };
-            true
         }
-    };
-    if need_visible {
         ensure_visible(host);
+    } else {
+        host.block_selection();
     }
 }
 
 pub(crate) fn select_whole_row(host: &mut impl StructuralOpsHost) {
     let (r1, _, r2, _) = host.sel_rect();
+    if host.rect_sel_blocked((r1, 0), (r2, 16_383)) {
+        host.block_selection();
+        return;
+    }
     {
         let ctx = host.ctx_mut();
         ctx.view.extra_sel.clear();
@@ -7673,6 +7787,10 @@ pub(crate) fn select_whole_row(host: &mut impl StructuralOpsHost) {
 
 pub(crate) fn select_whole_col(host: &mut impl StructuralOpsHost) {
     let (_, c1, _, c2) = host.sel_rect();
+    if host.rect_sel_blocked((0, c1), (1_048_575, c2)) {
+        host.block_selection();
+        return;
+    }
     {
         let ctx = host.ctx_mut();
         ctx.view.extra_sel.clear();

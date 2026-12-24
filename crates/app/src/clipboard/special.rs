@@ -1522,15 +1522,16 @@ impl SheetApp {
                 let style = if policy.op == TransferOpKind::PasteFormats {
                     self.paste_only_format_id(dst_sid, *sid)
                 } else if policy.strips_style_borders() {
-                    *no_border_cache.entry(*sid).or_insert_with(|| {
+                    let raw = *no_border_cache.entry(*sid).or_insert_with(|| {
                         super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
-                    })
+                    });
+                    self.paste_only_format_id(dst_sid, raw)
                 } else if policy.copies_number_format_only() {
                     *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
                         super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
                     })
                 } else {
-                    *sid
+                    self.paste_only_format_id(dst_sid, *sid)
                 };
                 if self.dialogs.cell_sheet.ps_op != 0 && policy.writes_cells() {
                     // Excel 的“运算”语义：目标原值 op 剪贴板值；

@@ -7661,7 +7661,8 @@ impl Workbook {
     }
 
     /// Slab-level style remap across every cell in `rect` on `sheet_idx` using `cache` so each
-    /// unique `old_style_id` is transformed & interned at most once.
+    /// unique `old_style_id` is transformed & interned at most once. Preserves `(locked, hidden)`
+    /// bits automatically when the target sheet is protected.
     pub fn remap_sheet_style_rect_cached(
         &mut self,
         sheet_idx: usize,
@@ -7669,15 +7670,20 @@ impl Workbook {
         cache: &mut StyleRemapCache,
         f: &mut impl FnMut(&mut crate::style::CellStyle),
     ) -> bool {
+        let preserve_bits = self.sheets[sheet_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
         let styles = &mut self.styles;
         let sheet = &mut self.sheets[sheet_idx];
         sheet.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
-            cache.map(styles, old_id, f)
+            cache.map_preserving_protection(styles, old_id, preserve_bits, f)
         })
     }
 
     /// Coordinate-aware cell style update across explicit `keys` on `sheet_idx`, returning
     /// `(row, col, before_style, after_style)` wire items when `collect_wire` is true.
+    /// Preserves `(locked, hidden)` bits automatically when the target sheet is protected.
     pub fn apply_style_coords_xy(
         &mut self,
         sheet_idx: usize,
@@ -7685,6 +7691,10 @@ impl Workbook {
         collect_wire: bool,
         mut f: impl FnMut(&mut crate::style::CellStyle, u32, u32),
     ) -> Vec<(u32, u32, crate::style::CellStyle, crate::style::CellStyle)> {
+        let preserve_bits = self.sheets[sheet_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
         let styles = &mut self.styles;
         let sheet = &mut self.sheets[sheet_idx];
         let mut wire = if collect_wire {
@@ -7697,6 +7707,9 @@ impl Workbook {
             let before_st = styles.get(old).clone();
             let mut st = before_st.clone();
             f(&mut st, r, c);
+            if preserve_bits {
+                (st.locked, st.hidden) = (before_st.locked, before_st.hidden);
+            }
             let id = styles.intern_derived(old, st);
             if id == old {
                 continue;
@@ -7708,6 +7721,189 @@ impl Workbook {
             }
         }
         wire
+    }
+
+    /// Clear a cut-source cell's authored value and visual style on a protected sheet while
+    /// preserving its original `(locked, hidden)` flags.
+    pub fn clear_cell_preserving_protection(
+        &mut self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        let old_sid = self.sheets[sheet_idx].style_of(row, col);
+        let clear_sid = self.protected_format_id(old_sid, 0, prot_cache);
+        let sheet = &mut self.sheets[sheet_idx];
+        sheet.set(row, col, Cell::default());
+        sheet.set_style(row, col, clear_sid);
+    }
+
+    /// Set `(row, col)` to `src_sid` on an already-borrowed `(Sheet, StyleTable)` while
+    /// preserving the destination cell's `(locked, hidden)` flags when `protected` is true.
+    pub fn apply_cell_style_preserving_protection_on(
+        sheet: &mut Sheet,
+        styles: &mut crate::style::StyleTable,
+        row: u32,
+        col: u32,
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) -> u16 {
+        let old_sid = sheet.style_of(row, col);
+        let eff_sid = styles.protected_format_id(old_sid, src_sid, prot_cache);
+        if old_sid != eff_sid {
+            sheet.set_style(row, col, eff_sid);
+        }
+        eff_sid
+    }
+
+    /// Slab-level remap of every cell in `rect` to `src_sid` while preserving each destination
+    /// cell's original `(locked, hidden)` flags, operating on an already-borrowed `(Sheet, StyleTable)`.
+    pub fn apply_style_id_rect_preserving_protection_on(
+        sheet: &mut Sheet,
+        styles: &mut crate::style::StyleTable,
+        rect: (u32, u32, u32, u32),
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        sheet.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
+            let old_st = styles.get(old_id);
+            crate::transfer::intern_protected_format_id(
+                styles,
+                old_st.locked,
+                old_st.hidden,
+                src_sid,
+                prot_cache,
+            )
+        });
+    }
+
+    /// Slab-level remap of every cell in `rect` to `src_sid` while preserving each destination
+    /// cell's original `(locked, hidden)` flags.
+    pub fn apply_style_id_rect_preserving_protection(
+        &mut self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        Self::apply_style_id_rect_preserving_protection_on(
+            &mut self.sheets[sheet_idx],
+            &mut self.styles,
+            rect,
+            src_sid,
+            prot_cache,
+        );
+    }
+
+    /// Apply uniform style `src_sid` across full-width rows `[r1..=r2]` on an already-borrowed
+    /// protected `(Sheet, StyleTable)` while preserving `(locked, hidden)` flags in O(spans + pages).
+    pub fn apply_style_id_full_rows_preserving_protection_on(
+        sheet: &mut Sheet,
+        styles: &mut crate::style::StyleTable,
+        r1: u32,
+        r2: u32,
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        let max_c = crate::sync::MAX_COLS - 1;
+        apply_style_id_full_rows_preserving_protection_inner(
+            styles, sheet, r1, r2, max_c, src_sid, prot_cache,
+        );
+    }
+
+    /// Apply uniform style `src_sid` across full-width rows `[r1..=r2]` on a protected sheet
+    /// while preserving every cell's original `(locked, hidden)` flags in O(spans + pages).
+    pub fn apply_style_id_full_rows_preserving_protection(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        r2: u32,
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        Self::apply_style_id_full_rows_preserving_protection_on(
+            &mut self.sheets[sheet_idx],
+            &mut self.styles,
+            r1,
+            r2,
+            src_sid,
+            prot_cache,
+        );
+    }
+
+    /// Apply column-uniform style `col_src(col)` across full-height columns `[c1..=c2]` on an
+    /// already-borrowed protected `(Sheet, StyleTable)` while preserving `(locked, hidden)` flags.
+    pub fn apply_style_id_full_cols_preserving_protection_on(
+        sheet: &mut Sheet,
+        styles: &mut crate::style::StyleTable,
+        c1: u32,
+        c2: u32,
+        mut col_src: impl FnMut(u32) -> u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        let max_r = crate::sync::MAX_ROWS - 1;
+        apply_style_id_full_cols_preserving_protection_inner(
+            styles,
+            sheet,
+            c1,
+            c2,
+            max_r,
+            &mut col_src,
+            prot_cache,
+        );
+    }
+
+    /// Apply column-uniform style `col_src(col)` across full-height columns `[c1..=c2]` on a
+    /// protected sheet while preserving every cell's original `(locked, hidden)` flags in
+    /// O(spans + pages).
+    pub fn apply_style_id_full_cols_preserving_protection(
+        &mut self,
+        sheet_idx: usize,
+        c1: u32,
+        c2: u32,
+        col_src: impl FnMut(u32) -> u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        Self::apply_style_id_full_cols_preserving_protection_on(
+            &mut self.sheets[sheet_idx],
+            &mut self.styles,
+            c1,
+            c2,
+            col_src,
+            prot_cache,
+        );
+    }
+
+    /// Apply uniform style `src_sid` across an entire protected `(Sheet, StyleTable)` while
+    /// preserving every cell's original `(locked, hidden)` flags in O(spans + pages).
+    pub fn apply_style_id_full_sheet_preserving_protection_on(
+        sheet: &mut Sheet,
+        styles: &mut crate::style::StyleTable,
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        let max_r = crate::sync::MAX_ROWS - 1;
+        let max_c = crate::sync::MAX_COLS - 1;
+        apply_style_id_full_sheet_preserving_protection_inner(
+            styles, sheet, max_r, max_c, src_sid, prot_cache,
+        );
+    }
+
+    /// Apply uniform style `src_sid` across an entire protected sheet while preserving every
+    /// cell's original `(locked, hidden)` flags in O(spans + pages).
+    pub fn apply_style_id_full_sheet_preserving_protection(
+        &mut self,
+        sheet_idx: usize,
+        src_sid: u16,
+        prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) {
+        Self::apply_style_id_full_sheet_preserving_protection_on(
+            &mut self.sheets[sheet_idx],
+            &mut self.styles,
+            src_sid,
+            prot_cache,
+        );
     }
 
     /// Bulk-unmerge the specified rects on `sheet_idx`.
@@ -7771,9 +7967,16 @@ impl Workbook {
         let row_uniform = (1..sh as usize).all(|r| pattern[r] == pattern[0]);
         let col_uniform = pattern.iter().all(|row| row.iter().all(|&sid| sid == row[0]));
         let all_uniform = row_uniform && col_uniform;
+        let preserve_bits = self.sheets[sheet_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let styles = &mut self.styles;
         let sheet = &mut self.sheets[sheet_idx];
         let sheet_name = sheet.name.clone();
         let mut clamped_note = false;
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
 
         let effective_max_row = |s: &Sheet| -> Option<u32> {
             s.used_bounds()
@@ -7792,6 +7995,153 @@ impl Workbook {
             let full_rows = tc1 == 0 && tc2 >= 16_000;
             let full_sheet = full_cols && full_rows;
             let mut eff_target = (tr1, tc1, tr2, tc2);
+            if preserve_bits {
+                if full_sheet && all_uniform && sheet.hidden_rows.is_empty() {
+                    apply_style_id_full_sheet_preserving_protection_inner(
+                        styles,
+                        sheet,
+                        max_r,
+                        max_c,
+                        pattern[0][0],
+                        &mut prot_cache,
+                    );
+                } else if full_cols && row_uniform && sheet.hidden_rows.is_empty() {
+                    apply_style_id_full_cols_preserving_protection_inner(
+                        styles,
+                        sheet,
+                        tc1,
+                        tc2,
+                        max_r,
+                        &mut |c| pattern[0][((c - tc1) % sw) as usize],
+                        &mut prot_cache,
+                    );
+                } else if full_rows && !full_cols && all_uniform {
+                    apply_style_id_full_rows_preserving_protection_inner(
+                        styles,
+                        sheet,
+                        tr1,
+                        tr2,
+                        max_c,
+                        pattern[0][0],
+                        &mut prot_cache,
+                    );
+                } else if all_uniform {
+                    let src_sid = pattern[0][0];
+                    sheet.remap_style_rect(tr1, tc1, tr2, tc2, |old_id| {
+                        let old_st = styles.get(old_id);
+                        crate::transfer::intern_protected_format_id(
+                            styles,
+                            old_st.locked,
+                            old_st.hidden,
+                            src_sid,
+                            &mut prot_cache,
+                        )
+                    });
+                } else if row_uniform {
+                    let eff_c2 = if full_rows {
+                        let used_c = sheet
+                            .used_bounds()
+                            .map(|b| b.3)
+                            .unwrap_or(0)
+                            .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                            .max(tc1.saturating_add(sw.saturating_sub(1)));
+                        used_c.min(tc2)
+                    } else {
+                        tc2
+                    };
+                    eff_target.3 = eff_c2;
+                    for col in tc1..=eff_c2 {
+                        let src_sid = pattern[0][((col - tc1) % sw) as usize];
+                        sheet.remap_style_rect(tr1, col, tr2, col, |old_id| {
+                            let old_st = styles.get(old_id);
+                            crate::transfer::intern_protected_format_id(
+                                styles,
+                                old_st.locked,
+                                old_st.hidden,
+                                src_sid,
+                                &mut prot_cache,
+                            )
+                        });
+                    }
+                } else {
+                    const MAX_PAINTER_PERIODIC_CELLS: u64 = 2_000_000;
+                    let mut eff_r2 = tr2;
+                    let mut eff_c2 = tc2;
+                    if tr2 >= 1_000_000 {
+                        let max_used_r = effective_max_row(sheet)
+                            .unwrap_or(0)
+                            .max(tr1.saturating_add(sh.saturating_sub(1)));
+                        eff_r2 = eff_r2.min(max_used_r);
+                    }
+                    if tc2 >= 16_000 {
+                        let max_used_c = sheet
+                            .used_bounds()
+                            .map(|b| b.3)
+                            .unwrap_or(0)
+                            .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                            .max(tc1.saturating_add(sw.saturating_sub(1)));
+                        eff_c2 = eff_c2.min(max_used_c);
+                    }
+                    let cols_w = u64::from(eff_c2.saturating_sub(tc1) + 1);
+                    if u64::from(eff_r2.saturating_sub(tr1) + 1).saturating_mul(cols_w)
+                        > MAX_PAINTER_PERIODIC_CELLS
+                    {
+                        let max_rows_allowed = (MAX_PAINTER_PERIODIC_CELLS / cols_w.max(1)).max(1);
+                        eff_r2 = tr1
+                            .saturating_add((max_rows_allowed as u32).saturating_sub(1))
+                            .min(eff_r2);
+                        clamped_note = true;
+                    }
+                    eff_target = (tr1, tc1, eff_r2, eff_c2);
+                    for col in tc1..=eff_c2 {
+                        let pat_c = ((col - tc1) % sw) as usize;
+                        let first_sid = pattern[0][pat_c];
+                        if (1..sh as usize).all(|pr| pattern[pr][pat_c] == first_sid) {
+                            sheet.remap_style_rect(tr1, col, eff_r2, col, |old_id| {
+                                let old_st = styles.get(old_id);
+                                crate::transfer::intern_protected_format_id(
+                                    styles,
+                                    old_st.locked,
+                                    old_st.hidden,
+                                    first_sid,
+                                    &mut prot_cache,
+                                )
+                            });
+                        } else {
+                            let mut row = tr1;
+                            while row <= eff_r2 {
+                                let src_sid = pattern[((row - tr1) % sh) as usize][pat_c];
+                                let mut run_end = row;
+                                while run_end < eff_r2
+                                    && pattern[((run_end + 1 - tr1) % sh) as usize][pat_c]
+                                        == src_sid
+                                {
+                                    run_end += 1;
+                                }
+                                sheet.remap_style_rect(row, col, run_end, col, |old_id| {
+                                    let old_st = styles.get(old_id);
+                                    crate::transfer::intern_protected_format_id(
+                                        styles,
+                                        old_st.locked,
+                                        old_st.hidden,
+                                        src_sid,
+                                        &mut prot_cache,
+                                    )
+                                });
+                                row = run_end + 1;
+                            }
+                        }
+                    }
+                }
+                if allow_merges && !merges.is_empty() {
+                    sheet.apply_painter_merges(merges, eff_target, sh, sw);
+                }
+                if apply_cf(&mut sheet.cf, &sheet_name, eff_target) {
+                    sheet.cf_dirty = true;
+                    sheet.bump_display_style_revision();
+                }
+                continue;
+            }
             let can_preserve_full_sheet_hidden = sheet.hidden_rows.is_empty()
                 || sheet.full_uniform_col_style().is_some()
                 || (sheet.col_styles.is_empty() && pattern[0].iter().all(|&sid| sid == 0));
@@ -8057,7 +8407,11 @@ impl Workbook {
     ) {
         let sh = pattern.len() as u32;
         let sw = pattern.first().map_or(0, Vec::len) as u32;
-        let styles = &self.styles;
+        let preserve_bits = self.sheets[sheet_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let styles = &mut self.styles;
         let sheet = &mut self.sheets[sheet_idx];
         let before_merges = sheet.merges.to_vec();
         let sheet_name = sheet.name.clone();
@@ -8065,6 +8419,8 @@ impl Workbook {
         let mut wire = Vec::new();
         let mut seen = (targets.len() > 1).then(std::collections::HashSet::new);
         let mut cf_changed = false;
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
 
         if sh > 0 && sw > 0 {
             for &((vr1, vc1, vr2, vc2), (orig_r, orig_c), allow_merges) in targets {
@@ -8082,7 +8438,19 @@ impl Workbook {
                         let pat_c = (col.saturating_sub(orig_c) % sw) as usize;
                         let sid = pattern[pat_r][pat_c];
                         let before_style = sheet.style_of(row, col);
-                        if before_style == sid {
+                        let eff_sid = if preserve_bits {
+                            let old_st = styles.get(before_style);
+                            crate::transfer::intern_protected_format_id(
+                                styles,
+                                old_st.locked,
+                                old_st.hidden,
+                                sid,
+                                &mut prot_cache,
+                            )
+                        } else {
+                            sid
+                        };
+                        if before_style == eff_sid {
                             continue;
                         }
                         let value = sheet
@@ -8097,15 +8465,15 @@ impl Workbook {
                             before: value.clone(),
                             after: value,
                             before_style,
-                            after_style: sid,
+                            after_style: eff_sid,
                         });
-                        sheet.set_style(row, col, sid);
+                        sheet.set_style(row, col, eff_sid);
                         if collect_wire {
                             wire.push((
                                 row,
                                 col,
                                 styles.get(before_style).clone(),
-                                styles.get(sid).clone(),
+                                styles.get(eff_sid).clone(),
                             ));
                         }
                     }
@@ -8785,6 +9153,311 @@ impl StyleRemapCache {
         self.map[idx] = u32::from(new_id);
         new_id
     }
+}
+
+fn apply_style_id_full_rows_preserving_protection_inner(
+    styles: &mut crate::style::StyleTable,
+    sheet: &mut Sheet,
+    r1: u32,
+    r2: u32,
+    max_c: u32,
+    src_sid: u16,
+    prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+) {
+    let col_spans: Vec<StyleSpan> = sheet.col_styles.spans().to_vec();
+    let mut row_segments: Vec<(u32, u32, Option<u16>)> = Vec::new();
+    sheet
+        .row_styles
+        .visit_range_segments(r1, r2, |lo, hi, old_opt| {
+            row_segments.push((lo, hi, old_opt));
+        });
+    let mut row_updates: Vec<(u32, u32, u16)> = Vec::with_capacity(row_segments.len());
+    for &(lo, hi, old_opt) in &row_segments {
+        let old = old_opt.unwrap_or(0);
+        let new_row = {
+            let old_st = styles.get(old);
+            crate::transfer::intern_protected_format_id(
+                styles,
+                old_st.locked,
+                old_st.hidden,
+                src_sid,
+                prot_cache,
+            )
+        };
+        if !col_spans.is_empty() && (old_opt.is_none() || new_row == 0) {
+            for sp in &col_spans {
+                if sp.style_id == 0 {
+                    continue;
+                }
+                let need_remap = if old_opt.is_none() {
+                    let col_new = {
+                        let cst = styles.get(sp.style_id);
+                        crate::transfer::intern_protected_format_id(
+                            styles,
+                            cst.locked,
+                            cst.hidden,
+                            src_sid,
+                            prot_cache,
+                        )
+                    };
+                    col_new != new_row
+                } else {
+                    true
+                };
+                if need_remap {
+                    sheet.remap_style_rect(lo, sp.start, hi, sp.end, |old_id| {
+                        let old_st = styles.get(old_id);
+                        crate::transfer::intern_protected_format_id(
+                            styles,
+                            old_st.locked,
+                            old_st.hidden,
+                            src_sid,
+                            prot_cache,
+                        )
+                    });
+                }
+            }
+        }
+        if new_row != old {
+            row_updates.push((lo, hi, new_row));
+        }
+    }
+    if !row_updates.is_empty() {
+        sheet.set_row_styles_ranges(row_updates);
+    }
+    sheet.remap_existing_styles_in_rect(r1, 0, r2, max_c, |old_id| {
+        let old_st = styles.get(old_id);
+        crate::transfer::intern_protected_format_id(
+            styles,
+            old_st.locked,
+            old_st.hidden,
+            src_sid,
+            prot_cache,
+        )
+    });
+}
+
+fn apply_style_id_full_cols_preserving_protection_inner(
+    styles: &mut crate::style::StyleTable,
+    sheet: &mut Sheet,
+    c1: u32,
+    c2: u32,
+    max_r: u32,
+    col_src: &mut impl FnMut(u32) -> u16,
+    prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+) {
+    let row_spans: Vec<StyleSpan> = sheet.row_styles.spans().to_vec();
+    let mut non_row_intervals: Vec<(u32, u32)> = Vec::with_capacity(row_spans.len() + 1);
+    let mut cur_r = 0u32;
+    for sp in &row_spans {
+        if sp.start > cur_r {
+            non_row_intervals.push((cur_r, sp.start - 1));
+        }
+        if sp.end >= max_r {
+            cur_r = max_r.saturating_add(1);
+            break;
+        }
+        cur_r = sp.end + 1;
+    }
+    if cur_r <= max_r {
+        non_row_intervals.push((cur_r, max_r));
+    }
+    let first_src = col_src(c1);
+    let mut uniform_src = true;
+    let mut per_col_src: Vec<u16> = Vec::new();
+    if c2 > c1 {
+        per_col_src.reserve((c2 - c1 + 1) as usize);
+        per_col_src.push(first_src);
+        for c in (c1 + 1)..=c2 {
+            let s = col_src(c);
+            if s != first_src {
+                uniform_src = false;
+            }
+            per_col_src.push(s);
+        }
+    }
+    let mut col_updates: Vec<(u32, u32, u16)> = Vec::new();
+    sheet
+        .col_styles
+        .visit_range_segments(c1, c2, |lo, hi, old_opt| {
+            let old = old_opt.unwrap_or(0);
+            if uniform_src {
+                let new_id = {
+                    let old_st = styles.get(old);
+                    crate::transfer::intern_protected_format_id(
+                        styles,
+                        old_st.locked,
+                        old_st.hidden,
+                        first_src,
+                        prot_cache,
+                    )
+                };
+                if new_id != old {
+                    col_updates.push((lo, hi, new_id));
+                }
+            } else {
+                for c in lo..=hi {
+                    let s = per_col_src[(c - c1) as usize];
+                    let new_id = {
+                        let old_st = styles.get(old);
+                        crate::transfer::intern_protected_format_id(
+                            styles,
+                            old_st.locked,
+                            old_st.hidden,
+                            s,
+                            prot_cache,
+                        )
+                    };
+                    if new_id != old {
+                        if let Some(last) = col_updates.last_mut()
+                            && last.2 == new_id
+                            && last.1.checked_add(1) == Some(c)
+                        {
+                            last.1 = c;
+                        } else {
+                            col_updates.push((c, c, new_id));
+                        }
+                    }
+                }
+            }
+        });
+    if !col_updates.is_empty() {
+        sheet.set_col_styles_ranges(col_updates);
+    }
+    if uniform_src {
+        for sp in &row_spans {
+            sheet.remap_style_rect(sp.start, c1, sp.end, c2, |old_id| {
+                let old_st = styles.get(old_id);
+                crate::transfer::intern_protected_format_id(
+                    styles,
+                    old_st.locked,
+                    old_st.hidden,
+                    first_src,
+                    prot_cache,
+                )
+            });
+        }
+        for &(r_lo, r_hi) in &non_row_intervals {
+            sheet.remap_existing_styles_in_rect(r_lo, c1, r_hi, c2, |old_id| {
+                let old_st = styles.get(old_id);
+                crate::transfer::intern_protected_format_id(
+                    styles,
+                    old_st.locked,
+                    old_st.hidden,
+                    first_src,
+                    prot_cache,
+                )
+            });
+        }
+    } else {
+        for c in c1..=c2 {
+            let s = per_col_src[(c - c1) as usize];
+            for sp in &row_spans {
+                sheet.remap_style_rect(sp.start, c, sp.end, c, |old_id| {
+                    let old_st = styles.get(old_id);
+                    crate::transfer::intern_protected_format_id(
+                        styles,
+                        old_st.locked,
+                        old_st.hidden,
+                        s,
+                        prot_cache,
+                    )
+                });
+            }
+            for &(r_lo, r_hi) in &non_row_intervals {
+                sheet.remap_existing_styles_in_rect(r_lo, c, r_hi, c, |old_id| {
+                    let old_st = styles.get(old_id);
+                    crate::transfer::intern_protected_format_id(
+                        styles,
+                        old_st.locked,
+                        old_st.hidden,
+                        s,
+                        prot_cache,
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn apply_style_id_full_sheet_preserving_protection_inner(
+    styles: &mut crate::style::StyleTable,
+    sheet: &mut Sheet,
+    max_r: u32,
+    max_c: u32,
+    src_sid: u16,
+    prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+) {
+    let row_spans: Vec<StyleSpan> = sheet.row_styles.spans().to_vec();
+    let mut col_updates: Vec<(u32, u32, u16)> = Vec::new();
+    let mut nonzero_new_cols: Vec<(u32, u32)> = Vec::new();
+    sheet
+        .col_styles
+        .visit_range_segments(0, max_c, |lo, hi, old_opt| {
+            let old = old_opt.unwrap_or(0);
+            let new_id = {
+                let old_st = styles.get(old);
+                crate::transfer::intern_protected_format_id(
+                    styles,
+                    old_st.locked,
+                    old_st.hidden,
+                    src_sid,
+                    prot_cache,
+                )
+            };
+            if new_id != 0 {
+                nonzero_new_cols.push((lo, hi));
+            }
+            if new_id != old {
+                col_updates.push((lo, hi, new_id));
+            }
+        });
+    let mut row_updates: Vec<(u32, u32, u16)> = Vec::new();
+    for sp in &row_spans {
+        let new_row = {
+            let old_st = styles.get(sp.style_id);
+            crate::transfer::intern_protected_format_id(
+                styles,
+                old_st.locked,
+                old_st.hidden,
+                src_sid,
+                prot_cache,
+            )
+        };
+        if new_row == 0 && !nonzero_new_cols.is_empty() {
+            for &(c_lo, c_hi) in &nonzero_new_cols {
+                sheet.remap_style_rect(sp.start, c_lo, sp.end, c_hi, |old_id| {
+                    let old_st = styles.get(old_id);
+                    crate::transfer::intern_protected_format_id(
+                        styles,
+                        old_st.locked,
+                        old_st.hidden,
+                        src_sid,
+                        prot_cache,
+                    )
+                });
+            }
+        }
+        if new_row != sp.style_id {
+            row_updates.push((sp.start, sp.end, new_row));
+        }
+    }
+    if !col_updates.is_empty() {
+        sheet.set_col_styles_ranges(col_updates);
+    }
+    if !row_updates.is_empty() {
+        sheet.set_row_styles_ranges(row_updates);
+    }
+    sheet.remap_existing_styles_in_rect(0, 0, max_r, max_c, |old_id| {
+        let old_st = styles.get(old_id);
+        crate::transfer::intern_protected_format_id(
+            styles,
+            old_st.locked,
+            old_st.hidden,
+            src_sid,
+            prot_cache,
+        )
+    });
 }
 
 /// 0 -> A, 25 -> Z, 26 -> AA
@@ -9926,5 +10599,118 @@ mod store_edit_perf_regression_tests {
         assert_eq!(wb4.sheets[0].value(2, 0), Value::Empty);
         assert_eq!(wb4.sheets[0].value(0, 2), Value::Number(10.0));
         assert!(!wb4.sheets[0].removed_spill_requires_recalc.any());
+    }
+
+    #[test]
+    fn c4_core_style_helpers_preserve_locked_and_hidden_on_protected_sheet() {
+        let mut wb = Workbook::new_blank();
+        let flags = [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ];
+        for (i, &(locked, hidden)) in flags.iter().enumerate() {
+            let sid = wb.styles.intern(CellStyle {
+                locked,
+                hidden,
+                ..Default::default()
+            });
+            wb.sheets[0].set_style(0, i as u32, sid);
+            wb.sheets[0].set_style(2, i as u32, sid);
+        }
+        let mut prot = crate::protection::SheetProtection::default();
+        prot.perms.format_cells = true;
+        wb.sheets[0].protection = Some(prot);
+
+        let check_flags = |wb: &Workbook, row: u32, ctx: &str| {
+            for (i, &(locked, hidden)) in flags.iter().enumerate() {
+                let st = wb.styles.get(wb.sheets[0].style_of(row, i as u32));
+                assert_eq!(
+                    (st.locked, st.hidden),
+                    (locked, hidden),
+                    "{ctx} col {i} must preserve (locked, hidden)"
+                );
+            }
+        };
+
+        // 1) remap_sheet_style_rect_cached attempting to flip locked & hidden must preserve both.
+        let mut cache = StyleRemapCache::new(&wb.styles);
+        wb.remap_sheet_style_rect_cached(0, (0, 0, 0, 3), &mut cache, &mut |st: &mut CellStyle| {
+            st.bold = true;
+            st.locked = !st.locked;
+            st.hidden = !st.hidden;
+        });
+        check_flags(&wb, 0, "remap_sheet_style_rect_cached");
+        for i in 0..4u32 {
+            assert!(wb.styles.get(wb.sheets[0].style_of(0, i)).bold);
+        }
+
+        // 2) apply_style_coords_xy attempting to overwrite locked & hidden must preserve both.
+        let coords = vec![(0, 0), (0, 1), (0, 2), (0, 3)];
+        let _ = wb.apply_style_coords_xy(0, &coords, true, |st: &mut CellStyle, _, _| {
+            st.italic = true;
+            st.locked = false;
+            st.hidden = false;
+        });
+        check_flags(&wb, 0, "apply_style_coords_xy");
+        for i in 0..4u32 {
+            assert!(wb.styles.get(wb.sheets[0].style_of(0, i)).italic);
+        }
+
+        // 3) apply_format_painter_deltas & apply_format_painter_cow_rects from locked=true,hidden=false
+        //    source onto mixed destination cells must preserve every destination cell's (locked, hidden).
+        let src_sid = wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([10, 20, 30]),
+            locked: true,
+            hidden: false,
+            ..Default::default()
+        });
+        let paint_styles = vec![vec![src_sid]];
+        let _ = wb.apply_format_painter_deltas(
+            0,
+            &paint_styles,
+            &[],
+            &[((2, 0, 2, 3), (2, 0), false)],
+            false,
+            |_, _, _| false,
+        );
+        check_flags(&wb, 2, "apply_format_painter_deltas");
+        for i in 0..4u32 {
+            assert_eq!(wb.styles.get(wb.sheets[0].style_of(2, i)).fill, Some([10, 20, 30]));
+        }
+
+        let src_sid2 = wb.styles.intern(CellStyle {
+            underline: true,
+            locked: false,
+            hidden: true,
+            ..Default::default()
+        });
+        let _ = wb.apply_format_painter_cow_rects(
+            0,
+            &[vec![src_sid2]],
+            &[],
+            &[((2, 0, 2, 3), false)],
+            |_, _, _| false,
+        );
+        check_flags(&wb, 2, "apply_format_painter_cow_rects");
+        for i in 0..4u32 {
+            assert!(wb.styles.get(wb.sheets[0].style_of(2, i)).underline);
+        }
+
+        // 4) apply_style_id_rect_preserving_protection + full_rows/full_cols/full_sheet + clear_cell_preserving_protection
+        let mut prot_cache = std::collections::HashMap::new();
+        wb.apply_style_id_rect_preserving_protection(0, (0, 0, 0, 3), 0, &mut prot_cache);
+        check_flags(&wb, 0, "apply_style_id_rect_preserving_protection");
+        for i in 0..4u32 {
+            assert!(!wb.styles.get(wb.sheets[0].style_of(0, i)).bold);
+        }
+        wb.apply_style_id_full_rows_preserving_protection(0, 2, 2, src_sid, &mut prot_cache);
+        check_flags(&wb, 2, "apply_style_id_full_rows_preserving_protection");
+        wb.sheets[0].set(2, 1, Cell { value: Value::Number(42.0), formula: None });
+        wb.clear_cell_preserving_protection(0, 2, 1, &mut prot_cache);
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Empty);
+        check_flags(&wb, 2, "clear_cell_preserving_protection");
     }
 }

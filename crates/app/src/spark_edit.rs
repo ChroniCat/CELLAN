@@ -364,7 +364,9 @@ impl SheetApp {
                 after: after_sparks,
             },
         )?;
-        if let Some((r, c)) = first {
+        if let Some((r, c)) = first
+            && !self.sel_blocked_at(r, c)
+        {
             self.sel = (r, c);
             self.sel_end = (r, c);
         }

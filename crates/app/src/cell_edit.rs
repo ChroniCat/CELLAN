@@ -151,7 +151,14 @@ impl SheetApp {
             return;
         }
         {
-            if self.wb.sheet(self.sheet_idx).protection.is_some() && self.cell_locked_on(self.sheet_idx, r, c) {
+            if self
+                .wb
+                .sheet(self.sheet_idx)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet)
+                && self.cell_locked_on(self.sheet_idx, r, c)
+            {
                 self.status = "工作表已受保护，该单元格已锁定，无法编辑".into();
                 return;
             }
@@ -190,7 +197,7 @@ impl SheetApp {
         let rich = initial.is_none().then(|| self.wb.sheet(self.sheet_idx).rich.get(&(r, c)).cloned()).flatten();
         let buf = initial.unwrap_or_else(|| {
             let sh = self.wb.sheet(self.sheet_idx);
-            let fx_hidden = sh.protection.is_some()
+            let fx_hidden = sh.protection.as_ref().is_some_and(|p| p.sheet)
                 && self.wb.styles.get(sh.style_of(r, c)).hidden
                 && sh.get(r, c).is_some_and(|cell| cell.formula.is_some());
             if fx_hidden {
@@ -620,6 +627,11 @@ impl SheetApp {
                 }
                 self.release_lock();
                 return true;
+            }
+            if !self.write_preflight_on(self.sheet_idx, &[(r, c)], "编辑单元格") {
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
             }
             let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
             let target_format = &self.wb.styles.get(old_sid_for_fmt).format;

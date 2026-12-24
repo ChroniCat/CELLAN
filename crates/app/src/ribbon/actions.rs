@@ -129,7 +129,19 @@ impl SheetApp {
                 }
             }
             "FormatPainter" => st.checked = self.clipboard.format_painter.is_some(),
-            "FmtLockCells" => st.checked = cur.locked,
+            "FmtLockCells" | "ToggleLockCells" => {
+                st.checked = cur.locked;
+                if self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                {
+                    st.enabled = false;
+                    st.tip = Some("工作表已受保护，请先撤销保护后再更改单元格锁定状态".into());
+                }
+            }
             "PivotShowFilterPages" => st.enabled = self.can_show_pivot_filter_pages(),
             "Undo" => st.enabled = self.command_enabled("Undo"),
             "Redo" => st.enabled = self.command_enabled("Redo"),
@@ -2390,9 +2402,27 @@ impl SheetApp {
             a if a.starts_with("PivotApplyStyle:") => { self.run_pivot_command(a); }
             "TableSelect" => {
                 if let Some(t) = self.table_at_sel() {
-                    self.sel = (t.range.0, t.range.1);
-                    self.sel_end = (t.range.2, t.range.3);
-                    self.status = format!("已选中表格 {}", t.display);
+                    let rect = (t.range.0, t.range.1, t.range.2, t.range.3);
+                    if !self.rect_sel_blocked((rect.0, rect.1), (rect.2, rect.3)) {
+                        self.sel = (rect.0, rect.1);
+                        self.sel_end = (rect.2, rect.3);
+                        self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
+                        self.interaction.nav_rect = None;
+                        self.status = format!("已选中表格 {}", t.display);
+                    } else {
+                        let filtered = self.filter_selectable_rects(vec![rect]);
+                        if let Some((&first, rest)) = filtered.split_first() {
+                            self.sel = (first.0, first.1);
+                            self.sel_end = (first.2, first.3);
+                            self.doc.view.extra_sel = rest.to_vec();
+                            self.doc.view.bump_extra_sel_rev();
+                            self.interaction.nav_rect = None;
+                            self.status = format!("已选中表格 {} 中允许选择的区域", t.display);
+                        } else {
+                            self.block_selection();
+                        }
+                    }
                 }
             }
             "TableToRange" => {
@@ -2608,7 +2638,29 @@ impl SheetApp {
             "TabColorBlue" => { let idx = self.sheet_idx; self.ctx_menu_run(crate::CtxAct::TabColor(Some([68, 114, 196])), idx, ctx); }
             "TabColorPurple" => { let idx = self.sheet_idx; self.ctx_menu_run(crate::CtxAct::TabColor(Some([112, 48, 160])), idx, ctx); }
             "TabColorGray" => { let idx = self.sheet_idx; self.ctx_menu_run(crate::CtxAct::TabColor(Some([128, 128, 128])), idx, ctx); }
-            "ToggleLockCells" => { let v = !self.current_style().locked; self.apply_style(move |s| s.locked = v); }
+            "ToggleLockCells" => {
+                let any_protected = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                    || (self.interaction.selected_sheets.len() > 1
+                        && self.interaction.selected_sheets.contains(&self.sheet_idx)
+                        && self.interaction.selected_sheets.iter().any(|&osi| {
+                            osi != self.sheet_idx
+                                && osi < self.wb.sheets.len()
+                                && !self.wb.sheet(osi).is_hidden()
+                                && self.wb.sheet(osi).protection.as_ref().is_some_and(|p| p.sheet)
+                        }));
+                if any_protected {
+                    self.status =
+                        "工作表已受保护，不能更改单元格锁定状态（请先撤销保护工作表）".into();
+                } else {
+                    let v = !self.current_style().locked;
+                    self.apply_style(move |s| s.locked = v);
+                }
+            }
             "SymRmb" => self.insert_quick_symbol('¥'),
             "SymUsd" => self.insert_quick_symbol('$'),
             "SymEur" => self.insert_quick_symbol('€'),

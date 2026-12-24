@@ -1281,7 +1281,7 @@ impl SheetApp {
     #[inline]
     fn rect_has_locked_cell(&self, sheet: usize, rect: Rect) -> bool {
         let sh = self.wb.sheet(sheet);
-        sh.protection.is_some() && self.local_has_any_locked(sh, rect)
+        sh.protection.as_ref().is_some_and(|p| p.sheet) && self.local_has_any_locked(sh, rect)
     }
 
     fn dedup_protection_allows_changes(
@@ -1334,7 +1334,13 @@ impl SheetApp {
         }
         // The Sort permission alone does not open locked cells. Headers stay in place.
         let moved = operation.moved_rect(self.wb.sheet(sheet), rect);
-        if let Some(p) = self.wb.sheet(sheet).protection.as_ref() {
+        if let Some(p) = self
+            .wb
+            .sheet(sheet)
+            .protection
+            .as_ref()
+            .filter(|p| p.sheet)
+        {
             if moved.0 <= moved.2
                 && moved.1 <= moved.3
                 && self.rect_has_locked_cell(sheet, moved)
@@ -1655,6 +1661,11 @@ impl SheetApp {
             || (!whole_snapshot_matches && !current.same_sort_region(&source, pending.rect))
         {
             self.status = "排序区域已变更，请重新执行数据操作".into();
+            return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+        }
+        // Re-verify live protection, range grants, and collab locks before committing async work.
+        if !self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
+            crate::recalc_sched::dispose_large_value((source, prepared));
             return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let focus = (pending.sheet, pending.target.at.0, pending.target.at.1);
@@ -2665,5 +2676,154 @@ mod track_d_sort_tests {
                 && g.wb.sheet(0).hidden_rows.intervals() == [(1, 1)]
                 && g.wb.sheet(0).value(5, 7) == Value::Number(40.0)
         });
+    }
+
+    #[test]
+    fn h8_sort_all_variants_require_sort_perm_and_unlocked_cells_and_reject_midflight_protection() {
+        use super::SheetApp;
+        use sheetcore::data_tools;
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+        use sheetcore::style::CellStyle;
+
+        let _env = crate::test_env::TestEnv::new("h8-sort-dual-protection-and-midflight");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked = app.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+
+        // 1) Operation::Rows, Operation::Multi (vertical + horizontal), and Operation::Columns
+        //    must ALL require BOTH ProtOp::Sort AND zero locked cells in moved_rect.
+        let seed_2x2 = |app: &mut SheetApp| {
+            let sh = app.wb.sheet_mut(0);
+            sh.protection = None;
+            sh.protected_ranges.clear();
+            sh.set(0, 0, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(40.0), formula: None });
+            sh.set_style_rect(0, 0, 1, 1, unlocked);
+        };
+
+        // 1a) Unlocked cells, Sort=false -> ALL 4 sort shapes reject.
+        seed_2x2(&mut app);
+        let mut no_sort = SheetProtection::default();
+        no_sort.perms.sort = false;
+        app.wb.sheet_mut(0).protection = Some(no_sort);
+
+        app.run_reorder((0, 0, 1, 1), Operation::Rows { col: 0, asc: true, detect_header: false });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Rows Sort=false");
+        app.run_reorder((0, 0, 1, 1), Operation::Columns { row: 0, asc: true });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Columns Sort=false");
+        app.run_reorder(
+            (0, 0, 1, 1),
+            Operation::Multi {
+                keys: vec![data_tools::SortKey::text(0, true)],
+                header: false,
+                horizontal: false,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Multi vert Sort=false");
+        app.run_reorder(
+            (0, 0, 1, 1),
+            Operation::Multi {
+                keys: vec![data_tools::SortKey::text(0, true)],
+                header: false,
+                horizontal: true,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Multi horiz Sort=false");
+
+        // 1b) Sort=true, one locked cell (1, 1) inside region -> ALL 4 sort shapes reject!
+        let mut allow_sort = SheetProtection::default();
+        allow_sort.perms.sort = true;
+        app.wb.sheet_mut(0).set_style(1, 1, 0); // locked!
+        app.wb.sheet_mut(0).protection = Some(allow_sort.clone());
+
+        app.run_reorder((0, 0, 1, 1), Operation::Rows { col: 0, asc: true, detect_header: false });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Rows locked cell");
+        app.run_reorder((0, 0, 1, 1), Operation::Columns { row: 0, asc: true });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Columns locked cell");
+        app.run_reorder(
+            (0, 0, 1, 1),
+            Operation::Multi {
+                keys: vec![data_tools::SortKey::text(0, true)],
+                header: false,
+                horizontal: false,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Multi vert locked cell");
+        app.run_reorder(
+            (0, 0, 1, 1),
+            Operation::Multi {
+                keys: vec![data_tools::SortKey::text(0, true)],
+                header: false,
+                horizontal: true,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(30.0), "Multi horiz locked cell");
+
+        // 1c) Sort=true + unlocked ProtectedRange covering row 1 (A2:B2, so even after Columns swaps
+        //     col 0 and col 1 the moved locked cell remains inside the unlocked range) -> ALL SUCCEED!
+        let pr = ProtectedRange::new("SortUnlocked", vec![(1, 0, 1, 1)], "pw");
+        let sid = app.wb.sheet(0).identity;
+        app.wb.sheet_mut(0).protected_ranges.push(pr.clone());
+        app.doc.analysis.range_grants.push((app.doc_uid, sid, pr));
+
+        app.run_reorder((0, 0, 1, 1), Operation::Columns { row: 0, asc: true });
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0), "Columns with PR grant");
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30.0));
+
+        app.run_reorder((0, 0, 1, 1), Operation::Rows { col: 1, asc: true, detect_header: false });
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(20.0), "Rows with PR grant");
+
+        app.run_reorder(
+            (0, 0, 1, 1),
+            Operation::Multi {
+                keys: vec![data_tools::SortKey::text(0, false)],
+                header: false,
+                horizontal: true,
+                styles: None,
+                cf_book: None,
+            },
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(40.0), "Multi horiz with PR grant");
+
+        // 2) Async TOCTOU: start >20k-cell sort while Sort=true & unlocked, then revoke Sort=false
+        //    before `poll_reorder` commits -> `poll_reorder` MUST reject cleanly with zero mutation!
+        let mut app2 = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let u2 = app2.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = app2.wb.sheet_mut(0);
+            sh.set_col_style(0, u2);
+            sh.set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(1.0), formula: None });
+            sh.protection = Some(allow_sort);
+        }
+        app2.sort_region((0, 0, 20_005, 0), 0, true);
+        assert!(app2.tasks.reorder.is_some(), "must take async reorder path");
+        // Tighten protection mid-flight before the background worker finishes committing.
+        app2.wb.sheet_mut(0).protection.as_mut().unwrap().perms.sort = false;
+        let start = std::time::Instant::now();
+        while app2.tasks.reorder.is_some() {
+            app2.poll_reorder();
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            app2.wb.sheet(0).value(0, 0),
+            Value::Number(99.0),
+            "mid-flight protection tightening must abort async reorder commit"
+        );
+        assert_eq!(app2.wb.sheet(0).value(1, 0), Value::Number(1.0));
+        assert_eq!(app2.undo.depth(), (0, 0));
     }
 }

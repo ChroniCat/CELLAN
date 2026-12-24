@@ -2531,11 +2531,8 @@ impl SheetApp {
                 );
             }
             if mode != FillMode::ValuesOnly {
-                let sid = if mode == FillMode::FormatsOnly {
-                    app.paste_only_format_id(app.wb.sheet(si).style_of(tr, tc), src_sid)
-                } else {
-                    src_sid
-                };
+                let dst_sid = app.wb.sheet(si).style_of(tr, tc);
+                let sid = app.paste_only_format_id_on(si, dst_sid, src_sid);
                 app.wb.sheet_mut(si).set_style(tr, tc, sid);
             }
             touched_cells.push((app.sheet_idx, tr, tc));
@@ -3123,7 +3120,7 @@ impl SheetApp {
                     1 | 2 | 9 => None,
                     3 => {
                         let dst_sid = self.wb.sheet(si).style_of(rr, cc);
-                        Some(self.paste_only_format_id(dst_sid, sid))
+                        Some(self.paste_only_format_id_on(si, dst_sid, sid))
                     }
                     5 => {
                         let dst_sid = self.wb.sheet(si).style_of(rr, cc);
@@ -3131,10 +3128,20 @@ impl SheetApp {
                             &mut self.wb.styles, sheetcore::transfer::AttributeTransferMode::CopyNumberFormatOnly, dst_sid, sid,
                         ))
                     }
-                    7 => Some(crate::clipboard::paste_style(
-                        &mut self.wb.styles, sheetcore::transfer::AttributeTransferMode::CopyWithoutBorders, sid, sid,
-                    )),
-                    _ => Some(sid),
+                    7 => {
+                        let dst_sid = self.wb.sheet(si).style_of(rr, cc);
+                        let raw = crate::clipboard::paste_style(
+                            &mut self.wb.styles,
+                            sheetcore::transfer::AttributeTransferMode::CopyWithoutBorders,
+                            dst_sid,
+                            sid,
+                        );
+                        Some(self.paste_only_format_id_on(si, dst_sid, raw))
+                    }
+                    _ => {
+                        let dst_sid = self.wb.sheet(si).style_of(rr, cc);
+                        Some(self.paste_only_format_id_on(si, dst_sid, sid))
+                    }
                 };
                 if let Some(style) = style {
                     self.wb.sheet_mut(si).set_style(rr, cc, style);

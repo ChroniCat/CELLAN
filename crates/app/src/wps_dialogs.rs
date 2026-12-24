@@ -4015,43 +4015,56 @@ impl SheetApp {
                             ui.set_width(ui.available_width());
                             fmt_section_title(ui, tr("工作表保护选项", "Sheet Protection"));
                             ui.add_space(6.0);
-                            format_checkbox(
-                                ui,
-                                tr("锁定", "Locked"),
-                                &mut self.dialogs.format.fmt_state.locked,
-                                locked_mixed,
-                                &mut self.dialogs.format.fmt_touched.locked,
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add_space(22.0);
+                            ui.add_enabled_ui(!sheet_protected, |ui| {
+                                format_checkbox(
+                                    ui,
+                                    tr("锁定", "Locked"),
+                                    &mut self.dialogs.format.fmt_state.locked,
+                                    locked_mixed,
+                                    &mut self.dialogs.format.fmt_touched.locked,
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "工作表启用保护后，禁止修改该区域单元格的内容、公式与格式。",
+                                            "Prevents editing cell contents, formulas, and formatting once sheet protection is enabled.",
+                                        ))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                format_checkbox(
+                                    ui,
+                                    tr("隐藏公式", "Hidden"),
+                                    &mut self.dialogs.format.fmt_state.hidden,
+                                    hidden_mixed,
+                                    &mut self.dialogs.format.fmt_touched.hidden,
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "工作表启用保护后，编辑栏隐藏公式表达式，仅在网格内显示计算结果。",
+                                            "Hides formulas in the formula bar once protected while still displaying calculated values.",
+                                        ))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                    );
+                                });
+                            });
+                            if sheet_protected {
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "工作表启用保护后，禁止修改该区域单元格的内容、公式与格式。",
-                                        "Prevents editing cell contents, formulas, and formatting once sheet protection is enabled.",
+                                        "当前工作表已启用保护，需先撤销工作表保护后才可修改「锁定」或「隐藏公式」。",
+                                        "Sheet protection is active. Unprotect the sheet before changing Locked or Hidden.",
                                     ))
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                                 );
-                            });
-                            ui.add_space(6.0);
-                            format_checkbox(
-                                ui,
-                                tr("隐藏公式", "Hidden"),
-                                &mut self.dialogs.format.fmt_state.hidden,
-                                hidden_mixed,
-                                &mut self.dialogs.format.fmt_touched.hidden,
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add_space(22.0);
-                                ui.label(
-                                    egui::RichText::new(tr(
-                                        "工作表启用保护后，编辑栏隐藏公式表达式，仅在网格内显示计算结果。",
-                                        "Hides formulas in the formula bar once protected while still displaying calculated values.",
-                                    ))
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text_weak),
-                                );
-                            });
+                            }
                         });
 
                         ui.add_space(8.0);

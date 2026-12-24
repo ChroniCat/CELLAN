@@ -464,8 +464,13 @@ impl SheetApp {
                         dest, styles, range.book(), clip_rect, &plan, streaming_cow,
                     )
                 }));
-        let preserve_protection_flags =
-            policy.op == TransferOpKind::PasteFormats && self.wb.sheet(si).protection.is_some();
+        let preserve_protection_flags = policy.writes_styles()
+            && self
+                .wb
+                .sheet(si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
         // Stream into a local CoW batch or a draft for the room transaction:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
@@ -605,6 +610,10 @@ impl SheetApp {
                     }
                 } else if !preserve_protection_flags {
                     dest_rows.clear(dst_sh, c, target_rect.3, &policy);
+                } else if policy.writes_cells() {
+                    for run in dest_rows.as_mapped().runs() {
+                        dst_sh.clear_cells_rect(run.phys_start, c, run.phys_end, target_rect.3);
+                    }
                 }
                 for (k, view) in policy
                     .writes_cells()
@@ -1210,7 +1219,19 @@ impl SheetApp {
         let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
 
         if let Some((src_si, ref src_keys)) = cut_keys {
+            let src_protected = self
+                .wb
+                .sheet(src_si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
+            let mut src_prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
             for &(rr, cc) in src_keys {
+                if src_protected {
+                    self.wb
+                        .clear_cell_preserving_protection(src_si, rr, cc, &mut src_prot_cache);
+                    continue;
+                }
                 self.wb.sheet_mut(src_si).set(rr, cc, Cell::default());
                 self.wb.sheet_mut(src_si).set_style(rr, cc, 0);
             }
