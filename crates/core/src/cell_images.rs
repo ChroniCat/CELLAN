@@ -186,7 +186,7 @@ fn append_xml(out: &mut String, fragment: &str) -> Result<()> {
 
 /// Collect literal IDs in native WPS and normalized formulas, including nested
 /// calls. False means that evaluation is needed to resolve a computed ID.
-pub(crate) fn referenced_ids(formula: &str, row: u32, col: u32, ids: &mut HashSet<String>) -> bool {
+pub fn referenced_ids(formula: &str, row: u32, col: u32, ids: &mut HashSet<String>) -> bool {
     fn visit(node: &Node, ids: &mut HashSet<String>) -> bool {
         match node {
             Node::Func(name, args) if name.as_str().rsplit('.').next() == Some("DISPIMG") => {
@@ -234,10 +234,352 @@ pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
 }
 
 /// Embedded image IDs that the formulas of one sheet reference.
-pub(crate) fn sheet_image_ids(book: &Workbook, si: usize) -> HashSet<String> {
+pub fn sheet_image_ids(book: &Workbook, si: usize) -> HashSet<String> {
     let mut ids = HashSet::new();
     collect_sheet_image_ids(book, si, &mut None, &mut ids);
     ids
+}
+
+/// Returns `true` when any formula in any sheet (or defined name) calls `DISPIMG`
+/// with a non-literal (computed/dynamic) image ID, so inactive `cell_image_catalog`
+/// entries may become active when inputs change and must not be deleted as orphans.
+pub fn has_dynamic_dispimg_formulas(book: &Workbook) -> bool {
+    let mut ids = HashSet::new();
+    for sh in &book.sheets {
+        if !sh.has_formulas() {
+            continue;
+        }
+        for (loc, cell) in sh.formula_cells() {
+            if let Some(fr) = cell.formula_ref()
+                && !referenced_ids(&fr.as_cow(), loc.row, loc.col, &mut ids)
+            {
+                return true;
+            }
+        }
+    }
+    for (_, _, formula) in &book.names {
+        if !referenced_ids(formula, 0, 0, &mut ids) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect embedded cell-image assets referenced by cells inside `rect` (optionally
+/// narrowed to sorted `visible_rows` and/or `visible_cols`) on sheet `si` of `book`.
+/// Resolves both literal (including nested `IF`/`IFERROR`) and computed `DISPIMG` calls.
+pub fn collect_range_assets(
+    book: &Workbook,
+    si: usize,
+    rect: (u32, u32, u32, u32),
+    visible_rows: Option<&[u32]>,
+    visible_cols: Option<&[u32]>,
+) -> Assets {
+    if book.cell_images.is_empty() {
+        return Assets::new();
+    }
+    let Some(sh) = book.sheets.get(si) else {
+        return Assets::new();
+    };
+    if !sh.has_formulas() {
+        return Assets::new();
+    }
+    let mut ids = HashSet::new();
+    let mut calc: Option<Calc<'_>> = None;
+    for (loc, view) in sh.iter_rect_views(rect) {
+        if let Some(rows) = visible_rows
+            && rows.binary_search(&loc.row).is_err()
+        {
+            continue;
+        }
+        if let Some(cols) = visible_cols
+            && cols.binary_search(&loc.col).is_err()
+        {
+            continue;
+        }
+        if let Some(fr) = view.formula_ref() {
+            let formula = fr.as_cow();
+            if !referenced_ids(&formula, loc.row, loc.col, &mut ids) {
+                calc.get_or_insert_with(|| Calc::new(book))
+                    .collect_image_ids(si, loc.row, loc.col, &mut ids);
+            }
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| book.cell_images.get(&id).cloned().map(|asset| (id, asset)))
+        .collect()
+}
+
+/// Deterministically allocate a valid, non-colliding `DISPIMG` image ID based on `base`.
+pub fn allocate_non_colliding_id(base: &str, used: &HashSet<String>) -> String {
+    let base = if base.is_empty() { "ID_IMG" } else { base };
+    for n in 2u32.. {
+        let suffix = format!("_{n}");
+        // Keep well under `crate::sync::MAX_SHORT_TEXT` (256 bytes) while preserving UTF-8 boundaries.
+        let max_base = 240usize.saturating_sub(suffix.len());
+        let mut prefix_end = base.len().min(max_base);
+        while prefix_end > 0 && !base.is_char_boundary(prefix_end) {
+            prefix_end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &base[..prefix_end]);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("u32 range exhausted while allocating image id")
+}
+
+fn encode_excel_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Rewrite string-literal first arguments of `DISPIMG(...)` / `_xlfn.DISPIMG(...)` calls
+/// inside `formula` according to `remap`, leaving all other strings and syntax untouched.
+pub fn rewrite_formula_image_ids(formula: &str, remap: &HashMap<String, String>) -> String {
+    if remap.is_empty()
+        || !formula
+            .as_bytes()
+            .windows(7)
+            .any(|s| s.eq_ignore_ascii_case(b"DISPIMG"))
+    {
+        return formula.to_owned();
+    }
+    let bytes = formula.as_bytes();
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut name = 0..0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                // Skip single-quoted sheet name (handling Excel `''` escapes) so a sheet name
+                // containing `"` (e.g. `='A"B'!C1 & DISPIMG("ID_A",1)`) cannot desync scanning.
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'\'') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                name = i..i;
+            }
+            b'"' => {
+                // Skip string literal (handling Excel `""` escapes).
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'"') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                name = i..i;
+            }
+            b'(' => {
+                let word = &bytes[name.clone()];
+                let tail = word.rsplit(|&b| b == b'.').next().unwrap_or(word);
+                i += 1;
+                name = i..i;
+                if tail.eq_ignore_ascii_case(b"DISPIMG") {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'"') {
+                        let lit_start = j;
+                        j += 1;
+                        let mut decoded = String::new();
+                        let mut closed = false;
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                if bytes.get(j + 1) == Some(&b'"') {
+                                    decoded.push('"');
+                                    j += 2;
+                                } else {
+                                    j += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            } else {
+                                let ch_start = j;
+                                j += 1;
+                                while j < bytes.len() && (bytes[j] & 0xC0) == 0x80 {
+                                    j += 1;
+                                }
+                                if let Ok(s) = std::str::from_utf8(&bytes[ch_start..j]) {
+                                    decoded.push_str(s);
+                                }
+                            }
+                        }
+                        if closed {
+                            let lit_end = j;
+                            let mut after = lit_end;
+                            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                                after += 1;
+                            }
+                            if matches!(bytes.get(after), Some(b',' | b')'))
+                                && let Some(new_id) = remap.get(&decoded)
+                            {
+                                replacements
+                                    .push((lit_start..lit_end, encode_excel_string_literal(new_id)));
+                            }
+                            i = lit_end;
+                            name = i..i;
+                        }
+                    }
+                }
+            }
+            b' ' | b'\t' => {
+                i += 1;
+            }
+            b if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') || b >= 0x80 => {
+                name = if name.end == i {
+                    name.start..i + 1
+                } else {
+                    i..i + 1
+                };
+                i += 1;
+            }
+            _ => {
+                i += 1;
+                name = i..i;
+            }
+        }
+    }
+    if replacements.is_empty() {
+        return formula.to_owned();
+    }
+    let mut out = String::with_capacity(formula.len() + 16);
+    let mut cursor = 0usize;
+    for (span, repl) in replacements {
+        out.push_str(&formula[cursor..span.start]);
+        out.push_str(&repl);
+        cursor = span.end;
+    }
+    out.push_str(&formula[cursor..]);
+    out
+}
+
+/// Rewrite literal `DISPIMG` image IDs across every formula cell on `sh`.
+pub fn rewrite_sheet_image_ids(sh: &mut crate::model::Sheet, remap: &HashMap<String, String>) {
+    if remap.is_empty() || !sh.has_formulas() {
+        return;
+    }
+    let mut updates: Vec<(u32, u32, crate::model::Cell, bool)> = Vec::new();
+    for (loc, view) in sh.formula_cells() {
+        if let Some(fr) = view.formula_ref() {
+            let old_f = fr.as_cow();
+            let new_f = rewrite_formula_image_ids(&old_f, remap);
+            if new_f != old_f.as_ref() {
+                let mut cell = view.to_cell();
+                cell.formula = Some(Arc::from(new_f));
+                let declared = sh.is_declared_dynamic_formula(loc.row, loc.col);
+                updates.push((loc.row, loc.col, cell, declared));
+            }
+        }
+    }
+    for (r, c, cell, declared) in updates {
+        sh.set_with_dynamic_declaration(r, c, cell, declared);
+    }
+}
+
+/// Import `needed_ids` from `src_assets` into workbook image collections with deterministic
+/// ID-collision remapping, removing imported IDs from `retired_cell_images` and recording
+/// them in `cell_image_catalog`.
+///
+/// Returns `(remap, newly_added_ids)` where `remap` maps original IDs that collided with
+/// different assets in `cell_images` to their freshly allocated IDs, and `newly_added_ids`
+/// lists IDs newly inserted into `cell_images`.
+pub fn import_cell_images_into_collections(
+    cell_images: &mut Assets,
+    cell_image_catalog: &mut std::collections::BTreeSet<String>,
+    retired_cell_images: &mut std::collections::BTreeSet<String>,
+    src_assets: &Assets,
+    needed_ids: &HashSet<String>,
+) -> (HashMap<String, String>, Vec<String>) {
+    let mut remap = HashMap::new();
+    let mut newly_added = Vec::new();
+    if needed_ids.is_empty() || src_assets.is_empty() {
+        return (remap, newly_added);
+    }
+    let mut used: HashSet<String> = cell_images
+        .keys()
+        .chain(cell_image_catalog.iter())
+        .chain(retired_cell_images.iter())
+        .chain(needed_ids.iter())
+        .cloned()
+        .collect();
+    let sorted_ids: std::collections::BTreeSet<&String> = needed_ids.iter().collect();
+    for id in sorted_ids {
+        let Some(asset) = src_assets.get(id) else {
+            continue;
+        };
+        if !valid_asset(id, asset) {
+            continue;
+        }
+        match cell_images.get(id) {
+            Some(existing) if existing == asset => {
+                retired_cell_images.remove(id);
+                cell_image_catalog.insert(id.clone());
+            }
+            Some(_) => {
+                let new_id = allocate_non_colliding_id(id, &used);
+                used.insert(new_id.clone());
+                retired_cell_images.remove(&new_id);
+                cell_image_catalog.insert(new_id.clone());
+                cell_images.insert(new_id.clone(), asset.clone());
+                remap.insert(id.clone(), new_id.clone());
+                newly_added.push(new_id);
+            }
+            None => {
+                retired_cell_images.remove(id);
+                cell_image_catalog.insert(id.clone());
+                cell_images.insert(id.clone(), asset.clone());
+                newly_added.push(id.clone());
+            }
+        }
+    }
+    (remap, newly_added)
+}
+
+/// Import `needed_ids` from `src_assets` into `dst` with deterministic ID-collision remapping,
+/// removing imported IDs from `dst.retired_cell_images` and recording them in `dst.cell_image_catalog`.
+///
+/// Returns `(remap, newly_added_ids)` where `remap` maps original IDs that collided with
+/// different assets in `dst` to their freshly allocated IDs, and `newly_added_ids` lists IDs
+/// newly inserted into `dst.cell_images`.
+pub fn import_cell_images_into_workbook(
+    dst: &mut Workbook,
+    src_assets: &Assets,
+    needed_ids: &HashSet<String>,
+) -> (HashMap<String, String>, Vec<String>) {
+    import_cell_images_into_collections(
+        &mut dst.cell_images,
+        &mut dst.cell_image_catalog,
+        &mut dst.retired_cell_images,
+        src_assets,
+        needed_ids,
+    )
 }
 
 fn collect_sheet_image_ids<'a>(
@@ -246,12 +588,25 @@ fn collect_sheet_image_ids<'a>(
     calc: &mut Option<Calc<'a>>,
     ids: &mut HashSet<String>,
 ) {
+    let mut computed = false;
     for (loc, cell) in book.sheets[si].formula_cells() {
         if let Some(fr) = cell.formula_ref()
             && !referenced_ids(&fr.as_cow(), loc.row, loc.col, ids)
         {
+            computed = true;
             calc.get_or_insert_with(|| Calc::new(book))
                 .collect_image_ids(si, loc.row, loc.col, ids);
+        }
+    }
+    // A computed number shows one picture now and another once its input changes. Keep every
+    // picture whose number is listed on this sheet.
+    if computed && !book.cell_images.is_empty() {
+        for (_, cell) in book.sheets[si].iter() {
+            if let Some(id) = cell.value.as_str()
+                && book.cell_images.contains_key(id)
+            {
+                ids.insert(id.to_string());
+            }
         }
     }
 }

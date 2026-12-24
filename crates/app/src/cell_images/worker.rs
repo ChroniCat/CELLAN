@@ -343,21 +343,21 @@ pub(crate) fn load_and_prepare_image(
 fn prepare_image_bytes(
     raw: Vec<u8>,
     max_dim_px: Option<u32>,
-    floating_compat: bool,
+    _office_compat: bool,
 ) -> Result<(Vec<u8>, String, u32, u32)> {
     let (format, ext, w, h) = probe_image_bytes(&raw)?;
     let needs_downscale = max_dim_px.is_some_and(|cap| cap > 0 && (w > cap || h > cap));
-    let needs_floating_transcode = floating_compat
-        && matches!(
-            format,
-            image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico
-        );
+    // 无论浮动图还是单元格内嵌图，WebP/TIFF/ICO 均统一转码为 PNG 以确保 Excel/WPS/PDF 兼容。
+    let needs_compat_transcode = matches!(
+        format,
+        image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico
+    );
 
-    if !needs_downscale && !needs_floating_transcode {
+    if !needs_downscale && !needs_compat_transcode {
         return Ok((raw, ext.to_owned(), w, h));
     }
 
-    let mut decoded = image::load_from_memory(&raw).context("图片解码失败")?;
+    let mut decoded = super::decode_image_for_transcode(&raw, Some(format)).context("图片解码失败")?;
     if let Some(cap) = max_dim_px
         && cap > 0
         && (decoded.width() > cap || decoded.height() > cap)
@@ -387,11 +387,11 @@ fn bake_floating_transform(
     let quarter_turns = ((norm_rot / 90.0).round() as i32).rem_euclid(4);
     let has_rot = norm_rot > 0.5 && norm_rot < 359.5;
     if !has_crop && !has_rot {
-        return prepare_image_bytes(raw, None, false);
+        return prepare_image_bytes(raw, None, true);
     }
 
     let (format, _, _, _) = probe_image_bytes(&raw)?;
-    let mut img = image::load_from_memory(&raw).context("图片解码失败")?;
+    let mut img = super::decode_image_for_transcode(&raw, Some(format)).context("图片解码失败")?;
     if has_crop {
         let (w, h) = img.dimensions();
         let u0 = crop[0].clamp(0.0, 0.9);
@@ -505,7 +505,7 @@ pub(crate) fn spawn_match_decode_job(
 
         for (target_coord, path, file_name) in matched {
             ensure!(!ctl.is_cancelled(), "已取消批量插图");
-            match load_and_prepare_image(&path, opts.max_dim_px, is_floating) {
+            match load_and_prepare_image(&path, opts.max_dim_px, true) {
                 Ok((bytes, ext, w, h)) => {
                     if is_floating && in_collab && bytes.len() > MAX_COLLAB_SINGLE_PIC_BYTES {
                         failed_items.push((
@@ -751,7 +751,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     let prepared = if opts.bake_transform {
                         bake_floating_transform(raw, pic.crop, pic.rot_deg)
                     } else {
-                        prepare_image_bytes(raw, None, false)
+                        prepare_image_bytes(raw, None, true)
                     };
                     match prepared {
                         Ok((bytes, ext, w, h)) => {

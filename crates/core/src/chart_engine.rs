@@ -2945,6 +2945,9 @@ pub fn switch_row_column(
     styles: Option<&StyleTable>,
     sys: DateSystem,
 ) -> bool {
+    if !chart.pivot_source.is_empty() {
+        return false;
+    }
     let resolved = if !chart.source_range.is_empty() {
         crate::charts::parse_ref_rect(&chart.source_range)
     } else {
@@ -2954,10 +2957,10 @@ pub fn switch_row_column(
         return false;
     };
     let sh = match sheet_opt.as_deref() {
-        Some(n) => sheets
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(n))
-            .or_else(|| sheets.get(default_sheet_idx)),
+        Some(n) if !n.contains('[') && !n.contains(']') => {
+            sheets.iter().find(|s| s.name.eq_ignore_ascii_case(n))
+        }
+        Some(_) => None,
         None => sheets.get(default_sheet_idx),
     };
     let Some(sheet) = sh else {

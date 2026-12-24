@@ -1592,7 +1592,6 @@ pub(crate) fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32)) -> (u32, u32, Vec<u8>) {
-    let sh = wb.sheet(si);
     let (r1, c1, mut r2, mut c2) = (
         rect.0.min(rect.2),
         rect.1.min(rect.3),
@@ -1602,11 +1601,21 @@ fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32
     // 避免超大图导致 OOM：最多截取 60 行 × 30 列
     r2 = r2.min(r1 + 59);
     c2 = c2.min(c1 + 29);
+    render_sheet_lines_to_rgba(wb, si, (r1..=r2).collect(), (c1..=c2).collect())
+}
 
-    let cols: Vec<u32> = (c1..=c2)
+/// `rows` and `cols` are absolute and may have gaps (several copied areas).
+fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut cols: Vec<u32>) -> (u32, u32, Vec<u8>) {
+    let sh = wb.sheet(si);
+    rows.truncate(60);
+    cols.truncate(30);
+    let (r1, c1) = (rows.first().copied().unwrap_or(0), cols.first().copied().unwrap_or(0));
+    let cols: Vec<u32> = cols
+        .into_iter()
         .filter(|c| !sh.hidden_cols.contains(c) && sh.cols.size(*c) > 0.5)
         .collect();
-    let rows: Vec<u32> = (r1..=r2)
+    let rows: Vec<u32> = rows
+        .into_iter()
         .filter(|r| !sh.hidden_rows.contains(r) && !sh.hidden_rows_user.contains(r) && sh.rows.size(*r) > 0.5)
         .collect();
     let cols = if cols.is_empty() { vec![c1] } else { cols };
@@ -1859,7 +1868,13 @@ impl SheetApp {
 
     fn render_clip_cells_to_rgba(&self, clip: &Clip) -> (u32, u32, Vec<u8>) {
         if let Some(range) = &clip.deferred {
-            return render_sheet_rect_to_rgba(range.book(), 0, clip.rect);
+            let (r1, c1, r2, c2) = clip.rect;
+            return render_sheet_lines_to_rgba(
+                range.book(),
+                0,
+                clip.source_rows.as_ref().map_or_else(|| (r1..=r2).take(60).collect(), |rows| rows.iter().copied().take(60).collect()),
+                clip.source_cols.as_ref().map_or_else(|| (c1..=c2).take(30).collect(), |cols| cols.iter().copied().take(30).collect()),
+            );
         }
         if clip.source_rows.is_none() && clip.sheet < self.wb.sheets.len() && !clip.cells().is_empty() {
             return self.render_range_to_rgba(clip.sheet, clip.rect);
@@ -2578,7 +2593,12 @@ impl SheetApp {
         }) {
             return;
         }
-        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs || change_widths);
+        let carries_cell_images = !values_only_rich
+            && mode != PasteMode::Formats
+            && deferred_remap.as_ref().is_some_and(|range| !range.cell_images().is_empty());
+        let room_original = self.room_paste_original(
+            carry_cf || carry_dv || carry_runs || change_widths || carries_cell_images,
+        );
         self.wb.styles = paste_styles;
         let before_rules = (carry_cf || carry_dv || change_widths).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
@@ -2731,6 +2751,7 @@ impl SheetApp {
             before: paste_before,
             popup_open: false,
         });
+        let img_stage = cross_book.as_ref().and_then(|cb| self.stage_cross_book_cell_images(cb));
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste_with_badge(original, false, false, badge);
             if submitted && let Some(cb) = cross_book {
@@ -2761,7 +2782,15 @@ impl SheetApp {
             let changes = sheetcore::undo::finish(txn,self.wb.sheet(si));
             before_runs.record(self,label,changes);
         }
-        if self.undo.top_undo_id() != undo_id_before {
+        let committed = self.undo.top_undo_id();
+        if let Some(stage) = img_stage {
+            if committed != undo_id_before {
+                self.finalize_staged_cell_images(committed.unwrap_or(0), stage);
+            } else {
+                self.rollback_staged_cell_images(stage);
+            }
+        }
+        if committed != undo_id_before {
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }

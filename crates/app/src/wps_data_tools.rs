@@ -440,22 +440,31 @@ impl SheetApp {
             sheets
         };
         let prev_styles = self.wb.styles.clone();
-        let sheets = sheetcore::sheet_split::settle_sheets(
+        let prev_catalog = self.wb.cell_image_catalog.clone();
+        let prev_retired = self.wb.retired_cell_images.clone();
+        let mut settled = sheetcore::sheet_split::settle_sheets(
             sheets,
             styles,
             &self.wb.sheets,
             &mut self.wb.styles,
         );
-        let mut added_images = Vec::new();
-        for (id, image) in images {
-            if !self.wb.cell_images.contains_key(&id) {
-                added_images.push(id.clone());
-                self.wb.cell_images.insert(id, image);
+        let needed_ids: std::collections::HashSet<String> = images.keys().cloned().collect();
+        let (img_remap, added_images) =
+            sheetcore::cell_images::import_cell_images_into_collections(
+                &mut self.wb.cell_images,
+                &mut self.wb.cell_image_catalog,
+                &mut self.wb.retired_cell_images,
+                &images,
+                &needed_ids,
+            );
+        if !img_remap.is_empty() {
+            for sh in &mut settled {
+                sheetcore::cell_images::rewrite_sheet_image_ids(sh, &img_remap);
             }
         }
         let outcome = self.execute_local_tx(
             sheetcore::tx::TxIntent::from_sheet_tab(
-                sheetcore::tx::SheetTabIntent::AppendMany { sheets },
+                sheetcore::tx::SheetTabIntent::AppendMany { sheets: settled },
             ),
             Some(label.into()),
             (self.sheet_idx, self.sel.0, self.sel.1),
@@ -467,6 +476,8 @@ impl SheetApp {
                 // palette/assets by value and re-interns them upon host confirmation.
                 if entry_id == 0 {
                     self.wb.styles = prev_styles;
+                    self.wb.cell_image_catalog = prev_catalog;
+                    self.wb.retired_cell_images = prev_retired;
                     for id in added_images {
                         self.wb.cell_images.remove(&id);
                     }
@@ -477,6 +488,8 @@ impl SheetApp {
             }
             Err(e) => {
                 self.wb.styles = prev_styles;
+                self.wb.cell_image_catalog = prev_catalog;
+                self.wb.retired_cell_images = prev_retired;
                 for id in added_images {
                     self.wb.cell_images.remove(&id);
                 }
@@ -2705,5 +2718,101 @@ mod tests {
         rp.settle(&app.split_view());
         let r2 = rp.work_counts();
         assert!(r2.0 > r1.0 && r2.1 > r1.1, "ReshapePanel must re-scan on date_system change");
+    }
+
+    #[test]
+    fn m11_wps_data_tools_reintroduced_images_clear_retired_update_catalog_and_rollback_cleanly() {
+        let _env = crate::test_env::TestEnv::new("m11-wps-data-tools-retired");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.retired_cell_images.insert("IMG_REINTRO".into());
+        let existing_dup = sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 1, 1, 1, 1]),
+            ext: "png".into(),
+            alt: "existing".into(),
+            width: 4,
+            height: 4,
+        };
+        app.wb.cell_images.insert("IMG_DUP".into(), existing_dup.clone());
+        app.wb.cell_image_catalog.insert("IMG_DUP".into());
+
+        let mut incoming_images = sheetcore::cell_images::Assets::new();
+        incoming_images.insert(
+            "IMG_REINTRO".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 2, 2, 2, 2]),
+                ext: "png".into(),
+                alt: "reintro".into(),
+                width: 4,
+                height: 4,
+            },
+        );
+        incoming_images.insert(
+            "IMG_DUP".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 3, 3, 3, 3]),
+                ext: "png".into(),
+                alt: "new-dup".into(),
+                width: 4,
+                height: 4,
+            },
+        );
+        let mut sh = sheetcore::Sheet::new("ToolOut");
+        sh.set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("IMG_REINTRO",1)"#.into()),
+            },
+        );
+        sh.set(
+            1,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("IMG_DUP",1)"#.into()),
+            },
+        );
+
+        // 1) Failed commit (empty sheets -> NoOp) must restore retired_cell_images & catalog cleanly!
+        let styles = sheetcore::style::StyleTable::default();
+        assert!(
+            app.commit_settled_tool_sheets(
+                Vec::new(),
+                &styles,
+                incoming_images.clone(),
+                "失败回滚",
+                "失败",
+                "ok".into(),
+            )
+            .is_err()
+        );
+        assert!(app.wb.retired_cell_images.contains("IMG_REINTRO"));
+        assert!(!app.wb.cell_images.contains_key("IMG_REINTRO"));
+        assert!(!app.wb.cell_image_catalog.contains("IMG_REINTRO"));
+        assert!(!app.wb.cell_images.contains_key("IMG_DUP_2"));
+
+        // 2) Successful commit clears retired_cell_images, updates catalog, and remaps colliding ID.
+        app.commit_settled_tool_sheets(
+            vec![sh],
+            &styles,
+            incoming_images,
+            "工具导入",
+            "失败",
+            "ok".into(),
+        )
+        .unwrap();
+        assert!(!app.wb.retired_cell_images.contains("IMG_REINTRO"));
+        assert!(app.wb.cell_images.contains_key("IMG_REINTRO"));
+        assert!(app.wb.cell_image_catalog.contains("IMG_REINTRO"));
+        assert_eq!(app.wb.cell_images.get("IMG_DUP"), Some(&existing_dup));
+        assert_eq!(
+            app.wb.cell_images.get("IMG_DUP_2").map(|i| i.alt.as_str()),
+            Some("new-dup")
+        );
+        assert!(app.wb.cell_image_catalog.contains("IMG_DUP_2"));
+        let added = app.wb.sheets.last().unwrap();
+        assert_eq!(added.formula_of(1, 0), Some(r#"=DISPIMG("IMG_DUP_2",1)"#));
     }
 }

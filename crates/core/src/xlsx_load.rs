@@ -2636,6 +2636,9 @@ fn parse_section(
                             here.0 < crate::sync::MAX_ROWS && here.1 < crate::sync::MAX_COLS,
                             "单元格坐标越界"
                         );
+                        if let Some(v) = vm {
+                            dst.sheet.rich_vm.insert(CellRef::new(here.0, here.1), v);
+                        }
                         if let Some(raw_xf) = xf {
                             if let Some(lookup) = style_lookup {
                                 let (id, is_non_canon) = lookup.resolve_with_flag(raw_xf);

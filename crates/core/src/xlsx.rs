@@ -2804,6 +2804,7 @@ pub struct SaveReceipt {
     pub cleared_audit: bool,
     ooxml_committed_compaction: crate::workbook_slim::SaveCompactionFlags,
     ooxml_committed_cell_images_dirty: bool,
+    ooxml_committed_retired_cell_images: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -3372,6 +3373,14 @@ impl SaveReceipt {
             }
             if self.ooxml_committed_cell_images_dirty {
                 wb.cell_images_dirty = false;
+            }
+            if !self.ooxml_committed_retired_cell_images.is_empty() {
+                for id in &self.ooxml_committed_retired_cell_images {
+                    wb.retired_cell_images.remove(id);
+                }
+            }
+            if !wb.retired_cell_images.is_empty() {
+                wb.dirty = true;
             }
         }
         (package_template, package_current, displaced_xlsb_baseline)
@@ -4081,6 +4090,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         cleared_audit: wb.audit.strip_on_save,
         ooxml_committed_compaction: wb.save_compaction,
         ooxml_committed_cell_images_dirty: wb.cell_images_dirty,
+        ooxml_committed_retired_cell_images: wb.retired_cell_images.clone(),
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
             let charts = sheet.charts.iter().enumerate().map(|(i, chart)| {
                 let created = write.created_charts.get(&(sheet.identity, i)).map(|(part, drawing)| (chart.clone(), part.clone(), drawing.clone()));
@@ -9430,7 +9440,10 @@ fn save_plain_at(
                     if sheet.charts.iter().any(|c| c.part == *part) {
                         continue;
                     }
-                    let _ = crate::chart_write::delete_chart(path, drawing, part);
+                    must_save!(
+                        "chart-delete",
+                        crate::chart_write::delete_chart(path, drawing, part)
+                    );
                 }
                 // 2. 更新当前基准包内已有图表的锚点、内容、引用、pivotSource 或过期缓存
                 for ch in &sheet.charts {
@@ -9466,7 +9479,11 @@ fn save_plain_at(
                                 &sheet.name,
                                 &edited_sheets,
                             );
-                        if !ch.ref_fixes.is_empty() || sheet.charts_dirty || linked_data_edited {
+                        let update_refs = !ch.ref_fixes.is_empty()
+                            || (ch.content_dirty
+                                && (ch.is_chartex
+                                    || matches!(ch.kind, crate::charts::ChartKind::Unknown)));
+                        if update_refs || sheet.charts_dirty || linked_data_edited {
                             must_save!(
                                 "chart-refs",
                                 crate::chart_write::patch_existing_chart_in_place(
@@ -9474,7 +9491,7 @@ fn save_plain_at(
                                     wb,
                                     &sheet.name,
                                     ch,
-                                    !ch.ref_fixes.is_empty(),
+                                    update_refs,
                                     sheet.charts_dirty,
                                     linked_data_edited,
                                     &edited_sheets,
@@ -9995,10 +10012,9 @@ fn save_plain_at(
             .iter()
             .enumerate()
             .filter(|(_, ch)| {
-                ch.part.is_empty()
-                    || (!base_zip_parts.contains(&ch.part)
-                        && !ch.is_chartex
-                        && !matches!(ch.kind, crate::charts::ChartKind::Unknown))
+                !matches!(ch.kind, crate::charts::ChartKind::Unknown)
+                    && (ch.part.is_empty()
+                        || (!base_zip_parts.contains(&ch.part) && !ch.is_chartex))
             })
             .collect();
         if !new_charts.is_empty() {

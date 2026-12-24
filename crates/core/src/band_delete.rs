@@ -555,6 +555,11 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
                     });
             }
         }
+        for tb in sheet.textboxes.iter_mut() {
+            if tb.rewrite_textlink(&rewrite) {
+                sheet.textboxes_dirty = true;
+            }
+        }
         for sp in sheet.sparklines.iter_mut() {
             let rect = norm_rect(sp.rect);
             if sparkline_reads(sp, si == sheet_idx, &target)

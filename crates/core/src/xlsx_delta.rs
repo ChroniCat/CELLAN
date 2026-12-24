@@ -34,6 +34,7 @@ pub(crate) struct SourceCells {
     pub(super) row_styles: crate::model::AxisStyles,
     pub(super) col_styles: crate::model::AxisStyles,
     pub(super) rich: crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
+    pub(crate) rich_vm: crate::model::CellMetadata<CellRef, u32>,
     pub(super) arrays: Arc<Vec<(CellRef, Rect)>>,
     pub(super) spill_shapes: crate::model::CellMetadata<CellRef, (u32, u32)>,
     pub(super) spilled: crate::model::CellSet<CellRef>,
@@ -451,6 +452,7 @@ impl SourceCells {
     ) -> bool {
         self.styles == sheet.styles
             && self.rich == sheet.rich
+            && self.rich_vm == sheet.rich_vm
             && self.arrays.as_ref() == &sheet.arrays
             && self.spill_shapes == sheet.saved_spill_shapes()
             && self.spilled == sheet.spilled
@@ -686,6 +688,7 @@ impl SourceCells {
             row_styles: sheet.row_styles.clone(),
             col_styles: sheet.col_styles.clone(),
             rich: sheet.rich.clone(),
+            rich_vm: sheet.rich_vm.clone(),
             arrays: Arc::new(sheet.arrays.clone()),
             spill_shapes: sheet.saved_spill_shapes(),
             spilled: sheet.spilled.clone(),

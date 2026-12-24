@@ -500,6 +500,7 @@ fn build_double_slash_lines(
         wrap: true,
         shadow: false,
         lock_aspect: false,
+        ..Default::default()
     };
 
     let id1 = next_id;

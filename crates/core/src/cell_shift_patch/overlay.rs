@@ -3359,16 +3359,30 @@ impl CellShiftOverlay {
                         && crate::pic::MediaDigest::of_arc(&img.data).sha256 == m.sha256
                 })
             });
+            let mut unretired = false;
+            for m in metas {
+                unretired |= wb.retired_cell_images.remove(&m.id);
+            }
             let desired_catalog: std::collections::BTreeSet<String> =
                 wb.cell_images.keys().cloned().collect();
-            if wb.cell_images.len() != prev_len || wb.cell_image_catalog != desired_catalog {
+            if wb.cell_images.len() != prev_len
+                || wb.cell_image_catalog != desired_catalog
+                || unretired
+            {
                 wb.cell_image_catalog = desired_catalog;
                 changed = true;
             }
         } else if let Some(assets) = &self.cell_images {
+            let mut unretired = false;
+            for id in assets.keys() {
+                unretired |= wb.retired_cell_images.remove(id);
+            }
             let desired_catalog: std::collections::BTreeSet<String> =
                 assets.keys().cloned().collect();
-            if wb.cell_images != *assets || wb.cell_image_catalog != desired_catalog {
+            if wb.cell_images != *assets
+                || wb.cell_image_catalog != desired_catalog
+                || unretired
+            {
                 wb.cell_image_catalog = desired_catalog;
                 wb.cell_images.clone_from(assets);
                 changed = true;
@@ -3517,11 +3531,16 @@ impl CellShiftOverlay {
                 }
                 // 2. Charts + deleted_charts full convergence (preserving ChartUid / ref_fixes)
                 if let Some(want_charts) = &src.charts {
+                    let chart_matches_live = |w: &PortableChart, l: &crate::charts::Chart| {
+                        w.matches_live(l)
+                            && w.title_ref == l.title_ref
+                            && w.extra_refs == l.extra_refs
+                    };
                     let charts_same = dst.charts.len() == want_charts.len()
                         && want_charts
                             .iter()
                             .zip(dst.charts.iter())
-                            .all(|(w, l)| w.matches_live(l));
+                            .all(|(w, l)| chart_matches_live(w, l));
                     let del_same = dst.deleted_charts == src.deleted_charts;
                     if charts_same && del_same {
                         // Even when semantically equal, stamp host-persisted (part, drawing) onto
@@ -3557,14 +3576,16 @@ impl CellShiftOverlay {
                                 live_before
                                     .iter()
                                     .enumerate()
-                                    .position(|(i, l)| !used[i] && w.matches_live(l))
+                                    .position(|(i, l)| !used[i] && chart_matches_live(w, l))
                             });
                             if let Some(mi) = matched_idx {
                                 used[mi] = true;
                                 let live = &live_before[mi];
                                 let live_p = PortableChart::from_chart(live);
-                                let content_same = w.same_chart_content(&live_p);
-                                if w.matches_live(live) {
+                                let content_same = w.same_chart_content(&live_p)
+                                    && w.title_ref == live.title_ref
+                                    && w.extra_refs == live.extra_refs;
+                                if chart_matches_live(w, live) {
                                     let mut kept = live.clone();
                                     if !w.part.is_empty() && kept.part.is_empty() {
                                         kept.part.clone_from(&w.part);
@@ -3589,6 +3610,64 @@ impl CellShiftOverlay {
                                         ch.ref_fixes.clone_from(&live.ref_fixes);
                                         PortableChart::preserve_live_series_cache(&mut ch, live);
                                     } else {
+                                        if !live.part.is_empty() || !ch.part.is_empty() {
+                                            ch.ref_fixes.clone_from(&live.ref_fixes);
+                                            for (old, new) in [
+                                                (&live.title_ref, &ch.title_ref),
+                                                (&live.x_axis.title_ref, &ch.x_axis.title_ref),
+                                                (&live.y_axis.title_ref, &ch.y_axis.title_ref),
+                                                (&live.y2_axis.title_ref, &ch.y2_axis.title_ref),
+                                            ] {
+                                                if old != new {
+                                                    ch.ref_fixes.push((old.clone(), new.clone()));
+                                                }
+                                            }
+                                            for (ls, cs) in live.series.iter().zip(&ch.series) {
+                                                for (old, new) in [
+                                                    (&ls.name_ref, &cs.name_ref),
+                                                    (&ls.cat_ref, &cs.cat_ref),
+                                                    (&ls.val_ref, &cs.val_ref),
+                                                    (&ls.size_ref, &cs.size_ref),
+                                                ] {
+                                                    if old != new {
+                                                        ch.ref_fixes
+                                                            .push((old.clone(), new.clone()));
+                                                    }
+                                                }
+                                                for (old_eb, new_eb) in ls
+                                                    .raw_custom_err_bars
+                                                    .iter()
+                                                    .zip(&cs.raw_custom_err_bars)
+                                                {
+                                                    crate::charts::push_xml_fragment_ref_fixes(
+                                                        &mut ch.ref_fixes,
+                                                        old_eb,
+                                                        new_eb,
+                                                        "numRef",
+                                                    );
+                                                }
+                                                if ls.raw_ser_ext != cs.raw_ser_ext
+                                                    && (ls.raw_ser_ext.contains("datalabelsRange")
+                                                        || cs
+                                                            .raw_ser_ext
+                                                            .contains("datalabelsRange"))
+                                                {
+                                                    crate::charts::push_xml_fragment_ref_fixes(
+                                                        &mut ch.ref_fixes,
+                                                        &ls.raw_ser_ext,
+                                                        &cs.raw_ser_ext,
+                                                        "datalabelsRange",
+                                                    );
+                                                }
+                                            }
+                                            for (old, new) in
+                                                live.extra_refs.iter().zip(&ch.extra_refs)
+                                            {
+                                                if old != new {
+                                                    ch.ref_fixes.push((old.clone(), new.clone()));
+                                                }
+                                            }
+                                        }
                                         refresh_indices.push(next_charts.len());
                                     }
                                     next_charts.push(ch);

@@ -44,6 +44,10 @@ mod format_contracts;
 mod gap10_objects_io_commands;
 #[path = "load_diag.rs"]
 mod load_diag;
+#[path = "ocr_canvas_rereview.rs"]
+mod ocr_canvas_rereview;
+#[path = "ocr_shapes_media_roundtrip_fixes.rs"]
+mod ocr_shapes_media_roundtrip_fixes;
 #[path = "page_setup.rs"]
 mod page_setup;
 #[path = "password_files.rs"]

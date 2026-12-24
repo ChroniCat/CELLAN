@@ -144,6 +144,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         charts,
         protected_ranges,
         rich,
+        rich_vm,
+        overwritten_vm: _, // dropped by `coordinates_shifted`
         hyperlinks,
         sparklines,
         textboxes,
@@ -283,6 +285,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_participant(protected_ranges, CoordParticipant::ScenariosAndProtectedRanges);
     assert_field_policy(rich, FieldCoordPolicy::CoordBound);
     assert_field_participant(rich, CoordParticipant::RichAndHyperlinks);
+    assert_field_policy(rich_vm, FieldCoordPolicy::CoordBound);
+    assert_field_participant(rich_vm, CoordParticipant::CellsAndStyles);
     assert_field_policy(hyperlinks, FieldCoordPolicy::CoordBound);
     assert_field_participant(hyperlinks, CoordParticipant::RichAndHyperlinks);
     assert_field_policy(sparklines, FieldCoordPolicy::CoordBound);

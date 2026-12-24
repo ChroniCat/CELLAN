@@ -18,6 +18,11 @@ enum Location {
     TableCalcCol(u64, usize, String),
     Chart(u64, usize, usize, usize),
     ChartSource(u64, usize),
+    ChartTitle(u64, usize, u8),
+    ChartExtraRef(u64, usize, usize),
+    ChartRawErrBar(u64, usize, usize, usize, usize),
+    ChartRawExt(u64, usize, usize, usize),
+    TextBoxLink(u64, usize),
     Hyperlink(u64, u32, u32),
     Spark(u64, u32, u32, (u32, u32, u32, u32)),
     Source((u32, u32, u32, u32)),
@@ -629,6 +634,7 @@ struct ForeignMetaFlags {
     cf: bool,
     tables: bool,
     charts: bool,
+    textboxes: bool,
     hyperlinks: bool,
     sparklines: bool,
 }
@@ -713,12 +719,80 @@ fn visit_foreign_sheet_metadata(
                     charts_changed = true;
                 }
             }
+            for (ei, raw) in series.raw_custom_err_bars.iter().enumerate() {
+                if may_mention_foreign_sheet(raw, target_name, fast_filter_ok) {
+                    for (fi, f) in
+                        crate::charts::extract_xml_fragment_formulas(raw, "numRef")
+                            .into_iter()
+                            .enumerate()
+                    {
+                        if changes(&f) {
+                            if !emit(
+                                Location::ChartRawErrBar(id, i, j, ei, fi),
+                                RefText::Str(&f),
+                            ) {
+                                return None;
+                            }
+                            charts_changed = true;
+                        }
+                    }
+                }
+            }
+            if !series.raw_ser_ext.is_empty()
+                && series.raw_ser_ext.contains("datalabelsRange")
+                && may_mention_foreign_sheet(&series.raw_ser_ext, target_name, fast_filter_ok)
+            {
+                for (fi, f) in crate::charts::extract_xml_fragment_formulas(
+                    &series.raw_ser_ext,
+                    "datalabelsRange",
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    if changes(&f) {
+                        if !emit(Location::ChartRawExt(id, i, j, fi), RefText::Str(&f)) {
+                            return None;
+                        }
+                        charts_changed = true;
+                    }
+                }
+            }
         }
         if !chart.source_range.is_empty() && changes(&chart.source_range) {
             if !emit(Location::ChartSource(id, i), RefText::Str(&chart.source_range)) {
                 return None;
             }
             charts_changed = true;
+        }
+        for (slot, text) in [
+            (0u8, &chart.title_ref),
+            (1u8, &chart.x_axis.title_ref),
+            (2u8, &chart.y_axis.title_ref),
+            (3u8, &chart.y2_axis.title_ref),
+        ] {
+            if !text.is_empty() && changes(text) {
+                if !emit(Location::ChartTitle(id, i, slot), RefText::Str(text)) {
+                    return None;
+                }
+                charts_changed = true;
+            }
+        }
+        for (ei, text) in chart.extra_refs.iter().enumerate() {
+            if !text.is_empty() && changes(text) {
+                if !emit(Location::ChartExtraRef(id, i, ei), RefText::Str(text)) {
+                    return None;
+                }
+                charts_changed = true;
+            }
+        }
+    }
+    let mut textboxes_changed = false;
+    for (ti, tb) in sheet.textboxes.iter().enumerate() {
+        if !tb.textlink.is_empty() && changes(&tb.textlink) {
+            if !emit(Location::TextBoxLink(id, ti), RefText::Str(&tb.textlink)) {
+                return None;
+            }
+            textboxes_changed = true;
         }
     }
     let mut hyperlinks_changed = false;
@@ -759,6 +833,7 @@ fn visit_foreign_sheet_metadata(
         cf: cf_changed,
         tables: tables_changed,
         charts: charts_changed,
+        textboxes: textboxes_changed,
         hyperlinks: hyperlinks_changed,
         sparklines: sparklines_ref_target,
     })
@@ -949,6 +1024,7 @@ fn visit<'w>(
             let dv = meta.dv.then(|| sheet.dv.clone());
             let tables = meta.tables.then(|| sheet.tables.clone());
             let charts = meta.charts.then(|| sheet.charts.clone());
+            let textboxes = meta.textboxes.then(|| sheet.textboxes.clone());
             let sparklines = meta.sparklines.then(|| sheet.sparklines.clone());
             let hyperlinks = meta.hyperlinks.then(|| sheet.hyperlinks.clone());
             if !foreign_cells.is_empty()
@@ -956,6 +1032,7 @@ fn visit<'w>(
                 || dv.is_some()
                 || tables.is_some()
                 || charts.is_some()
+                || textboxes.is_some()
                 || sparklines.is_some()
                 || hyperlinks.is_some()
             {
@@ -967,6 +1044,7 @@ fn visit<'w>(
                     dv,
                     tables,
                     charts,
+                    textboxes,
                     sparklines,
                     hyperlinks,
                 });

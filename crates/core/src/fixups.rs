@@ -136,24 +136,20 @@ fn entries(path: &Path) -> Vec<String> {
     list
 }
 
-/// rId → (Type, Target)，从 rels XML 里抠出来
+/// rId → (Type, Target)，从 rels XML 里解析（兼容自闭合与 `</Relationship>` 写法）
 fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<Relationship") {
-        let end = rest[pos..].find("/>").map(|e| pos + e).unwrap_or(rest.len());
-        let tag = &rest[pos..end];
-        let attr = |key: &str| -> Option<String> {
-            let pat = format!("{key}=\"");
-            let i = tag.find(&pat)? + pat.len();
-            let r = &tag[i..];
-            let q = r.find('"')?;
-            Some(r[..q].to_string())
-        };
-        if let (Some(id), Some(t), Some(target)) = (attr("Id"), attr("Type"), attr("Target")) {
-            out.insert(id, (t, target));
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        for n in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            if let (Some(id), Some(t), Some(target)) =
+                (n.attribute("Id"), n.attribute("Type"), n.attribute("Target"))
+            {
+                out.insert(id.to_string(), (t.to_string(), target.to_string()));
+            }
         }
-        rest = &rest[end.min(rest.len())..];
     }
     out
 }
@@ -202,17 +198,20 @@ pub fn fix_drawing_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
         if add.is_empty() {
             continue;
         }
-        // 先把冲突的 id 从新 rels 里删掉，再追加正确的关系
+        // 先把冲突的 id 从新 rels 里删掉，再追加正确的关系（兼容 </Relationship> 非自闭合写法）
         let mut rebuilt = String::new();
-        let mut rest = new_xml.as_str();
-        while let Some(pos) = rest.find("<Relationship") {
-            let end = rest[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(rest.len());
-            let tag = &rest[pos..end];
-            let keep = !drop_ids.iter().any(|id| tag.contains(&format!("Id=\"{id}\"")));
-            if keep {
-                rebuilt.push_str(tag);
+        if let Ok(doc) = roxmltree::Document::parse(&new_xml) {
+            for rel in doc
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+            {
+                let keep = !rel
+                    .attribute("Id")
+                    .is_some_and(|id| drop_ids.iter().any(|d| d == id));
+                if keep {
+                    rebuilt.push_str(&new_xml[rel.range()]);
+                }
             }
-            rest = &rest[end.min(rest.len())..];
         }
         let merged = if rebuilt.trim().is_empty() {
             format!(
@@ -250,7 +249,11 @@ pub(crate) fn can_restore_sheet_xml(sheet: &crate::model::Sheet) -> bool {
         || sheet.freeze_dirty
         || sheet.filter_dirty
         || sheet.page_dirty
-        || sheet.charts_dirty)
+        || sheet.charts_dirty
+        || sheet
+            .source_cells
+            .as_ref()
+            .is_some_and(|s| s.rich_vm != sheet.rich_vm))
 }
 
 /// 没被编辑过的表：整段沿用原文件的 XML 和它引用的部件。
@@ -1171,32 +1174,28 @@ pub fn dedupe_singleton_rels(path: &Path) -> Result<Vec<String>> {
         let Some(xml) = read_part(path, &name).and_then(|b| String::from_utf8(b).ok()) else {
             continue;
         };
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            continue;
+        };
         let mut seen: HashSet<String> = HashSet::new();
-        let mut out = String::new();
-        let mut dropped = 0usize;
-        let mut rest = xml.as_str();
-        let head_end = xml.find("<Relationship").unwrap_or(xml.len());
-        out.push_str(&xml[..head_end]);
-        while let Some(pos) = rest.find("<Relationship") {
-            let end = rest[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(rest.len());
-            let tag = &rest[pos..end];
-            let ty = tag
-                .find("Type=\"")
-                .and_then(|i| tag[i + 6..].find('"').map(|q| &tag[i + 6..i + 6 + q]))
-                .unwrap_or("");
+        let mut drop_ranges = Vec::new();
+        for rel in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            let ty = rel.attribute("Type").unwrap_or("");
             let singleton = ty.contains("/comments") || ty.contains("/vmlDrawing");
             if singleton && !seen.insert(ty.to_string()) {
-                dropped += 1;
-            } else {
-                out.push_str(tag);
+                drop_ranges.push(rel.range());
             }
-            rest = &rest[end.min(rest.len())..];
         }
-        if dropped == 0 {
+        if drop_ranges.is_empty() {
             continue;
         }
-        if let Some(close) = xml.rfind("</Relationships>") {
-            out.push_str(&xml[close..]);
+        let dropped = drop_ranges.len();
+        let mut out = xml.clone();
+        for range in drop_ranges.into_iter().rev() {
+            out.replace_range(range, "");
         }
         crate::patch::append_entry(path, &name, out.as_bytes())?;
         log.push(format!("{name}: 去掉 {dropped} 条重复关系"));
@@ -1461,7 +1460,7 @@ pub fn resolve_target(rels_name: &str, target: &str) -> String {
 }
 
 /// 从某个目录出发，算出到目标部件的相对路径
-fn relative_to(from_rels: &str, abs: &str) -> String {
+pub(crate) fn relative_to(from_rels: &str, abs: &str) -> String {
     let dir = from_rels.rsplit_once("_rels/").map(|(d, _)| d).unwrap_or("");
     let from: Vec<String> = split_path(dir);
     let to: Vec<String> = split_path(abs);

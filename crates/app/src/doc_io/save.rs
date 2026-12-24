@@ -756,8 +756,8 @@ pub(crate) fn save_committed<H: DocIoHost>(
         let (c, _) = host.io_mut();
         let has_pending = c.doc.collab.media.has_pending();
         let has_failed = c.doc.collab.media.failed_count() > 0;
-        let has_unhydrated_remote =
-            c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty();
+        let has_unhydrated_remote = !unhydrated_remote_picture_parts(c.wb).is_empty()
+            || c.doc.collab.media.has_unhydrated_remote_dispimg(c.wb);
         if has_pending || has_failed || has_unhydrated_remote {
             let live_guest = c
                 .net
@@ -1035,7 +1035,8 @@ fn save_after_media<H: DocIoHost>(
     let (c, a) = host.io_mut();
     if c.doc.collab.media.has_pending()
         || c.doc.collab.media.failed_count() > 0
-        || (c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty())
+        || !unhydrated_remote_picture_parts(c.wb).is_empty()
+        || c.doc.collab.media.has_unhydrated_remote_dispimg(c.wb)
     {
         *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
         return;
@@ -1376,6 +1377,19 @@ pub(crate) fn start_document_save(
     )
 }
 
+/// Return unhydrated remote floating picture parts, excluding Excel's built-in lost-picture
+/// placeholder target (`NULL` / `*/NULL`, explicitly preserved by `pic_write.rs`) so offline
+/// local workbooks containing lost-picture relationships can still save cleanly.
+pub(crate) fn unhydrated_remote_picture_parts(wb: &Workbook) -> Vec<String> {
+    wb.unhydrated_picture_parts()
+        .into_iter()
+        .filter(|part| {
+            let tail = part.rsplit('/').next().unwrap_or(part.as_str());
+            !tail.eq_ignore_ascii_case("NULL")
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_document_save_to(
     wb: &mut Workbook,
@@ -1405,8 +1419,8 @@ pub(crate) fn start_document_save_to(
     if tasks.open_rx.is_some() {
         return Err("正在加载或重算，完成后再保存".into());
     }
-    if wb.path.is_none() && !wb.unhydrated_picture_parts().is_empty() {
-        return Err("仍有远端图片正在同步，请等待图片同步完成后再另存为工作簿".into());
+    if !unhydrated_remote_picture_parts(wb).is_empty() {
+        return Err("仍有远端图片正在同步或缺失图片数据，请等待图片同步完成后再另存为工作簿".into());
     }
     let selection = match (chosen, &wb.path, force_dialog) {
         (Some(selection), _, _) => selection,

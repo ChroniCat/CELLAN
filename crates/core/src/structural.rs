@@ -238,6 +238,11 @@ impl Sheet {
             self.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
             (dv.f1, dv.f2) = (f1, f2);
         }
+        for tb in self.textboxes.iter_mut() {
+            if tb.rewrite_textlink(|r| crate::refs::rewrite_mapped(r, shift)) {
+                self.textboxes_dirty = true;
+            }
+        }
     }
 
     /// 只搬结构（合并/条件格式/数据验证/冻结/行列尺寸），不动格子。
@@ -1278,19 +1283,28 @@ impl Sheet {
         if !self.pictures.is_empty() {
             let mut changed = false;
             for pic in &mut self.pictures {
+                let (r1, c1, r2, c2) = pic.rect;
                 let next = if let Some(nr) = transform.map_rect(pic.rect) {
                     nr
                 } else if rows {
-                    let nr1 = map_anchor_fallback(pic.rect.0);
-                    let nr2 = map_anchor_fallback(pic.rect.2).max(nr1);
-                    (nr1, pic.rect.1, nr2, pic.rect.3)
+                    let nr1 = map_anchor_fallback(r1);
+                    let nr2 = map_anchor_fallback(r2).max(nr1);
+                    (nr1, c1, nr2, c2)
                 } else {
-                    let nc1 = map_anchor_fallback(pic.rect.1);
-                    let nc2 = map_anchor_fallback(pic.rect.3).max(nc1);
-                    (pic.rect.0, nc1, pic.rect.2, nc2)
+                    let nc1 = map_anchor_fallback(c1);
+                    let nc2 = map_anchor_fallback(c2).max(nc1);
+                    (r1, nc1, r2, nc2)
                 };
-                if next != pic.rect {
+                let mut next_off = pic.off;
+                if next.0 == next.2 && r1 != r2 && next_off[1] > next_off[3] {
+                    next_off[3] = next_off[1];
+                }
+                if next.1 == next.3 && c1 != c2 && next_off[0] > next_off[2] {
+                    next_off[2] = next_off[0];
+                }
+                if next != pic.rect || next_off != pic.off {
                     pic.rect = next;
+                    pic.off = next_off;
                     changed = true;
                 }
             }
@@ -1301,28 +1315,27 @@ impl Sheet {
             for tb in &mut self.textboxes {
                 let (c1, dx1, r1, dy1) = tb.from;
                 let (c2, dx2, r2, dy2) = tb.to;
-                if let Some((nr1, nc1, nr2, nc2)) = transform.map_rect((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))) {
-                    if (nr1, nc1, nr2, nc2) != (r1, c1, r2, c2) {
-                        tb.from = (nc1, dx1, nr1, dy1);
-                        tb.to = (nc2, dx2, nr2, dy2);
-                        changed = true;
-                    }
+                let (nr1, nc1, nr2, nc2) = if let Some(nr) =
+                    transform.map_rect((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+                {
+                    nr
                 } else if rows {
                     let nr1 = map_anchor_fallback(r1);
                     let nr2 = map_anchor_fallback(r2).max(nr1);
-                    if (nr1, nr2) != (r1, r2) {
-                        tb.from = (c1, dx1, nr1, dy1);
-                        tb.to = (c2, dx2, nr2, dy2);
-                        changed = true;
-                    }
+                    (nr1, c1, nr2, c2)
                 } else {
                     let nc1 = map_anchor_fallback(c1);
                     let nc2 = map_anchor_fallback(c2).max(nc1);
-                    if (nc1, nc2) != (c1, c2) {
-                        tb.from = (nc1, dx1, r1, dy1);
-                        tb.to = (nc2, dx2, r2, dy2);
-                        changed = true;
-                    }
+                    (r1, nc1, r2, nc2)
+                };
+                let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 { dx1 } else { dx2 };
+                let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 { dy1 } else { dy2 };
+                let next_from = (nc1, dx1, nr1, dy1);
+                let next_to = (nc2, ndx2, nr2, ndy2);
+                if next_from != tb.from || next_to != tb.to {
+                    tb.from = next_from;
+                    tb.to = next_to;
+                    changed = true;
                 }
             }
             self.textboxes_dirty |= changed;
@@ -1358,8 +1371,14 @@ impl Sheet {
                                 let nr2 = nr1
                                     .saturating_add(r2.saturating_sub(r1))
                                     .min(crate::sync::MAX_ROWS - 1);
-                                if nr2 != r2 {
-                                    *t = (c2, dx2, nr2, dy2);
+                                let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                    dy1
+                                } else {
+                                    dy2
+                                };
+                                let next_t = (c2, dx2, nr2, ndy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -1373,8 +1392,14 @@ impl Sheet {
                                 let nc2 = nc1
                                     .saturating_add(c2.saturating_sub(c1))
                                     .min(crate::sync::MAX_COLS - 1);
-                                if nc2 != c2 {
-                                    *t = (nc2, dx2, r2, dy2);
+                                let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 {
+                                    dx1
+                                } else {
+                                    dx2
+                                };
+                                let next_t = (nc2, ndx2, r2, dy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -1385,30 +1410,35 @@ impl Sheet {
                         let (c1, dx1, r1, dy1) = *from;
                         if let Some(t) = to {
                             let (c2, dx2, r2, dy2) = *t;
-                            if let Some((nr1, nc1, nr2, nc2)) = transform
+                            let (nr1, nc1, nr2, nc2) = if let Some(nr) = transform
                                 .map_rect((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
                             {
-                                if (nr1, nc1, nr2, nc2) != (r1, c1, r2, c2) {
-                                    *from = (nc1, dx1, nr1, dy1);
-                                    *t = (nc2, dx2, nr2, dy2);
-                                    return true;
-                                }
+                                nr
                             } else if rows {
                                 let nr1 = map_anchor_fallback(r1);
                                 let nr2 = map_anchor_fallback(r2).max(nr1);
-                                if (nr1, nr2) != (r1, r2) {
-                                    *from = (c1, dx1, nr1, dy1);
-                                    *t = (c2, dx2, nr2, dy2);
-                                    return true;
-                                }
+                                (nr1, c1, nr2, c2)
                             } else {
                                 let nc1 = map_anchor_fallback(c1);
                                 let nc2 = map_anchor_fallback(c2).max(nc1);
-                                if (nc1, nc2) != (c1, c2) {
-                                    *from = (nc1, dx1, r1, dy1);
-                                    *t = (nc2, dx2, r2, dy2);
-                                    return true;
-                                }
+                                (r1, nc1, r2, nc2)
+                            };
+                            let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 {
+                                dx1
+                            } else {
+                                dx2
+                            };
+                            let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                dy1
+                            } else {
+                                dy2
+                            };
+                            let next_from = (nc1, dx1, nr1, dy1);
+                            let next_to = (nc2, ndx2, nr2, ndy2);
+                            if next_from != *from || next_to != *t {
+                                *from = next_from;
+                                *t = next_to;
+                                return true;
                             }
                             false
                         } else if rows {
@@ -1451,7 +1481,7 @@ impl Sheet {
                             .map(|(r, _)| r)
                             .unwrap_or_else(|| map_anchor_fallback(r1));
                         let nr2 = nr1
-                            .saturating_add(r2.saturating_sub(r1).max(1))
+                            .saturating_add(r2.saturating_sub(r1))
                             .min(crate::sync::MAX_ROWS - 1);
                         (nr1, c1, nr2, c2)
                     } else {
@@ -1460,7 +1490,7 @@ impl Sheet {
                             .map(|(_, c)| c)
                             .unwrap_or_else(|| map_anchor_fallback(c1));
                         let nc2 = nc1
-                            .saturating_add(c2.saturating_sub(c1).max(1))
+                            .saturating_add(c2.saturating_sub(c1))
                             .min(crate::sync::MAX_COLS - 1);
                         (r1, nc1, r2, nc2)
                     }
@@ -1564,6 +1594,11 @@ impl Sheet {
             for ch in self.charts.iter_mut() {
                 if ch.rewrite_with_transform(&transform, &own_name, &own_name) {
                     self.charts_dirty = true;
+                }
+            }
+            for tb in self.textboxes.iter_mut() {
+                if tb.rewrite_textlink(|r| transform.rewrite_formula(r, &own_name, &own_name)) {
+                    self.textboxes_dirty = true;
                 }
             }
             transform.remap_sheet_qualified_sparklines(self, &own_name);
@@ -2343,17 +2378,25 @@ impl Sheet {
             let mut changed = false;
             for pic in &mut self.pictures {
                 let (r1, c1, r2, c2) = pic.rect;
+                let mut next_off = pic.off;
                 let next = if rows {
                     let nr1 = map_anchor_point(r1);
                     let nr2 = map_anchor_point(r2).max(nr1);
+                    if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
+                        next_off[3] = next_off[1];
+                    }
                     (nr1, c1, nr2, c2)
                 } else {
                     let nc1 = map_anchor_point(c1);
                     let nc2 = map_anchor_point(c2).max(nc1);
+                    if nc1 == nc2 && c1 != c2 && next_off[0] > next_off[2] {
+                        next_off[2] = next_off[0];
+                    }
                     (r1, nc1, r2, nc2)
                 };
-                if next != pic.rect {
+                if next != pic.rect || next_off != pic.off {
                     pic.rect = next;
+                    pic.off = next_off;
                     changed = true;
                 }
             }
@@ -2367,17 +2410,27 @@ impl Sheet {
                 if rows {
                     let nr1 = map_anchor_point(r1);
                     let nr2 = map_anchor_point(r2).max(nr1);
-                    if (nr1, nr2) != (r1, r2) {
+                    let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                        dy1
+                    } else {
+                        dy2
+                    };
+                    if (nr1, nr2, ndy2) != (r1, r2, dy2) {
                         tb.from = (c1, dx1, nr1, dy1);
-                        tb.to = (c2, dx2, nr2, dy2);
+                        tb.to = (c2, dx2, nr2, ndy2);
                         changed = true;
                     }
                 } else {
                     let nc1 = map_anchor_point(c1);
                     let nc2 = map_anchor_point(c2).max(nc1);
-                    if (nc1, nc2) != (c1, c2) {
+                    let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 {
+                        dx1
+                    } else {
+                        dx2
+                    };
+                    if (nc1, nc2, ndx2) != (c1, c2, dx2) {
                         tb.from = (nc1, dx1, r1, dy1);
-                        tb.to = (nc2, dx2, r2, dy2);
+                        tb.to = (nc2, ndx2, r2, dy2);
                         changed = true;
                     }
                 }
@@ -2402,8 +2455,14 @@ impl Sheet {
                                 let nr2 = nr1
                                     .saturating_add(r2.saturating_sub(r1))
                                     .min(crate::sync::MAX_ROWS - 1);
-                                if nr2 != r2 {
-                                    *t = (c2, dx2, nr2, dy2);
+                                let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                    dy1
+                                } else {
+                                    dy2
+                                };
+                                let next_t = (c2, dx2, nr2, ndy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -2417,8 +2476,14 @@ impl Sheet {
                                 let nc2 = nc1
                                     .saturating_add(c2.saturating_sub(c1))
                                     .min(crate::sync::MAX_COLS - 1);
-                                if nc2 != c2 {
-                                    *t = (nc2, dx2, r2, dy2);
+                                let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 {
+                                    dx1
+                                } else {
+                                    dx2
+                                };
+                                let next_t = (nc2, ndx2, r2, dy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -2434,8 +2499,14 @@ impl Sheet {
                             if let Some(t) = to {
                                 let (c2, dx2, r2, dy2) = *t;
                                 let nr2 = map_anchor_point(r2).max(nr1);
-                                if nr2 != r2 {
-                                    *t = (c2, dx2, nr2, dy2);
+                                let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                    dy1
+                                } else {
+                                    dy2
+                                };
+                                let next_t = (c2, dx2, nr2, ndy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -2447,8 +2518,14 @@ impl Sheet {
                             if let Some(t) = to {
                                 let (c2, dx2, r2, dy2) = *t;
                                 let nc2 = map_anchor_point(c2).max(nc1);
-                                if nc2 != c2 {
-                                    *t = (nc2, dx2, r2, dy2);
+                                let ndx2 = if nc1 == nc2 && c1 != c2 && dx1 > dx2 {
+                                    dx1
+                                } else {
+                                    dx2
+                                };
+                                let next_t = (nc2, ndx2, r2, dy2);
+                                if next_t != *t {
+                                    *t = next_t;
                                     changed = true;
                                 }
                             }
@@ -2474,13 +2551,13 @@ impl Sheet {
                     if rows {
                         let nr1 = map_anchor_point(r1);
                         let nr2 = nr1
-                            .saturating_add(r2.saturating_sub(r1).max(1))
+                            .saturating_add(r2.saturating_sub(r1))
                             .min(max_idx);
                         (nr1, c1, nr2, c2)
                     } else {
                         let nc1 = map_anchor_point(c1);
                         let nc2 = nc1
-                            .saturating_add(c2.saturating_sub(c1).max(1))
+                            .saturating_add(c2.saturating_sub(c1))
                             .min(max_idx);
                         (r1, nc1, r2, nc2)
                     }
@@ -4277,8 +4354,13 @@ impl Sheet {
                 let nr1 = map_anchor_point(r1);
                 let nr2 = map_anchor_point(r2).max(nr1);
                 let next = (nr1, c1, nr2, c2);
-                if next != pic.rect {
+                let mut next_off = pic.off;
+                if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
+                    next_off[3] = next_off[1];
+                }
+                if next != pic.rect || next_off != pic.off {
                     pic.rect = next;
+                    pic.off = next_off;
                     changed = true;
                 }
             }
@@ -4291,9 +4373,14 @@ impl Sheet {
                 let (c2, dx2, r2, dy2) = tb.to;
                 let nr1 = map_anchor_point(r1);
                 let nr2 = map_anchor_point(r2).max(nr1);
-                if (nr1, nr2) != (r1, r2) {
+                let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                    dy1
+                } else {
+                    dy2
+                };
+                if (nr1, nr2, ndy2) != (r1, r2, dy2) {
                     tb.from = (c1, dx1, nr1, dy1);
-                    tb.to = (c2, dx2, nr2, dy2);
+                    tb.to = (c2, dx2, nr2, ndy2);
                     changed = true;
                 }
             }
@@ -4314,8 +4401,14 @@ impl Sheet {
                         if let Some(t) = to {
                             let (c2, dx2, r2, dy2) = *t;
                             let nr2 = nr1.saturating_add(r2.saturating_sub(r1)).min(max_row);
-                            if nr2 != r2 {
-                                *t = (c2, dx2, nr2, dy2);
+                            let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                dy1
+                            } else {
+                                dy2
+                            };
+                            let next_t = (c2, dx2, nr2, ndy2);
+                            if next_t != *t {
+                                *t = next_t;
                                 changed = true;
                             }
                         }
@@ -4329,8 +4422,14 @@ impl Sheet {
                         if let Some(t) = to {
                             let (c2, dx2, r2, dy2) = *t;
                             let nr2 = map_anchor_point(r2).max(nr1);
-                            if nr2 != r2 {
-                                *t = (c2, dx2, nr2, dy2);
+                            let ndy2 = if nr1 == nr2 && r1 != r2 && dy1 > dy2 {
+                                dy1
+                            } else {
+                                dy2
+                            };
+                            let next_t = (c2, dx2, nr2, ndy2);
+                            if next_t != *t {
+                                *t = next_t;
                                 changed = true;
                             }
                         }
@@ -4353,7 +4452,7 @@ impl Sheet {
                 let (r1, c1, r2, c2) = ch.anchor;
                 let nr1 = map_anchor_point(r1);
                 let nr2 = if ch.placement.is_free() {
-                    nr1.saturating_add(r2.saturating_sub(r1).max(1))
+                    nr1.saturating_add(r2.saturating_sub(r1))
                         .min(crate::sync::MAX_ROWS - 1)
                 } else {
                     map_anchor_point(r2).max(nr1)
@@ -4682,13 +4781,25 @@ pub fn delete_row_intervals_wb(
                     .then(|| ch.primary_category_ref())
                     .flatten();
                 let steps = del_map.coalesced_steps_for_texts(
-                    std::iter::once(ch.source_range.as_str()).chain(ch.series.iter().flat_map(|s| {
+                    [
+                        ch.source_range.as_str(),
+                        ch.title_ref.as_str(),
+                        ch.x_axis.title_ref.as_str(),
+                        ch.y_axis.title_ref.as_str(),
+                        ch.y2_axis.title_ref.as_str(),
+                    ]
+                    .into_iter()
+                    .chain(ch.extra_refs.iter().map(String::as_str))
+                    .chain(ch.series.iter().flat_map(|s| {
                         [
                             s.name_ref.as_str(),
                             s.cat_ref.as_str(),
                             s.val_ref.as_str(),
                             s.size_ref.as_str(),
+                            s.raw_ser_ext.as_str(),
                         ]
+                        .into_iter()
+                        .chain(s.raw_custom_err_bars.iter().map(String::as_str))
                     })),
                 );
                 for &(at, n) in steps.iter().rev() {
@@ -4712,6 +4823,11 @@ pub fn delete_row_intervals_wb(
                 {
                     sheet.charts_dirty = true;
                 }
+            }
+        }
+        for tb in sheet.textboxes.iter_mut() {
+            if tb.rewrite_textlink(|r| del_map.rewrite_formula(r, &own_name, &target_name)) {
+                sheet.textboxes_dirty = true;
             }
         }
         for sp in sheet.sparklines.iter_mut() {

@@ -1228,6 +1228,8 @@ impl Action {
 #[derive(Clone, Debug, Default)]
 pub struct NoteUndoEdit {
     pub rich: Vec<(usize, (u32,u32), Option<Vec<crate::richtext::RichRun>>, Option<Vec<crate::richtext::RichRun>>)>,
+    /// Pictures placed in cells (`Sheet::rich_vm`) that a sort or bulk edit moved.
+    pub vm: Vec<(usize, (u32, u32), Option<u32>, Option<u32>)>,
     pub links: Vec<crate::hyperlinks::LinkChange>,
     pub notes: Vec<(usize, (u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
     pub threads: Vec<(
@@ -1241,9 +1243,11 @@ pub struct NoteUndoEdit {
 impl NoteUndoEdit {
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
+            && self.vm.is_empty()
     }
 
     pub(crate) fn all_on_sheet(&self, sheet: usize) -> bool {
+        self.vm.iter().all(|&(si, ..)| si == sheet) &&
         self.rich.iter().all(|&(si, ..)| si == sheet)
             && self.links.iter().all(|&(si, ..)| si == sheet)
             && self.notes.iter().all(|&(si, ..)| si == sheet)
@@ -1286,6 +1290,7 @@ impl NoteUndoEdit {
                 + run.font.as_ref().map_or(0,String::len)).sum::<usize>()
         }).sum::<usize>();
         note_b + thread_b + links_b + std::mem::size_of_val(self.rich.as_slice()) + rich_b
+            + std::mem::size_of_val(self.vm.as_slice())
     }
 
     pub fn extend(&mut self, other: NoteUndoEdit) {
@@ -1293,13 +1298,24 @@ impl NoteUndoEdit {
         self.threads.extend(other.threads);
         self.links.extend(other.links);
         self.rich.extend(other.rich);
+        self.vm.extend(other.vm);
     }
 
     pub fn between_sheet(sheet_idx: usize, before: &Sheet, after: &Sheet) -> Option<Self> {
-        if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich {
+        if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich
+            && before.rich_vm == after.rich_vm {
             return None;
         }
         let mut out = Self::default();
+        if before.rich_vm != after.rich_vm {
+            let keys: std::collections::BTreeSet<_> = before.rich_vm.keys().chain(after.rich_vm.keys())
+                .map(|k| (k.row, k.col)).collect();
+            for pos in keys {
+                let key = CellRef::new(pos.0, pos.1);
+                let (b, a) = (before.rich_vm.get(&key).copied(), after.rich_vm.get(&key).copied());
+                if b != a { out.vm.push((sheet_idx, pos, b, a)); }
+            }
+        }
         if before.rich != after.rich {
             let keys: std::collections::BTreeSet<_> = before.rich.keys().chain(after.rich.keys()).copied().collect();
             for pos in keys {
@@ -1369,7 +1385,24 @@ impl NoteUndoEdit {
         sheet.rich_dirty = true;
     }
 
+    /// Bind or release the in-cell pictures. A cell that holds something else by now (its replay
+    /// was refused) must not get one: such a picture cell always stores an error value.
+    fn apply_vm(sheet: &mut Sheet, pos: (u32, u32), target: Option<u32>) {
+        let key = CellRef::new(pos.0, pos.1);
+        match target {
+            Some(vm) if matches!(sheet.value_ref(pos.0, pos.1).as_ref(), crate::Value::Error(_)) => {
+                sheet.rich_vm.insert(key, vm);
+            }
+            _ => {
+                sheet.rich_vm.remove(&key);
+            }
+        }
+    }
+
     pub fn apply_on_sheet(&self, sheet: &mut Sheet, redo: bool) {
+        for &(_, pos, before, after) in &self.vm {
+            Self::apply_vm(sheet, pos, if redo { after } else { before });
+        }
         for (_, pos, before, after) in &self.rich {
             Self::set_reordered_runs(sheet, *pos, if redo { after } else { before });
         }
@@ -1511,6 +1544,11 @@ impl NoteUndoEdit {
         &mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize,
         checked: Option<&HashSet<(usize, (u32, u32))>>,
     ) {
+        for &(si, pos, before, after) in &self.vm {
+            if let Some(sheet) = sheets.get_mut(si) {
+                Self::apply_vm(sheet, pos, if redo { after } else { before });
+            }
+        }
         self.rich.retain(|(si,pos,before,after)| {
             let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
             let (expected, target) = if redo { (before,after) } else { (after,before) };
@@ -3921,6 +3959,8 @@ fn estimate_structural_undo_delta_bytes(u: &crate::tx::PortableStructuralUndoDel
             .sum::<usize>()
         + u.pictures.capacity() * size_of::<(usize, (u32, u32, u32, u32), [i64; 4])>()
         + u.textboxes.capacity() * size_of::<(usize, (u32, i64, u32, i64), (u32, i64, u32, i64))>()
+        + u.textbox_links.capacity() * size_of::<(usize, usize, String)>()
+        + u.textbox_links.iter().map(|(_, _, l)| l.len()).sum::<usize>()
         + u.foreign_anchors.capacity()
             * size_of::<(usize, (u32, i64, u32, i64), Option<(u32, i64, u32, i64)>)>()
         + u.display_shapes.capacity()
@@ -3949,6 +3989,8 @@ fn estimate_portable_textbox_bytes(tb: &crate::canvas_sync::PortableTextBox) -> 
     std::mem::size_of::<crate::canvas_sync::PortableTextBox>()
         + tb.name.len()
         + tb.text.len()
+        + tb.textlink.len()
+        + tb.macro_name.len()
         + tb.imported_guides
             .as_ref()
             .map_or(0, |g| g.preset.len() + g.av_lst.len())
@@ -3972,14 +4014,21 @@ fn estimate_portable_chart_bytes(ch: &crate::canvas_sync::PortableChart) -> usiz
                     * size_of::<Option<f64>>()
                 + s.trendlines.capacity() * size_of::<crate::charts::Trendline>()
                 + s.point_colors.capacity() * size_of::<(usize, [u8; 3])>()
+                + s.raw_custom_err_bars.capacity() * size_of::<String>()
+                + s.raw_custom_err_bars.iter().map(String::len).sum::<usize>()
                 + s.raw_dpts.capacity() * size_of::<String>()
                 + s.raw_dpts.iter().map(String::len).sum::<usize>()
                 + s.raw_dlbls.capacity() * size_of::<String>()
                 + s.raw_dlbls.iter().map(String::len).sum::<usize>()
+                + s.raw_dlbls_ext.len()
+                + s.raw_ser_ext.len()
         })
         .sum();
     size_of::<crate::canvas_sync::PortableChart>()
         + ch.title.len()
+        + ch.title_ref.len()
+        + ch.extra_refs.capacity() * size_of::<String>()
+        + ch.extra_refs.iter().map(String::len).sum::<usize>()
         + ch.legend_pos.len()
         + ch.part.len()
         + ch.drawing.len()
@@ -7755,6 +7804,7 @@ impl CowBatchAction {
                 let before_threads = note_edit.threads.len();
                 note_edit.threads.retain(|(si, ..)| !dead_sheets.contains(si));
                 combined.skipped += before_threads - note_edit.threads.len();
+                note_edit.vm.retain(|(si, ..)| !dead_sheets.contains(si));
                 let before_links = note_edit.links.len();
                 note_edit.links.retain(|(si, ..)| !dead_sheets.contains(si));
                 combined.skipped += before_links - note_edit.links.len();
@@ -7776,12 +7826,14 @@ impl CowBatchAction {
                     false
                 });
             }
-            note_edit.rich.retain(|(si, pos, ..)| {
+            let kept = |si: usize, pos: (u32, u32)| {
                 let k = CellRef::new(pos.0, pos.1);
                 !std::iter::once(&*self)
                     .chain(&self.extra_sheets)
-                    .any(|part| part.sheet == *si && part.excluded.contains(&k))
-            });
+                    .any(|part| part.sheet == si && part.excluded.contains(&k))
+            };
+            note_edit.rich.retain(|(si, pos, ..)| kept(*si, *pos));
+            note_edit.vm.retain(|(si, pos, ..)| kept(*si, *pos));
             let all_empty = std::iter::once(&*self)
                 .chain(&self.extra_sheets)
                 .all(|part| part.all_mask.is_empty());
@@ -10033,6 +10085,7 @@ struct ForeignReferences {
     dv: Option<Vec<crate::dv::DataValidation>>,
     tables: Option<Vec<crate::table::Table>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
+    textboxes: Option<Vec<crate::textbox::TextBox>>,
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
     hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
 }
@@ -10177,20 +10230,30 @@ impl StructureSnapshot {
                         .then(|| (key, cell.into_owned(), declared_dynamic))
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
+            let textboxes_changed =
+                !crate::participant::textbox_links_match(&old.textboxes, &new.textboxes);
             let hyperlinks_changed = old.hyperlinks != new.hyperlinks;
             let tables_changed = old.tables != new.tables;
-            if cells.is_empty() && !charts_changed && !hyperlinks_changed && !tables_changed { continue; }
+            if cells.is_empty()
+                && !charts_changed
+                && !textboxes_changed
+                && !hyperlinks_changed
+                && !tables_changed
+            {
+                continue;
+            }
             let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
                 &mut self.foreign[i]
             } else {
                 self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, sparklines: None, hyperlinks: None });
+                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, textboxes: None, sparklines: None, hyperlinks: None });
                 self.foreign.last_mut().unwrap()
             };
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
             if tables_changed { scope.tables = Some(old.tables.clone()); }
             if charts_changed { scope.charts = Some(old.charts.clone()); }
+            if textboxes_changed { scope.textboxes = Some(old.textboxes.clone()); }
             if hyperlinks_changed { scope.hyperlinks = Some(old.hyperlinks.clone()); }
         }
     }
@@ -10225,6 +10288,7 @@ impl StructureSnapshot {
         let mut foreign_dv_changed = false;
         let mut foreign_tables_changed = false;
         let mut foreign_charts_changed = false;
+        let mut foreign_textboxes_changed = false;
         let mut foreign_sparklines_changed = false;
         let mut foreign_hyperlinks_changed = false;
         for scope in &self.foreign {
@@ -10236,6 +10300,10 @@ impl StructureSnapshot {
                 .charts
                 .as_ref()
                 .is_some_and(|ch| !crate::participant::chart_refs_match(&sheet.charts, ch, false));
+            foreign_textboxes_changed |= scope
+                .textboxes
+                .as_ref()
+                .is_some_and(|tbs| !crate::participant::textbox_links_match(&sheet.textboxes, tbs));
             foreign_sparklines_changed |= scope
                 .sparklines
                 .as_ref()
@@ -10255,6 +10323,7 @@ impl StructureSnapshot {
             foreign_dv_changed,
             foreign_tables_changed,
             foreign_charts_changed,
+            foreign_textboxes_changed,
             foreign_sparklines_changed,
             foreign_hyperlinks_changed,
         };
@@ -10312,6 +10381,7 @@ impl StructureSnapshot {
                 dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
                 tables: scope.tables.as_ref().map(|_| sheet.tables.clone()),
                 charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
+                textboxes: scope.textboxes.as_ref().map(|_| sheet.textboxes.clone()),
                 sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
                 hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
             }
@@ -10359,9 +10429,10 @@ fn chart_refs_match(
     crate::participant::chart_refs_match(current, expected, check_anchor)
 }
 
-/// A row/column operation only changes series references, `source_range`, and
-/// (on the target sheet) the chart anchor. Retain the live chart's presentation,
-/// cached values and save journal when changing them back.
+/// A row/column operation only changes series references, `source_range`,
+/// title/axis/extra references, and (on the target sheet) the chart anchor.
+/// Retain the live chart's presentation, cached values and save journal when
+/// changing them back.
 fn restored_charts(
     current: &crate::model::SharedList<crate::charts::Chart>,
     desired: &crate::model::SharedList<crate::charts::Chart>,
@@ -10382,6 +10453,28 @@ fn restored_charts(
             chart.hidden_categories.clone_from(&desired.hidden_categories);
             chart.content_dirty = true;
         }
+        for (from, to) in [
+            (&mut chart.title_ref, &desired.title_ref),
+            (&mut chart.x_axis.title_ref, &desired.x_axis.title_ref),
+            (&mut chart.y_axis.title_ref, &desired.y_axis.title_ref),
+            (&mut chart.y2_axis.title_ref, &desired.y2_axis.title_ref),
+        ] {
+            if from != to {
+                chart.ref_fixes.push((from.clone(), to.clone()));
+                from.clone_from(to);
+            }
+        }
+        if chart.extra_refs != desired.extra_refs {
+            for (from, to) in chart.extra_refs.iter_mut().zip(&desired.extra_refs) {
+                if from != to {
+                    chart.ref_fixes.push((from.clone(), to.clone()));
+                    from.clone_from(to);
+                }
+            }
+            if chart.extra_refs.len() != desired.extra_refs.len() {
+                chart.extra_refs.clone_from(&desired.extra_refs);
+            }
+        }
         for (series, dest) in chart.series.iter_mut().zip(&desired.series) {
             for (from, to) in [
                 (&mut series.name_ref, &dest.name_ref),
@@ -10394,6 +10487,52 @@ fn restored_charts(
                     from.clone_from(to);
                 }
             }
+            if series.raw_custom_err_bars != dest.raw_custom_err_bars {
+                for (old_eb, new_eb) in series
+                    .raw_custom_err_bars
+                    .iter()
+                    .zip(&dest.raw_custom_err_bars)
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut chart.ref_fixes,
+                        old_eb,
+                        new_eb,
+                        "numRef",
+                    );
+                }
+                series
+                    .raw_custom_err_bars
+                    .clone_from(&dest.raw_custom_err_bars);
+            }
+            if series.raw_ser_ext != dest.raw_ser_ext {
+                if series.raw_ser_ext.contains("datalabelsRange")
+                    || dest.raw_ser_ext.contains("datalabelsRange")
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut chart.ref_fixes,
+                        &series.raw_ser_ext,
+                        &dest.raw_ser_ext,
+                        "datalabelsRange",
+                    );
+                }
+                series.raw_ser_ext.clone_from(&dest.raw_ser_ext);
+            }
+        }
+    }
+    restored
+}
+
+fn restored_foreign_textboxes(
+    current: &[crate::textbox::TextBox],
+    desired: &[crate::textbox::TextBox],
+) -> Vec<crate::textbox::TextBox> {
+    if crate::participant::textbox_links_match(current, desired) {
+        return current.to_vec();
+    }
+    let mut restored = current.to_vec();
+    for (tb, dest) in restored.iter_mut().zip(desired.iter()) {
+        if tb.textlink != dest.textlink {
+            tb.textlink.clone_from(&dest.textlink);
         }
     }
     restored
@@ -10485,6 +10624,7 @@ impl StructureSnapshot {
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
                     && expected.tables.as_ref().is_none_or(|tb| &sheet.tables == tb)
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
+                    && expected.textboxes.as_ref().is_none_or(|tbs| crate::participant::textbox_links_match(&sheet.textboxes, tbs))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
                     && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
             })
@@ -10930,6 +11070,7 @@ fn restore_structure(
         restored.saved_cells.clone_from(&live_extra.saved_cells);
         restored.source_cells.clone_from(&live_extra.source_cells);
         restored.deleted_charts.clone_from(&live_extra.deleted_charts);
+        restored.charts = restored_charts(&live_extra.charts, &restored.charts, true);
         restored.zoom_scale = live_extra.zoom_scale;
         restored.show_gridlines = live_extra.show_gridlines;
         restored.show_headings = live_extra.show_headings;
@@ -11017,6 +11158,10 @@ fn restore_structure(
         if let Some(charts) = &foreign.charts {
             sheet.charts = restored_charts(&sheet.charts, charts, false);
             sheet.charts_dirty = true;
+        }
+        if let Some(textboxes) = &foreign.textboxes {
+            sheet.textboxes = restored_foreign_textboxes(&sheet.textboxes, textboxes);
+            sheet.textboxes_dirty = true;
         }
         if let Some(sparklines) = &foreign.sparklines {
             sheet.sparklines = sparklines.clone();

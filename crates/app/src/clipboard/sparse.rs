@@ -561,7 +561,11 @@ impl SheetApp {
                 self.status = "源与目标的整列默认格式或整表行格式不同，协作中无法一并撤销，请改选具体范围或仅粘贴数值".into();
                 return;
             }
-            let room_original = self.room_paste_original(room_columns);
+            let carries_cell_images = policy.writes_cells()
+                && !policy.evaluates_formulas_to_values()
+                && self.is_cross_doc_clip()
+                && !range.cell_images().is_empty();
+            let room_original = self.room_paste_original(room_columns || carries_cell_images);
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -789,12 +793,18 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if let Some(original) = room_original {
+                if let Some(cb) = cross_book.as_ref() {
+                    let _ = self.stage_cross_book_cell_images(cb);
+                }
                 let submitted = self.submit_room_paste(original, false, false);
                 if submitted && let Some(cb) = cross_book {
                     self.commit_cross_book_links(cb, before_links, was_shared_links);
                 }
                 return;
             }
+            let img_stage = cross_book
+                .as_ref()
+                .and_then(|cb| self.stage_cross_book_cell_images(cb));
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
@@ -809,7 +819,7 @@ impl SheetApp {
             } else {
                 sheetcore::tx::RecalcScope::None
             };
-            self.commit_cow_batch_tx(
+            let committed = self.commit_cow_batch_tx(
                 label,
                 si,
                 &before_sheet,
@@ -817,6 +827,13 @@ impl SheetApp {
                 recalc,
                 carry_cf || carry_dv || merge_edit.is_some(),
             );
+            if let Some(stage) = img_stage {
+                if let Some(entry_id) = committed {
+                    self.finalize_staged_cell_images(entry_id, stage);
+                } else {
+                    self.rollback_staged_cell_images(stage);
+                }
+            }
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -987,6 +1004,9 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
+            let img_stage = cross_book
+                .as_ref()
+                .and_then(|cb| self.stage_cross_book_cell_images(cb));
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
@@ -1001,7 +1021,7 @@ impl SheetApp {
             } else {
                 sheetcore::tx::RecalcScope::None
             };
-            self.commit_cow_batch_tx(
+            let committed = self.commit_cow_batch_tx(
                 label,
                 si,
                 &before_sheet,
@@ -1009,6 +1029,13 @@ impl SheetApp {
                 recalc,
                 carry_cf || carry_dv || merge_edit.is_some(),
             );
+            if let Some(stage) = img_stage {
+                if let Some(entry_id) = committed {
+                    self.finalize_staged_cell_images(entry_id, stage);
+                } else {
+                    self.rollback_staged_cell_images(stage);
+                }
+            }
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -1181,7 +1208,13 @@ impl SheetApp {
         let copy_runs = !clip_cut && self.clipboard.clip_metadata_captured;
         let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
             || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
-        let room_original = self.room_paste_original(clip_cut || carry_cf || carry_dv || carries_runs);
+        let carries_cell_images = policy.writes_cells()
+            && !policy.evaluates_formulas_to_values()
+            && self.is_cross_doc_clip()
+            && !range.cell_images().is_empty();
+        let room_original = self.room_paste_original(
+            clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images,
+        );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -1335,6 +1368,9 @@ impl SheetApp {
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         deferred_note_edit.links = cut_links;
         if let Some(original) = room_original {
+            if let Some(cb) = cross_book.as_ref() {
+                let _ = self.stage_cross_book_cell_images(cb);
+            }
             self.doc.collab.shift_intro.pending_room_move_range = movement.as_ref().and_then(|m| {
                 sheetcore::cell_shift_patch::PortableMoveRange::from_external_ref_change(
                     m.to_external_ref_change(),
@@ -1368,6 +1404,13 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
+        let img_stage = (!deltas.is_empty())
+            .then(|| {
+                cross_book
+                    .as_ref()
+                    .and_then(|cb| self.stage_cross_book_cell_images(cb))
+            })
+            .flatten();
         if !deltas.is_empty() && let Some(cb) = cross_book {
             self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
@@ -1435,6 +1478,13 @@ impl SheetApp {
             recalc,
             carry_cf || carry_dv || has_merge,
         );
+        if let Some(stage) = img_stage {
+            if let Some(entry_id) = committed {
+                self.finalize_staged_cell_images(entry_id, stage);
+            } else {
+                self.rollback_staged_cell_images(stage);
+            }
+        }
         if let Some(entry_id) = committed
             && let Some(ref movement) = movement
         {

@@ -5719,6 +5719,30 @@ impl WorkbookTx {
         validate_delete_canvas_objects(wb, sheet, &charts, &pictures, &shapes)?;
         let plan = crate::canvas_sync::CanvasDeletePlan::new(&wb.sheets[sheet], &charts, &pictures, &shapes)
             .ok_or(TxError::CollabRejected)?;
+        // Hydrate lazy disk-backed pictures being deleted before removing them so
+        // `Delete -> Slim & Save -> Undo -> Save` never loses their bytes.
+        let mut hydrated_deleted_pics: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>> =
+            std::collections::HashMap::new();
+        if !pictures.is_empty() {
+            let need_parts: Vec<String> = pictures
+                .iter()
+                .filter_map(|&pi| wb.sheets[sheet].pictures.get(pi))
+                .filter(|p| p.data.is_none() && !p.part.is_empty())
+                .map(|p| p.part.clone())
+                .collect();
+            if !need_parts.is_empty()
+                && let Some(mut zip_src) = wb.open_media_zip_source()
+            {
+                let max_bytes = crate::sync::MAX_MEDIA_ASSET_BYTES as usize;
+                for part in need_parts {
+                    if !hydrated_deleted_pics.contains_key(&part)
+                        && let Some(bytes) = zip_src.read_part(&part, max_bytes)
+                    {
+                        hydrated_deleted_pics.insert(part, std::sync::Arc::new(bytes));
+                    }
+                }
+            }
+        }
         let sh = &mut wb.sheets[sheet];
         let chart_edit = plan.charts_changed.then(|| {
             let charts_after: crate::model::SharedList<crate::charts::Chart> = plan.charts_after.into();
@@ -5733,9 +5757,20 @@ impl WorkbookTx {
             edit
         });
         let picture_edit = (!pictures.is_empty()).then(|| {
+            let mut before = std::mem::replace(&mut sh.pictures, plan.pictures_after.clone());
+            if !hydrated_deleted_pics.is_empty() {
+                for &pi in &pictures {
+                    if let Some(pic) = before.get_mut(pi)
+                        && pic.data.is_none()
+                        && let Some(bytes) = hydrated_deleted_pics.get(&pic.part)
+                    {
+                        pic.data = Some(std::sync::Arc::clone(bytes));
+                    }
+                }
+            }
             let edit = PictureEdit {
                 sheet,
-                before: std::mem::replace(&mut sh.pictures, plan.pictures_after.clone()),
+                before,
                 after: plan.pictures_after,
                 chart_depths: Vec::new(),
             };

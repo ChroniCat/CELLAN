@@ -3399,13 +3399,50 @@ pub(crate) fn transfer_sheet_to_workbook(
             return false;
         }
     }
-    let (src_sheet, src_styles, src_doc_uid, src_wb_for_collab) = {
+    let (
+        src_sheet,
+        src_styles,
+        src_doc_uid,
+        src_wb_for_collab,
+        src_img_ids,
+        src_cell_images,
+        src_has_pivots,
+    ) = {
         let ctx = host.ctx_mut();
         let target_is_collab = target_doc != usize::MAX
             && target_doc < ctx.tabs.len()
             && target_doc != ctx.active_tab
             && matches!(&ctx.tabs[target_doc], TabSlot::Parked(doc) if doc.core.net.is_some());
+        let src_has_pivots = ctx.wb.pivots.iter().any(|p| p.target_sheet == from)
+            || ctx
+                .wb
+                .external_pivots
+                .iter()
+                .any(|p| p.sheet_id == ctx.wb.sheets[from].identity);
+        let src_img_ids = sheetcore::cell_images::sheet_image_ids(ctx.wb, from);
+        let src_cell_images: sheetcore::cell_images::Assets = src_img_ids
+            .iter()
+            .filter_map(|id| {
+                ctx.wb
+                    .cell_images
+                    .get(id)
+                    .cloned()
+                    .map(|img| (id.clone(), img))
+            })
+            .collect();
         let mut cloned = ctx.wb.sheets[from].clone();
+        let unsupported = cloned
+            .charts
+            .iter()
+            .filter(|ch| matches!(ch.kind, sheetcore::charts::ChartKind::Unknown))
+            .count();
+        if !copy && unsupported > 0 {
+            // Such charts cannot be rebuilt in another package; a move would delete them.
+            *ctx.status = format!(
+                "工作表含 {unsupported} 个暂不支持跨工作簿移动的图表，移动会丢失这些图表。请勾选「建立副本」"
+            );
+            return false;
+        }
         if cloned
             .pictures
             .iter()
@@ -3427,12 +3464,25 @@ pub(crate) fn transfer_sheet_to_workbook(
             ctx.wb.styles.clone(),
             ctx.doc_uid,
             target_is_collab.then(|| ctx.wb.clone()),
+            src_img_ids,
+            src_cell_images,
+            src_has_pivots,
         )
     };
     let orig_name = src_sheet.name.clone();
     let src_sheet_identity = src_sheet.identity;
     let build_remapped_sheet = |dst_wb: &mut Workbook| -> (Sheet, String) {
         let mut sh = src_sheet.clone();
+        if !src_cell_images.is_empty() {
+            let (img_remap, _) = sheetcore::cell_images::import_cell_images_into_workbook(
+                dst_wb,
+                &src_cell_images,
+                &src_img_ids,
+            );
+            if !img_remap.is_empty() {
+                sheetcore::cell_images::rewrite_sheet_image_ids(&mut sh, &img_remap);
+            }
+        }
         let mut style_map: HashMap<u16, u16> = HashMap::new();
         let mut map_sid = |styles: &mut sheetcore::style::StyleTable, sid: u16| -> u16 {
             if sid == 0 {
@@ -3479,6 +3529,8 @@ pub(crate) fn transfer_sheet_to_workbook(
         let mut new_wb = Workbook::new_blank();
         new_wb.sheets.clear();
         let (mut sh, placed) = build_remapped_sheet(&mut new_wb);
+        // Source workbook `xl/metadata.xml` vm indices cannot alias into a brand-new workbook.
+        sh.rich_vm.clear();
         host.prepare_cloned_sheet_objects(&new_wb, &mut sh, &orig_name);
         let idx = new_wb.sheets.len();
         sheetcore::sheet_ops::insert_sheet(&mut new_wb, idx, sh);
@@ -3600,10 +3652,23 @@ pub(crate) fn transfer_sheet_to_workbook(
         let Some(src_wb) = src_wb_for_collab else {
             return false;
         };
+        let mut unmodeled = sheetcore::tx::PortableNewSheet::unmodeled_collab_objects(&src_sheet);
+        if src_has_pivots {
+            unmodeled.push("数据透视表");
+        }
+        if !unmodeled.is_empty() {
+            *host.ctx_mut().status = format!(
+                "无法将「{orig_name}」{}到协作工作簿「{dst_title}」：包含协作插入暂不支持的{}，原工作表已保留",
+                if copy { "复制" } else { "移动" },
+                unmodeled.join("、")
+            );
+            return false;
+        }
         let mut sh = src_sheet;
         sh.name = placed.clone();
         sh.hidden = false;
         sh.very_hidden = false;
+        sh.rich_vm.clear();
         host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
         let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_insert_sheet(
             &dst_snapshot,
@@ -3665,6 +3730,7 @@ pub(crate) fn transfer_sheet_to_workbook(
     let Some((mut sh, placed, dst_snapshot)) = prepared else {
         return false;
     };
+    sh.rich_vm.clear();
     host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
     let dst_title = {
         let ctx = host.ctx_mut();
@@ -9174,5 +9240,200 @@ mod tests {
             !host.wb.sheet(0).in_place_advanced_filter,
             "undoing reapply_filter on stale table filter must keep in_place_advanced_filter = false"
         );
+    }
+
+    #[test]
+    fn moving_a_sheet_refuses_to_drop_charts_it_cannot_rebuild() {
+        use sheetcore::charts::{Chart, ChartKind};
+        let _env = crate::test_env::TestEnv::new("transfer-unknown-chart");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(Sheet::new("Charts"));
+        app.wb.sheet_mut(1).charts.push(Chart { kind: ChartKind::Unknown, ..Chart::default() });
+        assert!(!transfer_sheet_to_workbook(&mut *app, 1, usize::MAX, false));
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.sheet(1).charts.len(), 1);
+        assert!(app.status.contains("建立副本"), "{}", app.status);
+        assert!(transfer_sheet_to_workbook(&mut *app, 1, usize::MAX, true));
+    }
+
+    #[test]
+    fn c2_transfer_sheet_offline_copies_cell_images_with_collision_remap_to_new_and_parked_workbooks()
+    {
+        let _env = crate::test_env::TestEnv::new("c2-transfer-offline-cell-images");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        // Build target parked tab with a colliding ID_DUP and retired ID_REVIVE.
+        let dst_img = sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 0x10, 0x10, 0x10, 0x10]),
+            ext: "png".into(),
+            alt: "target-orig".into(),
+            width: 8,
+            height: 8,
+        };
+        app.wb.cell_images.insert("ID_DUP".into(), dst_img.clone());
+        app.wb.cell_image_catalog.insert("ID_DUP".into());
+        app.wb.retired_cell_images.insert("ID_REVIVE".into());
+        let parked_target = app.park_current();
+
+        // Build active source workbook with 2 sheets: Keep + ImgSheet.
+        let mut src_app = crate::SheetApp::new_with_context(&ctx, None);
+        src_app.workspace.show_start = false;
+        src_app.workspace.has_open_workbook = true;
+        src_app.wb.sheets[0].name = "Keep".into();
+        src_app.wb.sheets.push(Sheet::new("ImgSheet"));
+        src_app.wb.cell_images.insert(
+            "ID_DUP".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 0x20, 0x20, 0x20, 0x20]),
+                ext: "png".into(),
+                alt: "source-diff".into(),
+                width: 8,
+                height: 8,
+            },
+        );
+        src_app.wb.cell_image_catalog.insert("ID_DUP".into());
+        src_app.wb.cell_images.insert(
+            "ID_REVIVE".into(),
+            sheetcore::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 0x30, 0x30, 0x30, 0x30]),
+                ext: "png".into(),
+                alt: "source-revive".into(),
+                width: 8,
+                height: 8,
+            },
+        );
+        src_app.wb.cell_image_catalog.insert("ID_REVIVE".into());
+        src_app.wb.sheet_mut(1).set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_DUP",1)"#.into()),
+            },
+        );
+        src_app.wb.sheet_mut(1).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=_xlfn.DISPIMG("ID_REVIVE",1)"#.into()),
+            },
+        );
+        src_app
+            .workspace
+            .tabs
+            .push(crate::doc_session::TabSlot::Parked(parked_target));
+        let parked_idx = src_app.workspace.tabs.len() - 1;
+
+        // 1) Copy to parked offline workbook -> imports + remaps ID_DUP -> ID_DUP_2, clears retired ID_REVIVE.
+        assert!(transfer_sheet_to_workbook(&mut *src_app, 1, parked_idx, true));
+        let crate::doc_session::TabSlot::Parked(doc) = &src_app.workspace.tabs[parked_idx] else {
+            panic!("expected parked target tab");
+        };
+        assert_eq!(doc.core.wb.cell_images.get("ID_DUP"), Some(&dst_img));
+        assert_eq!(
+            doc.core.wb.cell_images.get("ID_DUP_2").map(|i| i.alt.as_str()),
+            Some("source-diff")
+        );
+        assert!(doc.core.wb.cell_image_catalog.contains("ID_DUP_2"));
+        assert!(!doc.core.wb.retired_cell_images.contains("ID_REVIVE"));
+        assert!(doc.core.wb.cell_images.contains_key("ID_REVIVE"));
+        let transferred = doc
+            .core
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == "ImgSheet")
+            .expect("transferred sheet present");
+        assert_eq!(
+            transferred.formula_of(0, 0),
+            Some(r#"=DISPIMG("ID_DUP_2",1)"#)
+        );
+
+        // 2) Copy to brand-new workbook (target_doc == usize::MAX) -> carries cell_images cleanly.
+        assert!(transfer_sheet_to_workbook(&mut *src_app, 1, usize::MAX, true));
+        assert!(src_app.wb.cell_images.contains_key("ID_DUP"));
+        assert!(src_app.wb.cell_images.contains_key("ID_REVIVE"));
+        assert!(src_app.wb.cell_image_catalog.contains("ID_DUP"));
+        assert!(src_app.wb.cell_image_catalog.contains("ID_REVIVE"));
+    }
+
+    #[test]
+    fn c2_transfer_sheet_collab_rejects_unmodeled_objects_and_preserves_source_sheet_on_move() {
+        let env = crate::test_env::TestEnv::new("c2-transfer-collab-reject");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = eframe::egui::Context::default();
+
+        // Start a real Gen 9 room as target collab workbook, park it in workspace.
+        let mut target_host = crate::SheetApp::new_with_context(&ctx, None);
+        target_host.workspace.show_start = false;
+        target_host.workspace.has_open_workbook = true;
+        target_host.start_host();
+        target_host.poll_net();
+        let (addr, secret) = target_host.active_share_addr_and_secret();
+        let invite = crate::session_lock::format_share_invite_message(
+            "target.xlsx",
+            &addr.unwrap(),
+            &secret,
+        );
+        let mut target_guest = crate::SheetApp::new_with_context(&ctx, None);
+        target_guest.dialogs.collab_chart_app.join_addr = invite;
+        target_guest.join_shared();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(target_guest.doc.collab.joined_doc && !target_guest.doc.collab.in_snapshot) {
+            target_host.poll_net();
+            target_guest.poll_net();
+            assert!(std::time::Instant::now() < deadline, "guest join timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let parked_collab = target_guest.park_current();
+        let mut src_app = crate::SheetApp::new_with_context(&ctx, None);
+        src_app.workspace.show_start = false;
+        src_app.workspace.has_open_workbook = true;
+        src_app.wb.sheets[0].name = "Keep".into();
+        src_app.wb.sheets.push(Sheet::new("HasPic"));
+        src_app.wb.sheet_mut(1).pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            part: "xl/media/p1.png".into(),
+            data: Some(std::sync::Arc::new(vec![1, 2, 3, 4])),
+            ext: "png".into(),
+            name: "Pic1".into(),
+            ..Default::default()
+        });
+        src_app
+            .workspace
+            .tabs
+            .push(crate::doc_session::TabSlot::Parked(parked_collab));
+        let collab_tab_idx = src_app.workspace.tabs.len() - 1;
+
+        // MOVE must reject cleanly and NEVER delete the source sheet!
+        assert!(!transfer_sheet_to_workbook(
+            &mut *src_app,
+            1,
+            collab_tab_idx,
+            false
+        ));
+        assert!(
+            src_app.status.contains("原工作表已保留") && src_app.status.contains("图片"),
+            "unexpected status: {}",
+            src_app.status
+        );
+        assert_eq!(src_app.wb.sheets.len(), 2, "source sheet must survive rejected Move");
+        assert_eq!(src_app.wb.sheets[1].name, "HasPic");
+        assert_eq!(target_host.wb.sheets.len(), 1);
+
+        if let crate::doc_session::TabSlot::Parked(mut doc) = src_app.workspace.tabs.pop().unwrap() {
+            if let Some(net) = doc.core.net.take() {
+                drop(net);
+            }
+        }
+        target_host.leave_session();
     }
 }

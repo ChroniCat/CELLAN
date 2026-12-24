@@ -55,11 +55,12 @@ use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, Sh
 use sheetcore::pivot_parse::parse_a1_range;
 use sheetcore::undo::{CellDelta, PivotUndoEdit};
 
-fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
+fn format_union_cols_ref(sheet_name: &str, col_start: u32, col_end: u32, rows: &[u32]) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let col_lbl = sheetcore::model::col_label(col);
+    let c1 = sheetcore::model::col_label(col_start.min(col_end));
+    let c2 = sheetcore::model::col_label(col_start.max(col_end));
     let escaped = sheet_name.replace('\'', "''");
     let mut spans: Vec<(u32, u32)> = Vec::new();
     for &r in rows {
@@ -73,13 +74,17 @@ fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
     }
     let parts: Vec<String> = spans
         .iter()
-        .map(|&(a, b)| format!("'{escaped}'!${col_lbl}${}:${col_lbl}${}", a + 1, b + 1))
+        .map(|&(a, b)| format!("'{escaped}'!${c1}${}:${c2}${}", a + 1, b + 1))
         .collect();
     if parts.len() == 1 {
         parts.into_iter().next().unwrap_or_default()
     } else {
         format!("({})", parts.join(","))
     }
+}
+
+fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
+    format_union_cols_ref(sheet_name, col, col, rows)
 }
 
 /// A slicer selection that a connected report has to take over.
@@ -193,6 +198,7 @@ fn series_eq_nan_aware(a: &sheetcore::charts::Series, b: &sheetcore::charts::Ser
         && a.hidden == b.hidden
         && a.trendlines == b.trendlines
         && a.error_bars == b.error_bars
+        && a.raw_custom_err_bars == b.raw_custom_err_bars
         && a.point_colors == b.point_colors
         && a.raw_dpts == b.raw_dpts
         && a.raw_dlbls == b.raw_dlbls
@@ -228,6 +234,7 @@ fn merge_pivot_chart_series_styles(
             s.hidden = prev.hidden;
             s.trendlines = prev.trendlines.clone();
             s.error_bars = prev.error_bars.clone();
+            s.raw_custom_err_bars = prev.raw_custom_err_bars.clone();
             s.point_colors = prev.point_colors.clone();
             s.raw_dpts = prev.raw_dpts.clone();
             s.raw_dlbls = prev.raw_dlbls.clone();
@@ -239,7 +246,7 @@ fn merge_pivot_chart_series_styles(
     out
 }
 
-fn pivot_chart(
+pub(crate) fn pivot_chart(
     model: &PivotTableModel,
     sheet: &sheetcore::model::Sheet,
     styles: &sheetcore::style::StyleTable,
@@ -350,7 +357,8 @@ fn pivot_chart(
         .collect();
 
     let sheet_escaped = sheet.name.replace('\'', "''");
-    let cat_ref = format_union_col_ref(&sheet.name, model.rect.1, &row_indices);
+    let cat_col_end = model.rect.1 + (label_cols.saturating_sub(1)) as u32;
+    let cat_ref = format_union_cols_ref(&sheet.name, model.rect.1, cat_col_end, &row_indices);
     let parse_num = |v: &sheetcore::model::Value| -> Option<f64> {
         match v {
             sheetcore::model::Value::Number(n) => Some(*n),
@@ -449,7 +457,8 @@ fn format_pivot_chart_source(book: &str, sheet_name: &str, pivot_name: &str) -> 
     } else {
         format!("[{book}]")
     };
-    if sheet_name.contains([' ', '\'', '!', '[', ']']) || book.contains([' ', '\'']) {
+    let book_needs_quote = book.contains(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'));
+    if sheetcore::charts::needs_sheet_quotes(sheet_name) || book_needs_quote {
         let body = format!("{book_prefix}{sheet_name}").replace('\'', "''");
         format!("'{body}'!{pivot_name}")
     } else {
@@ -2874,9 +2883,12 @@ impl SheetApp {
                     format!("{old_prefix}!{name}")
                 } else {
                     let (book, _, quoted) = pivot_chart_location(old_prefix);
+                    let book_inner = book.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(book);
+                    let book_needs_quote =
+                        book_inner.contains(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'));
                     let needs_quote = quoted
-                        || report_sheet.contains([' ', '\'', '!', '[', ']'])
-                        || book.contains([' ', '\'']);
+                        || sheetcore::charts::needs_sheet_quotes(&report_sheet)
+                        || book_needs_quote;
                     if needs_quote {
                         format!("'{book}{}'!{name}", report_sheet.replace('\'', "''"))
                     } else {
@@ -14513,5 +14525,72 @@ mod tests {
         // Undo must cleanly restore the prior pivot cell value using the background-built deltas.
         assert!(app.apply_undo(false));
         assert_eq!(app.wb.sheet(1).value(grand_r, grand_c), Value::Number(8100.0));
+    }
+
+    #[test]
+    fn ocr_h11_pivot_chart_quoting_and_multilevel_cat_ref() {
+        // Complete Excel sheet quoting in format_pivot_chart_source:
+        assert_eq!(format_pivot_chart_source("", "Report", "Pivot1"), "[]Report!Pivot1");
+        assert_eq!(format_pivot_chart_source("", "2025Sales", "Pivot1"), "'[]2025Sales'!Pivot1");
+        assert_eq!(format_pivot_chart_source("", "Sales-Q1", "Pivot1"), "'[]Sales-Q1'!Pivot1");
+        assert_eq!(format_pivot_chart_source("", "A1", "Pivot1"), "'[]A1'!Pivot1");
+        assert_eq!(format_pivot_chart_source("", "R1C1", "Pivot1"), "'[]R1C1'!Pivot1");
+        assert_eq!(format_pivot_chart_source("", "Q1'25", "Pivot1"), "'[]Q1''25'!Pivot1");
+
+        // Multi-level row_label_cols > 1 emits multi-column cat_ref (triggering <c:multiLvlStrRef> on save).
+        let mut sh = Sheet::new("Report");
+        sh.set(0, 0, Cell { value: Value::text("Region"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("Item"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("Sales"), formula: None });
+        sh.set(1, 0, Cell { value: Value::text("East"), formula: None });
+        sh.set(1, 1, Cell { value: Value::text("Apple"), formula: None });
+        sh.set(1, 2, Cell { value: Value::Number(10.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::text("East"), formula: None });
+        sh.set(2, 1, Cell { value: Value::text("Pear"), formula: None });
+        sh.set(2, 2, Cell { value: Value::Number(20.0), formula: None });
+
+        let mut model = PivotTableModel::new(
+            "MultiLvl".into(),
+            "Report".into(),
+            None,
+            0,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 2, 2),
+                rows: vec![AxisField::plain(0), AxisField::plain(1)],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        model.rect = (0, 0, 2, 2);
+        model.last_meta.row_label_cols = 2;
+        model.last_meta.row_kinds = vec![
+            PivotRowKind::Header,
+            PivotRowKind::Detail,
+            PivotRowKind::Detail,
+        ];
+        model.last_meta.col_is_grand_total = vec![false, false, false];
+        model.last_meta.col_is_subtotal = vec![false, false, false];
+        let styles = sheetcore::Workbook::new_blank().styles;
+        let ch = pivot_chart(
+            &model,
+            &sh,
+            &styles,
+            sheetcore::model::DateSystem::D1900,
+            sheetcore::charts::ChartKind::Column,
+        )
+        .expect("multi-level pivot_chart");
+        assert_eq!(ch.series[0].cats, vec!["East Apple", "East Pear"]);
+        assert_eq!(ch.series[0].cat_ref, "'Report'!$A$2:$B$3");
+        let xml = sheetcore::chart_write::chart_xml_for_test(&ch);
+        assert!(xml.contains("<c:multiLvlStrRef>"), "multi-level pivot chart must emit multiLvlStrRef:\n{xml}");
     }
 }

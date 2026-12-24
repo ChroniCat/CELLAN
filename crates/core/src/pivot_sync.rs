@@ -752,6 +752,8 @@ pub struct PortableChartSeries {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_bars: Option<ErrorBar>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_custom_err_bars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_colors: Vec<(usize, [u8; 3])>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_dpts: Vec<String>,
@@ -765,12 +767,23 @@ pub struct PortableChartSeries {
 
 impl PortableChartSeries {
     pub fn from_series(s: &Series) -> Self {
+        Self::from_series_inner(s, false)
+    }
+
+    /// PivotChart-preserving variant: always carries authoritative `cats`, `vals`, `xv`, `sizes`,
+    /// and `name` across collaboration patches so multi-level `row_label_cols > 1` labels,
+    /// column-field headers, and sparse `NaN` slots do not degrade on Guest apply.
+    pub fn from_pivot_series(s: &Series) -> Self {
+        Self::from_series_inner(s, true)
+    }
+
+    fn from_series_inner(s: &Series, keep_authoritative_cache: bool) -> Self {
         let to_opt = |v: &[f64]| -> Vec<Option<f64>> {
             v.iter().map(|&n| n.is_finite().then_some(n)).collect()
         };
-        let keep_cats = s.cat_ref.is_empty();
-        let keep_vals = s.val_ref.is_empty();
-        let keep_sizes = s.size_ref.is_empty();
+        let keep_cats = keep_authoritative_cache || s.cat_ref.is_empty();
+        let keep_vals = keep_authoritative_cache || s.val_ref.is_empty();
+        let keep_sizes = keep_authoritative_cache || s.size_ref.is_empty();
         Self {
             name: s.name.clone(),
             cats: if keep_cats { s.cats.clone() } else { Vec::new() },
@@ -796,6 +809,7 @@ impl PortableChartSeries {
             hidden: s.hidden,
             trendlines: s.trendlines.clone(),
             error_bars: s.error_bars.clone(),
+            raw_custom_err_bars: s.raw_custom_err_bars.clone(),
             point_colors: s.point_colors.clone(),
             raw_dpts: s.raw_dpts.clone(),
             raw_dlbls: s.raw_dlbls.clone(),
@@ -829,6 +843,7 @@ impl PortableChartSeries {
             hidden: self.hidden,
             trendlines: self.trendlines.clone(),
             error_bars: self.error_bars.clone(),
+            raw_custom_err_bars: self.raw_custom_err_bars.clone(),
             point_colors: self.point_colors.clone(),
             raw_dpts: self.raw_dpts.clone(),
             raw_dlbls: self.raw_dlbls.clone(),
@@ -875,6 +890,8 @@ impl PortableChartSeries {
                 | crate::charts::ErrorBarKind::StdDev(v) => v.is_finite(),
                 crate::charts::ErrorBarKind::StdErr => true,
             })
+            && self.raw_custom_err_bars.len() <= 8
+            && self.raw_custom_err_bars.iter().all(|s| s.len() <= 65_536)
     }
 }
 
@@ -1598,7 +1615,7 @@ impl PivotSyncPatch {
                     previous_chart_digest,
                     source_range: range.clone(),
                     pivot_source: link.clone(),
-                    series: series.iter().map(PortableChartSeries::from_series).collect(),
+                    series: series.iter().map(PortableChartSeries::from_pivot_series).collect(),
                 });
             }
         }

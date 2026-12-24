@@ -972,12 +972,19 @@ pub struct TableCalcColChange {
     pub after: String,
 }
 
+/// Raw series XML carries its cached label texts, one per data point.
+pub(crate) const MAX_CHART_FRAGMENT_BYTES: usize = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChartSeriesRefs {
     pub name_ref: String,
     pub cat_ref: String,
     pub val_ref: String,
     pub size_ref: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_custom_err_bars: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_ser_ext: String,
 }
 
 impl ChartSeriesRefs {
@@ -987,6 +994,9 @@ impl ChartSeriesRefs {
             && self.cat_ref.len() <= max
             && self.val_ref.len() <= max
             && self.size_ref.len() <= max
+            && self.raw_custom_err_bars.len() <= 8
+            && self.raw_custom_err_bars.iter().all(|s| s.len() <= MAX_CHART_FRAGMENT_BYTES)
+            && self.raw_ser_ext.len() <= MAX_CHART_FRAGMENT_BYTES
     }
 }
 
@@ -1030,6 +1040,8 @@ impl ChartRefsSnapshot {
                     cat_ref: s.cat_ref.clone(),
                     val_ref: s.val_ref.clone(),
                     size_ref: s.size_ref.clone(),
+                    raw_custom_err_bars: s.raw_custom_err_bars.clone(),
+                    raw_ser_ext: s.raw_ser_ext.clone(),
                 })
                 .collect(),
             hidden_categories,
@@ -1061,7 +1073,7 @@ impl ChartRefsSnapshot {
     }
 
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
-        self.part == ch.part
+        (self.part.is_empty() || ch.part.is_empty() || self.part == ch.part)
             && self.source_range == ch.source_range
             && self.title_ref == ch.title_ref
             && self.x_axis_title_ref == ch.x_axis.title_ref
@@ -1075,11 +1087,14 @@ impl ChartRefsSnapshot {
                     && a.cat_ref == b.cat_ref
                     && a.val_ref == b.val_ref
                     && a.size_ref == b.size_ref
+                    // Generation 12 peers do not send these two.
+                    && (a.raw_custom_err_bars.is_empty() || a.raw_custom_err_bars == b.raw_custom_err_bars)
+                    && (a.raw_ser_ext.is_empty() || a.raw_ser_ext == b.raw_ser_ext)
             })
     }
 
     pub(crate) fn apply_to_chart(&self, ch: &mut crate::charts::Chart) -> bool {
-        if self.part != ch.part
+        if (!self.part.is_empty() && !ch.part.is_empty() && self.part != ch.part)
             || self.series.len() != ch.series.len()
             || self.extra_refs.len() != ch.extra_refs.len()
         {
@@ -1127,6 +1142,41 @@ impl ChartRefsSnapshot {
                     changed = true;
                 }
             }
+            // Moving cells never removes these, so "none" means that the peer does not know them.
+            if !dest.raw_custom_err_bars.is_empty()
+                && series.raw_custom_err_bars != dest.raw_custom_err_bars
+            {
+                for (old_eb, new_eb) in series
+                    .raw_custom_err_bars
+                    .iter()
+                    .zip(&dest.raw_custom_err_bars)
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut ch.ref_fixes,
+                        old_eb,
+                        new_eb,
+                        "numRef",
+                    );
+                }
+                series
+                    .raw_custom_err_bars
+                    .clone_from(&dest.raw_custom_err_bars);
+                changed = true;
+            }
+            if !dest.raw_ser_ext.is_empty() && series.raw_ser_ext != dest.raw_ser_ext {
+                if series.raw_ser_ext.contains("datalabelsRange")
+                    || dest.raw_ser_ext.contains("datalabelsRange")
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut ch.ref_fixes,
+                        &series.raw_ser_ext,
+                        &dest.raw_ser_ext,
+                        "datalabelsRange",
+                    );
+                }
+                series.raw_ser_ext.clone_from(&dest.raw_ser_ext);
+                changed = true;
+            }
         }
         changed
     }
@@ -1145,7 +1195,14 @@ impl ChartRefsSnapshot {
             + self
                 .series
                 .iter()
-                .map(|s| s.name_ref.len() + s.cat_ref.len() + s.val_ref.len() + s.size_ref.len())
+                .map(|s| {
+                    s.name_ref.len()
+                        + s.cat_ref.len()
+                        + s.val_ref.len()
+                        + s.size_ref.len()
+                        + s.raw_custom_err_bars.iter().map(String::len).sum::<usize>()
+                        + s.raw_ser_ext.len()
+                })
                 .sum::<usize>()
     }
 }
@@ -1156,6 +1213,37 @@ pub struct ChartRefChange {
     pub index: usize,
     pub before: ChartRefsSnapshot,
     pub after: ChartRefsSnapshot,
+}
+
+impl ChartRefChange {
+    /// Equal to `host`, apart from raw series XML that generation 12 peers do not send.
+    fn is_known_part_of(&self, host: &Self) -> bool {
+        let without_unsent = |mine: &ChartRefsSnapshot, full: &ChartRefsSnapshot| {
+            let mut full = full.clone();
+            for (series, sent) in full.series.iter_mut().zip(&mine.series) {
+                if sent.raw_custom_err_bars.is_empty() {
+                    series.raw_custom_err_bars.clear();
+                }
+                if sent.raw_ser_ext.is_empty() {
+                    series.raw_ser_ext.clear();
+                }
+            }
+            *mine == full
+        };
+        self == host
+            || (self.sheet == host.sheet
+                && self.index == host.index
+                && without_unsent(&self.before, &host.before)
+                && without_unsent(&self.after, &host.after))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextBoxLinkChange {
+    pub sheet: usize,
+    pub index: usize,
+    pub before: String,
+    pub after: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1221,6 +1309,8 @@ pub struct CellShiftPatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charts: Vec<ChartRefChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textbox_links: Vec<TextBoxLinkChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sparklines: Vec<SparklinePointChange>,
     sources: Vec<SourceChange>,
     names: Vec<NameChange>,
@@ -1259,6 +1349,8 @@ struct CellShiftPatchWire {
     #[serde(default)]
     charts: Vec<ChartRefChange>,
     #[serde(default)]
+    textbox_links: Vec<TextBoxLinkChange>,
+    #[serde(default)]
     sparklines: Vec<SparklinePointChange>,
     sources: Vec<SourceChange>,
     names: Vec<NameChange>,
@@ -1290,6 +1382,7 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             target_dv: w.target_dv,
             table_calc_cols: w.table_calc_cols,
             charts: w.charts,
+            textbox_links: w.textbox_links,
             sparklines: w.sparklines,
             sources: w.sources,
             names: w.names,
@@ -1326,6 +1419,7 @@ impl CellShiftPatch {
         sheets.extend(self.dv.iter().map(|c| c.sheet));
         sheets.extend(self.table_calc_cols.iter().map(|t| t.sheet));
         sheets.extend(self.charts.iter().map(|c| c.sheet));
+        sheets.extend(self.textbox_links.iter().map(|t| t.sheet));
         sheets.extend(self.sparklines.iter().map(|s| s.sheet));
         sheets.extend(self.foreign_links.iter().map(|l| l.sheet));
         sheets.extend(self.names.iter().filter_map(|n| n.scope));
@@ -1445,6 +1539,12 @@ impl CellShiftPatch {
                 .iter()
                 .map(|c| c.before.estimated_bytes() + c.after.estimated_bytes())
                 .sum::<usize>()
+            + self.textbox_links.capacity() * size_of::<TextBoxLinkChange>()
+            + self
+                .textbox_links
+                .iter()
+                .map(|t| t.before.len() + t.after.len())
+                .sum::<usize>()
             + self.sparklines.capacity() * size_of::<SparklinePointChange>()
             + self
                 .sparklines
@@ -1493,6 +1593,7 @@ impl CellShiftPatch {
             + usize::from(self.target_dv.is_some())
             + self.table_calc_cols.len()
             + self.charts.len()
+            + self.textbox_links.len()
             + self.sparklines.len()
             + self.sources.len()
             + self.names.len()
@@ -1604,6 +1705,16 @@ impl CellShiftPatch {
                 })
             }
             && {
+                let mut seen = std::collections::HashSet::with_capacity(self.textbox_links.len());
+                self.textbox_links.iter().all(|t| {
+                    t.sheet < max_sheet
+                        && t.before != t.after
+                        && t.before.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+                        && t.after.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+                        && seen.insert((t.sheet, t.index))
+                })
+            }
+            && {
                 let mut seen = std::collections::HashSet::with_capacity(self.sparklines.len());
                 self.sparklines.iter().all(|p| {
                     p.sheet < max_sheet
@@ -1695,6 +1806,7 @@ impl CellShiftPatch {
             target_dv: None,
             table_calc_cols: Vec::new(),
             charts: Vec::new(),
+            textbox_links: Vec::new(),
             sparklines: Vec::new(),
             sources: Vec::new(),
             names: Vec::new(),
@@ -1888,6 +2000,18 @@ impl CellShiftPatch {
                             });
                         }
                     }
+                    for (index, (old, new)) in
+                        a.textboxes.iter().zip(b.textboxes.iter()).enumerate()
+                    {
+                        if old.textlink != new.textlink {
+                            self.textbox_links.push(TextBoxLinkChange {
+                                sheet: idx,
+                                index,
+                                before: old.textlink.clone(),
+                                after: new.textlink.clone(),
+                            });
+                        }
+                    }
                 }
             }
             P::Sparklines => {
@@ -2035,7 +2159,22 @@ impl CellShiftPatch {
             || self
                 .charts
                 .iter()
-                .any(|c| host_charts.get(&(c.sheet, c.index)) != Some(&c))
+                .any(|c| {
+                    host_charts.get(&(c.sheet, c.index)).is_none_or(|host| !c.is_known_part_of(host))
+                })
+        {
+            return None;
+        }
+        let host_tb_links: HashMap<_, _> = canonical
+            .textbox_links
+            .iter()
+            .map(|t| ((t.sheet, t.index), t))
+            .collect();
+        if self.textbox_links.len() > host_tb_links.len()
+            || self
+                .textbox_links
+                .iter()
+                .any(|t| host_tb_links.get(&(t.sheet, t.index)) != Some(&t))
         {
             return None;
         }
@@ -2048,6 +2187,8 @@ impl CellShiftPatch {
         let names = std::mem::replace(&mut canonical.names, self.names.clone());
         let sources = std::mem::replace(&mut canonical.sources, self.sources.clone());
         let charts = std::mem::replace(&mut canonical.charts, self.charts.clone());
+        let textbox_links =
+            std::mem::replace(&mut canonical.textbox_links, self.textbox_links.clone());
         // Cell equality resolves both palettes, including extensions. The
         // order of the palette itself has no bearing on the request.
         let palette = std::mem::replace(&mut canonical.style_palette, self.style_palette.clone());
@@ -2059,6 +2200,7 @@ impl CellShiftPatch {
         canonical.sources = sources;
         canonical.names = names;
         canonical.charts = charts;
+        canonical.textbox_links = textbox_links;
         Some(canonical)
     }
 
@@ -2090,10 +2232,15 @@ impl CellShiftPatch {
             && self.charts.iter().all(|c| {
                 wb.sheets.get(c.sheet).is_some_and(|s| {
                     s.charts.get(c.index).is_none_or(|ch| {
-                        ch.part == c.before.part && ch.series.len() == c.before.series.len()
+                        (ch.part.is_empty() || c.before.part.is_empty() || ch.part == c.before.part)
+                            && ch.series.len() == c.before.series.len()
                     })
                 })
             })
+            && self
+                .textbox_links
+                .iter()
+                .all(|t| wb.sheets.get(t.sheet).is_some())
             && self
                 .sparklines
                 .iter()
@@ -2558,7 +2705,54 @@ impl CellShiftPatch {
                         [&s.name_ref, &s.cat_ref, &s.val_ref, &s.size_ref]
                             .into_iter()
                             .any(|r| ref_changes(r))
+                            || s.raw_custom_err_bars.iter().any(|raw| {
+                                crate::charts::extract_xml_fragment_formulas(raw, "numRef")
+                                    .iter()
+                                    .any(|f| ref_changes(f))
+                            })
+                            || (!s.raw_ser_ext.is_empty()
+                                && s.raw_ser_ext.contains("datalabelsRange")
+                                && crate::charts::extract_xml_fragment_formulas(
+                                    &s.raw_ser_ext,
+                                    "datalabelsRange",
+                                )
+                                .iter()
+                                .any(|f| ref_changes(f)))
                     })
+                {
+                    return false;
+                }
+            }
+        }
+        for t in &self.textbox_links {
+            let expected = pick(&t.before, &t.after, !forward);
+            match wb.sheets[t.sheet].textboxes.get(t.index) {
+                Some(tb) => {
+                    if tb.textlink != *expected {
+                        return false;
+                    }
+                }
+                None => {
+                    if !allow_missing {
+                        return false;
+                    }
+                }
+            }
+        }
+        let listed_tbs: BTreeSet<_> = self
+            .textbox_links
+            .iter()
+            .map(|t| (t.sheet, t.index))
+            .collect();
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            let own_name = sh.name.as_str();
+            for (ti, tb) in sh.textboxes.iter().enumerate() {
+                if listed_tbs.contains(&(si, ti)) || tb.textlink.is_empty() {
+                    continue;
+                }
+                if eff_transform.formula_may_be_affected(&tb.textlink)
+                    && eff_transform.rewrite_formula(&tb.textlink, target_name, own_name)
+                        != tb.textlink
                 {
                     return false;
                 }
@@ -2823,6 +3017,17 @@ impl CellShiftPatch {
                         let target = pick(&c.before, &c.after, forward);
                         if target.apply_to_chart(ch) {
                             sh.charts_dirty = true;
+                        }
+                    }
+                }
+                for t in &self.textbox_links {
+                    if let Some(sh) = wb.sheets.get_mut(t.sheet)
+                        && let Some(tb) = sh.textboxes.get_mut(t.index)
+                    {
+                        let target = pick(&t.before, &t.after, forward);
+                        if tb.textlink != *target {
+                            tb.textlink.clone_from(target);
+                            sh.textboxes_dirty = true;
                         }
                     }
                 }

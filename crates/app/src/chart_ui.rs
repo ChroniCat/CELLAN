@@ -115,6 +115,7 @@ pub(crate) struct ChartCreateWizard {
     pub gallery_cat: usize,
     /// 新建图表定位预设：0 = 自由 16:9（默认），1 = 自由 4:3，2 = 自由 1:1，3 = 贴合单元格
     pub placement_preset: u8,
+    pub pivot_id: Option<u64>,
     pub pivot_source: String,
     pub preview_chart: Chart,
 }
@@ -949,7 +950,7 @@ fn collect_chart_ref_rects(
     !quoted
 }
 
-fn collect_chart_source_rects(
+fn collect_chart_series_rects(
     chart: &Chart,
     sheets: &[sheetcore::model::Sheet],
     default_sheet_idx: usize,
@@ -967,9 +968,25 @@ fn collect_chart_source_rects(
     Some(out)
 }
 
+fn collect_chart_source_rects(
+    chart: &Chart,
+    sheets: &[sheetcore::model::Sheet],
+    default_sheet_idx: usize,
+) -> Option<std::collections::HashMap<usize, Vec<(u32, u32, u32, u32)>>> {
+    let mut out = collect_chart_series_rects(chart, sheets, default_sheet_idx)?;
+    if !collect_chart_ref_rects(&chart.title_ref, sheets, default_sheet_idx, &mut out)
+        || !collect_chart_ref_rects(&chart.x_axis.title_ref, sheets, default_sheet_idx, &mut out)
+        || !collect_chart_ref_rects(&chart.y_axis.title_ref, sheets, default_sheet_idx, &mut out)
+        || !collect_chart_ref_rects(&chart.y2_axis.title_ref, sheets, default_sheet_idx, &mut out)
+    {
+        return None;
+    }
+    Some(out)
+}
+
 // 多表系列无法用单个区域表示，不能把不同表的坐标拼接成一个可提交的范围。
 fn inferred_editor_range(chart: &Chart, sheets: &[sheetcore::Sheet], active: usize) -> Option<String> {
-    let refs = collect_chart_source_rects(chart, sheets, active)?;
+    let refs = collect_chart_series_rects(chart, sheets, active)?;
     if refs.len() != 1 {
         return None;
     }
@@ -1114,6 +1131,14 @@ impl SheetApp {
                 std::mem::discriminant(&ch.kind).hash(&mut h);
                 ch.style.plot_vis_only.hash(&mut h);
                 ch.pivot_source.is_empty().hash(&mut h);
+                ch.title_ref.hash(&mut h);
+                ch.x_axis.title_ref.hash(&mut h);
+                ch.y_axis.title_ref.hash(&mut h);
+                ch.y2_axis.title_ref.hash(&mut h);
+                collect_chart_ref_sheets(&ch.title_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                collect_chart_ref_sheets(&ch.x_axis.title_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                collect_chart_ref_sheets(&ch.y_axis.title_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                collect_chart_ref_sheets(&ch.y2_axis.title_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
                 ch.series.len().hash(&mut h);
                 for s in &ch.series {
                     s.name_ref.hash(&mut h);
@@ -1304,13 +1329,18 @@ impl SheetApp {
                     .series
                     .iter()
                     .any(|s| !s.vals.is_empty() || !s.cats.is_empty());
-            let has_any_ref = orig.series.iter().any(|s| {
-                !s.name_ref.is_empty()
-                    || !s.cat_ref.is_empty()
-                    || !s.val_ref.is_empty()
-                    || !s.size_ref.is_empty()
-            });
-            if is_populated_pivot || !has_any_ref {
+            let has_title_ref = !orig.title_ref.is_empty()
+                || !orig.x_axis.title_ref.is_empty()
+                || !orig.y_axis.title_ref.is_empty()
+                || !orig.y2_axis.title_ref.is_empty();
+            let has_any_ref = has_title_ref
+                || orig.series.iter().any(|s| {
+                    !s.name_ref.is_empty()
+                        || !s.cat_ref.is_empty()
+                        || !s.val_ref.is_empty()
+                        || !s.size_ref.is_empty()
+                });
+            if (is_populated_pivot && !has_title_ref) || !has_any_ref {
                 continue;
             }
             let mut cloned = orig.clone();
@@ -1349,12 +1379,12 @@ impl SheetApp {
     /// 打开「智能新建图表向导」：单格自动扩选当前数据区，支持未保存的空白工作簿！
     pub(crate) fn open_chart_create_wizard(&mut self, preset_kind: Option<ChartKind>) {
         // WPS 对齐：若当前光标落在已构建的数据透视表内，插入图表自动绑定为联动数据透视图
-        let pivot_binding = self
-            .active_pivot()
-            .cloned()
-            .and_then(|p| self.pivot_chart_rect_and_source(&p));
-        let (rect, pivot_source) = if let Some((pr, ps)) = pivot_binding {
-            (pr, ps)
+        let pivot_model = self.active_pivot().cloned();
+        let pivot_binding = pivot_model
+            .as_ref()
+            .and_then(|p| self.pivot_chart_rect_and_source(p).map(|(pr, ps)| (p.id, pr, ps)));
+        let (pivot_id, rect, pivot_source) = if let Some((pid, pr, ps)) = pivot_binding {
+            (Some(pid), pr, ps)
         } else {
             let mut r = self.sel_rect();
             if r.0 == r.2 && r.1 == r.3 {
@@ -1363,7 +1393,7 @@ impl SheetApp {
                     r = expanded;
                 }
             }
-            (r, String::new())
+            (None, r, String::new())
         };
         if rect.2 <= rect.0 && rect.3 <= rect.1 {
             self.status = pick(
@@ -1379,24 +1409,47 @@ impl SheetApp {
         let chosen_kind = preset_kind
             .or_else(|| recs.first().map(|r| r.kind))
             .unwrap_or(ChartKind::Column);
-        let default_title = recs
-            .iter()
-            .find(|r| r.kind == chosen_kind)
-            .map(|r| rec_title_text(&r.title))
+        let default_title = pivot_model
+            .as_ref()
+            .filter(|_| pivot_id.is_some())
+            .map(|p| p.name.clone())
             .filter(|t| !t.is_empty())
+            .or_else(|| {
+                recs.iter()
+                    .find(|r| r.kind == chosen_kind)
+                    .map(|r| rec_title_text(&r.title))
+                    .filter(|t| !t.is_empty())
+            })
             .unwrap_or_else(|| chart_kind_label(chosen_kind).to_string());
-        let mut preview = build_smart_chart(
-            sh,
-            &sheet_name,
-            rect,
-            &default_title,
-            chosen_kind,
-            false,
-            Some(&self.wb.styles),
-            self.wb.date_system,
-        );
+        let mut preview = pivot_model
+            .as_ref()
+            .filter(|_| pivot_id.is_some())
+            .and_then(|p| {
+                crate::pivot_ui::pivot_chart(
+                    p,
+                    sh,
+                    &self.wb.styles,
+                    self.wb.date_system,
+                    chosen_kind,
+                )
+            })
+            .unwrap_or_else(|| {
+                build_smart_chart(
+                    sh,
+                    &sheet_name,
+                    rect,
+                    &default_title,
+                    chosen_kind,
+                    false,
+                    Some(&self.wb.styles),
+                    self.wb.date_system,
+                )
+            });
+        preview.title = default_title.clone();
         preview.style.theme = ChartThemeId::CellanModern;
         preview.pivot_source = pivot_source.clone();
+        preview.placement = ChartPlacement::default_free();
+        preview.sync_free_anchor_span_on_sheet(sh);
         let source_text = sheetcore::table::a1(rect);
         let gallery_cat = find_category_index(chosen_kind);
         self.dialogs.collab_chart_app.chart_mgr = false;
@@ -1417,6 +1470,7 @@ impl SheetApp {
             show_summary_bar: false,
             gallery_cat,
             placement_preset: 0,
+            pivot_id,
             pivot_source,
             preview_chart: preview,
         });
@@ -1426,16 +1480,32 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(w.source_sheet_idx) else {
             return;
         };
-        let mut ch = build_smart_chart(
-            sh,
-            &w.source_sheet_name,
-            w.source_rect,
-            &w.title,
-            w.selected_kind,
-            w.switch_row_col,
-            Some(&self.wb.styles),
-            self.wb.date_system,
-        );
+        let mut ch = w
+            .pivot_id
+            .filter(|_| !w.pivot_source.is_empty())
+            .and_then(|pid| self.wb.pivots.iter().find(|p| p.id == pid))
+            .and_then(|p| {
+                crate::pivot_ui::pivot_chart(
+                    p,
+                    sh,
+                    &self.wb.styles,
+                    self.wb.date_system,
+                    w.selected_kind,
+                )
+            })
+            .unwrap_or_else(|| {
+                build_smart_chart(
+                    sh,
+                    &w.source_sheet_name,
+                    w.source_rect,
+                    &w.title,
+                    w.selected_kind,
+                    w.switch_row_col,
+                    Some(&self.wb.styles),
+                    self.wb.date_system,
+                )
+            });
+        ch.title = w.title.clone();
         ch.subtitle = w.subtitle.clone();
         ch.style.theme = w.theme;
         ch.analytics.highlight_extrema = w.highlight_extrema;
@@ -2165,6 +2235,13 @@ impl SheetApp {
         let Some(orig) = self.wb.sheet(self.sheet_idx).charts.get(idx).cloned() else {
             return;
         };
+        if matches!(orig.kind, ChartKind::Unknown) {
+            self.set_status_warn(pick(
+                "该外部高级/未知图表类型暂不支持复制副本（仅原样保留原图）",
+                "This external/unsupported chart type cannot be duplicated (original is preserved).",
+            ));
+            return;
+        }
         let mut copy = orig;
         copy.uid = sheetcore::charts::ChartUid::next();
         copy.part.clear();
@@ -2206,6 +2283,13 @@ impl SheetApp {
         let Some(mut ch) = sh.charts.get(ci).cloned() else {
             return false;
         };
+        if matches!(ch.kind, ChartKind::Unknown) {
+            self.set_status_warn(pick(
+                "该外部高级/未知图表类型暂不支持复制或剪切（仅原样保留原图）",
+                "This external/unsupported chart type cannot be copied or cut (original is preserved).",
+            ));
+            return true;
+        }
         let src_sheet_name = sh.name.clone();
         ch.qualify_unqualified_refs_with_sheet(&src_sheet_name);
         self.clipboard.chart_clip_obj = Some(Box::new((src_sheet_name, ch)));
@@ -2237,6 +2321,13 @@ impl SheetApp {
             return false;
         };
         if !self.object_edit_allowed("粘贴图表") {
+            return true;
+        }
+        if matches!(copy.kind, ChartKind::Unknown) {
+            self.set_status_warn(pick(
+                "该外部高级/未知图表类型暂不支持粘贴（仅原样保留原图）",
+                "This external/unsupported chart type cannot be pasted (original is preserved).",
+            ));
             return true;
         }
         let same_sheet = self
@@ -2955,6 +3046,13 @@ impl SheetApp {
         let Some(mut draft) = self.wb.sheet(self.sheet_idx).charts.get(ci).cloned() else {
             return;
         };
+        if !draft.pivot_source.is_empty() {
+            self.set_status_warn(pick(
+                "数据透视图的行列结构由关联的数据透视表决定，请在透视表字段面板中调整行/列字段",
+                "PivotChart row/column layout is controlled by its linked PivotTable. Adjust Row/Column fields in the PivotTable panel.",
+            ));
+            return;
+        }
         let ok = switch_row_column(
             &mut draft,
             &self.wb.sheets,
@@ -3025,6 +3123,9 @@ impl SheetApp {
     pub(crate) fn toggle_selected_chart_trendline(&mut self) {
         let mut added = false;
         let ok = self.mutate_selected_chart("切换趋势线", |ch| {
+            if !crate::chart_ctx_menu::trendline_capable_kind(ch.kind) {
+                return false;
+            }
             let Some(s) = ch.series.first_mut() else {
                 return false;
             };
@@ -3957,6 +4058,8 @@ impl SheetApp {
         if reanalyze_range {
             if let Some(rect) = sheetcore::table::parse_a1(&w.source_text) {
                 w.source_rect = rect;
+                w.pivot_id = None;
+                w.pivot_source.clear();
                 if let Some(sh) = self.wb.sheets.get(w.source_sheet_idx) {
                     let (prof, recs) =
                         analyze_selection(sh, rect, Some(&self.wb.styles), self.wb.date_system);
@@ -5435,45 +5538,57 @@ impl SheetApp {
                 }
             });
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 5.0);
-                let mut sec = s.secondary;
-                if ui_kit::checkbox(ui, &mut sec, pick("次纵轴", "Secondary Axis")).changed() {
-                    self.mutate_chart_at(ci, "切换次坐标轴", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.secondary = sec;
-                            return true;
+            let ser_eff_kind = s.effective_kind(snap.kind);
+            let allow_secondary = crate::chart_ctx_menu::cartesian_kind(snap.kind);
+            let allow_smooth = crate::chart_ctx_menu::smooth_capable_kind(ser_eff_kind);
+            let allow_stepped = matches!(ser_eff_kind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Area);
+            if allow_secondary || allow_smooth || allow_stepped {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 5.0);
+                    if allow_secondary {
+                        let mut sec = s.secondary;
+                        if ui_kit::checkbox(ui, &mut sec, pick("次纵轴", "Secondary Axis")).changed() {
+                            self.mutate_chart_at(ci, "切换次坐标轴", |ch| {
+                                if let Some(t) = ch.series.get_mut(si) {
+                                    t.secondary = sec;
+                                    return true;
+                                }
+                                false
+                            });
                         }
-                        false
-                    });
-                }
-                let mut smooth = s.smooth;
-                if ui_kit::checkbox(ui, &mut smooth, pick("平滑曲线", "Smooth line")).changed() {
-                    self.mutate_chart_at(ci, "切换平滑曲线", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.smooth = smooth;
-                            if smooth {
-                                t.stepped = false;
-                            }
-                            return true;
+                    }
+                    if allow_smooth {
+                        let mut smooth = s.smooth;
+                        if ui_kit::checkbox(ui, &mut smooth, pick("平滑曲线", "Smooth line")).changed() {
+                            self.mutate_chart_at(ci, "切换平滑曲线", |ch| {
+                                if let Some(t) = ch.series.get_mut(si) {
+                                    t.smooth = smooth;
+                                    if smooth {
+                                        t.stepped = false;
+                                    }
+                                    return true;
+                                }
+                                false
+                            });
                         }
-                        false
-                    });
-                }
-                let mut stepped = s.stepped;
-                if ui_kit::checkbox(ui, &mut stepped, pick("阶梯线", "Stepped line")).changed() {
-                    self.mutate_chart_at(ci, "切换阶梯折线", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.stepped = stepped;
-                            if stepped {
-                                t.smooth = false;
-                            }
-                            return true;
+                    }
+                    if allow_stepped {
+                        let mut stepped = s.stepped;
+                        if ui_kit::checkbox(ui, &mut stepped, pick("阶梯线", "Stepped line")).changed() {
+                            self.mutate_chart_at(ci, "切换阶梯折线", |ch| {
+                                if let Some(t) = ch.series.get_mut(si) {
+                                    t.stepped = stepped;
+                                    if stepped {
+                                        t.smooth = false;
+                                    }
+                                    return true;
+                                }
+                                false
+                            });
                         }
-                        false
-                    });
-                }
-            });
+                    }
+                });
+            }
 
             ui.horizontal(|ui| {
                 studio_field_label(ui, pick("数据标记", "Marker"), lbl_w);
@@ -6267,10 +6382,13 @@ impl SheetApp {
         });
 
         // 2. 回归趋势线（6 种数学拟合 + 预测 + 公式 + R²）与 3. 误差线
-        if !snap.series.is_empty() {
+        let supports_trendlines = crate::chart_ctx_menu::trendline_capable_kind(snap.kind);
+        let supports_error_bars = crate::chart_ctx_menu::error_bars_capable_kind(snap.kind);
+        if !snap.series.is_empty() && (supports_trendlines || supports_error_bars) {
             let si = self.chart_studio.selected_series.min(snap.series.len() - 1);
             let lbl_w = if en { 64.0_f32 } else { 54.0_f32 };
 
+            if supports_trendlines {
             studio_section_card(ui, |ui| {
                 ui_kit::dialog_section_title(ui, pick("趋势线与数学回归", "Trendlines & Regression"));
                 let avail = ui.available_width();
@@ -6461,15 +6579,20 @@ impl SheetApp {
                     }
                 }
             });
+            }
 
             // 3. 误差线
+            if supports_error_bars {
             studio_section_card(ui, |ui| {
                 ui_kit::dialog_section_title(ui, pick("误差线（当前系列）", "Error Bars (Current Series)"));
-                let has_eb = snap.series[si].error_bars.is_some();
+                let has_eb = snap.series[si].error_bars.is_some()
+                    || !snap.series[si].raw_custom_err_bars.is_empty();
                 let mut eb_on = has_eb;
                 if ui_kit::checkbox(ui, &mut eb_on, pick("启用误差线", "Enable Error Bars")).changed() {
                     self.mutate_chart_at(ci, "切换误差线", |ch| {
                         if let Some(s) = ch.series.get_mut(si) {
+                            // Bars with custom ranges are kept as raw XML; switching off drops them too.
+                            s.raw_custom_err_bars.clear();
                             s.error_bars = if eb_on {
                                 Some(ErrorBar {
                                     kind: ErrorBarKind::Percent(10.0),
@@ -6593,6 +6716,7 @@ impl SheetApp {
                     }
                 }
             });
+            }
         }
 
         // 4. 财务参考线与目标警示带
@@ -10754,5 +10878,121 @@ mod tests {
                 assert_eq!(*cr, egui::CornerRadius::same(3), "tab {tab:?} checkbox {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn ocr_chart_ui_guards_unknown_radar_dynamic_titles_pivot_wizard_and_row_col() {
+        let _env = TestEnv::new("ocr-chart-ui-guards");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        // 1) C-5: duplicate / copy / paste reject ChartKind::Unknown cleanly without creating empty-part Unknown charts.
+        app.wb.sheet_mut(0).charts.push(Chart {
+            kind: ChartKind::Unknown,
+            title: "StockChart".into(),
+            part: "xl/charts/chart1.xml".into(),
+            ..Chart::default()
+        });
+        app.duplicate_chart_at(0);
+        assert_eq!(app.wb.sheet(0).charts.len(), 1, "Unknown chart must not be duplicated");
+        assert!(app.copy_chart_at(0, false));
+        assert!(app.clipboard.chart_clip_obj.is_none(), "Unknown chart must not enter clipboard");
+        app.clipboard.chart_clip_obj = Some(Box::new((
+            "Sheet1".into(),
+            Chart { kind: ChartKind::Unknown, ..Chart::default() },
+        )));
+        assert!(app.paste_chart_clipboard());
+        assert_eq!(app.wb.sheet(0).charts.len(), 1, "Unknown chart must not be pasted");
+
+        // 2) H-6: Radar capability gates exclude trendlines, error bars, and smooth; Area allows trendlines/error bars.
+        assert!(!crate::chart_ctx_menu::trendline_capable_kind(ChartKind::Radar));
+        assert!(!crate::chart_ctx_menu::error_bars_capable_kind(ChartKind::Radar));
+        assert!(!crate::chart_ctx_menu::smooth_capable_kind(ChartKind::Radar));
+        assert!(crate::chart_ctx_menu::trendline_capable_kind(ChartKind::Area));
+        assert!(crate::chart_ctx_menu::error_bars_capable_kind(ChartKind::Area));
+        app.wb.sheet_mut(0).charts.push(Chart {
+            kind: ChartKind::Radar,
+            series: vec![Series { name: "R".into(), cats: vec!["A".into()], vals: vec![1.0], ..Series::default() }],
+            ..Chart::default()
+        });
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(1));
+        app.toggle_selected_chart_trendline();
+        assert!(
+            app.wb.sheet(0).charts[1].series[0].trendlines.is_empty(),
+            "toggle_selected_chart_trendline must not add trendline to Radar"
+        );
+
+        // 3) H-5: sync_live_charts tracks dynamic title_ref and axis title_ref edits.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("TitleV1".into()), formula: None });
+            sh.set(0, 1, sheetcore::model::Cell { value: sheetcore::model::Value::Text("YAxisV1".into()), formula: None });
+            sh.set(1, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("A".into()), formula: None });
+            sh.set(1, 1, sheetcore::model::Cell { value: sheetcore::model::Value::Number(10.0), formula: None });
+            let mut dyn_ch = Chart {
+                kind: ChartKind::Column,
+                title_ref: "Sheet1!$A$1".into(),
+                series: vec![Series {
+                    cat_ref: "Sheet1!$A$2:$A$2".into(),
+                    val_ref: "Sheet1!$B$2:$B$2".into(),
+                    ..Series::default()
+                }],
+                ..Chart::default()
+            };
+            dyn_ch.y_axis.title_ref = "Sheet1!$B$1".into();
+            sh.charts.push(dyn_ch);
+        }
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        assert_eq!(app.wb.sheet(0).charts[2].title, "TitleV1");
+        assert_eq!(app.wb.sheet(0).charts[2].y_axis.title, "YAxisV1");
+
+        // Edit ONLY the title_ref cells (data cells untouched) -> fast-path range diff MUST still refresh titles!
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("TitleV2".into()), formula: None });
+        app.wb.sheet_mut(0).set(0, 1, sheetcore::model::Cell { value: sheetcore::model::Value::Text("YAxisV2".into()), formula: None });
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        assert_eq!(app.wb.sheet(0).charts[2].title, "TitleV2");
+        assert_eq!(app.wb.sheet(0).charts[2].y_axis.title, "YAxisV2");
+
+        // 4) H-11 & M-9: open_chart_create_wizard on a PivotTable uses pivot_chart(...) and
+        //    switch_selected_chart_row_col rejects linked PivotCharts cleanly.
+        let mut p_app = SheetApp::new_with_context(&ctx, None);
+        p_app.seed_pivot_demo_workbook();
+        p_app.workspace.show_start = false;
+        p_app.workspace.has_open_workbook = true;
+        let p0 = p_app.wb.pivots[0].clone();
+        p_app.sheet_idx = p0.target_sheet;
+        p_app.sel = (p0.rect.0 + 1, p0.rect.1);
+        p_app.sel_end = p_app.sel;
+        p_app.open_chart_create_wizard(Some(ChartKind::Column));
+        let wiz = p_app.chart_studio.wizard.take().expect("wizard opened on pivot");
+        assert!(wiz.pivot_id == Some(p0.id));
+        assert!(!wiz.pivot_source.is_empty());
+        let expected_pc = crate::pivot_ui::pivot_chart(
+            &p0,
+            p_app.wb.sheet(p0.target_sheet),
+            &p_app.wb.styles,
+            p_app.wb.date_system,
+            ChartKind::Column,
+        )
+        .expect("pivot_chart");
+        assert_eq!(
+            wiz.preview_chart.series.len(),
+            expected_pc.series.len(),
+            "wizard preview must match pivot_chart() series, not raw build_smart_chart"
+        );
+        let ci = p_app.insert_chart_in_memory(wiz.preview_chart).expect("insert pivot chart");
+        let before_series = p_app.wb.sheet(p0.target_sheet).charts[ci].series.clone();
+        p_app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        p_app.switch_selected_chart_row_col();
+        assert_eq!(
+            p_app.wb.sheet(p0.target_sheet).charts[ci].series,
+            before_series,
+            "switch_selected_chart_row_col must not corrupt a linked PivotChart"
+        );
     }
 }

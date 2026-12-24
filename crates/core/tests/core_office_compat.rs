@@ -10,5 +10,7 @@ mod document_resign;
 mod native_office_formats;
 #[path = "native_private_parts.rs"]
 mod native_private_parts;
+#[path = "ocr_media_collab_fixes.rs"]
+mod ocr_media_collab_fixes;
 #[path = "perf_xls_office.rs"]
 mod perf_xls_office;

@@ -341,6 +341,10 @@ pub struct PortableTextBox {
     pub shadow: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lock_aspect: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub textlink: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub macro_name: String,
 }
 
 impl PortableTextBox {
@@ -378,6 +382,8 @@ impl PortableTextBox {
             wrap: tb.wrap,
             shadow: tb.shadow,
             lock_aspect: tb.lock_aspect,
+            textlink: tb.textlink.clone(),
+            macro_name: tb.macro_name.clone(),
         }
     }
 
@@ -415,12 +421,16 @@ impl PortableTextBox {
             wrap: self.wrap,
             shadow: self.shadow,
             lock_aspect: self.lock_aspect,
+            textlink: self.textlink.clone(),
+            macro_name: self.macro_name.clone(),
         }
     }
 
     pub fn valid(&self) -> bool {
         self.name.len() <= MAX_SHORT_TEXT
             && self.text.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.textlink.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.macro_name.len() <= MAX_SHORT_TEXT
             && self.from.0 < MAX_COLS
             && self.from.2 < MAX_ROWS
             && self.to.0 < MAX_COLS
@@ -442,7 +452,23 @@ impl PortableTextBox {
     }
 
     pub fn matches_live(&self, live: &TextBox) -> bool {
-        *self == Self::from_textbox(live)
+        let live = Self::from_textbox(live);
+        *self == live || {
+            let mut known = self.clone();
+            known.keep_unsent(self, &live);
+            known == live
+        }
+    }
+
+    /// Clients of protocol generation 12 leave these fields out. When both sides of their edit
+    /// lack one, it was not cleared: keep what the live shape has.
+    fn keep_unsent(&mut self, before: &Self, live: &Self) {
+        if self.textlink.is_empty() && before.textlink.is_empty() {
+            self.textlink.clone_from(&live.textlink);
+        }
+        if self.macro_name.is_empty() && before.macro_name.is_empty() {
+            self.macro_name.clone_from(&live.macro_name);
+        }
     }
 }
 
@@ -494,8 +520,23 @@ impl CanvasTextBoxDiff {
     }
 
     pub fn apply_committed(&self, sh: &mut Sheet, forward: bool) {
-        let desired = if forward { &self.after } else { &self.before };
-        sh.textboxes = desired.iter().map(PortableTextBox::to_textbox).collect();
+        let (from, desired) = if forward { (&self.before, &self.after) } else { (&self.after, &self.before) };
+        sh.textboxes = desired
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let source = if forward {
+                    self.survivor_map.get(i).copied().flatten()
+                } else {
+                    self.survivor_map.iter().position(|&bi| bi == Some(i))
+                };
+                let mut target = target.clone();
+                if let Some((before, live)) = source.and_then(|k| from.get(k).zip(sh.textboxes.get(k))) {
+                    target.keep_unsent(before, &PortableTextBox::from_textbox(live));
+                }
+                target.to_textbox()
+            })
+            .collect();
         sh.textboxes_dirty = true;
     }
 
@@ -688,6 +729,10 @@ fn valid_portable_series(s: &PortableChartSeries) -> bool {
         && s.trendlines.len() <= MAX_CHART_TRENDLINES
         && s.trendlines.iter().all(valid_trendline)
         && s.error_bars.as_ref().is_none_or(valid_error_bar)
+        && s.raw_custom_err_bars.len() <= 8
+        && s.raw_custom_err_bars
+            .iter()
+            .all(|x| x.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
         && s.point_colors.len() <= MAX_CHART_RAW_XML_ITEMS
         && s.raw_dpts.len() <= MAX_CHART_RAW_XML_ITEMS
         && s.raw_dpts
@@ -698,7 +743,7 @@ fn valid_portable_series(s: &PortableChartSeries) -> bool {
             .iter()
             .all(|x| x.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
         && s.raw_dlbls_ext.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
-        && s.raw_ser_ext.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+        && s.raw_ser_ext.len() <= crate::cell_shift_patch::MAX_CHART_FRAGMENT_BYTES
 }
 
 fn valid_label_opts(l: &LabelOpts) -> bool {
@@ -732,6 +777,7 @@ fn series_matches_live(want: &PortableChartSeries, live: &PortableChartSeries) -
         && want.hidden == live.hidden
         && want.trendlines == live.trendlines
         && want.error_bars == live.error_bars
+        && want.raw_custom_err_bars == live.raw_custom_err_bars
         && want.point_colors == live.point_colors
         && want.raw_dpts == live.raw_dpts
         && want.raw_dlbls == live.raw_dlbls
@@ -890,6 +936,23 @@ impl PortableChart {
         }
     }
 
+    /// Clients of protocol generation 12 leave the raw series XML out. When both sides of their
+    /// edit lack it, it was not cleared: keep what the live chart has.
+    fn keep_unsent_series_xml(ch: &mut Chart, before: Option<&Self>, live: &Chart) {
+        let Some(before) = before else { return };
+        if ch.series.len() != live.series.len() || before.series.len() != live.series.len() {
+            return;
+        }
+        for ((dst, old), now) in ch.series.iter_mut().zip(&before.series).zip(&live.series) {
+            if dst.raw_custom_err_bars.is_empty() && old.raw_custom_err_bars.is_empty() {
+                dst.raw_custom_err_bars.clone_from(&now.raw_custom_err_bars);
+            }
+            if dst.raw_ser_ext.is_empty() && old.raw_ser_ext.is_empty() {
+                dst.raw_ser_ext.clone_from(&now.raw_ser_ext);
+            }
+        }
+    }
+
     pub fn to_chart(&self, uid: Option<ChartUid>, content_dirty: bool) -> Chart {
         Chart {
             uid: uid.unwrap_or_else(ChartUid::next),
@@ -951,6 +1014,12 @@ impl PortableChart {
             && self.placement.valid()
             && self.style.valid()
             && self.title.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.title_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.extra_refs.len() <= MAX_CHART_RAW_XML_ITEMS
+            && self
+                .extra_refs
+                .iter()
+                .all(|r| r.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             && self.subtitle.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.legend_pos.len() <= 32
             && self.part.len() <= MAX_SHORT_TEXT
@@ -986,6 +1055,8 @@ impl PortableChart {
     pub fn same_chart_content(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.title == other.title
+            && self.title_ref == other.title_ref
+            && self.extra_refs == other.extra_refs
             && self.legend == other.legend
             && self.legend_pos == other.legend_pos
             && self.show_labels == other.show_labels
@@ -1033,6 +1104,17 @@ impl PortableChart {
     /// - Ignores cached series arrays whenever the corresponding `*_ref` is non-empty.
     pub fn matches_live(&self, live: &Chart) -> bool {
         let live_p = Self::from_chart(live);
+        let mut known = std::borrow::Cow::Borrowed(self);
+        if !self.same_chart_content(&live_p) && self.series.len() == live_p.series.len() {
+            for ((dst, src), now) in known.to_mut().series.iter_mut().zip(&self.series).zip(&live_p.series) {
+                if src.raw_custom_err_bars.is_empty() {
+                    dst.raw_custom_err_bars.clone_from(&now.raw_custom_err_bars);
+                }
+                if src.raw_ser_ext.is_empty() {
+                    dst.raw_ser_ext.clone_from(&now.raw_ser_ext);
+                }
+            }
+        }
         let part_ok = self.part.is_empty()
             || live_p.part.is_empty()
             || (self.part == live_p.part
@@ -1045,7 +1127,7 @@ impl PortableChart {
             && self.anchor == live_p.anchor
             && self.placement == live_p.placement
             && self.lock_aspect == live_p.lock_aspect
-            && self.same_chart_content(&live_p)
+            && known.same_chart_content(&live_p)
     }
 }
 
@@ -1198,6 +1280,7 @@ impl CanvasChartDiff {
                             Some(live.uid),
                             if content_same { live.content_dirty } else { true },
                         );
+                        PortableChart::keep_unsent_series_xml(&mut ch, self.before.get(bi), live);
                         if ch.part.is_empty() && !live.part.is_empty() {
                             ch.part = live.part.clone();
                             ch.drawing = live.drawing.clone();
@@ -1205,6 +1288,10 @@ impl CanvasChartDiff {
                         if content_same {
                             ch.ref_fixes = live.ref_fixes.clone();
                             PortableChart::preserve_live_series_cache(&mut ch, live);
+                        } else if !ch.part.is_empty() {
+                            let mut fixes = live.ref_fixes.clone();
+                            append_chart_ref_fixes(&mut fixes, live, &ch);
+                            ch.ref_fixes = fixes;
                         }
                         if !content_same {
                             needs_refresh.push(new_charts.len());
@@ -1279,6 +1366,7 @@ impl CanvasChartDiff {
                             Some(live.uid),
                             if content_same { live.content_dirty } else { true },
                         );
+                        PortableChart::keep_unsent_series_xml(&mut ch, self.after.get(ai), live);
                         if ch.part.is_empty() && !live.part.is_empty() {
                             ch.part = live.part.clone();
                             ch.drawing = live.drawing.clone();
@@ -1286,6 +1374,10 @@ impl CanvasChartDiff {
                         if content_same {
                             ch.ref_fixes = live.ref_fixes.clone();
                             PortableChart::preserve_live_series_cache(&mut ch, live);
+                        } else if !ch.part.is_empty() {
+                            let mut fixes = live.ref_fixes.clone();
+                            append_chart_ref_fixes(&mut fixes, live, &ch);
+                            ch.ref_fixes = fixes;
                         }
                         if !content_same {
                             needs_refresh.push(new_charts.len());
@@ -1362,6 +1454,42 @@ impl CanvasChartDiff {
     }
 }
 
+fn push_chart_ref_fix(out: &mut Vec<(String, String)>, old: &str, new: &str) {
+    if !old.is_empty() && !new.is_empty() && old != new {
+        out.push((old.to_owned(), new.to_owned()));
+    }
+}
+
+fn append_chart_ref_fixes(out: &mut Vec<(String, String)>, old: &Chart, new: &Chart) {
+    push_chart_ref_fix(out, &old.title_ref, &new.title_ref);
+    push_chart_ref_fix(out, &old.x_axis.title_ref, &new.x_axis.title_ref);
+    push_chart_ref_fix(out, &old.y_axis.title_ref, &new.y_axis.title_ref);
+    push_chart_ref_fix(out, &old.y2_axis.title_ref, &new.y2_axis.title_ref);
+    for (o, n) in old.extra_refs.iter().zip(new.extra_refs.iter()) {
+        push_chart_ref_fix(out, o, n);
+    }
+    for (os, ns) in old.series.iter().zip(new.series.iter()) {
+        push_chart_ref_fix(out, &os.name_ref, &ns.name_ref);
+        push_chart_ref_fix(out, &os.cat_ref, &ns.cat_ref);
+        push_chart_ref_fix(out, &os.val_ref, &ns.val_ref);
+        push_chart_ref_fix(out, &os.size_ref, &ns.size_ref);
+        for (o_eb, n_eb) in os.raw_custom_err_bars.iter().zip(ns.raw_custom_err_bars.iter()) {
+            crate::charts::push_xml_fragment_ref_fixes(out, o_eb, n_eb, "numRef");
+        }
+        if os.raw_ser_ext != ns.raw_ser_ext
+            && (os.raw_ser_ext.contains("datalabelsRange")
+                || ns.raw_ser_ext.contains("datalabelsRange"))
+        {
+            crate::charts::push_xml_fragment_ref_fixes(
+                out,
+                &os.raw_ser_ext,
+                &ns.raw_ser_ext,
+                "datalabelsRange",
+            );
+        }
+    }
+}
+
 fn infer_chart_survivors(before: &[Chart], after: &[Chart]) -> Vec<Option<usize>> {
     let mut map = vec![None; after.len()];
     let mut used = vec![false; before.len()];
@@ -1428,6 +1556,13 @@ pub struct PortablePictureMeta {
     pub rot_deg: f32,
     #[serde(default, skip_serializing_if = "is_zero_crop")]
     pub crop: [f32; 4],
+    /// Content digest of a deleted picture whose raw bytes exceed inline wire limits
+    /// (>8 MiB single or >24 MiB batch), allowing Undo to restore from Host retained
+    /// undo backup or hydrate over Gen 9 `collab_media` on Guests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
 }
 
 impl PortablePictureMeta {
@@ -1445,6 +1580,8 @@ impl PortablePictureMeta {
                 canon_f32(pic.crop[2]),
                 canon_f32(pic.crop[3]),
             ],
+            sha256: None,
+            byte_len: None,
         }
     }
 
@@ -1479,10 +1616,21 @@ impl PortablePictureMeta {
                 .crop
                 .iter()
                 .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+            && self.sha256.is_some() == self.byte_len.is_some()
+            && self
+                .byte_len
+                .is_none_or(|len| len > 0 && len <= crate::sync::MAX_MEDIA_ASSET_BYTES)
     }
 
     pub fn matches_live(&self, live: &Picture) -> bool {
-        *self == Self::from_picture(live)
+        let other = Self::from_picture(live);
+        self.rect == other.rect
+            && self.off == other.off
+            && self.part == other.part
+            && self.ext == other.ext
+            && self.name == other.name
+            && self.rot_deg == other.rot_deg
+            && self.crop == other.crop
     }
 }
 
@@ -2188,7 +2336,7 @@ impl CanvasObjectsPatch {
             if !sheet_allows_object_edit(sh) {
                 return Err(CanvasPatchError::ProtectedSheet);
             }
-            let Some(diff) = CanvasPictureDiff::from_slices(&sh.pictures, after, depths.clone())
+            let Some(mut diff) = CanvasPictureDiff::from_slices(&sh.pictures, after, depths.clone())
             else {
                 continue;
             };
@@ -2196,7 +2344,7 @@ impl CanvasObjectsPatch {
                 wb,
                 &sh.pictures,
                 after,
-                &diff,
+                &mut diff,
                 &mut picture_assets,
                 &mut total_raw_bytes,
             )?;
@@ -2238,14 +2386,14 @@ impl CanvasObjectsPatch {
         if !sheet_allows_object_edit(sh) {
             return Err(CanvasPatchError::ProtectedSheet);
         }
-        let pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, after_pics, chart_depths);
+        let mut pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, after_pics, chart_depths);
         let tb_diff = CanvasTextBoxDiff::from_slices(&sh.textboxes, after_tbs);
         if pic_diff.is_none() && tb_diff.is_none() {
             return Err(CanvasPatchError::NoChange);
         }
         let mut picture_assets = BTreeMap::new();
         let mut total_raw_bytes = 0usize;
-        if let Some(diff) = &pic_diff {
+        if let Some(diff) = &mut pic_diff {
             collect_picture_assets_for_diff(
                 wb,
                 &sh.pictures,
@@ -2297,13 +2445,13 @@ impl CanvasObjectsPatch {
             &sh.deleted_charts,
             &plan.deleted_charts_after,
         );
-        let pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, &plan.pictures_after, Vec::new());
+        let mut pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, &plan.pictures_after, Vec::new());
         if tb_diff.is_none() && chart_diff.is_none() && pic_diff.is_none() {
             return Err(CanvasPatchError::NoChange);
         }
         let mut picture_assets = BTreeMap::new();
         let mut total_raw_bytes = 0usize;
-        if let Some(diff) = &pic_diff {
+        if let Some(diff) = &mut pic_diff {
             collect_picture_assets_for_diff(
                 wb,
                 &sh.pictures,
@@ -2395,7 +2543,7 @@ impl CanvasObjectsPatch {
                 });
             }
         }
-        let pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, &after_pics, chart_depths)
+        let mut pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, &after_pics, chart_depths)
             .ok_or(CanvasPatchError::NoChange)?;
 
         let mut picture_assets = BTreeMap::new();
@@ -2404,7 +2552,7 @@ impl CanvasObjectsPatch {
             wb,
             &sh.pictures,
             &after_pics,
-            &pic_diff,
+            &mut pic_diff,
             &mut picture_assets,
             &mut total_raw_bytes,
         )?;
@@ -2779,10 +2927,12 @@ impl CanvasObjectsPatch {
                     }
                 }
                 // Populate deleted picture bytes on host so invite guests can Undo deletion.
-                let surviving_parts: HashSet<&str> =
-                    pd.after.iter().map(|p| p.part.as_str()).collect();
-                for (bi, meta) in pd.before.iter().enumerate() {
-                    if surviving_parts.contains(meta.part.as_str())
+                // Pictures exceeding inline limits (>8 MiB or batch >24 MiB) record `(sha256, byte_len)`
+                // so Undo restores from Host retained backup or pulls via Gen 9 `collab_media`.
+                let surviving_parts: HashSet<String> =
+                    pd.after.iter().map(|p| p.part.clone()).collect();
+                for (bi, meta) in pd.before.iter_mut().enumerate() {
+                    if surviving_parts.contains(&meta.part)
                         || out.picture_assets.contains_key(&meta.part)
                     {
                         continue;
@@ -2794,18 +2944,27 @@ impl CanvasObjectsPatch {
                         wb,
                         live_pic,
                         &mut zip_source,
-                        MAX_CANVAS_PICTURE_BYTES,
+                        crate::sync::MAX_MEDIA_ASSET_BYTES as usize,
                     );
                     if let Some(raw) = raw
                         && !raw.is_empty()
-                        && raw.len() <= MAX_CANVAS_PICTURE_BYTES
-                        && current_raw_bytes.saturating_add(raw.len()) <= MAX_CANVAS_TX_PICTURE_BYTES
                     {
-                        current_raw_bytes += raw.len();
-                        out.picture_assets.insert(
-                            meta.part.clone(),
-                            base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
-                        );
+                        if raw.len() <= MAX_CANVAS_PICTURE_BYTES
+                            && current_raw_bytes.saturating_add(raw.len())
+                                <= MAX_CANVAS_TX_PICTURE_BYTES
+                        {
+                            current_raw_bytes += raw.len();
+                            out.picture_assets.insert(
+                                meta.part.clone(),
+                                base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
+                            );
+                            meta.sha256 = None;
+                            meta.byte_len = None;
+                        } else if raw.len() as u64 <= crate::sync::MAX_MEDIA_ASSET_BYTES {
+                            let digest = crate::pic::MediaDigest::of_bytes(raw.as_ref());
+                            meta.sha256 = Some(digest.sha256);
+                            meta.byte_len = Some(digest.byte_len);
+                        }
                     }
                 }
             }
@@ -2893,6 +3052,28 @@ impl CanvasObjectsPatch {
         }
         wb.dirty = true;
         true
+    }
+
+    /// Return deduplicated `(part, sha256, byte_len)` entries for deleted pictures whose bytes
+    /// were not inlined in `self.picture_assets` (e.g. >8 MiB single or >24 MiB batch), used
+    /// on Undo to restore bytes from Host retained undo cache or trigger Gen 9 `collab_media` pull.
+    pub fn deleted_unlined_picture_digests(&self) -> Vec<(String, [u8; 32], u64)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for sp in &self.canvas_sheets {
+            let Some(pd) = &sp.pictures else { continue };
+            for meta in &pd.before {
+                if self.picture_assets.contains_key(&meta.part) {
+                    continue;
+                }
+                if let (Some(sha256), Some(byte_len)) = (meta.sha256, meta.byte_len)
+                    && seen.insert(meta.part.clone())
+                {
+                    out.push((meta.part.clone(), sha256, byte_len));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -3017,17 +3198,17 @@ fn collect_picture_assets_for_diff(
     wb: &Workbook,
     before_pics: &[Picture],
     after_pics: &[Picture],
-    diff: &CanvasPictureDiff,
+    diff: &mut CanvasPictureDiff,
     picture_assets: &mut BTreeMap<String, String>,
     total_raw_bytes: &mut usize,
 ) -> Result<(), CanvasPatchError> {
-    let before_parts: HashSet<&str> = diff.before.iter().map(|p| p.part.as_str()).collect();
-    let after_parts: HashSet<&str> = diff.after.iter().map(|p| p.part.as_str()).collect();
+    let before_parts: HashSet<String> = diff.before.iter().map(|p| p.part.clone()).collect();
+    let after_parts: HashSet<String> = diff.after.iter().map(|p| p.part.clone()).collect();
     let mut zip_source: Option<Option<crate::pic::MediaZipSource>> = None;
 
     // 1. Newly introduced picture parts (required for insert).
     for (j, meta) in diff.after.iter().enumerate() {
-        if before_parts.contains(meta.part.as_str()) || picture_assets.contains_key(&meta.part) {
+        if before_parts.contains(&meta.part) || picture_assets.contains_key(&meta.part) {
             continue;
         }
         let Some(pic) = after_pics.get(j) else {
@@ -3064,10 +3245,10 @@ fn collect_picture_assets_for_diff(
         );
     }
 
-    // 2. Deleted picture parts (best-effort on client; host canonical_forward also hydrates
-    //    for disk-backed pictures if guest did not have local bytes).
-    for (bi, meta) in diff.before.iter().enumerate() {
-        if after_parts.contains(meta.part.as_str()) || picture_assets.contains_key(&meta.part) {
+    // 2. Deleted picture parts (best-effort inline within 8/24 MiB budget; larger pictures
+    //    record `(sha256, byte_len)` for Host undo cache / Gen 9 `collab_media` hydration).
+    for (bi, meta) in diff.before.iter_mut().enumerate() {
+        if after_parts.contains(&meta.part) || picture_assets.contains_key(&meta.part) {
             continue;
         }
         let Some(pic) = before_pics.get(bi) else {
@@ -3077,16 +3258,22 @@ fn collect_picture_assets_for_diff(
             wb,
             pic,
             &mut zip_source,
-            MAX_CANVAS_PICTURE_BYTES,
+            crate::sync::MAX_MEDIA_ASSET_BYTES as usize,
         ) && !raw.is_empty()
-            && raw.len() <= MAX_CANVAS_PICTURE_BYTES
-            && total_raw_bytes.saturating_add(raw.len()) <= MAX_CANVAS_TX_PICTURE_BYTES
         {
-            *total_raw_bytes += raw.len();
-            picture_assets.insert(
-                meta.part.clone(),
-                base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
-            );
+            if raw.len() <= MAX_CANVAS_PICTURE_BYTES
+                && total_raw_bytes.saturating_add(raw.len()) <= MAX_CANVAS_TX_PICTURE_BYTES
+            {
+                *total_raw_bytes += raw.len();
+                picture_assets.insert(
+                    meta.part.clone(),
+                    base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
+                );
+            } else if raw.len() as u64 <= crate::sync::MAX_MEDIA_ASSET_BYTES {
+                let digest = crate::pic::MediaDigest::of_bytes(raw.as_ref());
+                meta.sha256 = Some(digest.sha256);
+                meta.byte_len = Some(digest.byte_len);
+            }
         }
     }
     Ok(())
