@@ -3682,11 +3682,28 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
 }
 
 pub(crate) fn extract_attr(chunk: &str, key: &str) -> Option<String> {
-    let pat = format!("{key}=\"");
-    let i = chunk.find(&pat)?;
-    let start = i + pat.len();
-    let end = chunk[start..].find('"')? + start;
-    Some(chunk[start..end].to_string())
+    let bytes = chunk.as_bytes();
+    let klen = key.len();
+    let mut search = 0usize;
+    while let Some(rel) = chunk[search..].find(key) {
+        let i = search + rel;
+        let boundary_ok = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b'<' | b'/');
+        let after = i + klen;
+        if boundary_ok && bytes.get(after) == Some(&b'=') {
+            if let Some(&q) = bytes.get(after + 1)
+                && (q == b'"' || q == b'\'')
+            {
+                let start = after + 2;
+                if let Some(end_rel) = chunk[start..].find(q as char) {
+                    return Some(chunk[start..start + end_rel].to_string());
+                }
+            }
+        }
+        search = after.min(chunk.len());
+    }
+    None
 }
 
 fn parse_rgb_hex(hex: &str) -> Option<[u8; 3]> {
@@ -4357,7 +4374,12 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
         ax.is_date_axis = is_date_axis;
         ax.show_major_grid = seg.contains("majorGridlines");
         ax.show_minor_grid = seg.contains("minorGridlines");
-        ax.hidden = seg.contains("delete val=\"1\"");
+        ax.hidden = seg.contains("delete val=\"1\"")
+            || seg.contains("delete val=\"true\"")
+            || seg.contains("<c:delete/>")
+            || seg.contains("<delete/>")
+            || seg.contains("<c:delete></c:delete>")
+            || seg.contains("<delete></delete>");
         ax.reverse = seg.contains("orientation val=\"maxMin\"");
         if let Some(t_start) = seg.find("<c:title").or_else(|| seg.find("<title")) {
             let t_seg = &seg[t_start..];
@@ -5837,8 +5859,9 @@ pub fn refresh_chart_from_sheets(
             let cached_cats = if let Some(hit) = cat_str_cache.get(&s.cat_ref) {
                 hit.as_ref()
             } else {
-                let parsed = strings(&s.cat_ref, vis_only)
-                    .map(|cells| cells.into_iter().map(|(_, v)| v).collect::<Vec<String>>());
+                let parsed = read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
+                    read_ref_cats_in_vis(sh, area, styles, sys, vis_only)
+                });
                 cat_str_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
             };
             match cached_cats {

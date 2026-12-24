@@ -980,6 +980,45 @@ fn h11_pivot_chart_native_metadata_sync_order_multilvl_and_collab_fidelity() {
         series: vec![wire],
     };
     assert!(patch.valid());
+
+    // 4) 1D horizontal row-oriented cat_ref ('$B$1:$E$1', 4 cats) must emit <c:strRef>,
+    //    NOT <c:multiLvlStrRef>, while 2D multi-column PivotChart ('$A$5:$B$6') emits <c:multiLvlStrRef>.
+    let row_oriented = Chart {
+        kind: ChartKind::Column,
+        series: vec![Series {
+            name: "Q".into(),
+            cats: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+            vals: vec![1.0, 2.0, 3.0, 4.0],
+            cat_ref: "'Sheet1'!$B$1:$E$1".into(),
+            val_ref: "'Sheet1'!$B$2:$E$2".into(),
+            ..Series::default()
+        }],
+        ..Chart::default()
+    };
+    let row_xml = chart_xml_for_test(&row_oriented);
+    assert!(
+        row_xml.contains("<c:strRef><c:f>'Sheet1'!$B$1:$E$1</c:f>")
+            && !row_xml.contains("<c:multiLvlStrRef>"),
+        "1D horizontal row cat_ref must emit <c:strRef>, not <c:multiLvlStrRef>:\n{row_xml}"
+    );
+    let multi_lvl_pivot = Chart {
+        kind: ChartKind::Column,
+        pivot_source: "[0]Sheet1!Pivot1".into(),
+        series: vec![Series {
+            name: "Sales".into(),
+            cats: vec!["East Apple".into(), "East Pear".into()],
+            vals: vec![10.0, 20.0],
+            cat_ref: "'Sheet1'!$A$5:$B$6".into(),
+            val_ref: "'Sheet1'!$C$5:$C$6".into(),
+            ..Series::default()
+        }],
+        ..Chart::default()
+    };
+    let multi_xml = chart_xml_for_test(&multi_lvl_pivot);
+    assert!(
+        multi_xml.contains("<c:multiLvlStrRef><c:f>'Sheet1'!$A$5:$B$6</c:f>"),
+        "2D multi-column PivotChart must emit <c:multiLvlStrRef>:\n{multi_xml}"
+    );
 }
 
 #[test]
@@ -1039,14 +1078,16 @@ fn m1_custom_error_bars_and_c15_datalabels_range_rewrite() {
     assert_eq!(ser.raw_custom_err_bars.len(), 1);
     assert!(ser.raw_custom_err_bars[0].contains("Data!$C$2:$C$4"));
 
-    // Structural row insert + sheet rename -> in-place save (!content_dirty).
+    // Structural row insert + sheet rename -> in-place save with receipt + adopt_document (!content_dirty).
     sheetcore::structural::apply_structural_wb(
         &mut loaded,
         0,
         &sheetcore::structural::Structural::InsertRows { at: 0, n: 2 },
     );
     assert!(sheetcore::sheet_ops::rename_sheet(&mut loaded, 0, "Metrics"));
-    xlsx::save(&path, &loaded).unwrap();
+    let receipt = xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
+    receipt.adopt_document(&mut loaded, &path, true);
+    assert!(loaded.sheets[0].charts[0].ref_fixes.is_empty(), "adopt_document drains ref_fixes");
 
     let patched = read_zip_text(&path, "xl/charts/chart1.xml");
     roxmltree::Document::parse(&patched).unwrap();
@@ -1056,18 +1097,34 @@ fn m1_custom_error_bars_and_c15_datalabels_range_rewrite() {
     assert!(patched.contains("'Metrics'!$E$4:$E$6") || patched.contains("Metrics!$E$4:$E$6"), "{patched}");
     assert!(patched.contains("<c:v>Lbl1</c:v>") && !patched.contains("OldLbl"), "dlblRangeCache refreshed:\n{patched}");
 
-    // Also test full content_dirty rewrite keeps updated custom error bars & c15:datalabelsRange.
-    let mut reloaded = xlsx::load(&path).unwrap();
-    reloaded.sheets[0].charts[0].title = "FullRewrite".into();
-    reloaded.sheets[0].charts[0].content_dirty = true;
-    reloaded.sheets[0].charts_dirty = true;
-    xlsx::save(&path, &reloaded).unwrap();
+    // Same-session (WITHOUT reloading from disk): edit title (content_dirty = true) -> save!
+    // Must NOT revert custom errBars or c15:datalabelsRange back to stale "Data!".
+    loaded.sheets[0].charts[0].title = "SameSessionRewrite".into();
+    loaded.sheets[0].charts[0].content_dirty = true;
+    loaded.sheets[0].charts_dirty = true;
+    let receipt2 = xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
+    receipt2.adopt_document(&mut loaded, &path, true);
     let rewritten = read_zip_text(&path, "xl/charts/chart1.xml");
     roxmltree::Document::parse(&rewritten).unwrap();
+    assert!(!rewritten.contains("Data!"), "same-session full rewrite must not revert to Data!:\n{rewritten}");
     assert!(rewritten.contains(r#"<c:errValType val="cust"/>"#), "{rewritten}");
     assert!(rewritten.contains("Metrics'!$C$4:$C$6") || rewritten.contains("Metrics!$C$4:$C$6"), "{rewritten}");
+    assert!(rewritten.contains("Metrics'!$D$4:$D$6") || rewritten.contains("Metrics!$D$4:$D$6"), "{rewritten}");
     assert!(rewritten.contains("c15:datalabelsRange"), "{rewritten}");
     assert!(rewritten.contains("Metrics'!$E$4:$E$6") || rewritten.contains("Metrics!$E$4:$E$6"), "{rewritten}");
+
+    // Chained same-session rename ("Metrics" -> "KPI") + content_dirty edit -> save without reload!
+    assert!(sheetcore::sheet_ops::rename_sheet(&mut loaded, 0, "KPI"));
+    loaded.sheets[0].charts[0].title = "ChainedRenameRewrite".into();
+    loaded.sheets[0].charts[0].content_dirty = true;
+    loaded.sheets[0].charts_dirty = true;
+    xlsx::save(&path, &loaded).unwrap();
+    let chained = read_zip_text(&path, "xl/charts/chart1.xml");
+    roxmltree::Document::parse(&chained).unwrap();
+    assert!(!chained.contains("Data!") && !chained.contains("Metrics"), "chained rename must update:\n{chained}");
+    assert!(chained.contains("KPI'!$C$4:$C$6") || chained.contains("KPI!$C$4:$C$6"), "{chained}");
+    assert!(chained.contains("KPI'!$D$4:$D$6") || chained.contains("KPI!$D$4:$D$6"), "{chained}");
+    assert!(chained.contains("KPI'!$E$4:$E$6") || chained.contains("KPI!$E$4:$E$6"), "{chained}");
 }
 
 #[test]
@@ -1139,6 +1196,24 @@ fn m2_serax_title_no_leak_and_axis_title_inplace_patching() {
     let ax_b = &after_xy[val_axes[1].range()];
     assert!(ax_l.contains("$Y$1") && !ax_l.contains("$X$1"), "axPos=l swapped:\n{after_xy}");
     assert!(ax_b.contains("$X$1") && !ax_b.contains("$Y$1"), "axPos=b swapped:\n{after_xy}");
+
+    // 3) Omitted val on <c:delete/> (OOXML CT_Boolean default = true) marks axis hidden on parse
+    //    so a visible axis on the same side wins instead of the deleted one.
+    let hidden_del_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea><c:layout/>
+    <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
+      <c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numLit><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit></c:val></c:ser>
+      <c:axId val="1"/><c:axId val="2"/>
+    </c:barChart>
+    <c:catAx><c:axId val="3"/><c:scaling/><c:delete/><c:axPos val="b"/><c:title><c:tx><c:strRef><c:f>Data!$H$1</c:f></c:strRef></c:tx></c:title><c:crossAx val="2"/></c:catAx>
+    <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:title><c:tx><c:strRef><c:f>Data!$V$1</c:f></c:strRef></c:tx></c:title><c:crossAx val="2"/></c:catAx>
+    <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#;
+    let parsed_hd = parse_chart(hidden_del_xml).unwrap();
+    assert_eq!(parsed_hd.x_axis.title_ref, "Data!$V$1", "visible catAx must beat <c:delete/> hidden catAx");
+    assert!(parsed_hd.extra_refs.contains(&"Data!$H$1".to_string()));
 }
 
 #[test]
@@ -1181,17 +1256,45 @@ fn m4_m8_m9_qualify_source_range_ct_boolean_and_apostrophe_alignment() {
     wb.sheets[0].charts_dirty = true;
     xlsx::save(&path, &wb).unwrap();
 
+    // Inject single-quoted sourceRange='OldName!$A$1:$B$2' and rename to a sheet name with space
+    // ("New Name") so sync_cellan_source_range_xml must never produce malformed XML with single quotes.
+    let before_sq = read_zip_text(&path, "xl/charts/chart1.xml").replace(
+        "sourceRange=\"'OldName'!$A$1:$B$2\"",
+        "sourceRange='OldName!$A$1:$B$2'",
+    );
+    sheetcore::patch::append_entry(&path, "xl/charts/chart1.xml", before_sq.as_bytes()).unwrap();
+
     let mut loaded = xlsx::load(&path).unwrap();
     assert!(!loaded.sheets[0].charts[0].content_dirty);
-    assert!(sheetcore::sheet_ops::rename_sheet(&mut loaded, 0, "NewName"));
+    assert!(sheetcore::sheet_ops::rename_sheet(&mut loaded, 0, "New Name"));
     xlsx::save(&path, &loaded).unwrap();
     let saved_xml = read_zip_text(&path, "xl/charts/chart1.xml");
+    roxmltree::Document::parse(&saved_xml).expect("single-quoted sourceRange update must remain valid XML");
     assert!(
-        saved_xml.contains(r#"sourceRange="'NewName'!$A$1:$B$2""#)
-            || saved_xml.contains(r#"sourceRange="NewName!$A$1:$B$2""#),
-        "cellan:meta sourceRange must be updated in-place:\n{saved_xml}"
+        saved_xml.contains(r#"sourceRange="'New Name'!$A$1:$B$2""#),
+        "cellan:meta sourceRange must be updated in-place with valid double quotes:\n{saved_xml}"
     );
     assert!(!saved_xml.contains("OldName"), "{saved_xml}");
+
+    // 2b) Live refresh of a 2D multi-column cat_ref on a non-PivotChart must keep row-concatenated labels.
+    let mut sh_2d = Sheet::new("Multi2D");
+    sh_2d.set(0, 0, Cell { value: Value::Text("East".into()), formula: None });
+    sh_2d.set(0, 1, Cell { value: Value::Text("Apple".into()), formula: None });
+    sh_2d.set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+    sh_2d.set(1, 0, Cell { value: Value::Text("West".into()), formula: None });
+    sh_2d.set(1, 1, Cell { value: Value::Text("Pear".into()), formula: None });
+    sh_2d.set(1, 2, Cell { value: Value::Number(20.0), formula: None });
+    let mut ch_2d = Chart {
+        kind: ChartKind::Column,
+        series: vec![Series {
+            cat_ref: "Multi2D!$A$1:$B$2".into(),
+            val_ref: "Multi2D!$C$1:$C$2".into(),
+            ..Series::default()
+        }],
+        ..Chart::default()
+    };
+    refresh_chart_from_sheets(&mut ch_2d, &[sh_2d], 0, None, sheetcore::model::DateSystem::D1900);
+    assert_eq!(ch_2d.series[0].cats, vec!["East Apple", "West Pear"]);
 
     // 3) M-8: OOXML CT_Boolean val="true" and omitted val on all 6 data label flags.
     let ct_bool_xml = r#"<?xml version="1.0" encoding="UTF-8"?>

@@ -329,18 +329,18 @@ fn error_bars_xml(s: &Series, horizontal: bool, ref_fixes: &[(String, String)]) 
     out
 }
 
-fn cat_ref_is_multi_col(cat_ref: &str) -> bool {
-    let text = cat_ref.trim();
+fn cat_ref_is_multi_col(ch: &Chart, s: &Series) -> bool {
+    let text = s.cat_ref.trim();
     if text.is_empty() {
         return false;
     }
     let inner = text
         .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|x| x.strip_suffix(')'))
         .unwrap_or(text);
     let mut quoted = false;
     let mut start = 0usize;
-    let mut any_area = false;
+    let is_pivot = !ch.pivot_source.is_empty();
     for (i, b) in inner.bytes().chain(std::iter::once(b',')).enumerate() {
         if b == b'\'' {
             quoted = !quoted;
@@ -348,15 +348,13 @@ fn cat_ref_is_multi_col(cat_ref: &str) -> bool {
         if b == b',' && !quoted {
             let area = inner[start..i].trim();
             if let Some((_, (r1, c1, r2, c2))) = crate::charts::parse_ref_rect(area) {
-                any_area = true;
-                if c2 > c1 && r2 >= r1 {
+                if (r2 > r1 && c2 > c1) || (is_pivot && r1 == r2 && c2 > c1 && s.cats.len() <= 1) {
                     return true;
                 }
             }
             start = i + 1;
         }
     }
-    let _ = any_area;
     false
 }
 
@@ -435,7 +433,7 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         if !s.cat_ref.is_empty() || !s.cats.is_empty() {
             out.push_str("<c:cat>");
             if !s.cat_ref.is_empty() {
-                if cat_ref_is_multi_col(&s.cat_ref) {
+                if cat_ref_is_multi_col(ch, s) {
                     out.push_str(&format!(
                         "<c:multiLvlStrRef><c:f>{}</c:f><c:multiLvlStrCache><c:ptCount val=\"{}\"/><c:lvl>",
                         esc(&s.cat_ref),
@@ -2528,10 +2526,9 @@ fn sync_cellan_source_range_xml(xml: &str, source_range: &str) -> Result<Option<
     };
     let open_tag = &raw[..=open_end];
     if let Some(attr) = meta_node.attribute_node("sourceRange") {
-        let vr = attr.range_value();
+        let full_attr = attr.range();
         let mut out = xml.to_owned();
         if source_range.is_empty() {
-            let full_attr = attr.range();
             let remove_start = if full_attr.start > 0
                 && xml.as_bytes()[full_attr.start - 1].is_ascii_whitespace()
             {
@@ -2541,7 +2538,7 @@ fn sync_cellan_source_range_xml(xml: &str, source_range: &str) -> Result<Option<
             };
             out.replace_range(remove_start..full_attr.end, "");
         } else {
-            out.replace_range(vr, &esc(source_range));
+            out.replace_range(full_attr, &format!("sourceRange=\"{}\"", esc(source_range)));
         }
         return Ok(Some(out));
     }
@@ -3289,8 +3286,10 @@ fn series_refs_xml_inner<'a>(
             let ax_hidden = |ax: roxmltree::Node| -> bool {
                 ax.children()
                     .find(|n| tag(*n, "delete"))
-                    .and_then(|n| n.attribute("val"))
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .is_some_and(|n| {
+                        n.attribute("val")
+                            .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    })
             };
             let cat_axes: Vec<(usize, roxmltree::Node)> = axes
                 .iter()
@@ -3742,6 +3741,115 @@ pub fn replace_chart(path: &Path, chart_part: &str, ch: &Chart) -> Result<()> {
     replace_chart_in(path, chart_part, ch, crate::model::DateSystem::D1900)
 }
 
+/// Sync disk-persisted custom `<c:errBars>` and `<c15:datalabelsRange>` XML fragments into a
+/// temporary view of `ch` before full rewrite (`replace_chart_in`), so same-session
+/// `rename_sheet -> save + adopt_document (ref_fixes drained) -> content_dirty edit -> save`
+/// never reverts custom error bar or datalabelsRange formulas to pre-rename sheet names.
+fn sync_series_raw_fragments_from_existing<'a>(
+    ch: &'a Chart,
+    existing_xml: &str,
+) -> std::borrow::Cow<'a, Chart> {
+    let needs_sync = ch.series.iter().any(|s| {
+        !s.raw_custom_err_bars.is_empty()
+            || (!s.raw_ser_ext.is_empty() && s.raw_ser_ext.contains("datalabelsRange"))
+    });
+    if !needs_sync {
+        return std::borrow::Cow::Borrowed(ch);
+    }
+    let Ok(doc) = roxmltree::Document::parse(existing_xml) else {
+        return std::borrow::Cow::Borrowed(ch);
+    };
+    let root = doc.root_element();
+    if root.tag_name().name() != "chartSpace" {
+        return std::borrow::Cow::Borrowed(ch);
+    }
+    let Some(plot_area) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "chart")
+        .and_then(|c| {
+            c.children()
+                .find(|n| n.is_element() && n.tag_name().name() == "plotArea")
+        })
+    else {
+        return std::borrow::Cow::Borrowed(ch);
+    };
+    let mut disk_series: Vec<(Vec<String>, String)> = Vec::new();
+    for plot_el in plot_area
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name().ends_with("Chart"))
+    {
+        for ser in plot_el
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "ser")
+        {
+            let mut cust_ebs = Vec::new();
+            let mut ser_ext = String::new();
+            for child in ser.children().filter(|n| n.is_element()) {
+                match child.tag_name().name() {
+                    "errBars" => {
+                        let is_cust = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "errValType")
+                            .and_then(|n| n.attribute("val"))
+                            == Some("cust");
+                        if is_cust
+                            && let Some(raw) =
+                                crate::charts::capture_chart_fragment(child, existing_xml)
+                        {
+                            cust_ebs.push(raw);
+                        }
+                    }
+                    "extLst" if ser_ext.is_empty() => {
+                        if let Some(raw) =
+                            crate::charts::capture_chart_fragment(child, existing_xml)
+                        {
+                            ser_ext = raw;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            disk_series.push((cust_ebs, ser_ext));
+        }
+    }
+    if disk_series.is_empty() {
+        return std::borrow::Cow::Borrowed(ch);
+    }
+    let matches_live_extra = |disk_raw: &str, parent_local: &str| -> bool {
+        let disk_refs = crate::charts::extract_xml_fragment_formulas(disk_raw, parent_local);
+        !disk_refs.is_empty()
+            && disk_refs.iter().all(|f| {
+                let effective = find_ref_fix(&ch.ref_fixes, f).unwrap_or(f.as_str());
+                ch.extra_refs.iter().any(|er| ref_fix_matches(er, effective))
+            })
+    };
+    let mut cloned: Option<Chart> = None;
+    for (si, s) in ch.series.iter().enumerate() {
+        let Some((disk_ebs, disk_ext)) = disk_series.get(si) else {
+            continue;
+        };
+        if !s.raw_custom_err_bars.is_empty()
+            && disk_ebs.len() == s.raw_custom_err_bars.len()
+            && disk_ebs.iter().all(|raw| matches_live_extra(raw, "numRef"))
+        {
+            let target = cloned.get_or_insert_with(|| ch.clone());
+            target.series[si].raw_custom_err_bars = disk_ebs.clone();
+        }
+        if !s.raw_ser_ext.is_empty()
+            && s.raw_ser_ext.contains("datalabelsRange")
+            && disk_ext.contains("datalabelsRange")
+            && matches_live_extra(disk_ext, "datalabelsRange")
+        {
+            let target = cloned.get_or_insert_with(|| ch.clone());
+            target.series[si].raw_ser_ext = disk_ext.clone();
+        }
+    }
+    match cloned {
+        Some(c) => std::borrow::Cow::Owned(c),
+        None => std::borrow::Cow::Borrowed(ch),
+    }
+}
+
 /// 换掉已有图表的内容（按指定日期体系写出 `<c:date1904/>`），保留锚点、部件路径与原生透视图/样式元数据
 pub(crate) fn replace_chart_in(
     path: &Path,
@@ -3752,10 +3860,16 @@ pub(crate) fn replace_chart_in(
     if matches!(ch.kind, ChartKind::Unknown) || ch.is_chartex {
         anyhow::bail!("该图表类型不受支持，只能保留原图");
     }
-    let preserved = crate::patch::stage_read_part(path, chart_part)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|existing| PreservedChartMeta::from_existing_xml(&existing, !ch.pivot_source.is_empty()));
-    let body = chart_xml_with_preserved(ch, date_system, preserved.as_ref());
+    let existing = crate::patch::stage_read_part(path, chart_part)
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let preserved = existing
+        .as_deref()
+        .map(|xml| PreservedChartMeta::from_existing_xml(xml, !ch.pivot_source.is_empty()));
+    let synced_ch = match existing.as_deref() {
+        Some(xml) => sync_series_raw_fragments_from_existing(ch, xml),
+        None => std::borrow::Cow::Borrowed(ch),
+    };
+    let body = chart_xml_with_preserved(synced_ch.as_ref(), date_system, preserved.as_ref());
     crate::patch::append_entry(path, chart_part, body.as_bytes())?;
     Ok(())
 }
