@@ -503,6 +503,15 @@ fn patch_cells(
             continue;
         };
         let key = crate::CellRef::new(r, c);
+        if sheet.spilled.contains(&key)
+            && cell.attribute("t").is_none()
+            && children(cell, MAIN, "v").next().is_none()
+        {
+            if let Some(a) = cell.attribute_node("vm") {
+                edits.push((a.range(), String::new()));
+            }
+            continue;
+        }
         let current = sheet.get_view(r, c);
         let desired = current.and_then(|v| match v.value().as_ref() {
             crate::Value::Error(k) if modern(*k) => Some(*k),
@@ -915,5 +924,62 @@ mod tests {
             super::super::load(&output).unwrap().sheet(0).value(0, 5),
             Value::Error(ErrKind::Calc)
         );
+    }
+
+    #[test]
+    fn h3a_patch_cells_skips_blank_styled_omitted_spill_placeholder() {
+        let mut sheet = crate::Sheet::new("S");
+        sheet.set(
+            0,
+            0,
+            Cell {
+                value: Value::Error(ErrKind::Calc),
+                formula: None,
+            },
+        );
+        sheet.set(
+            1,
+            1,
+            Cell {
+                value: Value::Error(ErrKind::Calc),
+                formula: None,
+            },
+        );
+        sheet.spilled.insert(crate::CellRef::new(1, 1));
+        let mut tables = Tables {
+            indices: Indices::default(),
+            meta: format!(r#"<metadata xmlns="{MAIN}"/>"#),
+            values: format!(r#"<rvData xmlns="{RICH}" count="0"/>"#),
+            structures: format!(r#"<rvStructures xmlns="{RICH}" count="0"/>"#),
+        };
+        let xml = format!(
+            concat!(
+                r#"<worksheet xmlns="{MAIN}"><sheetData>"#,
+                r#"<row r="1"><c r="A1" t="e"><v>#CALC!</v></c></row>"#,
+                r#"<row r="2"><c r="B2" s="2"/></row>"#,
+                r#"</sheetData></worksheet>"#
+            ),
+            MAIN = MAIN
+        );
+        let patched = patch_cells(&xml, &sheet, &HashMap::new(), &mut tables)
+            .expect("omitted blank styled spill cell must not fail with missing type")
+            .expect("A1 must be patched");
+        assert!(
+            patched.contains(r#"<c r="A1" vm="1" t="e"><v>#VALUE!</v></c>"#),
+            "{patched}"
+        );
+        assert!(
+            patched.contains(r#"<c r="B2" s="2"/>"#),
+            "blank styled omitted spill placeholder must remain untouched: {patched}"
+        );
+
+        let xml_stale = format!(
+            r#"<worksheet xmlns="{MAIN}"><sheetData><row r="2"><c r="B2" s="2" vm="1"/></row></sheetData></worksheet>"#,
+            MAIN = MAIN
+        );
+        let patched_stale = patch_cells(&xml_stale, &sheet, &HashMap::new(), &mut tables)
+            .expect("stale vm on blank omitted spill must not fail")
+            .expect("stale vm should be removed");
+        assert!(!patched_stale.contains("vm="), "{patched_stale}");
     }
 }

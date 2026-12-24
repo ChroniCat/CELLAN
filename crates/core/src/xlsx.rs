@@ -2768,7 +2768,10 @@ pub struct SaveReceipt {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
-    ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
+    ooxml_committed_protection: Option<(
+        Option<crate::protection::WorkbookProtection>,
+        Option<crate::file_sharing::FileSharing>,
+    )>,
     ooxml_committed_active_sheet: Option<Option<usize>>,
     ooxml_committed_pivots: Vec<SavedPivot>,
     ooxml_committed_removed_pivots: Vec<String>,
@@ -3472,8 +3475,13 @@ impl SaveReceipt {
             {
                 wb.names_dirty = false;
             }
-            if let Some(saved_prot) = &self.ooxml_committed_protection
+            if let Some((saved_prot, saved_sharing)) = &self.ooxml_committed_protection
                 && wb.protection == *saved_prot
+                && match (&wb.file_sharing, saved_sharing) {
+                    (Some(a), Some(b)) => a.same_policy(b),
+                    (None, None) => true,
+                    _ => false,
+                }
             {
                 wb.protection_dirty = false;
             }
@@ -4025,7 +4033,9 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         ooxml_committed_names: wb
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
-        ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
+        ooxml_committed_protection: wb
+            .protection_dirty
+            .then(|| (wb.protection.clone(), wb.file_sharing.clone())),
         ooxml_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         ooxml_committed_pivots: write.committed_pivots,
         ooxml_committed_removed_pivots: write.committed_removed_pivots,
@@ -6927,12 +6937,71 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
         .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
     let scratch = private_workbook_dir()?;
     let copy_path = scratch.path().join(format!("recovered-base.{ext}"));
-    std::fs::copy(source_path, &copy_path)
-        .with_context(|| format!("无法保留恢复基准包 {}", source_path.display()))?;
-    // 若为加密文档，把内存解密缓存一并迁移到新基准路径键下，避免后续保存重复解密
-    if let Some(enc) = wb.source_encryption.as_ref().or(wb.encryption.as_ref()) {
-        if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
-            decrypted_cache_put(&copy_path, &enc.password, plain.to_vec());
+    if wb.document_signature_source.is_some() {
+        let is_ooxml_encrypted = crate::crypto::is_encrypted(source_path)
+            && cfb::open(source_path)
+                .is_ok_and(|cf| cf.is_stream("EncryptedPackage") && cf.is_stream("EncryptionInfo"));
+        if is_ooxml_encrypted {
+            let enc = wb
+                .source_encryption
+                .as_ref()
+                .or(wb.encryption.as_ref())
+                .context("缺少加密签名原件的打开密码")?
+                .clone();
+            let plain_signed = scratch.path().join(format!("signed-plain.{ext}"));
+            let plain_unsigned = scratch.path().join(format!("unsigned-plain.{ext}"));
+            if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
+                std::fs::write(&plain_signed, plain.as_slice()).with_context(|| {
+                    format!("无法写出加密签名原件明文 {}", source_path.display())
+                })?;
+            } else {
+                crate::crypto::decrypt_to_file_cached(
+                    source_path,
+                    &plain_signed,
+                    &enc.password,
+                    Some(wb.crypto_keys()),
+                )
+                .with_context(|| format!("无法解密签名原件 {}", source_path.display()))?;
+            }
+            let strip_res = crate::document_sign::unsigned_copy(&plain_signed, &plain_unsigned)
+                .with_context(|| format!("无法剥离加密基准包签名 {}", source_path.display()));
+            let _ = std::fs::remove_file(&plain_signed);
+            strip_res?;
+            let unsigned_len = std::fs::metadata(&plain_unsigned)
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX);
+            if unsigned_len <= DECRYPTED_CACHE_MAX_BYTES as u64 {
+                let unsigned_bytes = std::fs::read(&plain_unsigned)?;
+                let _ = std::fs::remove_file(&plain_unsigned);
+                crate::crypto::encrypt(&copy_path, &unsigned_bytes, &enc).with_context(|| {
+                    format!("无法重新加密无签名基准包 {}", source_path.display())
+                })?;
+                decrypted_cache_put(&copy_path, &enc.password, unsigned_bytes);
+            } else {
+                let enc_res = crate::crypto::encrypt_file_cached(
+                    &copy_path,
+                    None,
+                    &plain_unsigned,
+                    &enc,
+                    Some(wb.crypto_keys()),
+                )
+                .with_context(|| format!("无法重新加密无签名基准包 {}", source_path.display()));
+                let _ = std::fs::remove_file(&plain_unsigned);
+                enc_res?;
+            }
+        } else {
+            crate::document_sign::unsigned_copy(source_path, &copy_path)
+                .with_context(|| format!("无法剥离恢复基准包签名 {}", source_path.display()))?;
+        }
+        wb.document_signature_source = None;
+    } else {
+        std::fs::copy(source_path, &copy_path)
+            .with_context(|| format!("无法保留恢复基准包 {}", source_path.display()))?;
+        // 若为加密文档，把内存解密缓存一并迁移到新基准路径键下，避免后续保存重复解密
+        if let Some(enc) = wb.source_encryption.as_ref().or(wb.encryption.as_ref()) {
+            if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
+                decrypted_cache_put(&copy_path, &enc.password, plain.to_vec());
+            }
         }
     }
     let _kept_dir = scratch.keep();
@@ -9661,24 +9730,8 @@ fn save_plain_at(
     if !delta_summary.handled_page {
         must_save!("page-setup", crate::patch::apply_page_setup(path, wb));
     }
-    // 批注、线程批注与表格同步均支持内存暂存合并（仅多表同时写线程批注时才需落盘防序号冲突），
+    // 批注、线程批注与表格同步均已阶段感知并支持内存暂存合并，
     // 不再在批注前额外落盘拷贝整份 30 MiB ZIP。
-    let threaded_write_sheets = wb
-        .sheets
-        .iter()
-        .filter(|s| {
-            let cleared = !delta_summary.handled_note_sheets.contains(&s.identity)
-                && s.notes_dirty
-                && s.notes.is_empty();
-            s.threads_dirty
-                || ((s.source_part.is_none() || s.notes_dirty || cleared) && !s.threads.is_empty())
-        })
-        .count();
-    if threaded_write_sheets > 1 {
-        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
-            .context("保存多表线程批注前落盘失败")?;
-        crate::patch::begin_stage_for(path);
-    }
     // 批注：原生写入 commentsN.xml + vmlDrawingN.vml，删空时清掉旧部件；
     // 已由 xlsx_delta 就地补丁的表不再整份覆写，避免毁掉线程批注与 VML 控件。
     for sheet in &wb.sheets {

@@ -528,18 +528,34 @@ fn f13_obstruction_dynamic_collision_and_deleted_anchor_on_f9() {
         "only unblocked/cleared tails should write, not the 999 unchanged tails in G"
     );
 
-    // 3. Deleted anchor leaves orphan tails -> F9 clears them and records `sheet.cleared`.
+    // 3. Deleted anchor immediately retires its spill footprint & records `sheet.cleared`,
+    //    and F9 also sweeps genuine orphan tails (no anchor/spill_shapes) into `sheet.cleared`.
     let mut wb_del = Workbook::new_blank();
     wb_del.sheets[0].set(0, 0, f("=SEQUENCE(10)"));
     recalc_all_force(&mut wb_del);
     assert_eq!(wb_del.sheets[0].spilled.len(), 9);
-    wb_del.sheets[0].remove(0, 0);
     wb_del.sheets[0].cleared.clear();
-    recalc_all_force(&mut wb_del);
+    wb_del.sheets[0].remove(0, 0);
     assert!(wb_del.sheets[0].spilled.is_empty());
     assert!(wb_del.sheets[0].spill_shapes.is_empty());
     for r in 1..10u32 {
         assert_eq!(wb_del.sheets[0].value(r, 0), Value::Empty);
         assert!(wb_del.sheets[0].cleared.contains(&CellRef::new(r, 0)));
+    }
+    recalc_all_force(&mut wb_del);
+    assert!(wb_del.sheets[0].spilled.is_empty());
+    assert!(wb_del.sheets[0].spill_shapes.is_empty());
+
+    let mut wb_orphan = Workbook::new_blank();
+    wb_orphan.sheets[0].set(0, 0, f("=SEQUENCE(10)"));
+    recalc_all_force(&mut wb_orphan);
+    wb_orphan.sheets[0].spill_shapes.clear();
+    wb_orphan.sheets[0].remove(0, 0);
+    wb_orphan.sheets[0].cleared.clear();
+    recalc_all_force(&mut wb_orphan);
+    assert!(wb_orphan.sheets[0].spilled.is_empty());
+    for r in 1..10u32 {
+        assert_eq!(wb_orphan.sheets[0].value(r, 0), Value::Empty);
+        assert!(wb_orphan.sheets[0].cleared.contains(&CellRef::new(r, 0)));
     }
 }
