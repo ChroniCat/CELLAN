@@ -447,6 +447,12 @@ fn cleanup_other_recovery_exts(dir: &Path, token: &str, active_ext: &str) {
 /// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_checkpoint_owned`）。
 #[cfg(test)]
 pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
+    if wb.lacks_local_open_password() {
+        remove_recovery(&entry.token);
+        anyhow::bail!(
+            "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入明文自动恢复草稿；请先使用「另存为」为副本设置打开密码"
+        );
+    }
     let dir = recovery_dir();
     note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
@@ -505,6 +511,13 @@ fn write_recovery_checkpoint_owned(
     journals: &mut HashMap<String, DraftJournalState>,
     seq_counter: &mut u64,
 ) -> anyhow::Result<()> {
+    if wb.lacks_local_open_password() {
+        journals.remove(&entry.token);
+        remove_recovery(&entry.token);
+        anyhow::bail!(
+            "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入明文自动恢复草稿；请先使用「另存为」为副本设置打开密码"
+        );
+    }
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
     let mut entry = resolve_entry_provenance(entry);
@@ -577,6 +590,7 @@ fn write_recovery_checkpoint_owned(
 
     let cacheable = wb.encryption.is_none()
         && wb.source_encryption.is_none()
+        && !wb.host_has_open_password
         && wb.document_signature_source.is_none();
     let write_base_recoverable = |e: &RecoveryEntry,
                                   book: Workbook|

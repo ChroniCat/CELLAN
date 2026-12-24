@@ -524,8 +524,15 @@ impl SheetApp {
         let was_wb_protection_covered = !wb.protection_dirty
             || collab
                 .synced_wb_protection
-                .as_ref()
-                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+                .as_deref()
+                .is_some_and(|(uid, prot, sharing)| {
+                    *uid == doc_uid
+                        && *prot == wb.protection
+                        && sheetcore::file_sharing::FileSharing::same_policy_opt(
+                            wb.file_sharing.as_ref(),
+                            sharing.as_ref(),
+                        )
+                });
         let was_encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
             == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
             || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
@@ -624,8 +631,11 @@ impl SheetApp {
             ));
         }
         if pre.was_wb_protection_covered && self.wb.protection_dirty {
-            self.doc.collab.synced_wb_protection =
-                Some((doc_uid, self.wb.protection.clone()));
+            self.doc.collab.synced_wb_protection = Some(Box::new((
+                doc_uid,
+                self.wb.protection.clone(),
+                self.wb.file_sharing.clone(),
+            )));
         }
         if pre.was_encryption_covered
             && self.wb.encryption.is_none()

@@ -954,6 +954,22 @@ fn vba_bindings(path: &Path) -> Result<std::collections::BTreeMap<String, Option
     Ok(bindings)
 }
 
+fn verify_biff_output_cipher(
+    password: &str,
+    source: Option<crate::crypto::biff::PasswordMode>,
+    actual_cipher: Option<crate::crypto::biff::PasswordMode>,
+) -> Result<()> {
+    if password.is_empty() {
+        anyhow::ensure!(
+            actual_cipher.is_none(),
+            "原生软件未能取消原文件的打开密码，请保留原件并另存为未加密的 XLSX"
+        );
+        Ok(())
+    } else {
+        crate::crypto::biff::verify_native_cipher(source, actual_cipher)
+    }
+}
+
 pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     let format = office::format(path).context("不支持的原生格式")?;
     office::check_model(wb)?;
@@ -1114,7 +1130,13 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     };
     if biff_password {
         let source = wb.office_source.as_ref().and_then(|s| s.password_mode);
-        crate::crypto::biff::verify_native_cipher(source, actual_cipher)?;
+        verify_biff_output_cipher(password, source, actual_cipher)?;
+        if password.is_empty() {
+            anyhow::ensure!(
+                !crate::crypto::needs_password(&output),
+                "原生软件未能取消原文件的打开密码，请保留原件并另存为未加密的 XLSX"
+            );
+        }
     }
     if let Some(original) = &attachments {
         original.restore(&output)?;
@@ -1474,5 +1496,59 @@ mod tests {
         let mut l_missing = l_horiz;
         l_missing[0].ranges = vec![(0, 0, 0, 0), (1, 0, 1, 0)];
         assert!(!equivalent_dv_lists(&l_vert, &l_missing, true));
+    }
+
+    #[test]
+    fn h5_verify_biff_output_cipher_allows_password_removal_and_fails_closed_on_residual_cipher() {
+        use crate::crypto::biff::PasswordMode;
+
+        // Removing open password (`password == ""`) on an encrypted `.xls`/`.et`/`.ett` succeeds
+        // when the Office/WPS output is genuinely unencrypted (`actual_cipher == None`).
+        for src in [
+            None,
+            Some(PasswordMode::Xor),
+            Some(PasswordMode::Standard),
+            Some(PasswordMode::CryptoApi(40)),
+            Some(PasswordMode::CryptoApi(128)),
+        ] {
+            verify_biff_output_cipher("", src, None).unwrap_or_else(|e| {
+                panic!("removing password from source={src:?} must succeed when actual_cipher=None: {e:#}")
+            });
+        }
+
+        // Fail closed when `password == ""` yet Office/WPS unexpectedly preserved encryption.
+        for residual in [
+            PasswordMode::Xor,
+            PasswordMode::Standard,
+            PasswordMode::CryptoApi(128),
+        ] {
+            let err = verify_biff_output_cipher("", Some(PasswordMode::CryptoApi(128)), Some(residual))
+                .expect_err("residual cipher on empty password must fail closed");
+            assert!(err.to_string().contains("未能取消"), "{err:#}");
+            let err2 = verify_biff_output_cipher("", None, Some(residual))
+                .expect_err("unexpected cipher on empty password must fail closed");
+            assert!(err2.to_string().contains("未能取消"), "{err2:#}");
+        }
+
+        // When a password IS requested, `verify_native_cipher` still prevents silent downgrade or stripping.
+        verify_biff_output_cipher(
+            "secret",
+            Some(PasswordMode::CryptoApi(128)),
+            Some(PasswordMode::CryptoApi(128)),
+        )
+        .unwrap();
+        assert!(
+            verify_biff_output_cipher("secret", Some(PasswordMode::CryptoApi(128)), None).is_err(),
+            "stripping cipher when password is non-empty must fail"
+        );
+        assert!(
+            verify_biff_output_cipher(
+                "secret",
+                Some(PasswordMode::CryptoApi(128)),
+                Some(PasswordMode::CryptoApi(40)),
+            )
+            .is_err(),
+            "downgrading cipher strength when password is non-empty must fail"
+        );
     }
 }

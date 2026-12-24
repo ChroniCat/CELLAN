@@ -3675,6 +3675,12 @@ impl SheetApp {
             self.status = msg;
             return;
         }
+        if self.wb.lacks_local_open_password() {
+            let msg = "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的本地备份；请先使用「另存为」为副本设置打开密码".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
         let title = self.tab_title(self.workspace.active_tab);
         if self.app.backup_center.trigger_manual_backup(
             None,
@@ -3699,29 +3705,40 @@ impl SheetApp {
         old_path: Option<PathBuf>,
         new_path: PathBuf,
     ) {
-        let (is_autosave, local_source, saved_fp) = if self.doc_uid == doc_uid {
-            let is_auto = self.tasks.take_last_save_was_autosave();
-            let local =
-                sheetcore::backup::vault::local_package_source_for_path(&self.wb, &new_path);
-            let fp = (!self.wb.dirty && self.wb.path.as_deref() == Some(new_path.as_path()))
-                .then(|| sheetcore::backup::vault::workbook_fingerprint(&self.wb));
-            (is_auto, local, fp)
-        } else if let Some(TabSlot::Parked(doc)) = self
-            .workspace
-            .tabs
-            .iter_mut()
-            .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
-        {
-            let is_auto = doc.core.tasks.take_last_save_was_autosave();
-            let local =
-                sheetcore::backup::vault::local_package_source_for_path(&doc.core.wb, &new_path);
-            let fp = (!doc.core.wb.dirty
-                && doc.core.wb.path.as_deref() == Some(new_path.as_path()))
-            .then(|| sheetcore::backup::vault::workbook_fingerprint(&doc.core.wb));
-            (is_auto, local, fp)
-        } else {
-            (false, None, None)
-        };
+        let (is_autosave, local_source, saved_fp, skip_unencrypted_host_pw) =
+            if self.doc_uid == doc_uid {
+                let is_auto = self.tasks.take_last_save_was_autosave();
+                let skip = self.wb.lacks_local_open_password();
+                let local =
+                    sheetcore::backup::vault::local_package_source_for_path(&self.wb, &new_path);
+                let fp = (!self.wb.dirty && self.wb.path.as_deref() == Some(new_path.as_path()))
+                    .then(|| sheetcore::backup::vault::workbook_fingerprint(&self.wb));
+                (is_auto, local, fp, skip)
+            } else if let Some(TabSlot::Parked(doc)) = self
+                .workspace
+                .tabs
+                .iter_mut()
+                .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
+            {
+                let is_auto = doc.core.tasks.take_last_save_was_autosave();
+                let skip = doc.core.wb.lacks_local_open_password();
+                let local = sheetcore::backup::vault::local_package_source_for_path(
+                    &doc.core.wb,
+                    &new_path,
+                );
+                let fp = (!doc.core.wb.dirty
+                    && doc.core.wb.path.as_deref() == Some(new_path.as_path()))
+                .then(|| sheetcore::backup::vault::workbook_fingerprint(&doc.core.wb));
+                (is_auto, local, fp, skip)
+            } else {
+                (false, None, None, false)
+            };
+        if skip_unencrypted_host_pw {
+            if let Some(src) = local_source {
+                crate::recalc_sched::dispose_large_value(src);
+            }
+            return;
+        }
         self.app.backup_center.on_doc_saved_with_options(
             None,
             doc_uid,
@@ -3768,12 +3785,14 @@ impl SheetApp {
 
         if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
             let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
-            if !is_live_collab_guest(
-                self.doc_uid,
-                self.wb.path.as_ref(),
-                self.net.as_ref(),
-                &self.doc.collab,
-            ) {
+            if !self.wb.lacks_local_open_password()
+                && !is_live_collab_guest(
+                    self.doc_uid,
+                    self.wb.path.as_ref(),
+                    self.net.as_ref(),
+                    &self.doc.collab,
+                )
+            {
                 let active_title = self.tab_title(self.workspace.active_tab);
                 candidates.push(backup_center::TimedBackupCandidate {
                     doc_uid: self.doc_uid,
@@ -3784,6 +3803,7 @@ impl SheetApp {
             }
             for tab in &self.workspace.tabs {
                 if let TabSlot::Parked(doc) = tab
+                    && !doc.core.wb.lacks_local_open_password()
                     && !is_live_collab_guest(
                         doc.core.doc_uid,
                         doc.core.wb.path.as_ref(),
@@ -3840,8 +3860,23 @@ impl SheetApp {
             doc_uid: self.doc_uid,
             title,
             path: self.wb.path.clone(),
-            is_collab: self.net.is_some(),
+            is_collab: self.net.is_some()
+                || self.doc.collab.room_lost
+                || self.shared_source_requires_host()
+                || self.doc.collab.awaiting_initial_discovery
+                || self.doc.collab.pending_host_start.is_some()
+                || self.doc.collab.ready_host_start.is_some(),
             is_busy: self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some(),
+            is_signed: self.wb.document_signature_source.is_some(),
+            requires_modify_password: self
+                .wb
+                .file_sharing
+                .as_ref()
+                .is_some_and(|f| f.requires_password()),
+            is_encrypted: self.wb.password_protected()
+                || self.wb.encryption.is_some()
+                || self.wb.source_encryption.is_some(),
+            lacks_local_open_password: self.wb.lacks_local_open_password(),
             crash_orphans: &self.app.recovery_orphans,
             prefs: &self.app.prefs,
         };
@@ -4188,7 +4223,16 @@ impl SheetApp {
                         );
                         continue;
                     }
-                    if (self.wb.encryption.is_some() || self.wb.source_encryption.is_some())
+                    if self.wb.lacks_local_open_password() {
+                        self.app.backup_center.set_feedback(
+                            "原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if (self.wb.password_protected()
+                        || self.wb.encryption.is_some()
+                        || self.wb.source_encryption.is_some())
                         && self.wb.path.as_deref().is_some_and(|dest| {
                             self.app
                                 .backup_center
@@ -5375,8 +5419,15 @@ impl SheetApp {
         self.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new(password));
         self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, false, false, None);
         self.tasks.autosave_paused_for_format = None;
-        let had_recovery = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some()
-            || self.app.recovery_inflight_gen.contains_key(&self.doc_uid);
+        let was_saved = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some();
+        let was_inflight = self.app.recovery_inflight_gen.remove(&self.doc_uid).is_some();
+        let had_recovery = was_saved || was_inflight;
+        // Immediately retire any prior plaintext AutoRecover snapshot/WAL so plaintext drafts
+        // never remain on disk if AutoRecover is disabled or the process exits before the next tick.
+        recovery::retire(self.app.recovery_worker.as_ref(), self.doc_uid);
+        if !was_inflight {
+            recovery::remove_for_doc(self.doc_uid);
+        }
         if had_recovery {
             let base_interval = std::time::Duration::from_secs(u64::from(
                 self.app.prefs.autorecover_secs.clamp(10, 3600),
@@ -22134,6 +22185,121 @@ mod lock_host_ocr_tests {
                 .value(0, 0),
             sheetcore::Value::text("机密工资单")
         );
+    }
+
+    #[test]
+    fn h2_set_workbook_open_password_immediately_retires_plaintext_draft_even_when_autorecover_off() {
+        let env = test_env::TestEnv::new("h2-immediate-retire-plaintext");
+        let saved_path = env.path("board_pack.xlsx");
+        let seed = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&saved_path, &seed).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        app.app.autosave = false;
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 60;
+        let uid = app.doc_uid;
+        let entry = recovery::build_entry(uid, "board_pack.xlsx", Some(&saved_path), false);
+
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::text("未加密草稿"),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(130);
+
+        let gen1 = app.doc_gen;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.app.recovery_saved_gen.get(&uid) != Some(&gen1) {
+            assert!(std::time::Instant::now() < deadline);
+            app.tick_recovery(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(entry.snapshot_path().is_file());
+        assert!(!sheetcore::crypto::needs_password(&entry.snapshot_path()));
+
+        // Disable AutoRecover BEFORE setting open password and do NOT call tick_recovery again.
+        app.app.prefs.autorecover = false;
+        app.set_workbook_open_password("BoardSecret#9".into());
+
+        // Prior plaintext draft MUST be immediately retired/deleted from disk.
+        assert!(
+            !entry.snapshot_path().exists()
+                && !entry.wal_path().exists()
+                && !entry.meta_path().exists(),
+            "set_workbook_open_password must immediately delete prior plaintext recovery files"
+        );
+    }
+
+    #[test]
+    fn h3_synced_wb_protection_requires_matching_file_sharing_policy() {
+        let _env = test_env::TestEnv::new("h3-synced-wb-prot-file-sharing");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let uid = app.doc_uid;
+
+        let prot = Some(sheetcore::protection::WorkbookProtection::new_with_password(
+            "wb-struct",
+            true,
+            false,
+        ));
+        let fs_v1 = sheetcore::file_sharing::FileSharing::new(
+            false,
+            "Alice".into(),
+            Some(sheetcore::protection::legacy_hash("mod-1")),
+        );
+        let mut fs_v1_auth = fs_v1.clone();
+        assert!(fs_v1_auth.authorize("mod-1"));
+        let fs_v2 = sheetcore::file_sharing::FileSharing::with_sha512_password(
+            true,
+            "Alice".into(),
+            "mod-2",
+        );
+
+        app.wb.dirty = true;
+        app.wb.protection = prot.clone();
+        app.wb.file_sharing = Some(fs_v2);
+        app.wb.protection_dirty = true;
+        app.doc.collab.shared_cell_generation = Some((uid, app.doc_gen));
+        // Synced protection matches `wb.protection`, but `file_sharing` is stale (`fs_v1` != `fs_v2`).
+        app.doc.collab.synced_wb_protection =
+            Some(Box::new((uid, prot.clone(), Some(fs_v1.clone()))));
+        assert!(
+            !crate::collab_session::doc_host_receipt_covers_workbook(
+                uid,
+                app.doc_gen,
+                &app.wb,
+                &app.doc.collab,
+            ),
+            "stale file_sharing policy must prevent host receipt from covering protection_dirty"
+        );
+
+        // Matching persistent file_sharing policy (even when runtime `authorized` differs) IS covered.
+        app.wb.file_sharing = Some(fs_v1_auth);
+        assert!(
+            crate::collab_session::doc_host_receipt_covers_workbook(
+                uid,
+                app.doc_gen,
+                &app.wb,
+                &app.doc.collab,
+            ),
+            "matching persistent file_sharing policy should allow host receipt coverage"
+        );
+
+        // Keep `fs_v1` alive for readability assertions.
+        assert!(fs_v1.requires_password());
     }
 }
 

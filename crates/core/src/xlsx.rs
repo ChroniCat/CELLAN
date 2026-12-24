@@ -3480,11 +3480,10 @@ impl SaveReceipt {
             }
             if let Some((saved_prot, saved_sharing)) = &self.ooxml_committed_protection
                 && wb.protection == *saved_prot
-                && match (&wb.file_sharing, saved_sharing) {
-                    (Some(a), Some(b)) => a.same_policy(b),
-                    (None, None) => true,
-                    _ => false,
-                }
+                && crate::file_sharing::FileSharing::same_policy_opt(
+                    wb.file_sharing.as_ref(),
+                    saved_sharing.as_ref(),
+                )
             {
                 wb.protection_dirty = false;
             }
@@ -6695,7 +6694,10 @@ fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::m
     ))
 }
 
-pub(crate) fn private_workbook_dir() -> Result<tempfile::TempDir> {
+/// RAII handle to an owner-only private scratch directory (`cellan-workbook-<pid>-*`) under `%TEMP%`.
+pub type PrivateWorkbookDir = tempfile::TempDir;
+
+pub fn private_workbook_dir() -> Result<PrivateWorkbookDir> {
     let base_tmp = std::env::temp_dir();
     let _ = std::fs::create_dir_all(&base_tmp);
     let mut builder = tempfile::Builder::new();
@@ -9721,7 +9723,9 @@ fn save_plain_at(
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
     must_save!("active-tab", crate::patch::apply_workbook_active_tab(path, wb));
-    if wb.protection_dirty || (fresh_base && wb.protection.is_some()) {
+    if wb.protection_dirty
+        || (fresh_base && (wb.protection.is_some() || wb.file_sharing.is_some()))
+    {
         let mut wb_prot_tmp;
         let wb_ref = if wb.protection_dirty {
             wb
@@ -16491,6 +16495,58 @@ mod tests {
             assert!(conflict.to_string().contains("其他进程"));
             assert!(!conflict.to_string().contains("打开占用"));
         }
+    }
+
+    #[test]
+    fn h3_save_receipt_keeps_protection_dirty_on_concurrent_file_sharing_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h3_file_sharing.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.file_sharing = Some(crate::file_sharing::FileSharing::with_sha512_password(
+            false,
+            "Alice".into(),
+            "first-mod-pw",
+        ));
+        wb.protection_dirty = true;
+        let receipt = save_atomic_with_receipt(&path, &wb).unwrap();
+
+        // Concurrent modification of `wb.file_sharing` while save was in flight:
+        // adopting the older receipt MUST keep `protection_dirty = true` and `wb.dirty = true`.
+        let mut concurrent = wb.clone();
+        concurrent.dirty = false;
+        concurrent.file_sharing = Some(crate::file_sharing::FileSharing::with_sha512_password(
+            true,
+            "Alice".into(),
+            "second-mod-pw",
+        ));
+        let _retired = receipt.adopt_document_disposing_old(&mut concurrent, &path, true);
+        assert!(
+            concurrent.protection_dirty,
+            "SaveReceipt must not clear protection_dirty when live file_sharing changed concurrently"
+        );
+        assert!(
+            concurrent.dirty,
+            "workbook must remain dirty when concurrent file_sharing change was not yet saved"
+        );
+
+        // When persistent file_sharing policy matches (even if runtime `authorized` flipped),
+        // adopting the receipt MUST clear `protection_dirty = false`.
+        let mut matching = wb.clone();
+        matching.dirty = false;
+        let mut same_policy_unauth = crate::file_sharing::FileSharing::new(
+            false,
+            "Alice".into(),
+            None,
+        );
+        same_policy_unauth.verifier = wb.file_sharing.as_ref().unwrap().verifier.clone();
+        assert!(same_policy_unauth.requires_password());
+        matching.file_sharing = Some(same_policy_unauth);
+        let _retired2 = receipt.adopt_document_disposing_old(&mut matching, &path, true);
+        assert!(
+            !matching.protection_dirty,
+            "SaveReceipt must clear protection_dirty when persistent file_sharing policy matches"
+        );
+        assert!(!matching.dirty);
     }
 }
 

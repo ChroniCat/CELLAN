@@ -3973,6 +3973,7 @@ fn save_requested_queues_manual_save_while_saving_and_rejects_while_opening() {
         used_dirty_graph: false,
         host: None,
         original: None,
+        adopted_encryption: None,
     });
     host.sel = (0, 0);
     host.sel_end = (0, 0);
@@ -4788,6 +4789,7 @@ fn pending_save_decides_path_change_without_resolving_paths() {
         used_dirty_graph: false,
         host: None,
         original: Some(source.clone()),
+        adopted_encryption: None,
     };
     assert!(!pending.changes_path(Some(&source)));
     assert!(!pending.changes_path(Some(&pending.target.clone())));

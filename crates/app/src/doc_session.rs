@@ -717,7 +717,13 @@ pub(crate) struct DocCollabState {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
-    pub(crate) synced_wb_protection: Option<(u64, Option<sheetcore::protection::WorkbookProtection>)>,
+    pub(crate) synced_wb_protection: Option<
+        Box<(
+            u64,
+            Option<sheetcore::protection::WorkbookProtection>,
+            Option<sheetcore::file_sharing::FileSharing>,
+        )>,
+    >,
     pub(crate) synced_calc_settings: Option<(u64, sheetcore::sync::CalcSettings)>,
     pub(crate) synced_open_password_cleared: Option<u64>,
     pub(crate) synced_external_links: Option<(u64, Vec<sheetcore::xlinks::ExternalBook>, bool)>,

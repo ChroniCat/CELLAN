@@ -83,6 +83,15 @@ impl FileSharing {
             && self.verifier == other.verifier
     }
 
+    /// Compare two optional `FileSharing` values by persistent OOXML policy fields only.
+    pub fn same_policy_opt(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (Some(x), Some(y)) => x.same_policy(y),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         let max_short = crate::sync::MAX_SHORT_TEXT;
         self.user_name.len() <= max_short

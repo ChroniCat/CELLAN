@@ -887,8 +887,15 @@ pub(crate) fn doc_room_has_every_edit(
     let wb_protection_covered = !wb.protection_dirty
         || collab
             .synced_wb_protection
-            .as_ref()
-            .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+            .as_deref()
+            .is_some_and(|(uid, prot, sharing)| {
+                *uid == doc_uid
+                    && *prot == wb.protection
+                    && sheetcore::file_sharing::FileSharing::same_policy_opt(
+                        wb.file_sharing.as_ref(),
+                        sharing.as_ref(),
+                    )
+            });
     let encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
         == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
         || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));

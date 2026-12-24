@@ -653,6 +653,9 @@ pub(crate) struct DocumentTasks {
     /// Count of consecutive close-time saves that completed without a concurrent edit yet still
     /// left `wb.dirty == true` after receipt adoption.
     pub(crate) close_save_stall_count: u8,
+    /// One-shot open-password override applied only to the next background save snapshot
+    /// (used by `save_guest_copy` so live `wb.encryption` is never mutated before save succeeds).
+    pub(crate) next_save_encryption_override: Option<sheetcore::crypto::EncryptionSettings>,
 }
 
 impl DocumentTasks {
@@ -762,6 +765,9 @@ pub(crate) struct PendingSave {
     /// The document path when the save started, if it names the same file as `target`.
     /// Decided once: `poll_save` runs every frame and must not resolve paths on a share.
     pub original: Option<PathBuf>,
+    /// Open-password override carried by the save snapshot; adopted onto live `wb.encryption`
+    /// only when the async save completes with `Ok`.
+    pub adopted_encryption: Option<sheetcore::crypto::EncryptionSettings>,
 }
 
 impl PendingSave {
@@ -2230,7 +2236,11 @@ impl DocumentTasks {
         debug_assert!(self.saving.is_none());
         let large_auto = self.automatic_history_save && Self::large_for_autosave(wb);
         self.large_autosave_running = large_auto;
+        let encryption_override = self.next_save_encryption_override.take();
         let mut snapshot = wb.clone();
+        if let Some(ref enc) = encryption_override {
+            snapshot.encryption = Some(enc.clone());
+        }
         let (tx, rx) = mpsc::channel();
         let path_changed_with_env =
             wb.path.as_deref() != Some(target.as_path()) && workbook_has_env_formula(wb);
@@ -2246,6 +2256,7 @@ impl DocumentTasks {
             used_dirty_graph,
             host: None,
             original: None,
+            adopted_encryption: encryption_override,
         });
         self.save_start_generation = generation;
         self.autosave_paused_for_format = None;
@@ -3103,6 +3114,11 @@ impl DocumentTasks {
                     &pending.target,
                     !calculated_on_save || applied,
                 );
+                if let Some(enc) = pending.adopted_encryption
+                    && wb.encryption.is_none()
+                {
+                    wb.encryption = Some(enc);
+                }
                 self.last_save_pivots_rebase = room_pivots_before
                     .map(|before| (before, sheetcore::pivot_sync::pivots_digest(wb)));
                 self.last_ooxml_chart_save_receipt = receipt.ooxml_chart_save_receipt(wb);
