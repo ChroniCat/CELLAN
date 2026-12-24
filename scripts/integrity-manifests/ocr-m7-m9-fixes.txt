@@ -1,0 +1,20 @@
+# OCR M7-M9 cache, CF stats worker, and frame pipeline remediation regressions (H1-H4, M1-M5, L1-L2; 16 required regressions).
+# --- Core CF stats cooperative cancellation (H2) ---
+core-lib cf::wave5_cf_incremental_tests::refresh_stats_cancellable_preserves_prior_stats_on_cancel_and_completes_when_uncancelled
+# --- App retained grid cache, CF stats worker, and document cache eviction (H1-H3, M1-M2, L2) ---
+app-bin grid_render_cache::tests::mark_cells_dirty_large_batch_completes_fast_and_invalidates_row_neighbors
+app-bin grid_render_cache::tests::cf_stats_worker_thread_is_named_and_exits_cleanly_on_drop
+app-bin grid_render_cache::tests::cf_stats_worker_coalesces_rapid_edits_and_offloads_discarded_results
+app-bin grid_render_cache::tests::cf_stats_resubmit_keeps_same_sheet_scan_and_cancels_other_targets
+app-bin grid_render_cache::tests::cf_stats_fall_back_in_place_after_the_worker_dies
+app-bin grid_render_cache::tests::page_breaks_forget_document_clears_active_base_axes_compare_inputs_and_lines
+app-bin grid_render_cache::tests::reload_and_restored_replace_evict_old_workbook_caches
+# --- App frame pipeline memory bounds, galley epoch caches, filter cancel, and comments (H4, M3-M5, L1) ---
+app-bin frame_pipeline::tests::h4_fx_idle_scroll_and_wheel_zoom_keep_egui_memory_bounded
+app-bin frame_pipeline::tests::m3_measure_fx_edit_wrapped_height_reuses_cached_fx_preview_galley_in_grid_edit
+app-bin frame_pipeline::tests::m4_fx_and_edit_galley_caches_invalidate_on_dpi_atlas_fonts_gen_and_clear_on_start
+app-bin frame_pipeline::tests::l1_sheet_comment_count_handles_notes_threads_and_overlaps
+app-bin frame_pipeline::tests::m5_phase4_show_start_clears_filter_popup_and_scroll_caches
+app-bin frame_pipeline::status_feedback::tests::h4_filter_popup_sections_and_scroll_areas_stay_bounded_across_workbooks
+app-bin frame_pipeline::status_feedback::tests::m5_filter_labels_cancels_on_close_and_start_and_does_not_block_other_workbook
+app-bin frame_pipeline::status_feedback::tests::reopening_filter_popup_waits_for_cancelled_scan_of_same_sheet
