@@ -1118,6 +1118,17 @@ impl NumericSort {
                 note_edit.apply_on_sheet(sheet, true);
             }
         }
+        if !sheet.rich_vm.is_empty() {
+            let abs_order: Vec<u32> = self.order.iter().map(|&line| self.first_row + line).collect();
+            let rect = (
+                self.first_row,
+                self.first_col,
+                self.first_row + self.order.len() as u32 - 1,
+                self.first_col + self.width as u32 - 1,
+            );
+            let source_vm = sheet.rich_vm.clone();
+            sheet.gather_rich_vm(&source_vm, rect, &abs_order, false);
+        }
         if total_changed > 0 && !sheet.loading {
             sheet.edited = true;
         }
@@ -1332,6 +1343,7 @@ fn apply_mixed_gather_inner(
     }
     if horizontal {
         let changed = apply_horizontal_gather(source, sheet, region, order);
+        sheet.gather_rich_vm(&source.rich_vm, region, order, true);
         if apply_notes
             && (!sheet.notes.is_empty()
                 || !sheet.threads.is_empty()
@@ -1483,6 +1495,7 @@ fn apply_mixed_gather_inner(
             }
         }
     }
+    sheet.gather_rich_vm(&source.rich_vm, region, order, false);
     if apply_notes
         && (!sheet.notes.is_empty()
             || !sheet.threads.is_empty()
@@ -2049,6 +2062,8 @@ impl RowChanges {
                 return;
             }
         }
+        let saved_rich_vm = (!sheet.rich_vm.is_empty() && self.permutation.is_some())
+            .then(|| sheet.rich_vm.clone());
         for d in &self.deltas {
             if d.before != d.after {
                 sheet.set(d.row, d.col, d.after.clone());
@@ -2059,6 +2074,11 @@ impl RowChanges {
             if d.before_style != d.after_style {
                 sheet.set_style(d.row, d.col, d.after_style);
             }
+        }
+        if let (Some(source_vm), Some((rect, horizontal, order))) =
+            (saved_rich_vm, self.permutation.as_ref())
+        {
+            sheet.gather_rich_vm(&source_vm, *rect, order, *horizontal);
         }
         if !self.notes.is_empty() {
             self.notes.apply_on_sheet(sheet, true);

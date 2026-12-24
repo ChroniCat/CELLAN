@@ -80,27 +80,210 @@ impl Default for Picture {
 }
 
 fn attr(tag: &str, key: &str) -> Option<String> {
-    let pat = format!("{key}=\"");
-    let i = tag.find(&pat)? + pat.len();
-    let rest = &tag[i..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let bytes = tag.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(key) {
+        let i = from + rel;
+        let prev_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+        let mut p = i + kbytes.len();
+        if prev_ok {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b'=' {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if let Some(&quote) = bytes.get(p).filter(|&&b| b == b'"' || b == b'\'') {
+                    let val_start = p + 1;
+                    if let Some(end_rel) = tag[val_start..].find(quote as char) {
+                        return Some(crate::model::xml_unescape(
+                            &tag[val_start..val_start + end_rel],
+                        ));
+                    }
+                }
+            }
+        }
+        from = i + kbytes.len();
+    }
+    None
+}
+
+fn is_tag_boundary(ch: Option<char>) -> bool {
+    matches!(
+        ch,
+        Some(' ') | Some('>') | Some('/') | Some('\t') | Some('\n') | Some('\r')
+    )
+}
+
+fn find_tag_pos(xml: &str, tag: &str) -> Option<usize> {
+    let pat = format!("<{tag}");
+    let mut from = 0usize;
+    while let Some(rel) = xml[from..].find(&pat) {
+        let idx = from + rel;
+        let after = xml[idx + pat.len()..].chars().next();
+        if is_tag_boundary(after) {
+            return Some(idx);
+        }
+        from = idx + pat.len();
+    }
+    None
+}
+
+fn has_tag(xml: &str, tag: &str) -> bool {
+    find_tag_pos(xml, tag).is_some()
+}
+
+/// 跳过嵌套同名元素，返回从 `start` 开始的整段标签字节长度（含闭合标签）。
+fn balanced_tag_len(xml: &str, tag: &str) -> Option<usize> {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    if !xml.starts_with(&open_pat)
+        || !is_tag_boundary(xml[open_pat.len()..].chars().next())
+    {
+        return None;
+    }
+    let head_end = xml.find('>')?;
+    if xml[..head_end].ends_with('/') {
+        return Some(head_end + 1);
+    }
+    let mut depth = 1usize;
+    let mut from = head_end + 1;
+    while depth > 0 {
+        let next_open = find_tag_pos(&xml[from..], tag).map(|r| from + r);
+        let next_close = xml[from..].find(&close_pat).map(|r| from + r);
+        let next_open = next_open.filter(|&ix| {
+            let end = xml[ix..].find('>').map(|e| ix + e).unwrap_or(ix);
+            !xml[ix..end].ends_with('/')
+        });
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                from = o + open_pat.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                from = c + close_pat.len();
+                if depth == 0 {
+                    return Some(from);
+                }
+            }
+            _ => return Some(xml.len()),
+        }
+    }
+    Some(from)
+}
+
+/// 返回 drawing XML 中所有顶层锚点（`twoCellAnchor` / `oneCellAnchor` / `absoluteAnchor`）的字节区间，
+/// 自动跳过顶层 `<mc:AlternateContent>...</mc:AlternateContent>` 包装块（如 ChartEx 的 Choice/Fallback）。
+pub(crate) fn top_level_anchor_ranges(xml: &str) -> Vec<(usize, usize)> {
+    const TAGS: [&str; 8] = [
+        "mc:AlternateContent",
+        "AlternateContent",
+        "xdr:twoCellAnchor",
+        "twoCellAnchor",
+        "xdr:oneCellAnchor",
+        "oneCellAnchor",
+        "xdr:absoluteAnchor",
+        "absoluteAnchor",
+    ];
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos < xml.len() {
+        let mut best: Option<(usize, &str)> = None;
+        for &tag in &TAGS {
+            if let Some(rel) = find_tag_pos(&xml[pos..], tag) {
+                let abs = pos + rel;
+                if best.is_none_or(|(b, _)| abs < b) {
+                    best = Some((abs, tag));
+                }
+            }
+        }
+        let Some((start, tag)) = best else { break };
+        let Some(len) = balanced_tag_len(&xml[start..], tag) else {
+            break;
+        };
+        let end = (start + len).min(xml.len());
+        if tag != "mc:AlternateContent" && tag != "AlternateContent" {
+            ranges.push((start, end));
+        }
+        pos = end.max(start + 1);
+    }
+    ranges
+}
+
+/// 判断单个锚点块是否为独立的浮动图片锚点：
+/// 排除组合图形（`grpSp`）、图表/SmartArt（`graphicFrame`）、连接线（`cxnSp`）、
+/// 独立形状（`sp`）以及在对象层级包裹的非纯图片 `<mc:AlternateContent>`。
+pub(crate) fn is_standalone_pic_anchor(chunk: &str) -> bool {
+    let Some(pic_pos) = find_tag_pos(chunk, "xdr:pic").or_else(|| find_tag_pos(chunk, "pic")) else {
+        return false;
+    };
+    if has_tag(chunk, "xdr:grpSp")
+        || has_tag(chunk, "grpSp")
+        || has_tag(chunk, "xdr:graphicFrame")
+        || has_tag(chunk, "graphicFrame")
+        || has_tag(chunk, "xdr:cxnSp")
+        || has_tag(chunk, "cxnSp")
+        || has_tag(chunk, "xdr:sp")
+        || has_tag(chunk, "sp")
+    {
+        return false;
+    }
+    if let Some(alt_pos) =
+        find_tag_pos(chunk, "mc:AlternateContent").or_else(|| find_tag_pos(chunk, "AlternateContent"))
+        && alt_pos < pic_pos
+    {
+        return false;
+    }
+    true
+}
+
+/// 提取单个图片锚点中 `cNvPr/@name`。
+fn parse_pic_name(chunk: &str) -> String {
+    let scope = find_tag_pos(chunk, "xdr:pic")
+        .or_else(|| find_tag_pos(chunk, "pic"))
+        .map_or(chunk, |i| &chunk[i..]);
+    let Some(i) = find_tag_pos(scope, "xdr:cNvPr").or_else(|| find_tag_pos(scope, "cNvPr")) else {
+        return String::new();
+    };
+    let Some(gt) = scope[i..].find('>') else {
+        return String::new();
+    };
+    attr(&scope[i..=i + gt], "name").unwrap_or_default()
+}
+
+/// 提取图片 `<a:blip>`（或兜底整个锚点块）的 `r:embed` / `embed` 关系 ID。
+fn parse_pic_embed_rid(chunk: &str) -> Option<String> {
+    if let Some(i) = find_tag_pos(chunk, "a:blip").or_else(|| find_tag_pos(chunk, "blip"))
+        && let Some(gt) = chunk[i..].find('>')
+    {
+        let tag = &chunk[i..=i + gt];
+        if let Some(rid) = attr(tag, "r:embed").or_else(|| attr(tag, "embed")) {
+            return Some(rid);
+        }
+    }
+    attr(chunk, "r:embed").or_else(|| attr(chunk, "embed"))
 }
 
 /// 每个 anchor 里的 from/to 格坐标
 fn cell_of(chunk: &str, which: &str) -> Option<(u32, u32)> {
-    let start = chunk.find(&format!("<xdr:{which}"))
-        .or_else(|| chunk.find(&format!("<{which}")))
-        .or_else(|| chunk.find(&format!(":{which}")))
-        .or_else(|| chunk.find(&format!("<{which}>")))?;
+    let start = find_tag_pos(chunk, &format!("xdr:{which}"))
+        .or_else(|| find_tag_pos(chunk, which))
+        .or_else(|| chunk.find(&format!(":{which}")))?;
     let seg = &chunk[start..];
-    let end = seg.find(&format!("</xdr:{which}>"))
+    let end = seg
+        .find(&format!("</xdr:{which}>"))
         .or_else(|| seg.find(&format!("</{which}>")))
+        .or_else(|| seg.find(&format!(":{which}>")).filter(|&e| e > 0))
         .unwrap_or(seg.len());
     let body = &seg[..end];
     // <xdr:col>1</xdr:col> —— 是元素文本，不是属性
     let text = |key: &str| -> Option<u32> {
-        let i = body.find(&format!("<xdr:{key}>")).or_else(|| body.find(&format!("<{key}>")))?;
+        let i = find_tag_pos(body, &format!("xdr:{key}"))
+            .or_else(|| find_tag_pos(body, key))?;
         let start = i + body[i..].find('>')? + 1;
         let rest = &body[start..];
         let end = rest.find('<')?;
@@ -113,9 +296,10 @@ fn cell_of(chunk: &str, which: &str) -> Option<(u32, u32)> {
 
 /// anchor 里 from/to 的 colOff/rowOff（EMU）
 fn off_of(chunk: &str, which: &str) -> (i64, i64) {
-    let start = match chunk.find(&format!("<xdr:{which}")) {
-        Some(v) => v,
-        None => return (0, 0),
+    let Some(start) = find_tag_pos(chunk, &format!("xdr:{which}"))
+        .or_else(|| find_tag_pos(chunk, which))
+    else {
+        return (0, 0);
     };
     let seg = &chunk[start..];
     let end = seg
@@ -124,14 +308,31 @@ fn off_of(chunk: &str, which: &str) -> (i64, i64) {
         .unwrap_or(seg.len());
     let body = &seg[..end];
     let text = |key: &str| -> i64 {
-        let Some(i) = body.find(&format!("<xdr:{key}>")).or_else(|| body.find(&format!("<{key}>"))) else {
+        let Some(i) = find_tag_pos(body, &format!("xdr:{key}"))
+            .or_else(|| find_tag_pos(body, key))
+        else {
             return 0;
         };
-        let Some((_, rest)) = body[i..].split_once('>') else { return 0 };
-        let Some(end) = rest.find('<') else { return 0 };
+        let Some((_, rest)) = body[i..].split_once('>') else {
+            return 0;
+        };
+        let Some(end) = rest.find('<') else {
+            return 0;
+        };
         rest[..end].trim().parse().unwrap_or(0)
     };
     (text("colOff"), text("rowOff"))
+}
+
+/// 解析 `<xdr:pos x="..." y="..."/>` 或 `<xdr:ext cx="..." cy="..."/>` 坐标/尺寸（EMU）。
+fn tag_pair_i64(chunk: &str, tag_local: &str, k1: &str, k2: &str) -> Option<(i64, i64)> {
+    let i = find_tag_pos(chunk, &format!("xdr:{tag_local}"))
+        .or_else(|| find_tag_pos(chunk, tag_local))?;
+    let gt = chunk[i..].find('>')?;
+    let tag = &chunk[i..=i + gt];
+    let v1 = attr(tag, k1)?.trim().parse::<i64>().ok()?;
+    let v2 = attr(tag, k2)?.trim().parse::<i64>().ok()?;
+    Some((v1, v2))
 }
 
 /// 解析图片块中的旋转角度（`xfrm rot="..."`）和裁剪比例（`srcRect l/t/r/b`）。
@@ -164,89 +365,110 @@ pub fn parse_pic_transform(chunk: &str) -> (f32, [f32; 4]) {
     (rot_deg, crop)
 }
 
-/// 从 drawing XML 里挑出图片（不含图表），带旋转与裁剪元数据。
-pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String, f32, [f32; 4])> {
+type ParsedDrawingPic = (u32, u32, u32, u32, [i64; 4], String, f32, [f32; 4], String);
+
+fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
+    if !is_standalone_pic_anchor(chunk) {
+        return None;
+    }
+    let rid = parse_pic_embed_rid(chunk)?;
+    let is_abs = chunk.starts_with("<xdr:absoluteAnchor") || chunk.starts_with("<absoluteAnchor");
+    let (fr, fc, tr, tc, off) = if is_abs {
+        const COL_EMU: i64 = 104 * 9525;
+        const ROW_EMU: i64 = 22 * 9525;
+        let (x, y) = tag_pair_i64(chunk, "pos", "x", "y").unwrap_or((0, 0));
+        let (cx, cy) = tag_pair_i64(chunk, "ext", "cx", "cy").unwrap_or((1_900_000, 1_000_000));
+        let x = x.max(0);
+        let y = y.max(0);
+        let cx = cx.max(9525);
+        let cy = cy.max(9525);
+        let fc = (x / COL_EMU) as u32;
+        let fx = x % COL_EMU;
+        let fr = (y / ROW_EMU) as u32;
+        let fy = y % ROW_EMU;
+        let x2 = x.saturating_add(cx);
+        let y2 = y.saturating_add(cy);
+        let tc = (x2 / COL_EMU) as u32;
+        let tx = x2 % COL_EMU;
+        let tr = (y2 / ROW_EMU) as u32;
+        let ty = y2 % ROW_EMU;
+        (
+            fr,
+            fc,
+            tr.max(if ty > fy { fr } else { fr + 1 }),
+            tc.max(if tx > fx { fc } else { fc + 1 }),
+            [fx, fy, tx, ty],
+        )
+    } else {
+        let (fr, fc) = cell_of(chunk, "from")?;
+        let (tr, tc) = cell_of(chunk, "to").unwrap_or_else(|| {
+            let (cx_emu, cy_emu) =
+                tag_pair_i64(chunk, "ext", "cx", "cy").unwrap_or((1_900_000, 1_000_000));
+            let cx = cx_emu as f32 / 9525.0;
+            let cy = cy_emu as f32 / 9525.0;
+            (
+                fr + (cy / 22.0).round().max(1.0) as u32,
+                fc + (cx / 104.0).round().max(1.0) as u32,
+            )
+        });
+        let (fx, fy) = off_of(chunk, "from");
+        let (tx, ty) = off_of(chunk, "to");
+        (
+            fr,
+            fc,
+            tr.max(if ty > fy { fr } else { fr + 1 }),
+            tc.max(if tx > fx { fc } else { fc + 1 }),
+            [fx, fy, tx, ty],
+        )
+    };
+    let (rot_deg, crop) = parse_pic_transform(chunk);
+    let name = parse_pic_name(chunk);
+    Some((fr, fc, tr, tc, off, rid, rot_deg, crop, name))
+}
+
+fn parse_drawing_with_names(xml: &str) -> Vec<ParsedDrawingPic> {
     if !xml.contains("pic") {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for tag in ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"] {
-        for prefix in ["xdr:", ""] {
-            let open = format!("<{prefix}{tag}");
-            let close = format!("</{prefix}{tag}>");
-            let mut from = 0usize;
-            while let Some(rel) = xml[from..].find(&open) {
-                let start = from + rel;
-                let end = xml[start..]
-                    .find(&close)
-                    .map(|e| start + e + close.len())
-                    .unwrap_or(xml.len());
-                let chunk = &xml[start..end];
-                let is_pic = chunk.contains("<pic") || chunk.contains("<xdr:pic");
-                if is_pic {
-                    if let (Some((fr, fc)), Some(rid)) = (
-                        cell_of(chunk, "from"),
-                        attr(chunk, "r:embed").or_else(|| attr(chunk, "embed")),
-                    ) {
-                        let (tr, tc) = cell_of(chunk, "to").unwrap_or_else(|| {
-                            let cx = attr(chunk, "cx")
-                                .and_then(|v| v.parse::<f32>().ok())
-                                .unwrap_or(1_900_000.0)
-                                / 9525.0;
-                            let cy = attr(chunk, "cy")
-                                .and_then(|v| v.parse::<f32>().ok())
-                                .unwrap_or(1_000_000.0)
-                                / 9525.0;
-                            (
-                                fr + (cy / 22.0).round().max(1.0) as u32,
-                                fc + (cx / 104.0).round().max(1.0) as u32,
-                            )
-                        });
-                        let (fx, fy) = off_of(chunk, "from");
-                        let (tx, ty) = off_of(chunk, "to");
-                        let (rot_deg, crop) = parse_pic_transform(chunk);
-                        out.push((start, (
-                            fr,
-                            fc,
-                            tr.max(if ty > fy { fr } else { fr + 1 }),
-                            tc.max(if tx > fx { fc } else { fc + 1 }),
-                            [fx, fy, tx, ty],
-                            rid,
-                            rot_deg,
-                            crop,
-                        )));
-                    }
-                }
-                from = end;
-                if from >= xml.len() {
-                    break;
-                }
-            }
+    for (start, end) in top_level_anchor_ranges(xml) {
+        if let Some(entry) = parse_pic_anchor_entry(&xml[start..end]) {
+            out.push(entry);
         }
     }
-    out.sort_unstable_by_key(|(position, _)| *position);
-    out.into_iter().map(|(_, picture)| picture).collect()
+    out
 }
 
-/// 从 drawing XML 里挑出图片（不含图表）
-pub fn parse_drawing(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String)> {
-    parse_drawing_full(xml)
+/// 从 drawing XML 里挑出图片（不含图表与组合形状），带旋转与裁剪元数据。
+pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String, f32, [f32; 4])> {
+    parse_drawing_with_names(xml)
         .into_iter()
-        .map(|(fr, fc, tr, tc, off, rid, _, _)| (fr, fc, tr, tc, off, rid))
+        .map(|(fr, fc, tr, tc, off, rid, rot_deg, crop, _)| {
+            (fr, fc, tr, tc, off, rid, rot_deg, crop)
+        })
+        .collect()
+}
+
+/// 从 drawing XML 里挑出图片（不含图表与组合形状）
+pub fn parse_drawing(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String)> {
+    parse_drawing_with_names(xml)
+        .into_iter()
+        .map(|(fr, fc, tr, tc, off, rid, _, _, _)| (fr, fc, tr, tc, off, rid))
         .collect()
 }
 
 /// 读 drawing 的关系表：rId → 部件名（相对 xl/）
 fn rels_map(xml: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<Relationship") {
-        let end = rest[pos..].find("/>").map(|e| pos + e).unwrap_or(rest.len());
-        let tag = &rest[pos..end];
-        if let (Some(id), Some(target)) = (attr(tag, "Id"), attr(tag, "Target")) {
-            m.insert(id, target);
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        for n in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            if let (Some(id), Some(target)) = (n.attribute("Id"), n.attribute("Target")) {
+                m.insert(id.to_string(), target.to_string());
+            }
         }
-        rest = &rest[end.min(rest.len())..];
     }
     m
 }
@@ -273,21 +495,24 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
 
     for (sheet_name, part) in targets.iter() {
-        let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+        let rels_path = crate::textbox::rels_part(part);
         let Ok(rels_xml) = crate::xlsx::read_zip_text(zip, &rels_path) else { continue };
-        // 找 drawing 关系
+        // 找 drawing 关系（兼容自闭合与 </Relationship> 写法）
         let mut drawing_part = None;
-        let mut rest = rels_xml.as_str();
-        while let Some(pos) = rest.find("<Relationship") {
-            let end = rest[pos..].find("/>").map(|e| pos + e).unwrap_or(rest.len());
-            let tag = &rest[pos..end];
-            if tag.contains("/drawing\"") {
-                if let Some(target) = attr(tag, "Target") {
+        if let Ok(doc) = roxmltree::Document::parse(&rels_xml) {
+            for n in doc
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+            {
+                if n.attribute("Type")
+                    .is_some_and(|t| t.ends_with("/drawing"))
+                    && n.attribute("TargetMode") != Some("External")
+                    && let Some(target) = n.attribute("Target")
+                {
                     // 相对路径要按 rels 所在目录解析（表可能不在 xl/worksheets/）
-                    drawing_part = Some(crate::fixups::resolve_target(&rels_path, &target));
+                    drawing_part = Some(crate::fixups::resolve_target(&rels_path, target));
                 }
             }
-            rest = &rest[end.min(rest.len())..];
         }
         let Some(drawing) = drawing_part else { continue };
         let drawing_xml: std::sync::Arc<str> = match drawing_cache {
@@ -300,15 +525,11 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                 xml.into()
             }
         };
-        let parsed = parse_drawing_full(&drawing_xml);
+        let parsed = parse_drawing_with_names(&drawing_xml);
         if parsed.is_empty() {
             continue;
         }
-        let drawing_rels_path = {
-            let dir = drawing.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl");
-            let name = drawing.rsplit('/').next().unwrap_or("drawing1.xml");
-            format!("{dir}/_rels/{name}.rels")
-        };
+        let drawing_rels_path = crate::textbox::rels_part(&drawing);
         let mut draw_rels = HashMap::new();
         if let Ok(xml) = crate::xlsx::read_zip_text(zip, &drawing_rels_path) {
             for (key, target) in rels_map(&xml) {
@@ -317,7 +538,7 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
         }
         let list: Vec<Picture> = parsed
             .into_iter()
-            .filter_map(|(r1, c1, r2, c2, off, rid, rot_deg, crop)| {
+            .filter_map(|(r1, c1, r2, c2, off, rid, rot_deg, crop, name)| {
                 draw_rels.get(&rid).map(|p| Picture {
                     rect: (r1, c1, r2, c2),
                     off,
@@ -327,7 +548,7 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                         .rsplit_once('.')
                         .map(|(_, e)| e.to_ascii_lowercase())
                         .unwrap_or_else(|| "png".into()),
-                    name: String::new(),
+                    name,
                     rot_deg,
                     crop,
                 })
@@ -337,7 +558,6 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
             out.insert(sheet_name.clone(), list);
         }
     }
-    let _ = rels_map;
     out
 }
 

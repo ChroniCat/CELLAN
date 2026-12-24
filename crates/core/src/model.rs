@@ -1660,12 +1660,16 @@ pub(crate) struct RemappedRows {
     cells: Store,
     styles: CellStyles,
     cleared: CellJournal,
+    rich_vm: Option<CellMetadata<CellRef, u32>>,
 }
 
 impl RemappedRows {
     pub(crate) fn apply(self, sheet: &mut Sheet) {
         let old_cells = std::mem::replace(&mut sheet.cells, self.cells);
         sheet.cleared = self.cleared;
+        if let Some(rich_vm) = self.rich_vm {
+            sheet.rich_vm = rich_vm;
+        }
         sheet.finish_axis_remap_with_old_cells(self.styles, Some(old_cells));
     }
 }
@@ -1913,6 +1917,8 @@ pub struct Sheet {
     pub rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     /// 富文本被改过
     pub rich_dirty: bool,
+    /// 单元格富值元数据索引（OOXML `<c vm="N">`，覆盖 Place-in-Cell 图片、联动数据类型与现代错误子类型）
+    pub rich_vm: CellMetadata<CellRef, u32>,
     /// 原 .xls 里的富文本（读入或保存后更新）。改写格子只会去掉其中的条目，仍可原包写回。
     pub(crate) biff8_source_rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     /// 单元格超链接
@@ -2127,6 +2133,7 @@ impl Sheet {
             protected_ranges_dirty: false,
             rich: Default::default(),
             rich_dirty: false,
+            rich_vm: Default::default(),
             biff8_source_rich: Default::default(),
             hyperlinks: Default::default(),
             hyperlinks_dirty: false,
@@ -3180,6 +3187,9 @@ impl Sheet {
             if !self.loading && !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
             }
+            if !self.loading && !self.rich_vm.is_empty() {
+                self.rich_vm.remove(&key);
+            }
             if let Some(removed) = self.cells.remove(r, c) {
                 if removed.formula.is_some() {
                     self.bump_formula_revision();
@@ -3187,6 +3197,9 @@ impl Sheet {
                 self.cleared.insert(key);
             }
             return;
+        }
+        if !self.loading && !self.rich_vm.is_empty() {
+            self.rich_vm.remove(&key);
         }
         let pos = (r, c);
         if !self.loading && (cell.biff_text().is_some() || self.rich.contains_key(&pos)) {
@@ -3220,6 +3233,9 @@ impl Sheet {
             self.edited = true;
             if !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
+            }
+            if !self.rich_vm.is_empty() {
+                self.rich_vm.remove(&key);
             }
             // A clear followed by a write can happen before the next recalculation.
             // Keep checking the cached rectangle even though the tail marker is gone.
@@ -3255,6 +3271,15 @@ impl Sheet {
                 self.rich
                     .retain(|&(r, c), _| !(r >= r1 && r <= r2 && c >= c1 && c <= c2));
                 self.rich_dirty = true;
+            }
+            if !self.rich_vm.is_empty()
+                && self
+                    .rich_vm
+                    .keys()
+                    .any(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+            {
+                self.rich_vm
+                    .retain(|k, _| !(k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2));
             }
             if !self.spilled.is_empty()
                 && self
@@ -3388,6 +3413,7 @@ impl Sheet {
         if self.cells.has_formulas() {
             self.bump_formula_revision();
         }
+        self.rich_vm.clear();
         self.cells.clear();
     }
 
@@ -3415,6 +3441,86 @@ impl Sheet {
         self.cells.formula_cache_candidates(&live.cells)
     }
 
+    fn remapped_rich_vm_axis(
+        rich_vm: &CellMetadata<CellRef, u32>,
+        rows: bool,
+        at: u32,
+        map: impl Fn(u32) -> Option<u32>,
+    ) -> Option<CellMetadata<CellRef, u32>> {
+        if rich_vm.is_empty() {
+            return None;
+        }
+        let affected = rich_vm
+            .keys()
+            .any(|k| if rows { k.row >= at } else { k.col >= at });
+        if !affected {
+            return None;
+        }
+        let mut next = HashMap::new();
+        for (&k, &vm) in rich_vm.iter() {
+            let mapped = if rows {
+                if k.row < at {
+                    Some(k)
+                } else {
+                    map(k.row).map(|nr| CellRef::new(nr, k.col))
+                }
+            } else if k.col < at {
+                Some(k)
+            } else {
+                map(k.col).map(|nc| CellRef::new(k.row, nc))
+            };
+            if let Some(nk) = mapped {
+                next.insert(nk, vm);
+            }
+        }
+        Some(next.into())
+    }
+
+    /// 按排序/去重行（列）置换重排 `rich_vm`，确保 Place-in-Cell 图片等 `vm` 绑定跟随行/列移动。
+    pub(crate) fn gather_rich_vm(
+        &mut self,
+        source: &CellMetadata<CellRef, u32>,
+        region: (u32, u32, u32, u32),
+        order: &[u32],
+        horizontal: bool,
+    ) {
+        if source.is_empty() && self.rich_vm.is_empty() {
+            return;
+        }
+        let (r1, c1, r2, c2) = region;
+        if r1 > r2 || c1 > c2 {
+            return;
+        }
+        let in_rect = |k: &CellRef| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2;
+        if !source.keys().any(in_rect) && !self.rich_vm.keys().any(in_rect) {
+            return;
+        }
+        let first = if horizontal { c1 } else { r1 };
+        let last = if horizontal { c2 } else { r2 };
+        let mut inverse: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        for (i, &src) in order.iter().enumerate() {
+            let dst = first + i as u32;
+            if dst <= last {
+                inverse.insert(src, dst);
+            }
+        }
+        self.rich_vm.retain(|k, _| !in_rect(k));
+        for (&k, &vm) in source.iter() {
+            if !in_rect(&k) {
+                continue;
+            }
+            let src_line = if horizontal { k.col } else { k.row };
+            if let Some(&dst_line) = inverse.get(&src_line) {
+                let dst = if horizontal {
+                    CellRef::new(k.row, dst_line)
+                } else {
+                    CellRef::new(dst_line, k.col)
+                };
+                self.rich_vm.insert(dst, vm);
+            }
+        }
+    }
+
     /// Row workers rebuild from shared pages. Keep the live sheet intact until all workers finish.
     pub(crate) fn prepare_row_remap(&mut self, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) -> RemappedRows {
         let mut cells = self.cells.clone();
@@ -3422,7 +3528,8 @@ impl Sheet {
         cells.remap_axis(true, at, map, &mut cleared);
         let mut styles = self.styles.clone();
         styles.remap_axis(true, at, map);
-        RemappedRows { cells, styles, cleared }
+        let rich_vm = Self::remapped_rich_vm_axis(&self.rich_vm, true, at, map);
+        RemappedRows { cells, styles, cleared, rich_vm }
     }
 
     pub(crate) fn remap_cell_axis(&mut self, rows: bool, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) {
@@ -3433,6 +3540,9 @@ impl Sheet {
         self.cells.remap_axis(false, at, map, &mut self.cleared);
         let mut styles = self.styles.clone();
         styles.remap_axis(false, at, map);
+        if let Some(rich_vm) = Self::remapped_rich_vm_axis(&self.rich_vm, false, at, map) {
+            self.rich_vm = rich_vm;
+        }
         self.finish_axis_remap(styles);
     }
 
@@ -3447,6 +3557,9 @@ impl Sheet {
     ) {
         self.cells.remap_axis_no_journal(rows, at, map);
         self.styles.remap_axis(rows, at, map);
+        if let Some(rich_vm) = Self::remapped_rich_vm_axis(&self.rich_vm, rows, at, map) {
+            self.rich_vm = rich_vm;
+        }
         self.bump_formula_revision();
         self.edited = true;
     }
@@ -3485,6 +3598,32 @@ impl Sheet {
         }
         self.bump_formula_revision();
         self.cells.permute_band(rows, lo, hi, map, &mut self.cleared);
+        if !self.rich_vm.is_empty()
+            && self
+                .rich_vm
+                .keys()
+                .any(|k| {
+                    let p = if rows { k.row } else { k.col };
+                    p >= lo && p < hi
+                })
+        {
+            let mut next = HashMap::new();
+            for (&k, &vm) in self.rich_vm.iter() {
+                let nk = if rows {
+                    if k.row >= lo && k.row < hi {
+                        CellRef::new(map(k.row), k.col)
+                    } else {
+                        k
+                    }
+                } else if k.col >= lo && k.col < hi {
+                    CellRef::new(k.row, map(k.col))
+                } else {
+                    k
+                };
+                next.insert(nk, vm);
+            }
+            self.rich_vm = next.into();
+        }
         let old_styles = self.styles.clone();
         self.styles.permute_band(rows, lo, hi, map);
         old_styles.diff_into_journal(&self.styles, &mut self.style_edits);
@@ -3625,6 +3764,9 @@ impl Sheet {
             .get_view(r, c)
             .is_some_and(|cell| cell.has_formula() && cell.value().as_ref() != &value)
         {
+            if !self.loading && !self.rich_vm.is_empty() {
+                self.rich_vm.remove(&CellRef::new(r, c));
+            }
             self.cells.set_formula_cache(r, c, value);
         }
     }
@@ -3646,6 +3788,7 @@ impl Sheet {
     pub fn search_snapshot(&self) -> Self {
         let mut snapshot = Self::new(&self.name);
         snapshot.cells = self.cells.clone();
+        snapshot.rich_vm = self.rich_vm.clone();
         snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         snapshot.identity = self.identity;
@@ -4879,6 +5022,16 @@ impl Sheet {
                 self.rich_dirty = true;
                 self.edited = true;
             }
+            if !self.rich_vm.is_empty()
+                && self
+                    .rich_vm
+                    .keys()
+                    .any(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col))
+            {
+                self.rich_vm
+                    .retain(|k, _| !((r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col)));
+                self.edited = true;
+            }
             if !self.spilled.is_empty()
                 && self
                     .spilled
@@ -4925,6 +5078,24 @@ impl Sheet {
         self.bump_formula_revision();
         self.cells.remap_col_band_rows(c1, c2, top, map_row, &mut CellJournal::default());
         self.styles.remap_col_band_rows(c1, c2, top, map_row, &mut CellJournal::default());
+        if !self.rich_vm.is_empty()
+            && self
+                .rich_vm
+                .keys()
+                .any(|k| k.row >= top && k.col >= c1 && k.col <= c2)
+        {
+            let mut next = HashMap::new();
+            for (&k, &vm) in self.rich_vm.iter() {
+                if k.row >= top && k.col >= c1 && k.col <= c2 {
+                    if let Some(nr) = map_row(k.row) {
+                        next.insert(CellRef::new(nr, k.col), vm);
+                    }
+                } else {
+                    next.insert(k, vm);
+                }
+            }
+            self.rich_vm = next.into();
+        }
     }
 
     fn edit_col_band_rows(

@@ -614,6 +614,7 @@ impl ShapeKind {
             | Self::QuadArrow
             | Self::FlowProcess
             | Self::FlowDecision
+            | Self::FlowData
             | Self::FlowTerminator
             | Self::FlowDocument
             | Self::FlowDatabase
@@ -624,7 +625,7 @@ impl ShapeKind {
             | Self::SnipSingleCornerRect
             | Self::SnipSameSideRect => closed_adj1((0.0, 0.5)),
             Self::Triangle => closed_adj1((0.0, 1.0)),
-            Self::Parallelogram | Self::FlowData => closed_adj1((0.0, 0.48)),
+            Self::Parallelogram => closed_adj1((0.0, 0.48)),
             Self::Trapezoid | Self::Hexagon | Self::Octagon => closed_adj1((0.05, 0.45)),
             Self::Plus => closed_adj1((0.10, 0.85)),
             Self::Donut => closed_adj1((0.08, 0.46)),
@@ -694,7 +695,7 @@ impl ShapeKind {
             Self::RoundedRect | Self::RoundSingleCornerRect => (Some(0.18), None),
             Self::SnipSingleCornerRect | Self::SnipSameSideRect => (Some(0.20), None),
             Self::Triangle => (Some(0.50), None),
-            Self::Parallelogram | Self::FlowData => (Some(0.22), None),
+            Self::Parallelogram => (Some(0.22), None),
             Self::Trapezoid => (Some(0.20), None),
             Self::Hexagon => (Some(0.22), None),
             Self::Octagon => (Some(0.29), None),
@@ -1208,6 +1209,10 @@ pub struct TextBox {
     pub shadow: bool,
     /// 锁定纵横比（尺寸面板与拖拽缩放辅助）
     pub lock_aspect: bool,
+    /// 形状公式链接引用（OOXML `<xdr:sp textlink="Sheet1!$A$1">`），空串表示无链接。
+    pub textlink: String,
+    /// 形状绑定宏名（OOXML `<xdr:sp macro="...">`），空串表示无绑定宏。
+    pub macro_name: String,
 }
 
 impl PartialEq for TextBox {
@@ -1242,6 +1247,8 @@ impl PartialEq for TextBox {
             wrap,
             shadow,
             lock_aspect,
+            textlink,
+            macro_name,
         } = self;
         *id == other.id
             && *name == other.name
@@ -1272,6 +1279,8 @@ impl PartialEq for TextBox {
             && *wrap == other.wrap
             && *shadow == other.shadow
             && *lock_aspect == other.lock_aspect
+            && *textlink == other.textlink
+            && *macro_name == other.macro_name
     }
 }
 
@@ -1307,6 +1316,8 @@ impl Default for TextBox {
             wrap: true,
             shadow: false,
             lock_aspect: false,
+            textlink: String::new(),
+            macro_name: String::new(),
         }
     }
 }
@@ -1359,6 +1370,20 @@ impl TextBox {
     /// 当前形状的生效变形参数 2。
     pub fn eff_adj2(&self) -> Option<f32> {
         self.adj2.or_else(|| self.kind.default_adjs().1)
+    }
+
+    /// 按回调改写形状的公式链接引用（`textlink`），有变化时返回 `true`。
+    pub fn rewrite_textlink(&mut self, mut f: impl FnMut(&str) -> String) -> bool {
+        if self.textlink.is_empty() {
+            return false;
+        }
+        let next = f(&self.textlink);
+        if next != self.textlink {
+            self.textlink = next;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1456,11 +1481,35 @@ fn anchor_of(cols: &Axis, rows: &Axis, x: f32, y: f32) -> (u32, i64, u32, i64) {
 // ---------------------------------------------------------------- 读
 
 pub(crate) fn attr(tag: &str, key: &str) -> Option<String> {
-    let pat = format!("{key}=\"");
-    let i = tag.find(&pat)? + pat.len();
-    let rest = &tag[i..];
-    let q = rest.find('"')?;
-    Some(crate::model::xml_unescape(&rest[..q]))
+    let bytes = tag.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(key) {
+        let i = from + rel;
+        let prev_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+        let mut p = i + kbytes.len();
+        if prev_ok {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b'=' {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if let Some(&quote) = bytes.get(p).filter(|&&b| b == b'"' || b == b'\'') {
+                    let val_start = p + 1;
+                    if let Some(end_rel) = tag[val_start..].find(quote as char) {
+                        return Some(crate::model::xml_unescape(
+                            &tag[val_start..val_start + end_rel],
+                        ));
+                    }
+                }
+            }
+        }
+        from = i + kbytes.len();
+    }
+    None
 }
 
 fn child_text(xml: &str, key: &str) -> Option<String> {
@@ -1526,13 +1575,28 @@ fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
         return None;
     }
     let (f, t) = anchor_pair(chunk)?;
+    let cnv_pr = find_tag(chunk, "xdr:cNvPr").or_else(|| find_tag(chunk, "cNvPr"));
+    let sp_tag = find_tag(chunk, "xdr:sp").or_else(|| find_tag(chunk, "sp"));
     let mut tb = TextBox {
-        id: attr(chunk, "id")
+        id: cnv_pr
+            .as_deref()
+            .and_then(|t| attr(t, "id"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(2),
-        name: attr(chunk, "name").unwrap_or_else(|| "文本框".into()),
+        name: cnv_pr
+            .as_deref()
+            .and_then(|t| attr(t, "name"))
+            .unwrap_or_else(|| "文本框".into()),
         from: f,
         to: t,
+        textlink: sp_tag
+            .as_deref()
+            .and_then(|t| attr(t, "textlink"))
+            .unwrap_or_default(),
+        macro_name: sp_tag
+            .as_deref()
+            .and_then(|t| attr(t, "macro"))
+            .unwrap_or_default(),
         ..Default::default()
     };
     // 文字：拼接所有 a:t（段落之间换行）
@@ -1607,9 +1671,15 @@ fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
         && let Some(prst) = drawing_attr(&pg, "prst")
     {
         tb.kind = ShapeKind::from_prst_with_arrows(&prst, is_tx, tb.head_arrow, tb.tail_arrow);
-        let (a1, a2, av_lst) = drawing_child(geom, "avLst")
+        let (raw_a1, a2, av_lst) = drawing_child(geom, "avLst")
             .map(|(_, av)| parse_av_lst(av))
             .unwrap_or_default();
+        // ECMA-376 星形 `adj` 定义为内半径相对包围盒边长（直径=2R）的比例，内部几何使用内半径/外半径（= 2 * adj）。
+        let a1 = if is_star_kind(tb.kind) {
+            raw_a1.map(|v| v * 2.0)
+        } else {
+            raw_a1
+        };
         tb.adj1 = a1;
         tb.adj2 = a2;
         // 多个外部预设可能共用一种本地几何（如 star12 与 star8）。
@@ -1672,11 +1742,12 @@ fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
 }
 
 /// 从 drawing XML 里挑出独立可编辑形状（`<xdr:sp>`），结合工作簿主题调色板解析 `schemeClr` 与 `<xdr:style>`。
+/// 顶层 `<mc:AlternateContent>...</mc:AlternateContent>`（如 ChartEx/切片器回退块）作为整体跳过。
 pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> {
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some((start, _)) = next_anchor(rest) {
-        let Some(len) = anchor_len(&rest[start..]) else {
+    while let Some((start, _)) = next_top_block(rest) {
+        let Some(len) = top_block_len(&rest[start..]) else {
             break;
         };
         let chunk = &rest[start..start + len];
@@ -1723,10 +1794,6 @@ fn is_non_textbox_container(block: &str) -> bool {
         || has_tag(block, "AlternateContent")
 }
 
-fn is_picture_anchor(block: &str) -> bool {
-    has_tag(block, "xdr:pic") || has_tag(block, "pic")
-}
-
 fn is_chart_anchor(block: &str) -> bool {
     (has_tag(block, "xdr:graphicFrame") || has_tag(block, "graphicFrame"))
         && (has_tag(block, "c:chart")
@@ -1748,27 +1815,31 @@ fn is_slicer_or_timeline_anchor(block: &str) -> bool {
 }
 
 /// 判断锚点块是否属于由 `ForeignAnchor` 统一维护坐标的外来绘图对象
-/// （组合形状、连接线、SmartArt 等非图表/非切片器 graphicFrame、AlternateContent、单格锚点形状）。
+/// （组合形状（含内嵌图片）、连接线、SmartArt 等非图表/非切片器 graphicFrame、AlternateContent、单格锚点形状）。
 pub(crate) fn is_foreign_shiftable_anchor(block: &str) -> bool {
     let is_two = block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
     let is_one = block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
     if !is_two && !is_one {
         return false;
     }
-    if is_picture_anchor(block) {
-        // “链接到文件”的图片没有嵌入内容，不进图片列表，只能在这里随行列移动。
-        return block.contains(":link=\"") && !block.contains("embed=\"");
-    }
     if is_chart_anchor(block) || is_slicer_or_timeline_anchor(block) {
         return false;
     }
-    has_tag(block, "xdr:grpSp")
+    // 组合形状与对象层 AlternateContent 必须先于图片分支判定，防止含 `<xdr:pic>` 的组合被误判为独立图片。
+    if has_tag(block, "xdr:grpSp")
         || has_tag(block, "grpSp")
         || has_tag(block, "xdr:cxnSp")
         || has_tag(block, "cxnSp")
         || has_tag(block, "xdr:graphicFrame")
         || has_tag(block, "graphicFrame")
-        || has_tag(block, "mc:AlternateContent")
+    {
+        return true;
+    }
+    if crate::pic::is_standalone_pic_anchor(block) {
+        // “链接到文件”的图片没有嵌入内容，不进图片列表，只能在这里随行列移动。
+        return block.contains(":link=\"") && !block.contains("embed=\"");
+    }
+    has_tag(block, "mc:AlternateContent")
         || has_tag(block, "AlternateContent")
         || (is_one && (has_tag(block, "xdr:sp") || has_tag(block, "sp")))
 }
@@ -1870,42 +1941,67 @@ pub fn patch_foreign_anchors(xml: &str, anchors: &[ForeignAnchor]) -> String {
 }
 
 fn extract_paragraphs_text(chunk: &str) -> String {
+    use quick_xml::events::Event;
+    let body = find_block(chunk, "xdr:txBody")
+        .or_else(|| find_block(chunk, "txBody"))
+        .unwrap_or_else(|| chunk.to_string());
+    let mut reader = quick_xml::Reader::from_str(&body);
+    reader.config_mut().trim_text(false);
     let mut lines: Vec<String> = Vec::new();
-    let mut p = 0usize;
-    while let Some(rel) = find_tag_pos(&chunk[p..], "a:p") {
-        let i = p + rel;
-        let Some(gt) = chunk[i..].find('>').map(|e| i + e) else {
-            break;
-        };
-        if chunk[i..=gt].ends_with("/>") {
-            p = gt + 1;
-            continue;
-        }
-        let Some(close) = chunk[gt..].find("</a:p>").map(|e| gt + e) else {
-            break;
-        };
-        let seg = &chunk[gt..close];
-        p = close + "</a:p>".len();
-        let mut txt = String::new();
-        let mut q = 0usize;
-        while let Some(j_rel) = find_tag_pos(&seg[q..], "a:t") {
-            let j = q + j_rel;
-            let Some(t_gt) = seg[j..].find('>').map(|e| j + e) else {
-                break;
-            };
-            if seg[j..=t_gt].ends_with("/>") {
-                q = t_gt + 1;
-                continue;
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut cur = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "p" => {
+                    in_p = true;
+                    cur.clear();
+                }
+                "t" if in_p => {
+                    in_t = true;
+                }
+                "br" if in_p => {
+                    cur.push('\n');
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "p" => {
+                    lines.push(String::new());
+                }
+                "br" if in_p => {
+                    cur.push('\n');
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "p" if in_p => {
+                    lines.push(std::mem::take(&mut cur));
+                    in_p = false;
+                    in_t = false;
+                }
+                "t" => {
+                    in_t = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_p && in_t => {
+                if let Ok(decoded) = quick_xml::escape::unescape(e.as_ref()) {
+                    cur.push_str(&decoded);
+                } else {
+                    cur.push_str(&crate::model::xml_unescape(e.as_ref()));
+                }
             }
-            let Some(k) = seg[t_gt + 1..].find("</a:t>") else {
-                break;
-            };
-            txt.push_str(&crate::model::xml_unescape(&seg[t_gt + 1..t_gt + 1 + k]));
-            q = t_gt + 1 + k + "</a:t>".len();
+            Ok(Event::CData(e)) if in_p && in_t => {
+                cur.push_str(e.as_ref());
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-        if !txt.is_empty() {
-            lines.push(txt);
-        }
+    }
+    if in_p {
+        lines.push(cur);
     }
     lines.join("\n")
 }
@@ -2728,16 +2824,43 @@ impl TextBox {
     }
 }
 
+#[inline]
+fn is_star_kind(kind: ShapeKind) -> bool {
+    matches!(
+        kind,
+        ShapeKind::Star4 | ShapeKind::Star5 | ShapeKind::Star6 | ShapeKind::Star8
+    )
+}
+
+/// ECMA-376 `presetShapeDefinitions.xml` 要求的 `adj1` 控制点名称。
+#[inline]
+pub(crate) fn ooxml_adj1_name(kind: ShapeKind) -> &'static str {
+    if kind.capabilities().supports_adj2
+        || matches!(
+            kind,
+            ShapeKind::ElbowConnector
+                | ShapeKind::ElbowArrowConnector
+                | ShapeKind::CurvedConnector
+                | ShapeKind::SnipSameSideRect
+        )
+    {
+        "adj1"
+    } else {
+        "adj"
+    }
+}
+
 fn av_lst_xml(kind: ShapeKind, adj1: Option<f32>, adj2: Option<f32>) -> String {
     let caps = kind.capabilities();
-    if !caps.supports_adj1 {
+    if !caps.supports_adj1 || kind == ShapeKind::FlowData {
         return "<a:avLst/>".to_string();
     }
     let two_adj = caps.supports_adj2;
     let mut inner = String::new();
     if let Some(v1) = adj1 {
-        let name = if two_adj { "adj1" } else { "adj" };
-        let val = adj_units(v1);
+        let name = ooxml_adj1_name(kind);
+        let ooxml_v1 = if is_star_kind(kind) { v1 * 0.5 } else { v1 };
+        let val = adj_units(ooxml_v1);
         inner.push_str(&format!("<a:gd name=\"{name}\" fmla=\"val {val}\"/>"));
     }
     if two_adj
@@ -2807,10 +2930,14 @@ fn fill_xml_for(tb: &TextBox) -> String {
 
 /// 一个文本框/矢量形状 → `<xdr:twoCellAnchor>` 片段
 pub fn anchor_xml(tb: &TextBox) -> String {
-    anchor_xml_in_scope(tb, "")
+    anchor_xml_with_id_in_scope(tb, tb.id, "")
 }
 
 fn anchor_xml_in_scope(tb: &TextBox, local_ns: &str) -> String {
+    anchor_xml_with_id_in_scope(tb, tb.id, local_ns)
+}
+
+fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String {
     let algn = match tb.align {
         1 => "ctr",
         2 => "r",
@@ -2883,7 +3010,7 @@ fn anchor_xml_in_scope(tb: &TextBox, local_ns: &str) -> String {
         "<xdr:twoCellAnchor editAs=\"oneCell\"{local_ns}>\
 <xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
 <xdr:to><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>\
-<xdr:sp macro=\"\" textlink=\"\">\
+<xdr:sp macro=\"{}\" textlink=\"{}\">\
 <xdr:nvSpPr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvSpPr{tx_attr}/></xdr:nvSpPr>\
 <xdr:spPr><a:xfrm{xfrm_attrs}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm>{sp_pr}</xdr:spPr>\
 <xdr:txBody><a:bodyPr wrap=\"{}\" rtlCol=\"0\" anchor=\"{v_anchor}\"/><a:lstStyle/>{body}</xdr:txBody>\
@@ -2896,7 +3023,9 @@ fn anchor_xml_in_scope(tb: &TextBox, local_ns: &str) -> String {
         tb.to.1,
         tb.to.2,
         tb.to.3,
-        tb.id,
+        esc(&tb.macro_name),
+        esc(&tb.textlink),
+        id,
         esc(&tb.name),
         if tb.wrap { "square" } else { "none" }
     )
@@ -2913,11 +3042,71 @@ const NS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/s
 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
 
+fn alloc_unique_cnvpr_id(
+    occupied: &mut std::collections::HashSet<u32>,
+    max_id: &mut u32,
+) -> u32 {
+    let mut candidate = (*max_id).saturating_add(1).max(2);
+    while occupied.contains(&candidate) {
+        candidate = candidate.saturating_add(1);
+    }
+    occupied.insert(candidate);
+    *max_id = (*max_id).max(candidate);
+    candidate
+}
+
+fn collect_cnvpr_ids_into(
+    xml: &str,
+    occupied: &mut std::collections::HashSet<u32>,
+    max_id: &mut u32,
+) {
+    let mut rest = xml;
+    while let Some(i) = rest.find("cNvPr") {
+        let seg = &rest[i..];
+        let Some(gt) = seg.find('>') else { break };
+        let tag = &seg[..=gt];
+        if let Some(id) = attr(tag, "id").and_then(|v| v.trim().parse::<u32>().ok()) {
+            occupied.insert(id);
+            *max_id = (*max_id).max(id);
+        }
+        rest = &seg[gt + 1..];
+    }
+}
+
+fn patch_cnvpr_attr(block: &str, key: &str, value: &str) -> String {
+    if let Some(i) = find_tag_pos(block, "xdr:cNvPr").or_else(|| find_tag_pos(block, "cNvPr"))
+        && let Some(gt) = block[i..].find('>').map(|e| i + e)
+    {
+        let tag = set_attr(&block[i..=gt], key, value);
+        return format!("{}{}{}", &block[..i], tag, &block[gt + 1..]);
+    }
+    block.to_string()
+}
+
+fn patch_sp_attr(block: &str, key: &str, value: &str) -> String {
+    if let Some(i) = find_tag_pos(block, "xdr:sp").or_else(|| find_tag_pos(block, "sp"))
+        && let Some(gt) = block[i..].find('>').map(|e| i + e)
+    {
+        let tag = set_attr(&block[i..=gt], key, value);
+        return format!("{}{}{}", &block[..i], tag, &block[gt + 1..]);
+    }
+    block.to_string()
+}
+
 /// 新建一个只放文本框的 drawing 部件
 pub fn new_drawing_xml(list: &[TextBox]) -> String {
     let mut body = String::new();
+    let mut occupied = std::collections::HashSet::new();
+    let mut max_id = 1u32;
     for tb in list {
-        body.push_str(&anchor_xml(tb));
+        let id = if tb.id == 0 || occupied.contains(&tb.id) {
+            alloc_unique_cnvpr_id(&mut occupied, &mut max_id)
+        } else {
+            occupied.insert(tb.id);
+            max_id = max_id.max(tb.id);
+            tb.id
+        };
+        body.push_str(&anchor_xml_with_id_in_scope(tb, id, ""));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr {NS}>{body}</xdr:wsDr>"
@@ -2945,12 +3134,34 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
     } else {
         format!(" {NS}")
     };
+
+    // 预扫描所有保留的外来块（图片/图表/切片器/组合/连接线/顶层 AlternateContent 等），收集已占用的 cNvPr/@id。
+    let mut occupied_ids = std::collections::HashSet::<u32>::new();
+    let mut max_id = 1u32;
+    {
+        let mut scan = xml;
+        while let Some((start, _)) = next_top_block(scan) {
+            let Some(len) = top_block_len(&scan[start..]) else {
+                break;
+            };
+            let block = &scan[start..start + len];
+            let is_two_cell =
+                block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
+            let foreign = !is_two_cell || is_non_textbox_container(block);
+            let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
+            if !own_shape {
+                collect_cnvpr_ids_into(block, &mut occupied_ids, &mut max_id);
+            }
+            scan = &scan[start + len..];
+        }
+    }
+
     let mut out = String::with_capacity(xml.len() + 256);
     let mut rest = xml;
     let mut used = vec![false; list.len()];
-    while let Some((start, _)) = next_anchor(rest) {
+    while let Some((start, _)) = next_top_block(rest) {
         out.push_str(&rest[..start]);
-        let Some(len) = anchor_len(&rest[start..]) else {
+        let Some(len) = top_block_len(&rest[start..]) else {
             out.push_str(&rest[start..]);
             rest = "";
             break;
@@ -2959,29 +3170,60 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         let is_two_cell =
             block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
         let foreign = !is_two_cell || is_non_textbox_container(block);
+        let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
         let mut handled = false;
-        let name = anchor_name(block);
-        if let Some(name) = name.as_deref() {
-            if !foreign && let Some(k) = list.iter().position(|tb| tb.name == name) {
+        if own_shape {
+            let block_id = anchor_cnvpr_id(block);
+            let name = anchor_name(block);
+            // 先按 (id, name) 精确配对，再按 id 配对，最后回退按 name 配对，且始终受 `!used[k]` 保护防止重名复制。
+            let matched = list
+                .iter()
+                .enumerate()
+                .position(|(k, tb)| {
+                    !used[k]
+                        && block_id.is_some_and(|id| tb.id == id)
+                        && name.as_deref() == Some(tb.name.as_str())
+                })
+                .or_else(|| {
+                    block_id.and_then(|id| {
+                        list.iter()
+                            .enumerate()
+                            .position(|(k, tb)| !used[k] && tb.id == id)
+                    })
+                })
+                .or_else(|| {
+                    name.as_deref().and_then(|n| {
+                        list.iter()
+                            .enumerate()
+                            .position(|(k, tb)| !used[k] && tb.name == n)
+                    })
+                });
+            if let Some(k) = matched {
                 used[k] = true;
-                if block_matches_with_theme(block, &list[k], palette) {
-                    out.push_str(block);
+                let mut emitted = if block_matches_with_theme(block, &list[k], palette) {
+                    block.to_string()
                 } else if let Some(edited) = edit_block_with_theme(block, &list[k], palette) {
                     // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
-                    out.push_str(&edited);
+                    edited
                 } else {
-                    out.push_str(&anchor_xml_in_scope(&list[k], &local_ns));
+                    anchor_xml_in_scope(&list[k], &local_ns)
+                };
+                let cur_id = anchor_cnvpr_id(&emitted).unwrap_or(0);
+                if cur_id == 0 || occupied_ids.contains(&cur_id) {
+                    let fresh = alloc_unique_cnvpr_id(&mut occupied_ids, &mut max_id);
+                    emitted = patch_cnvpr_attr(&emitted, "id", &fresh.to_string());
+                } else {
+                    occupied_ids.insert(cur_id);
+                    max_id = max_id.max(cur_id);
                 }
+                out.push_str(&emitted);
                 handled = true;
             }
         }
-        if !handled {
-            // 独立 twoCellAnchor `<xdr:sp>` 以模型为准：模型里没有它就等于用户删了（清空文本框时
-            // 必须整块消失）。外来块（图片/图表/组合/连接线/单格锚点/AlternateContent）无条件保留。
-            let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
-            if !own_shape {
-                out.push_str(block);
-            }
+        if !handled && !own_shape {
+            // 外来块（图片/图表/组合/连接线/单格锚点/AlternateContent）无条件保留；
+            // 独立 twoCellAnchor `<xdr:sp>` 以模型为准，模型里没有即表示已删除。
+            out.push_str(block);
         }
         rest = &rest[start + len..];
     }
@@ -2989,7 +3231,14 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
     let mut add = String::new();
     for (k, tb) in list.iter().enumerate() {
         if !used[k] {
-            add.push_str(&anchor_xml_in_scope(tb, &local_ns));
+            let id = if tb.id == 0 || occupied_ids.contains(&tb.id) {
+                alloc_unique_cnvpr_id(&mut occupied_ids, &mut max_id)
+            } else {
+                occupied_ids.insert(tb.id);
+                max_id = max_id.max(tb.id);
+                tb.id
+            };
+            add.push_str(&anchor_xml_with_id_in_scope(tb, id, &local_ns));
         }
     }
     if !add.is_empty() {
@@ -3000,6 +3249,83 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         }
     }
     out
+}
+
+/// 找下一个顶层块（含顶层 `<mc:AlternateContent>` 与各类锚点）。
+fn next_top_block(xml: &str) -> Option<(usize, usize)> {
+    const TAGS: [&str; 8] = [
+        "mc:AlternateContent",
+        "AlternateContent",
+        "xdr:twoCellAnchor",
+        "twoCellAnchor",
+        "xdr:oneCellAnchor",
+        "oneCellAnchor",
+        "xdr:absoluteAnchor",
+        "absoluteAnchor",
+    ];
+    let mut best: Option<usize> = None;
+    for &tag in &TAGS {
+        if let Some(i) = find_tag_pos(xml, tag) {
+            best = Some(best.map_or(i, |b| b.min(i)));
+        }
+    }
+    best.map(|i| (i, 0))
+}
+
+/// 从顶层块起点算出整块长度（含闭合标签，跳过同名嵌套）。
+fn top_block_len(xml: &str) -> Option<usize> {
+    const TAGS: [&str; 8] = [
+        "mc:AlternateContent",
+        "AlternateContent",
+        "xdr:twoCellAnchor",
+        "twoCellAnchor",
+        "xdr:oneCellAnchor",
+        "oneCellAnchor",
+        "xdr:absoluteAnchor",
+        "absoluteAnchor",
+    ];
+    let mut used_tag: Option<&str> = None;
+    for &tag in &TAGS {
+        let open = format!("<{tag}");
+        if xml.starts_with(&open)
+            && is_tag_boundary(xml[open.len()..].chars().next())
+        {
+            used_tag = Some(tag);
+            break;
+        }
+    }
+    let tag = used_tag?;
+    let head_end = xml.find('>')?;
+    if xml[..head_end].ends_with('/') {
+        return Some(head_end + 1);
+    }
+    let mut depth = 1usize;
+    let mut from = head_end + 1;
+    let open_bytes = format!("<{tag}");
+    let close_bytes = format!("</{tag}>");
+    while depth > 0 {
+        let next_open = find_tag_pos(&xml[from..], tag).map(|x| from + x);
+        let next_close = xml[from..].find(&close_bytes).map(|x| from + x);
+        let next_open = next_open.filter(|&ix| {
+            let end = xml[ix..].find('>').map(|e| ix + e).unwrap_or(ix);
+            !xml[ix..end].ends_with('/')
+        });
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                from = o + open_bytes.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                from = c + close_bytes.len();
+                if depth == 0 {
+                    return Some(from);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(from)
 }
 
 /// 找下一个锚点起始位置（两种前缀都认）
@@ -3095,7 +3421,6 @@ pub(crate) fn replace_anchor_point(block: &str, which: &str, pt: (u32, i64, u32,
 /// 若填充或边框样式相对原块发生变化且无法原地修补，则返回 None 退回整块重写以防修改静默丢失。
 fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Option<String> {
     let orig = parse_drawing_with_theme(block, palette).into_iter().next();
-    // 填充/边框被用户改动时，原地修补 spPr（若 spPr 缺失或结构异常则退回整块重写）
     let mut work = block.to_string();
     if anchor_points(&work).is_none_or(|(f, t)| f != tb.from || t != tb.to) {
         work = replace_anchor_point(&work, "from", tb.from)?;
@@ -3112,6 +3437,15 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
         {
             // 几何类别、旋转/翻转、变形参数、阴影或文本垂直对齐/下划线变动时整块重写，确保全部属性无损写回
             return None;
+        }
+        if parsed.name != tb.name {
+            work = patch_cnvpr_attr(&work, "name", &esc(&tb.name));
+        }
+        if parsed.textlink != tb.textlink {
+            work = patch_sp_attr(&work, "textlink", &esc(&tb.textlink));
+        }
+        if parsed.macro_name != tb.macro_name {
+            work = patch_sp_attr(&work, "macro", &esc(&tb.macro_name));
         }
         if parsed.fill != tb.fill
             || parsed.fill_alpha != tb.fill_alpha
@@ -3130,77 +3464,211 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
             work = patch_body_wrap(&work, tb.wrap);
         }
     }
-    // 仅位移或修改容器样式而文字与 run 样式未变时，直接返回修补后的原块：
-    // 避免空文本形状（`<a:p/>`）因缺少 `</a:p>` 被退回整块重写并丢失 `<xdr:style>` / `<a:scene3d>` / `<a:sp3d>`。
-    let text_or_run_changed = orig.as_ref().is_none_or(|parsed| {
-        parsed.text != tb.text
-            || (parsed.size - tb.size).abs() >= 0.01
+    let text_changed = orig.as_ref().is_none_or(|parsed| parsed.text != tb.text);
+    let color_changed = orig.as_ref().is_none_or(|parsed| parsed.color != tb.color);
+    let run_style_changed = orig.as_ref().is_none_or(|parsed| {
+        (parsed.size - tb.size).abs() >= 0.01
             || parsed.bold != tb.bold
             || parsed.italic != tb.italic
-            || parsed.color != tb.color
+            || color_changed
     });
-    if !text_or_run_changed {
+    // 仅位移或修改容器样式而文字与 run 样式未变时，直接返回修补后的原块：
+    // 避免空文本形状（`<a:p/>`）因缺少 `</a:p>` 被退回整块重写并丢失 `<xdr:style>` / `<a:scene3d>` / `<a:sp3d>`。
+    if !text_changed && !run_style_changed {
         return Some(work);
     }
-    let block = work.as_str();
-    // 空形状（Excel 写 <a:p/> 或 <a:p><a:endParaRPr/></a:p>，没有 <a:t>）：把文字插进第一个段落，仍然保留整块
-    if !has_tag(block, "a:t") {
-        let run = format!("<a:r><a:t>{}</a:t></a:r>", esc(&tb.text));
-        if let Some(para_end) = block.find("</a:p>") {
-            // <a:endParaRPr> 必须是 <a:p> 的最后一个子元素，文字要插在它前面
-            let p = block[..para_end].rfind("<a:endParaRPr").unwrap_or(para_end);
-            let mut out = String::with_capacity(block.len() + run.len());
-            out.push_str(&block[..p]);
-            out.push_str(&run);
-            out.push_str(&block[p..]);
-            return Some(tune_runs(&out, tb));
-        }
-        if let Some(p_start) = find_tag_pos(block, "a:p")
-            && let Some(gt) = block[p_start..].find('>').map(|e| p_start + e)
-            && block[p_start..=gt].ends_with("/>")
-        {
-            let mut out = String::with_capacity(block.len() + run.len() + 16);
-            out.push_str(&block[..p_start]);
-            out.push_str(&block[p_start..gt - 1]);
-            out.push('>');
-            out.push_str(&run);
-            out.push_str("</a:p>");
-            out.push_str(&block[gt + 1..]);
-            return Some(tune_runs(&out, tb));
-        }
+    // 仅支持标准 `a:` 前缀的 txBody 原地修补；自定义前缀（如 `d:`）安全退回整块重写以防未绑定前缀。
+    let uses_a = work.contains("<a:") || !work.contains("xmlns:d=");
+    if !uses_a {
         return None;
     }
-    let mut out = String::with_capacity(block.len() + tb.text.len());
-    let mut rest = block;
-    let mut done = false;
-    while let Some(i) = find_tag_pos(rest, "a:t") {
-        out.push_str(&rest[..i]);
-        let seg = &rest[i..];
-        let gt = seg.find('>')?;
-        if seg[..=gt].ends_with("/>") {
-            if !done {
-                out.push_str(&seg[..gt - 1]);
-                out.push('>');
-                out.push_str(&esc(&tb.text));
-                out.push_str("</a:t>");
-                done = true;
-            } else {
-                out.push_str(&seg[..=gt]);
-            }
-            rest = &seg[gt + 1..];
-            continue;
+    if !text_changed {
+        if has_tag(&work, "a:r") {
+            return Some(tune_runs_with_color(&work, tb, color_changed));
         }
-        let close = seg[gt + 1..].find("</a:t>").map(|e| gt + 1 + e)?;
-        out.push_str(&seg[..=gt]);
-        if !done {
-            out.push_str(&esc(&tb.text));
-            done = true;
-        }
-        out.push_str("</a:t>");
-        rest = &seg[close + "</a:t>".len()..];
+        return Some(work);
     }
-    out.push_str(rest);
-    Some(tune_runs(&out, tb))
+    // 文字发生变化（含多行 `\n` / 空行 / 原空形状插入文字 / 清空文字）：
+    // 在 `<xdr:txBody>` 内重建 `<a:p>` 段落列表，保留 `spPr` / `style` / `bodyPr` / `lstStyle` / `textlink` / `macro`。
+    rebuild_tx_body_paragraphs(&work, tb, color_changed)
+}
+
+fn default_rpr_xml(tb: &TextBox) -> String {
+    let color = format!(
+        "{:02X}{:02X}{:02X}",
+        tb.color[0], tb.color[1], tb.color[2]
+    );
+    format!(
+        "<a:rPr lang=\"zh-CN\" sz=\"{}\"{}{}{}>\
+         <a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>\
+         <a:latin typeface=\"等线\"/></a:rPr>",
+        pt_to_sz(tb.size),
+        if tb.bold { " b=\"1\"" } else { "" },
+        if tb.italic { " i=\"1\"" } else { "" },
+        if tb.underline { " u=\"sng\"" } else { "" },
+    )
+}
+
+fn find_first_tag_pos_any(xml: &str, tags: &[&str]) -> Option<usize> {
+    tags.iter().filter_map(|t| find_tag_pos(xml, t)).min()
+}
+
+fn strip_fill_blocks(inner: &str) -> String {
+    let mut cleaned = strip_block(inner, "a:solidFill");
+    cleaned = strip_block(&cleaned, "solidFill");
+    cleaned = strip_block(&cleaned, "a:noFill");
+    cleaned = strip_block(&cleaned, "noFill");
+    cleaned = strip_block(&cleaned, "a:gradFill");
+    cleaned = strip_block(&cleaned, "gradFill");
+    cleaned = strip_block(&cleaned, "a:blipFill");
+    cleaned = strip_block(&cleaned, "blipFill");
+    cleaned = strip_block(&cleaned, "a:pattFill");
+    cleaned = strip_block(&cleaned, "pattFill");
+    cleaned = strip_block(&cleaned, "a:grpFill");
+    cleaned = strip_block(&cleaned, "grpFill");
+    cleaned
+}
+
+fn rpr_insert_fill_pos(inner: &str) -> usize {
+    // ECMA-376 CT_TextCharacterProperties: ln -> EG_FillProperties -> effectLst/effectDag/highlight/uLn.../latin/ea/cs/...
+    if let Some(i) = find_tag_pos(inner, "a:ln").or_else(|| find_tag_pos(inner, "ln"))
+        && let Some(gt) = inner[i..].find('>').map(|e| i + e)
+    {
+        if inner[i..=gt].ends_with("/>") {
+            return gt + 1;
+        }
+        if let Some(end) = inner[gt + 1..]
+            .find("</a:ln>")
+            .map(|e| gt + 1 + e + "</a:ln>".len())
+            .or_else(|| {
+                inner[gt + 1..]
+                    .find("</ln>")
+                    .map(|e| gt + 1 + e + "</ln>".len())
+            })
+        {
+            return end;
+        }
+    }
+    0
+}
+
+fn patch_rpr_element(open_tag: &str, inner: Option<&str>, tb: &TextBox, update_color: bool) -> String {
+    let mut tag = open_tag.to_string();
+    let self_closing = tag.ends_with("/>");
+    if tb.size > 0.0 {
+        tag = set_attr(&tag, "sz", &format!("{}", pt_to_sz(tb.size)));
+    }
+    tag = set_attr(&tag, "b", if tb.bold { "1" } else { "0" });
+    tag = set_attr(&tag, "i", if tb.italic { "1" } else { "0" });
+    if tb.underline {
+        tag = set_attr(&tag, "u", "sng");
+    }
+    let fill_xml = format!(
+        "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
+        tb.color[0], tb.color[1], tb.color[2]
+    );
+    if self_closing {
+        if update_color {
+            let open = &tag[..tag.len() - 2];
+            return format!("{open}>{fill_xml}</a:rPr>");
+        }
+        return tag;
+    }
+    let body = inner.unwrap_or("");
+    let new_body = if update_color {
+        let mut cleaned = strip_fill_blocks(body);
+        let at = rpr_insert_fill_pos(&cleaned);
+        cleaned.insert_str(at, &fill_xml);
+        cleaned
+    } else {
+        body.to_string()
+    };
+    format!("{tag}{new_body}</a:rPr>")
+}
+
+fn extract_rpr_template(block: &str, tb: &TextBox, update_color: bool) -> String {
+    let extract = |tag_name: &str, close_name: &str| -> Option<(String, Option<String>)> {
+        let i = find_tag_pos(block, tag_name)?;
+        let gt = block[i..].find('>').map(|e| i + e)?;
+        let open = block[i..=gt].replacen(tag_name, "a:rPr", 1);
+        if block[i..=gt].ends_with("/>") {
+            return Some((open, None));
+        }
+        let close = block[gt + 1..].find(close_name).map(|e| gt + 1 + e)?;
+        Some((open, Some(block[gt + 1..close].to_string())))
+    };
+    if let Some((open, inner)) = extract("a:rPr", "</a:rPr>")
+        .or_else(|| extract("a:endParaRPr", "</a:endParaRPr>"))
+        .or_else(|| extract("a:defRPr", "</a:defRPr>"))
+    {
+        let has_fill = inner.as_deref().is_some_and(|s| {
+            has_tag(s, "a:solidFill")
+                || has_tag(s, "solidFill")
+                || has_tag(s, "a:gradFill")
+                || has_tag(s, "a:pattFill")
+        });
+        patch_rpr_element(&open, inner.as_deref(), tb, update_color || !has_fill)
+    } else {
+        default_rpr_xml(tb)
+    }
+}
+
+fn rebuild_tx_body_paragraphs(block: &str, tb: &TextBox, color_changed: bool) -> Option<String> {
+    let (open_pat, close_pat) = if find_tag_pos(block, "xdr:txBody").is_some() {
+        ("xdr:txBody", "</xdr:txBody>")
+    } else if find_tag_pos(block, "txBody").is_some() {
+        ("txBody", "</txBody>")
+    } else {
+        return None;
+    };
+    let s = find_tag_pos(block, open_pat)?;
+    let gt = s + block[s..].find('>')?;
+    if block[s..=gt].ends_with("/>") {
+        return None;
+    }
+    let e = gt + 1 + block[gt + 1..].find(close_pat)?;
+    let inner = &block[gt + 1..e];
+    let first_p = find_tag_pos(inner, "a:p")
+        .or_else(|| find_tag_pos(inner, "p"))
+        .unwrap_or(inner.len());
+    let header = &inner[..first_p];
+    let algn = match tb.align {
+        1 => "ctr",
+        2 => "r",
+        _ => "l",
+    };
+    let ppr_xml = if let Some(ppr) = find_tag(inner, "a:pPr")
+        && ppr.ends_with("/>")
+    {
+        set_attr(&ppr, "algn", algn)
+    } else {
+        format!("<a:pPr algn=\"{algn}\"/>")
+    };
+    let rpr_xml = extract_rpr_template(inner, tb, color_changed);
+    let paras: Vec<&str> = if tb.text.is_empty() {
+        vec![""]
+    } else {
+        tb.text.split('\n').collect()
+    };
+    let mut rebuilt = String::with_capacity(tb.text.len() + paras.len() * (rpr_xml.len() + 48));
+    for line in paras {
+        rebuilt.push_str("<a:p>");
+        rebuilt.push_str(&ppr_xml);
+        if !line.is_empty() {
+            rebuilt.push_str("<a:r>");
+            rebuilt.push_str(&rpr_xml);
+            rebuilt.push_str("<a:t>");
+            rebuilt.push_str(&esc(line));
+            rebuilt.push_str("</a:t></a:r>");
+        }
+        rebuilt.push_str("</a:p>");
+    }
+    let mut out = String::with_capacity(block.len() + rebuilt.len());
+    out.push_str(&block[..gt + 1]);
+    out.push_str(header);
+    out.push_str(&rebuilt);
+    out.push_str(&block[e..]);
+    Some(out)
 }
 
 fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
@@ -3213,23 +3681,34 @@ fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
     };
     let s = block.find(open_pat)?;
     let gt = s + block[s..].find('>')?;
+    if block[s..=gt].ends_with("/>") {
+        return None;
+    }
     let e = gt + block[gt..].find(close_pat)?;
     let inner = &block[gt + 1..e];
-    // 去掉旧填充与旧边框，保留 xfrm / prstGeom / effectLst 等其它子元素
+    // 去掉旧填充（含 blipFill/grpFill 及无前缀变体）与旧边框，保留 xfrm / prstGeom / effectLst 等其它子元素
     let mut cleaned = strip_block(inner, "a:ln");
-    cleaned = strip_block(&cleaned, "a:solidFill");
-    cleaned = strip_block(&cleaned, "a:noFill");
-    cleaned = strip_block(&cleaned, "a:gradFill");
-    cleaned = strip_block(&cleaned, "a:pattFill");
+    cleaned = strip_block(&cleaned, "ln");
+    cleaned = strip_fill_blocks(&cleaned);
     let fill_xml = fill_xml_for(tb);
     let line_xml = line_xml_for(tb);
-    // OOXML CT_ShapeProperties 顺序：xfrm → prstGeom/custGeom → fill → ln → effectLst
-    let insert_at = cleaned
-        .find("<a:effectLst")
-        .or_else(|| cleaned.find("<a:scene3d"))
-        .or_else(|| cleaned.find("<a:sp3d"))
-        .or_else(|| cleaned.find("<a:extLst"))
-        .unwrap_or(cleaned.len());
+    // OOXML CT_ShapeProperties 顺序：xfrm → prstGeom/custGeom → fill → ln → effectLst/effectDag → scene3d → sp3d → extLst
+    let insert_at = find_first_tag_pos_any(
+        &cleaned,
+        &[
+            "a:effectLst",
+            "effectLst",
+            "a:effectDag",
+            "effectDag",
+            "a:scene3d",
+            "scene3d",
+            "a:sp3d",
+            "sp3d",
+            "a:extLst",
+            "extLst",
+        ],
+    )
+    .unwrap_or(cleaned.len());
     cleaned.insert_str(insert_at, &format!("{fill_xml}{line_xml}"));
     let mut out = String::with_capacity(block.len() + 64);
     out.push_str(&block[..gt + 1]);
@@ -3276,10 +3755,33 @@ fn patch_body_wrap(xml: &str, wrap: bool) -> String {
     xml.to_string()
 }
 
-/// 把 `<a:rPr>` 的字号/粗体/斜体/颜色对齐模型；没有 rPr 就不动
-fn tune_runs(xml: &str, tb: &TextBox) -> String {
-    let mut out = String::with_capacity(xml.len() + 32);
-    let mut rest = xml;
+/// 把所有 `<a:r>` 里的 `<a:rPr>`（含自闭合与缺省 `<a:rPr>`、`schemeClr` 颜色）对齐模型。
+fn tune_runs_with_color(xml: &str, tb: &TextBox, update_color: bool) -> String {
+    // 第一步：为缺少 `<a:rPr>` 的 `<a:r>` 补上标准 `<a:rPr>`。
+    let mut with_rpr = String::with_capacity(xml.len() + 64);
+    let mut scan = xml;
+    while let Some(i) = find_tag_pos(scan, "a:r") {
+        with_rpr.push_str(&scan[..i]);
+        let seg = &scan[i..];
+        let Some(gt) = seg.find('>') else {
+            with_rpr.push_str(seg);
+            scan = "";
+            break;
+        };
+        with_rpr.push_str(&seg[..=gt]);
+        scan = &seg[gt + 1..];
+        if !seg[..=gt].ends_with("/>")
+            && let Some(r_end) = scan.find("</a:r>")
+            && !has_tag(&scan[..r_end], "a:rPr")
+        {
+            with_rpr.push_str(&default_rpr_xml(tb));
+        }
+    }
+    with_rpr.push_str(scan);
+
+    // 第二步：更新全部 `<a:rPr>`（支持自闭合展开与 `schemeClr` 替换为 `srgbClr`）。
+    let mut out = String::with_capacity(with_rpr.len() + 64);
+    let mut rest = with_rpr.as_str();
     while let Some(i) = find_tag_pos(rest, "a:rPr") {
         out.push_str(&rest[..i]);
         let seg = &rest[i..];
@@ -3287,34 +3789,16 @@ fn tune_runs(xml: &str, tb: &TextBox) -> String {
             out.push_str(seg);
             return out;
         };
-        let mut tag = seg[..=gt].to_string();
-        let self_closing = tag.ends_with("/>");
-        // 字号：sz 以 1/100 磅计
-        if tb.size > 0.0 {
-            tag = set_attr(&tag, "sz", &format!("{}", (tb.size * 100.0).round() as i64));
-        }
-        tag = set_attr(&tag, "b", if tb.bold { "1" } else { "0" });
-        tag = set_attr(&tag, "i", if tb.italic { "1" } else { "0" });
-        out.push_str(&tag);
+        let open_tag = &seg[..=gt];
         rest = &seg[gt + 1..];
-        // 颜色：仅非自闭合的 <a:rPr> 才扫描到匹配的 </a:rPr>，避免吞掉后续文本节点
-        if !self_closing
-            && let Some(rel) = rest.find("</a:rPr>")
-        {
+        if open_tag.ends_with("/>") {
+            out.push_str(&patch_rpr_element(open_tag, None, tb, update_color));
+        } else if let Some(rel) = rest.find("</a:rPr>") {
             let inner = &rest[..rel];
-            if let Some(cp) = inner.find("<a:srgbClr val=\"") {
-                let val = format!("{:02X}{:02X}{:02X}", tb.color[0], tb.color[1], tb.color[2]);
-                let mut new_inner = inner.to_string();
-                let p = cp + "<a:srgbClr val=\"".len();
-                if let Some(q) = new_inner[p..].find('"') {
-                    new_inner.replace_range(p..p + q, &val);
-                }
-                out.push_str(&new_inner);
-            } else {
-                out.push_str(inner);
-            }
-            out.push_str("</a:rPr>");
+            out.push_str(&patch_rpr_element(open_tag, Some(inner), tb, update_color));
             rest = &rest[rel + "</a:rPr>".len()..];
+        } else {
+            out.push_str(open_tag);
         }
     }
     out.push_str(rest);
@@ -3322,14 +3806,38 @@ fn tune_runs(xml: &str, tb: &TextBox) -> String {
 }
 
 fn set_attr(tag: &str, name: &str, value: &str) -> String {
-    let pat = format!(" {name}=\"");
-    if let Some(i) = tag.find(&pat) {
-        let p = i + pat.len();
-        if let Some(q) = tag[p..].find('"') {
-            let mut t = tag.to_string();
-            t.replace_range(p..p + q, value);
-            return t;
+    let bytes = tag.as_bytes();
+    let kbytes = name.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(name) {
+        let i = from + rel;
+        let prev_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+        let mut p = i + kbytes.len();
+        if prev_ok {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b'=' {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if let Some(&quote) = bytes.get(p).filter(|&&b| b == b'"' || b == b'\'') {
+                    let val_start = p + 1;
+                    if let Some(q) = tag[val_start..].find(quote as char) {
+                        let mut t = tag.to_string();
+                        if quote == b'\'' && value.contains('\'') {
+                            let escaped = value.replace('\'', "&apos;");
+                            t.replace_range(val_start..val_start + q, &escaped);
+                        } else {
+                            t.replace_range(val_start..val_start + q, value);
+                        }
+                        return t;
+                    }
+                }
+            }
         }
+        from = i + kbytes.len();
     }
     let self_closing = tag.ends_with("/>");
     let insert_at = if self_closing { tag.len() - 2 } else { tag.len() - 1 };
@@ -3338,14 +3846,14 @@ fn set_attr(tag: &str, name: &str, value: &str) -> String {
     t
 }
 
+fn anchor_cnvpr_id(block: &str) -> Option<u32> {
+    let tag = find_tag(block, "xdr:cNvPr").or_else(|| find_tag(block, "cNvPr"))?;
+    attr(&tag, "id")?.trim().parse().ok()
+}
+
 fn anchor_name(block: &str) -> Option<String> {
-    let i = block.find("<xdr:cNvPr").or_else(|| block.find("<cNvPr"))?;
-    let tag_end = block[i..].find('>').map(|e| i + e)?;
-    let tag = &block[i..=tag_end];
-    let p = tag.find("name=\"")? + 6;
-    let rest = &tag[p..];
-    let q = rest.find('"')?;
-    Some(crate::model::xml_unescape(&rest[..q]))
+    let tag = find_tag(block, "xdr:cNvPr").or_else(|| find_tag(block, "cNvPr"))?;
+    attr(&tag, "name")
 }
 
 /// 文本、锚点几何与全部已建模样式都没变 → 保留原块（避免丢 Excel 细节）
@@ -3356,7 +3864,10 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
     let Some(parsed) = parse_drawing_with_theme(block, palette).into_iter().next() else {
         return false;
     };
-    parsed.text == tb.text
+    parsed.name == tb.name
+        && parsed.text == tb.text
+        && parsed.textlink == tb.textlink
+        && parsed.macro_name == tb.macro_name
         && parsed.same_preset_geometry(tb)
         && parsed.fill == tb.fill
         && parsed.fill_alpha == tb.fill_alpha
@@ -4161,6 +4672,8 @@ mod tests {
                 wrap: true,
                 shadow: idx % 2 == 0,
                 lock_aspect: false,
+                textlink: String::new(),
+                macro_name: String::new(),
             };
             let xml = new_drawing_xml(std::slice::from_ref(&tb));
             let back = parse_drawing(&xml);
@@ -4391,10 +4904,15 @@ mod tests {
                 );
             } else if !caps.supports_adj2 {
                 let xml = av_lst_xml(kind, def1, Some(0.99));
-                assert!(xml.contains("name=\"adj\""), "1-adj shape {kind:?} must emit name=\"adj\": {xml}");
+                let expected_name = format!("name=\"{}\"", ooxml_adj1_name(kind));
+                assert!(
+                    xml.contains(&expected_name),
+                    "1-adj shape {kind:?} must emit {expected_name}: {xml}"
+                );
                 assert!(!xml.contains("name=\"adj2\""), "1-adj shape {kind:?} must not emit adj2: {xml}");
                 let (p1, p2, _) = parse_av_lst(&find_block(&xml, "a:avLst").unwrap());
-                assert!((p1.unwrap() - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
+                let decoded_p1 = if is_star_kind(kind) { p1.unwrap() * 2.0 } else { p1.unwrap() };
+                assert!((decoded_p1 - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
                 assert!(p2.is_none(), "1-adj shape {kind:?} parsed unexpected adj2");
             } else {
                 let xml = av_lst_xml(kind, def1, def2);
@@ -4456,8 +4974,8 @@ mod tests {
         assert_eq!(arrow_count, 6, "expected 6 arrow-capable line/connector shapes");
         assert_eq!(text_count, 46, "expected 46 text-capable shapes (52 - 6 lines)");
         assert_eq!(rot_count, 46, "expected 46 rotation-capable shapes (52 - 6 lines)");
-        assert_eq!(adj1_count, 31, "expected 31 shapes with adj1");
+        assert_eq!(adj1_count, 30, "expected 30 shapes with adj1 (flowChartInputOutput has no OOXML adj)");
         assert_eq!(adj2_count, 10, "expected 10 shapes with adj2 (6 block arrows + 4 callouts)");
-        assert_eq!((handles_0, handles_1, handles_2), (21, 25, 6));
+        assert_eq!((handles_0, handles_1, handles_2), (22, 24, 6));
     }
 }
