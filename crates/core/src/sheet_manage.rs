@@ -14,7 +14,7 @@ use crate::room_tx::{MAX_SHEET_TAB_OPS, SheetTabOp};
 use crate::sheet_split::{MAX_FILES, unique_file_stem};
 use crate::sort_filter::{FxHashMap, data_pool};
 use crate::style::{Border, CellStyle, StyleTable, format_cell_display};
-use crate::wps_data::{image_value_sheet, text_cell, unique_sheet_name};
+use crate::wps_data::{image_live_sheet, text_cell, unique_sheet_name};
 use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1194,7 +1194,10 @@ pub fn build_standalone_workbook(
 
     // 1. 先固化动态内嵌图片公式（如 DISPIMG(A2, 1) -> _xlfn.DISPIMG("id", 1)）
     let mut assets = book.cell_images.clone();
-    let mut sh = image_value_sheet(book, sheet_idx, &mut assets).into_owned();
+    let keep = |f: &str| {
+        mode == ExportContentMode::PreserveFormulas && formula_is_self_contained(f, &orig_name)
+    };
+    let mut sh = image_live_sheet(book, sheet_idx, &mut assets, &keep).into_owned();
     sh.renew_identity();
     sh.source_part = None;
     sh.source_cells = None;

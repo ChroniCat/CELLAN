@@ -7,6 +7,7 @@
 //! 2. [`plan_payslip`]：扫描记录行、计算总行数与预览样本，校验行数与房间上限；
 //! 3. [`build_payslip_sheet`] / [`export_per_person_files`]：使用分页构建器高效生成结果。
 
+use crate::cell_images::{is_frozen_image_formula as is_image_formula, view_is_blank};
 use crate::formula::{Node, RefExpr};
 use crate::layout::{AxisStyles, StyleSpan};
 use crate::merges::MergeRect;
@@ -232,13 +233,6 @@ impl PayslipPlan {
 // ---------------------------------------------------------------------------
 // 1. 表头、标题横幅与列识别
 // ---------------------------------------------------------------------------
-
-fn view_is_blank(view: &CellView<'_>) -> bool {
-    match view.as_str() {
-        Some(s) => s.trim().is_empty(),
-        None => view.value_is_empty(),
-    }
-}
 
 /// 检测工作表的工资表区域、单行/多级表头范围以及表头上方的可选标题横幅。
 pub fn detect_layout(
@@ -882,10 +876,6 @@ pub fn render_file_stems(plan: &PayslipPlan, sheet_name: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // 4. 公式平移与表头/记录构建
 // ---------------------------------------------------------------------------
-
-fn is_image_formula(f: &str) -> bool {
-    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
-}
 
 /// 检查公式是否仅引用本表当前行（且行号为相对引用），并且引用的所有列都保留在 `included` 中。
 /// 若引用了跨行、绝对行、其他工作表、不确定函数或被排除的列，则返回 `false`（回退数值快照）。

@@ -481,3 +481,32 @@ fn split_panel_invalidates_source_and_plan_key_on_hidden_row_revisions() {
     );
     assert_eq!(panel.group_keys().len(), 1, "manually hidden row '丙' must also be excluded");
 }
+
+/// 只有图片、没有文字的行也是一条数据，预览就要数进去，拆出来的表里图片还在。
+#[test]
+fn split_preview_counts_photo_only_rows() {
+    let _env = TestEnv::new("split-photo-only-row");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    fill(&mut app.wb.sheets[0], 0, &[&["部门", "照片", "备注"], &["甲", "", "x"], &[], &["乙", "", "y"]]);
+    app.wb.cell_images.insert(
+        "id1".into(),
+        sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![1]),
+            ext: "png".into(),
+            alt: String::new(),
+            width: 1,
+            height: 1,
+        },
+    );
+    app.wb.sheets[0].set(
+        2,
+        1,
+        Cell { value: Value::text(""), formula: Some("=IF(TRUE,DISPIMG(\"id1\",1),\"\")".into()) },
+    );
+    run_split(&mut app, &ctx, |p| {
+        assert_eq!(p.group_keys(), ["甲", "空白", "乙"]);
+    })
+    .unwrap();
+    assert_eq!(app.wb.sheets[2].formula_of(1, 1), Some("_xlfn.DISPIMG(\"id1\",1)"));
+}

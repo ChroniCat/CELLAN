@@ -1131,4 +1131,52 @@ mod tests {
                 .any(|(_, _, _, _, _, data, _)| data == &bytes)
         );
     }
+
+    /// 图片套在 IF、IFERROR 里也要画出来，并随条件结果切换或消失。
+    #[test]
+    fn grid_draws_the_picture_a_nested_formula_selects() {
+        use sheetcore::{Cell, Value};
+        let _env = crate::test_env::TestEnv::new("nested-cell-photo");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        for (id, pixel) in [("红", [225, 4, 8, 255]), ("蓝", [4, 8, 225, 255])] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(5, 3, image::Rgba(pixel))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            app.wb.cell_images.insert(id.into(), make_asset(png.into_inner(), id.into()).unwrap());
+        }
+        let number = |n| Cell { value: Value::Number(n), formula: None };
+        app.wb.sheets[0].set(0, 0, number(1.0));
+        for (r, formula) in [
+            r#"=IF(A1=1,DISPIMG("红",1),IF(A1=2,DISPIMG("蓝",1),"无"))"#,
+            r#"=IFERROR(DISPIMG("丢失",1),DISPIMG("蓝",1))"#,
+            r#"=LEN(DISPIMG("红",1))"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.wb.sheets[0]
+                .set(r as u32, 1, Cell { value: Value::Empty, formula: Some(formula.into()) });
+        }
+        let mut drawn = |app: &mut SheetApp, n: f64| {
+            app.wb.sheets[0].set(0, 0, number(n));
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+                    ..Default::default()
+                };
+                let mut frame = eframe::Frame::_new_kittest();
+                let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+            }
+            let images = &app.caches.cf_inputs.grid.viewport.cell_images;
+            images.iter().map(|(spec, ..)| spec.source.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&mut app, 1.0), ["红", "蓝"]);
+        assert_eq!(drawn(&mut app, 2.0), ["蓝", "蓝"]);
+        assert_eq!(drawn(&mut app, 3.0), ["蓝"]);
+    }
 }

@@ -372,9 +372,9 @@ impl PayslipPanel {
             self.work.1 += 1;
         }
         let job = PayslipJob::spawn(move |ctl| {
-            let book = sheetcore::other_book::from_open(book, recalc);
+            let (book, source) = sheet_split::prepare_source(book, index, recalc);
             payslip::plan_payslip(
-                &book.sheets[index],
+                &source,
                 &book.styles,
                 book.date_system,
                 &request,

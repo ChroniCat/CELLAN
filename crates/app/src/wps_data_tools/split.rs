@@ -323,15 +323,16 @@ impl SplitPanel {
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
-        let Some((_, sh)) = view.sheet(self.source) else { return };
-        let (sheet, styles, sys) = (sh.clone(), view.book.styles.clone(), view.book.date_system);
+        let Some((index, _)) = view.sheet(self.source) else { return };
+        let (book, recalc) = (view.book.clone(), view.recalc);
         let request = key.request.clone();
         #[cfg(test)]
         {
             self.work.1 += 1;
         }
         let job = SplitJob::spawn(move |ctl| {
-            sheet_split::plan_split(&sheet, &styles, sys, &request, ctl)
+            let (book, sheet) = sheet_split::prepare_source(book, index, recalc);
+            sheet_split::plan_split(&sheet, &book.styles, book.date_system, &request, ctl)
         });
         self.planning = Some((key, job));
     }

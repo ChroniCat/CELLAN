@@ -2197,7 +2197,7 @@ impl SheetApp {
         let has_cell_image = cell_opt
             .as_deref()
             .and_then(|c| c.formula.as_deref())
-            .is_some_and(super::canvas::formula_might_be_cell_image);
+            .is_some_and(sheetcore::cell_images::calls_image_function);
 
         grid_render_cache::PreparedCell {
             width_bits: w_rect.to_bits(),

@@ -92,6 +92,13 @@ pub fn resolve_local_dispimg_id(
     col: u32,
     formula: &str,
 ) -> std::result::Result<Option<String>, ()> {
+    if !crate::cell_images::is_direct_image_formula(formula) {
+        return match crate::cell_images::resolve(wb, sheet, row, col, formula) {
+            Some(spec) if !spec.remote => Ok(Some(spec.source)),
+            Some(_) => Err(()),
+            None => Ok(None),
+        };
+    }
     let trimmed = formula.trim().trim_start_matches('=').trim_start_matches('@');
     let Some((head, rest)) = trimmed.split_once('(') else {
         return Ok(None);
@@ -1129,6 +1136,10 @@ pub fn plan_embedded_to_floating(
     }
 
     for (r, c, formula) in coords {
+        // 图片套在 IF 等公式里时，转成浮动图片会清掉公式里的判断，不参与转换。
+        if !crate::cell_images::is_direct_image_formula(&formula) {
+            continue;
+        }
         let resolved = resolve_local_dispimg_id(wb, sheet, r, c, &formula);
         match resolved {
             Ok(None) => continue,

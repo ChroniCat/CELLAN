@@ -7,6 +7,7 @@
 //!
 //! 结果是独立快照：公式默认转为当前结果，单元格图片固定到自己的图片编号，
 //! 因此拆出来的表不依赖源表，也不会在源表变化后跟着变。
+use crate::cell_images::{is_frozen_image_formula as is_image_formula, view_is_blank};
 use crate::cf::{CfBlock, CfKind, Cfvo};
 use crate::formula::{Node, RefExpr};
 use crate::layout::{AxisStyles, StyleSpan};
@@ -223,13 +224,6 @@ pub struct SplitPart {
 // ---------------------------------------------------------------------------
 // 表头识别
 // ---------------------------------------------------------------------------
-
-fn view_is_blank(view: &CellView<'_>) -> bool {
-    match view.as_str() {
-        Some(s) => s.trim().is_empty(),
-        None => view.value_is_empty(),
-    }
-}
 
 /// 识别活动单元格所在数据表的位置。
 ///
@@ -1642,10 +1636,6 @@ fn fvalue_to_value(v: crate::formula::FValue) -> Value {
         FValue::Array(a) => a.data.first().cloned().map(fvalue_to_value).unwrap_or(Value::Empty),
         FValue::Lambda(_) => Value::Error(crate::formula::ErrKind::Value),
     }
-}
-
-fn is_image_formula(f: &str) -> bool {
-    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
 }
 
 /// 公式的全部引用都在本表的本行、且行号是相对引用，整行搬走后含义不变。

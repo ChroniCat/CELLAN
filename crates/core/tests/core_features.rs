@@ -122,6 +122,8 @@ mod ui28_names;
 mod v180_review_fixes;
 #[path = "v181_review_fixes.rs"]
 mod v181_review_fixes;
+#[path = "image_formula_forms.rs"]
+mod image_formula_forms;
 #[path = "windows_text_positions.rs"]
 mod windows_text_positions;
 #[path = "workbench_review.rs"]

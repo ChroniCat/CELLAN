@@ -212,6 +212,29 @@ pub(super) fn compute(
             }
             continue;
         }
+        // A picture chosen by IF, IFERROR or a similar function is drawn too. Any other result of
+        // such a formula is ordinary data.
+        if in_image_col(c)
+            && matches!(value.as_ref(), Value::Text(t) if !t.trim().is_empty())
+            && let Some(src) = formula.filter(|f| sheetcore::cell_images::calls_image_function(f))
+        {
+            image_bytes += src.len();
+            if image_bytes > MAX_IMAGE_FORMULA_BYTES {
+                return Err("图片公式总长度超过 8 MiB，请拆分区域".into());
+            }
+            let shown = formula::parse(src.trim().trim_start_matches('=')).ok().and_then(|node| {
+                image_calc
+                    .get_or_insert_with(|| formula::Calc::new_cached(wb))
+                    .image_spec_at(&node, si, (r, c))
+            });
+            if shown.is_some_and(|spec| {
+                !spec.remote
+                    && live.cell_images.get(&spec.source).is_some_and(|a| !a.data.is_empty())
+            }) {
+                row.embedded = true;
+                continue;
+            }
+        }
         match value.as_ref() {
             Value::Empty | Value::Error(_) => continue,
             Value::Text(t) if t.trim().is_empty() => continue,
@@ -422,6 +445,25 @@ mod tests {
         assert_eq!(actual["linked_floating_images"], 1);
         assert!(live.calc_pending);
         assert_eq!(live.sheet(0).pictures.len(), 4);
+    }
+
+    /// 画面上能看到的嵌套图片也算有图；同样写法但结果是文字的单元格仍是普通数据。
+    #[test]
+    fn verification_counts_pictures_selected_by_nested_formulas() {
+        let _env = TestEnv::new("ai-verify-nested-image");
+        let mut wb = Workbook::new_blank();
+        wb.cell_images.insert(
+            "id1".into(),
+            CellImage { data: vec![1].into(), ext: "png".into(), alt: "photo".into(), width: 1, height: 1 },
+        );
+        for (r, flag, shown) in [(0, 1.0, "photo"), (1, 0.0, "none")] {
+            put(&mut wb, r, 0, Value::Number(flag), None);
+            let formula = format!(r#"=IF(A{}=1,DISPIMG("id1",1),"none")"#, r + 1);
+            put(&mut wb, r, 1, Value::text(shown), Some(&formula));
+        }
+        let result = compute(&wb, &wb, 0, &json!({"range":"A1:B2", "image_col":"B"})).unwrap();
+        assert_eq!(result["actual"]["embedded_rows"], 1, "{result}");
+        assert_eq!(result["actual"]["data_rows"], 2, "{result}");
     }
 
     #[test]

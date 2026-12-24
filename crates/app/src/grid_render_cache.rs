@@ -1015,7 +1015,7 @@ pub(crate) struct RetainedViewport {
     /// Cached visible in-cell `IMAGE`/`DISPIMG` resolutions for the current viewport so
     /// Tier-2 `viewport_hit` frames do zero grid scans and zero `cell_images::resolve` calls.
     pub cell_images: Vec<(sheetcore::cell_images::ImageSpec, Rect, Option<[u8; 3]>)>,
-    /// Coordinates of visible anchor cells whose formula passed `formula_might_be_cell_image`,
+    /// Coordinates of visible anchor cells whose formula passed `calls_image_function`,
     /// collected during `record_quadrant_cell` so `canvas.rs` never scans 800 cells per scroll frame.
     pub cell_image_candidates: Vec<(u32, u32)>,
 }

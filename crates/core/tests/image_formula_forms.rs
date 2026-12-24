@@ -1,6 +1,6 @@
 //! 图片单元格公式的各种写法：识别、预览与结果是否一致、图片是否保留。
 use sheetcore::cell_images::{self, CellImage};
-use sheetcore::merge_tables::{MergeMode, MergeOptions, MergeSource, execute_sources};
+use sheetcore::merge_tables::{MergeMode, MergeOptions, MergeSource, execute_sources, preview_sources};
 use sheetcore::payslip::{self, PayslipControl, PayslipRequest};
 use sheetcore::room_tx::PortableNewSheet;
 use sheetcore::sheet_manage::{ExportContentMode, build_standalone_workbook};
@@ -244,9 +244,143 @@ fn room_import_carries_every_referenced_photo() {
     check(&forms, WPS_CACHE, |wb| same("图片", PortableNewSheet::capture(wb, &wb.sheets[0]).cell_images.len(), 1));
 }
 
+fn photo(byte: u8) -> CellImage {
+    CellImage { data: Arc::new([PNG, &[byte]].concat()), ext: "png".into(), alt: "图片".into(), width: 1, height: 1 }
+}
+fn put(wb: &mut Workbook, r: u32, c: u32, text: &str) {
+    wb.sheets[0].set(r, c, Cell { value: Value::text(text), formula: None });
+}
+fn put_formula(wb: &mut Workbook, r: u32, c: u32, text: &str, formula: &str) {
+    wb.sheets[0].set(r, c, Cell { value: Value::text(text), formula: Some(formula.into()) });
+}
+fn source(book: &Workbook) -> MergeSource<'_> {
+    MergeSource { book_label: "a".into(), book_stem: "a".into(), book, sheet_index: 0, is_current_book: false }
+}
+fn shown(wb: &Workbook, formula: &str) -> Option<String> {
+    cell_images::resolve(wb, 0, 9, 9, formula).map(|spec| spec.source)
+}
+
+/// 图片取自条件选中的那一支；条件不成立、结果是文字或数组时不显示图片。
+#[test]
+fn nested_formula_shows_the_selected_picture() {
+    let mut wb = Workbook::new_blank();
+    for (id, byte) in [("A", 1), ("B", 2)] {
+        wb.cell_images.insert(id.into(), photo(byte));
+    }
+    put(&mut wb, 0, 0, "是");
+    put_formula(&mut wb, 1, 0, "是", "A1");
+    for (formula, want) in [
+        ("=IF(A1=\"是\",DISPIMG(\"A\",1),DISPIMG(\"B\",1))", Some("A")),
+        ("=IF($A$2=\"否\",DISPIMG(\"A\",1),DISPIMG(\"B\",1))", Some("B")),
+        ("=IF(A1=\"否\",DISPIMG(\"A\",1))", None),
+        ("=IF(A1=\"否\",DISPIMG(\"A\",1),\"无图\")", None),
+        ("=IF({1,0},DISPIMG(\"A\",1),DISPIMG(\"B\",1))", None),
+        ("=IF(ROW()=10,DISPIMG(\"A\",1),\"\")", Some("A")),
+        ("=IFERROR(DISPIMG(\"丢失\",1),DISPIMG(\"B\",1))", Some("B")),
+        ("=IFERROR(DISPIMG(\"A\",1),DISPIMG(\"B\",1))", Some("A")),
+        ("=IFNA(NA(),DISPIMG(\"B\",1))", Some("B")),
+        ("=IFNA(1/0,DISPIMG(\"B\",1))", None),
+        ("=_xlfn.IFS(A1=\"否\",1,TRUE,DISPIMG(\"B\",1))", Some("B")),
+        ("=SWITCH(A1,\"否\",DISPIMG(\"A\",1),\"是\",DISPIMG(\"B\",1))", Some("B")),
+        ("=SWITCH(A1,\"否\",DISPIMG(\"A\",1),DISPIMG(\"B\",1))", Some("B")),
+        ("=CHOOSE(2,DISPIMG(\"A\",1),DISPIMG(\"B\",1))", Some("B")),
+        ("=CHOOSE(3,DISPIMG(\"A\",1),DISPIMG(\"B\",1))", None),
+        ("=LET(p,DISPIMG(\"A\",1),q,\"B\",IF(A1=\"否\",p,DISPIMG(q,1)))", Some("B")),
+        ("=LET(p,DISPIMG(\"A\",1),IF(A1=\"是\",p,\"\"))", Some("A")),
+        ("=IF(TRUE,IFERROR(+(DISPIMG(\"A\",1)),\"\"),\"\")", Some("A")),
+        ("=-DISPIMG(\"A\",1)", None),
+        ("=DISPIMG(\"A\",1)&\"\"", None),
+        ("=LEN(DISPIMG(\"A\",1))", None),
+        ("=\"DISPIMG(\"\"A\"\",1)\"", None),
+        ("=IF(TRUE,IMAGE(\"https://example.invalid/a.png\"),\"\")", Some("https://example.invalid/a.png")),
+        ("=IF(TRUE,IMAGE(\"http://example.invalid/a.png\"),\"\")", None),
+    ] {
+        assert_eq!(shown(&wb, formula).as_deref(), want, "{formula}");
+    }
+}
+
+#[test]
+fn image_function_screen_ignores_strings_and_similar_names() {
+    use cell_images::{calls_image_function, is_direct_image_formula};
+    for f in ["=IMAGE(A1)", "=_xlfn._xlws.image (A1)", "=IF(A1,dispimg(\"x\",1),\"\")", "=\"a\"&DISPIMG(A1)", "=+IMAGE(A1)"] {
+        assert!(calls_image_function(f), "{f}");
+    }
+    for f in ["", "=SUM(A1:A9)", "=MYIMAGE(A1)", "=IMAGE_2(A1)", "=\"IMAGE(1)\"", "=IMAGE+(A1)", "=图IMAGE(A1)", "=IMAGE"] {
+        assert!(!calls_image_function(f), "{f}");
+    }
+    assert!(is_direct_image_formula("=@_xlfn.DISPIMG(\"x\",1)"));
+    assert!(!is_direct_image_formula("=IF(A1,DISPIMG(\"x\",1),\"\")"));
+}
+
+/// 合为多表后公式仍可重新选图：两支的图片都要带走。编号撞上另一张图片时不能显示成别人的图。
+#[test]
+fn combined_sheets_keep_live_formulas_and_never_swap_photos() {
+    let mut a = Workbook::new_blank();
+    a.cell_images.insert("X".into(), photo(1));
+    a.cell_images.insert("Y".into(), photo(2));
+    put(&mut a, 0, 0, "是");
+    let live = "=IF(A1=\"是\",DISPIMG(\"X\",1),DISPIMG(\"Y\",1))";
+    put_formula(&mut a, 0, 1, "图片", live);
+    let mut b = Workbook::new_blank();
+    b.cell_images.insert("X".into(), photo(3));
+    put(&mut b, 0, 0, "是");
+    put_formula(&mut b, 0, 1, "图片", "=IF(A1=\"是\",DISPIMG(\"X\",1),\"\")");
+    put_formula(&mut b, 0, 2, "无", "=IF(A1=\"否\",DISPIMG(\"X\",1),\"无\")");
+    let opts = MergeOptions { mode: MergeMode::CombineAsSheets, ..Default::default() };
+    let out = execute_sources(&[source(&a), source(&b)], a.date_system, &opts, &SplitControl::default()).unwrap();
+    assert_eq!(out.sheets[0].formula_of(0, 1), Some(live));
+    assert_eq!((out.images.get("X"), out.images.get("Y")), (Some(&photo(1)), Some(&photo(2))));
+    assert_eq!(out.sheets[1].formula_of(0, 1), Some("_xlfn.DISPIMG(\"X_1\",1)"));
+    assert_eq!(out.images.get("X_1"), Some(&photo(3)));
+    assert_eq!((out.sheets[1].formula_of(0, 2), out.sheets[1].value(0, 2)), (None, Value::text("无")));
+}
+
+/// 导出单表时，条件引用别的表的图片公式要固化成图片，不能只剩文字。
+#[test]
+fn exported_sheet_freezes_pictures_that_depend_on_other_sheets() {
+    let mut wb = Workbook::new_blank();
+    wb.cell_images.insert("X".into(), photo(1));
+    let mut other = Sheet::new("参数");
+    other.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+    wb.sheets.push(other);
+    put_formula(&mut wb, 0, 0, "图片", "=IF(参数!A1=1,DISPIMG(\"X\",1),\"\")");
+    for mode in [ExportContentMode::PreserveFormulas, ExportContentMode::ValuesOnly] {
+        let out = build_standalone_workbook(&wb, 0, mode).unwrap();
+        assert_eq!(out.sheets[0].formula_of(0, 0), Some("_xlfn.DISPIMG(\"X\",1)"));
+        assert_eq!(out.cell_images.len(), 1);
+    }
+}
+
+/// 文字相同、图片不同的两行不是重复行；预览和结果要给出同样的行数。
+#[test]
+fn merge_preview_counts_match_result_with_photos() {
+    let mut wb = Workbook::new_blank();
+    for (id, byte) in [("X", 1), ("Y", 2)] {
+        wb.cell_images.insert(id.into(), photo(byte));
+    }
+    for (c, t) in ["姓名", "照片"].iter().enumerate() {
+        put(&mut wb, 0, c as u32, t);
+    }
+    for (r, id, cached) in [(1, "X", "图片"), (2, "Y", "图片"), (3, "X", "图片")] {
+        put(&mut wb, r, 0, "张三");
+        put_formula(&mut wb, r, 1, cached, &format!("=DISPIMG(\"{id}\",1)"));
+    }
+    put_formula(&mut wb, 4, 1, "", "=DISPIMG(\"Y\",1)");
+    for mode in [MergeMode::ByHeaderName, MergeMode::ByColumnPosition] {
+        for deduplicate_rows in [false, true] {
+            let opts = MergeOptions { mode, deduplicate_rows, include_source_cols: false, ..Default::default() };
+            let ctl = SplitControl::default();
+            let pre = preview_sources(&[source(&wb)], wb.date_system, &opts, &ctl).unwrap();
+            let out = execute_sources(&[source(&wb)], wb.date_system, &opts, &ctl).unwrap();
+            assert_eq!(out.total_rows, if deduplicate_rows { 3 } else { 4 });
+            assert_eq!((pre.estimated_rows, pre.skipped_duplicates), (out.total_rows, out.skipped_duplicates));
+        }
+    }
+}
+
 /// 打开后会先补算的文件不受空缓存影响；手动计算的工作簿和空字符串缓存不补算。
 #[test]
-fn which_files_open_without_recalculation() {
+fn reshape_preview_matches_result_for_every_calculation_setting() {
     let f = "_xlfn.DISPIMG(\"ID_A\",1)";
     let auto = "<calcPr calcId=\"191029\"/>";
     let manual = "<calcPr calcId=\"191029\" calcMode=\"manual\"/>";
@@ -257,7 +391,41 @@ fn which_files_open_without_recalculation() {
     };
     for (name, pr) in [("自动", auto), ("手动", manual)] {
         for (c, cached) in [("无 <v>", None), ("空 <v>", Some("")), ("WPS 文本", WPS_CACHE)] {
-            println!("{name} {c}: (补算, (预览, 结果)) = {:?}", row(cached, pr));
+            let (recalc, counts) = row(cached, pr);
+            assert_eq!(recalc, name == "自动" && cached.is_none(), "{name} {c}");
+            assert_eq!(counts, (4, 4), "{name} {c}");
         }
     }
+}
+
+/// 向下填充后存成共享公式的图片公式，每一行都按自己的行取条件。
+#[test]
+fn shared_nested_formulas_resolve_per_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, path) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    let mut wb = Workbook::new_blank();
+    wb.cell_images.insert("A".into(), photo(1));
+    put_formula(&mut wb, 0, 3, "图", "=DISPIMG(\"A\",1)");
+    sheetcore::xlsx::save(&src, &wb).unwrap();
+    let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" t="str"><f t="shared" ref="B1:B3" si="0">IF(A1=1,_xlfn.DISPIMG("A",1),"")</f><v>图</v></c></row><row r="2"><c r="A2"><v>0</v></c><c r="B2" t="str"><f t="shared" si="0"/><v></v></c></row><row r="3"><c r="A3"><v>1</v></c><c r="B3" t="str"><f t="shared" si="0"/><v>图</v></c></row></sheetData></worksheet>"#;
+    let mut zin = zip::ZipArchive::new(std::fs::File::open(&src).unwrap()).unwrap();
+    let mut zout = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for i in 0..zin.len() {
+        let mut e = zin.by_index(i).unwrap();
+        let name = e.name().to_owned();
+        let mut body = Vec::new();
+        e.read_to_end(&mut body).unwrap();
+        if name.starts_with("xl/worksheets/sheet") {
+            body = sheet.as_bytes().to_vec();
+        }
+        zout.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zout.write_all(&body).unwrap();
+    }
+    zout.finish().unwrap();
+    let wb = sheetcore::xlsx::load(&path).unwrap();
+    let mut images = cell_images::ImageResolver::new(&wb);
+    let drawn: Vec<bool> = (0..3)
+        .map(|r| images.resolve(0, r, 1, wb.sheets[0].formula_of(r, 1).unwrap()).is_some())
+        .collect();
+    assert_eq!(drawn, [true, false, true]);
 }

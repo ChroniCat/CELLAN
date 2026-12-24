@@ -17,6 +17,7 @@ mod dependency_batch;
 pub(crate) mod lookup_cache;
 mod conditional_index;
 mod criteria_ranges;
+mod image_call;
 mod func_id;
 pub(crate) mod fxhash;
 pub(crate) mod pool;

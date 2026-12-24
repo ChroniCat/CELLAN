@@ -226,20 +226,34 @@ pub(crate) fn referenced_ids(formula: &str, row: u32, col: u32, ids: &mut HashSe
 /// Embedded image IDs referenced by this workbook's formulas. A split export
 /// uses these IDs to copy only the photos belonging to its output sheets.
 pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    let mut calc = None;
-    for (si, sheet) in book.sheets.iter().enumerate() {
-        for (loc, cell) in sheet.formula_cells() {
-            if let Some(fr) = cell.formula_ref() {
-                let formula = fr.as_cow();
-                if !referenced_ids(formula.as_ref(), loc.row, loc.col, &mut ids) {
-                    calc.get_or_insert_with(|| Calc::new(book))
-                        .collect_image_ids(si, loc.row, loc.col, &mut ids);
-                }
-            }
-        }
+    let (mut ids, mut calc) = (HashSet::new(), None);
+    for si in 0..book.sheets.len() {
+        collect_sheet_image_ids(book, si, &mut calc, &mut ids);
     }
     ids
+}
+
+/// Embedded image IDs that the formulas of one sheet reference.
+pub(crate) fn sheet_image_ids(book: &Workbook, si: usize) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    collect_sheet_image_ids(book, si, &mut None, &mut ids);
+    ids
+}
+
+fn collect_sheet_image_ids<'a>(
+    book: &'a Workbook,
+    si: usize,
+    calc: &mut Option<Calc<'a>>,
+    ids: &mut HashSet<String>,
+) {
+    for (loc, cell) in book.sheets[si].formula_cells() {
+        if let Some(fr) = cell.formula_ref()
+            && !referenced_ids(&fr.as_cow(), loc.row, loc.col, ids)
+        {
+            calc.get_or_insert_with(|| Calc::new(book))
+                .collect_image_ids(si, loc.row, loc.col, ids);
+        }
+    }
 }
 
 pub(crate) fn used_assets(book: &Workbook) -> Assets {
@@ -816,28 +830,97 @@ pub fn spec_from_args(remote: bool, args: &[FValue]) -> Option<ImageSpec> {
     (custom == (spec.size == 3)).then_some(spec)
 }
 
+/// Whether `raw` calls `DISPIMG` or `IMAGE` anywhere outside a string. Allocation-free, so it can
+/// screen every visible formula before the formula is parsed.
+pub fn calls_image_function(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let (mut quoted, mut name) = (false, 0..0);
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' => {
+                let word = &bytes[name.clone()];
+                let tail = word.rsplit(|&b| b == b'.').next().unwrap_or(word);
+                if tail.eq_ignore_ascii_case(b"DISPIMG") || tail.eq_ignore_ascii_case(b"IMAGE") {
+                    return true;
+                }
+                name = i + 1..i + 1;
+            }
+            // `DISPIMG (` is still a call.
+            b' ' => {}
+            _ if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') || b >= 0x80 => {
+                name = if name.end == i { name.start..i + 1 } else { i..i + 1 };
+            }
+            _ => name = i + 1..i + 1,
+        }
+    }
+    false
+}
+
+/// Whether the image function is the whole formula, as WPS and Excel write an inserted picture.
+pub fn is_direct_image_formula(raw: &str) -> bool {
+    let body = raw.trim().trim_start_matches('=').trim_start_matches('@');
+    let Some((head, _)) = body.split_once('(') else { return false };
+    let tail = head.trim().rsplit('.').next().unwrap_or_default();
+    tail.eq_ignore_ascii_case("IMAGE") || tail.eq_ignore_ascii_case("DISPIMG")
+}
+
+/// The form `wps_data::image_value_sheet` writes: a literal source that no longer depends on cells.
+pub(crate) fn is_frozen_image_formula(f: &str) -> bool {
+    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
+}
+
+/// Blank for table tools: no visible text and no picture. A picture whose cached text is empty
+/// still counts as content. Expects a sheet from `wps_data::image_value_sheet`.
+pub(crate) fn view_is_blank(view: &crate::store::CellView<'_>) -> bool {
+    let empty = match view.as_str() {
+        Some(s) => s.trim().is_empty(),
+        None => view.value_is_empty(),
+    };
+    empty && !view.formula_cow().is_some_and(|f| is_frozen_image_formula(&f))
+}
+
+/// Resolves the pictures of many cells with shared evaluators.
+pub struct ImageResolver<'a> {
+    book: &'a Workbook,
+    /// Whether the evaluator trusts cached cell results, and the evaluator. An evaluator restores
+    /// the previous date system when dropped, so the newest must go first.
+    calcs: Vec<(bool, Calc<'a>)>,
+}
+
+impl<'a> ImageResolver<'a> {
+    pub fn new(book: &'a Workbook) -> Self {
+        Self { book, calcs: Vec::new() }
+    }
+
+    pub fn resolve(&mut self, si: usize, r: u32, c: u32, formula: &str) -> Option<ImageSpec> {
+        let direct = is_direct_image_formula(formula);
+        if !direct && !calls_image_function(formula) {
+            return None;
+        }
+        let node = crate::formula::compile_at(formula.trim().trim_start_matches('='), r, c).ok()?;
+        // The condition around a wrapped picture can depend on a long chain of formulas. The
+        // picture follows the results on screen instead of recalculating that chain.
+        let cached = !direct;
+        let i = match self.calcs.iter().position(|(kind, _)| *kind == cached) {
+            Some(i) => i,
+            None => {
+                let calc = if cached { Calc::new_cached(self.book) } else { Calc::new(self.book) };
+                self.calcs.push((cached, calc));
+                self.calcs.len() - 1
+            }
+        };
+        self.calcs[i].1.image_spec_at(&node, si, (r, c))
+    }
+}
+
+impl Drop for ImageResolver<'_> {
+    fn drop(&mut self) {
+        while self.calcs.pop().is_some() {}
+    }
+}
+
 pub fn resolve(book: &Workbook, si: usize, r: u32, c: u32, formula: &str) -> Option<ImageSpec> {
-    let raw = formula
-        .trim()
-        .trim_start_matches('=')
-        .trim_start_matches('@');
-    let head = raw.split_once('(')?.0.trim();
-    let tail = head.rsplit('.').next()?;
-    let is_image = if tail.eq_ignore_ascii_case("IMAGE") {
-        true
-    } else if tail.eq_ignore_ascii_case("DISPIMG") {
-        false
-    } else {
-        return None;
-    };
-    let node = crate::formula::compile_at(raw, r, c).ok()?;
-    let Node::Func(_, nodes) = node.as_ref() else {
-        return None;
-    };
-    let mut calc = Calc::new(book);
-    let args = nodes
-        .iter()
-        .map(|n| calc.eval_node(n, si))
-        .collect::<Vec<_>>();
-    spec_from_args(is_image, &args)
+    ImageResolver::new(book).resolve(si, r, c, formula)
 }
