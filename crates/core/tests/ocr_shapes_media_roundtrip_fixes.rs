@@ -341,6 +341,22 @@ fn h13_cjk_kumimoji_multiline_color_blipfill_textlink_macro_roundtrip() {
     assert!((emp_back.size - 16.0).abs() < 0.05);
     assert!(emp_back.bold);
     assert_eq!(emp_back.color, [0x22, 0x44, 0x88]);
+
+    // 4. Single-quoted attribute rewritten with apostrophe (e.g. Excel quoted sheet `'Sheet 2'!$A$1`) must stay well-formed XML.
+    let sq_xml = self_closing_xml.replace(
+        r#"<xdr:sp macro="" textlink="">"#,
+        r#"<xdr:sp macro='' textlink='Sheet1!$A$1'>"#,
+    );
+    let mut sq = sheetcore::textbox::parse_drawing(&sq_xml).remove(0);
+    assert_eq!(sq.textlink, "Sheet1!$A$1");
+    assert!(sq.rewrite_textlink(|_| "'Sheet 2'!$A$1".into()));
+    let sq_out = sheetcore::textbox::rewrite_drawing(&sq_xml, std::slice::from_ref(&sq));
+    roxmltree::Document::parse(&sq_out)
+        .expect("single-quoted textlink with apostrophes must produce valid XML");
+    assert_eq!(
+        sheetcore::textbox::parse_drawing(&sq_out)[0].textlink,
+        "'Sheet 2'!$A$1"
+    );
 }
 
 /// Build an Excel 365 Place-in-Cell image workbook with `xl/richData/` + `vm="1/2/3"`.
@@ -524,6 +540,118 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.get("B3"), None, "shifted-out cell must have no vm: {vms:?}");
     assert_eq!(vms.get("C3"), Some(&3), "horizontally shifted cell must keep vm=3: {vms:?}");
     assert_eq!(vms.get("B4"), None, "overwritten cell must drop stale vm=2: {vms:?}");
+}
+
+#[test]
+fn h14_detached_save_and_olap_metadata_only_never_fabricate_rich_data_or_alias_vm() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("place_in_cell_src.xlsx");
+    write_place_in_cell_xlsx(&src);
+
+    // 1. Detached save (`source = None`, e.g. missing base package / collab guest) without modern errors
+    //    must not emit empty richData/metadata or dangling vm.
+    let loaded = sheetcore::xlsx::load(&src).unwrap();
+    assert!(!loaded.sheets[0].rich_vm.is_empty());
+    let mut wb = Workbook::new_blank();
+    wb.sheets = loaded.sheets;
+    let detached_plain = dir.path().join("detached_plain.xlsx");
+    sheetcore::xlsx::save_atomic(&detached_plain, &wb).unwrap();
+    {
+        let zip = zip::ZipArchive::new(std::fs::File::open(&detached_plain).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        assert!(
+            !names.iter().any(|n| n.contains("richData") || n.ends_with("metadata.xml")),
+            "detached save must not fabricate empty richData/metadata parts: {names:?}"
+        );
+    }
+    assert!(
+        sheet_vm_map(&detached_plain).is_empty(),
+        "detached save without metadata backing must not stamp dangling vm"
+    );
+
+    // 2. Detached save WITH a modern `#CALC!` error must only stamp vm on `#CALC!` and never alias stale Place-in-Cell vm=1.
+    wb.sheets[0].set(
+        0,
+        4,
+        Cell {
+            value: Value::Error(sheetcore::formula::ErrKind::Calc),
+            formula: None,
+        },
+    );
+    let detached_calc = dir.path().join("detached_calc.xlsx");
+    sheetcore::xlsx::save_atomic(&detached_calc, &wb).unwrap();
+    let vms = sheet_vm_map(&detached_calc);
+    assert_eq!(vms.len(), 1, "only the #CALC! cell should carry vm: {vms:?}");
+    assert_eq!(vms.get("E1"), Some(&1), "{vms:?}");
+    assert_eq!(vms.get("A1"), None, "stale Place-in-Cell vm=1 must not alias #CALC!: {vms:?}");
+    let reloaded_calc = sheetcore::xlsx::load(&detached_calc).unwrap();
+    assert_eq!(
+        reloaded_calc.sheets[0].value(0, 4),
+        Value::Error(sheetcore::formula::ErrKind::Calc)
+    );
+    assert_eq!(
+        reloaded_calc.sheets[0].value(0, 0),
+        Value::Error(sheetcore::formula::ErrKind::Value),
+        "A1 must not become #CALC! via aliased vm"
+    );
+
+    // 3. OLAP / `metadata.xml`-only workbook (`vm="1"`, NO `xl/richData/`): saving must not fabricate empty richData parts.
+    let olap_src = dir.path().join("olap_meta_only.xlsx");
+    {
+        let mut owb = Workbook::new_blank();
+        owb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        owb.sheets[0].set(0, 1, Cell { value: Value::text("keep"), formula: None });
+        sheetcore::xlsx::save_atomic(&olap_src, &owb).unwrap();
+
+        let sheet_xml = read_part_str(&olap_src, "xl/worksheets/sheet1.xml")
+            .replace(r#"<c r="A1""#, r#"<c r="A1" vm="1""#);
+        let olap_meta = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<metadataTypes count="1"><metadataType name="XLMDX" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1"/></metadataTypes>"#,
+            r#"<valueMetadata count="1"><bk><rc t="1" v="0"/></bk></valueMetadata>"#,
+            r#"</metadata>"#,
+        );
+        let wb_rels = read_part_str(&olap_src, "xl/_rels/workbook.xml.rels").replace(
+            "</Relationships>",
+            r#"<Relationship Id="rIdMeta99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/></Relationships>"#,
+        );
+        let ct = read_part_str(&olap_src, "[Content_Types].xml").replace(
+            "</Types>",
+            r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/></Types>"#,
+        );
+        sheetcore::fixups::write_parts(
+            &olap_src,
+            &[
+                ("xl/worksheets/sheet1.xml".into(), sheet_xml.into_bytes()),
+                ("xl/metadata.xml".into(), olap_meta.as_bytes().to_vec()),
+                ("xl/_rels/workbook.xml.rels".into(), wb_rels.into_bytes()),
+                ("[Content_Types].xml".into(), ct.into_bytes()),
+            ],
+        )
+        .unwrap();
+    }
+    let mut olap_wb = sheetcore::xlsx::load(&olap_src).unwrap();
+    assert_eq!(olap_wb.sheets[0].rich_vm.get(&CellRef::new(0, 0)), Some(&1));
+    olap_wb.sheets[0].set(0, 1, Cell { value: Value::text("edited"), formula: None });
+    let olap_out = dir.path().join("olap_meta_only_saved.xlsx");
+    sheetcore::xlsx::save_atomic(&olap_out, &olap_wb).unwrap();
+    {
+        let zip = zip::ZipArchive::new(std::fs::File::open(&olap_out).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        assert!(
+            !names.iter().any(|n| n.contains("richData")),
+            "OLAP metadata-only workbook must not gain empty richData parts: {names:?}"
+        );
+    }
+    assert!(
+        !read_part_str(&olap_out, "xl/_rels/workbook.xml.rels").contains("richData"),
+        "workbook.xml.rels must not gain richData rels"
+    );
+    assert!(
+        !read_part_str(&olap_out, "[Content_Types].xml").contains("richData"),
+        "[Content_Types].xml must not gain richData overrides"
+    );
 }
 
 #[test]

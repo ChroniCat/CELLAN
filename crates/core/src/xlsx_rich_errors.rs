@@ -495,6 +495,7 @@ fn patch_cells(
     sheet: &crate::Sheet,
     previous: &HashMap<crate::CellRef, u32>,
     tables: &mut Tables,
+    preserve_non_error_vm: bool,
 ) -> Result<Option<String>> {
     let doc = Document::parse(xml)?;
     let mut edits = Vec::new();
@@ -541,7 +542,9 @@ fn patch_cells(
                     None => tables.vm(kind)?,
                 })
             }
-            None => tracked.filter(|i| !tables.indices.known.contains_key(i)),
+            None => preserve_non_error_vm
+                .then(|| tracked.filter(|i| !tables.indices.known.contains_key(i)))
+                .flatten(),
         };
         if vm != present {
             if let Some(a) = attr {
@@ -637,6 +640,11 @@ pub(super) fn sync(
     let original_rels = part(&mut zip, RELS)?;
     let mut rels = original_rels.clone();
     let existing = part_paths(&rels)?;
+    let has_rich_package = has_base_rich || existing[1].is_some();
+    if !has_rich_package && !has_modern.iter().any(|v| *v) {
+        return Ok(Vec::new());
+    }
+    let preserve_non_error_vm = has_rich_package || existing[0].is_some();
     let paths: [String; 4] = std::array::from_fn(|i| {
         existing[i]
             .clone()
@@ -677,7 +685,7 @@ pub(super) fn sync(
         && files[1].0.is_some();
     let mut changes = BTreeMap::new();
     for (sheet, has_modern) in wb.sheets.iter().zip(has_modern) {
-        if !has_modern && !has_base_rich && sheet.rich_vm.is_empty() {
+        if !has_modern && !preserve_non_error_vm {
             continue;
         }
         let name = targets.get(&sheet.name).context("无法定位富值工作表")?;
@@ -706,7 +714,9 @@ pub(super) fn sync(
             continue;
         }
         let xml = super::read_zip_text(&mut zip, name)?;
-        if let Some(patched) = patch_cells(&xml, sheet, &previous, &mut tables)? {
+        if let Some(patched) =
+            patch_cells(&xml, sheet, &previous, &mut tables, preserve_non_error_vm)?
+        {
             changes.insert(name.clone(), patched.into_bytes());
         }
     }
@@ -971,7 +981,7 @@ mod tests {
             ),
             MAIN = MAIN
         );
-        let patched = patch_cells(&xml, &sheet, &HashMap::new(), &mut tables)
+        let patched = patch_cells(&xml, &sheet, &HashMap::new(), &mut tables, true)
             .expect("omitted blank styled spill cell must not fail with missing type")
             .expect("A1 must be patched");
         assert!(
@@ -987,7 +997,7 @@ mod tests {
             r#"<worksheet xmlns="{MAIN}"><sheetData><row r="2"><c r="B2" s="2" vm="1"/></row></sheetData></worksheet>"#,
             MAIN = MAIN
         );
-        let patched_stale = patch_cells(&xml_stale, &sheet, &HashMap::new(), &mut tables)
+        let patched_stale = patch_cells(&xml_stale, &sheet, &HashMap::new(), &mut tables, true)
             .expect("stale vm on blank omitted spill must not fail")
             .expect("stale vm should be removed");
         assert!(!patched_stale.contains("vm="), "{patched_stale}");

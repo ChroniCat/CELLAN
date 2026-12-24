@@ -3826,7 +3826,12 @@ fn set_attr(tag: &str, name: &str, value: &str) -> String {
                     let val_start = p + 1;
                     if let Some(q) = tag[val_start..].find(quote as char) {
                         let mut t = tag.to_string();
-                        t.replace_range(val_start..val_start + q, value);
+                        if quote == b'\'' && value.contains('\'') {
+                            let escaped = value.replace('\'', "&apos;");
+                            t.replace_range(val_start..val_start + q, &escaped);
+                        } else {
+                            t.replace_range(val_start..val_start + q, value);
+                        }
                         return t;
                     }
                 }
