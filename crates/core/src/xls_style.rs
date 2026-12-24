@@ -504,6 +504,11 @@ impl BiffStyleBuilder {
                             8 => st.border[3].color = rgb,
                             9 => st.border[0].color = rgb,
                             10 => st.border[1].color = rgb,
+                            11 => {
+                                if let Some(d) = &mut st.diagonal {
+                                    d.color = rgb;
+                                }
+                            }
                             13 => st.color = rgb,
                             _ => {}
                         }
@@ -592,8 +597,9 @@ pub struct XlsStyles {
     pub sheets: Vec<SheetStyles>,
 }
 
-fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
-    let mut bounds: Vec<u32> = Vec::new();
+fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>)>, usize, Vec<Option<CellStyle>>) {
+    let mut bounds: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut ws_count = 0usize;
     let mut builder = BiffStyleBuilder::new();
     let mut min_bound = usize::MAX;
     let mut i = 0usize;
@@ -608,7 +614,14 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
         }
         if typ == BOUNDSHEET {
             let off = u32le(body, 0).unwrap_or(0);
-            bounds.push(off);
+            let logical_ws = if body.get(5) == Some(&0) {
+                let idx = ws_count;
+                ws_count += 1;
+                Some(idx)
+            } else {
+                None
+            };
+            bounds.push((off, logical_ws));
             if (off as usize) > i {
                 min_bound = min_bound.min(off as usize);
             }
@@ -642,33 +655,33 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
         }
         i = next;
     }
-    bounds.sort_unstable();
+    bounds.sort_unstable_by_key(|&(off, _)| off);
     let (xf_styles, _) = builder.finish();
-    (bounds, xf_styles)
+    (bounds, ws_count, xf_styles)
 }
 
 /// 解析 `Workbook` 流（公开出来便于用内存字节做测试）
 pub fn parse(stream: &[u8]) -> XlsStyles {
-    let (bounds, xf_styles) = parse_global_xf_styles(stream);
+    let (bounds, ws_count, xf_styles) = parse_global_xf_styles(stream);
     let build_cell_style = |ixfe: u16| -> Option<CellStyle> {
         xf_styles.get(ixfe as usize).and_then(Option::clone)
     };
 
     let mut out = XlsStyles {
-        sheets: vec![SheetStyles::default(); bounds.len()],
+        sheets: vec![SheetStyles::default(); ws_count],
     };
-    if bounds.is_empty() {
+    if bounds.is_empty() || ws_count == 0 {
         return out;
     }
 
-    // 逐表扫 COLINFO / ROW / 单元格记录，解析 XF 索引（直接从首个工作表偏移开始，跳过 Globals）
+    // 逐表扫 COLINFO / ROW / 单元格记录，解析 XF 索引（直接从首个子流偏移开始，跳过 Globals）
     let mut cur: Option<usize> = None;
     let mut next_bound = 0usize;
     let mut stream_depth = 0u32;
-    let mut i = (bounds[0] as usize).min(stream.len());
+    let mut i = (bounds[0].0 as usize).min(stream.len());
     while i + 4 <= stream.len() {
-        while next_bound < bounds.len() && (i as u32) >= bounds[next_bound] {
-            cur = Some(next_bound);
+        while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
+            cur = bounds[next_bound].1;
             stream_depth = 0;
             next_bound += 1;
         }
@@ -917,8 +930,8 @@ pub fn debug_tables(stream: &[u8]) {
 /// 直接按预去重的 XF -> u16 映射表单遍写入 Workbook 样式，
 /// 消除 50 万单元格逐格克隆 `CellStyle` 与重复 `StyleTable::intern` 的开销。
 pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) {
-    let (bounds, xf_styles) = parse_global_xf_styles(stream);
-    if bounds.is_empty() {
+    let (bounds, ws_count, xf_styles) = parse_global_xf_styles(stream);
+    if bounds.is_empty() || ws_count == 0 {
         return;
     }
     let xf_ids: Vec<u16> = xf_styles
@@ -930,10 +943,10 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
     let mut cur: Option<usize> = None;
     let mut next_bound = 0usize;
     let mut stream_depth = 0u32;
-    let mut i = (bounds[0] as usize).min(stream.len());
+    let mut i = (bounds[0].0 as usize).min(stream.len());
     while i + 4 <= stream.len() {
-        while next_bound < bounds.len() && (i as u32) >= bounds[next_bound] {
-            cur = Some(next_bound);
+        while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
+            cur = bounds[next_bound].1;
             stream_depth = 0;
             next_bound += 1;
         }
@@ -1282,5 +1295,139 @@ mod tests {
         assert_eq!(st1.fill, Some(want_fill1), "xls_read XFExt theme+tint fill");
         assert_eq!(st1.color, want_font1, "xls_read XFExt theme+tint font");
         assert_eq!(st2.fill, Some(want_fill2), "xls_read XFExt indexed+tint fill");
+    }
+
+    #[test]
+    fn m11_handles_chart_boundsheet_and_out_of_order_physical_substreams() {
+        let mut s = Vec::new();
+        s.extend(rec(0x0809, &[0u8; 4]));
+        for _ in 0..4 {
+            s.extend(font(220, 0, 400, "宋体"));
+        }
+        // Font 5: red (icv 10), Font 6: blue (icv 12)
+        s.extend(font_with_color(220, 0, 10, 400, "宋体"));
+        s.extend(font_with_color(220, 0, 12, 400, "宋体"));
+        s.extend(rec(0x00E0, &[0u8; 20])); // XF 0
+        let mut xf_red = vec![0u8; 20];
+        xf_red[0] = 5;
+        s.extend(rec(0x00E0, &xf_red)); // XF 1
+        let mut xf_blue = vec![0u8; 20];
+        xf_blue[0] = 6;
+        s.extend(rec(0x00E0, &xf_blue)); // XF 2
+
+        let bs_with_dt = |offset: u32, dt: u8, name: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&offset.to_le_bytes());
+            b.push(0); // visibility
+            b.push(dt);
+            b.push(name.len() as u8);
+            b.push(0);
+            b.extend_from_slice(name.as_bytes());
+            rec(BOUNDSHEET, &b)
+        };
+
+        // Logical order: Tab0 (ws 0), Chart1 (dt=2, ignored), Tab1 (ws 1).
+        // Physical stream order: Tab1 FIRST, Chart1 MIDDLE, Tab0 LAST!
+        let bs0_pos = s.len() + 4;
+        s.extend(bs_with_dt(0, 0, "Tab0"));
+        let bs_chart_pos = s.len() + 4;
+        s.extend(bs_with_dt(0, 2, "Chart1"));
+        let bs1_pos = s.len() + 4;
+        s.extend(bs_with_dt(0, 0, "Tab1"));
+        s.extend(rec(0x000A, &[]));
+
+        let blank_cell = |r: u16, c: u16, ixfe: u16| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&r.to_le_bytes());
+            b.extend_from_slice(&c.to_le_bytes());
+            b.extend_from_slice(&ixfe.to_le_bytes());
+            rec(BLANK, &b)
+        };
+
+        // Physical substream #1: Tab1 (logical ws 1) with blue XF 2 at (0, 0)
+        let off_tab1 = s.len() as u32;
+        s.extend(rec(0x0809, &[0u8; 4]));
+        s.extend(blank_cell(0, 0, 2));
+        s.extend(rec(0x000A, &[]));
+
+        // Physical substream #2: Chart1 (dt = 2) with bogus BLANK record that must be ignored
+        let off_chart = s.len() as u32;
+        s.extend(rec(0x0809, &[0u8; 4]));
+        s.extend(blank_cell(1, 1, 1));
+        s.extend(rec(0x000A, &[]));
+
+        // Physical substream #3: Tab0 (logical ws 0) with red XF 1 at (0, 0)
+        let off_tab0 = s.len() as u32;
+        s.extend(rec(0x0809, &[0u8; 4]));
+        s.extend(blank_cell(0, 0, 1));
+        s.extend(rec(0x000A, &[]));
+
+        s[bs0_pos..bs0_pos + 4].copy_from_slice(&off_tab0.to_le_bytes());
+        s[bs_chart_pos..bs_chart_pos + 4].copy_from_slice(&off_chart.to_le_bytes());
+        s[bs1_pos..bs1_pos + 4].copy_from_slice(&off_tab1.to_le_bytes());
+
+        let parsed = parse(&s);
+        assert_eq!(parsed.sheets.len(), 2, "chart BOUNDSHEET must not create a worksheet slot");
+        assert_eq!(parsed.sheets[0].cells.len(), 1);
+        assert_eq!(parsed.sheets[0].cells[0].2.color, [255, 0, 0], "logical ws 0 (Tab0) must get red");
+        assert_eq!(parsed.sheets[1].cells.len(), 1);
+        assert_eq!(parsed.sheets[1].cells[0].2.color, [0, 0, 255], "logical ws 1 (Tab1) must get blue");
+
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Tab0".into();
+        wb.sheets.push(crate::model::Sheet::new("Tab1"));
+        apply_stream_to_workbook(&s, &mut wb);
+        assert_eq!(wb.styles.get(wb.sheets[0].style_of(0, 0)).color, [255, 0, 0]);
+        assert_eq!(wb.styles.get(wb.sheets[1].style_of(0, 0)).color, [0, 0, 255]);
+        assert_eq!(wb.sheets[0].style_of(1, 1), 0, "chart substream records must not bleed into Tab0");
+        assert_eq!(wb.sheets[1].style_of(1, 1), 0, "chart substream records must not bleed into Tab1");
+    }
+
+    #[test]
+    fn m12_xfext_kind_11_applies_diagonal_border_rgb_color() {
+        let mut s = Vec::new();
+        s.extend(rec(0x0809, &[0u8; 4]));
+        s.extend(font(220, 0, 400, "宋体"));
+        s.extend(rec(0x00E0, &[0u8; 20])); // XF 0
+        let mut xf = vec![0u8; 20];
+        // diag_flags = 1 (down, bits 30..31 of u32@10), diag_kind = 1 (thin, bits 21..24 of u32@14), diag_icv = 64
+        let edges: u32 = 1u32 << 30;
+        let border_fill: u32 = (64u32 << 14) | (1u32 << 21);
+        xf[10..14].copy_from_slice(&edges.to_le_bytes());
+        xf[14..18].copy_from_slice(&border_fill.to_le_bytes());
+        s.extend(rec(0x00E0, &xf)); // XF 1
+
+        // XFExt for ixfe=1: kind=11 (diagonalBorderColor), xclrType=2 (RGB), rgb=[0x12, 0x9A, 0xBC]
+        let mut xfext = vec![0u8; 40];
+        xfext[0..2].copy_from_slice(&0x087Du16.to_le_bytes());
+        xfext[14..16].copy_from_slice(&1u16.to_le_bytes());
+        xfext[18..20].copy_from_slice(&1u16.to_le_bytes());
+        xfext[20..22].copy_from_slice(&11u16.to_le_bytes()); // extType = 11 (diagonalBorderColor)
+        xfext[22..24].copy_from_slice(&20u16.to_le_bytes()); // cb = 20
+        xfext[24..26].copy_from_slice(&2u16.to_le_bytes()); // xclrType = RGB
+        xfext[28..32].copy_from_slice(&[0x12, 0x9A, 0xBC, 0xFF]);
+        s.extend(rec(0x087D, &xfext));
+
+        let bs_patch = s.len() + 4;
+        s.extend(boundsheet(0, "Diag"));
+        s.extend(rec(0x000A, &[]));
+        let off = s.len() as u32;
+        s[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        s.extend(rec(0x0809, &[0u8; 4]));
+        let mut cell = Vec::new();
+        cell.extend_from_slice(&0u16.to_le_bytes());
+        cell.extend_from_slice(&0u16.to_le_bytes());
+        cell.extend_from_slice(&1u16.to_le_bytes());
+        s.extend(rec(BLANK, &cell));
+        s.extend(rec(0x000A, &[]));
+
+        let out = parse(&s);
+        let diag = out.sheets[0].cells[0]
+            .2
+            .diagonal
+            .as_ref()
+            .expect("diagonal border must be decoded");
+        assert!(diag.down && !diag.up);
+        assert_eq!(diag.color, [0x12, 0x9A, 0xBC]);
     }
 }

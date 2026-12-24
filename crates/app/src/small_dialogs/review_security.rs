@@ -2111,7 +2111,13 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                         "Protect workbook structure (prevent adding, deleting, renaming, moving, or hiding sheets)",
                     ),
                 );
-                if ctx.wb.protection.is_some() || d.lock_wb_structure {
+                if ctx
+                    .wb
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.lock_structure || p.lock_windows || p.has_password())
+                    || d.lock_wb_structure
+                {
                     ui_kit::field_with_label_width(ui, tr("工作簿密码", "Workbook password"), if en { 122.0 } else { 64.0 }, |ui| {
                         ui_kit::password_input(
                             ui,
@@ -2179,8 +2185,24 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     ctx.security.protect_dlg = Some(d);
                     return;
                 }
-                wp.lock_structure = d.lock_wb_structure;
-                (wp.lock_structure || wp.lock_windows).then(|| Box::new(wp))
+                if d.lock_wb_structure
+                    && !wp.lock_structure
+                    && !wp.lock_windows
+                    && !wp.has_password()
+                {
+                    let mut next = sheetcore::protection::WorkbookProtection::new_with_password(
+                        &d.wb_pw, true, false,
+                    );
+                    next.copy_revision_protection_from(&wp);
+                    Some(Box::new(next))
+                } else {
+                    wp.lock_structure = d.lock_wb_structure;
+                    if !wp.lock_structure && !wp.lock_windows {
+                        wp.clear_workbook_password();
+                    }
+                    (wp.lock_structure || wp.lock_windows || wp.has_revision_protection())
+                        .then(|| Box::new(wp))
+                }
             } else {
                 Some(Box::new(
                     sheetcore::protection::WorkbookProtection::new_with_password(
@@ -2191,7 +2213,8 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             Some(sheetcore::sync::SheetMetaKind::WorkbookProtection {
                 before: before_wb,
                 after: after_wb,
-                password: (!d.wb_pw.is_empty()).then(|| d.wb_pw.clone()),
+                password: (ctx.wb.protection.is_some() || !d.wb_pw.is_empty())
+                    .then(|| d.wb_pw.clone()),
             })
         } else {
             None
@@ -2219,7 +2242,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             after: after_sh,
             before_ranges,
             after_ranges,
-            password: (d.unprotect && !d.pw.is_empty()).then(|| d.pw.clone()),
+            password: d.unprotect.then(|| d.pw.clone()),
         };
         drop(ctx);
         if let Some(wk) = wb_kind
@@ -3057,5 +3080,182 @@ mod tests {
             a11y_window(&mut host, ctx);
         });
         assert!(host.review.a11y_open);
+    }
+
+    fn click_dialog_button(
+        host: &mut MockReviewHost,
+        ctx: &egui::Context,
+        label: &str,
+    ) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let run = |host: &mut MockReviewHost, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |c| protect_dialog(host, c));
+            let mut seen = Vec::new();
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut seen));
+            seen
+        };
+        let _ = run(host, vec![]);
+        let seen = run(host, vec![]);
+        let pos = seen
+            .iter()
+            .rfind(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("button `{label}` not found in {seen:?}"))
+            .1;
+        let _ = run(host, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = run(
+                host,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn c3_protect_dialog_empty_password_and_unprotect_hashed_empty_sheet() {
+        let _env = TestEnv::new("review_sec_c3_empty_pw");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let ok_label = crate::i18n::pick("确定", "OK");
+
+        // 1. Protecting a sheet with empty password yields has_password() == false.
+        let mut host = MockReviewHost::new();
+        let scope = (host.doc_uid, host.wb.sheet(0).identity);
+        host.security.protect_dlg = Some(crate::ProtectDlg {
+            scope,
+            unprotect: false,
+            ..Default::default()
+        });
+        click_dialog_button(&mut host, &ctx, ok_label);
+        assert!(host.security.protect_dlg.is_none(), "protect dialog should close on OK");
+        let prot = host.wb.sheet(0).protection.as_ref().expect("sheet should be protected");
+        assert!(!prot.has_password(), "empty password must create passwordless SheetProtection");
+
+        // 2. Unprotecting an externally created sheet that explicitly hashed "" (legacy CE4B)
+        //    must pass `Some("")` through `Workbook::sheet_meta_admission` and succeed.
+        host.wb.sheet_mut(0).protection = Some(
+            sheetcore::protection::parse_tag(r#"<sheetProtection sheet="1" password="CE4B"/>"#)
+                .expect("legacy CE4B should parse"),
+        );
+        assert!(host.wb.sheet(0).protection.as_ref().unwrap().has_password());
+        host.security.protect_dlg = Some(crate::ProtectDlg {
+            scope,
+            unprotect: true,
+            ..Default::default()
+        });
+        click_dialog_button(&mut host, &ctx, ok_label);
+        assert!(host.security.protect_dlg.is_none(), "unprotect dialog must succeed for CE4B");
+        assert!(host.wb.sheet(0).protection.is_none(), "sheet must be unprotected");
+
+        // 3. Unprotecting an externally created sheet that explicitly SHA-512 hashed "" also succeeds.
+        fn b64_encode(bytes: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    T[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    T[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        let salt = b"0123456789abcdef";
+        let hash = sheetcore::protection::hash_password("", salt, 100);
+        let sha_empty = sheetcore::protection::SheetProtection {
+            algorithm: "SHA-512".into(),
+            hash: b64_encode(&hash),
+            salt: b64_encode(salt),
+            spin: 100,
+            ..Default::default()
+        };
+        assert!(sha_empty.has_password() && sha_empty.verify(""));
+        host.wb.sheet_mut(0).protection = Some(sha_empty);
+        host.security.protect_dlg = Some(crate::ProtectDlg {
+            scope,
+            unprotect: true,
+            ..Default::default()
+        });
+        click_dialog_button(&mut host, &ctx, ok_label);
+        assert!(host.security.protect_dlg.is_none(), "unprotect dialog must succeed for SHA-512 empty");
+        assert!(host.wb.sheet(0).protection.is_none(), "sheet must be unprotected");
+    }
+
+    #[test]
+    fn m8_protect_dialog_preserves_workbook_revision_protection_when_toggling_structure() {
+        let _env = TestEnv::new("review_sec_m8_rev_preserve");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let ok_label = crate::i18n::pick("确定", "OK");
+
+        let mut host = MockReviewHost::new();
+        let rev_only = sheetcore::protection::parse_workbook_tag(
+            r#"<workbookProtection lockRevision="1" revisionsPassword="ABCD"/>"#,
+        )
+        .expect("revision-only protection");
+        host.wb.protection = Some(rev_only.clone());
+        let scope = (host.doc_uid, host.wb.sheet(0).identity);
+
+        // Turn ON structure protection with password "wbpw" while preserving revision protection.
+        host.security.protect_dlg = Some(crate::ProtectDlg {
+            scope,
+            unprotect: false,
+            lock_wb_structure: true,
+            wb_pw: "wbpw".into(),
+            ..Default::default()
+        });
+        click_dialog_button(&mut host, &ctx, ok_label);
+        assert!(host.security.protect_dlg.is_none());
+        let locked = host.wb.protection.as_ref().expect("workbook protection present");
+        assert!(locked.lock_structure && locked.verify("wbpw"));
+        assert!(locked.lock_revision && locked.revisions_legacy == Some(0xABCD));
+
+        // Turn OFF structure protection with "wbpw": structure lock clears, revision protection remains!
+        host.security.protect_dlg = Some(crate::ProtectDlg {
+            scope,
+            unprotect: true,
+            lock_wb_structure: false,
+            wb_pw: "wbpw".into(),
+            ..Default::default()
+        });
+        click_dialog_button(&mut host, &ctx, ok_label);
+        assert!(host.security.protect_dlg.is_none());
+        assert_eq!(
+            host.wb.protection.as_ref(),
+            Some(&rev_only),
+            "disabling structure lock must preserve existing workbook revision protection"
+        );
     }
 }

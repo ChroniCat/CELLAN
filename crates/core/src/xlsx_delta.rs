@@ -3535,6 +3535,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || !sheet.spill_shapes.is_empty()
         || !sheet.spilled.is_empty()
         || !sheet.rich.is_empty()
+        || super::fresh::has_dynamic(sheet)
     {
         return Ok(None);
     }
@@ -3795,7 +3796,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 orig_xf_ctx.as_ref(),
                 formula_names,
                 max_bands,
-                Some(1),
+                None,
                 sheet.col_styles_dirty,
             )?
             else {
@@ -3917,7 +3918,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         orig_xf_ctx.as_ref(),
         formula_names,
         max_bands,
-        Some(1),
+        None,
         sheet.col_styles_dirty,
     )?
     else {
@@ -7834,5 +7835,86 @@ mod tests {
         assert!(wb.sheets[0].auto_row_heights.contains(&1));
         assert!(wb.sheets[0].auto_row_heights.contains(&4), "row 7 shifts back to 4");
         assert!(!wb.sheets[0].auto_row_heights.contains(&7));
+    }
+
+    #[test]
+    fn c1_parallel_high_dirty_skips_legacy_dynamic_formula_without_dangling_cm() {
+        // Legacy sheet WITHOUT xl/metadata.xml carrying an untouched legacy formula matching
+        // `formula_needs_dynamic_meta` (`=_xlfn.SEQUENCE(5)`) plus a large grid so dense edits cross
+        // `use_parallel_rewrite` / `sheet_estimated_work >= 32_768`.
+        let mut rows =
+            String::from(r#"<row r="1"><c r="A1"><f>_xlfn.SEQUENCE(5)</f><v>1</v></c></row>"#);
+        for r in 2..=3_000u32 {
+            rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><v>{v}</v></c><c r="C{r}"><v>{w}</v></c><c r="D{r}"><v>{x}</v></c></row>"#,
+                v = r * 2,
+                w = r * 3,
+                x = r * 4,
+            ));
+        }
+        let (dir, src, part) = fixture(&rows, "");
+        assert!(
+            read_part(&src, "xl/metadata.xml").is_none(),
+            "base fixture must not carry xl/metadata.xml"
+        );
+
+        let (mut wb, diag) = load_diag(&src).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert!(wb.sheets[0].declared_dynamic_formulas.is_empty());
+        assert!(wb.sheets[0].spill_shapes.is_empty());
+        assert!(wb.sheets[0].spilled.is_empty());
+        assert!(
+            crate::xlsx::fresh::has_dynamic(&wb.sheets[0]),
+            "untouched legacy _xlfn.SEQUENCE(5) formula must trigger has_dynamic"
+        );
+
+        // Dense edit (>4_096 dirty cells so `use_parallel_rewrite` triggers) leaving A1 untouched.
+        for r in 1..2_500u32 {
+            wb.sheets[0].set(r, 1, num((r * 10) as f64));
+            wb.sheets[0].set(r, 2, num((r * 20) as f64));
+        }
+
+        // Direct unit check: `try_parallel_high_dirty_sheet` must decline (return Ok(None)).
+        let source = wb.sheets[0].source_cells.as_ref().unwrap();
+        let changes =
+            coordinates(&wb.sheets[0], source, &wb.styles, None, |_, _, _| None).unwrap();
+        assert!(use_parallel_rewrite(&changes, &wb.sheets[0]));
+        let fnames = crate::collect_formula_names(&wb);
+        {
+            let mut z = ZipArchive::new(File::open(&src).unwrap()).unwrap();
+            let raw_uncomp = z.by_name(&part).unwrap().size();
+            let parallel = try_parallel_high_dirty_sheet(
+                &mut z,
+                &part,
+                raw_uncomp,
+                &wb,
+                &wb.sheets[0],
+                &changes,
+                false,
+                &fnames,
+                8,
+            )
+            .unwrap();
+            assert!(
+                parallel.is_none(),
+                "try_parallel_high_dirty_sheet must return None when has_dynamic(sheet) is true"
+            );
+        }
+
+        // Full save roundtrip must NEVER emit dangling cm="..." without xl/metadata.xml.
+        let out = dir.path().join("c1_saved.xlsx");
+        save_atomic_with_receipt(&out, &wb).unwrap();
+        let out_xml = String::from_utf8(read_part(&out, &part).unwrap()).unwrap();
+        let has_meta = read_part(&out, "xl/metadata.xml").is_some();
+        if out_xml.contains("cm=") {
+            assert!(
+                has_meta,
+                "worksheet XML emitted dangling cm= without xl/metadata.xml"
+            );
+        }
+        let (reopened, rdiag) = load_diag(&out).unwrap();
+        assert!(rdiag.is_complete(), "{:?}", rdiag.problems);
+        assert_eq!(reopened.sheets[0].formula_of(0, 0), Some("=SEQUENCE(5)"));
+        assert_eq!(reopened.sheets[0].value(1_500, 1), Value::Number(15_000.0));
     }
 }

@@ -1008,7 +1008,7 @@ fn load_document_contents(
                 || diag.has_fatal()
                 || (is_biff8_xls
                     && (pf.has_wps_ext || pf.has_extra_streams || pf.needs_office));
-            if needs_biff8_source && biff8::known_diagnostics(&diag) {
+            if !pf.uses_default_password && needs_biff8_source && biff8::known_diagnostics(&diag) {
                 match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
@@ -2768,7 +2768,10 @@ pub struct SaveReceipt {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
-    ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
+    ooxml_committed_protection: Option<(
+        Option<crate::protection::WorkbookProtection>,
+        Option<crate::file_sharing::FileSharing>,
+    )>,
     ooxml_committed_active_sheet: Option<Option<usize>>,
     ooxml_committed_pivots: Vec<SavedPivot>,
     ooxml_committed_removed_pivots: Vec<String>,
@@ -3472,8 +3475,13 @@ impl SaveReceipt {
             {
                 wb.names_dirty = false;
             }
-            if let Some(saved_prot) = &self.ooxml_committed_protection
+            if let Some((saved_prot, saved_sharing)) = &self.ooxml_committed_protection
                 && wb.protection == *saved_prot
+                && match (&wb.file_sharing, saved_sharing) {
+                    (Some(a), Some(b)) => a.same_policy(b),
+                    (None, None) => true,
+                    _ => false,
+                }
             {
                 wb.protection_dirty = false;
             }
@@ -4025,7 +4033,9 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         ooxml_committed_names: wb
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
-        ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
+        ooxml_committed_protection: wb
+            .protection_dirty
+            .then(|| (wb.protection.clone(), wb.file_sharing.clone())),
         ooxml_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         ooxml_committed_pivots: write.committed_pivots,
         ooxml_committed_removed_pivots: write.committed_removed_pivots,
@@ -5927,11 +5937,26 @@ fn save_atomic_model_inner(
                     && !is_orig_biff
                     && !wb.has_vba
                     && !biff8::objects::has_reports(wb)
+                    && !(wb.has_biff8_unmodeled_objects()
+                        && will_preserve_biff8_container(wb, path))
                     && !biff8_stage_err_forbids_rebuild(&err) =>
             {
                 let _ = std::fs::remove_file(&staged);
                 crate::xls_write::write_atomic_payload(&staged, wb)?;
                 office::simple_biff_receipt(&staged, path, wb)?
+            }
+            Err(err)
+                if !is_orig_biff
+                    && !wb.has_vba
+                    && !biff8::objects::has_reports(wb)
+                    && wb.has_biff8_unmodeled_objects()
+                    && will_preserve_biff8_container(wb, path)
+                    && !biff8_stage_err_forbids_rebuild(&err) =>
+            {
+                let objs = wb.biff8_unmodeled_objects.join("、");
+                return Err(err.context(format!(
+                    "原包增量写回失败，已中止另存以避免静默丢失原 .xls 中的未建模对象（{objs}）；如需导出仅含表格数据的副本，请另存为 .xlsx"
+                )));
             }
             Err(err) if !is_orig_biff && wb.has_vba => {
                 return Err(err.context(
@@ -6912,12 +6937,71 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
         .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
     let scratch = private_workbook_dir()?;
     let copy_path = scratch.path().join(format!("recovered-base.{ext}"));
-    std::fs::copy(source_path, &copy_path)
-        .with_context(|| format!("无法保留恢复基准包 {}", source_path.display()))?;
-    // 若为加密文档，把内存解密缓存一并迁移到新基准路径键下，避免后续保存重复解密
-    if let Some(enc) = wb.source_encryption.as_ref().or(wb.encryption.as_ref()) {
-        if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
-            decrypted_cache_put(&copy_path, &enc.password, plain.to_vec());
+    if wb.document_signature_source.is_some() {
+        let is_ooxml_encrypted = crate::crypto::is_encrypted(source_path)
+            && cfb::open(source_path)
+                .is_ok_and(|cf| cf.is_stream("EncryptedPackage") && cf.is_stream("EncryptionInfo"));
+        if is_ooxml_encrypted {
+            let enc = wb
+                .source_encryption
+                .as_ref()
+                .or(wb.encryption.as_ref())
+                .context("缺少加密签名原件的打开密码")?
+                .clone();
+            let plain_signed = scratch.path().join(format!("signed-plain.{ext}"));
+            let plain_unsigned = scratch.path().join(format!("unsigned-plain.{ext}"));
+            if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
+                std::fs::write(&plain_signed, plain.as_slice()).with_context(|| {
+                    format!("无法写出加密签名原件明文 {}", source_path.display())
+                })?;
+            } else {
+                crate::crypto::decrypt_to_file_cached(
+                    source_path,
+                    &plain_signed,
+                    &enc.password,
+                    Some(wb.crypto_keys()),
+                )
+                .with_context(|| format!("无法解密签名原件 {}", source_path.display()))?;
+            }
+            let strip_res = crate::document_sign::unsigned_copy(&plain_signed, &plain_unsigned)
+                .with_context(|| format!("无法剥离加密基准包签名 {}", source_path.display()));
+            let _ = std::fs::remove_file(&plain_signed);
+            strip_res?;
+            let unsigned_len = std::fs::metadata(&plain_unsigned)
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX);
+            if unsigned_len <= DECRYPTED_CACHE_MAX_BYTES as u64 {
+                let unsigned_bytes = std::fs::read(&plain_unsigned)?;
+                let _ = std::fs::remove_file(&plain_unsigned);
+                crate::crypto::encrypt(&copy_path, &unsigned_bytes, &enc).with_context(|| {
+                    format!("无法重新加密无签名基准包 {}", source_path.display())
+                })?;
+                decrypted_cache_put(&copy_path, &enc.password, unsigned_bytes);
+            } else {
+                let enc_res = crate::crypto::encrypt_file_cached(
+                    &copy_path,
+                    None,
+                    &plain_unsigned,
+                    &enc,
+                    Some(wb.crypto_keys()),
+                )
+                .with_context(|| format!("无法重新加密无签名基准包 {}", source_path.display()));
+                let _ = std::fs::remove_file(&plain_unsigned);
+                enc_res?;
+            }
+        } else {
+            crate::document_sign::unsigned_copy(source_path, &copy_path)
+                .with_context(|| format!("无法剥离恢复基准包签名 {}", source_path.display()))?;
+        }
+        wb.document_signature_source = None;
+    } else {
+        std::fs::copy(source_path, &copy_path)
+            .with_context(|| format!("无法保留恢复基准包 {}", source_path.display()))?;
+        // 若为加密文档，把内存解密缓存一并迁移到新基准路径键下，避免后续保存重复解密
+        if let Some(enc) = wb.source_encryption.as_ref().or(wb.encryption.as_ref()) {
+            if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
+                decrypted_cache_put(&copy_path, &enc.password, plain.to_vec());
+            }
         }
     }
     let _kept_dir = scratch.keep();
@@ -8132,6 +8216,7 @@ fn biff8_stage_err_forbids_rebuild(err: &anyhow::Error) -> bool {
     msg.contains("来源已被其他进程修改")
         || msg.contains("工作簿含整份文档数字签名")
         || msg.contains("文件含访问控制或加密")
+        || msg.contains("文件含加密或写入保留设置")
 }
 
 /// True when `wb` carries a legacy binary BIFF8 VBA project (`/_VBA_PROJECT_CUR`) without an
@@ -8173,8 +8258,18 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
     if biff8::objects::patch_source(wb, target).is_none() {
         return false;
     }
+    let file_sharing_same = match (&wb.file_sharing, &wb.biff8_source_file_sharing) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_policy(b),
+        _ => false,
+    };
     if wb.names_dirty
         || wb.links_removed
+        || wb.protection_dirty
+        || wb.protection.is_some()
+        || wb.encryption.is_some()
+        || wb.source_encryption.is_some()
+        || !file_sharing_same
         || !wb.cell_images.is_empty()
         || !wb.chart_edits.is_empty()
         || wb.audit.log.is_some()
@@ -8753,6 +8848,31 @@ fn save_plain_at(
     };
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
     let mut prepared_base = structure::prepare_base(&original_base, path, wb)?;
+    let sheet_renames: Vec<(String, Option<String>)> =
+        if prepared_base.path != original_base && original_base.exists() {
+            crate::patch::sheet_targets(&original_base)
+                .ok()
+                .map(|old_targets| {
+                    old_targets
+                        .into_iter()
+                        .filter_map(|(old_name, old_part)| {
+                            let new_name = wb
+                                .sheets
+                                .iter()
+                                .find(|s| s.source_part.as_deref() == Some(old_part.as_str()))
+                                .map(|s| s.name.clone());
+                            if new_name.as_deref() == Some(old_name.as_str()) {
+                                None
+                            } else {
+                                Some((old_name, new_name))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let base = prepared_base.path.clone();
     // Single ZIP probe on `base`: check VBA presence, reusability metadata, custom source props,
     // and main Content-Type together, eliminating redundant `File::open` + ZIP central directory scans.
@@ -9269,10 +9389,27 @@ fn save_plain_at(
             base_zip_parts = crate::patch::stage_entries(path).into_iter().collect();
         }
 
-        // 图表删除、内容改写、锚点移动与引用改写（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）
+        // 图表删除、内容改写、锚点移动、引用改写与数据缓存同步（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）
         if !fresh_base {
+            let edited_sheets: Vec<&str> = wb
+                .sheets
+                .iter()
+                .filter(|s| s.cell_data_needs_save())
+                .map(|s| s.name.as_str())
+                .collect();
             for sheet in wb.sheets.iter() {
-                if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
+                let sheet_has_linked_edits = !edited_sheets.is_empty()
+                    && sheet.charts.iter().any(|ch| {
+                        !ch.part.is_empty()
+                            && base_zip_parts.contains(&ch.part)
+                            && ch.pivot_source.is_empty()
+                            && crate::chart_write::chart_references_any_sheet(
+                                ch,
+                                &sheet.name,
+                                &edited_sheets,
+                            )
+                    });
+                if !sheet.charts_dirty && sheet.deleted_charts.is_empty() && !sheet_has_linked_edits {
                     continue;
                 }
                 // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中或不在当前基准包中则跳过）
@@ -9285,7 +9422,7 @@ fn save_plain_at(
                     }
                     let _ = crate::chart_write::delete_chart(path, drawing, part);
                 }
-                // 2. 更新当前基准包内已有图表的锚点、内容或引用
+                // 2. 更新当前基准包内已有图表的锚点、内容、引用、pivotSource 或过期缓存
                 for ch in &sheet.charts {
                     if ch.part.is_empty() || !base_zip_parts.contains(&ch.part) {
                         continue;
@@ -9304,13 +9441,36 @@ fn save_plain_at(
                         }
                         must_save!(
                             "chart-replace",
-                            crate::chart_write::replace_chart(path, &ch.part, &committed)
+                            crate::chart_write::replace_chart_in(
+                                path,
+                                &ch.part,
+                                &committed,
+                                wb.date_system,
+                            )
                         );
-                    } else if !ch.ref_fixes.is_empty() {
-                        must_save!(
-                            "chart-refs",
-                            crate::chart_write::write_series_refs(path, ch)
-                        );
+                    } else {
+                        let linked_data_edited = !edited_sheets.is_empty()
+                            && ch.pivot_source.is_empty()
+                            && crate::chart_write::chart_references_any_sheet(
+                                ch,
+                                &sheet.name,
+                                &edited_sheets,
+                            );
+                        if !ch.ref_fixes.is_empty() || sheet.charts_dirty || linked_data_edited {
+                            must_save!(
+                                "chart-refs",
+                                crate::chart_write::patch_existing_chart_in_place(
+                                    path,
+                                    wb,
+                                    &sheet.name,
+                                    ch,
+                                    !ch.ref_fixes.is_empty(),
+                                    sheet.charts_dirty,
+                                    linked_data_edited,
+                                    &edited_sheets,
+                                )
+                            );
+                        }
                     }
                 }
             }
@@ -9558,6 +9718,17 @@ fn save_plain_at(
     must_save!("tab-colors", crate::patch::apply_tab_colors(path, wb));
     must_save!("protection", crate::patch::apply_protection(path, wb));
     must_save!("sparkline", crate::sparkline::apply(path, wb));
+    if !fresh_base && (!wb.pivot_shifts.is_empty() || !sheet_renames.is_empty()) {
+        must_save!(
+            "x14-ext",
+            crate::patch::sync_worksheet_x14_extensions(
+                path,
+                wb,
+                &sheet_renames,
+                &wb.pivot_shifts,
+            )
+        );
+    }
 
     must_save!("hyperlinks", crate::hyperlinks::apply_after_save(path, wb, has_new_sheet));
     must_save!("textbox", crate::textbox::apply(path, wb));
@@ -9635,24 +9806,8 @@ fn save_plain_at(
     if !delta_summary.handled_page {
         must_save!("page-setup", crate::patch::apply_page_setup(path, wb));
     }
-    // 批注、线程批注与表格同步均支持内存暂存合并（仅多表同时写线程批注时才需落盘防序号冲突），
+    // 批注、线程批注与表格同步均已阶段感知并支持内存暂存合并，
     // 不再在批注前额外落盘拷贝整份 30 MiB ZIP。
-    let threaded_write_sheets = wb
-        .sheets
-        .iter()
-        .filter(|s| {
-            let cleared = !delta_summary.handled_note_sheets.contains(&s.identity)
-                && s.notes_dirty
-                && s.notes.is_empty();
-            s.threads_dirty
-                || ((s.source_part.is_none() || s.notes_dirty || cleared) && !s.threads.is_empty())
-        })
-        .count();
-    if threaded_write_sheets > 1 {
-        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
-            .context("保存多表线程批注前落盘失败")?;
-        crate::patch::begin_stage_for(path);
-    }
     // 批注：原生写入 commentsN.xml + vmlDrawingN.vml，删空时清掉旧部件；
     // 已由 xlsx_delta 就地补丁的表不再整份覆写，避免毁掉线程批注与 VML 控件。
     for sheet in &wb.sheets {
@@ -9882,8 +10037,12 @@ fn save_plain_at(
                             &mut committed,
                         );
                     }
-                    let (part, drawing) =
-                        crate::chart_write::insert_chart_returning(path, &sheet.name, &committed)?;
+                    let (part, drawing) = crate::chart_write::insert_chart_returning(
+                        path,
+                        &sheet.name,
+                        &committed,
+                        wb.date_system,
+                    )?;
                     created_charts.insert((sheet.identity, i), (part, drawing));
                 }
             }

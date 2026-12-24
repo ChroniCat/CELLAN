@@ -547,6 +547,7 @@ fn infer_textbox_survivors(
 fn canon_axis_config(ax: &AxisConfig) -> AxisConfig {
     AxisConfig {
         title: ax.title.clone(),
+        title_ref: ax.title_ref.clone(),
         min: canon_opt_f64(ax.min),
         max: canon_opt_f64(ax.max),
         major_unit: canon_opt_f64(ax.major_unit),
@@ -565,6 +566,7 @@ fn canon_axis_config(ax: &AxisConfig) -> AxisConfig {
 
 fn valid_axis_config(ax: &AxisConfig) -> bool {
     ax.title.len() <= MAX_SHORT_TEXT
+        && ax.title_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
         && ax.num_fmt.len() <= MAX_SHORT_TEXT
         && ax.base_time_unit.len() <= 32
         && ax.major_time_unit.len() <= 32
@@ -753,6 +755,10 @@ pub struct PortableChart {
     pub kind: ChartKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title_ref: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series: Vec<PortableChartSeries>,
     #[serde(default = "default_true")]
@@ -822,6 +828,8 @@ impl PortableChart {
             picture_depth: depth_to_opt(ch.picture_depth),
             kind: ch.kind,
             title: ch.title.clone(),
+            title_ref: ch.title_ref.clone(),
+            extra_refs: ch.extra_refs.clone(),
             series: ch
                 .series
                 .iter()
@@ -889,6 +897,8 @@ impl PortableChart {
             picture_depth: opt_to_depth(self.picture_depth),
             kind: self.kind,
             title: self.title.clone(),
+            title_ref: self.title_ref.clone(),
+            extra_refs: self.extra_refs.clone(),
             series: self.series.iter().map(PortableChartSeries::to_series).collect(),
             legend: self.legend,
             anchor: self.anchor,

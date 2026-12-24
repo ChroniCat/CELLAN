@@ -112,7 +112,11 @@ impl CacheItems {
     pub fn append_xml(&self, out: &mut String, sys: DateSystem, grouped_dates: bool) {
         let mut kinds = Kinds::default();
         for (value, &is_date) in self.values.iter().zip(&self.is_date) {
-            kinds.add(value, is_date || grouped_dates);
+            let as_date = match value {
+                Value::Number(n) => (is_date || grouped_dates) && cache_date_iso(sys, *n).is_some(),
+                _ => false,
+            };
+            kinds.add(value, as_date);
         }
         out.push_str("<sharedItems");
         kinds.append_attributes(out, sys);
@@ -201,13 +205,13 @@ impl Kinds {
         if [self.string, numbers, dates].iter().filter(|&&kind| kind).count() > 1 {
             out.push_str(r#" containsMixedTypes="1""#);
         }
-        if let Some((lo, hi)) = self.dates {
-            if !numbers
-                && let (Some(lo), Some(hi)) = (cache_date_iso(sys, lo), cache_date_iso(sys, hi))
-            {
-                let _ = write!(out, r#" minDate="{lo}" maxDate="{hi}""#);
-            }
-        } else if let Some((lo, hi)) = self.numbers {
+        if let Some((lo, hi)) = self.dates
+            && !numbers
+            && let (Some(lo), Some(hi)) = (cache_date_iso(sys, lo), cache_date_iso(sys, hi))
+        {
+            let _ = write!(out, r#" minDate="{lo}" maxDate="{hi}""#);
+        }
+        if let Some((lo, hi)) = self.numbers {
             out.push_str(r#" containsNumber="1""#);
             if !self.fraction {
                 out.push_str(r#" containsInteger="1""#);
@@ -284,5 +288,52 @@ mod tests {
             cache_date_iso(DateSystem::D1904, 0.).as_deref(),
             Some("1904-01-01T00:00:00.000")
         );
+    }
+
+    #[test]
+    fn pivot_m15_mixed_date_and_number_and_out_of_range_date_attrs() {
+        // 1) Mixed valid date + plain integer emits BOTH containsDate="1" AND containsNumber/minValue/maxValue
+        let mut mixed = CacheItems::default();
+        mixed.insert(&Value::Number(45658.0), true); // 2025-01-01
+        mixed.insert(&Value::Number(42.0), false);
+        let mut xml = String::new();
+        mixed.append_xml(&mut xml, DateSystem::D1900, false);
+        assert!(xml.contains(r#"<d v="2025-01-01T00:00:00.000"/>"#), "{xml}");
+        assert!(xml.contains(r#"<n v="42"/>"#), "{xml}");
+        assert!(xml.contains(r#"containsDate="1""#), "{xml}");
+        assert!(xml.contains(r#"containsMixedTypes="1""#), "{xml}");
+        assert!(xml.contains(r#"containsNumber="1""#), "{xml}");
+        assert!(xml.contains(r#"containsInteger="1""#), "{xml}");
+        assert!(xml.contains(r#"minValue="42""#), "{xml}");
+        assert!(xml.contains(r#"maxValue="42""#), "{xml}");
+        assert!(!xml.contains(r#"containsNonDate="0""#), "{xml}");
+
+        // 2) Out-of-range date-formatted serial (-5.0) falls back to <n>, so attributes must NOT claim containsDate/containsNonDate="0"
+        let mut bad_date = CacheItems::default();
+        bad_date.insert(&Value::Number(-5.0), true);
+        let mut xml_bad = String::new();
+        bad_date.append_xml(&mut xml_bad, DateSystem::D1900, false);
+        assert!(xml_bad.contains(r#"<n v="-5"/>"#), "{xml_bad}");
+        assert!(!xml_bad.contains("<d "), "{xml_bad}");
+        assert!(!xml_bad.contains(r#"containsDate="1""#), "{xml_bad}");
+        assert!(!xml_bad.contains(r#"containsNonDate="0""#), "{xml_bad}");
+        assert!(xml_bad.contains(r#"containsNumber="1""#), "{xml_bad}");
+        assert!(xml_bad.contains(r#"minValue="-5""#), "{xml_bad}");
+        assert!(xml_bad.contains(r#"maxValue="-5""#), "{xml_bad}");
+
+        // 3) Mixed valid date + out-of-range date-formatted fraction (-5.5) emits both without containsInteger
+        let mut mixed_bad = CacheItems::default();
+        mixed_bad.insert(&Value::Number(45658.0), true);
+        mixed_bad.insert(&Value::Number(-5.5), true);
+        let mut xml_mb = String::new();
+        mixed_bad.append_xml(&mut xml_mb, DateSystem::D1900, false);
+        assert!(xml_mb.contains(r#"<d v="2025-01-01T00:00:00.000"/>"#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"<n v="-5.5"/>"#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"containsDate="1""#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"containsMixedTypes="1""#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"containsNumber="1""#), "{xml_mb}");
+        assert!(!xml_mb.contains(r#"containsInteger="1""#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"minValue="-5.5""#), "{xml_mb}");
+        assert!(xml_mb.contains(r#"maxValue="-5.5""#), "{xml_mb}");
     }
 }

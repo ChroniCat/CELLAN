@@ -10454,70 +10454,142 @@ impl SheetApp {
                     return;
                 }
                 let checked = std::mem::take(&mut self.pivot_ui.slicer_picker_checked);
-                let pivots_before = self.wb.pivots.clone();
-                let removed_before = self.wb.pivots_removed_parts.clone();
-                let model_mut = &mut self.wb.pivots[pidx];
-                // 保留仍勾选的旧切片器位置，移除取消的，新增勾选的
-                model_mut.options.slicers.retain(|s| {
-                    s.timeline != is_timeline || checked.contains(&s.col)
-                });
-                let mut offset = model_mut.options.slicers.len() as f32;
-                for col in checked {
-                    if !model_mut
-                        .options
-                        .slicers
-                        .iter()
-                        .any(|s| s.col == col && s.timeline == is_timeline)
-                    {
-                        let title = profiles
-                            .iter()
-                            .find(|p| p.col == col)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| sheetcore::model::col_label(col));
-                        let anchor_x = ((model_mut.rect.3 + 2) as f32) * 64.0 + offset * 28.0;
-                        let anchor_y = (model_mut.anchor.0 as f32) * 20.0 + offset * 24.0;
-                        model_mut.options.slicers.push(PivotSlicerSpec {
-                            id: next_pivot_id(),
-                            col,
-                            title,
-                            pos: [anchor_x, anchor_y],
-                            width: if is_timeline { 312.0 } else { 224.0 },
-                            height: if is_timeline { 138.0 } else { 196.0 },
-                            columns: if is_timeline { 1 } else { 2 },
-                            timeline: is_timeline,
-                            ..Default::default()
-                        });
-                        offset += 1.0;
-                    }
-                }
-                if self.wb.pivots != pivots_before {
-                    self.wb.pivots[pidx].modified = true;
-                    let lbl = if is_timeline {
-                        crate::i18n::pick("更新透视表时间线", "Update PivotTable Timelines")
-                    } else {
-                        crate::i18n::pick("更新透视表切片器", "Update PivotTable Slicers")
-                    };
-                    self.commit_pivot_tx(
-                        lbl.to_string(),
-                        (self.sheet_idx, self.sel.0, self.sel.1),
-                        PivotUndoEdit {
-                            relocation: None,
-                            target_sheet,
-                            inserted_sheets: Vec::new(),
-                            linked_charts: Vec::new(),
-                            deltas: Vec::new(),
-                            col_widths: Vec::new(),
-                            pivots_before,
-                            pivots_after: self.wb.pivots.clone(),
-                            removed_before,
-                            removed_after: self.wb.pivots_removed_parts.clone(),
-                        },
-                    );
-                }
+                self.apply_pivot_slicer_picker_selection(pidx, is_timeline, checked, &profiles);
             }
             self.pivot_ui.slicer_picker_pivot_id = None;
         } else if cancel || !open {
             self.pivot_ui.slicer_picker_pivot_id = None;
+        }
+    }
+
+    pub(crate) fn apply_pivot_slicer_picker_selection(
+        &mut self,
+        pidx: usize,
+        is_timeline: bool,
+        checked: Vec<u32>,
+        profiles: &[sheetcore::pivot_engine::FieldProfile],
+    ) {
+        let Some(target_sheet) = self.wb.pivots.get(pidx).map(|p| p.target_sheet) else {
+            return;
+        };
+        let mut initial_slicer_keeps: Vec<(u32, Vec<String>)> = Vec::new();
+        if !is_timeline {
+            let snapshot = self.wb.pivots[pidx].clone_for_compute();
+            for &col in &checked {
+                let already_has_slicer = snapshot
+                    .options
+                    .slicers
+                    .iter()
+                    .any(|s| s.col == col && !s.timeline);
+                let has_explicit_keep = snapshot
+                    .spec
+                    .filters
+                    .iter()
+                    .any(|f| f.col == col && !f.keep.is_empty())
+                    || snapshot
+                        .options
+                        .slicer_filters
+                        .get(&col)
+                        .is_some_and(|k| !k.is_empty());
+                if already_has_slicer || has_explicit_keep {
+                    continue;
+                }
+                let hidden_set: std::collections::HashSet<&str> = snapshot
+                    .spec
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.col == col && f.group == GroupBy::None)
+                    .filter_map(|(idx, _)| snapshot.options.row_ext.get(idx))
+                    .chain(
+                        snapshot
+                            .spec
+                            .cols
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.col == col && f.group == GroupBy::None)
+                            .filter_map(|(idx, _)| snapshot.options.col_ext.get(idx)),
+                    )
+                    .flat_map(|ext| ext.hidden_items.iter().map(String::as_str))
+                    .collect();
+                if !hidden_set.is_empty() {
+                    let all_items = self.distinct_items_for_col(&snapshot, col, &GroupBy::None);
+                    let visible: Vec<String> = all_items
+                        .iter()
+                        .filter(|item| {
+                            !sheetcore::pivot::member_is_selected(&item.key, &hidden_set)
+                        })
+                        .map(|item| item.key.clone())
+                        .collect();
+                    if !visible.is_empty() && visible.len() < all_items.len() {
+                        initial_slicer_keeps.push((col, visible));
+                    }
+                }
+            }
+        }
+        let pivots_before = self.wb.pivots.clone();
+        let removed_before = self.wb.pivots_removed_parts.clone();
+        let model_mut = &mut self.wb.pivots[pidx];
+        // 保留仍勾选的旧切片器位置，移除取消的，新增勾选的
+        model_mut
+            .options
+            .slicers
+            .retain(|s| s.timeline != is_timeline || checked.contains(&s.col));
+        let mut offset = model_mut.options.slicers.len() as f32;
+        for col in checked {
+            if !model_mut
+                .options
+                .slicers
+                .iter()
+                .any(|s| s.col == col && s.timeline == is_timeline)
+            {
+                let title = profiles
+                    .iter()
+                    .find(|p| p.col == col)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| sheetcore::model::col_label(col));
+                let anchor_x = ((model_mut.rect.3 + 2) as f32) * 64.0 + offset * 28.0;
+                let anchor_y = (model_mut.anchor.0 as f32) * 20.0 + offset * 24.0;
+                model_mut.options.slicers.push(PivotSlicerSpec {
+                    id: next_pivot_id(),
+                    col,
+                    title,
+                    pos: [anchor_x, anchor_y],
+                    width: if is_timeline { 312.0 } else { 224.0 },
+                    height: if is_timeline { 138.0 } else { 196.0 },
+                    columns: if is_timeline { 1 } else { 2 },
+                    timeline: is_timeline,
+                    ..Default::default()
+                });
+                offset += 1.0;
+            }
+        }
+        for (col, keep) in initial_slicer_keeps {
+            model_mut.options.slicer_filters.insert(col, keep);
+        }
+        if self.wb.pivots != pivots_before {
+            self.wb.pivots[pidx].modified = true;
+            let lbl = if is_timeline {
+                crate::i18n::pick("更新透视表时间线", "Update PivotTable Timelines")
+            } else {
+                crate::i18n::pick("更新透视表切片器", "Update PivotTable Slicers")
+            };
+            self.commit_pivot_tx(
+                lbl.to_string(),
+                (self.sheet_idx, self.sel.0, self.sel.1),
+                PivotUndoEdit {
+                    relocation: None,
+                    target_sheet,
+                    inserted_sheets: Vec::new(),
+                    linked_charts: Vec::new(),
+                    deltas: Vec::new(),
+                    col_widths: Vec::new(),
+                    pivots_before,
+                    pivots_after: self.wb.pivots.clone(),
+                    removed_before,
+                    removed_after: self.wb.pivots_removed_parts.clone(),
+                },
+            );
         }
     }
 
@@ -10873,7 +10945,14 @@ fn prepare_pivot_source_change(
 
     let field_count = |m: &PivotTableModel| m.spec.rows.len() + m.spec.cols.len() + m.spec.values.len() + m.spec.filters.len();
     let before = field_count(model);
-    model.remap_source_columns(&remap_col);
+    if same_header_context {
+        model.remap_source_columns_between(old_src_rect, new_src_rect, &remap_col);
+    } else {
+        model.remap_source_columns(&remap_col);
+        model.preserved_formats_xml = None;
+        model.preserved_cf_xml = None;
+        model.preserved_chart_formats_xml = None;
+    }
     model.options.source_fields.clear();
     let pruned = before - field_count(model);
 

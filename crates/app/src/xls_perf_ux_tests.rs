@@ -1921,8 +1921,8 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         assert!(st.bold, "projected cell style bold must persist across Save #1/#2/#3");
         assert_eq!(
             st.fill,
-            Some([0xFF, 0xFF, 0x99]),
-            "BIFF8 56-color quantized fill #FFFF99 must persist cleanly"
+            Some([0xFF, 0xEB, 0x9C]),
+            "BIFF8 XFExt true-color fill #FFEB9C must persist cleanly across Save #1/#2/#3"
         );
     }
 }

@@ -395,3 +395,84 @@ fn changing_sheet_span_invalidates_3d_cache_and_rejects_manual_calculation() {
     order.remap(&mut saved).unwrap();
     assert_eq!(&saved[layout.recalc_field.unwrap()], &[0; 4]);
 }
+
+#[test]
+fn h19_remap_normalizes_inverted_3d_xti_to_valid_min_max_and_roundtrips() {
+    let mut source = Workbook::new_blank();
+    source.sheets[0].name = "Start".into();
+    source
+        .sheets
+        .extend([Sheet::new("Mid"), Sheet::new("End"), Sheet::new("Total")]);
+    source.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    source.sheets[1].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+    source.sheets[2].set(0, 0, Cell { value: Value::Number(30.0), formula: None });
+    source.sheets[3].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(60.0),
+            formula: Some("=SUM(Start:End!A1)".into()),
+        },
+    );
+    source.mark_recalc_synced();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h19_invert_3d.xls");
+    crate::xls_write::write_atomic_payload(&path, &source).unwrap();
+    let data = workbook_data(&path);
+    let layout = WorkbookLayout::parse(&data).unwrap();
+    let base = crate::xls_read::load_biff_fast_stream(&path, &data, false, None)
+        .unwrap()
+        .workbook;
+    let mut live = base.clone();
+    live.biff8_source = Some([9; 32]);
+    for (i, sh) in live.sheets.iter_mut().enumerate() {
+        sh.biff8_origin = Some(([9; 32], i));
+    }
+    // Swap Start (0) and End (2) so raw endpoint mapping would produce (2, 0).
+    assert!(move_sheet(&mut live, 0, 2));
+    let order = SheetOrder::plan(&live, &base).unwrap();
+    let (mut saved, _, _) = order.prepare(data, layout, base, &live).unwrap();
+    order.remap(&mut saved).unwrap();
+
+    // Inspect raw EXTERNSHEET (0x0017): every self-book Xti must satisfy first <= last.
+    let mut pos = 0usize;
+    let mut books = Vec::new();
+    let mut checked_3d = false;
+    while pos < saved.len() {
+        let (tag, r) = record(&saved, &mut pos).unwrap();
+        let b = &saved[r];
+        match tag {
+            0x0a => break,
+            0x01ae => books.push(b.len() == 4 && word(b, 2).unwrap() == 0x0401),
+            0x17 => {
+                for xti in b[2..].chunks_exact(6) {
+                    let sup = usize::from(word(xti, 0).unwrap());
+                    if books.get(sup).copied().unwrap_or(false) {
+                        let f = word(xti, 2).unwrap();
+                        let l = word(xti, 4).unwrap();
+                        if f < 0xfffe && l < 0xfffe {
+                            assert!(f <= l, "remapped Xti must satisfy iTabFirst <= iTabLast: ({f}, {l})");
+                            if f != l {
+                                assert_eq!((f, l), (0, 2));
+                                checked_3d = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(checked_3d, "expected normalized 3-D Xti (0, 2) in EXTERNSHEET");
+
+    // Reloading through strict xls_formula decoder must succeed and evaluate identically.
+    let mut re = crate::xls_read::load_biff_fast_stream(&path, &saved, false, None)
+        .unwrap()
+        .workbook;
+    assert_eq!(re.sheets[3].formula_of(0, 0), Some("=SUM(End:Start!A1)"));
+    crate::formula::recalc_all_force(&mut re);
+    crate::formula::recalc_all_force(&mut live);
+    assert_eq!(re.sheets[3].value(0, 0), live.sheets[3].value(0, 0));
+    assert_eq!(re.sheets[3].value(0, 0), Value::Number(60.0));
+}

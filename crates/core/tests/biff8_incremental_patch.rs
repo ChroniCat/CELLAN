@@ -267,12 +267,16 @@ fn biff8_pattern_fills_roundtrip_fresh_and_incremental_without_xf_growth() {
         prior_xfs = Some(count);
         let re = xlsx::load(&path).unwrap();
         assert_eq!(re.sheet(0).value(45, 1), Value::Number(n as f64));
-        for col in [3, 4, 5] {
+        for (col, want_fg, want_bg) in [
+            (3, [255, 0, 0], Some([255, 255, 0])),
+            (4, [0, 0, 0], None),
+            (5, [254, 1, 1], Some([254, 254, 1])),
+        ] {
             let sid = re.sheet(0).style_of(4, col);
             let pattern = re.styles.effective_pattern_of(sid).unwrap();
             assert_eq!(pattern.kind, "lightUp");
-            assert_eq!(pattern.fg, Some(if col == 4 { [0, 0, 0] } else { [255, 0, 0] }));
-            assert_eq!(pattern.bg, (col != 4).then_some([255, 255, 0]));
+            assert_eq!(pattern.fg, Some(want_fg));
+            assert_eq!(pattern.bg, want_bg);
         }
     }
 }

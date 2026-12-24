@@ -358,8 +358,42 @@ impl BackupCenterState {
         self.status_message = Some((msg.into(), is_error));
     }
 
+    /// 如果缓存目录中已知目标快照与当前磁盘文件扩展名相同且为未加密明文，返回 `true`（用于 UI 侧快速拦截降级覆盖）。
+    pub(crate) fn snapshot_is_known_unencrypted_same_ext(
+        &self,
+        doc_id: &str,
+        snap_id: &str,
+        dest: &Path,
+    ) -> bool {
+        let Some(dest_ext) = dest.extension().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        self.current_doc_snapshots
+            .iter()
+            .chain(self.selected_doc_snapshots.iter())
+            .find(|s| s.doc_id == doc_id && s.snap_id == snap_id)
+            .is_some_and(|s| {
+                !s.is_encrypted && !s.ext.is_empty() && s.ext.eq_ignore_ascii_case(dest_ext)
+            })
+    }
+
     pub(crate) fn mark_needs_refresh(&mut self) {
         self.needs_refresh = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_feedback_for_test(&self) -> Option<(&str, bool)> {
+        self.status_message
+            .as_ref()
+            .map(|(msg, is_err)| (msg.as_str(), *is_err))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_current_doc_snapshots_for_test(
+        &mut self,
+        snaps: Vec<BackupSnapshotItem>,
+    ) {
+        self.current_doc_snapshots = snaps;
     }
 
     /// 供测试加速定时增量触发窗口。

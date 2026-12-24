@@ -2137,7 +2137,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 1),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 2),
+    ("crates/app/src/main.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty

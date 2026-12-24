@@ -2474,6 +2474,7 @@ fn multi_sort_order_with_context(
             formulas,
             calc,
             sheet_index,
+            date_system: workbook.map_or(crate::model::DateSystem::D1900, |w| w.date_system),
         }
     });
     let (mut r1, mut c1, mut r2, mut c2) = region;
@@ -2571,6 +2572,7 @@ struct SortFormatting<'a> {
     formulas: crate::formula::RuleFormulas,
     calc: crate::formula::Calc<'a>,
     sheet_index: usize,
+    date_system: crate::model::DateSystem,
 }
 impl SortFormatting<'_> {
     #[inline]
@@ -2586,13 +2588,19 @@ impl SortFormatting<'_> {
         sheet: &Sheet,
         c: u32,
     ) -> crate::cf::Overlay {
-        row_rules.overlay_at_with_eval(&self.stats, sheet, c, |f, dr, dc| {
-            self.formulas.shifted(f, dr, dc).ok().map(|node| {
-                crate::formula::from_fvalue(
-                    &self.calc.eval_node_at(&node, self.sheet_index, (row_rules.row, c)),
-                )
-            })
-        })
+        row_rules.overlay_at_with_eval_in(
+            &self.stats,
+            sheet,
+            c,
+            |f, dr, dc| {
+                self.formulas.shifted(f, dr, dc).ok().map(|node| {
+                    crate::formula::from_fvalue(
+                        &self.calc.eval_node_at(&node, self.sheet_index, (row_rules.row, c)),
+                    )
+                })
+            },
+            self.date_system,
+        )
     }
 }
 

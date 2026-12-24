@@ -1919,7 +1919,7 @@ fn draw_cell<'a>(
     let overlay = state.cache.stats.as_ref().map(|st| {
         let formulas = &mut state.cache.formulas;
         let calc = &mut *state.calc;
-        crate::cf::overlay_at_with_eval(
+        crate::cf::overlay_at_with_eval_in(
             &sheet.cf,
             st,
             sheet,
@@ -1934,6 +1934,7 @@ fn draw_cell<'a>(
                         fvalue_to_value(calc.eval_node_at(&node, si, (r, c)))
                     })
             },
+            wb.date_system,
         )
     });
     let mut eff: Option<crate::model::Value> = None;
@@ -2854,6 +2855,7 @@ fn draw_chart(
     sy: f32,
     px: f32,
     bw: bool,
+    date_system: crate::model::DateSystem,
     out: &mut Out,
 ) {
     let (a, b, c, d) = ch.anchor;
@@ -2870,13 +2872,24 @@ fn draw_chart(
             sheet, span, a, b, col_off, row_off, width_emu, height_emu, sx, sy, px,
         ),
     };
-    draw_chart_in_bounds(ch, bounds, bw, out);
+    draw_chart_in_bounds_in(ch, bounds, bw, date_system, out);
 }
 
 /// Paint an entire chart into a vector display list, independent of the current viewport.
 pub fn draw_chart_in_bounds(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), bw: bool, out: &mut Out) {
+    draw_chart_in_bounds_in(ch, bounds, bw, crate::model::DateSystem::D1900, out);
+}
+
+/// Paint an entire chart into a vector display list using the workbook's [`crate::model::DateSystem`].
+pub fn draw_chart_in_bounds_in(
+    ch: &crate::charts::Chart,
+    bounds: (f32, f32, f32, f32),
+    bw: bool,
+    date_system: crate::model::DateSystem,
+    out: &mut Out,
+) {
     if ch.rotation.rem_euclid(360*60_000) == 0 {
-        draw_chart_content(ch,bounds,bw,out);
+        draw_chart_content(ch, bounds, bw, date_system, out);
         return;
     }
     let degrees = -(ch.rotation as f32 / 60_000.);
@@ -2886,7 +2899,7 @@ pub fn draw_chart_in_bounds(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f
     let (local_w,local_h) = (w*cos.abs()+h*sin.abs(),h*cos.abs()+w*sin.abs());
     let rotate = |(x,y): (f32,f32)| (cx+cos*(x-cx)-sin*(y-cy),cy+sin*(x-cx)+cos*(y-cy));
     let mut local = Out { metric: out.metric.clone(), vmetric: out.vmetric.clone(), ..Default::default() };
-    draw_chart_content(ch,(cx-local_w/2.,cy-local_h/2.,local_w,local_h),bw,&mut local);
+    draw_chart_content(ch,(cx-local_w/2.,cy-local_h/2.,local_w,local_h),bw,date_system,&mut local);
     for (x,y,w,h,color) in local.rects {
         let points = [(x,y),(x+w,y),(x+w,y+h),(x,y+h)].map(rotate);
         if ch.rotation % (90*60_000) == 0 {
@@ -2993,7 +3006,13 @@ fn circle_polygon(cx: f32, cy: f32, r: f32, segs: usize) -> Vec<(f32, f32)> {
     pts
 }
 
-fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), bw: bool, out: &mut Out) {
+fn draw_chart_content(
+    ch: &crate::charts::Chart,
+    bounds: (f32, f32, f32, f32),
+    bw: bool,
+    date_system: crate::model::DateSystem,
+    out: &mut Out,
+) {
     use crate::charts::ChartKind;
     let (x, y, w, h) = bounds;
     if w < 20.0 || h < 20.0 {
@@ -3301,7 +3320,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
         if fmt.is_empty() {
             crate::model::format_number(v)
         } else {
-            crate::style::format_value(&crate::model::Value::Number(v), fmt)
+            crate::style::format_value_in(date_system, &crate::model::Value::Number(v), fmt)
         }
     };
     let lbl_caps = crate::chart_engine::chart_label_capabilities(ch);
@@ -3314,7 +3333,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
         raw_y_lbl_fmt.as_str()
     };
     let fmt_data_label = |v: f64| -> String {
-        crate::chart_engine::format_chart_number(v, lbl_fmt, crate::model::DateSystem::D1900)
+        crate::chart_engine::format_chart_number(v, lbl_fmt, date_system)
     };
     let pdf_ser_name = |s: &crate::charts::Series, si: usize| -> String {
         if s.name.is_empty() {
@@ -4567,6 +4586,7 @@ fn draw_objects(
     sy: f32,
     px: f32,
     source: Option<&Path>,
+    date_system: crate::model::DateSystem,
     out: &mut Out,
 ) {
     state.cache.ensure_object_buckets(sheet);
@@ -4633,7 +4653,7 @@ fn draw_objects(
             }
             let ch = &sheet.charts[idx];
             if col_ok(ch.anchor.1) {
-                draw_chart(sheet, span, ch, sx, sy, px, setup.black_and_white, out);
+                draw_chart(sheet, span, ch, sx, sy, px, setup.black_and_white, date_system, out);
             }
         }
     }
@@ -5713,7 +5733,7 @@ fn render_page<'a>(
     }
 
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
-    draw_objects(sheet, setup, state, span, body_x0, y, px, source, &mut out);
+    draw_objects(sheet, setup, state, span, body_x0, y, px, source, wb.date_system, &mut out);
     draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
     // 8. 矢量水印层
@@ -6541,5 +6561,56 @@ mod wave5_print_tests {
         let out = page_ops(&wb, 0, &layout, 0);
         assert!(!out.texts.is_empty());
         assert!(!out.lines.is_empty());
+    }
+
+    #[test]
+    fn m10_print_draw_chart_uses_date1904_for_axis_ticks_and_data_labels() {
+        let mut ch = crate::charts::Chart {
+            kind: crate::charts::ChartKind::Column,
+            title: "DateAxis".into(),
+            show_labels: true,
+            series: vec![crate::charts::Series {
+                name: "S".into(),
+                cats: vec!["A".into(), "B".into()],
+                vals: vec![0.0, 366.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ch.y_axis.num_fmt = "yyyy-mm-dd".into();
+        ch.y_axis.min = Some(0.0);
+        ch.y_axis.max = Some(366.0);
+
+        let mut out_1904 = Out::default();
+        draw_chart_in_bounds_in(
+            &ch,
+            (0.0, 0.0, 400.0, 260.0),
+            false,
+            crate::model::DateSystem::D1904,
+            &mut out_1904,
+        );
+        let texts_1904: Vec<&str> = out_1904.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            texts_1904.iter().any(|t| *t == "1904-01-01"),
+            "D1904 chart ticks/labels must format serial 0 as 1904-01-01, got {texts_1904:?}"
+        );
+        assert!(
+            texts_1904.iter().any(|t| *t == "1905-01-01"),
+            "D1904 chart ticks/labels must format serial 366 as 1905-01-01, got {texts_1904:?}"
+        );
+
+        let mut out_1900 = Out::default();
+        draw_chart_in_bounds_in(
+            &ch,
+            (0.0, 0.0, 400.0, 260.0),
+            false,
+            crate::model::DateSystem::D1900,
+            &mut out_1900,
+        );
+        let texts_1900: Vec<&str> = out_1900.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            !texts_1900.iter().any(|t| *t == "1904-01-01" || *t == "1905-01-01"),
+            "D1900 chart must not use 1904 epoch dates, got {texts_1900:?}"
+        );
     }
 }

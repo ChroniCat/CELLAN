@@ -217,6 +217,10 @@ pub(crate) fn valid_workbook_protection(p: &crate::protection::WorkbookProtectio
         && p.hash.len() <= max_short
         && p.salt.len() <= max_short
         && p.spin <= 10_000_000
+        && p.revisions_algorithm.len() <= max_short
+        && p.revisions_hash.len() <= max_short
+        && p.revisions_salt.len() <= max_short
+        && p.revisions_spin <= 10_000_000
 }
 
 pub(crate) fn valid_protected_range(pr: &ProtectedRange) -> bool {

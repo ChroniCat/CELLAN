@@ -144,16 +144,29 @@ impl Groups {
         wb: &Workbook,
         sheet: &Sheet,
         model: &PivotTableModel,
+        peers: &[&PivotTableModel],
         shared: &[crate::pivot_parts2::cache_items::CacheItems],
         names: &[String],
     ) -> Self {
+        let mut all_models: Vec<&PivotTableModel> = Vec::with_capacity(peers.len() + 1);
+        all_models.push(model);
+        for &peer in peers {
+            if all_models.iter().all(|m| m.id != peer.id) {
+                all_models.push(peer);
+            }
+        }
+        let host_key = crate::pivot_parts2::cache_share_key(model, wb);
+        for p in &wb.pivots {
+            if p.shares_cache(model)
+                && all_models.iter().all(|m| m.id != p.id)
+                && crate::pivot_parts2::cache_share_key(p, wb) == host_key
+                && crate::pivot_parts2::can_share_cache(model, p, wb)
+            {
+                all_models.push(p);
+            }
+        }
         let mut requests: Vec<(u32, GroupBy, bool)> = Vec::new();
-        let reports = wb
-            .pivots
-            .iter()
-            .filter(|p| p.id != model.id && p.shares_cache(model))
-            .chain(std::iter::once(model));
-        for report in reports {
+        for &report in &all_models {
             for (axis, extras) in [
                 (&report.spec.rows, &report.options.row_ext),
                 (&report.spec.cols, &report.options.col_ext),
@@ -188,10 +201,9 @@ impl Groups {
         });
         let mut used: HashSet<_> = names.iter().map(|s| s.to_lowercase()).collect();
         used.extend(
-            model
-                .options
-                .calc_fields
+            all_models
                 .iter()
+                .flat_map(|report| report.options.calc_fields.iter())
                 .map(|(s, _)| s.to_lowercase()),
         );
         let mut style_date_cache: crate::sort_filter::FxHashMap<u16, bool> = Default::default();
@@ -237,32 +249,41 @@ impl Groups {
                 .collect()
         });
         let mut aliases = std::collections::BTreeMap::new();
-        for field in model.spec.rows.iter().chain(&model.spec.cols) {
-            let Some(base) = field
-                .col
-                .checked_sub(model.spec.source.1)
-                .map(|i| i as usize)
-            else {
-                continue;
-            };
-            if model
-                .spec
-                .rows
-                .iter()
-                .chain(&model.spec.cols)
-                .any(|f| f.col == field.col && f.group == GroupBy::None)
-                || model.spec.filters.iter().any(|f| f.col == field.col)
-            {
-                continue;
-            }
-            if let Some(i) = levels.iter().position(|g| {
-                g.base == base
-                    && g.mode == field.group
-                    && g.definition.starts_with("<discretePr")
-                    && !g.items.is_empty()
-                    && g.items.len() == shared[base].values.len()
-            }) {
-                aliases.insert(base, i);
+        for report in &all_models {
+            for field in report.spec.rows.iter().chain(&report.spec.cols) {
+                if field.group == GroupBy::None {
+                    continue;
+                }
+                let Some(base) = field
+                    .col
+                    .checked_sub(model.spec.source.1)
+                    .map(|i| i as usize)
+                else {
+                    continue;
+                };
+                if base >= shared.len() || aliases.contains_key(&base) {
+                    continue;
+                }
+                let used_raw_by_any_peer = all_models.iter().any(|peer| {
+                    peer.spec
+                        .rows
+                        .iter()
+                        .chain(&peer.spec.cols)
+                        .any(|f| f.col == field.col && f.group == GroupBy::None)
+                        || peer.spec.filters.iter().any(|f| f.col == field.col)
+                });
+                if used_raw_by_any_peer {
+                    continue;
+                }
+                if let Some(i) = levels.iter().position(|g| {
+                    g.base == base
+                        && g.mode == field.group
+                        && g.definition.starts_with("<discretePr")
+                        && !g.items.is_empty()
+                        && g.items.len() == shared[base].values.len()
+                }) {
+                    aliases.insert(base, i);
+                }
             }
         }
         Self {
@@ -1227,9 +1248,108 @@ mod tests {
         wb.pivots = vec![model.clone()];
         let names = vec!["Date".to_string(), "Amount".to_string()];
         let shared = vec![date_items, amt_items];
-        let groups = Groups::new(&wb, &wb.sheets[0], &model, &shared, &names);
+        let groups = Groups::new(&wb, &wb.sheets[0], &model, &[&model], &shared, &names);
         assert!(groups.date_items(0), "Date column must be recognized as typed date via cached style check");
         assert!(!groups.date_items(1), "Numeric currency column must not be treated as date");
         assert_eq!(groups.levels.len(), 2);
+    }
+
+    #[test]
+    fn pivot_m16_shared_cache_skips_alias_when_peer_uses_base_ungrouped_or_in_filters() {
+        use crate::pivot::Agg;
+        use crate::pivot_engine::PivotTableModel;
+        use crate::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("B".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(20.0), formula: None });
+        }
+        wb.sheets.push(Sheet::new("Report"));
+
+        // Singleton discrete manual partition (2 source items -> 2 groups) triggers aliasing on a solo pivot.
+        let manual = GroupBy::Manual(std::sync::Arc::new(std::collections::BTreeMap::from([
+            ("A".into(), "G1".into()),
+            ("B".into(), "G2".into()),
+        ])));
+        let make_model = |name: &str, rows: Vec<AxisField>, cols: Vec<AxisField>, filters: Vec<FilterField>| {
+            let mut m = PivotTableModel::new(
+                name.into(),
+                wb.sheets[0].name.clone(),
+                Some(wb.sheets[0].identity),
+                1,
+                (0, 0),
+                PivotSpec2 {
+                    source: (0, 0, 2, 1),
+                    rows,
+                    cols,
+                    filters,
+                    values: vec![ValueField {
+                        col: 1,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    layout: PivotLayout::default(),
+                },
+            );
+            m.ensure_ext_synced();
+            m
+        };
+
+        let host = make_model(
+            "Host",
+            vec![AxisField { col: 0, group: manual.clone() }],
+            vec![],
+            vec![],
+        );
+
+        // Baseline: solo host DOES alias base 0.
+        let solo_cache = crate::pivot_parts2::build_shared_cache(&wb, &host, &[&host]).unwrap();
+        let solo_table = crate::pivot_parts2::build_table_xml_from_cache(
+            &wb, &host, &solo_cache, 1, "Host", &[],
+        ).unwrap();
+        assert!(solo_table.contains("axisAliases"), "solo singleton partition should alias base: {solo_table}");
+
+        // Case A: Peer places col 0 ungrouped on cols alongside the manual group on rows.
+        let peer_ungrouped = make_model(
+            "PeerUngrouped",
+            vec![AxisField { col: 0, group: manual.clone() }],
+            vec![AxisField { col: 0, group: GroupBy::None }],
+            vec![],
+        );
+        let shared_a =
+            crate::pivot_parts2::build_shared_cache(&wb, &host, &[&host, &peer_ungrouped]).unwrap();
+        let host_xml_a = crate::pivot_parts2::build_table_xml_from_cache(
+            &wb, &host, &shared_a, 1, "Host", &[],
+        ).unwrap();
+        let peer_xml_a = crate::pivot_parts2::build_table_xml_from_cache(
+            &wb, &peer_ungrouped, &shared_a, 1, "PeerUngrouped", &[],
+        ).unwrap();
+        assert!(!host_xml_a.contains("axisAliases"), "must skip alias when peer uses base ungrouped: {host_xml_a}");
+        assert!(host_xml_a.contains(r#"<rowFields count="1"><field x="2"/></rowFields>"#), "{host_xml_a}");
+        assert!(peer_xml_a.contains(r#"<colFields count="1"><field x="0"/></colFields>"#), "{peer_xml_a}");
+
+        // Case B: Peer places col 0 in spec.filters.
+        let peer_filtered = make_model(
+            "PeerFilter",
+            vec![AxisField { col: 0, group: manual }],
+            vec![],
+            vec![FilterField { col: 0, keep: vec!["A".into()] }],
+        );
+        let shared_b =
+            crate::pivot_parts2::build_shared_cache(&wb, &host, &[&host, &peer_filtered]).unwrap();
+        let peer_xml_b = crate::pivot_parts2::build_table_xml_from_cache(
+            &wb, &peer_filtered, &shared_b, 1, "PeerFilter", &[],
+        ).unwrap();
+        assert!(!peer_xml_b.contains("axisAliases"), "must skip alias when peer uses base in filters: {peer_xml_b}");
+        assert!(peer_xml_b.contains(r#"<rowFields count="1"><field x="2"/></rowFields>"#), "{peer_xml_b}");
+        assert!(peer_xml_b.contains(r#"<pageFields count="1"><pageField fld="0""#), "{peer_xml_b}");
     }
 }

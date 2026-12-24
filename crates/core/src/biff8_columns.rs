@@ -909,12 +909,13 @@ impl Target<'_> {
                     };
                     if id == CONDFMT { cf = (rules, state) } else { cf12 = (rules, state) }
                     if state.is_some() && body.len() > MAX_BIFF_BODY {
-                        // Never cut a range in two.
-                        let first = 26 + 1024 * 8;
+                        // Never cut an 8-byte Ref8U entry across a CONTINUE boundary.
+                        let hdr = lead + 14;
+                        let first = hdr + ((MAX_BIFF_BODY - hdr) / 8) * 8;
                         out.push(TopItem::Record { id, body: body[..first].to_vec() });
                         out.extend(
                             body[first..]
-                                .chunks(MAX_BIFF_BODY)
+                                .chunks((MAX_BIFF_BODY / 8) * 8)
                                 .map(|c| TopItem::Record { id: CONTINUE, body: c.to_vec() }),
                         );
                         continue;
@@ -1067,5 +1068,158 @@ impl Target<'_> {
         write_u16le(body, 19, kept as u16);
         body.extend_from_slice(&rest);
         Ok(kept > 0)
+    }
+}
+
+#[cfg(test)]
+mod h18_tests {
+    use super::*;
+
+    fn emit_rec(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+
+    fn ref8u(r1: u16, r2: u16, c1: u16, c2: u16) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0..2].copy_from_slice(&r1.to_le_bytes());
+        b[2..4].copy_from_slice(&r2.to_le_bytes());
+        b[4..6].copy_from_slice(&c1.to_le_bytes());
+        b[6..8].copy_from_slice(&c2.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn h18_column_shift_splits_continued_condfmt_and_condfmt12_on_ref8u_boundaries() {
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        let mut stream = Vec::new();
+        emit_rec(&mut stream, BOF, &bof_g);
+        let bs_patch = stream.len() + 4;
+        let mut bs = vec![0u8; 8];
+        bs[6] = 6;
+        bs.extend_from_slice(b"Sheet1");
+        emit_rec(&mut stream, BOUNDSHEET, &bs);
+        emit_rec(&mut stream, EOF, &[]);
+
+        let sheet_start = stream.len();
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&(sheet_start as u32).to_le_bytes());
+        emit_rec(&mut stream, BOF, &bof_s);
+        let mut dim = [0u8; 14];
+        dim[4..8].copy_from_slice(&1030u32.to_le_bytes());
+        dim[10..12].copy_from_slice(&5u16.to_le_bytes());
+        emit_rec(&mut stream, DIMENSIONS, &dim);
+
+        // 1,030 Ref8U entries -> CONDFMT body = 14 + 1030*8 = 8254 (> 8224), CONDFMT12 body = 26 + 1030*8 = 8266.
+        let count: u16 = 1030;
+        let mut condfmt = Vec::with_capacity(14 + usize::from(count) * 8);
+        condfmt.extend_from_slice(&1u16.to_le_bytes()); // ccf = 1
+        condfmt.extend_from_slice(&((1u16 << 1) | 1).to_le_bytes()); // nid = 1
+        condfmt.extend_from_slice(&ref8u(0, count - 1, 1, 1)); // bbox
+        condfmt.extend_from_slice(&count.to_le_bytes());
+        for r in 0..count {
+            condfmt.extend_from_slice(&ref8u(r, r, 1, 1));
+        }
+        emit_rec(&mut stream, CONDFMT, &condfmt[..8222]);
+        emit_rec(&mut stream, CONTINUE, &condfmt[8222..]);
+
+        // Matching CF rule: cellIs > 10 (no optional dxfn blocks -> f1 starts at offset 12)
+        let mut cf_body = Vec::new();
+        cf_body.push(1); // ct = cellIs
+        cf_body.push(5); // cp = greaterThan
+        cf_body.extend_from_slice(&3u16.to_le_bytes()); // cbf1 = 3
+        cf_body.extend_from_slice(&0u16.to_le_bytes()); // cbf2 = 0
+        cf_body.extend_from_slice(&0x803F_FFFFu32.to_le_bytes()); // dxfn flags1 (no blocks)
+        cf_body.extend_from_slice(&0x8002u16.to_le_bytes()); // dxfn flags2
+        cf_body.extend_from_slice(&[0x1E, 10, 0]); // PtgInt(10)
+        emit_rec(&mut stream, CF, &cf_body);
+
+        // CONDFMT12 with ccf = 0 and 1,030 Ref8U entries
+        let mut condfmt12 = Vec::with_capacity(26 + usize::from(count) * 8);
+        condfmt12.extend_from_slice(&CONDFMT12.to_le_bytes());
+        condfmt12.extend_from_slice(&1u16.to_le_bytes());
+        condfmt12.extend_from_slice(&ref8u(0, count - 1, 1, 1));
+        condfmt12.extend_from_slice(&0u16.to_le_bytes()); // ccf = 0
+        condfmt12.extend_from_slice(&((2u16 << 1) | 1).to_le_bytes()); // nid = 2
+        condfmt12.extend_from_slice(&ref8u(0, count - 1, 1, 1));
+        condfmt12.extend_from_slice(&count.to_le_bytes());
+        for r in 0..count {
+            condfmt12.extend_from_slice(&ref8u(r, r, 1, 1));
+        }
+        emit_rec(&mut stream, CONDFMT12, &condfmt12[..8218]);
+        emit_rec(&mut stream, CONTINUE, &condfmt12[8218..]);
+        emit_rec(&mut stream, EOF, &[]);
+
+        // Insert 1 column at col 0: every range shifts from col 1 -> col 2.
+        let shifted = apply(
+            &stream,
+            "Sheet1",
+            ColShift {
+                at: 0,
+                count: 1,
+                delete: false,
+                pin: false,
+            },
+        )
+        .expect("column shift with continued CONDFMT/CONDFMT12 must succeed");
+
+        let layout = WorkbookLayout::parse(&shifted).unwrap();
+        let ws_range = layout.substreams[0].range.clone();
+        let ws = &shifted[ws_range];
+
+        let mut p = 0usize;
+        let mut cf_lens = Vec::new();
+        let mut cf12_lens = Vec::new();
+        let mut last_tag = 0u16;
+        while p < ws.len() {
+            let (_, id, br) = next_rec(ws, &mut p).unwrap();
+            assert!(br.len() <= MAX_BIFF_BODY);
+            match id {
+                CONDFMT => {
+                    cf_lens.push(br.len());
+                    last_tag = CONDFMT;
+                }
+                CONDFMT12 => {
+                    cf12_lens.push(br.len());
+                    last_tag = CONDFMT12;
+                }
+                CONTINUE => {
+                    if last_tag == CONDFMT {
+                        cf_lens.push(br.len());
+                    } else if last_tag == CONDFMT12 {
+                        cf12_lens.push(br.len());
+                    }
+                }
+                _ => last_tag = id,
+            }
+        }
+        // CONDFMT header = 14 -> first = 8222 (1026 Ref8U), CONTINUE = 32 (4 Ref8U)
+        assert_eq!(cf_lens, vec![8222, 32], "CONDFMT must split on 8-byte Ref8U boundary");
+        assert_eq!((cf_lens[0] - 14) % 8, 0);
+        assert_eq!(cf_lens[1] % 8, 0);
+        // CONDFMT12 header = 26 -> first = 8218 (1024 Ref8U), CONTINUE = 48 (6 Ref8U)
+        assert_eq!(cf12_lens, vec![8218, 48], "CONDFMT12 must split on 8-byte Ref8U boundary");
+        assert_eq!((cf12_lens[0] - 26) % 8, 0);
+        assert_eq!(cf12_lens[1] % 8, 0);
+
+        // Verify xls_cf::decode_sheet_cf reassembles the shifted continued CONDFMT cleanly!
+        let mut ctx = crate::xls_formula::DecodeContext::default();
+        ctx.sheets = vec!["Sheet1".into()];
+        let (decoded, _all_modeled) = crate::xls_cf::decode_sheet_cf(
+            ws,
+            &crate::xls_style::DEFAULT_PALETTE,
+            &[],
+            &ctx,
+        );
+        assert_eq!(decoded.blocks.len(), 1);
+        assert_eq!(decoded.blocks[0].ranges.len(), 1030);
+        assert_eq!(decoded.blocks[0].ranges[0], (0, 2, 0, 2));
+        assert_eq!(decoded.blocks[0].ranges[1029], (1029, 2, 1029, 2));
     }
 }

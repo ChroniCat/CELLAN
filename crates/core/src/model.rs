@@ -1670,6 +1670,78 @@ impl RemappedRows {
     }
 }
 
+/// Tracks whether removing/replacing a dynamic array anchor cleared generated
+/// spill tails awaiting recalculation. Retains up to 4 small retired rectangles
+/// inline (zero heap allocation, `Copy`) so incremental recalculation can seed
+/// their exact footprint without falling back to a full workbook recalculation;
+/// larger or overflowed clears mark `unbounded = true` and force a full recalc.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetiredSpills {
+    count: u8,
+    unbounded: bool,
+    rects: [(u32, u32, u32, u32); 4],
+}
+
+impl RetiredSpills {
+    const MAX_RECTS: usize = 4;
+    const MAX_RECT_CELLS: u64 = 1_024;
+
+    #[inline]
+    pub(crate) fn any(self) -> bool {
+        self.unbounded || self.count > 0
+    }
+
+    #[inline]
+    pub(crate) fn is_unbounded(self) -> bool {
+        self.unbounded
+    }
+
+    #[inline]
+    pub(crate) fn rects(&self) -> &[(u32, u32, u32, u32)] {
+        &self.rects[..usize::from(self.count)]
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.count = 0;
+        self.unbounded = false;
+    }
+
+    pub(crate) fn record(&mut self, rect: (u32, u32, u32, u32)) {
+        if self.unbounded {
+            return;
+        }
+        let area = u64::from(rect.2.saturating_sub(rect.0).saturating_add(1))
+            .saturating_mul(u64::from(rect.3.saturating_sub(rect.1).saturating_add(1)));
+        if area > Self::MAX_RECT_CELLS {
+            self.unbounded = true;
+            self.count = 0;
+            return;
+        }
+        let n = usize::from(self.count);
+        if self.rects[..n].contains(&rect) {
+            return;
+        }
+        if n < Self::MAX_RECTS {
+            self.rects[n] = rect;
+            self.count += 1;
+        } else {
+            self.unbounded = true;
+            self.count = 0;
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        if other.unbounded {
+            self.unbounded = true;
+            self.count = 0;
+            return;
+        }
+        for &r in other.rects() {
+            self.record(r);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -1718,9 +1790,9 @@ pub struct Sheet {
     /// 动态数组锚点 → 本次重算写回的精确形状 (rows, cols)。1×1 也记录；
     /// 跨表只重算时用它识别可信锚点，不能靠 spilled 邻接尾格猜形状。
     pub spill_shapes: CellMetadata<CellRef, (u32, u32)>,
-    /// Removing a declared anchor erases its old spill footprint before the dependency
-    /// graph is updated. Readers of those tail cells need a calculation across sheets.
-    pub(crate) removed_spill_requires_recalc: bool,
+    /// Removing a dynamic anchor erases its old spill footprint before the dependency
+    /// graph is updated. Readers of those tail cells need recalculation.
+    pub(crate) removed_spill_requires_recalc: RetiredSpills,
     /// Dynamic formula declarations imported from OOXML, independent of the
     /// current spill cache. A declared formula can legitimately return a scalar.
     pub(crate) declared_dynamic_formulas: CellSet<CellRef>,
@@ -1993,7 +2065,7 @@ impl Sheet {
             spilled: CellSet::default(),
             spill_tail_overwritten: false,
             spill_shapes: CellMetadata::default(),
-            removed_spill_requires_recalc: false,
+            removed_spill_requires_recalc: RetiredSpills::default(),
             declared_dynamic_formulas: CellSet::default(),
             arrays: Vec::new(),
             tables: Vec::new(),
@@ -2255,7 +2327,7 @@ impl Sheet {
 
     /// True if a removed dynamic formula or overwritten spill tail still awaits recalculation.
     pub fn has_pending_spill_invalidation(&self) -> bool {
-        self.removed_spill_requires_recalc || self.spill_tail_overwritten
+        self.removed_spill_requires_recalc.any() || self.spill_tail_overwritten
     }
 
     pub fn is_declared_dynamic_formula(&self, row: u32, col: u32) -> bool {
@@ -2334,13 +2406,22 @@ impl Sheet {
                     }
                 }
             }
-            if !self.declared_dynamic_formulas.is_empty() {
-                let drop_dyn: Vec<CellRef> = self
+            if !self.declared_dynamic_formulas.is_empty() || !self.spill_shapes.is_empty() {
+                let mut drop_dyn: Vec<CellRef> = self
                     .declared_dynamic_formulas
                     .iter()
                     .copied()
                     .filter(|k| k.col == col && (first..=end).contains(&k.row) && k.row != skip_row)
                     .collect();
+                for &k in self.spill_shapes.keys() {
+                    if k.col == col
+                        && (first..=end).contains(&k.row)
+                        && k.row != skip_row
+                        && !drop_dyn.contains(&k)
+                    {
+                        drop_dyn.push(k);
+                    }
+                }
                 for key in drop_dyn {
                     self.forget_dynamic_declaration(key);
                 }
@@ -2428,7 +2509,10 @@ impl Sheet {
     }
 
     fn forget_dynamic_declaration(&mut self, key: CellRef) {
-        if !self.declared_dynamic_formulas.remove_if_present(&key) { return; }
+        self.declared_dynamic_formulas.remove_if_present(&key);
+        if self.arrays.iter().any(|&(a, _)| a == key) {
+            return;
+        }
         let Some((h, w)) = self.spill_shapes.remove(&key) else { return };
         if h > 1 || w > 1 {
             // Once the input formula is replaced, an immediate Save As must
@@ -2436,13 +2520,28 @@ impl Sheet {
             // already lost its ownership in `spilled` and is kept.
             let bottom = key.row.saturating_add(h.saturating_sub(1));
             let right = key.col.saturating_add(w.saturating_sub(1));
-            self.removed_spill_requires_recalc |= self.clear_generated_tails(key, bottom, right);
+            if self.clear_generated_tails(key, bottom, right) {
+                self.removed_spill_requires_recalc
+                    .record((key.row, key.col, bottom, right));
+            }
         }
     }
 
     fn forget_dynamic_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
-        let removed: Vec<_> = self.declared_dynamic_formulas.iter().copied()
-            .filter(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col)).collect();
+        let mut removed: Vec<CellRef> = self
+            .declared_dynamic_formulas
+            .iter()
+            .copied()
+            .filter(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col))
+            .collect();
+        for &k in self.spill_shapes.keys() {
+            if (r1..=r2).contains(&k.row)
+                && (c1..=c2).contains(&k.col)
+                && !removed.contains(&k)
+            {
+                removed.push(k);
+            }
+        }
         for k in removed { self.forget_dynamic_declaration(k); }
     }
 
@@ -3057,7 +3156,9 @@ impl Sheet {
             self.edited = true;
         }
         let key = CellRef::new(r, c);
-        if !self.loading && self.declared_dynamic_formulas.contains(&key)
+        if !self.loading
+            && (self.declared_dynamic_formulas.contains(&key)
+                || self.spill_shapes.contains_key(&key))
             && match (self.formula_ref_of(r, c), cell.formula.as_deref()) {
                 (Some(fr), Some(new_f)) => !fr.matches_str(new_f),
                 (None, None) => false,
@@ -3163,7 +3264,7 @@ impl Sheet {
                 self.spill_tail_overwritten = true;
             }
         }
-        if !self.declared_dynamic_formulas.is_empty() {
+        if !self.declared_dynamic_formulas.is_empty() || !self.spill_shapes.is_empty() {
             self.forget_dynamic_rect(r1, c1, r2, c2);
         }
         let (removed, removed_formula) =
@@ -3908,7 +4009,8 @@ impl Sheet {
     pub fn take_row_changes(&mut self, result: &mut Self) {
         self.spill_tail_overwritten |= result.spill_tail_overwritten;
         std::mem::swap(&mut self.cells, &mut result.cells);
-        self.removed_spill_requires_recalc |= result.removed_spill_requires_recalc;
+        self.removed_spill_requires_recalc
+            .merge(result.removed_spill_requires_recalc);
         std::mem::swap(&mut self.spilled, &mut result.spilled);
         if !self.cleared.is_empty() {
             if !self.cleared.rects().is_empty() || self.cells.len() < self.cleared.len() {
@@ -9647,5 +9749,107 @@ mod store_edit_perf_regression_tests {
         assert_eq!(snap.names, wb.names);
         assert!(snap.sheets[0].notes.is_empty(), "bg recalc clone must omit notes");
         assert!(snap.sheets[0].dv.is_empty(), "bg recalc clone must omit dv rules");
+    }
+
+    #[test]
+    fn h3b_in_session_dynamic_spill_retires_tails_on_anchor_change_or_remove() {
+        let f = |s: &str| Cell {
+            value: Value::Empty,
+            formula: Some(s.into()),
+        };
+
+        // 1) Changing in-session dynamic formula retires spill_shapes & owned spilled tails,
+        //    while keeping user-overwritten tail values untouched.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, f("=SEQUENCE(3)"));
+        crate::formula::recalc_all_force(&mut wb);
+        let anchor = CellRef::new(0, 0);
+        assert!(wb.sheets[0].declared_dynamic_formulas.is_empty());
+        assert_eq!(wb.sheets[0].spill_shapes.get(&anchor), Some(&(3, 1)));
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(2, 0)));
+
+        // User overwrites A2 (loses spilled ownership), then changes A1 formula.
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(99.0), formula: None });
+        wb.sheets[0].set(0, 0, f("=2+3"));
+        assert!(!wb.sheets[0].spill_shapes.contains_key(&anchor));
+        assert!(wb.sheets[0].spilled.is_empty());
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(99.0));
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Empty);
+        assert!(wb.sheets[0].removed_spill_requires_recalc.any());
+
+        // 2) Replacing in-session dynamic anchor with a literal retires spill_shapes & tails.
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets[0].set(0, 0, f("=SEQUENCE(3)"));
+        crate::formula::recalc_all_force(&mut wb2);
+        wb2.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        assert!(!wb2.sheets[0].spill_shapes.contains_key(&anchor));
+        assert!(wb2.sheets[0].spilled.is_empty());
+        assert_eq!(wb2.sheets[0].value(1, 0), Value::Empty);
+        assert_eq!(wb2.sheets[0].value(2, 0), Value::Empty);
+
+        // 3) Removing in-session dynamic anchor via `remove`, `remove_rect`, and `clear_cells_rect`
+        //    retires spill_shapes & tails immediately.
+        for mode in 0..3 {
+            let mut w = Workbook::new_blank();
+            w.sheets[0].set(0, 0, f("=SEQUENCE(3)"));
+            crate::formula::recalc_all_force(&mut w);
+            assert_eq!(w.sheets[0].spilled.len(), 2);
+            match mode {
+                0 => { w.sheets[0].remove(0, 0); }
+                1 => { w.sheets[0].remove_rect(0, 0, 0, 0); }
+                _ => { w.sheets[0].clear_cells_rect(0, 0, 0, 0); }
+            }
+            assert!(!w.sheets[0].spill_shapes.contains_key(&anchor), "mode={mode}");
+            assert!(w.sheets[0].spilled.is_empty(), "mode={mode}");
+            assert_eq!(w.sheets[0].value(1, 0), Value::Empty, "mode={mode}");
+            assert_eq!(w.sheets[0].value(2, 0), Value::Empty, "mode={mode}");
+        }
+
+        // 4) Manual calc + styled spill tail containing modern #CALC! error: removing the
+        //    anchor and immediately saving must succeed cleanly without rich-error crash.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("h3_manual_spill_err_save.xlsx");
+        let mut wb3 = Workbook::new_blank();
+        wb3.calc_manual = true;
+        let bold_sid = wb3.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb3.sheets[0].set_style(1, 0, bold_sid);
+        wb3.sheets[0].set(0, 0, f("=SEQUENCE(2)"));
+        crate::formula::recalc_all_force(&mut wb3);
+        // Simulate a modern error cached inside the styled spill tail before anchor removal.
+        wb3.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Error(crate::formula::ErrKind::Calc),
+                formula: None,
+            },
+        );
+        wb3.sheets[0].spilled.insert(CellRef::new(1, 0));
+        wb3.sheets[0].remove(0, 0);
+        crate::xlsx::save_atomic(&out, &wb3).unwrap();
+        let (reopened, diag) = crate::xlsx::load_diag(&out).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Empty);
+        assert_eq!(reopened.sheets[0].value(1, 0), Value::Empty);
+
+        // 5) Incremental recalc_dirty after replacing an in-session spill anchor still updates
+        //    downstream formulas reading a cleared tail cell (e.g. `=A3+10`).
+        let mut wb4 = Workbook::new_blank();
+        wb4.sheets[0].set(0, 0, f("=SEQUENCE(3)"));
+        wb4.sheets[0].set(0, 2, f("=A3+10"));
+        crate::formula::recalc_all_force(&mut wb4);
+        assert_eq!(wb4.sheets[0].value(0, 2), Value::Number(13.0));
+        let mut deps = crate::formula::deps::Deps::build_after_recalc(&wb4);
+        wb4.sheets[0].set(0, 0, f("=2+3"));
+        deps.update_cell(&wb4, (0, 0, 0));
+        crate::formula::recalc_dirty(&mut wb4, &deps, &[(0, 0, 0)]);
+        assert_eq!(wb4.sheets[0].value(0, 0), Value::Number(5.0));
+        assert_eq!(wb4.sheets[0].value(2, 0), Value::Empty);
+        assert_eq!(wb4.sheets[0].value(0, 2), Value::Number(10.0));
+        assert!(!wb4.sheets[0].removed_spill_requires_recalc.any());
     }
 }
