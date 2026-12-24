@@ -189,9 +189,8 @@ pub(crate) fn parked_tab_needs_failover_monitor(doc: &DocSession) -> bool {
         && doc.state.collab.auto_share
         && ((doc.state.collab.room_lost && doc.core.net.is_some())
             || parked_tab_awaits_rejoin(doc)
-            || (doc.core.net.is_none()
-                && !doc.core.wb.dirty
-                && doc.state.collab.awaiting_initial_discovery))
+            // Edits made while waiting must not stop discovery: saving stays blocked until it ends.
+            || (doc.core.net.is_none() && doc.state.collab.awaiting_initial_discovery))
 }
 
 /// 后台标签的接管连接失败后没有网络对象，但仍须继续寻找接任的主持人。

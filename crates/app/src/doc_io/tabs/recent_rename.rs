@@ -249,7 +249,8 @@ impl Form {
             return Err(changed());
         }
         if let Some(uid) = self.owner {
-            super::rename_tab_by_uid(host, uid, &self.draft)?;
+            // check() already ran the collaboration checks in the background.
+            super::rename_tab(host, uid, &self.draft, true)?;
             return Ok(None);
         }
         let target = &checked.target;

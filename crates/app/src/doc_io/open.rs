@@ -1077,6 +1077,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         c.tasks.base_hash_rx = None;
                     }
                     c.doc.collab.wb_base_hash = base_hash;
+                    // The workbook now matches the disk, so earlier refusals no longer apply.
+                    c.doc.collab.host_resume = None;
+                    c.doc.collab.join_backoff = None;
                     c.doc.load.show_load_diag = should_open_load_diag(&wb, &diag);
                     c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                     let old_wb = std::mem::replace(c.wb, *wb);
@@ -1886,6 +1889,8 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             doc.core.tasks.base_hash_rx = None;
                         }
                         doc.state.collab.wb_base_hash = base_hash;
+                        doc.state.collab.host_resume = None;
+                        doc.state.collab.join_backoff = None;
                         doc.state.load.show_load_diag = should_open_load_diag(&wb, &diag);
                         doc.state.load.clear_notice_tag("load_incomplete");
                         doc.state.load.load_diag =

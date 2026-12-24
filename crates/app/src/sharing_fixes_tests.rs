@@ -3687,9 +3687,10 @@ fn collab_join_denied_shows_persistent_notice_stops_auto_share_and_clears_on_joi
         "guest receives NetEvent::Denied for wrong password",
         |p| p[1].net.is_none(),
     );
+    assert!(guest.doc.collab.auto_share, "a denial must not change the user's setting");
     assert!(
-        !guest.doc.collab.auto_share,
-        "deterministic NetEvent::Denied must stop auto_share to prevent 1.9s retry spam"
+        guest.doc.collab.join_backoff.as_ref().is_some_and(|b| b.blocked),
+        "deterministic NetEvent::Denied must stop retrying the same card"
     );
     let notice = guest
         .doc
@@ -3798,7 +3799,7 @@ fn host_heartbeat_lease_lost_demotes_active_and_parked_host_preserving_edits() {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(host.doc.collab.host_heartbeat.is_none());
-    assert!(!host.doc.collab.auto_share);
+    assert!(host.doc.collab.auto_share && host.doc.collab.host_resume.is_some());
     assert!(host.wb.dirty);
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(777.0));
     let notice = host.doc.load.notice.as_ref().expect("collab_lease_lost notice expected");
@@ -3883,7 +3884,7 @@ fn host_heartbeat_lease_lost_demotes_active_and_parked_host_preserving_edits() {
     }
     if let TabSlot::Parked(doc) = &multi.workspace.tabs[0] {
         assert!(doc.state.collab.host_heartbeat.is_none());
-        assert!(!doc.state.collab.auto_share);
+        assert!(doc.state.collab.auto_share && doc.state.collab.host_resume.is_some());
         assert!(doc.core.wb.dirty);
         assert_eq!(doc.core.wb.sheet(0).value(0, 0), Value::Number(888.0));
         assert_eq!(
@@ -3947,7 +3948,7 @@ fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
         "beat_lock must NEVER overwrite a foreign UnreachableButFresh .lock card"
     );
     assert!(host.net.is_none(), "beat_lock must demote when foreign UnreachableButFresh owns .elect");
-    assert!(!host.doc.collab.auto_share);
+    assert!(host.doc.collab.host_resume.is_some(), "resuming must verify the file first");
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(333.0));
     assert_eq!(
         host.doc.load.notice.as_ref().and_then(|n| n.tag),
@@ -3971,6 +3972,7 @@ fn save_requested_queues_manual_save_while_saving_and_rejects_while_opening() {
         quiet: false,
         used_dirty_graph: false,
         host: None,
+        original: None,
     });
     host.sel = (0, 0);
     host.sel_end = (0, 0);
@@ -4543,4 +4545,281 @@ fn parked_lease_lost_host_with_guests_blocks_original_save() {
         &doc.state.collab,
     ));
     guest.leave_session();
+}
+
+fn shared_guest(path: &std::path::Path) -> Box<SheetApp> {
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.workspace.has_open_workbook = true;
+    guest.wb = sheetcore::xlsx::load(path).unwrap();
+    guest.doc.collab.auto_share = true;
+    guest
+}
+
+/// Drives the background discovery of `guest` until `done`, polling `host` alongside.
+fn monitor_until(
+    host: Option<&mut SheetApp>,
+    guest: &mut SheetApp,
+    what: &str,
+    done: impl Fn(&SheetApp) -> bool,
+) {
+    let ctx = egui::Context::default();
+    let mut host = host;
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(guest) {
+        assert!(Instant::now() < end, "{what}: status={}", guest.status);
+        if let Some(h) = host.as_deref_mut() {
+            h.poll_net();
+        }
+        guest.tick_session_monitor(&ctx);
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn password_room(env: &crate::test_env::TestEnv, name: &str) -> (PathBuf, Box<SheetApp>, session_lock::LockInfo) {
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "1");
+    let path = env.path(name);
+    sheetcore::xlsx::save_atomic(&path, &book(50.0)).unwrap();
+    let mut host = shared_guest(&path);
+    host.doc.collab.room_password = "right".into();
+    host.start_host();
+    session_lock::flush_io_queue_bounded();
+    let info = session_lock::read(&path).unwrap();
+    (path, host, info)
+}
+
+fn deny_without_password(host: &mut Box<SheetApp>, guest: &mut Box<SheetApp>, info: &session_lock::LockInfo) {
+    guest.join_lock(info);
+    review_183_poll_until(&mut [host, guest], 8000, "password denied", |p| p[1].net.is_none());
+}
+
+#[test]
+fn typed_room_password_works_first_time_and_keeps_failover() {
+    let env = crate::test_env::TestEnv::new("n1-first-password");
+    let (path, mut host, info) = password_room(&env, "n1.xlsx");
+    let mut guest = shared_guest(&path);
+    deny_without_password(&mut host, &mut guest, &info);
+    assert!(guest.doc.collab.auto_share, "a denial must not change the user's setting");
+    assert!(guest.doc.collab.join_backoff.as_ref().unwrap().blocked);
+
+    guest.dialogs.collab_chart_app.join_addr = info.host.clone();
+    guest.dialogs.collab_chart_app.join_password = "right".into();
+    guest.join_shared();
+    review_183_poll_until(&mut [&mut host, &mut guest], 8000, "first attempt", |p| {
+        p[1].net.is_none() || (p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot)
+    });
+    assert!(guest.doc.collab.joined_doc, "the typed password must be used at once: {}", guest.status);
+    assert!(guest.doc.collab.host_resume.is_none() && guest.doc.collab.join_backoff.is_none());
+
+    host.leave_session();
+    monitor_until(None, &mut guest, "guest takes over", |g| {
+        g.net.as_ref().is_some_and(|n| n.hosting)
+    });
+    guest.leave_session();
+}
+
+#[test]
+fn denied_guest_hosts_after_host_leaves_only_if_file_is_unchanged() {
+    let env = crate::test_env::TestEnv::new("n10-denied-then-free");
+    let (path, mut host, info) = password_room(&env, "n10.xlsx");
+    let mut free = shared_guest(&path);
+    let mut stale = shared_guest(&path);
+    deny_without_password(&mut host, &mut free, &info);
+    deny_without_password(&mut host, &mut stale, &info);
+    assert!(free.shared_source_requires_host());
+    host.leave_session();
+    session_lock::flush_io_queue_bounded();
+
+    monitor_until(None, &mut free, "denied guest reopens the room", |g| {
+        g.net.as_ref().is_some_and(|n| n.hosting)
+    });
+    assert!(!free.shared_source_requires_host(), "hosting unlocks saving");
+    assert!(free.doc.collab.host_resume.is_none());
+    free.leave_session();
+    session_lock::flush_io_queue_bounded();
+
+    sheetcore::xlsx::save_atomic(&path, &book(99.0)).unwrap();
+    monitor_until(None, &mut stale, "stale content is refused", |g| {
+        g.doc.collab.host_resume.as_ref().is_some_and(|r| r.disk_changed)
+    });
+    assert!(stale.net.is_none());
+    assert_eq!(stale.doc.load.notice.as_ref().and_then(|n| n.tag), Some("collab_lease_lost"));
+    assert!(!session_lock::elect_path(&path).exists(), "the election must be released");
+}
+
+#[test]
+fn stale_card_secret_denial_retries_with_the_new_card() {
+    let env = crate::test_env::TestEnv::new("n5-stale-secret");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("n5.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(50.0)).unwrap();
+    let mut host = shared_guest(&path);
+    host.start_host_auto(&path);
+    session_lock::flush_io_queue_bounded();
+    let mut card = session_lock::read(&path).unwrap();
+    assert!(!card.secret.is_empty());
+    card.session = "before-restart".into();
+    card.secret = "secret-before-restart".into();
+    let mut guest = shared_guest(&path);
+    deny_without_password(&mut host, &mut guest, &card);
+    let backoff = guest.doc.collab.join_backoff.as_ref().unwrap();
+    assert!(!backoff.blocked && backoff.failures == 1);
+    monitor_until(Some(&mut host), &mut guest, "joins with the new card", |g| {
+        g.doc.collab.joined_doc && !g.doc.collab.in_snapshot
+    });
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn lease_lost_host_resumes_only_without_successor_and_with_unchanged_file() {
+    let env = crate::test_env::TestEnv::new("n2-lease-resume");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "1");
+    let open = |name: &str| {
+        let path = env.path(name);
+        sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+        let mut host = shared_guest(&path);
+        host.start_host_auto(&path);
+        assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+        host.demote_lost_lease_host("offline");
+        session_lock::flush_io_queue_bounded();
+        assert!(host.net.is_none() && host.doc.collab.auto_share);
+        (path, host)
+    };
+    let (_, mut alone) = open("alone.xlsx");
+    monitor_until(None, &mut alone, "resumes by itself", |h| {
+        h.net.as_ref().is_some_and(|n| n.hosting)
+    });
+    assert!(alone.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("collab_lease_lost")));
+    alone.leave_session();
+
+    let (path, mut changed) = open("changed.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(2.0)).unwrap();
+    monitor_until(None, &mut changed, "changed file is not hosted", |h| {
+        h.doc.collab.host_resume.as_ref().is_some_and(|r| r.disk_changed)
+    });
+    assert!(changed.net.is_none());
+
+    let (path, mut old) = open("taken.xlsx");
+    let mut successor = shared_guest(&path);
+    successor.start_host_auto(&path);
+    session_lock::flush_io_queue_bounded();
+    monitor_until(Some(&mut successor), &mut old, "follows the successor", |h| h.doc.collab.joined_doc);
+    assert!(old.net.as_ref().is_some_and(|n| !n.hosting));
+    old.leave_session();
+    successor.leave_session();
+}
+
+#[test]
+fn failed_auto_join_backs_off_and_does_not_reopen_a_dismissed_notice() {
+    let env = crate::test_env::TestEnv::new("n11-join-error");
+    let path = env.path("n11.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    session_lock::write_session(&path, "127.0.0.1:1", "host", "n11-room", 1).unwrap();
+    let mut card = session_lock::read(&path).unwrap();
+    card.host = "127.0.0.1:notaport".into();
+    card.hosts = vec![card.host.clone()];
+    let mut guest = shared_guest(&path);
+    guest.join_lock(&card);
+    assert_eq!(guest.doc.load.notice.as_ref().and_then(|n| n.tag), Some("collab_join_denied"));
+    assert!(guest.doc.collab.join_backoff.as_ref().unwrap().next_try > Instant::now());
+    guest.doc.load.dismiss_notice();
+    guest.join_lock(&card);
+    assert_eq!(guest.doc.collab.join_backoff.as_ref().unwrap().failures, 2);
+    assert!(guest.doc.load.notice.is_none());
+}
+
+#[test]
+fn discovery_wait_never_locks_saving_for_good() {
+    let env = crate::test_env::TestEnv::new("n4-discovery-wait");
+    let path = env.path("n4.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    let mut a = shared_guest(&path);
+    a.app.autosave = false;
+    a.sel = (0, 0);
+    a.sel_end = (0, 0);
+    a.begin_edit(Some("7".into()));
+    assert!(a.commit_edit(None));
+
+    // Ctrl+S during discovery is kept, not dropped.
+    a.doc.collab.awaiting_initial_discovery = true;
+    a.save(false);
+    assert!(a.tasks.saving.is_none() && a.tasks.manual_save_queued, "{}", a.status);
+
+    // Turning auto collaboration off ends the wait: nothing else would clear it.
+    a.doc.collab.auto_share = false;
+    a.tick_session_monitor(&egui::Context::default());
+    assert!(!a.doc.collab.awaiting_initial_discovery);
+    a.tasks.last_edit = Some(Instant::now() - Duration::from_secs(60));
+    takeover_wait("queued save runs", || {
+        crate::doc_io::save::tick_autosave(&mut *a, None);
+        a.poll_save();
+        a.tasks.saving.is_none() && !a.wb.dirty
+    });
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(7.0));
+
+    // An edited background tab is still discovered.
+    a.doc.collab.auto_share = true;
+    a.doc.collab.awaiting_initial_discovery = true;
+    a.wb.sheets[0].set(0, 0, Cell { value: Value::Number(8.0), formula: None });
+    let uid = a.doc_uid;
+    a.open_in_new_tab(PathBuf::new());
+    let doc = a.workspace.tabs.iter_mut().find_map(|t| match t {
+        TabSlot::Parked(d) if d.core.doc_uid == uid => Some(d),
+        _ => None,
+    });
+    let doc = doc.expect("parked tab");
+    doc.core.wb.dirty = true;
+    assert!(crate::collab_session::parked_tab_needs_failover_monitor(doc));
+}
+
+#[test]
+fn pending_save_decides_path_change_without_resolving_paths() {
+    let (_tx, rx) = mpsc::channel();
+    let source = PathBuf::from(r"\\offline-server\share\Book.xlsx");
+    let mut pending = document_tasks::PendingSave {
+        target: PathBuf::from(r"\\offline-server\share\book.xlsx"),
+        rx,
+        quiet: false,
+        used_dirty_graph: false,
+        host: None,
+        original: Some(source.clone()),
+    };
+    assert!(!pending.changes_path(Some(&source)));
+    assert!(!pending.changes_path(Some(&pending.target.clone())));
+    pending.original = None;
+    assert!(pending.changes_path(Some(&source)));
+    assert!(pending.changes_path(None));
+    assert!(single_instance::same_path_text(&source, std::path::Path::new("//OFFLINE-server/share/book.XLSX")));
+}
+
+#[test]
+fn hosted_save_as_through_an_alias_is_refused_by_the_worker() {
+    let env = crate::test_env::TestEnv::new("n3-alias");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("dir/n3.xlsx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    let mut host = shared_guest(&path);
+    host.start_host_auto(&path);
+    let before = std::fs::read(&path).unwrap();
+    let alias = env.path("dir").join("..").join("dir").join("n3.xlsx");
+    let target = sheetcore::xlsx::SaveTarget::for_workbook(&host.wb, &alias).unwrap();
+    let info = crate::doc_io::save::save_host(&*host);
+    let app = &mut *host;
+    crate::doc_io::save::start_document_save_to(
+        &mut app.wb, &mut app.tasks, None, true, &[], info, 0, None, Some(target), None,
+    )
+    .unwrap();
+    takeover_wait("worker answers", || {
+        host.poll_save();
+        host.tasks.saving.is_none()
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(host.wb.path.as_ref(), Some(&path));
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+    host.leave_session();
 }

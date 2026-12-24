@@ -60,6 +60,20 @@ pub fn same_file_path(a: &Path, b: &Path) -> bool {
     PathComparison::new(b).matches(a)
 }
 
+/// Compare path text only. For the UI thread, where touching a disconnected share can hang;
+/// aliases of one file (mapped drive or UNC) must be checked by a worker.
+pub(crate) fn same_path_text(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    if cfg!(any(windows, target_os = "macos")) {
+        sheetcore::path_norm::eq_nfc_case_insensitive(&a.replace('\\', "/"), &b.replace('\\', "/"))
+    } else {
+        sheetcore::path_norm::eq_nfc(&a, &b)
+    }
+}
+
 // Resolve the requested file at most once per operation, never cache a network
 // path across requests: a symlink or the share behind it may have changed.
 pub(crate) struct PathComparison<'a> {
@@ -94,15 +108,7 @@ impl<'a> PathComparison<'a> {
                 || sheetcore::path_norm::normalize_path_nfc(requested)
                     == sheetcore::path_norm::normalize_path_nfc(&candidate);
         }
-        let a = path.to_string_lossy();
-        let b = self.requested.to_string_lossy();
-        if cfg!(any(windows, target_os = "macos")) {
-            let a_slash = a.replace('\\', "/");
-            let b_slash = b.replace('\\', "/");
-            sheetcore::path_norm::eq_nfc_case_insensitive(&a_slash, &b_slash)
-        } else {
-            sheetcore::path_norm::eq_nfc(&a, &b)
-        }
+        same_path_text(path, self.requested)
     }
 }
 

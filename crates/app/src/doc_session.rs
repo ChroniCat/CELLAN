@@ -133,6 +133,10 @@ pub(crate) enum HostStartPreflightOutcome {
     ElectionBusy {
         mark_auto_join_tried: bool,
     },
+    /// 已抢到选主，但磁盘内容与本机已知版本不同（`changed`）或暂时读不到
+    DiskNotVerified {
+        changed: bool,
+    },
     NoAction,
     Cancelled,
 }
@@ -647,6 +651,7 @@ pub(crate) struct DocCollabState {
     pub(crate) auto_join_tried: Option<PathBuf>,
     /// 自动加入被临时拒绝后的退避；占用卡一变就立即重试
     pub(crate) join_backoff: Option<JoinBackoff>,
+    pub(crate) host_resume: Option<HostResume>,
     /// 打开共享文件后正在等待首次自动发现/加入结果（用于推迟 `refresh_pivots_on_open` 避免入房前私自弄脏工作簿，以及驱动后台打开标签完成首次共享探测）
     pub(crate) awaiting_initial_discovery: bool,
     /// 占用卡上写着的编辑者（没连上时显示在标题栏）
@@ -761,6 +766,24 @@ pub(crate) struct JoinBackoff {
     pub(crate) card: (String, String),
     pub(crate) failures: u32,
     pub(crate) next_try: Instant,
+    /// 该会话已明确拒绝（口令、版本等）。只有换了占用卡或用户手动加入才再试
+    pub(crate) blocked: bool,
+    /// 口令取自占用卡。卡片可能是主持人重启前的旧卡，被拒后值得换卡重试
+    pub(crate) card_secret: bool,
+}
+
+/// 失去主持资格或被拒绝入房后，自动开房前必须核对磁盘。与用户的 `auto_share` 开关相互独立。
+pub(crate) struct HostResume {
+    pub(crate) path: PathBuf,
+    /// 磁盘内容已不是本机所知的版本，不能再用本机内容自动开房
+    pub(crate) disk_changed: bool,
+    pub(crate) next_try: Instant,
+}
+
+impl HostResume {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, disk_changed: false, next_try: Instant::now() }
+    }
 }
 
 /// 已入房的访客更换连接时的核对依据。连接本身可能反复失败，依据必须留到核对完成。
@@ -803,6 +826,7 @@ impl DocCollabState {
             lock_beat: None,
             auto_join_tried: None,
             join_backoff: None,
+            host_resume: None,
             awaiting_initial_discovery: false,
             remote_editor: None,
             room_lost: false,

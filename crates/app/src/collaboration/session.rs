@@ -19,6 +19,8 @@ struct HostStartPreflightRequest {
     takeover_from: Option<String>,
     auto_share_forced: bool,
     my_name: String,
+    /// 自动恢复主持时，赢得选主后还要核对的磁盘摘要
+    verify_digest: Option<String>,
 }
 
 pub(crate) enum HostDemotion<'a> {
@@ -178,6 +180,25 @@ pub(crate) fn run_file_election_preflight(
 }
 
 fn run_host_start_preflight(
+    mut req: HostStartPreflightRequest,
+    cancelled: &AtomicBool,
+) -> HostStartPreflightOutcome {
+    let verify = req.verify_digest.take().zip(req.path.clone());
+    let outcome = elect_host(req, cancelled);
+    // Checked while holding the election, so nobody can host and save in between.
+    if let Some((expected, path)) = verify
+        && matches!(outcome, HostStartPreflightOutcome::ReadyToHost { .. })
+    {
+        let disk = session_lock::file_base_hash(&path);
+        if disk != expected {
+            outcome.release_election_now();
+            return HostStartPreflightOutcome::DiskNotVerified { changed: !disk.is_empty() };
+        }
+    }
+    outcome
+}
+
+fn elect_host(
     req: HostStartPreflightRequest,
     cancelled: &AtomicBool,
 ) -> HostStartPreflightOutcome {
@@ -1135,16 +1156,17 @@ impl SheetApp {
                 }
             }
             HostDemotion::LeaseLost(reason) => {
-                doc.state.collab.auto_share = false;
+                doc.state.collab.host_resume =
+                    doc.core.wb.path.clone().map(crate::doc_session::HostResume::new);
                 if had_guests {
                     doc.core.tasks.autosave_after_detach = Some(false);
                 }
                 doc.state.load.clear_notice_tag("collab_lock_publish_err");
                 let mut detail = if reason.trim().is_empty() {
-                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
+                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，共享盘恢复后，若无人接任且原文件未变，会自动重新共享；也可「另存为」保留副本。".to_string()
                 } else {
                     format!(
-                        "共享盘协作租约已失效（{reason}），已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
+                        "共享盘协作租约已失效（{reason}），已自动停止该后台标签页的共享以防双主持人脑裂。未保存修改已完整保留，共享盘恢复后，若无人接任且原文件未变，会自动重新共享；也可「另存为」保留副本。"
                     )
                 };
                 if had_guests {
@@ -1481,16 +1503,17 @@ impl SheetApp {
                 }
             }
             HostDemotion::LeaseLost(reason) => {
-                self.doc.collab.auto_share = false;
+                self.doc.collab.host_resume =
+                    self.wb.path.clone().map(crate::doc_session::HostResume::new);
                 if had_guests {
                     // 房间里的同事可能随时接任。此时再写原文件会让接任者保存时撞上外部修改。
                     self.tasks.autosave_after_detach = Some(false);
                 }
                 let mut detail = if reason.trim().is_empty() {
-                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。".to_string()
+                    "共享盘协作租约长时间未能续期或已被其他主持人接管，已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，共享盘恢复后，若无人接任且原文件未变，会自动重新共享；也可「另存为」保留副本。".to_string()
                 } else {
                     format!(
-                        "共享盘协作租约已失效（{reason}），已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，请检查共享盘连接后重新协作，或「另存为」保留副本。"
+                        "共享盘协作租约已失效（{reason}），已自动停止当前共享以防双主持人脑裂。本地未保存修改已完整保留，共享盘恢复后，若无人接任且原文件未变，会自动重新共享；也可「另存为」保留副本。"
                     )
                 };
                 if had_guests {
@@ -1688,6 +1711,36 @@ impl SheetApp {
         }
     }
 
+    /// 自动开房前的核对要求：`Ok(None)` 不需核对，`Ok(Some)` 须与磁盘摘要一致，`Err` 本次不开房。
+    fn auto_host_check(&self) -> Result<Option<String>, ()> {
+        let Some(resume) = self
+            .doc
+            .collab
+            .host_resume
+            .as_ref()
+            .filter(|r| self.wb.path.as_ref() == Some(&r.path))
+        else {
+            return Ok(None);
+        };
+        // A running save changes the file before its receipt updates the known digest.
+        if resume.disk_changed
+            || self.tasks.saving.is_some()
+            || std::time::Instant::now() < resume.next_try
+        {
+            return Err(());
+        }
+        match self.wb.try_shared_disk_digest_for_current_path() {
+            Some(digest) => Ok(Some(hex::encode(digest))),
+            None => Err(()),
+        }
+    }
+
+    fn delay_host_resume(&mut self) {
+        if let Some(resume) = self.doc.collab.host_resume.as_mut() {
+            resume.next_try = std::time::Instant::now() + Duration::from_secs(5);
+        }
+    }
+
     fn launch_or_run_host_start(
         &mut self,
         kind: HostStartKind,
@@ -1696,6 +1749,14 @@ impl SheetApp {
         explicit_ctx: Option<egui::Context>,
     ) {
         let path = self.wb.path.clone();
+        let verify_digest = if matches!(kind, HostStartKind::AutoHost | HostStartKind::AutoJoin) {
+            match self.auto_host_check() {
+                Ok(digest) => digest,
+                Err(()) => return,
+            }
+        } else {
+            None
+        };
         let needs_io_preflight = path.is_some()
             || matches!(&kind, HostStartKind::Promote { old_addr, .. } if !old_addr.is_empty());
         let wake_ctx = explicit_ctx.or_else(|| self.async_host_start_wake_ctx());
@@ -1707,6 +1768,7 @@ impl SheetApp {
             takeover_from,
             auto_share_forced: debug_flags::auto_share_forced(),
             my_name: self.app.my_name.clone(),
+            verify_digest,
         };
 
         if !needs_io_preflight || wake_ctx.is_none() {
@@ -1911,9 +1973,25 @@ impl SheetApp {
                     self.doc.collab.auto_join_tried = req_path;
                 }
             }
+            HostStartPreflightOutcome::DiskNotVerified { changed: false } => self.delay_host_resume(),
+            HostStartPreflightOutcome::DiskNotVerified { changed: true } => {
+                if let Some(resume) = self.doc.collab.host_resume.as_mut() {
+                    resume.disk_changed = true;
+                }
+                self.clear_notice_tag("collab_join_denied");
+                self.set_notice(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "原文件已被更新，未自动恢复共享".into(),
+                    detail: "离线期间原文件已有新的保存。请先「另存为」保留本机修改，再重新打开原文件。".into(),
+                    actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                    tag: Some("collab_lease_lost"),
+                    target_doc_uid: Some(self.doc_uid),
+                });
+            }
             HostStartPreflightOutcome::ElectionBusy {
                 mark_auto_join_tried,
             } => {
+                self.delay_host_resume();
                 if mark_auto_join_tried {
                     self.doc.collab.auto_join_tried = req_path;
                 }
@@ -2402,6 +2480,8 @@ impl SheetApp {
                 }
                 self.net = Some(n);
                 self.doc.collab.guest_rejoin = None;
+                self.doc.collab.join_backoff = None;
+                self.doc.collab.host_resume = None;
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
@@ -2597,9 +2677,35 @@ impl SheetApp {
     /// 监视线程发现的占用卡现在是否可以自动加入。同一张卡刚拒绝过时退避，换了卡立即重试。
     fn auto_join_due(&self, info: &session_lock::LockInfo) -> bool {
         self.doc.collab.join_backoff.as_ref().is_none_or(|b| {
-            std::time::Instant::now() >= b.next_try
+            (!b.blocked && std::time::Instant::now() >= b.next_try)
                 || b.card != (info.session.clone(), info.join_spec())
         })
+    }
+
+    /// 登记即将尝试的占用卡。同一张卡保留失败次数，但用户手动重试会解除拒绝状态。
+    fn note_join_attempt(&mut self, info: &session_lock::LockInfo, card_secret: bool) {
+        let card = (info.session.clone(), info.join_spec());
+        let failures = self
+            .doc
+            .collab
+            .join_backoff
+            .as_ref()
+            .filter(|b| b.card == card)
+            .map_or(0, |b| b.failures);
+        self.doc.collab.join_backoff = Some(crate::doc_session::JoinBackoff {
+            card,
+            failures,
+            next_try: std::time::Instant::now(),
+            blocked: false,
+            card_secret,
+        });
+    }
+
+    /// 本次握手使用的是占用卡里的随机密钥，而非用户输入的口令或文件密码。
+    fn uses_card_secret(&self, info: &session_lock::LockInfo) -> bool {
+        !info.secret.trim().is_empty()
+            && self.doc.collab.room_password.trim().is_empty()
+            && self.workbook_open_password_secret().is_empty()
     }
 
     /// 自动加入被临时拒绝：推迟对同一张占用卡的下一次尝试。
@@ -2746,6 +2852,7 @@ impl SheetApp {
             String::new()
         };
         let expected_session = (!info.session.is_empty()).then(|| info.session.clone());
+        self.note_join_attempt(info, self.uses_card_secret(info));
         match net::join_discovered_with_session(
             site,
             self.app.my_name.clone(),
@@ -2762,14 +2869,6 @@ impl SheetApp {
                     n.share_secret.clear();
                 }
                 self.doc.collab.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
-                let card = (info.session.clone(), spec.clone());
-                if self.doc.collab.join_backoff.as_ref().is_none_or(|b| b.card != card) {
-                    self.doc.collab.join_backoff = Some(crate::doc_session::JoinBackoff {
-                        card,
-                        failures: 0,
-                        next_try: std::time::Instant::now(),
-                    });
-                }
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
@@ -2804,7 +2903,11 @@ impl SheetApp {
             }
             Err(e) => {
                 let msg = format!("{} 正在编辑，但连不上 {}（{}）", who, info.host, e);
-                if self.wb.path.is_some() {
+                self.defer_auto_join_after_denial();
+                // 后台仍会退避重试。同一原因只提示一次，用户关掉后不再弹出。
+                if self.wb.path.is_some()
+                    && self.doc.load.announce_once("collab_join_denied", msg.clone())
+                {
                     self.set_collab_join_denied_notice(&msg);
                 }
                 self.status = msg;
@@ -2929,6 +3032,21 @@ impl SheetApp {
     /// 轮询当前活动标签页及所有后台挂起标签页的独立宿主心跳线程状态：
     /// 及时更新防火墙受阻提示，并在脑裂裁决落败时立即安全降级（不丢失未保存改动）。
     pub(crate) fn poll_host_heartbeats(&mut self, ctx: &egui::Context) {
+        // 续期卡在网络调用里时心跳线程无法报告，空闲窗口也不会刷新，须定时回来检查。
+        let next_check = self
+            .doc
+            .collab
+            .host_heartbeat
+            .iter()
+            .chain(self.workspace.tabs.iter().filter_map(|t| match t {
+                TabSlot::Parked(doc) => doc.state.collab.host_heartbeat.as_ref(),
+                TabSlot::Active => None,
+            }))
+            .map(HostHeartbeat::next_lease_check)
+            .min();
+        if let Some(delay) = next_check {
+            ctx.request_repaint_after(delay);
+        }
         // 1) 活动标签页宿主心跳
         let active_host_info = self
             .net
@@ -3189,6 +3307,18 @@ impl SheetApp {
                         doc.state.collab.failover_nonce.wrapping_add(1);
                     doc.state.collab.urgent_failover = false;
                 }
+            }
+        }
+        // 自动协作关闭或已有连接后，不会再有发现结果来清除等待标记，而它会拦住保存和重命名。
+        let settle = |collab: &mut crate::doc_session::DocCollabState, connected: bool| {
+            if connected || !collab.auto_share {
+                collab.awaiting_initial_discovery = false;
+            }
+        };
+        settle(&mut self.doc.collab, self.net.is_some());
+        for tab in &mut self.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                settle(&mut doc.state.collab, doc.core.net.is_some());
             }
         }
         self.poll_host_heartbeats(ctx);
@@ -3653,8 +3783,17 @@ impl SheetApp {
             return;
         }
         // 切换到新的访客标签之前记录原文件对应的身份和凭据；其他邀请只能使用显式传入的房间口令。
+        // 刚输入的口令优先，否则首次加入仍会带着旧口令被拒。
+        let explicit_join_pw = self.dialogs.collab_chart_app.join_password.trim().to_string();
+        let card_secret = explicit_join_pw.is_empty()
+            && matching_lock.as_ref().is_some_and(|info| self.uses_card_secret(info));
         let source = matching_lock.as_ref().map(|info| {
-            (self.wb.title(), self.wb.path.clone(), info.session.clone(), self.join_secret_for(info))
+            let secret = if explicit_join_pw.is_empty() {
+                self.join_secret_for(info)
+            } else {
+                (explicit_join_pw.clone(), true)
+            };
+            (self.wb.title(), self.wb.path.clone(), info.session.clone(), secret)
         });
         // 仅当不是强制新标签、不是外部邀请链接、当前文件没有尚未同步的独立未保存改动，
         // 且文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入；
@@ -3689,7 +3828,6 @@ impl SheetApp {
                 && self.net.is_none()
                 && self.wb.sheets.iter().all(|s| s.used_bounds().is_none()));
         // 加入口令优先级：邀请链接内嵌口令 > 独立加入口令框 `join_password` > 非强制新标签时的当前文档 `room_password`
-        let explicit_join_pw = self.dialogs.collab_chart_app.join_password.trim().to_string();
         let inherited_pw = if !explicit_join_pw.is_empty() {
             explicit_join_pw.clone()
         } else if force_new_tab {
@@ -3749,6 +3887,10 @@ impl SheetApp {
         } else {
             String::new()
         };
+        match matching_lock.as_ref().filter(|_| self.wb.path.is_some()) {
+            Some(info) => self.note_join_attempt(info, card_secret),
+            None => self.doc.collab.join_backoff = None,
+        }
         let mut forwardable = true;
         let join_res = if let Some((title, path, session, (secret, may_forward))) = source {
             forwardable = may_forward;

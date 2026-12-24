@@ -166,6 +166,7 @@ mod audit_store;
 mod audit_ui;
 mod audit_view;
 mod home_page;
+mod host_lease;
 mod backstage_ui;
 mod headless_probes;
 mod doc_io;
@@ -15963,6 +15964,9 @@ struct HostHeartbeatShared {
     office_editor_update: Option<Option<String>>,
     lock_publish_error_update: Option<Option<String>>,
     lease_lost: Option<String>,
+    lease: host_lease::LeaseClock,
+    /// Real time of the last renewal. Unlike `lease`, it keeps counting while the machine sleeps.
+    renewed_at: std::time::Instant,
 }
 
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
@@ -16059,6 +16063,9 @@ impl HostHeartbeat {
         initial_write_immediately: bool,
         interval: std::time::Duration,
     ) -> Self {
+        // Tests shorten the interval; real sessions always use STALE_SECS.
+        let lease_timeout = (interval * 8)
+            .min(std::time::Duration::from_secs(session_lock::STALE_SECS));
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(HostHeartbeatShared {
                 stopped: false,
@@ -16070,6 +16077,8 @@ impl HostHeartbeat {
                 office_editor_update: None,
                 lock_publish_error_update: None,
                 lease_lost: None,
+                lease: host_lease::LeaseClock::new(lease_timeout, host_lease::awake_now()),
+                renewed_at: std::time::Instant::now(),
             }),
             std::sync::Condvar::new(),
         ));
@@ -16092,12 +16101,9 @@ impl HostHeartbeat {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
-            let mut last_lease_ok = std::time::Instant::now();
             let mut first_publish_err: Option<std::time::Instant> = None;
             let mut reported_publish_err: Option<String> = None;
             let mut retry_soon = false;
-            let lease_timeout = (interval * 8)
-                .min(std::time::Duration::from_secs(session_lock::STALE_SECS));
             // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
             // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
             let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
@@ -16107,33 +16113,35 @@ impl HostHeartbeat {
                                        reason: String,
                                        had_blocked: bool,
                                        had_publish_err: bool| {
-                drop(write_guard);
-                if !is_stopped(&worker_shared, &net_alive) {
-                    session_lock::remove_for_session(&worker_path, &worker_session);
-                    session_lock::release_election_for(&worker_path, &worker_session);
-                }
+                // Tell the UI first: the clean-up below may hang on the same dead share.
                 let wake = {
                     let (lock, _) = &*worker_shared;
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.lease.end_beat();
                     if g.stopped
                         || net_alive
                             .as_ref()
                             .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
                     {
-                        return;
+                        None
+                    } else {
+                        g.lease_lost = Some(reason);
+                        if had_blocked {
+                            g.fw_blocked_update = Some(None);
+                        }
+                        if had_publish_err {
+                            g.lock_publish_error_update = Some(None);
+                        }
+                        g.wake_ctx.clone()
                     }
-                    g.lease_lost = Some(reason);
-                    if had_blocked {
-                        g.fw_blocked_update = Some(None);
-                    }
-                    if had_publish_err {
-                        g.lock_publish_error_update = Some(None);
-                    }
-                    g.wake_ctx.clone()
                 };
                 if let Some(ctx) = wake {
                     ctx.request_repaint();
                 }
+                drop(write_guard);
+                // Both calls touch only this session's own card and election record.
+                session_lock::remove_for_session(&worker_path, &worker_session);
+                session_lock::release_election_for(&worker_path, &worker_session);
                 let (lock, cvar) = &*worker_shared;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !g.stopped
@@ -16154,12 +16162,13 @@ impl HostHeartbeat {
                     let dead_net = net_alive
                         .as_ref()
                         .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire));
+                    let wait_from = host_lease::awake_now();
+                    let wait = if retry_soon {
+                        std::time::Duration::from_millis(500).min(interval)
+                    } else {
+                        interval
+                    };
                     if !do_beat_now && !g.stopped && !dead_net && !g.wake_now {
-                        let wait = if retry_soon {
-                            std::time::Duration::from_millis(500).min(interval)
-                        } else {
-                            interval
-                        };
                         let (g2, _) = cvar
                             .wait_timeout(g, wait)
                             .unwrap_or_else(|e| e.into_inner());
@@ -16174,10 +16183,23 @@ impl HostHeartbeat {
                     }
                     g.wake_now = false;
                     do_beat_now = false;
+                    let now = host_lease::awake_now();
+                    g.lease.begin_beat(now, now.saturating_sub(wait_from), wait);
                     g.user_name.clone()
                 };
 
                 let peer_count = peer_counter.as_ref().map(|f| f().max(1)).unwrap_or(1);
+
+                // Peers count real time, sleep included. After that long they may have elected a
+                // successor, so this host yields to any live one instead of using the tiebreak.
+                let superseded = host_lease::may_have_successor(
+                    worker_shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .renewed_at
+                        .elapsed(),
+                );
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不覆写外部 `UnreachableButFresh` 占用卡；按房间人数优先 + 确定性时间/会话号裁决。
@@ -16190,7 +16212,7 @@ impl HostHeartbeat {
                 }) {
                     match probe_cache.probe_host_for_file(&worker_path, existing) {
                         session_lock::HostLiveness::Reachable => {
-                            if !session_lock::wins_tiebreak_with_peers(
+                            if superseded || !session_lock::wins_tiebreak_with_peers(
                                 started_ms,
                                 &worker_session,
                                 Some(peer_count),
@@ -16206,6 +16228,7 @@ impl HostHeartbeat {
                                     {
                                         return;
                                     }
+                                    g.lease.end_beat();
                                     g.conflict_winner = Some(existing.clone());
                                     if last_blocked.is_some() {
                                         g.fw_blocked_update = Some(None);
@@ -16236,7 +16259,7 @@ impl HostHeartbeat {
                         session_lock::HostLiveness::UnreachableButFresh => {
                             let foreign_owns_elect =
                                 session_lock::election_owned_by_card(&worker_path, existing);
-                            let foreign_wins_tiebreak = !session_lock::wins_tiebreak_with_peers(
+                            let foreign_wins_tiebreak = superseded || !session_lock::wins_tiebreak_with_peers(
                                 started_ms,
                                 &worker_session,
                                 Some(peer_count),
@@ -16318,7 +16341,11 @@ impl HostHeartbeat {
                 }
                 let mut publish_err_update: Option<Option<String>> = None;
                 if publish_ok && elect_ok {
-                    last_lease_ok = std::time::Instant::now();
+                    {
+                        let mut g = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        g.renewed_at = std::time::Instant::now();
+                        g.lease.renewed(host_lease::awake_now());
+                    }
                     first_publish_err = None;
                     retry_soon = false;
                     if reported_publish_err.take().is_some() {
@@ -16327,7 +16354,13 @@ impl HostHeartbeat {
                 } else {
                     let err_msg = publish_err_msg
                         .unwrap_or_else(|| "无法续期共享目录选主租约（.elect）".to_string());
-                    if last_lease_ok.elapsed() >= lease_timeout {
+                    let expired = worker_shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .lease
+                        .expired(host_lease::awake_now());
+                    if expired {
                         let reason = if skip_publish {
                             err_msg
                         } else {
@@ -16368,6 +16401,7 @@ impl HostHeartbeat {
                     {
                         return;
                     }
+                    g.lease.end_beat();
                     let mut changed = false;
                     if blocked != last_blocked {
                         last_blocked = blocked.clone();
@@ -16429,8 +16463,17 @@ impl HostHeartbeat {
     }
 
     pub(crate) fn take_status(&self) -> HostHeartbeatStatus {
+        self.take_status_at(host_lease::awake_now())
+    }
+
+    fn take_status_at(&self, now: std::time::Duration) -> HostHeartbeatStatus {
         let (lock, _) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.stopped && g.lease_lost.is_none() && g.conflict_winner.is_none() && g.lease.stuck(now) {
+            // The stuck call may still succeed later. A stopped thread withdraws what it wrote.
+            g.stopped = true;
+            g.lease_lost = Some("共享盘长时间没有响应，已自动退出主持以防止双主冲突".into());
+        }
         HostHeartbeatStatus {
             conflict_winner: g.conflict_winner.take(),
             fw_blocked_update: g.fw_blocked_update.take(),
@@ -16438,6 +16481,16 @@ impl HostHeartbeat {
             lock_publish_error_update: g.lock_publish_error_update.take(),
             lease_lost: g.lease_lost.take(),
         }
+    }
+
+    /// Delay until the UI thread must check again for a renewal stuck in a network call.
+    pub(crate) fn next_lease_check(&self) -> std::time::Duration {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lease
+            .next_check(host_lease::awake_now())
     }
 
     /// 只发停止信号、不等待。关窗时先通知全部心跳，再逐个 `stop()`，等待时间就不会按标签数累加。
@@ -21525,11 +21578,20 @@ mod lock_host_ocr_tests {
         let reason = lease_lost.expect("HostHeartbeat must emit lease_lost after sustained failure");
         assert!(!reason.is_empty());
 
-        // WriteGuard must already be dropped once lease_lost is emitted.
-        assert!(
-            std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
-            "WriteGuard must be released upon lease self-fence"
-        );
+        // The signal comes before any clean-up I/O, so the guard follows a moment later.
+        let writable = |path: &std::path::Path| {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if std::fs::OpenOptions::new().write(true).open(path).is_ok() {
+                    return true;
+                }
+                if Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(writable(&path), "WriteGuard must be released upon lease self-fence");
 
         // Even after the filesystem recovers and trigger_now() is called, the self-fenced
         // heartbeat must never resurrect `.lock` or `.elect`.
@@ -21542,6 +21604,58 @@ mod lock_host_ocr_tests {
         );
         assert!(!session_lock::elect_path(&path).exists());
         hb.stop();
+    }
+
+    #[test]
+    fn host_waking_after_its_lease_lapsed_yields_to_the_live_successor() {
+        let env = test_env::TestEnv::new("n2-successor-after-sleep");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        for lapsed in [false, true] {
+            let path = env.path(if lapsed { "lapsed.xlsx" } else { "current.xlsx" });
+            std::fs::write(&path, b"workbook").unwrap();
+            // The other card started later, so the plain tiebreak would favour this host.
+            session_lock::write_session(&path, &addr, "successor", "sess-new", 2000).unwrap();
+            let mut hb = HostHeartbeat::start_with_interval(
+                path.clone(), 7878, "old host".into(), "sess-old".into(), 1000,
+                "s".into(), None, None, None, false, Duration::from_secs(3600),
+            );
+            if lapsed {
+                hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+            }
+            hb.trigger_now();
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut yielded = false;
+            while !yielded && hb.beats() == 0 {
+                assert!(Instant::now() < end);
+                yielded = hb.take_status().conflict_winner.is_some();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(yielded, lapsed);
+            let owner = session_lock::read(&path).unwrap().session;
+            assert_eq!(owner, if lapsed { "sess-new" } else { "sess-old" });
+            hb.stop();
+        }
+    }
+
+    #[test]
+    fn stuck_renewal_is_reported_by_the_ui_thread_and_stops_the_heartbeat() {
+        let env = test_env::TestEnv::new("n6-stuck-renewal");
+        let path = env.path("n6.xlsx");
+        std::fs::write(&path, b"workbook").unwrap();
+        let mut hb = HostHeartbeat::start_with_interval(
+            path.clone(), 7878, "host".into(), "sess-n6".into(), session_lock::now_ms(),
+            "s".into(), None, None, None, false, Duration::from_secs(3600),
+        );
+        let now = host_lease::awake_now();
+        // The thread sits in a renewal that never returned.
+        hb.shared.0.lock().unwrap().lease.begin_beat(now, Duration::ZERO, Duration::ZERO);
+        assert!(hb.take_status_at(now + Duration::from_secs(19)).lease_lost.is_none());
+        assert!(hb.take_status_at(now + Duration::from_secs(21)).lease_lost.is_some());
+        assert!(hb.shared.0.lock().unwrap().stopped, "a late reply must not publish the card again");
+        assert!(hb.take_status_at(now + Duration::from_secs(60)).lease_lost.is_none());
+        hb.stop();
+        assert!(session_lock::read(&path).is_none());
     }
 
     #[test]
@@ -21608,11 +21722,12 @@ mod lock_host_ocr_tests {
             "sess-foreign",
             "foreign .lock must remain intact"
         );
+        // stop() joins the thread, which releases the guard before it exits.
+        hb.stop();
         assert!(
             std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
-            "WriteGuard must be released immediately on foreign UnreachableButFresh self-fence"
+            "WriteGuard must be released on foreign UnreachableButFresh self-fence"
         );
-        hb.stop();
     }
 
     #[test]
