@@ -32,6 +32,7 @@ pub(crate) fn open(host: &mut impl DocIoHost) {
 pub(crate) fn new_document(host: &mut impl DocIoHost) {
     let has_open = host.io_mut().0.workspace.has_open_workbook;
     if !has_open {
+        let old_uid = host.io_ref().0.doc_uid;
         host.detach_session_for_navigation();
         {
             let (c, _) = host.io_mut();
@@ -42,6 +43,7 @@ pub(crate) fn new_document(host: &mut impl DocIoHost) {
         }
         tabs::install_blank_doc_state(host, Workbook::new_blank());
         host.reset_editor_state();
+        host.forget_closed_doc_caches(old_uid);
         let uid = {
             let (c, _) = host.io_mut();
             c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
@@ -487,11 +489,14 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
     }
     let is_delimited_text = delimited_extension(&path) && !has_workbook_signature(&path);
     if is_delimited_text {
+        let old_uid = host.io_ref().0.doc_uid;
         host.reset_editor_state();
+        host.forget_closed_doc_caches(old_uid);
         let uid = {
             let (c, a) = host.io_mut();
             *c.tasks = Box::default();
-            *c.wb = Workbook::new_blank();
+            let old_wb = std::mem::replace(c.wb, Workbook::new_blank());
+            drop_large_workbook_and_collect(old_wb);
             if let Some(stem) = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1061,8 +1066,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     eprintln!("[open] editable {:.3}s", since_start());
                 }
                 // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
-                let (new_uid, reveal_probe, wb_path, aux_pending) = {
+                let (old_uid, new_uid, reveal_probe, wb_path, aux_pending) = {
                     let (c, a) = host.io_mut();
+                    let old_uid = *c.doc_uid;
                     c.tasks.busy = false;
                     c.tasks.open_label = None;
                     c.tasks.clear_open_ctrl();
@@ -1137,12 +1143,15 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.doc.analysis.views.clear();
                     c.doc.analysis.view_active = None;
                     (
+                        old_uid,
                         *c.doc_uid,
                         reveal_probe,
                         c.wb.path.clone(),
                         c.tasks.open_aux_pending,
                     )
                 };
+                host.invalidate_caches_on_doc_switch();
+                host.forget_closed_doc_caches(old_uid);
                 host.clear_notice_tag("load_incomplete");
                 host.ai_sync_sandbox_mounts(new_uid);
                 if let Some(reveal) = reveal_probe {
@@ -1845,6 +1854,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     let mut recent_updates: Vec<Vec<PathBuf>> = Vec::new();
     let mut duplicates = Vec::new();
     let mut parked_auto_join: Vec<u64> = Vec::new();
+    let mut loaded_parked_uids: Vec<u64> = Vec::new();
     {
         let (c, a) = host.io_mut();
         for tab in &mut c.workspace.tabs {
@@ -1897,6 +1907,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
+                        loaded_parked_uids.push(doc.core.doc_uid);
                         let local_pos = doc
                             .core
                             .wb
@@ -2235,6 +2246,9 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                 doc.core.tasks.open_recalc_revs.clear();
             }
         }
+    }
+    for uid in loaded_parked_uids {
+        host.forget_closed_doc_caches(uid);
     }
     for uid in duplicates {
         finish_duplicate_open(host, uid);

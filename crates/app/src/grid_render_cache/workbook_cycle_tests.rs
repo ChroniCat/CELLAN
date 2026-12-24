@@ -35,6 +35,20 @@ fn make_file(path: &Path, rows: u32, id: u32) {
             },
         );
     }
+    // Exercise CfStatsWorker (> 8_192 stat_area) alongside retained grid and diagnostics caches.
+    sheet.cf.blocks.push(sheetcore::cf::CfBlock {
+        ranges: vec![(0, 0, rows.max(10_000) - 1, 0)],
+        rules: vec![sheetcore::cf::CfRule {
+            priority: 1,
+            stop: false,
+            kind: sheetcore::cf::CfKind::bar_default(
+                [99, 142, 198],
+                sheetcore::cf::Cfvo::min(),
+                sheetcore::cf::Cfvo::max(),
+            ),
+        }],
+        pivot: false,
+    });
     xlsx::save(path, &book).unwrap();
 }
 
@@ -129,6 +143,8 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
     app.app.autosave = false;
     app.app.prefs.name_onboarded = true;
     let mut seen = std::collections::HashSet::new();
+    let mut baseline_threads: Option<u32> = None;
+    let mut cf_worker_queue_ptr: Option<usize> = None;
     for cycle in 0..=cycles {
         let start = Instant::now();
         open_all(&mut app, &paths);
@@ -137,24 +153,60 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
         for (i, path) in paths.iter().enumerate() {
             app.switch_tab(i);
             render_tab_frame(&mut app, &ctx);
-            // A sheet with formulas schedules diagnostics asynchronously. Switch only
-            // once its result is cacheable, otherwise we would just test cancellation.
+            // A sheet with formulas and large CF rules schedules diagnostics and CfStatsWorker
+            // asynchronously. Wait for both to settle so their caches actually populate and hold
+            // sheet/page references before we test full eviction on close.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while app.caches.diagnostics.is_busy() {
-                assert!(Instant::now() < deadline, "diagnostics stalled on tab {i}");
+            while app.caches.diagnostics.is_busy()
+                || app
+                    .caches
+                    .cf_inputs
+                    .cf_worker
+                    .as_ref()
+                    .is_some_and(|w| w.in_flight.is_some())
+                || app.caches.cf_inputs.cf_stats_deferred.is_some()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "diagnostics/cf_worker stalled on tab {i}"
+                );
                 std::thread::sleep(Duration::from_millis(5));
                 app.refresh_diagnostics(&ctx);
+                if app
+                    .caches
+                    .cf_inputs
+                    .cf_worker
+                    .as_ref()
+                    .is_some_and(|w| w.in_flight.is_some())
+                    || app.caches.cf_inputs.cf_stats_deferred.is_some()
+                {
+                    render_tab_frame(&mut app, &ctx);
+                }
+            }
+            if let Some(worker) = app.caches.cf_inputs.cf_worker.as_ref() {
+                let q_ptr = Arc::as_ptr(&worker.queue) as usize;
+                let expected = *cf_worker_queue_ptr.get_or_insert(q_ptr);
+                assert_eq!(
+                    q_ptr, expected,
+                    "CfStatsWorker must be reused across workbook cycles without leaking threads"
+                );
             }
             verify_tab(&app, path, rows, i as u32 + 1);
+            let head = app.wb.sheet(0).get_view(0, 1).unwrap();
             let tail = app.wb.sheet(0).get_view(rows - 1, 1).unwrap();
             assert!(seen.insert(app.doc_uid), "document identity reused");
             refs.push((
                 app.doc_uid,
                 Arc::downgrade(&app.wb.pivot_cache_base),
                 Arc::downgrade(&app.doc.calc.deps),
+                Arc::downgrade(head.formula_arc().unwrap()),
                 Arc::downgrade(tail.formula_arc().unwrap()),
             ));
         }
+        assert!(
+            cf_worker_queue_ptr.is_some(),
+            "large CF rule (> 8_192 stat_area) must exercise CfStatsWorker"
+        );
         check_cache(&app, refs[0].0, true);
         check_cache(&app, refs[1].0, true);
         let prior =
@@ -188,7 +240,9 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
         assert!(matches!(app.workspace.tabs.as_slice(), [TabSlot::Active]));
         assert!(!app.workspace.has_open_workbook && app.workspace.show_start);
         assert!(!seen.contains(&app.doc_uid));
+        assert!(app.caches.cf_inputs.grid.cells.is_empty());
         assert!(app.caches.cf_inputs.sheet_lru.is_empty());
+        assert!(app.caches.normal_page_breaks.base_axes.borrow().is_none());
         assert!(
             app.caches
                 .normal_page_breaks
@@ -196,6 +250,7 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
                 .borrow()
                 .is_empty()
         );
+        assert!(app.caches.normal_page_breaks.compare_cf_inputs.is_none());
         assert!(app.wb.path.is_none() && !app.wb.dirty && !app.tasks.has_io());
         assert_eq!(app.undo.depth(), (0, 0));
         assert!(!app.tasks.has_pending_calculation(app.doc.calc.deps_pending));
@@ -210,8 +265,11 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
             let jobs = recalc_sched::workload();
             let live = refs
                 .iter()
-                .filter(|(_, wb, deps, tail)| {
-                    wb.strong_count() != 0 || deps.strong_count() != 0 || tail.strong_count() != 0
+                .filter(|(_, wb, deps, head, tail)| {
+                    wb.strong_count() != 0
+                        || deps.strong_count() != 0
+                        || head.strong_count() != 0
+                        || tail.strong_count() != 0
                 })
                 .count();
             if live == 0 && jobs.queued == 0 && jobs.running == 0 && jobs.snapshots == 0 {
@@ -234,6 +292,16 @@ fn reopen_three_xlsx_releases_documents_after_each_cycle() {
         };
         let drain_ms = drain.elapsed().as_millis();
         let resources = shared_perf_tests::process_resources().unwrap();
+        if cycle == 0 {
+            baseline_threads = Some(resources.threads);
+        } else if let Some(base) = baseline_threads {
+            // Allow minor OS thread-pool/concurrent-test jitter without tolerating per-cycle leaks.
+            assert!(
+                resources.threads <= base + 4,
+                "cycle {cycle}: thread count grew from baseline {base} to {}",
+                resources.threads
+            );
+        }
         println!(
             "WORKBOOK_CYCLE {}",
             serde_json::json!({

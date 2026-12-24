@@ -9,7 +9,11 @@ use sheetcore::{
     Sheet, Workbook,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{mpsc, Arc};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 pub(crate) type MergeRect = (u32, u32, u32, u32);
 
@@ -214,6 +218,7 @@ impl Default for PageBreaks {
 impl PageBreaks {
     pub(crate) fn invalidate_layout_and_pivot_caches(&mut self) {
         self.source = None;
+        self.lines = Arc::new((Vec::new(), Vec::new()));
         self.font_scan_lru.clear();
         *self.base_axes.borrow_mut() = None;
         self.base_axes_lru.borrow_mut().clear();
@@ -245,6 +250,7 @@ impl PageBreaks {
     /// while resetting active single-doc layout caches.
     pub(crate) fn on_doc_switch(&mut self) {
         self.source = None;
+        self.lines = Arc::new((Vec::new(), Vec::new()));
         if let Some(prev) = self.base_axes.borrow_mut().take() {
             let mut lru = self.base_axes_lru.borrow_mut();
             if let Some(pos) = lru.iter().position(|b| b.sheet_id == prev.sheet_id) {
@@ -282,14 +288,37 @@ impl PageBreaks {
 
     pub(crate) fn forget_document(&mut self, doc_uid: u64) {
         self.font_scan_lru.retain(|(uid, _)| *uid != doc_uid);
-        self.base_axes_lru.get_mut().retain(|entry| entry.doc_uid != doc_uid);
+        if self
+            .base_axes
+            .get_mut()
+            .as_ref()
+            .is_some_and(|entry| entry.doc_uid == doc_uid)
+        {
+            *self.base_axes.get_mut() = None;
+        }
+        self.base_axes_lru
+            .get_mut()
+            .retain(|entry| entry.doc_uid != doc_uid);
+        if let Some(cmp_inputs) = self.compare_cf_inputs.as_mut() {
+            cmp_inputs.forget_document(doc_uid);
+        }
     }
 
     pub(crate) fn reset_compare_cache(&mut self) {
-        self.compare_cf_inputs = None;
-        self.compare_cf_stats = cf::CfStats::default();
+        if let Some(mut inputs) = self.compare_cf_inputs.take() {
+            inputs.cancel_cf_worker_in_flight();
+            crate::recalc_sched::dispose_large_value(inputs);
+        }
+        let old_stats = std::mem::take(&mut self.compare_cf_stats);
+        if old_stats.is_heavy() {
+            crate::recalc_sched::dispose_large_value(old_stats);
+        }
         self.compare_cf_gen = u64::MAX;
-        self.compare_cf_cache = None;
+        if let Some(old_cache) = self.compare_cf_cache.take()
+            && (old_cache.1.len() > 256 || old_cache.2.len() > 256)
+        {
+            crate::recalc_sched::dispose_large_value(old_cache);
+        }
     }
     pub fn get(&mut self, sheet: &Sheet) -> Arc<(Vec<f32>, Vec<f32>)> {
         // Large explicit print areas are clamped to used bounds by page_breaks.
@@ -1540,10 +1569,21 @@ impl RetainedGridCache {
     pub fn mark_cells_dirty(&mut self, cells: impl IntoIterator<Item = (u32, u32)>) {
         const GRANULAR_DIRTY_CAP: usize = 64;
         let mut dirty_rows: Vec<u32> = Vec::new();
+        let mut bulk_overflow = false;
+        let mut iter_steps = 0usize;
         for (r, c) in cells {
+            iter_steps += 1;
+            if iter_steps > GRANULAR_DIRTY_CAP * 4 {
+                bulk_overflow = true;
+                break;
+            }
             let removed_snap = self.cells.remove(&(r, c)).map(|p| p.cell_snap);
             self.rich_fps.remove(&(r, c));
             if !dirty_rows.contains(&r) {
+                if dirty_rows.len() >= GRANULAR_DIRTY_CAP {
+                    bulk_overflow = true;
+                    break;
+                }
                 dirty_rows.push(r);
             }
             if !self.pending_dirty_overflow {
@@ -1556,6 +1596,8 @@ impl RetainedGridCache {
                         self.pending_dirty_overflow = true;
                         self.pending_dirty_coords.clear();
                         self.pending_dirty_rows.clear();
+                        bulk_overflow = true;
+                        break;
                     } else {
                         self.pending_dirty_coords.push((r, c, removed_snap));
                         if !self.pending_dirty_rows.contains(&r) {
@@ -1563,9 +1605,29 @@ impl RetainedGridCache {
                         }
                     }
                 }
+            } else if iter_steps > GRANULAR_DIRTY_CAP {
+                bulk_overflow = true;
+                break;
             }
         }
-        if dirty_rows.is_empty() {
+        if iter_steps == 0 {
+            return;
+        }
+        if bulk_overflow {
+            // Bulk edit fast path: avoid O(N·R + |cells|·R) quadratic scans and
+            // 500k-item off-screen invalidation loops when only a viewport-sized
+            // subset of prepared cells is retained.
+            self.pending_dirty_overflow = true;
+            self.pending_dirty_coords.clear();
+            self.pending_dirty_rows.clear();
+            self.cells.clear();
+            self.rich_fps.clear();
+            self.row_occupied_cols.clear();
+            self.shrink_row_occupied_cols();
+            self.row_dirty_rev.clear();
+            self.content_rev = self.content_rev.wrapping_add(1);
+            self.row_neighbors_dirty_rev = self.content_rev;
+            self.invalidate_viewport();
             return;
         }
         for &r in &dirty_rows {
@@ -1830,6 +1892,8 @@ impl RetainedGridCache {
 
 // ===== 大范围条件格式统计后台异步 Worker（防止百万行色阶/数据条单格编辑卡死渲染帧） =====
 
+const CF_EDIT_BURST_DEFER: std::time::Duration = std::time::Duration::from_millis(80);
+
 struct CfStatsJob {
     doc_uid: u64,
     sheet_id: u64,
@@ -1841,13 +1905,9 @@ struct CfStatsJob {
     calc_wb: Option<Workbook>,
     /// 跨表/命名区域或强制刷新时强制重算 `formula_cfvos`（即使本表 `cell_version()` 未变化）。
     force_formula_cfvos: bool,
+    cancel: Arc<AtomicBool>,
     wake: egui::Context,
     reply: mpsc::Sender<CfStatsDone>,
-}
-
-enum CfStatsRequest {
-    Refresh(Box<CfStatsJob>),
-    Forget(u64),
 }
 
 struct CfStatsDone {
@@ -1864,21 +1924,8 @@ struct CfStatsCache {
 }
 
 impl CfStatsCache {
-    fn coalesce(&mut self, batch: impl Iterator<Item = CfStatsRequest>) -> Option<Box<CfStatsJob>> {
-        let mut next = None;
-        for request in batch {
-            match request {
-                // As before, only the most recent viewport still needs a result.
-                CfStatsRequest::Refresh(job) => next = Some(job),
-                CfStatsRequest::Forget(uid) => {
-                    self.sheets.retain(|(doc, _, _)| *doc != uid);
-                    if next.as_ref().is_some_and(|job| job.doc_uid == uid) {
-                        next = None;
-                    }
-                }
-            }
-        }
-        next
+    fn forget(&mut self, uid: u64) {
+        self.sheets.retain(|(doc, _, _)| *doc != uid);
     }
 
     fn for_sheet(&mut self, doc_uid: u64, sheet_id: u64) -> &mut cf::CfStats {
@@ -1898,6 +1945,38 @@ impl CfStatsCache {
     }
 }
 
+#[derive(Default)]
+struct CfStatsQueue {
+    /// Pending document evictions (always applied BEFORE popping `latest`).
+    forgets: Vec<u64>,
+    /// Bounded single-slot latest-wins pending refresh job.
+    latest: Option<Box<CfStatsJob>>,
+    /// Currently executing job's `(doc_uid, cancel)` for cooperative cancellation.
+    active: Option<(u64, Arc<AtomicBool>)>,
+    shutdown: bool,
+    #[cfg(test)]
+    thread_name: Option<String>,
+    #[cfg(test)]
+    exited: bool,
+    #[cfg(test)]
+    submit_count: u64,
+}
+
+impl CfStatsQueue {
+    fn drain_into(&mut self, cache: &mut CfStatsCache) -> Option<Box<CfStatsJob>> {
+        self.active = None;
+        let forgets = std::mem::take(&mut self.forgets);
+        for uid in forgets {
+            cache.forget(uid);
+        }
+        let job = self.latest.take();
+        if let Some(ref j) = job {
+            self.active = Some((j.doc_uid, j.cancel.clone()));
+        }
+        job
+    }
+}
+
 struct CfStatsInFlight {
     doc_uid: u64,
     sheet_id: u64,
@@ -1906,7 +1985,7 @@ struct CfStatsInFlight {
 }
 
 struct CfStatsWorker {
-    tx: mpsc::Sender<CfStatsRequest>,
+    queue: Arc<(Mutex<CfStatsQueue>, Condvar)>,
     // Dropping this job's receiver also rejects results arriving after its document closed.
     reply: Option<(u64, mpsc::Receiver<CfStatsDone>)>,
     in_flight: Option<CfStatsInFlight>,
@@ -1914,32 +1993,70 @@ struct CfStatsWorker {
 
 impl CfStatsWorker {
     fn new() -> Self {
-        let (tx, jobs) = mpsc::channel();
-        std::thread::spawn(move || {
+        let queue = Arc::new((Mutex::new(CfStatsQueue::default()), Condvar::new()));
+        let q = queue.clone();
+        crate::bg_gate::spawn_named("cellan-cf-stats", move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            let (lock, cvar) = &*q;
+            #[cfg(test)]
+            {
+                let name = std::thread::current().name().map(str::to_owned);
+                lock.lock().unwrap_or_else(|e| e.into_inner()).thread_name = name;
+            }
             let mut cache = CfStatsCache::default();
-            while let Ok(first) = jobs.recv() {
-                let batch = std::iter::once(first).chain(jobs.try_iter());
-                let Some(mut job) = cache.coalesce(batch) else { continue };
+            loop {
+                let (forgets, job) = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active = None;
+                    while guard.forgets.is_empty() && guard.latest.is_none() && !guard.shutdown {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    let forgets = std::mem::take(&mut guard.forgets);
+                    let job = guard.latest.take();
+                    if let Some(ref j) = job {
+                        guard.active = Some((j.doc_uid, j.cancel.clone()));
+                    }
+                    (forgets, job)
+                };
+                for uid in forgets {
+                    cache.forget(uid);
+                }
+                let Some(mut job) = job else { continue };
+                if job.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
                 job.snapshot.cf = job.cf.clone();
                 let stats = cache.for_sheet(job.doc_uid, job.sheet_id);
                 let prev_render = stats.clone_for_render();
-                let changed = if let Some(ref calc_wb) = job.calc_wb {
+                let completed = if let Some(ref calc_wb) = job.calc_wb {
                     let mut formulas = sheetcore::formula::RuleFormulas::default();
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
                     let si = job.sheet_idx;
-                    cf::refresh_stats_with_eval_opts(
+                    cf::refresh_stats_with_eval_opts_cancellable(
                         &job.snapshot,
                         stats,
                         |f, r0, c0| {
                             eval_cfvo_formula_with(calc_wb, si, &mut formulas, &mut calc, f, r0, c0)
                         },
                         job.force_formula_cfvos,
+                        &job.cancel,
                     )
                 } else {
-                    cf::refresh_stats(&job.snapshot, stats)
+                    cf::refresh_stats_cancellable(&job.snapshot, stats, &job.cancel)
                 };
+                let Some(changed) = completed else {
+                    // Cancelled before commit: prior `cache.sheets` stats remain intact.
+                    continue;
+                };
+                // Keep `visual_rev` consistent with committed `stats` even if cancelled right after commit.
                 if stats.visual_rev() == 0 || (changed && !prev_render.visual_eq(stats)) {
                     stats.bump_visual_rev();
+                }
+                if job.cancel.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let done = CfStatsDone {
                     sheet_id: job.sheet_id,
@@ -1951,8 +2068,32 @@ impl CfStatsWorker {
                     job.wake.request_repaint();
                 }
             }
+            drop(cache);
+            #[cfg(test)]
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.exited = true;
+                cvar.notify_all();
+            }
         });
-        Self { tx, reply: None, in_flight: None }
+        Self { queue, reply: None, in_flight: None }
+    }
+
+    #[cfg(test)]
+    fn new_detached() -> Self {
+        Self {
+            queue: Arc::new((Mutex::new(CfStatsQueue::default()), Condvar::new())),
+            reply: None,
+            in_flight: None,
+        }
+    }
+
+    fn drain_reply_to_disposal(&mut self) {
+        if let Some((_, rx)) = self.reply.take()
+            && let Ok(done) = rx.try_recv()
+        {
+            crate::recalc_sched::dispose_large_value(done);
+        }
     }
 
     fn submit_with_wb(
@@ -1966,6 +2107,7 @@ impl CfStatsWorker {
     ) -> bool {
         let sh = wb.sheet(sheet_idx);
         let (reply, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         let job = Box::new(CfStatsJob {
             doc_uid,
             sheet_id: sh.identity,
@@ -1975,12 +2117,34 @@ impl CfStatsWorker {
             snapshot: sh.search_snapshot(),
             calc_wb: has_formula_cfvo.then(|| wb.clone_for_calc()),
             force_formula_cfvos,
+            cancel,
             wake: ctx.clone(),
             reply,
         });
-        if self.tx.send(CfStatsRequest::Refresh(job)).is_err() {
-            return false;
+        let (lock, cvar) = &*self.queue;
+        let retired = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return false;
+            }
+            if let Some((_, ref active_cancel)) = guard.active {
+                active_cancel.store(true, Ordering::Relaxed);
+            }
+            let prev = guard.latest.replace(job);
+            if let Some(ref old_job) = prev {
+                old_job.cancel.store(true, Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            {
+                guard.submit_count = guard.submit_count.saturating_add(1);
+            }
+            cvar.notify_one();
+            prev
+        };
+        if let Some(old_job) = retired {
+            crate::recalc_sched::dispose_large_value(old_job);
         }
+        self.drain_reply_to_disposal();
         self.reply = Some((doc_uid, rx));
         self.in_flight = Some(CfStatsInFlight {
             doc_uid,
@@ -1999,16 +2163,78 @@ impl CfStatsWorker {
         Some(ready)
     }
 
+    fn cancel_in_flight(&mut self) {
+        self.in_flight = None;
+        self.drain_reply_to_disposal();
+        let (lock, _cvar) = &*self.queue;
+        let retired = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ref active_cancel)) = guard.active {
+                active_cancel.store(true, Ordering::Relaxed);
+            }
+            guard.latest.take().map(|prev| {
+                prev.cancel.store(true, Ordering::Relaxed);
+                prev
+            })
+        };
+        if let Some(old_job) = retired {
+            crate::recalc_sched::dispose_large_value(old_job);
+        }
+    }
+
     fn forget_document(&mut self, doc_uid: u64) {
         if self.reply.as_ref().is_some_and(|(uid, _)| *uid == doc_uid) {
             self.in_flight = None;
-            if let Some((_, rx)) = self.reply.take()
-                && let Ok(done) = rx.try_recv()
-            {
-                crate::recalc_sched::dispose_large_value(done);
-            }
+            self.drain_reply_to_disposal();
         }
-        let _ = self.tx.send(CfStatsRequest::Forget(doc_uid));
+        let (lock, cvar) = &*self.queue;
+        let retired = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((active_uid, ref active_cancel)) = guard.active
+                && active_uid == doc_uid
+            {
+                active_cancel.store(true, Ordering::Relaxed);
+            }
+            let prev = if guard.latest.as_ref().is_some_and(|j| j.doc_uid == doc_uid) {
+                let p = guard.latest.take().unwrap();
+                p.cancel.store(true, Ordering::Relaxed);
+                Some(p)
+            } else {
+                None
+            };
+            if !guard.forgets.contains(&doc_uid) {
+                guard.forgets.push(doc_uid);
+            }
+            cvar.notify_one();
+            prev
+        };
+        if let Some(old_job) = retired {
+            crate::recalc_sched::dispose_large_value(old_job);
+        }
+    }
+}
+
+impl Drop for CfStatsWorker {
+    fn drop(&mut self) {
+        self.in_flight = None;
+        self.drain_reply_to_disposal();
+        let (lock, cvar) = &*self.queue;
+        let retired = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ref active_cancel)) = guard.active {
+                active_cancel.store(true, Ordering::Relaxed);
+            }
+            let prev = guard.latest.take().map(|p| {
+                p.cancel.store(true, Ordering::Relaxed);
+                p
+            });
+            guard.shutdown = true;
+            cvar.notify_all();
+            prev
+        };
+        if let Some(old_job) = retired {
+            crate::recalc_sched::dispose_large_value(old_job);
+        }
     }
 }
 
@@ -2349,6 +2575,9 @@ pub(super) struct Rules {
     has_formula_cfvo: bool,
     stat_area: u64,
     cf_worker: Option<CfStatsWorker>,
+    /// Deferred CF stats submission when rapid cell edits arrive while an earlier scan for the
+    /// same `(doc_uid, sheet_id)` is actively in flight (prevents synchronous per-edit clones).
+    cf_stats_deferred: Option<(u64, u64, std::time::Instant)>,
     pivots_fp_cache: Option<((u64, u64, usize, usize, u64), u64)>,
     // 挂接在 `self.cf_inputs` 下的保留式网格渲染缓存（`draw_compare_pane` 切换时自动隔离主/副窗格缓存）
     pub(crate) merges: MergeCache,
@@ -2438,6 +2667,12 @@ pub(crate) enum CfRefreshOutcome {
 
 impl Rules {
     pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        if self
+            .cf_stats_deferred
+            .is_some_and(|(uid, _, _)| uid == doc_uid)
+        {
+            self.cf_stats_deferred = None;
+        }
         if let Some(worker) = self.cf_worker.as_mut() {
             worker.forget_document(doc_uid);
         }
@@ -2463,21 +2698,23 @@ impl Rules {
 
     #[inline]
     pub(crate) fn cancel_cf_worker_in_flight(&mut self) {
+        self.cf_stats_deferred = None;
         if let Some(w) = self.cf_worker.as_mut() {
-            w.in_flight = None;
+            w.cancel_in_flight();
         }
     }
 
     #[inline]
     pub fn clear_sheet_lru(&mut self) {
-        self.sheet_lru.clear();
+        let retired = std::mem::take(&mut self.sheet_lru);
+        if !retired.is_empty() {
+            crate::recalc_sched::dispose_large_value(retired);
+        }
         self.clear_charts_cache();
         self.cell_galleys.clear();
         self.cell_galleys_prev.clear();
         self.cell_galley_epoch = None;
-        if let Some(w) = self.cf_worker.as_mut() {
-            w.in_flight = None;
-        }
+        self.cancel_cf_worker_in_flight();
         self.stash_restorable = false;
     }
 
@@ -2506,7 +2743,10 @@ impl Rules {
                 w.in_flight
                     .as_ref()
                     .is_some_and(|f| f.doc_uid == self.active_doc_uid && f.sheet_id == old_id)
-            });
+            })
+            || self
+                .cf_stats_deferred
+                .is_some_and(|(uid, sid, _)| uid == self.active_doc_uid && sid == old_id);
         let mut stashed_charts = std::mem::take(&mut self.charts);
         for entry in stashed_charts.values_mut() {
             entry.screen = None;
@@ -2538,11 +2778,14 @@ impl Rules {
             charts_epoch: self.charts_epoch.take(),
         };
         if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == old_id) {
-            self.sheet_lru.remove(pos);
+            let replaced = self.sheet_lru.remove(pos);
+            crate::recalc_sched::dispose_large_value(replaced);
         }
         self.sheet_lru.push(stash);
-        while self.sheet_lru.len() > SHEET_RENDER_LRU_CAP {
-            self.sheet_lru.remove(0);
+        if self.sheet_lru.len() > SHEET_RENDER_LRU_CAP {
+            let excess = self.sheet_lru.len() - SHEET_RENDER_LRU_CAP;
+            let evicted: Vec<_> = self.sheet_lru.drain(0..excess).collect();
+            crate::recalc_sched::dispose_large_value(evicted);
         }
     }
 
@@ -2591,9 +2834,7 @@ impl Rules {
         *self.extra_selection_preds.borrow_mut() = Default::default();
         *self.dv_index.borrow_mut() = None;
         self.stats_drag_last_submit = None;
-        if let Some(w) = self.cf_worker.as_mut() {
-            w.in_flight = None;
-        }
+        self.cancel_cf_worker_in_flight();
         self.stash_restorable = true;
     }
 
@@ -2608,7 +2849,10 @@ impl Rules {
         cf_stats_gen: &mut u64,
     ) {
         if self.lru_wb_epoch != wb_epoch {
-            self.sheet_lru.clear();
+            let retired = std::mem::take(&mut self.sheet_lru);
+            if !retired.is_empty() {
+                crate::recalc_sched::dispose_large_value(retired);
+            }
             self.lru_wb_epoch = wb_epoch;
         }
         self.activate_sheet_inner(sheet_id, wb_epoch, None, cf_stats, cf_cache, cf_stats_gen);
@@ -2661,17 +2905,28 @@ impl Rules {
         }
         self.stash_active_sheet(cf_stats, cf_cache, *cf_stats_gen);
         let can_restore_forced = std::mem::replace(&mut self.stash_restorable, false);
-        let restored_opt = self
+        let restored_opt = match self
             .sheet_lru
             .iter()
             .position(|s| s.sheet_id == sheet_id)
             .map(|pos| self.sheet_lru.remove(pos))
-            .filter(|stash| match doc_meta {
-                Some((doc_uid, _, coord_epoch, _, _)) => {
-                    stash.doc_uid == doc_uid && stash.coord_epoch == coord_epoch
+        {
+            Some(stash) => {
+                let keep = match doc_meta {
+                    Some((doc_uid, _, coord_epoch, _, _)) => {
+                        stash.doc_uid == doc_uid && stash.coord_epoch == coord_epoch
+                    }
+                    None => true,
+                };
+                if keep {
+                    Some(stash)
+                } else {
+                    crate::recalc_sched::dispose_large_value(stash);
+                    None
                 }
-                None => true,
-            });
+            }
+            None => None,
+        };
         if let Some(restored) = restored_opt {
             let doc_meta_exact = match doc_meta {
                 Some((doc_uid, doc_gen, coord_epoch, cells, date_system)) => {
@@ -3091,7 +3346,8 @@ impl Rules {
         if dumping {
             return true;
         }
-        let in_flight = self.cf_worker.as_ref().is_some_and(|w| w.in_flight.is_some());
+        let in_flight = self.cf_worker.as_ref().is_some_and(|w| w.in_flight.is_some())
+            || self.cf_stats_deferred.is_some();
         !in_flight && self.stat_area <= 8_192
     }
 
@@ -3156,32 +3412,58 @@ impl Rules {
     ) -> CfRefreshOutcome {
         let sh = wb.sheet(sheet_idx);
         let mut async_applied = false;
-        if let Some((doc_uid, done)) = self.cf_worker.as_mut().and_then(CfStatsWorker::take_ready)
-            && doc_uid == self.active_doc_uid
-            && done.sheet_id == sh.identity
-            && done.cells == *sh.cell_version()
-            && done.cf == sh.cf
-        {
-            // Worker 线程已做过视觉变更判定并递增 `visual_rev`：UI 线程 O(1) 比对版本号，
-            // 避免每编辑一次都在 UI 线程遍历 50 万项 `visual_eq` 并同步析构旧哈希表。
-            let differs = if stats.visual_rev() != 0 && done.stats.visual_rev() != 0 {
-                stats.visual_rev() != done.stats.visual_rev()
-            } else {
-                !stats.visual_eq(&done.stats)
-            };
-            if differs {
-                let old = std::mem::replace(stats, done.stats);
-                if old.is_heavy() {
-                    crate::recalc_sched::dispose_large_value(old);
+        if let Some((doc_uid, done)) = self.cf_worker.as_mut().and_then(CfStatsWorker::take_ready) {
+            if doc_uid == self.active_doc_uid
+                && done.sheet_id == sh.identity
+                && done.cells == *sh.cell_version()
+                && done.cf == sh.cf
+            {
+                // Worker 线程已做过视觉变更判定并递增 `visual_rev`：UI 线程 O(1) 比对版本号，
+                // 避免每编辑一次都在 UI 线程遍历 50 万项 `visual_eq` 并同步析构旧哈希表。
+                let differs = if stats.visual_rev() != 0 && done.stats.visual_rev() != 0 {
+                    stats.visual_rev() != done.stats.visual_rev()
+                } else {
+                    !stats.visual_eq(&done.stats)
+                };
+                if differs {
+                    let old = std::mem::replace(stats, done.stats);
+                    if old.is_heavy() {
+                        crate::recalc_sched::dispose_large_value(old);
+                    }
+                    self.generation = self.generation.wrapping_add(1);
+                    async_applied = true;
+                } else {
+                    crate::recalc_sched::dispose_large_value(done);
                 }
-                self.generation = self.generation.wrapping_add(1);
-                async_applied = true;
+                if self
+                    .cf_stats_deferred
+                    .is_some_and(|(uid, sid, _)| uid == self.active_doc_uid && sid == sh.identity)
+                {
+                    self.cf_stats_deferred = None;
+                }
+            } else {
+                crate::recalc_sched::dispose_large_value(done);
             }
         }
+        if self
+            .cf_stats_deferred
+            .is_some_and(|(uid, sid, _)| uid != self.active_doc_uid || sid != sh.identity)
+        {
+            self.cf_stats_deferred = None;
+        }
+        let deferred_due = self.cf_stats_deferred.is_some_and(|(_, _, since)| {
+            self.cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+                || since.elapsed() >= CF_EDIT_BURST_DEFER
+        });
         let local_changed = self.sheet.as_ref().is_none_or(|(id, cells, sys)| {
             *id != sh.identity || cells != sh.cell_version() || *sys != dates
         });
-        if !local_changed && !forced && self.observed == observed {
+        if !local_changed && !forced && !deferred_due && self.observed == observed {
+            if let Some((_, _, since)) = self.cf_stats_deferred {
+                ctx.request_repaint_after(CF_EDIT_BURST_DEFER.saturating_sub(since.elapsed()));
+            }
             return if async_applied {
                 CfRefreshOutcome::Full
             } else {
@@ -3203,15 +3485,20 @@ impl Rules {
         }
         let has_rules = !sh.cf.blocks.is_empty();
         if !has_rules && !definitions_changed {
+            self.cf_stats_deferred = None;
             self.sheet = Some((sh.identity, sh.cell_version().clone(), dates));
             self.observed = observed;
             return CfRefreshOutcome::Unchanged;
+        }
+        if !has_rules {
+            self.cancel_cf_worker_in_flight();
         }
         let ext_expr = self.cross_expressions || (self.expressions && has_wb_names);
         let mut stats_changed = false;
         let need_stats_refresh = local_changed
             || definitions_changed
             || forced
+            || deferred_due
             || (self.has_formula_cfvo && ext_expr);
         if has_rules && need_stats_refresh && self.stat_area > 0 {
             let offload = !dumping && self.stat_area > 8_192;
@@ -3246,20 +3533,49 @@ impl Rules {
                         && f.cells == *sh.cell_version()
                         && f.cf == sh.cf
                 });
-                if (!already_in_flight || force_formula_cfvos)
-                    && !worker.submit_with_wb(
+                let same_sheet_busy = !already_in_flight
+                    && !definitions_changed
+                    && !forced
+                    && !force_formula_cfvos
+                    && !deferred_due
+                    && worker.in_flight.as_ref().is_some_and(|f| {
+                        f.doc_uid == self.active_doc_uid
+                            && f.sheet_id == sh.identity
+                            && f.cf == sh.cf
+                    });
+                if already_in_flight && !force_formula_cfvos {
+                    self.cf_stats_deferred = None;
+                } else if same_sheet_busy {
+                    // Coalesce rapid edits on the same sheet while an earlier scan is still
+                    // running so we avoid synchronous per-edit `wb.clone_for_calc()` /
+                    // `sh.search_snapshot()` storms on the UI thread.
+                    let (_, _, since) = self.cf_stats_deferred.get_or_insert((
+                        self.active_doc_uid,
+                        sh.identity,
+                        std::time::Instant::now(),
+                    ));
+                    ctx.request_repaint_after(CF_EDIT_BURST_DEFER.saturating_sub(since.elapsed()));
+                } else {
+                    self.cf_stats_deferred = None;
+                    if !worker.submit_with_wb(
                         self.active_doc_uid,
                         wb,
                         sheet_idx,
                         self.has_formula_cfvo,
                         force_formula_cfvos,
                         ctx,
-                    )
-                {
-                    self.cf_worker = None;
-                    stats_changed = sync_refresh(stats, &mut self.cf_rule_formulas, self.has_formula_cfvo);
+                    ) {
+                        self.cf_worker = None;
+                        stats_changed =
+                            sync_refresh(stats, &mut self.cf_rule_formulas, self.has_formula_cfvo);
+                    }
                 }
             } else {
+                if definitions_changed {
+                    self.cancel_cf_worker_in_flight();
+                } else {
+                    self.cf_stats_deferred = None;
+                }
                 stats_changed = sync_refresh(stats, &mut self.cf_rule_formulas, self.has_formula_cfvo);
             }
         }
@@ -5292,8 +5608,10 @@ mod tests {
         let ctx = egui::Context::default();
         let wb = Workbook::new_blank();
         let sh = wb.sheet(0);
-        let (tx, queue) = mpsc::channel();
-        let mut worker = CfStatsWorker { tx, reply: None, in_flight: None };
+        let mut worker = CfStatsWorker::new_detached();
+        let drain = |w: &CfStatsWorker, cache: &mut CfStatsCache| {
+            w.queue.0.lock().unwrap().drain_into(cache)
+        };
         let mut cache = CfStatsCache::default();
         cache.for_sheet(10, sh.identity).counts.insert(0, 1);
         cache.for_sheet(10, sh.identity + 1).counts.insert(0, 2);
@@ -5302,15 +5620,20 @@ mod tests {
         // Closing another tab must not consume the pending result or its cached slices.
         assert!(worker.submit_with_wb(20, &wb, 0, false, false, &ctx));
         worker.forget_document(10);
-        let job = cache.coalesce(queue.try_iter()).unwrap();
+        let job = drain(&worker, &mut cache).unwrap();
         assert_eq!(job.doc_uid, 20);
+        assert!(!job.cancel.load(Ordering::Relaxed));
         assert_eq!(cache.sheets.len(), 1);
         assert_eq!(cache.for_sheet(20, sh.identity).counts[&0], 3);
         assert!(worker.in_flight.is_some());
 
-        // The worker has already taken the job. Its reply channel must close immediately,
-        // without relying on the next UI frame to poll and dispose of a late result.
+        // The worker has already taken the job. Its cancel flag must flip and its reply channel
+        // must close immediately, without relying on the next UI frame to dispose of a late result.
         worker.forget_document(20);
+        assert!(
+            job.cancel.load(Ordering::Relaxed),
+            "forget_document on active doc must set cooperative cancel flag"
+        );
         let late = CfStatsDone {
             sheet_id: job.sheet_id,
             cells: job.cells,
@@ -5319,16 +5642,16 @@ mod tests {
         };
         assert!(job.reply.send(late).is_err());
         assert!(worker.reply.is_none() && worker.in_flight.is_none());
-        assert!(cache.coalesce(queue.try_iter()).is_none());
+        assert!(drain(&worker, &mut cache).is_none());
         assert!(cache.sheets.is_empty());
 
         assert!(worker.submit_with_wb(30, &wb, 0, false, false, &ctx));
         worker.forget_document(30);
-        assert!(cache.coalesce(queue.try_iter()).is_none(), "queued job must be retired");
+        assert!(drain(&worker, &mut cache).is_none(), "queued job must be retired");
         assert!(worker.submit_with_wb(40, &wb, 0, false, false, &ctx));
         worker.forget_document(40);
         assert!(worker.submit_with_wb(50, &wb, 0, false, false, &ctx));
-        assert_eq!(cache.coalesce(queue.try_iter()).unwrap().doc_uid, 50);
+        assert_eq!(drain(&worker, &mut cache).unwrap().doc_uid, 50);
     }
 
     #[test]
@@ -8219,6 +8542,580 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&shapes1, &shapes2),
             "chart render cache must invalidate and rebuild on unsampled middle hidden_categories swap"
+        );
+    }
+
+    #[test]
+    fn mark_cells_dirty_large_batch_completes_fast_and_invalidates_row_neighbors() {
+        let mut cache = RetainedGridCache::default();
+        let mk = |rev: u64, dep: bool| PreparedCell {
+            width_bits: 72.0f32.to_bits(),
+            height_bits: 22.0f32.to_bits(),
+            verified_rev: rev,
+            style_id: 0,
+            cf_overlay: None,
+            cell_snap: None,
+            has_link: false,
+            has_rich: false,
+            depends_on_row_neighbors: dep,
+            bg_fill: None,
+            pattern: None,
+            cf_bar: None,
+            diagonal: None,
+            borders: Default::default(),
+            accounting_line: None,
+            cf_icon: None,
+            spark_idx: None,
+            has_cell_image: false,
+            text: PreparedText::Empty,
+        };
+        for r in 0..256u32 {
+            cache.cells.insert((r, 0), mk(1, false));
+            cache.cells.insert((r, 1), mk(1, true));
+            cache.rich_fps.insert((r, 0), r as u64 + 1);
+            cache.row_occupied_cols.insert(r, vec![0, 1]);
+        }
+        cache.cells.insert((150_000, 2), mk(1, true));
+        cache.row_occupied_cols.insert(150_000, vec![2]);
+
+        // Small edit (<= 64 cells) retains untouched rows and row occupancy.
+        cache.mark_cells_dirty([(10, 0)]);
+        assert!(!cache.cells.contains_key(&(10, 0)));
+        assert!(!cache.cells.contains_key(&(10, 1)));
+        assert!(cache.cells.contains_key(&(11, 0)));
+        assert!(cache.row_occupied_cols.contains_key(&11));
+        assert!(!cache.pending_dirty_overflow);
+
+        // Large 120,000-row batch must take the O(1) bulk fast path (milliseconds, not quadratic freeze).
+        let t0 = std::time::Instant::now();
+        cache.mark_cells_dirty((0..120_000u32).map(|r| (r, 0)));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "120k-row mark_cells_dirty took too long: {elapsed:?}"
+        );
+        assert!(cache.pending_dirty_overflow);
+        assert!(cache.cells.is_empty());
+        assert!(cache.rich_fps.is_empty());
+        assert!(cache.row_occupied_cols.is_empty());
+        assert!(cache.row_dirty_rev.is_empty());
+        assert_eq!(cache.row_neighbors_dirty_rev, cache.content_rev);
+    }
+
+    #[test]
+    fn cf_stats_worker_thread_is_named_and_exits_cleanly_on_drop() {
+        let _env = crate::test_env::TestEnv::new("cf-worker-named-drop");
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        for r in 0..16u32 {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        sh.cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 15, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::bar_default([99, 142, 198], cf::Cfvo::min(), cf::Cfvo::max()),
+            }],
+            pivot: false,
+        });
+
+        let mut worker = CfStatsWorker::new();
+        let queue = worker.queue.clone();
+        assert!(worker.submit_with_wb(7, &wb, 0, false, false, &ctx));
+        let done = worker
+            .reply
+            .as_ref()
+            .unwrap()
+            .1
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cf worker job should complete");
+        assert_eq!(done.stats.ranges.get(&0), Some(&(1.0, 16.0)));
+        assert_eq!(
+            queue.0.lock().unwrap().thread_name.as_deref(),
+            Some("cellan-cf-stats"),
+            "CfStatsWorker thread must be named cellan-cf-stats"
+        );
+
+        // Dropping CfStatsWorker must signal shutdown and exit the background thread cleanly.
+        drop(worker);
+        let (lock, cvar) = &*queue;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap();
+        while !guard.exited {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "CfStatsWorker thread did not exit on Drop");
+            guard = cvar.wait_timeout(guard, rem).unwrap().0;
+        }
+    }
+
+    #[test]
+    fn cf_stats_worker_coalesces_rapid_edits_and_offloads_discarded_results() {
+        let _env = crate::test_env::TestEnv::new("cf-worker-coalesce-offload");
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(0.0), formula: None });
+            sh.set(9_500, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 9_500, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::bar_default([99, 142, 198], cf::Cfvo::min(), cf::Cfvo::max()),
+                }],
+                pivot: false,
+            });
+        }
+
+        // 1. Single-slot latest-wins queue coalesces 32 rapid submissions without unbounded backlog.
+        let mut detached = CfStatsWorker::new_detached();
+        let mut cancels = Vec::new();
+        for i in 1..=32u32 {
+            wb.sheet_mut(0)
+                .set(9_500, 0, Cell { value: Value::Number(i as f64), formula: None });
+            assert!(detached.submit_with_wb(1, &wb, 0, false, false, &ctx));
+            let c = detached
+                .queue
+                .0
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .unwrap()
+                .cancel
+                .clone();
+            cancels.push(c);
+        }
+        for c in &cancels[..31] {
+            assert!(c.load(Ordering::Relaxed), "superseded queued job must be cancelled");
+        }
+        assert!(!cancels[31].load(Ordering::Relaxed), "latest job must stay active");
+        let mut cache = CfStatsCache::default();
+        let only_job = detached.queue.0.lock().unwrap().drain_into(&mut cache).unwrap();
+        assert_eq!(only_job.cells, *wb.sheet(0).cell_version());
+        assert!(
+            detached.queue.0.lock().unwrap().latest.is_none(),
+            "queue must hold at most one pending job"
+        );
+
+        // 2. Rapid edits via `refresh_responsive` defer cloning while an earlier scan for the
+        //    same sheet is in flight, then settle cleanly to the latest value once ready.
+        let mut rules = Rules::default();
+        rules.active_doc_uid = 42;
+        let mut stats = cf::CfStats::default();
+        let mut doc_gen = 1u64;
+        wb.sheet_mut(0)
+            .set(9_500, 0, Cell { value: Value::Number(200.0), formula: None });
+        let _ = rules.refresh_responsive(
+            &wb,
+            0,
+            wb.date_system,
+            (doc_gen, wb.coord_epoch()),
+            true,
+            false,
+            false,
+            &ctx,
+            &mut stats,
+        );
+        let submits_after_first = rules
+            .cf_worker
+            .as_ref()
+            .unwrap()
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .submit_count;
+        assert_eq!(submits_after_first, 1);
+
+        // Hold a detached in-flight sentinel to deterministically verify zero extra submissions
+        // during a 15-edit burst on the same sheet, then switch back to the real worker to settle.
+        for i in 1..=15u32 {
+            doc_gen += 1;
+            wb.sheet_mut(0).set(
+                9_500,
+                0,
+                Cell {
+                    value: Value::Number(200.0 + i as f64),
+                    formula: None,
+                },
+            );
+            let _ = rules.refresh_responsive(
+                &wb,
+                0,
+                wb.date_system,
+                (doc_gen, wb.coord_epoch()),
+                false,
+                false,
+                false,
+                &ctx,
+                &mut stats,
+            );
+        }
+        let submits_after_burst = rules
+            .cf_worker
+            .as_ref()
+            .unwrap()
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .submit_count;
+        assert!(
+            submits_after_burst <= 3,
+            "rapid 15-edit burst must coalesce instead of cloning every edit (got {submits_after_burst})"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = rules.refresh_responsive(
+                &wb,
+                0,
+                wb.date_system,
+                (doc_gen, wb.coord_epoch()),
+                false,
+                false,
+                false,
+                &ctx,
+                &mut stats,
+            );
+            if rules.cf_worker.as_ref().is_none_or(|w| w.in_flight.is_none())
+                && rules.cf_stats_deferred.is_none()
+                && stats.ranges.get(&0) == Some(&(0.0, 215.0))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred CF burst did not settle to 215.0 (got {:?})",
+                stats.ranges.get(&0)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 3. Stale & unchanged `CfStatsDone`, `cancel_cf_worker_in_flight`, `clear_sheet_lru`,
+        //    and `PageBreaks::reset_compare_cache` offload discarded values via `dispose_large_value`.
+        let before_disposed = crate::recalc_sched::workload().disposed;
+        let (tx_stale, rx_stale) = mpsc::channel();
+        tx_stale
+            .send(CfStatsDone {
+                sheet_id: wb.sheet(0).identity + 999,
+                cells: wb.sheet(0).cell_version().clone(),
+                cf: wb.sheet(0).cf.clone(),
+                stats: cf::CfStats::default(),
+            })
+            .unwrap();
+        let w = rules.cf_worker.as_mut().unwrap();
+        w.reply = Some((42, rx_stale));
+        w.in_flight = Some(CfStatsInFlight {
+            doc_uid: 42,
+            sheet_id: wb.sheet(0).identity + 999,
+            cells: wb.sheet(0).cell_version().clone(),
+            cf: wb.sheet(0).cf.clone(),
+        });
+        let _ = rules.refresh_responsive(
+            &wb,
+            0,
+            wb.date_system,
+            (doc_gen, wb.coord_epoch()),
+            false,
+            false,
+            false,
+            &ctx,
+            &mut stats,
+        );
+        assert!(rules.cf_worker.as_ref().unwrap().reply.is_none());
+
+        // `cancel_cf_worker_in_flight` clears BOTH `in_flight` and `reply` and drains queued done.
+        let (tx_cancel, rx_cancel) = mpsc::channel();
+        tx_cancel
+            .send(CfStatsDone {
+                sheet_id: wb.sheet(0).identity,
+                cells: wb.sheet(0).cell_version().clone(),
+                cf: wb.sheet(0).cf.clone(),
+                stats: cf::CfStats::default(),
+            })
+            .unwrap();
+        let w = rules.cf_worker.as_mut().unwrap();
+        w.reply = Some((42, rx_cancel));
+        w.in_flight = Some(CfStatsInFlight {
+            doc_uid: 42,
+            sheet_id: wb.sheet(0).identity,
+            cells: wb.sheet(0).cell_version().clone(),
+            cf: wb.sheet(0).cf.clone(),
+        });
+        rules.cancel_cf_worker_in_flight();
+        assert!(rules.cf_worker.as_ref().unwrap().reply.is_none());
+        assert!(rules.cf_worker.as_ref().unwrap().in_flight.is_none());
+
+        // `clear_sheet_lru` and `PageBreaks::reset_compare_cache` offload non-empty caches.
+        rules.active_sheet_id = Some(wb.sheet(0).identity);
+        let mut tmp_stats = cf::CfStats::default();
+        let mut tmp_cache = None;
+        rules.stash_active_sheet(&mut tmp_stats, &mut tmp_cache, 0);
+        assert_eq!(rules.sheet_lru.len(), 1);
+        rules.clear_sheet_lru();
+        assert!(rules.sheet_lru.is_empty());
+
+        let mut pb = PageBreaks::default();
+        let mut cmp_rules = Box::<Rules>::default();
+        cmp_rules.cf_worker = Some(CfStatsWorker::new_detached());
+        assert!(
+            cmp_rules
+                .cf_worker
+                .as_mut()
+                .unwrap()
+                .submit_with_wb(77, &wb, 0, false, false, &ctx)
+        );
+        let cmp_cancel = cmp_rules
+            .cf_worker
+            .as_ref()
+            .unwrap()
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .latest
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        pb.compare_cf_inputs = Some(cmp_rules);
+        pb.reset_compare_cache();
+        assert!(pb.compare_cf_inputs.is_none());
+        assert!(
+            cmp_cancel.load(Ordering::Relaxed),
+            "reset_compare_cache must cancel in-flight compare CF worker jobs"
+        );
+
+        let wait_dispose = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::recalc_sched::workload().disposed < before_disposed + 4 {
+            assert!(
+                std::time::Instant::now() < wait_dispose,
+                "expected at least 4 offloaded disposals, got {}",
+                crate::recalc_sched::workload().disposed - before_disposed
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn page_breaks_forget_document_clears_active_base_axes_compare_inputs_and_lines() {
+        let mut pb = PageBreaks::default();
+        let sh = Sheet::new("Axes");
+        let axes = Arc::new(sheetcore::layout::Axis::new(10.0));
+        *pb.base_axes.borrow_mut() = Some(BaseAxesCache {
+            doc_uid: 99,
+            sheet_id: sh.identity,
+            cols_rev: 0,
+            rows_rev: 0,
+            hidden_cols_rev: 0,
+            hidden_rows_rev: (0, 0),
+            base_cols: axes.clone(),
+            base_rows: axes.clone(),
+            scaled: None,
+        });
+        pb.base_axes_lru.borrow_mut().push(BaseAxesCache {
+            doc_uid: 100,
+            sheet_id: sh.identity + 1,
+            cols_rev: 0,
+            rows_rev: 0,
+            hidden_cols_rev: 0,
+            hidden_rows_rev: (0, 0),
+            base_cols: axes.clone(),
+            base_rows: axes,
+            scaled: None,
+        });
+        pb.record_font_scan(99, 12);
+        pb.record_font_scan(100, 12);
+
+        let mut cmp_rules = Box::<Rules>::default();
+        cmp_rules.active_doc_uid = 99;
+        cmp_rules.active_sheet_id = Some(sh.identity);
+        let mut s = cf::CfStats::default();
+        let mut c = None;
+        cmp_rules.stash_active_sheet(&mut s, &mut c, 0);
+        assert_eq!(cmp_rules.sheet_lru.len(), 1);
+        pb.compare_cf_inputs = Some(cmp_rules);
+
+        // Forgetting doc 99 clears active `base_axes`, `font_scan_lru`, and `compare_cf_inputs`
+        // without touching doc 100.
+        pb.forget_document(99);
+        assert!(pb.base_axes.borrow().is_none());
+        assert!(!pb.has_font_scan(99, 12));
+        assert!(pb.has_font_scan(100, 12));
+        assert_eq!(pb.base_axes_lru.borrow().len(), 1);
+        assert_eq!(pb.base_axes_lru.borrow()[0].doc_uid, 100);
+        assert!(
+            pb.compare_cf_inputs.as_ref().unwrap().sheet_lru.is_empty(),
+            "forget_document must forward eviction to compare_cf_inputs"
+        );
+
+        // `on_doc_switch` must reset cached page break `lines` to empty.
+        let mut pb_sheet = Sheet::new("Breaks");
+        pb_sheet.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        pb_sheet.set(100, 0, Cell { value: Value::Number(2.0), formula: None });
+        let lines_before = pb.get(&pb_sheet);
+        assert!(!lines_before.0.is_empty() || !lines_before.1.is_empty());
+        pb.on_doc_switch();
+        assert!(pb.lines.0.is_empty() && pb.lines.1.is_empty());
+        assert!(pb.compare_cf_inputs.is_none());
+    }
+
+    #[test]
+    fn reload_and_restored_replace_evict_old_workbook_caches() {
+        let _env = crate::test_env::TestEnv::new("reload-replace-cache-evict");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.autosave = false;
+        app.app.prefs.name_onboarded = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        let xlsx_path = _env.path("reload-target.xlsx");
+        let mut disk_wb = Workbook::new_blank();
+        disk_wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        disk_wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(20.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        sheetcore::xlsx::save(&xlsx_path, &disk_wb).unwrap();
+
+        // Tab 0: parked sibling that must remain untouched when Tab 1 reloads/replaces.
+        let tab0_uid = app.doc_uid;
+        app.wb
+            .sheet_mut(0)
+            .set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        render_tab_frame(&mut app, &ctx);
+
+        // Tab 1: open `xlsx_path`, render, and wait for diagnostics to populate caches.
+        app.open_in_new_tab(xlsx_path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_open();
+            if !app.tasks.busy && app.tasks.open_rx.is_none() && app.tasks.open_path.is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "initial open stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tab1_uid_v1 = app.doc_uid;
+        render_tab_frame(&mut app, &ctx);
+        while app.caches.diagnostics.is_busy() {
+            assert!(std::time::Instant::now() < deadline, "diagnostics stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.refresh_diagnostics(&ctx);
+        }
+
+        // 1. Reload Tab 1 in place via `open_path` -> `OpenMsg::Loaded` must evict `tab1_uid_v1`
+        //    without evicting parked `tab0_uid`.
+        app.open_path(xlsx_path.clone());
+        loop {
+            app.poll_open();
+            if !app.tasks.busy && app.tasks.open_rx.is_none() && app.tasks.open_path.is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "reload open stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_ne!(app.doc_uid, tab1_uid_v1);
+        assert!(!app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab1_uid_v1));
+        assert!(
+            !app.caches
+                .normal_page_breaks
+                .base_axes_lru
+                .borrow()
+                .iter()
+                .any(|a| a.doc_uid == tab1_uid_v1)
+        );
+        assert!(!app.caches.diagnostics.has_cached_document(tab1_uid_v1));
+        assert!(
+            app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab0_uid),
+            "parked sibling tab0 must stay cached"
+        );
+
+        // 2. `replace_active_workbook_with_restored` preserves `doc_uid` lineage while evicting
+        //    old caches for that `doc_uid` from `sheet_lru`, `base_axes_lru`, and `diagnostics`.
+        let tab1_uid_v2 = app.doc_uid;
+        render_tab_frame(&mut app, &ctx);
+        while app.caches.diagnostics.is_busy() {
+            assert!(std::time::Instant::now() < deadline, "diagnostics v2 stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.refresh_diagnostics(&ctx);
+        }
+        let mut restored = Workbook::new_blank();
+        restored.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        crate::doc_io::tabs::replace_active_workbook_with_restored(
+            &mut *app,
+            restored,
+            "restored".into(),
+            None,
+        );
+        assert_eq!(
+            app.doc_uid, tab1_uid_v2,
+            "replace_active_workbook_with_restored must preserve doc_uid backup lineage"
+        );
+        assert!(!app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab1_uid_v2));
+        assert!(
+            !app.caches
+                .normal_page_breaks
+                .base_axes_lru
+                .borrow()
+                .iter()
+                .any(|a| a.doc_uid == tab1_uid_v2)
+        );
+        assert!(!app.caches.diagnostics.has_cached_document(tab1_uid_v2));
+        assert!(
+            app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab0_uid),
+            "restoring Tab 1 must not evict parked sibling tab0"
+        );
+
+        // 3. Delimited-text branch in `open_path_plain` evicts outgoing doc caches too.
+        render_tab_frame(&mut app, &ctx);
+        let csv_path = _env.path("import-me.csv");
+        std::fs::write(&csv_path, "a,b\n1,2\n").unwrap();
+        app.open_path_plain(csv_path);
+        assert_ne!(app.doc_uid, tab1_uid_v2);
+        assert!(!app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab1_uid_v2));
+        assert!(
+            !app.caches
+                .normal_page_breaks
+                .base_axes_lru
+                .borrow()
+                .iter()
+                .any(|a| a.doc_uid == tab1_uid_v2)
+        );
+        assert!(!app.caches.diagnostics.has_cached_document(tab1_uid_v2));
+        assert!(
+            app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == tab0_uid),
+            "CSV open on Tab 1 must not evict parked sibling tab0"
         );
     }
 }
