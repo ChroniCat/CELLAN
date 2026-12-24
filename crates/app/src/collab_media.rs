@@ -1704,6 +1704,11 @@ pub(crate) struct GuestMediaState {
     conn_gen: u64,
     media_channel_active: bool,
     part_to_digest: HashMap<String, [u8; 32]>,
+    /// Remote `DISPIMG` cell-image IDs advertised by a Gen 9 snapshot (`needs_fetch == true`)
+    /// that have not yet finished hydrating locally. Kept separate from offline/arbitrary
+    /// `=DISPIMG(...)` formulas and retained across `LeaveRoom` until hydrated or host failover.
+    /// Boxed to stay within `DocState`'s stack-size ratchet.
+    unhydrated_remote_dispimg: Option<Box<std::collections::BTreeSet<String>>>,
     pending: HashMap<[u8; 32], PendingMediaAsset>,
     failed: HashMap<[u8; 32], FailedMediaAsset>,
     total_assets: usize,
@@ -1723,6 +1728,14 @@ pub(crate) struct GuestMediaState {
 
 impl GuestMediaState {
     pub(crate) fn clear(&mut self) {
+        self.clear_keeping_unhydrated_remote_dispimg();
+        self.unhydrated_remote_dispimg = None;
+    }
+
+    /// Tear down active media-channel scheduling (e.g. on `LeaveRoom` or reconnect error)
+    /// while preserving `unhydrated_remote_dispimg` so a guest that exited mid-sync still
+    /// cannot silently save broken remote `DISPIMG` cells.
+    pub(crate) fn clear_keeping_unhydrated_remote_dispimg(&mut self) {
         self.cancel_cache_probe();
         self.conn_gen = 0;
         self.media_channel_active = false;
@@ -1734,6 +1747,34 @@ impl GuestMediaState {
         self.total_bytes = 0;
         self.completed_bytes = 0;
         self.save_after_media = None;
+    }
+
+    /// Return sorted remote `DISPIMG` IDs that were queued by a Gen 9 snapshot and are still
+    /// missing from `wb.cell_images` while referenced by the live workbook.
+    pub(crate) fn unhydrated_remote_dispimg_ids(&self, wb: &sheetcore::Workbook) -> Vec<String> {
+        let Some(set) = self.unhydrated_remote_dispimg.as_deref() else {
+            return Vec::new();
+        };
+        if set.is_empty() {
+            return Vec::new();
+        }
+        let has_dynamic = sheetcore::cell_images::has_dynamic_dispimg_formulas(wb);
+        let live_ids = if has_dynamic {
+            HashSet::new()
+        } else {
+            sheetcore::cell_images::formula_image_ids(wb)
+        };
+        set.iter()
+            .filter(|id| {
+                !wb.cell_images.contains_key(id.as_str())
+                    && (has_dynamic || live_ids.contains(id.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn has_unhydrated_remote_dispimg(&self, wb: &sheetcore::Workbook) -> bool {
+        !self.unhydrated_remote_dispimg_ids(wb).is_empty()
     }
 
     pub(crate) fn cancel_cache_probe(&mut self) {
@@ -1778,6 +1819,7 @@ impl GuestMediaState {
         self.conn_gen = conn_gen;
         self.media_channel_active = media_channel_active;
         self.part_to_digest.clear();
+        self.unhydrated_remote_dispimg = None;
         self.pending.clear();
         self.failed.clear();
         self.total_assets = 0;
@@ -1816,6 +1858,9 @@ impl GuestMediaState {
                 self.disk_fast_path_skipped = self.disk_fast_path_skipped.saturating_add(1);
                 continue;
             }
+            self.unhydrated_remote_dispimg
+                .get_or_insert_with(|| Box::new(std::collections::BTreeSet::new()))
+                .insert(img.id.clone());
             let seq = self.next_order_seq;
             self.next_order_seq = self.next_order_seq.saturating_add(1);
             let entry = self.pending.entry(img.sha256).or_insert_with(|| PendingMediaAsset {
@@ -2067,6 +2112,12 @@ impl GuestMediaState {
         }
         self.failed
             .retain(|_, item| !item.parts.is_empty() || !item.cell_images.is_empty());
+        if let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
+            set.retain(|id| cell_image_needed(id));
+            if set.is_empty() {
+                self.unhydrated_remote_dispimg = None;
+            }
+        }
         self.part_to_digest.retain(|part, sha| {
             part_needed(part)
                 && (self.pending.contains_key(sha) || self.failed.contains_key(sha))
@@ -2096,7 +2147,20 @@ impl GuestMediaState {
             return true;
         }
         item.parts.retain(|p| part_needed(p));
-        item.cell_images.retain(|ci| cell_image_needed(&ci.id));
+        item.cell_images.retain(|ci| {
+            let keep = cell_image_needed(&ci.id);
+            if !keep && let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
+                set.remove(&ci.id);
+            }
+            keep
+        });
+        if self
+            .unhydrated_remote_dispimg
+            .as_deref()
+            .is_some_and(|set| set.is_empty())
+        {
+            self.unhydrated_remote_dispimg = None;
+        }
         if item.parts.is_empty() && item.cell_images.is_empty() {
             if let Some(removed) = self.pending.remove(&sha256) {
                 self.total_assets = self.total_assets.saturating_sub(1);
@@ -2194,6 +2258,14 @@ impl GuestMediaState {
         }
         let done = self.pending.remove(&sha256)?;
         self.failed.remove(&sha256);
+        if let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
+            for ci in &done.cell_images {
+                set.remove(&ci.id);
+            }
+            if set.is_empty() {
+                self.unhydrated_remote_dispimg = None;
+            }
+        }
         self.completed_assets = self.completed_assets.saturating_add(1);
         self.completed_bytes = self.completed_bytes.saturating_add(done.byte_len);
         Some(HydrationTargets {

@@ -360,6 +360,24 @@ pub fn rewrite_formula_image_ids(formula: &str, remap: &HashMap<String, String>)
     let mut name = 0..0usize;
     while i < bytes.len() {
         match bytes[i] {
+            b'\'' => {
+                // Skip single-quoted sheet name (handling Excel `''` escapes) so a sheet name
+                // containing `"` (e.g. `='A"B'!C1 & DISPIMG("ID_A",1)`) cannot desync scanning.
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'\'') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                name = i..i;
+            }
             b'"' => {
                 // Skip string literal (handling Excel `""` escapes).
                 i += 1;

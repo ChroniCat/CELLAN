@@ -7523,6 +7523,11 @@ fn c9_cross_workbook_paste_dispimg_multi_area_paste_special_and_collab_room() {
         app.wb.sheet(0).formula_of(1, 1),
         Some(r#"=DISPIMG("ID_MULTI",1)"#)
     );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 1),
+        Value::text("multi"),
+        "Paste Special -> Formulas must stage cell_images BEFORE recalc so DISPIMG does not evaluate to #REF!"
+    );
 
     // 2b) Paste Special -> All (ps_kind = 0, transpose = true) into a fourth blank workbook also imports ID_MULTI!
     app.new_document();
@@ -7540,6 +7545,11 @@ fn c9_cross_workbook_paste_dispimg_multi_area_paste_special_and_collab_room() {
     assert_eq!(
         app.wb.sheet(0).formula_of(0, 2),
         Some(r#"=DISPIMG("ID_MULTI",1)"#)
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(0, 2),
+        Value::text("multi"),
+        "Paste Special -> All (transpose) must stage cell_images BEFORE recalc so DISPIMG does not evaluate to #REF!"
     );
 
     // 3) Collab room cross-workbook paste via ConditionalPastePatch syncs DISPIMG bytes to Guest!

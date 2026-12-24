@@ -1534,22 +1534,28 @@ impl SheetApp {
                                     if after_parts.contains(meta.part.as_str()) {
                                         continue;
                                     }
-                                    if let Some(live_pic) = sh.pictures.get(bi)
-                                        && let Some(bytes) = &live_pic.data
-                                        && !bytes.is_empty()
-                                    {
-                                        let digest = sheetcore::pic::MediaDigest::of_arc(bytes);
-                                        if net.hosting {
-                                            net.retain_host_undo_media(
-                                                digest.sha256,
-                                                Arc::clone(bytes),
-                                            );
-                                        } else {
-                                            net.guest_media_cache().put(
-                                                digest.sha256,
-                                                Arc::clone(bytes),
-                                                true,
-                                            );
+                                    if let Some(live_pic) = sh.pictures.get(bi) {
+                                        let bytes_opt = live_pic.data.clone().or_else(|| {
+                                            (net.hosting && meta.sha256.is_some())
+                                                .then(|| self.wb.read_picture_bytes(live_pic).map(Arc::new))
+                                                .flatten()
+                                        });
+                                        if let Some(bytes) = bytes_opt
+                                            && !bytes.is_empty()
+                                        {
+                                            let digest = sheetcore::pic::MediaDigest::of_arc(&bytes);
+                                            if net.hosting {
+                                                net.retain_host_undo_media(
+                                                    digest.sha256,
+                                                    Arc::clone(&bytes),
+                                                );
+                                            } else {
+                                                net.guest_media_cache().put(
+                                                    digest.sha256,
+                                                    Arc::clone(&bytes),
+                                                    true,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3736,7 +3742,7 @@ impl SheetApp {
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
-                        self.doc.collab.media.clear();
+                        self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
                         if self
                             .workspace.pending_home_join_doc
                             .is_some_and(|(uid, _, _)| uid == self.doc_uid)
@@ -3920,7 +3926,7 @@ impl SheetApp {
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
-                        self.doc.collab.media.clear();
+                        self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
                         let err_msg = if retrying {
                             format!("加入失败：{reason}。当前改动已保留在本地，正在自动重新加入")
                         } else if will_rejoin {
@@ -4766,8 +4772,8 @@ impl SheetApp {
             return;
         }
         if self.doc.collab.media.failed_count() > 0
-            || !self.wb.unhydrated_picture_parts().is_empty()
-            || doc_io::save::has_unhydrated_dispimg_ids(&self.wb)
+            || !doc_io::save::unhydrated_remote_picture_parts(&self.wb).is_empty()
+            || self.doc.collab.media.has_unhydrated_remote_dispimg(&self.wb)
         {
             self.status = "部分远端图片未能同步完成，已取消另存以避免生成缺图工作簿".into();
             return;
@@ -6944,14 +6950,68 @@ mod ocr_media_collab_tests {
         let base_wb = Workbook::new_blank();
         sheetcore::xlsx::save_atomic(&disk_path, &base_wb).unwrap();
 
+        // (A) Offline user typing `=DISPIMG("placeholder", 1)` AND offline Excel file with lost
+        //     `xl/NULL` picture target MUST still be able to save cleanly!
+        let mut offline_app = SheetApp::new_with_context(&ctx, None);
+        offline_app.workspace.show_start = false;
+        offline_app.workspace.has_open_workbook = true;
+        offline_app.wb = sheetcore::xlsx::load(&disk_path).unwrap();
+        offline_app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("placeholder",1)"#.into()),
+            },
+        );
+        offline_app.wb.sheet_mut(0).pictures.push(Picture {
+            rect: (0, 0, 1, 1),
+            part: "xl/NULL".into(),
+            data: None,
+            ext: "png".into(),
+            name: "LostPlaceholder".into(),
+            ..Picture::default()
+        });
+        assert!(
+            crate::doc_io::save::unhydrated_remote_picture_parts(&offline_app.wb).is_empty(),
+            "offline xl/NULL lost-picture target must not be treated as an unhydrated remote picture"
+        );
+        let offline_out = env.path("offline_placeholder_ok.xlsx");
+        let offline_target = sheetcore::xlsx::SaveTarget::new_file(&offline_out).unwrap();
+        crate::doc_io::save::resume_deferred_media_save(&mut *offline_app, true, Some(offline_target));
+        let dl = Instant::now() + Duration::from_secs(10);
+        while offline_app.tasks.saving.is_some() {
+            offline_app.poll_save();
+            assert!(Instant::now() < dl, "offline save timed out: {}", offline_app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            offline_out.exists(),
+            "offline workbook with placeholder DISPIMG and xl/NULL must save cleanly: {}",
+            offline_app.status
+        );
+        // Ctrl+S in-place save (`save_committed`) must also succeed for the offline workbook!
+        offline_app.save(false);
+        let dl_inplace = Instant::now() + Duration::from_secs(10);
+        while offline_app.tasks.saving.is_some() {
+            offline_app.poll_save();
+            assert!(Instant::now() < dl_inplace, "offline in-place save timed out: {}", offline_app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !offline_app.status.contains("远端图片"),
+            "offline in-place save must not be blocked by remote media guard: {}",
+            offline_app.status
+        );
+
+        // (B) Shared-disk Guest (`wb.path.is_some()`) with an unhydrated remote floating picture
+        //     (part NOT in disk_path ZIP) AND a Gen 9 unhydrated remote DISPIMG asset:
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;
         app.wb = sheetcore::xlsx::load(&disk_path).unwrap();
         assert!(app.wb.path.is_some());
 
-        // Inject an unhydrated remote floating picture (part NOT in disk_path ZIP)
-        // AND a live DISPIMG formula whose image bytes are missing from wb.cell_images.
         app.wb.sheet_mut(0).pictures.push(Picture {
             rect: (0, 0, 2, 2),
             part: "xl/media/remote_only_unhydrated.png".into(),
@@ -6968,8 +7028,24 @@ mod ocr_media_collab_tests {
                 formula: Some(r#"=DISPIMG("ID_REMOTE_MISSING",1)"#.into()),
             },
         );
+        app.doc.collab.media.reset_from_manifest(
+            42,
+            true,
+            Vec::new(),
+            vec![crate::collab_media::PendingCellImageMeta {
+                id: "ID_REMOTE_MISSING".into(),
+                ext: "png".into(),
+                alt: "remote".into(),
+                width: 16,
+                height: 16,
+                sha256: [0x5A; 32],
+                byte_len: 128,
+                needs_fetch: true,
+            }],
+            false,
+        );
 
-        // 1) start_document_save_to must block even when wb.path.is_some()!
+        // 1) start_document_save_to must block unhydrated remote picture even when wb.path.is_some()!
         let out_copy = env.path("must_not_save_c8.xlsx");
         let target = sheetcore::xlsx::SaveTarget::new_file(&out_copy).unwrap();
         let err = crate::doc_io::save::start_document_save_to(
@@ -6986,40 +7062,34 @@ mod ocr_media_collab_tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("远端图片") || err.contains("嵌入图片"),
+            err.contains("远端图片") || err.contains("图片"),
             "unexpected save guard error: {err}"
         );
         assert!(!out_copy.exists());
 
-        // 2) resume_deferred_media_save must also block when wb.path.is_some()!
-        let target2 = sheetcore::xlsx::SaveTarget::new_file(&out_copy).unwrap();
-        crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(target2));
+        // 2) Even after removing the floating picture AND calling `leave_session` mid-sync,
+        //    the departed Shared-Disk Guest's unhydrated remote DISPIMG STILL blocks Save / Save-As!
+        app.wb.sheet_mut(0).pictures.clear();
+        assert!(crate::doc_io::save::unhydrated_remote_picture_parts(&app.wb).is_empty());
+        app.leave_session();
+        assert!(
+            app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb),
+            "LeaveRoom must retain unhydrated_remote_dispimg so departed guest cannot save broken"
+        );
+        // In-place Ctrl+S (`save_committed`) AND Save-As (`resume_deferred_media_save`) both block!
+        app.save(false);
+        assert!(
+            app.tasks.saving.is_none() && app.status.contains("远端图片"),
+            "departed guest Ctrl+S must be blocked by unhydrated remote DISPIMG: {}",
+            app.status
+        );
+        let target3 = sheetcore::xlsx::SaveTarget::new_file(&out_copy).unwrap();
+        crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(target3));
         assert!(app.tasks.saving.is_none() && !out_copy.exists());
 
-        // 3) Even after removing the unhydrated floating picture, missing DISPIMG alone still blocks save!
-        app.wb.sheet_mut(0).pictures.clear();
-        assert!(app.wb.unhydrated_picture_parts().is_empty());
-        assert!(crate::doc_io::save::has_unhydrated_dispimg_ids(&app.wb));
-        let target3 = sheetcore::xlsx::SaveTarget::new_file(&out_copy).unwrap();
-        assert!(
-            crate::doc_io::save::start_document_save_to(
-                &mut app.wb,
-                &mut app.tasks,
-                None,
-                true,
-                &[],
-                None,
-                app.doc_gen,
-                None,
-                Some(target3),
-                None,
-            )
-            .is_err()
-        );
-        assert!(!out_copy.exists());
-
-        // 4) Failover / promotion (`start_host`) on a shared-disk workbook (`wb.path.is_some()`)
-        //    must strip unhydrated remote floating pictures AND emit `collab_skipped_pictures` warning!
+        // 3) Failover / promotion (`start_host`) on a shared-disk workbook (`wb.path.is_some()`)
+        //    must strip unhydrated remote floating pictures, emit `collab_skipped_pictures` warning
+        //    mentioning DISPIMG, AND clear the remote block so the promoted Host CAN save afterward!
         app.wb.sheet_mut(0).pictures.push(Picture {
             rect: (1, 1, 3, 3),
             part: "xl/media/remote_failover_strip.png".into(),
@@ -7045,6 +7115,24 @@ mod ocr_media_collab_tests {
             notice.detail.contains("DISPIMG"),
             "notice must also warn about missing DISPIMG cells: {}",
             notice.detail
+        );
+        assert!(
+            !app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb),
+            "promoted Host must clear unhydrated_remote_dispimg after warning so rescued workbook can save"
+        );
+        let rescued_out = env.path("promoted_host_rescued_ok.xlsx");
+        let rescued_target = sheetcore::xlsx::SaveTarget::new_file(&rescued_out).unwrap();
+        crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(rescued_target));
+        let dl2 = Instant::now() + Duration::from_secs(10);
+        while app.tasks.saving.is_some() {
+            app.poll_save();
+            assert!(Instant::now() < dl2, "promoted host save timed out: {}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            rescued_out.exists(),
+            "promoted Host must be able to save after failover warning: {}",
+            app.status
         );
         app.leave_session();
     }
@@ -7166,6 +7254,81 @@ mod ocr_media_collab_tests {
 
         guest.leave_session();
         host.leave_session();
+
+        // Also verify disk-backed (`pic.data == None`) >8 MiB picture survives Delete -> Host Save (prunes part) -> Undo!
+        let disk_path = env.path("disk_h17_9mb.xlsx");
+        let mut disk_wb = Workbook::new_blank();
+        disk_wb.sheet_mut(0).pictures.push(Picture {
+            rect: (0, 0, 4, 4),
+            part: "xl/media/disk_big9mb.png".into(),
+            data: Some(Arc::new(big_bytes)),
+            ext: "png".into(),
+            name: "DiskBig9MB".into(),
+            ..Picture::default()
+        });
+        disk_wb.sheet_mut(0).pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&disk_path, &disk_wb).unwrap();
+        let loaded_disk_wb = sheetcore::xlsx::load(&disk_path).unwrap();
+        assert!(
+            loaded_disk_wb.sheet(0).pictures[0].data.is_none(),
+            "reloaded disk picture starts lazy (data == None)"
+        );
+
+        let mut disk_host = SheetApp::new_with_context(&ctx, None);
+        disk_host.workspace.show_start = false;
+        disk_host.workspace.has_open_workbook = true;
+        disk_host.app.my_name = "DiskHostH17".into();
+        disk_host.wb = loaded_disk_wb;
+        disk_host.start_host();
+        disk_host.poll_net();
+
+        let del_patch = CanvasObjectsPatch::prepare_pictures(
+            &disk_host.wb,
+            0,
+            &[],
+            Vec::new(),
+            "删除磁盘大图",
+        )
+        .expect("prepare disk >8 MiB delete patch");
+        assert_eq!(del_patch.deleted_unlined_picture_digests().len(), 1);
+        disk_host
+            .submit_canvas_objects_in_room(del_patch)
+            .expect("commit disk >8 MiB delete");
+        let dl_del = Instant::now() + Duration::from_secs(10);
+        while !disk_host.wb.sheet(0).pictures.is_empty() {
+            disk_host.poll_net();
+            assert!(Instant::now() < dl_del, "disk delete timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Save on Host so the deleted picture part is pruned from the .xlsx ZIP on disk!
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&disk_path, &disk_host.wb).unwrap();
+        receipt.adopt_document(&mut disk_host.wb, &disk_path, true);
+        assert!(
+            disk_host
+                .wb
+                .open_media_zip_source()
+                .and_then(|mut z| z.read_part("xl/media/disk_big9mb.png", 16 * 1024 * 1024))
+                .is_none(),
+            "disk ZIP must have pruned the deleted picture part"
+        );
+
+        // Undo deletion on Host -> must restore full 9 MiB bytes from Host's undo_retained cache!
+        disk_host.do_undo(false);
+        let dl_undo = Instant::now() + Duration::from_secs(10);
+        while !disk_host
+            .wb
+            .sheet(0)
+            .pictures
+            .first()
+            .and_then(|p| p.data.as_ref())
+            .is_some_and(|d| MediaDigest::of_arc(d) == big_digest)
+        {
+            disk_host.poll_net();
+            assert!(Instant::now() < dl_undo, "disk >8 MiB undo restore timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        disk_host.leave_session();
     }
 
     #[test]

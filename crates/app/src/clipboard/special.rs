@@ -1719,6 +1719,9 @@ impl SheetApp {
                 }
             }
         } else if !policy.is_metadata_only() {
+            let img_stage = cross_book
+                .as_ref()
+                .and_then(|cb| self.stage_cross_book_cell_images(cb));
             before_runs.complete_deltas(&self.wb, txn.iter());
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
             before_runs.record(self, "选择性粘贴", changes);
@@ -1750,6 +1753,15 @@ impl SheetApp {
                         false,
                         Vec::new(),
                     );
+                }
+            }
+            if let Some(stage) = img_stage {
+                let entry_id = self.undo.top_undo_id();
+                if entry_id != undo_id_before {
+                    self.finalize_staged_cell_images(entry_id.unwrap_or(0), stage);
+                    cell_images_finalized = true;
+                } else {
+                    self.rollback_staged_cell_images(stage);
                 }
             }
         }

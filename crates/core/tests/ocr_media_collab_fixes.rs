@@ -224,12 +224,18 @@ fn c2_import_cell_images_remaps_collisions_clears_retired_and_rewrites_formulas_
     assert!(dst.cell_image_catalog.contains("IMG_A_2"));
     assert!(dst.cell_image_catalog.contains("IMG_B"));
 
-    // Only string-literal first arg of DISPIMG is rewritten; non-DISPIMG strings stay untouched.
+    // Only string-literal first arg of DISPIMG is rewritten; non-DISPIMG strings and
+    // single-quoted sheet names containing `"` stay intact and never desync scanning.
     let f = r#"=IF("IMG_A"="IMG_A",_xlfn.DISPIMG("IMG_A",1),DISPIMG("IMG_B",1))"#;
     let rewritten = rewrite_formula_image_ids(f, &remap);
     assert_eq!(
         rewritten,
         r#"=IF("IMG_A"="IMG_A",_xlfn.DISPIMG("IMG_A_2",1),DISPIMG("IMG_B",1))"#
+    );
+    let quoted_sheet = r#"='A"B'!C1 & DISPIMG("IMG_A",1)"#;
+    assert_eq!(
+        rewrite_formula_image_ids(quoted_sheet, &remap),
+        r#"='A"B'!C1 & DISPIMG("IMG_A_2",1)"#
     );
 }
 

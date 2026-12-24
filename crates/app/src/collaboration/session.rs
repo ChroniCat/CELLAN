@@ -1286,7 +1286,11 @@ impl SheetApp {
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
-                self.doc.collab.media.clear();
+                if reason == SessionExitReason::LeaveRoom {
+                    self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
+                } else {
+                    self.doc.collab.media.clear();
+                }
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.lock_beat = None;
                 self.doc.calc.deps_pending = false;
@@ -1338,7 +1342,11 @@ impl SheetApp {
         }
         let (host_session, report) =
             self.disconnect_active_session_with_report(reason, source, timeout);
-        self.doc.collab.media.clear();
+        if reason == SessionExitReason::LeaveRoom {
+            self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
+        } else {
+            self.doc.collab.media.clear();
+        }
         if host_session.is_some() && source.is_some() && reason == SessionExitReason::CloseWindow {
             eprintln!("[net] 已撤下占用卡");
         }
@@ -1363,7 +1371,11 @@ impl SheetApp {
             self.reset_room_tracking();
         }
         self.doc.collab.snapshot_is_delta = false;
-        self.doc.collab.media.clear();
+        if reason == SessionExitReason::LeaveRoom {
+            self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
+        } else {
+            self.doc.collab.media.clear();
+        }
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         if matches!(
@@ -2376,10 +2388,15 @@ impl SheetApp {
         };
         // Failover / re-host completeness guard: any promoted guest (invite OR shared-disk)
         // cannot serve or save remote pictures whose bytes never finished downloading.
-        // Strip dangling unhydrated floating picture entries and flag missing DISPIMG cells
-        // with an explicit warning before hosting.
-        let stripped = self.wb.strip_unhydrated_remote_pictures();
-        let missing_dispimg = doc_io::save::unhydrated_dispimg_ids(&self.wb);
+        // Strip dangling unhydrated floating picture entries (excluding offline `*/NULL` lost
+        // picture placeholders) and flag unhydrated remote DISPIMG cells with an explicit warning
+        // before hosting (then `media.clear()` on host startup lets the promoted Host save!).
+        let stripped = if !doc_io::save::unhydrated_remote_picture_parts(&self.wb).is_empty() {
+            self.wb.strip_unhydrated_remote_pictures()
+        } else {
+            0
+        };
+        let missing_dispimg = self.doc.collab.media.unhydrated_remote_dispimg_ids(&self.wb);
         if stripped > 0 || !missing_dispimg.is_empty() {
             let (title, detail) = match (stripped, missing_dispimg.len()) {
                 (p, 0) => (
