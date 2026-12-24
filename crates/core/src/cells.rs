@@ -399,7 +399,7 @@ fn map_band_span(lo: u32, hi: u32, at: u32, n: u32, delete: bool, limit: u32) ->
     (a <= b).then_some((a, b))
 }
 
-fn shift_band_rule_ranges(
+pub(crate) fn shift_band_rule_ranges(
     ranges: &mut Vec<(u32, u32, u32, u32)>,
     rect: (u32, u32, u32, u32),
     shift: Shift,

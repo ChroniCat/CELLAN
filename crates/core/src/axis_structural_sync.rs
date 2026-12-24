@@ -309,14 +309,51 @@ pub struct PortablePivotsUndo {
     pub removed_parts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shifts: Vec<(String, u8, u32, u32, bool)>,
+    /// `pivots_removed_parts` right after the operation. When present, undo merges the package
+    /// state with whatever a save did in between instead of rolling it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_after: Option<Vec<String>>,
 }
 
 impl PortablePivotsUndo {
+    fn restore(&self, wb: &mut Workbook) {
+        let mut models: Vec<_> = self.models.iter().map(|m| m.to_model(wb)).collect();
+        let Some(removed_after) = &self.removed_after else {
+            wb.pivots = models;
+            wb.pivots_removed_parts.clone_from(&self.removed_parts);
+            wb.pivot_shifts.clone_from(&self.shifts);
+            return;
+        };
+        for (model, recorded) in models.iter_mut().zip(&self.models) {
+            let Some(live) = wb.pivots.iter().find(|p| p.id == model.id) else { continue };
+            let definition = |mut portable: PortablePivotModel| {
+                portable.clear_save_bookkeeping();
+                portable
+            };
+            let saved = live.imported_part != model.imported_part
+                || (!live.modified
+                    && definition(PortablePivotModel::from_model(live, wb))
+                        != definition(recorded.clone()));
+            if saved {
+                // The file now holds the shifted report, in the part the save assigned.
+                model.imported_part.clone_from(&live.imported_part);
+                model.imported_cache.clone_from(&live.imported_cache);
+                model.modified = true;
+            }
+        }
+        wb.pivots = models;
+        crate::undo::restore_removed_pivot_parts(wb, removed_after, &self.removed_parts);
+    }
+
     fn valid(&self, sheet_count: usize) -> bool {
         self.models.len() <= MAX_PIVOT_MODELS_PER_BOOK
             && self.models.iter().all(|m| m.valid(sheet_count))
             && self.removed_parts.len() <= MAX_PIVOT_MODELS_PER_BOOK
             && self.removed_parts.iter().all(|p| p.len() <= MAX_SHORT_TEXT)
+            && self.removed_after.as_ref().is_none_or(|parts| {
+                parts.len() <= MAX_PIVOT_MODELS_PER_BOOK
+                    && parts.iter().all(|p| p.len() <= MAX_SHORT_TEXT)
+            })
             && self.shifts.len() <= MAX_BATCH_ITEMS
             && self.shifts.iter().all(|(name, axis, at, n, _)| {
                 name.len() <= MAX_SHORT_TEXT
@@ -615,23 +652,29 @@ fn valid_axis_size_diffs(diffs: &[(u32, u32, Option<f32>)], limit: u32) -> bool 
     true
 }
 
-/// Deterministic post-operation metadata digests captured on `after` so undo
-/// CAS refuses cleanly (preserving history) if a peer modified any of these
-/// metadata collections since commit.
+/// Digests of the metadata an undo writes back as whole lists, taken right after the operation.
+/// Undo refuses if a peer changed one of them since. Metadata the undo leaves to the inverse
+/// shift is absent, so unrelated edits do not block it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostOpMetaDigests {
-    pub merges: u64,
-    pub filter: u64,
-    pub hidden_rows: u64,
-    pub pivots: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merges: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivots: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cf: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dv: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sparklines: Vec<(usize, u64)>,
-    pub notes: u64,
-    pub threads: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperlinks: Vec<(usize, u64)>,
 }
@@ -699,55 +742,52 @@ fn digest_sheet_hyperlinks(sh: &Sheet) -> u64 {
 }
 
 impl PostOpMetaDigests {
-    pub(crate) fn capture(wb: &Workbook, sheet: usize) -> Option<Self> {
+    pub(crate) fn capture(
+        wb: &Workbook,
+        sheet: usize,
+        undo: &PortableStructuralUndoDelta,
+    ) -> Option<Self> {
         let sh = wb.sheets.get(sheet)?;
-        let merges = digest_json(&sh.merges[..]);
-        let filter = digest_json(&sh.filter.as_ref().map(OverlayFilter::capture));
-        let hidden_rows = digest_json(&sh.hidden_rows.intervals());
-        let pivots = {
-            let mut w = MetaDigestWriter::new();
-            w.write_bytes(&crate::pivot_sync::pivots_digest(wb));
-            let _ = serde_json::to_writer(&mut w, &wb.pivots_removed_parts);
-            let _ = serde_json::to_writer(&mut w, &wb.pivot_shifts);
-            w.finish()
+        let per_sheet = |sheets: BTreeSet<usize>, digest: &dyn Fn(&Sheet) -> u64| {
+            sheets
+                .into_iter()
+                .map(|si| Some((si, digest(wb.sheets.get(si)?))))
+                .collect::<Option<Vec<_>>>()
         };
-        let cf = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(si, s)| (si, digest_json(&s.cf)))
-            .collect();
-        let dv = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(si, s)| (si, digest_json(&s.dv)))
-            .collect();
-        let sparklines = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(si, s)| (si, digest_json(&crate::peer_meta::canonical_sparklines(&s.sparklines))))
-            .collect();
-        let notes = digest_sheet_notes(sh);
-        let threads = digest_sheet_threads(sh);
-        let hyperlinks = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(si, s)| (si, digest_sheet_hyperlinks(s)))
-            .collect();
         Some(Self {
-            merges,
-            filter,
-            hidden_rows,
-            pivots,
-            cf,
-            dv,
-            sparklines,
-            notes,
-            threads,
-            hyperlinks,
+            merges: undo.merges.is_some().then(|| digest_json(&sh.merges[..])),
+            filter: undo
+                .filter
+                .is_some()
+                .then(|| digest_json(&sh.filter.as_ref().map(OverlayFilter::capture))),
+            hidden_rows: undo
+                .hidden_rows
+                .is_some()
+                .then(|| digest_json(&sh.hidden_rows.intervals())),
+            // A save reassigns package parts and drains the removal list; neither is a peer's edit.
+            pivots: undo.pivots.is_some().then(|| {
+                let models: Vec<_> = wb
+                    .pivots
+                    .iter()
+                    .map(|p| {
+                        let mut model = PortablePivotModel::from_model(p, wb);
+                        model.clear_save_bookkeeping();
+                        model
+                    })
+                    .collect();
+                digest_json(&models)
+            }),
+            cf: per_sheet(undo.cf.iter().map(|c| c.0).collect(), &|s| digest_json(&s.cf))?,
+            dv: per_sheet(undo.dv.iter().map(|d| d.0).collect(), &|s| digest_json(&s.dv))?,
+            sparklines: per_sheet(undo.sparklines.iter().map(|s| s.0).collect(), &|s| {
+                digest_json(&crate::peer_meta::canonical_sparklines(&s.sparklines))
+            })?,
+            notes: (!undo.notes.is_empty()).then(|| digest_sheet_notes(sh)),
+            threads: (!undo.threads.is_empty()).then(|| digest_sheet_threads(sh)),
+            hyperlinks: per_sheet(
+                undo.hyperlinks.iter().map(|h| h.0).collect(),
+                &digest_sheet_hyperlinks,
+            )?,
         })
     }
 
@@ -760,8 +800,13 @@ impl PostOpMetaDigests {
         ok(&self.cf) && ok(&self.dv) && ok(&self.sparklines) && ok(&self.hyperlinks)
     }
 
-    pub(crate) fn matches(&self, wb: &Workbook, sheet: usize) -> bool {
-        Self::capture(wb, sheet).as_ref() == Some(self)
+    pub(crate) fn matches(
+        &self,
+        wb: &Workbook,
+        sheet: usize,
+        undo: &PortableStructuralUndoDelta,
+    ) -> bool {
+        Self::capture(wb, sheet, undo).as_ref() == Some(self)
     }
 }
 
@@ -856,8 +901,7 @@ pub struct PortableStructuralUndoDelta {
     /// Column operations of the same journal with their place in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub biff8_col_ops: Vec<(u32, BiffRowOp)>,
-    /// Optional post-operation metadata digests for undo CAS verification
-    /// (`DeleteBandRowsPatch` verifies merges/filter/hidden_rows/pivots/cf/dv/sparklines/notes/threads/hyperlinks).
+    /// Post-operation digests of the metadata above, checked before a `DeleteBandRowsPatch` undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_op_meta_digests: Option<Box<PostOpMetaDigests>>,
 }
@@ -1250,6 +1294,7 @@ impl PortableStructuralUndoDelta {
                     .collect(),
                 removed_parts: before.pivots_removed_parts.clone(),
                 shifts: before.pivot_shifts.clone(),
+                removed_after: None,
             }));
         }
         if before.biff8_source.is_some() && before.biff8_row_ops != reconstructed.biff8_row_ops {
@@ -1505,13 +1550,16 @@ impl PortableStructuralUndoDelta {
     }
 
     pub(crate) fn capture_post_op_meta_digests(&mut self, sheet: usize, after: &Workbook) {
-        self.post_op_meta_digests = PostOpMetaDigests::capture(after, sheet).map(Box::new);
+        self.post_op_meta_digests = PostOpMetaDigests::capture(after, sheet, self).map(Box::new);
+        if let Some(pivots) = &mut self.pivots {
+            pivots.removed_after = Some(after.pivots_removed_parts.clone());
+        }
     }
 
     pub(crate) fn post_op_meta_matches(&self, wb: &Workbook, sheet: usize) -> bool {
         self.post_op_meta_digests
             .as_deref()
-            .is_none_or(|digests| digests.matches(wb, sheet))
+            .is_none_or(|digests| digests.matches(wb, sheet, self))
     }
 
     pub(crate) fn apply(
@@ -1959,9 +2007,7 @@ impl PortableStructuralUndoDelta {
             }
         }
         if let Some(pivots) = &self.pivots {
-            wb.pivots = pivots.models.iter().map(|m| m.to_model(wb)).collect();
-            wb.pivots_removed_parts.clone_from(&pivots.removed_parts);
-            wb.pivot_shifts.clone_from(&pivots.shifts);
+            pivots.restore(wb);
         }
         if let Some(ops) = &self.biff8_row_ops
             && wb.biff8_source.is_some()

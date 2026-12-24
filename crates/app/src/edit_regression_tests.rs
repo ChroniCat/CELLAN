@@ -4210,15 +4210,9 @@ fn check_unbound_single_cell_shift(insert: bool) {
         app.wb.sheet_mut(0).set(1 + index as u32, 1, number(value));
     }
     let mut report = sheetcore::Sheet::new("Report");
-    let unlocked_sid = {
-        let mut st = app.wb.styles.get(0).clone();
-        st.locked = false;
-        app.wb.styles.intern(st)
-    };
     report.protection = Some(sheetcore::protection::SheetProtection::default());
     report.set(2, 1, number(88.0));
     report.set(0, 0, formula("=Sheet1!B3+B3"));
-    report.set_style(0, 0, unlocked_sid);
     app.wb.sheets.push(report);
     sheetcore::formula::recalc_all(&mut app.wb);
     let check = |app: &SheetApp, row: u32, reference: &str| {
@@ -4251,6 +4245,128 @@ fn issue_23_unbound_single_cell_delete_undo_redo_preserves_cross_sheet_reference
     check_unbound_single_cell_shift(false);
 }
 
+
+/// 受保护的填报表：未锁定格里能做的录入和格式，都要能撤销、重做。
+#[test]
+fn undo_reverts_every_edit_a_protected_sheet_accepted_in_unlocked_cells() {
+    let _env = crate::test_env::TestEnv::new("protected-unlocked-edit-undo");
+    let mut app = app();
+    let unlocked = {
+        let mut st = app.wb.styles.get(0).clone();
+        st.locked = false;
+        app.wb.styles.intern(st)
+    };
+    app.wb.sheet_mut(0).set_style(0, 0, unlocked);
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let round_trip = |app: &mut SheetApp, what: &str| {
+        let after = (app.wb.sheet(0).value(0, 0), app.wb.sheet(0).style_of(0, 0));
+        assert_ne!(after.1, unlocked, "{what} must change the style: {}", app.status);
+        assert_eq!(app.undo.depth(), (1, 0), "{what}");
+        assert!(app.apply_undo(false), "{what}: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "{what}");
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked, "{what}");
+        assert!(app.apply_undo(true), "{what}: {}", app.status);
+        let redone = (app.wb.sheet(0).value(0, 0), app.wb.sheet(0).style_of(0, 0));
+        assert_eq!(redone, after, "{what}");
+        assert!(app.apply_undo(false), "{what}: {}", app.status);
+    };
+    for input in ["2026/1/1", "15%", "'001", "a\nb"] {
+        app.editing = Some(EditState::new(input.into()));
+        assert!(app.commit_edit(None), "{input}: {}", app.status);
+        round_trip(&mut app, input);
+        app.undo.clear();
+    }
+    crate::cell_edit_ops::apply_style(&mut *app, |st| st.bold = true);
+    round_trip(&mut app, "bold");
+
+    // 锁定格上锁前的格式改动仍然不能在上锁后撤销。
+    app.undo.clear();
+    app.wb.sheet_mut(0).protection = None;
+    app.sel = (4, 4);
+    app.sel_end = (4, 4);
+    crate::cell_edit_ops::apply_style(&mut *app, |st| st.bold = true);
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    assert!(!app.apply_undo(false));
+    assert_eq!(app.undo.depth(), (1, 0));
+}
+
+/// 插删行列只改写其他受保护表和名称里的引用。能做就要能撤。
+#[test]
+fn undo_reverts_row_edits_that_rewrote_protected_references_and_names() {
+    let _env = crate::test_env::TestEnv::new("row-edit-foreign-refs-undo");
+    let mut app = app();
+    for r in 0..8u32 {
+        app.wb.sheet_mut(0).set(r, 0, number(f64::from(r + 1)));
+    }
+    let mut report = sheetcore::Sheet::new("Report");
+    report.set(0, 0, formula("=SUM(Sheet1!A1:A8)"));
+    report.dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(1, 0, 1, 0)],
+        kind: sheetcore::dv::DvKind::Custom,
+        f1: "=Sheet1!$A$8>0".into(),
+        ..Default::default()
+    });
+    report.protection = Some(sheetcore::protection::SheetProtection::default());
+    app.wb.sheets.push(report);
+    app.wb.names.push(("总额".into(), None, "Sheet1!$A$8".into()));
+    app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    let mut perms = sheetcore::protection::SheetProtection::default();
+    perms.perms.insert_rows = true;
+    app.wb.sheet_mut(0).protection = Some(perms);
+    let state = |app: &SheetApp| {
+        (
+            app.wb.sheet(1).formula_of(0, 0).map(str::to_owned),
+            app.wb.sheet(1).dv[0].f1.clone(),
+            app.wb.names[0].2.clone(),
+        )
+    };
+    let before = state(&app);
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    // 只授予“插入行”，撤销时不应再要求“删除行”。
+    crate::structural_ops::structural(
+        &mut *app,
+        sheetcore::structural::Structural::InsertRows { at: 2, n: 1 },
+    );
+    let after = state(&app);
+    assert_eq!(after.0.as_deref(), Some("=SUM(Sheet1!A1:A9)"), "{}", app.status);
+    assert_eq!(after.2, "Sheet1!$A$9");
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(state(&app), before);
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(state(&app), after);
+    assert!(app.apply_undo(false), "{}", app.status);
+
+    // 收回权限后重做仍被拒绝，历史保留。
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.insert_rows = false;
+    assert!(!app.apply_undo(true));
+    assert_eq!(app.undo.depth(), (0, 1));
+}
+
+#[test]
+fn undo_reverts_a_name_defined_while_the_workbook_structure_is_locked() {
+    let _env = crate::test_env::TestEnv::new("locked-structure-name-undo");
+    let mut app = app();
+    app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    let intent = sheetcore::tx::DefinedNameIntent::Define {
+        name: "税率".into(),
+        scope: None,
+        formula: "Sheet1!$A$1".into(),
+    };
+    assert_eq!(app.submit_defined_name_intent(intent, "定义名称", (0, 0, 0)).ok(), Some(true));
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert!(app.wb.names.is_empty());
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(app.wb.names.len(), 1);
+}
 
 #[test]
 fn issue_23_unbound_deleted_reference_undo_redo_preserves_unrelated_changes() {

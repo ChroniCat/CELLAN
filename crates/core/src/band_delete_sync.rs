@@ -369,7 +369,7 @@ impl Hasher for Fnv {
 mod metadata_cas_tests {
     use super::*;
     use crate::cf::{CfBlock, CfKind, CfRule};
-    use crate::dv::{DataValidation, DvKind, DvOp, DvStyle};
+    use crate::dv::DataValidation;
     use crate::hyperlinks::Hyperlink;
     use crate::model::{Cell, CellRef, Value};
     use crate::pivot::Agg;
@@ -378,57 +378,43 @@ mod metadata_cas_tests {
     use crate::sort_filter::Filter;
     use crate::sparkline::Sparkline;
 
-    fn base_wb() -> Workbook {
-        let mut wb = Workbook::new_blank();
-        let sh = &mut wb.sheets[0];
-        for r in 0..8u32 {
-            sh.set(r, 0, Cell { value: Value::Number(f64::from(r + 1)), formula: None });
-            sh.set(r, 1, Cell { value: Value::Number(f64::from(r * 10)), formula: None });
-        }
-        sh.merges.push((2, 0, 2, 1));
-        sh.filter = Some(Filter::new(0, 0, 7, 1));
-        sh.hidden_rows.insert(1);
-        sh.notes.insert(CellRef::new(2, 0), Note { r: 2, c: 0, author: "a".into(), text: "n".into() });
-        wb
+    fn note(r: u32, c: u32) -> Note {
+        Note { r, c, author: "a".into(), text: "n".into() }
     }
 
-    #[test]
-    fn delete_band_rows_undo_cas_rejects_peer_metadata_changes_across_all_10_subsystems() {
-        let wb = base_wb();
-        let bands = BandRowIntervals::from_rects(&[(0, 0, 0, 1), (2, 0, 2, 1)]);
-        let patch = DeleteBandRowsPatch::prepare(&wb, 0, bands, "删除单元格").unwrap();
-        assert!(patch.wire_valid());
-        assert!(patch.undo.as_deref().unwrap().post_op_meta_digests.is_some());
+    fn thread(r: u32, c: u32) -> ThreadedComment {
+        ThreadedComment { r, c, resolved: false, entries: Vec::new() }
+    }
 
-        let mut after = wb.clone();
-        assert!(patch.apply(&mut after, true));
-        assert!(patch.matches(&after, false));
+    fn rule(rect: (u32, u32, u32, u32)) -> CfBlock {
+        CfBlock {
+            ranges: vec![rect],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "=TRUE".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        }
+    }
 
-        // 1. merges
-        let mut m = after.clone();
-        m.sheets[0].merges.push((5, 5, 5, 6));
-        assert!(!patch.matches(&m, false), "peer merge change must block undo");
+    fn validation(rect: (u32, u32, u32, u32)) -> DataValidation {
+        DataValidation { ranges: vec![rect], ..Default::default() }
+    }
 
-        // 2. filter
-        let mut f = after.clone();
-        f.sheets[0].filter = Some(Filter::new(0, 4, 5, 5));
-        assert!(!patch.matches(&f, false), "peer filter change must block undo");
+    fn link() -> Hyperlink {
+        Hyperlink { target: "https://example.com".into(), external: true, ..Default::default() }
+    }
 
-        // 3. hidden_rows
-        let mut h = after.clone();
-        h.sheets[0].hidden_rows.insert(4);
-        assert!(!patch.matches(&h, false), "peer hidden_rows change must block undo");
-
-        // 4. pivots
-        let mut pv = after.clone();
-        pv.pivots.push(PivotTableModel::new(
-            "P1".into(),
-            pv.sheets[0].name.clone(),
-            Some(pv.sheets[0].identity),
+    fn pivot(wb: &Workbook, name: &str, source: (u32, u32, u32, u32)) -> PivotTableModel {
+        PivotTableModel::new(
+            name.into(),
+            wb.sheets[0].name.clone(),
+            Some(wb.sheets[0].identity),
             0,
             (10, 5),
             PivotSpec2 {
-                source: (0, 5, 5, 6),
+                source,
                 rows: vec![AxisField::plain(0)],
                 cols: Vec::new(),
                 values: vec![ValueField {
@@ -441,91 +427,158 @@ mod metadata_cas_tests {
                 filters: Vec::new(),
                 layout: PivotLayout::default(),
             },
-        ));
-        assert!(!patch.matches(&pv, false), "peer pivot change must block undo");
+        )
+    }
 
-        // 5. cf
-        let mut cf = after.clone();
-        cf.sheets[0].cf.blocks.push(CfBlock {
-            ranges: vec![(0, 5, 2, 5)],
-            rules: vec![CfRule {
-                kind: CfKind::Expr { formula: "=F1>0".into(), dxf: 0 },
-                stop: false,
-                priority: 1,
-            }],
-            pivot: false,
-        });
-        assert!(!patch.matches(&cf, false), "peer cf change must block undo");
+    fn cells_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for r in 0..8u32 {
+            sh.set(r, 0, Cell { value: Value::Number(f64::from(r + 1)), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(f64::from(r * 10)), formula: None });
+        }
+        wb
+    }
 
-        // 6. dv
-        let mut dv = after.clone();
-        dv.sheets[0].dv.push(DataValidation {
-            ranges: vec![(0, 5, 2, 5)],
-            kind: DvKind::Custom,
-            op: DvOp::Between,
-            f1: "=F1>0".into(),
-            f2: String::new(),
-            allow_blank: true,
-            show_dropdown: true,
-            multi_select: false,
-            pill_style: false,
-            option_colors: Vec::new(),
-            cascade_clear: false,
-            error_style: DvStyle::Stop,
-            show_error: true,
-            show_prompt: false,
-            error_title: String::new(),
-            error_msg: String::new(),
-            prompt_title: String::new(),
-            prompt_msg: String::new(),
-        });
-        assert!(!patch.matches(&dv, false), "peer dv change must block undo");
+    /// Row 3 and the header carry one item of every kind, so undo has to write each of them back.
+    fn base_wb() -> Workbook {
+        let mut wb = cells_wb();
+        let sh = &mut wb.sheets[0];
+        sh.merges.push((2, 0, 2, 1));
+        sh.filter = Some(Filter::new(0, 0, 7, 1));
+        sh.hidden_rows.insert(1);
+        sh.notes.insert(CellRef::new(2, 0), note(2, 0));
+        sh.threads.insert(CellRef::new(2, 0), thread(2, 0));
+        sh.cf.blocks.push(rule((2, 0, 2, 1)));
+        sh.dv.push(validation((2, 0, 2, 1)));
+        sh.sparklines.push(Sparkline { r: 2, c: 0, rect: (0, 6, 3, 6), ..Default::default() });
+        sh.hyperlinks.insert((2, 0), link());
+        let p = pivot(&wb, "P0", (0, 0, 7, 1));
+        wb.pivots.push(p);
+        wb
+    }
 
-        // 7. sparklines
-        let mut sp = after.clone();
-        sp.sheets[0].sparklines.push(Sparkline {
-            r: 0,
-            c: 5,
-            rect: (0, 6, 3, 6),
-            ..Default::default()
-        });
-        assert!(!patch.matches(&sp, false), "peer sparkline change must block undo");
+    type Edit = (&'static str, Box<dyn Fn(&mut Workbook)>);
 
-        // 8. notes
-        let mut n = after.clone();
-        n.sheets[0].notes.insert(
-            CellRef::new(0, 5),
-            Note { r: 0, c: 5, author: "peer".into(), text: "edited".into() },
-        );
-        assert!(!patch.matches(&n, false), "peer note change must block undo");
+    /// One edit per subsystem, all outside the deleted cells.
+    fn peer_edits() -> Vec<Edit> {
+        vec![
+            ("merges", Box::new(|wb| wb.sheets[0].merges.push((5, 5, 5, 6)))),
+            ("filter", Box::new(|wb| wb.sheets[0].filter = Some(Filter::new(0, 4, 5, 5)))),
+            ("hidden rows", Box::new(|wb| {
+                wb.sheets[0].hidden_rows.insert(4);
+            })),
+            ("pivots", Box::new(|wb| {
+                let p = pivot(wb, "P1", (0, 5, 5, 6));
+                wb.pivots.push(p);
+            })),
+            ("cf", Box::new(|wb| wb.sheets[0].cf.blocks.push(rule((0, 5, 2, 5))))),
+            ("dv", Box::new(|wb| wb.sheets[0].dv.push(validation((0, 5, 2, 5))))),
+            ("sparklines", Box::new(|wb| {
+                let rect = (0, 6, 3, 6);
+                wb.sheets[0].sparklines.push(Sparkline { r: 0, c: 5, rect, ..Default::default() });
+            })),
+            ("notes", Box::new(|wb| {
+                drop(wb.sheets[0].notes.insert(CellRef::new(0, 5), note(0, 5)))
+            })),
+            ("threads", Box::new(|wb| {
+                drop(wb.sheets[0].threads.insert(CellRef::new(0, 5), thread(0, 5)))
+            })),
+            ("hyperlinks", Box::new(|wb| {
+                drop(wb.sheets[0].hyperlinks.insert((0, 5), link()))
+            })),
+        ]
+    }
 
-        // 9. threads
-        let mut th = after.clone();
-        th.sheets[0].threads.insert(
-            CellRef::new(0, 5),
-            ThreadedComment { r: 0, c: 5, resolved: false, entries: Vec::new() },
-        );
-        assert!(!patch.matches(&th, false), "peer thread change must block undo");
+    #[test]
+    fn delete_band_rows_undo_cas_rejects_peer_metadata_changes_across_all_10_subsystems() {
+        let wb = base_wb();
+        let bands = BandRowIntervals::from_rects(&[(0, 0, 0, 1), (2, 0, 2, 1)]);
+        let patch = DeleteBandRowsPatch::prepare(&wb, 0, bands, "删除单元格").unwrap();
+        assert!(patch.wire_valid());
 
-        // 10. hyperlinks
-        let mut hl = after.clone();
-        hl.sheets[0].hyperlinks.insert(
-            (0, 5),
-            Hyperlink {
-                target: "https://example.com".into(),
-                location: String::new(),
-                tooltip: String::new(),
-                external: true,
-                span: (0, 0),
-                attributes: Vec::new(),
-            },
-        );
-        assert!(!patch.matches(&hl, false), "peer hyperlink change must block undo");
+        let mut after = wb.clone();
+        assert!(patch.apply(&mut after, true));
+        assert!(patch.matches(&after, false));
+        for (what, edit) in peer_edits() {
+            let mut live = after.clone();
+            edit(&mut live);
+            assert!(!patch.matches(&live, false), "peer change to {what} must block undo");
+        }
 
         // Untouched post-delete workbook still undoes cleanly.
         assert!(patch.apply(&mut after, false));
         assert_eq!(after.sheets[0].merges.len(), 1);
         assert!(after.sheets[0].filter.is_some());
         assert!(after.sheets[0].notes.contains_key(&CellRef::new(2, 0)));
+    }
+
+    #[test]
+    fn delete_band_rows_undo_ignores_metadata_it_does_not_write() {
+        let wb = cells_wb();
+        let bands = BandRowIntervals::from_rects(&[(0, 0, 0, 1), (2, 0, 2, 1)]);
+        let patch = DeleteBandRowsPatch::prepare(&wb, 0, bands, "删除单元格").unwrap();
+        let mut after = wb.clone();
+        assert!(patch.apply(&mut after, true));
+        for (what, edit) in peer_edits() {
+            let mut live = after.clone();
+            edit(&mut live);
+            let mut expected = live.clone();
+            if what == "hidden rows" {
+                // Row 5 returns to row 7 together with its cells.
+                expected.sheets[0].hidden_rows = [6].into_iter().collect();
+            }
+            assert!(patch.apply(&mut live, false), "unrelated change to {what} blocked undo");
+            let (got, want) = (&live.sheets[0], &expected.sheets[0]);
+            assert_eq!(got.merges, want.merges, "{what}");
+            assert_eq!(got.filter, want.filter, "{what}");
+            assert_eq!(got.hidden_rows, want.hidden_rows, "{what}");
+            assert_eq!(got.cf, want.cf, "{what}");
+            assert_eq!(got.dv, want.dv, "{what}");
+            assert_eq!(got.sparklines, want.sparklines, "{what}");
+            assert_eq!(got.notes, want.notes, "{what}");
+            assert_eq!(got.threads, want.threads, "{what}");
+            assert_eq!(got.hyperlinks, want.hyperlinks, "{what}");
+            assert_eq!(live.pivots.len(), expected.pivots.len(), "{what}");
+            assert_eq!(got.value(2, 0), wb.sheets[0].value(2, 0), "{what}");
+        }
+    }
+
+    /// Saving assigns package parts, clears `modified` and drains the removal list.
+    #[test]
+    fn delete_band_rows_undo_survives_a_save_and_keeps_the_saved_pivot_part() {
+        let mut wb = cells_wb();
+        let mut resized = pivot(&wb, "P0", (0, 0, 7, 1));
+        resized.modified = true;
+        let mut removed = pivot(&wb, "P1", (0, 0, 7, 1));
+        removed.anchor = (4, 0);
+        removed.rect = (4, 0, 5, 1);
+        removed.last_meta.anchor = removed.anchor;
+        removed.last_meta.rect = removed.rect;
+        removed.imported_part = Some("xl/pivotTables/pivotTable1.xml".into());
+        wb.pivots = vec![resized, removed];
+        let bands = BandRowIntervals::from_rects(&[(0, 0, 0, 1), (4, 0, 5, 1)]);
+        let patch = DeleteBandRowsPatch::prepare(&wb, 0, bands, "删除单元格").unwrap();
+        let mut live = wb.clone();
+        assert!(patch.apply(&mut live, true));
+        assert_eq!(live.pivots.len(), 1);
+        assert_eq!(live.pivots_removed_parts, ["xl/pivotTables/pivotTable1.xml"]);
+
+        live.pivots[0].imported_part = Some("xl/pivotTables/pivotTable2.xml".into());
+        live.pivots[0].imported_cache = Some("xl/pivotCache/pivotCacheDefinition2.xml".into());
+        live.pivots[0].modified = false;
+        live.pivots_removed_parts.clear();
+
+        assert!(patch.apply(&mut live, false), "a save is not a peer's change");
+        assert_eq!(live.pivots.len(), 2);
+        assert_eq!(live.pivots[0].spec.source, (0, 0, 7, 1));
+        assert_eq!(
+            live.pivots[0].imported_part.as_deref(),
+            Some("xl/pivotTables/pivotTable2.xml"),
+            "a second part would duplicate the report"
+        );
+        assert!(live.pivots[0].modified, "the saved part holds the shifted source");
+        assert!(live.pivots[1].modified, "the save already dropped this report's part");
+        assert!(live.pivots_removed_parts.is_empty());
     }
 }
