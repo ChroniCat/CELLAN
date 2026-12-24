@@ -4057,7 +4057,9 @@ impl SheetApp {
         }
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         match self.execute_local_tx(
-            TxIntent::FileSharing { after: sharing },
+            TxIntent::FileSharing {
+                after: sharing.map(Box::new),
+            },
             Some("修改文件共享权限".into()),
             focus,
         ) {

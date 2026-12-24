@@ -180,7 +180,7 @@ mod tests {
         let commit1 = WorkbookTx::execute(
             &mut wb,
             TxIntent::FileSharing {
-                after: Some(ro.clone()),
+                after: Some(Box::new(ro.clone())),
             },
             (0, 0, 0),
         )
@@ -199,7 +199,7 @@ mod tests {
             WorkbookTx::preflight(
                 &wb,
                 &TxIntent::FileSharing {
-                    after: Some(ro.clone())
+                    after: Some(Box::new(ro.clone()))
                 }
             ),
             Err(TxError::NoOp)
@@ -247,7 +247,7 @@ mod tests {
         let c1 = WorkbookTx::execute(
             &mut xwb,
             TxIntent::FileSharing {
-                after: Some(with_pw.clone()),
+                after: Some(Box::new(with_pw.clone())),
             },
             (0, 0, 0),
         )
@@ -345,7 +345,7 @@ mod tests {
         let _commit_fresh = WorkbookTx::execute(
             &mut fwb,
             TxIntent::FileSharing {
-                after: Some(fresh_sharing.clone()),
+                after: Some(Box::new(fresh_sharing.clone())),
             },
             (0, 0, 0),
         )

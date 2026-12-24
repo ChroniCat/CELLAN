@@ -508,7 +508,7 @@ pub enum TxIntent {
     },
     /// Atomic, reversible workbook `<fileSharing>` (modify password / read-only recommended) edit.
     FileSharing {
-        after: Option<crate::file_sharing::FileSharing>,
+        after: Option<Box<crate::file_sharing::FileSharing>>,
     },
 }
 
@@ -4138,12 +4138,17 @@ impl WorkbookTx {
                 Ok(())
             }
             TxIntent::FileSharing { after } => {
-                if let Some(fs) = after
+                if let Some(fs) = after.as_deref()
                     && !fs.is_valid()
                 {
                     return Err(TxError::WriteBlocked);
                 }
-                if crate::file_sharing::FileSharing::same_option_policy(&wb.file_sharing, after) {
+                let same = match (&wb.file_sharing, after.as_deref()) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => x.same_policy(y),
+                    _ => false,
+                };
+                if same {
                     return Err(TxError::NoOp);
                 }
                 Ok(())
@@ -4577,6 +4582,7 @@ impl WorkbookTx {
                 })
             }
             TxIntent::FileSharing { after } => {
+                let after = after.map(|b| *b);
                 if let Some(fs) = &after
                     && !fs.is_valid()
                 {
