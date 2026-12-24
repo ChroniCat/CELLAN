@@ -360,7 +360,11 @@ fn cancel_and_clear_popup_caches(ctx: &egui::Context, popup_id: egui::Id) {
         let cached = data.get_temp::<std::sync::Arc<FilterLabels>>(popup_id);
         let in_flight = data.get_temp::<InFlightFilterScan>(slot);
         data.remove::<std::sync::Arc<FilterLabels>>(popup_id);
-        data.remove::<InFlightFilterScan>(slot);
+        // Cancellation is only noticed between columns. Remember a scan that is still winding
+        // down, so reopening the popup waits for it instead of stacking a second one.
+        if !in_flight.as_ref().is_some_and(InFlightFilterScan::is_running) {
+            data.remove::<InFlightFilterScan>(slot);
+        }
         data.remove::<std::sync::Weak<()>>(slot);
         data.remove::<OpenFilterSections>(open_sections_id);
         (cached, in_flight)
@@ -380,6 +384,7 @@ pub(super) fn clear_on_start(ctx: &egui::Context) {
     }
     cancel_and_clear_popup_caches(ctx, popup_id);
     ctx.data_mut(|data| {
+        data.remove::<InFlightFilterScan>(popup_id.with(FILTER_IN_FLIGHT_KEY));
         data.remove_temp::<(FilterCountKey, (usize, usize))>(egui::Id::new(
             "status_filter_counts",
         ));
@@ -956,6 +961,55 @@ mod tests {
             mem_after_all <= mem_after_first + 2,
             "opening/closing filter popup across 20 distinct workbooks/ranges must not leak egui::Memory entries (first={mem_after_first}, after={mem_after_all})"
         );
+    }
+
+    /// Cancellation is only observed between columns, so a closed popup's scan can still be
+    /// walking a long column. Reopening must wait for it instead of stacking another snapshot.
+    #[test]
+    fn reopening_filter_popup_waits_for_cancelled_scan_of_same_sheet() {
+        let _env = crate::test_env::TestEnv::new("filter-popup-reopen");
+        let ctx = egui::Context::default();
+        let popup_id = filter_popup_id();
+        let slot = popup_id.with(FILTER_IN_FLIGHT_KEY);
+        let app = make_filtered_app(&ctx, 3000, 3);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let permit = Arc::new(());
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                slot,
+                InFlightFilterScan {
+                    sheet: app.wb.sheet(0).identity,
+                    cancel: cancel.clone(),
+                    permit: Arc::downgrade(&permit),
+                },
+            );
+        });
+
+        cancel_and_clear_popup_caches(&ctx, popup_id);
+        assert!(cancel.load(Ordering::Acquire));
+        let _ = FilterLabels::for_popup(&ctx, popup_id, &app.ctx());
+        assert!(
+            ctx.data(|d| d.get_temp::<Arc<FilterLabels>>(popup_id).is_none()),
+            "reopening must not start a second scan while the cancelled one is still running"
+        );
+
+        drop(permit);
+        let labels = FilterLabels::for_popup(&ctx, popup_id, &app.ctx());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while labels.labels.get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(labels.labels.get().is_some(), "the reopened popup must load once it exits");
+
+        // Nothing is left behind once the scan has ended.
+        while ctx.data(|d| {
+            d.get_temp::<InFlightFilterScan>(slot).is_some_and(|scan| scan.is_running())
+        }) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cancel_and_clear_popup_caches(&ctx, popup_id);
+        assert!(ctx.data(|d| d.get_temp::<InFlightFilterScan>(slot).is_none()));
     }
 
     #[test]

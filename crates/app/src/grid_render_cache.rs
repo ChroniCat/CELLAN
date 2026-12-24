@@ -1945,14 +1945,21 @@ impl CfStatsCache {
     }
 }
 
+/// The scan the worker is running right now.
+struct CfStatsActive {
+    doc_uid: u64,
+    sheet_id: u64,
+    cf: cf::CfSheet,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct CfStatsQueue {
     /// Pending document evictions (always applied BEFORE popping `latest`).
     forgets: Vec<u64>,
     /// Bounded single-slot latest-wins pending refresh job.
     latest: Option<Box<CfStatsJob>>,
-    /// Currently executing job's `(doc_uid, cancel)` for cooperative cancellation.
-    active: Option<(u64, Arc<AtomicBool>)>,
+    active: Option<CfStatsActive>,
     shutdown: bool,
     #[cfg(test)]
     thread_name: Option<String>,
@@ -1963,17 +1970,44 @@ struct CfStatsQueue {
 }
 
 impl CfStatsQueue {
+    /// Take the pending work. The caller applies the evictions first, outside the lock, because
+    /// freeing a large cache here would block the UI thread's next submission.
+    fn take_next(&mut self) -> (Vec<u64>, Option<Box<CfStatsJob>>) {
+        let job = self.latest.take();
+        self.active = job.as_ref().map(|j| CfStatsActive {
+            doc_uid: j.doc_uid,
+            sheet_id: j.sheet_id,
+            cf: j.cf.clone(),
+            cancel: j.cancel.clone(),
+        });
+        (std::mem::take(&mut self.forgets), job)
+    }
+
+    #[cfg(test)]
     fn drain_into(&mut self, cache: &mut CfStatsCache) -> Option<Box<CfStatsJob>> {
-        self.active = None;
-        let forgets = std::mem::take(&mut self.forgets);
+        let (forgets, job) = self.take_next();
         for uid in forgets {
             cache.forget(uid);
         }
-        let job = self.latest.take();
-        if let Some(ref j) = job {
-            self.active = Some((j.doc_uid, j.cancel.clone()));
-        }
         job
+    }
+}
+
+/// Marks the queue closed however the worker ends. After a panic the next submission is then
+/// refused, and the caller falls back to computing in place instead of waiting forever.
+struct CfStatsExitGuard(Arc<(Mutex<CfStatsQueue>, Condvar)>);
+
+impl Drop for CfStatsExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        guard.active = None;
+        #[cfg(test)]
+        {
+            guard.exited = true;
+        }
+        cvar.notify_all();
     }
 }
 
@@ -1997,6 +2031,7 @@ impl CfStatsWorker {
         let q = queue.clone();
         crate::bg_gate::spawn_named("cellan-cf-stats", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            let _exit_guard = CfStatsExitGuard(q.clone());
             let (lock, cvar) = &*q;
             #[cfg(test)]
             {
@@ -2014,12 +2049,7 @@ impl CfStatsWorker {
                     if guard.shutdown {
                         break;
                     }
-                    let forgets = std::mem::take(&mut guard.forgets);
-                    let job = guard.latest.take();
-                    if let Some(ref j) = job {
-                        guard.active = Some((j.doc_uid, j.cancel.clone()));
-                    }
-                    (forgets, job)
+                    guard.take_next()
                 };
                 for uid in forgets {
                     cache.forget(uid);
@@ -2067,13 +2097,6 @@ impl CfStatsWorker {
                 if job.reply.send(done).is_ok() {
                     job.wake.request_repaint();
                 }
-            }
-            drop(cache);
-            #[cfg(test)]
-            {
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.exited = true;
-                cvar.notify_all();
             }
         });
         Self { queue, reply: None, in_flight: None }
@@ -2127,8 +2150,15 @@ impl CfStatsWorker {
             if guard.shutdown {
                 return false;
             }
-            if let Some((_, ref active_cancel)) = guard.active {
-                active_cancel.store(true, Ordering::Relaxed);
+            // Let a scan of the same sheet and rules finish even though its result is already
+            // stale: its slice cache makes this job incremental. Cancelling it would restart a
+            // full scan on every edit, and steady edits could then starve a large sheet.
+            if let Some(active) = &guard.active
+                && !(active.doc_uid == doc_uid
+                    && active.sheet_id == sh.identity
+                    && active.cf == sh.cf)
+            {
+                active.cancel.store(true, Ordering::Relaxed);
             }
             let prev = guard.latest.replace(job);
             if let Some(ref old_job) = prev {
@@ -2169,8 +2199,8 @@ impl CfStatsWorker {
         let (lock, _cvar) = &*self.queue;
         let retired = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, ref active_cancel)) = guard.active {
-                active_cancel.store(true, Ordering::Relaxed);
+            if let Some(active) = &guard.active {
+                active.cancel.store(true, Ordering::Relaxed);
             }
             guard.latest.take().map(|prev| {
                 prev.cancel.store(true, Ordering::Relaxed);
@@ -2190,10 +2220,10 @@ impl CfStatsWorker {
         let (lock, cvar) = &*self.queue;
         let retired = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((active_uid, ref active_cancel)) = guard.active
-                && active_uid == doc_uid
+            if let Some(active) = &guard.active
+                && active.doc_uid == doc_uid
             {
-                active_cancel.store(true, Ordering::Relaxed);
+                active.cancel.store(true, Ordering::Relaxed);
             }
             let prev = if guard.latest.as_ref().is_some_and(|j| j.doc_uid == doc_uid) {
                 let p = guard.latest.take().unwrap();
@@ -2221,8 +2251,8 @@ impl Drop for CfStatsWorker {
         let (lock, cvar) = &*self.queue;
         let retired = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, ref active_cancel)) = guard.active {
-                active_cancel.store(true, Ordering::Relaxed);
+            if let Some(active) = &guard.active {
+                active.cancel.store(true, Ordering::Relaxed);
             }
             let prev = guard.latest.take().map(|p| {
                 p.cancel.store(true, Ordering::Relaxed);
@@ -9039,6 +9069,91 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// A resubmission for the same sheet must let the running scan finish: its slice cache is
+    /// what makes the follow-up incremental. Cancelling it would restart a full scan on every
+    /// edit, so steady typing or room edits could keep a large sheet from ever settling.
+    #[test]
+    fn cf_stats_resubmit_keeps_same_sheet_scan_and_cancels_other_targets() {
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Other"));
+        let mut cache = CfStatsCache::default();
+        let mut worker = CfStatsWorker::new_detached();
+        let take = |w: &CfStatsWorker, cache: &mut CfStatsCache| {
+            w.queue.0.lock().unwrap().drain_into(cache).expect("queued job")
+        };
+
+        assert!(worker.submit_with_wb(1, &wb, 0, false, false, &ctx));
+        let running = take(&worker, &mut cache);
+        for i in 0..5u32 {
+            wb.sheet_mut(0)
+                .set(i, 0, Cell { value: Value::Number(f64::from(i)), formula: None });
+            assert!(worker.submit_with_wb(1, &wb, 0, false, false, &ctx));
+        }
+        assert!(
+            !running.cancel.load(Ordering::Relaxed),
+            "edits on the same sheet must not discard the running scan's progress"
+        );
+        // Still bounded: one running job plus the newest request only.
+        let newest = take(&worker, &mut cache);
+        assert_eq!(newest.cells, *wb.sheet(0).cell_version());
+        assert!(worker.queue.0.lock().unwrap().latest.is_none());
+
+        // Changed rules make the running result useless.
+        wb.sheet_mut(0).cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 9, 0)],
+            rules: Vec::new(),
+            pivot: false,
+        });
+        assert!(worker.submit_with_wb(1, &wb, 0, false, false, &ctx));
+        assert!(newest.cancel.load(Ordering::Relaxed), "changed rules must cancel the old scan");
+
+        // So does moving to another sheet, or to another document.
+        let sheet0 = take(&worker, &mut cache);
+        assert!(worker.submit_with_wb(1, &wb, 1, false, false, &ctx));
+        assert!(sheet0.cancel.load(Ordering::Relaxed), "another sheet must cancel the old scan");
+        let sheet1 = take(&worker, &mut cache);
+        assert!(worker.submit_with_wb(2, &wb, 1, false, false, &ctx));
+        assert!(sheet1.cancel.load(Ordering::Relaxed), "another document must cancel the old scan");
+    }
+
+    /// The worker thread can end early if a scan panics. Large rules must then still be
+    /// evaluated in place rather than wait for a reply that never comes.
+    #[test]
+    fn cf_stats_fall_back_in_place_after_the_worker_dies() {
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+        sh.set(9_500, 0, Cell { value: Value::Number(7.0), formula: None });
+        sh.cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 9_500, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::bar_default([99, 142, 198], cf::Cfvo::min(), cf::Cfvo::max()),
+            }],
+            pivot: false,
+        });
+        let worker = CfStatsWorker::new_detached();
+        let queue = worker.queue.clone();
+        let died = std::thread::spawn(move || {
+            let _guard = CfStatsExitGuard(queue);
+            std::panic::resume_unwind(Box::new("scan failed"));
+        });
+        assert!(died.join().is_err());
+
+        let mut rules = Rules::default();
+        rules.active_doc_uid = 5;
+        rules.cf_worker = Some(worker);
+        let mut stats = cf::CfStats::default();
+        let _ = rules.refresh_responsive(
+            &wb, 0, wb.date_system, (1, 0), false, false, false, &ctx, &mut stats,
+        );
+        assert_eq!(stats.ranges.get(&0), Some(&(3.0, 7.0)));
+        assert!(rules.cf_worker.is_none(), "the next change must start a fresh worker");
     }
 
     #[test]
