@@ -1256,7 +1256,7 @@ fn render_snapshot_detail_pane(
                         });
                     }
 
-                    // 2. 恢复到当前文档（需二次确认，协同/忙碌/非当前文档/旧版/损坏时禁用并给出原因）
+                    // 2. 恢复到当前文档（需二次确认，协同/忙碌/签名/未解锁修改密码/明文降级/非当前文档/旧版/损坏时禁用并给出原因）
                     let restore_block_reason: Option<&'static str> = if snap.corrupted {
                         Some("快照已损坏，无法恢复")
                     } else if snap.is_legacy_clv {
@@ -1267,6 +1267,17 @@ fn render_snapshot_detail_pane(
                         Some("当前处于实时协同编辑会话中，禁止直接覆盖当前文档；请先断开协作或使用「新标签打开副本」")
                     } else if view.active_doc_busy {
                         Some("当前文档正在保存或执行后台任务，请稍候再试")
+                    } else if view.active_doc_is_signed {
+                        Some("当前文档包含数字签名，禁止通过历史快照直接覆盖原文件；请改用「新标签打开副本」")
+                    } else if view.active_doc_requires_modify_password {
+                        Some("当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码或改用「新标签打开副本」")
+                    } else if view.active_doc_is_encrypted
+                        && !snap.is_encrypted
+                        && view.active_doc_path_ext.as_deref().is_some_and(|ext| {
+                            !snap.ext.is_empty() && snap.ext.eq_ignore_ascii_case(ext)
+                        })
+                    {
+                        Some("当前文档已加密，而所选历史快照为未加密明文，禁止直接覆盖原文件；请改用「新标签打开副本」")
                     } else {
                         None
                     };

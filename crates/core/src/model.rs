@@ -6283,9 +6283,17 @@ impl Workbook {
         self.encryption.as_ref().is_some_and(|e| !e.is_default())
     }
 
-    /// 内容受打开密码保护：已经设了密码，或磁盘上的原文件还带着密码。
+    /// 内容受打开密码保护：本机已设打开密码、磁盘原文件带密码，或受邀协作的主持人原文件带打开密码。
     pub fn password_protected(&self) -> bool {
-        self.has_open_password() || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
+        self.has_open_password()
+            || self.source_encryption.as_ref().is_some_and(|e| !e.is_default())
+            || self.host_has_open_password
+    }
+
+    /// 受邀协作的主持人原文件设有打开密码，但本机尚未给副本设置打开密码（不持有明文密码）。
+    /// 此时严禁把工作簿以明文写入自动恢复、WAL、本地备份库或「我的模板」。
+    pub fn lacks_local_open_password(&self) -> bool {
+        self.host_has_open_password && !self.has_open_password()
     }
 
     /// 返回有效的打开活动工作表索引：优先 `active_sheet`（需未越界且可见），否则首张可见表，兜底 `0`。

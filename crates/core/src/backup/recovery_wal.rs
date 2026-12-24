@@ -384,11 +384,13 @@ fn audit_unchanged(
 }
 
 fn workbook_wal_eligible(prev: &Workbook, cur: &Workbook) -> bool {
-    // Never write plaintext WAL frames for encrypted or digitally signed workbooks.
+    // Never write plaintext WAL frames for encrypted, host-password-protected, or digitally signed workbooks.
     if prev.encryption.is_some()
         || cur.encryption.is_some()
         || prev.source_encryption.is_some()
         || cur.source_encryption.is_some()
+        || prev.host_has_open_password
+        || cur.host_has_open_password
         || prev.document_signature_source.is_some()
         || cur.document_signature_source.is_some()
     {
@@ -988,5 +990,42 @@ mod tests {
             DeltaOutcome::NoChange => panic!("expected incremental Delta beyond 16,384 styled cells, got NoChange"),
             DeltaOutcome::FullSnapshot => panic!("expected incremental Delta beyond 16,384 styled cells, got FullSnapshot"),
         }
+    }
+
+    #[test]
+    fn c1_host_open_password_blocks_wal_delta_and_password_protected_flag() {
+        let mut prev = Workbook::new_blank();
+        prev.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        assert!(!prev.password_protected());
+        assert!(!prev.lacks_local_open_password());
+
+        let mut cur = prev.clone();
+        cur.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        assert!(
+            matches!(compute_wal_delta(&prev, &cur), DeltaOutcome::Delta(_)),
+            "unprotected edit should normally use WAL delta"
+        );
+
+        // Once host_has_open_password is set without a local password, workbook is protected
+        // and WAL delta MUST refuse to emit plaintext frames.
+        cur.host_has_open_password = true;
+        assert!(cur.password_protected());
+        assert!(cur.lacks_local_open_password());
+        assert!(
+            matches!(compute_wal_delta(&prev, &cur), DeltaOutcome::FullSnapshot),
+            "cur.host_has_open_password must block plaintext WAL delta"
+        );
+
+        prev.host_has_open_password = true;
+        cur.host_has_open_password = false;
+        assert!(
+            matches!(compute_wal_delta(&prev, &cur), DeltaOutcome::FullSnapshot),
+            "prev.host_has_open_password must block plaintext WAL delta"
+        );
+
+        // Setting a local open password clears lacks_local_open_password while keeping password_protected.
+        prev.encryption = Some(crate::crypto::EncryptionSettings::new("CopyPass#1"));
+        assert!(prev.password_protected());
+        assert!(!prev.lacks_local_open_password());
     }
 }

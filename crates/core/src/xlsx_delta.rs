@@ -468,6 +468,7 @@ impl SourceCells {
         part: &str,
         sheet: &Sheet,
         styles: &StyleTable,
+        temp_dir: &Path,
     ) -> Result<Option<tempfile::NamedTempFile>> {
         let Some(changes) = coordinates(sheet, self, styles, None, |_, _, _| None) else {
             return Ok(None);
@@ -475,7 +476,7 @@ impl SourceCells {
         if changes.formula_changed {
             return Ok(None);
         }
-        let mut staged = tempfile::NamedTempFile::new()?;
+        let mut staged = tempfile::NamedTempFile::new_in(temp_dir)?;
         let mut writer = BufWriter::new(staged.as_file_mut());
         let ok = stream_supported(stream::xml_input(zip.by_name(part)?, part, |input| {
             stream::worksheet(input, &mut writer, sheet, &self.store, changes, &mut false)
@@ -7915,5 +7916,60 @@ mod tests {
         assert!(rdiag.is_complete(), "{:?}", rdiag.problems);
         assert_eq!(reopened.sheets[0].formula_of(0, 0), Some("=SEQUENCE(5)"));
         assert_eq!(reopened.sheets[0].value(1_500, 1), Value::Number(15_000.0));
+    }
+
+    #[test]
+    fn h1_stage_grid_edits_writes_inside_caller_temp_dir_not_global_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("机密工资".into()), formula: None });
+        crate::xlsx::save_atomic(&base, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load(&base).unwrap();
+        loaded.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        let part = loaded.sheets[0].source_part.clone().unwrap();
+        let src = loaded.sheets[0].source_cells.clone().unwrap();
+
+        // Dedicated staging directory distinct from std::env::temp_dir().
+        let private_dir = crate::xlsx::private_workbook_dir().unwrap();
+        let mut zip = ZipArchive::new(File::open(&base).unwrap()).unwrap();
+        let staged = src
+            .stage_grid_edits(
+                &mut zip,
+                &part,
+                &loaded.sheets[0],
+                &loaded.styles,
+                private_dir.path(),
+            )
+            .unwrap()
+            .expect("value-only edit should stage grid edits");
+        assert_eq!(
+            staged.path().parent(),
+            Some(private_dir.path()),
+            "staged worksheet XML must live inside caller's private_dir, not raw %TEMP%"
+        );
+        assert_ne!(
+            staged.path().parent(),
+            Some(std::env::temp_dir().as_path()),
+            "staged worksheet XML must never be placed directly in raw %TEMP%"
+        );
+
+        // End-to-end encrypted rebuild_from_base (triggered by adding a new sheet alongside a
+        // value-only edited sheet) must roundtrip cleanly.
+        let mut s2 = Sheet::new("Extra");
+        s2.set(0, 0, Cell { value: Value::Text("added".into()), formula: None });
+        loaded.sheets.push(s2);
+        loaded.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "StagePass#1".into(),
+            spin: 1000,
+        });
+        let enc_out = dir.path().join("enc_rebuilt.xlsx");
+        crate::xlsx::save_atomic(&enc_out, &loaded).unwrap();
+        assert!(crate::crypto::needs_password(&enc_out));
+        let back = crate::xlsx::load_with_password(&enc_out, "StagePass#1").unwrap();
+        assert_eq!(back.sheets[0].value(0, 0), Value::Number(99.0));
+        assert_eq!(back.sheets[1].value(0, 0), Value::Text("added".into()));
     }
 }

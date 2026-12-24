@@ -8252,6 +8252,10 @@ pub(super) fn rebuild_from_base(
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
+    let staging_dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut zip = ZipArchive::new(File::open(base).with_context(|| {
         format!("打开保存基准失败 {}", base.display())
     })?)?;
@@ -8301,7 +8305,8 @@ pub(super) fn rebuild_from_base(
             && !sheet.source_needs_dom_repair
             && let Some(src) = sheet.source_cells.as_ref()
             && src.reusable_grid(&mut zip, &part, sheet)
-            && let Some(staged) = src.stage_grid_edits(&mut zip, &part, sheet, &wb.styles)?
+            && let Some(staged) =
+                src.stage_grid_edits(&mut zip, &part, sheet, &wb.styles, staging_dir)?
         {
             buckets.insert(part, SheetBucket::StagedGrid(staged));
             continue;

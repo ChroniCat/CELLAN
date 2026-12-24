@@ -176,6 +176,13 @@ fn read(path: &Path) -> Result<Workbook, String> {
 
 /// 正在编辑的工作簿和磁盘文件共用的限制。
 pub(crate) fn check(wb: &Workbook) -> Result<(), String> {
+    if wb.lacks_local_open_password() {
+        return Err(pick(
+            "原协作工作簿设有打开密码，不能直接存为未加密模板；请先另存为带密码的本地副本，或在原文件取消密码后再操作",
+            "The shared workbook has an open password on the host and cannot be saved as an unencrypted template. Save a password-protected copy or remove the password on the host first",
+        )
+        .into());
+    }
     if wb.encryption.is_some() || wb.source_encryption.is_some() {
         return Err(pick(
             "工作簿设有打开密码，请先取消密码再存为模板",

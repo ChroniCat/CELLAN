@@ -578,7 +578,8 @@ impl SheetApp {
             self.doc_gen,
             self.wb.dirty,
             self.tasks.open_rx.is_some(),
-        ) && !is_synced_collab_guest_fast(
+        ) && !self.wb.lacks_local_open_password()
+            && !is_synced_collab_guest_fast(
             self.doc_uid,
             self.doc_gen,
             &self.wb,
@@ -637,7 +638,8 @@ impl SheetApp {
                 doc.core.doc_gen,
                 doc.core.wb.dirty,
                 doc.core.tasks.open_rx.is_some(),
-            ) && !is_synced_collab_guest_fast(
+            ) && !doc.core.wb.lacks_local_open_password()
+                && !is_synced_collab_guest_fast(
                 doc.core.doc_uid,
                 doc.core.doc_gen,
                 &doc.core.wb,

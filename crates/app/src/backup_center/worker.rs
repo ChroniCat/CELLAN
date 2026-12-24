@@ -996,6 +996,28 @@ fn handle_cmd(
                             "当前文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
                         ));
                     }
+                    if let Some(dest) = current_path.as_deref() {
+                        match sheetcore::document_sign::is_signed(dest) {
+                            Ok(true) => {
+                                return Err(LoadSnapError::Other(
+                                    "磁盘原文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                                ));
+                            }
+                            Ok(false) => {}
+                            Err(err)
+                                if err
+                                    .chain()
+                                    .any(|c| {
+                                        c.downcast_ref::<io::Error>()
+                                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                                    }) => {}
+                            Err(err) => {
+                                return Err(LoadSnapError::Other(format!(
+                                    "无法核验原文件数字签名状态，已阻止恢复覆盖原文件：{err:#}；请改用「在新标签打开」"
+                                )));
+                            }
+                        }
+                    }
                     if current_book
                         .file_sharing
                         .as_ref()

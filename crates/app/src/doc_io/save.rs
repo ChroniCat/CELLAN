@@ -359,8 +359,15 @@ pub(crate) fn receive_host_save_with_watermark(
             && c.doc
                 .collab
                 .synced_wb_protection
-                .as_ref()
-                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == c.wb.protection)
+                .as_deref()
+                .is_some_and(|(uid, prot, sharing)| {
+                    *uid == doc_uid
+                        && *prot == c.wb.protection
+                        && sheetcore::file_sharing::FileSharing::same_policy_opt(
+                            c.wb.file_sharing.as_ref(),
+                            sharing.as_ref(),
+                        )
+                })
         {
             c.wb.protection_dirty = false;
         }
@@ -372,8 +379,8 @@ pub(crate) fn receive_host_save_with_watermark(
         if c.doc
             .collab
             .synced_wb_protection
-            .as_ref()
-            .is_some_and(|(uid, _)| *uid == doc_uid)
+            .as_deref()
+            .is_some_and(|(uid, _, _)| *uid == doc_uid)
         {
             c.doc.collab.synced_wb_protection = None;
         }
@@ -898,23 +905,19 @@ fn ask_guest_copy_password(
     true
 }
 
-/// 用户答完副本要不要加密，按选好的位置保存。没存成就不留下密码。
+/// 用户答完副本要不要加密，按选好的位置保存。密码只在异步保存真正成功后才写入活动工作簿，
+/// 避免保存失败或被拒时把未落盘密码残留在内存状态里。
 pub(crate) fn save_guest_copy(
     host: &mut impl DocIoHost,
     force_dialog: bool,
     target: sheetcore::xlsx::SaveTarget,
     password: Option<String>,
 ) {
-    let before = host.io_ref().0.wb.encryption.clone();
-    if let Some(password) = password {
-        host.io_mut().0.wb.encryption =
-            Some(sheetcore::crypto::EncryptionSettings::new(password));
-    }
+    host.io_mut().0.tasks.next_save_encryption_override =
+        password.map(sheetcore::crypto::EncryptionSettings::new);
     save_after_media(host, force_dialog, Some(target));
-    let (c, _) = host.io_mut();
-    if c.tasks.saving.is_none() {
-        c.wb.encryption = before;
-    }
+    // Clear any unconsumed override if `save_after_media` returned early before starting a save.
+    host.io_mut().0.tasks.next_save_encryption_override = None;
 }
 
 /// Resume a local Save-As that was deferred until remote media backfill finished.
@@ -1461,8 +1464,9 @@ pub(crate) fn start_document_save_to(
     let source = wb.path.clone().filter(|_| same_as_current);
     let original = !force_dialog && same_as_current;
     // Saving over the original file keeps its container or fails; it never rebuilds the file.
-    let preserving_biff = (same_as_current && wb.biff8_source.is_some())
-        || sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
+    let preserving_biff = tasks.next_save_encryption_override.is_none()
+        && ((same_as_current && wb.biff8_source.is_some())
+            || sheetcore::xlsx::will_preserve_biff8_container(wb, &path));
     let biff_unmodeled_warns = if !preserving_biff
         && wb.has_biff8_unmodeled_objects()
         && !tasks.automatic_history_save

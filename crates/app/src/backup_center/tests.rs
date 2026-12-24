@@ -496,8 +496,12 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
         has_active_doc: true,
         active_doc_id: Some("doc-1".into()),
         active_doc_title: "年度预算表.xlsx".into(),
+        active_doc_path_ext: Some("xlsx".into()),
         active_doc_is_collab: true,
         active_doc_busy: false,
+        active_doc_is_signed: false,
+        active_doc_requires_modify_password: false,
+        active_doc_is_encrypted: false,
         backup_in_progress: false,
         status_message: None,
         docs: vec![doc],
@@ -575,6 +579,9 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
         path: None,
         is_collab: false,
         is_busy: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: false,
         crash_orphans: &[],
         prefs: &prefs,
     };
@@ -627,6 +634,9 @@ fn backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip() {
         path: Some(path.clone()),
         is_collab: false,
         is_busy: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: true,
         crash_orphans: &[],
         prefs: &prefs,
     };
@@ -735,6 +745,9 @@ fn backup_center_refresh_catalog_no_per_frame_flood() {
         path: None,
         is_collab: false,
         is_busy: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: false,
         crash_orphans: &[],
         prefs: &prefs,
     };
@@ -852,6 +865,9 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
         path: Some(vba_path.clone()),
         is_collab: false,
         is_busy: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: false,
         crash_orphans: &[],
         prefs: &prefs,
     };
@@ -1265,5 +1281,170 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
             .sheets[0]
             .value(0, 1),
         Value::Number(444.0)
+    );
+}
+
+#[test]
+fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
+    let env = TestEnv::new("c2-restore-all-three-layers");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let prefs = UiPrefs::default();
+
+    // --- Layer 1 (UI): `restore_block_reason` disables "恢复到当前文档" for signed, unauthorized
+    //     modify-password, and encrypted->plaintext snapshots, while keeping "新标签打开副本" active.
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+    let snap = BackupSnapshotItem {
+        doc_id: "doc-c2".into(),
+        snap_id: "snap-c2".into(),
+        title: "contract.xlsx".into(),
+        ext: "xlsx".into(),
+        trigger: SnapshotTriggerKind::Manual,
+        created_unix_ms: 1_700_000_000_000,
+        time_label: "2026-12-24 10:00".into(),
+        is_encrypted: false,
+        sheet_count: 1,
+        sheet_names: vec!["Sheet1".into()],
+        ..Default::default()
+    };
+    let make_view = |signed: bool, mod_pw: bool, encrypted: bool| BackupCenterView {
+        open: true,
+        has_active_doc: true,
+        active_doc_id: Some("doc-c2".into()),
+        active_doc_title: "contract.xlsx".into(),
+        active_doc_path_ext: Some("xlsx".into()),
+        active_doc_is_signed: signed,
+        active_doc_requires_modify_password: mod_pw,
+        active_doc_is_encrypted: encrypted,
+        current_doc_snapshots: vec![snap.clone()],
+        ..Default::default()
+    };
+    let find_button_enabled = |view: &BackupCenterView, label: &str| -> bool {
+        let mut ui_state = BackupCenterUiState {
+            active_tab: BackupCenterTab::CurrentDoc,
+            selected_snap_key: Some(("doc-c2".into(), "snap-c2".into())),
+            ..Default::default()
+        };
+        let mut run_frame = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |egui_ctx| {
+                    let _ = ui::show_backup_center(egui_ctx, view, &mut ui_state);
+                },
+            )
+        };
+        let _ = run_frame();
+        let out = run_frame();
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("button '{label}' not found in BackupCenter UI"));
+        !node.1.is_disabled()
+    };
+    // Unlocked plain document allows restore.
+    assert!(find_button_enabled(&make_view(false, false, false), "恢复到当前文档"));
+    // Signed document disables restore in UI while keeping OpenAsNewTab enabled.
+    let signed_view = make_view(true, false, false);
+    assert!(!find_button_enabled(&signed_view, "恢复到当前文档"));
+    assert!(find_button_enabled(&signed_view, "新标签打开副本"));
+    // Unauthorized modify-password document disables restore in UI.
+    let mod_pw_view = make_view(false, true, false);
+    assert!(!find_button_enabled(&mod_pw_view, "恢复到当前文档"));
+    assert!(find_button_enabled(&mod_pw_view, "新标签打开副本"));
+    // Encrypted document with plaintext same-ext snapshot disables restore in UI.
+    let downgrade_view = make_view(false, false, true);
+    assert!(!find_button_enabled(&downgrade_view, "恢复到当前文档"));
+    assert!(find_button_enabled(&downgrade_view, "新标签打开副本"));
+
+    // --- Layer 3 (Worker): disk file carries OOXML digital signature (`document_sign::is_signed`),
+    //     even when `current_book.document_signature_source` is `None`. Worker MUST fail closed!
+    let signed_disk = env.path("externally_signed.xlsx");
+    let v1 = make_sample_book(100.0, "未签名快照");
+    sheetcore::xlsx::save_atomic(&signed_disk, &v1).unwrap();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let doc_id = doc_id_for_path(&signed_disk);
+    let snap_v1 = vault
+        .capture_workbook(
+            &v1,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&signed_disk),
+                ),
+                title: "externally_signed.xlsx".into(),
+                original_path: Some(signed_disk.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "快照1".into(),
+            },
+        )
+        .unwrap();
+
+    // Inject an OOXML `_xmlsignatures/origin.sigs` entry onto disk so `document_sign::is_signed` is true.
+    sheetcore::fixups::write_parts(
+        &signed_disk,
+        &[("_xmlsignatures/origin.sigs".into(), b"<SignatureOrigin/>".to_vec())],
+    )
+    .unwrap();
+    assert!(sheetcore::document_sign::is_signed(&signed_disk).unwrap());
+    let signed_bytes_before = std::fs::read(&signed_disk).unwrap();
+    let snaps_before = vault.list_snapshots(&doc_id).unwrap().len();
+
+    // Deliberately leave `document_signature_source = None` on `current_book` to prove Layer 3
+    // checks `document_sign::is_signed(&dest)` directly on disk!
+    let mut current_book = make_sample_book(200.0, "内存副本");
+    current_book.path = Some(signed_disk.clone());
+    current_book.document_signature_source = None;
+
+    let mut state = BackupCenterState::default();
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        501,
+        "externally_signed.xlsx".into(),
+        &current_book,
+        doc_id.clone(),
+        snap_v1.meta().snap_id.clone(),
+        None,
+    ));
+    let effects = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(doc_id.clone()),
+        Some(signed_disk.clone()),
+        &prefs,
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "worker must refuse overwriting a disk-signed file even when document_signature_source is None"
+    );
+    let msgs: Vec<&str> = effects
+        .iter()
+        .filter_map(|e| match e {
+            BackupHostEffect::StatusMessage(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("数字签名") && m.contains("在新标签打开")),
+        "expected disk-signature refusal message: {msgs:?}"
+    );
+    assert_eq!(
+        std::fs::read(&signed_disk).unwrap(),
+        signed_bytes_before,
+        "signed file on disk must remain byte-for-byte untouched"
+    );
+    assert_eq!(
+        vault.list_snapshots(&doc_id).unwrap().len(),
+        snaps_before,
+        "refused restore must not waste a PreRestore snapshot"
     );
 }

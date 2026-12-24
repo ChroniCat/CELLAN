@@ -119,16 +119,22 @@ pub struct PreparedImage {
     pub stored_height: u32,
 }
 
-/// RAII temporary file inside `std::env::temp_dir()` (automatically isolated
-/// under `TestEnv` in tests and always removed on drop).
+/// RAII temporary file inside a private owner-only `sheetcore::xlsx::private_workbook_dir()`
+/// (automatically isolated under `TestEnv` in tests, protected with owner-only ACLs, removed on
+/// drop, and swept by `cleanup_stale_workbook_temp_dirs()` after abnormal exit).
 struct TempFileGuard {
     path: PathBuf,
+    _dir: sheetcore::xlsx::PrivateWorkbookDir,
 }
 
 impl TempFileGuard {
     fn reserve(ext: &str) -> Result<Self, GuardError> {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
+        let dir = sheetcore::xlsx::private_workbook_dir().map_err(|e| {
+            guard_err(
+                HostExcType::OSError,
+                format!("failed to create private scratch dir: {e}"),
+            )
+        })?;
         let safe_ext: String = ext
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -141,13 +147,13 @@ impl TempFileGuard {
         };
         for _ in 0..32 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("cellan-sbx-{pid}-{seq}.{ext}"));
+            let path = dir.path().join(format!("cellan-sbx-{seq}.{ext}"));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(_) => return Ok(Self { path, _dir: dir }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(guard_err(
@@ -185,6 +191,12 @@ impl TempFileGuard {
             let p = parent.to_string_lossy();
             if !p.is_empty() {
                 out = out.replace(p.as_ref(), "<scratch>");
+            }
+            if let Some(grandparent) = parent.parent() {
+                let gp = grandparent.to_string_lossy();
+                if !gp.is_empty() {
+                    out = out.replace(gp.as_ref(), "<scratch>");
+                }
             }
         }
         if let Some(fname) = self.path.file_name() {
@@ -2638,5 +2650,44 @@ mod perf_tests {
         assert_eq!(reloaded.sheet(0).value(0, 0), Value::Text("Header".into()));
         assert_eq!(reloaded.sheet(0).value(1, 0), Value::Text("Page2Row".into()));
         assert_eq!(reloaded.sheet(0).merges.len(), 2);
+    }
+
+    #[test]
+    fn m1_temp_file_guard_uses_private_workbook_dir_and_cleans_up_on_drop() {
+        let _env = crate::test_env::TestEnv::new("m1-sandbox-private-temp");
+        let guard = TempFileGuard::create_with_bytes("xlsx", b"confidential-bytes").unwrap();
+        let file_path = guard.path().to_path_buf();
+        let parent = file_path.parent().expect("scratch file must have parent dir").to_path_buf();
+
+        assert!(file_path.is_file());
+        assert_ne!(
+            parent.as_path(),
+            std::env::temp_dir().as_path(),
+            "TempFileGuard must not write directly into raw %TEMP%"
+        );
+        let dir_name = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        assert!(
+            dir_name.starts_with(&format!("cellan-workbook-{}-", std::process::id())),
+            "TempFileGuard parent must be private_workbook_dir(), got {dir_name}"
+        );
+
+        let sanitized = guard.sanitize(
+            &format!(
+                "err at {} in {} under {}",
+                file_path.display(),
+                parent.display(),
+                std::env::temp_dir().display()
+            ),
+            "<file>",
+        );
+        assert!(!sanitized.contains(&dir_name), "sanitized message leaked scratch dir: {sanitized}");
+        assert!(sanitized.contains("<file>"), "{sanitized}");
+
+        drop(guard);
+        assert!(!file_path.exists(), "TempFileGuard must delete scratch file on drop");
+        assert!(!parent.exists(), "TempFileGuard must delete private scratch dir on drop");
     }
 }
