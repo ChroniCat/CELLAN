@@ -454,7 +454,7 @@ impl SourceCells {
             && self.arrays.as_ref() == &sheet.arrays
             && self.spill_shapes == sheet.saved_spill_shapes()
             && self.spilled == sheet.spilled
-            && !sheet.spilled.iter().any(|&k| !super::fresh::is_spilled_covered(sheet, k))
+            && super::fresh::orphan_spills(sheet).is_empty()
             && signature(zip, part) == Some(self.signature)
             && signature(zip, "xl/styles.xml") == self.style_part
             && signature(zip, "xl/sharedStrings.xml") == self.strings
@@ -1317,12 +1317,7 @@ fn coordinates(
     dynamic_index: Option<u32>,
     mut derive_xf: impl FnMut(u16, u16, u16) -> Option<u16>,
 ) -> Option<Changes> {
-    if !sheet.spilled.is_empty()
-        && sheet
-            .spilled
-            .iter()
-            .any(|&k| !super::fresh::is_spilled_covered(sheet, k))
-    {
+    if !super::fresh::orphan_spills(sheet).is_empty() {
         return None;
     }
     let editable_dynamic = dynamic_index.is_some();

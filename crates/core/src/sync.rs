@@ -6237,6 +6237,15 @@ impl InsertRowRuns {
         self.runs[0].0
     }
 
+    /// Sorted old rows where the offset changes, ending with the first row pushed off the grid.
+    pub(crate) fn cuts(&self) -> Vec<u32> {
+        let total = self.prefix_inserted.last().copied().unwrap_or(0);
+        let mut cuts: Vec<u32> = self.runs.iter().map(|&(at, _)| at).collect();
+        cuts.push(MAX_ROWS.saturating_sub(total));
+        cuts.sort_unstable();
+        cuts
+    }
+
     #[inline]
     pub(crate) fn fwd_row(&self, r: u32) -> Option<u32> {
         if r >= MAX_ROWS {

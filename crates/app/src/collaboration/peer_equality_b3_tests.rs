@@ -880,6 +880,60 @@ fn b3_external_links_live_sync_change_break_overlay_and_delegated_save() {
 }
 
 #[test]
+fn room_break_link_refuses_names_and_rules_and_syncs_plain_formulas() {
+    let env = crate::test_env::TestEnv::new("room-break-link");
+    let path = env.path("room_break.xlsx");
+    let mut wb = Workbook::new_blank();
+    for (index, (target, value)) in [("A.xlsx", 100.0), ("B.xlsx", 200.0)].into_iter().enumerate() {
+        let mut link = sheetcore::xlinks::ExternalBook {
+            index: index + 1,
+            target: target.into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        link.cache.insert((0, 0, 0), Value::Number(value));
+        wb.links.push(link);
+    }
+    wb.sheet_mut(0).set(0, 0, cell_formula("=[1]Sheet1!A1"));
+    wb.sheet_mut(0).set(0, 1, cell_formula("=[2]Sheet1!A1"));
+    wb.names = vec![("Rate".into(), None, "=[2]Sheet1!A1".into())];
+    sheetcore::formula::recalc_all_force(&mut wb);
+    sheetcore::xlsx::save(&path, &wb).expect("save seed xlsx");
+    let wb = sheetcore::xlsx::load(&path).expect("reload seed xlsx");
+    assert_eq!(wb.links.len(), 2);
+
+    let (mut host, mut guest, _port) = connect_room(wb, "room_break.xlsx", Some(path.clone()));
+    assert_eq!(guest.wb.links.len(), 2);
+
+    // Breaking [1] renumbers the name on [2], which members would not receive.
+    let names = host.wb.names.clone();
+    assert!(host.execute_break_link_tx(0).is_none());
+    assert_eq!(host.wb.links.len(), 2);
+    assert_eq!(host.wb.names, names);
+    assert_eq!(host.wb.sheet(0).formula_of(0, 0), Some("=[1]Sheet1!A1"));
+    assert!(!host.status.is_empty());
+
+    // Without such a name the break reaches the guest with the formulas renumbered.
+    host.wb.names.clear();
+    guest.wb.names.clear();
+    assert!(host.execute_break_link_tx(0).is_some());
+    poll_until(&mut [&mut host, &mut guest], 6000, "guest receives the broken link", |p| {
+        p[1].wb.links.len() == 1
+            && p[1].wb.links[0].target == "B.xlsx"
+            && p[1].wb.sheet(0).formula_of(0, 0).is_none()
+            && p[1].wb.sheet(0).formula_of(0, 1) == Some("=[1]Sheet1!A1")
+    });
+
+    host.do_undo(false);
+    poll_until(&mut [&mut host, &mut guest], 6000, "guest receives the undone break", |p| {
+        p[1].wb.links.len() == 2
+            && p[1].wb.links[0].target == "A.xlsx"
+            && p[1].wb.sheet(0).formula_of(0, 0) == Some("=[1]Sheet1!A1")
+            && p[1].wb.sheet(0).formula_of(0, 1) == Some("=[2]Sheet1!A1")
+    });
+}
+
+#[test]
 fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
     let env = crate::test_env::TestEnv::new("b3-sources-arrays");
     let path = env.path("b3_src_arr.xlsx");

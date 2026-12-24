@@ -51,6 +51,7 @@ pub mod print;
 pub mod protection;
 pub mod file_sharing;
 pub mod band_delete;
+mod band_rules;
 pub mod band_delete_sync;
 pub mod path_norm;
 pub mod cells;

@@ -5793,6 +5793,12 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             *ctx.status = "正在等待宿主确认上一项插删操作".into();
             return false;
         }
+        if (ctx.net.is_some() || ctx.collab.room_lost)
+            && ctx.undo.next_break_link_changes_rules(redo)
+        {
+            *ctx.status = "该步骤涉及定义名称、条件格式或数据验证中的外部链接，协作期间无法同步，请退出共享后再撤销或重做".into();
+            return false;
+        }
         if ctx.undo.next_changes_gen6_meta(redo) {
             if ctx.collab.room_lost {
                 *ctx.status = "协作连接中断，重连后再撤销或重做该工作表设置".into();

@@ -309,7 +309,9 @@ fn emit_external_supbook_cache(
                 en.extend_from_slice(&u.to_le_bytes());
             }
         }
-        en.extend_from_slice(&w16(0)); // ExternNameParsedFormula cce = 0
+        // The definition is not known here, so store it as `#REF!` like other writers do.
+        en.extend_from_slice(&w16(2));
+        en.extend_from_slice(&[0x1C, 0x17]);
         rec(g, EXTERNNAME, &en);
     }
 
@@ -3107,11 +3109,15 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                 sb.extend_from_slice(&unicode_str(s));
             }
             rec(&mut g, SUPBOOK, &sb);
-            if let Some((link_idx, link)) = wb
+            let mut same_name = wb
                 .links
                 .iter()
                 .enumerate()
-                .find(|(_, l)| l.file_name().eq_ignore_ascii_case(&b.file))
+                .filter(|(_, l)| l.file_name().eq_ignore_ascii_case(&b.file));
+            // BIFF8 books are matched by file name here. Workbooks of the same name in different
+            // folders share this record, and no cache is better than the other book's numbers.
+            if let Some((link_idx, link)) = same_name.next()
+                && same_name.next().is_none()
             {
                 let resolved = book_filters
                     .as_ref()
@@ -4313,6 +4319,38 @@ mod tests {
         assert_eq!(loaded.sheet(0).value(0, 4), Value::Number(100.0));
         assert_eq!(loaded.sheet(0).value(0, 5), Value::Text("MetaOK".into()));
         assert_eq!(loaded.sheet(0).value(0, 6), Value::Number(142.5));
+    }
+
+    #[test]
+    fn same_named_external_books_do_not_lend_each_other_cached_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same_name.xls");
+        let mut wb = Workbook::new_blank();
+        for (index, (target, value)) in
+            [("2024/rates.xlsx", 1.0), ("2025/rates.xlsx", 2.0), ("other.xlsx", 3.0)].into_iter().enumerate()
+        {
+            let mut link = crate::xlinks::ExternalBook {
+                index: index + 1,
+                target: target.into(),
+                sheets: vec!["Data".into()],
+                ..Default::default()
+            };
+            link.cache.insert((0, 0, 0), Value::Number(value));
+            wb.links.push(link);
+            wb.sheet_mut(0).set(
+                index as u32,
+                0,
+                crate::Cell { value: Value::Empty, formula: Some(format!("=[{}]Data!A1", index + 1).into()) },
+            );
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        write(&path, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheet(0).value(1, 0), Value::Number(2.0), "saved result is kept");
+        crate::formula::recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheet(0).value(1, 0), Value::Error(crate::formula::ErrKind::Ref));
+        assert_eq!(loaded.sheet(0).value(2, 0), Value::Number(3.0));
     }
 
     #[test]

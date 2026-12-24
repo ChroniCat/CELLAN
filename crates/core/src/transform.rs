@@ -1146,19 +1146,25 @@ impl CoordTransform {
         let own_name = sheet.name.clone();
         self.rewrite_calculated_columns(sheet, target_sheet, &own_name);
         let on_target = own_name.eq_ignore_ascii_case(target_sheet);
+        if on_target
+            && let Self::AxisShift { axis, at, n, delete, band: Some(band), .. } = *self
+        {
+            // Inserting also pushes the last `n` cells of the band off the grid.
+            let second = if delete { at.saturating_add(n) } else { self.axis_limit() - n };
+            crate::band_rules::BandMove {
+                axis,
+                band,
+                cuts: vec![at.min(second), at.max(second)],
+                map: &|pos| self.map_index(pos),
+                rewrite: &|f| self.rewrite_formula(f, target_sheet, &own_name),
+            }
+            .apply(sheet);
+            return;
+        }
         let inverse = on_target.then(|| self.inverse()).flatten();
         let inv_cell = |row: u32, col: u32| -> Option<(u32, u32)> {
             if let Some(inv) = &inverse {
                 return inv.map_cell(row, col);
-            }
-            if let Some((lo, hi)) = self.band() {
-                let cross = match self.axis() {
-                    Axis::Row => col,
-                    Axis::Col => row,
-                };
-                if cross < lo || cross > hi {
-                    return Some((row, col));
-                }
             }
             let target = match self.axis() {
                 Axis::Row => row,

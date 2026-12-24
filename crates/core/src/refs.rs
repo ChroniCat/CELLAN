@@ -1285,6 +1285,40 @@ pub(crate) fn translate_for_target_sheet(
     }
 }
 
+/// Both endpoints of every reference in `formula` that reads `target`, each as
+/// `((row, absolute), (col, absolute))`. Whole rows and columns span the full grid.
+pub(crate) fn sheet_reference_slots(
+    formula: &str,
+    own: &str,
+    target: &str,
+) -> Vec<[((u32, bool), (u32, bool)); 2]> {
+    let last_row = (crate::sync::MAX_ROWS - 1, true);
+    let last_col = (crate::sync::MAX_COLS - 1, true);
+    SharedFormulaTemplate::compile_normalized(formula)
+        .slots
+        .iter()
+        .filter(|slot| match &slot.qual {
+            SlotQual::Own => own.eq_ignore_ascii_case(target),
+            SlotQual::Sheet(s) => s.eq_ignore_ascii_case(target),
+            SlotQual::External { .. } | SlotQual::ExternalOr3D => false,
+        })
+        .map(|slot| match slot.kind {
+            SharedSlotKind::Cell { row, col, row_abs, col_abs, .. } => {
+                [((row, row_abs), (col, col_abs)); 2]
+            }
+            SharedSlotKind::Range { r1, c1, r1_abs, c1_abs, r2, c2, r2_abs, c2_abs } => {
+                [((r1, r1_abs), (c1, c1_abs)), ((r2, r2_abs), (c2, c2_abs))]
+            }
+            SharedSlotKind::ColRange { c1, c1_abs, c2, c2_abs } => {
+                [((0, true), (c1, c1_abs)), (last_row, (c2, c2_abs))]
+            }
+            SharedSlotKind::RowRange { r1, r1_abs, r2, r2_abs } => {
+                [((r1, r1_abs), (0, true)), ((r2, r2_abs), last_col)]
+            }
+        })
+        .collect()
+}
+
 /// 整行/整列移动（把 `[from, from+n)` 移至最终起始下标 `at`）时，按真实坐标置换重写公式中
 /// 指向 `target_sheet` 的单元格与区域引用：
 /// - 落在置换带 `[min(from,at), max(from+n,at+n))` 之外及指向其他工作表的引用保持原目标；
@@ -1727,6 +1761,15 @@ fn consume_sheet_atom(b: &[u8], i: usize) -> Option<usize> {
     (end > i).then_some(end)
 }
 
+/// `A1:Sheet2!B5` is a range whose right end names a sheet, matching the parser.
+/// `Q1:Q4!A1` stays a 3D reference: both ends look like sheets named after quarters.
+fn starts_cell_range(first: &[u8], second: &[u8]) -> bool {
+    let is_cell = |atom: &[u8]| {
+        std::str::from_utf8(atom).is_ok_and(|raw| crate::formula::parse_a1(raw).is_some())
+    };
+    is_cell(first) && !is_cell(second)
+}
+
 fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
     if i > 0 && (matches!(b[i - 1], b'!' | b':' | b'$' | b'#') || is_ident_before(b, i)) {
         return None;
@@ -1736,7 +1779,7 @@ fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let ez = consume_sheet_atom(b, ea + 1)?;
-    (b.get(ez) == Some(&b'!')).then_some(ez + 1)
+    (b.get(ez) == Some(&b'!') && !starts_cell_range(&b[i..ea], &b[ea + 1..ez])).then_some(ez + 1)
 }
 
 impl SharedFormulaTemplate {
@@ -7670,6 +7713,24 @@ mod cell_shift_tests {
             "=SUM(Sheet2!A1:Sheet2!B5)",
             &MappedShift { shift: &del_s2_r1, insertions: &[] },
         );
+    }
+
+    #[test]
+    fn range_ending_on_a_named_sheet_moves_both_ends() {
+        let ins = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        assert_eq!(rewrite("=SUM(A1:Sheet1!B5)", &ins), "=SUM(A2:Sheet1!B6)");
+        assert_eq!(rewrite("=SUM(A1:'Sheet1'!B5)", &ins), "=SUM(A2:'Sheet1'!B6)");
+        let foreign = Shift { target_sheet: "Sheet2".into(), ..ins.clone() };
+        assert_eq!(rewrite("=SUM(A1:Sheet2!B5)", &foreign), "=SUM(A1:Sheet2!B6)");
+        assert_shared_parity_mapped("=SUM(A1:Sheet1!B5)", &MappedShift { shift: &ins, insertions: &[] });
     }
 
     #[test]
