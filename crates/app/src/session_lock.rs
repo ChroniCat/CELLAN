@@ -1113,6 +1113,12 @@ fn probe_single_sock(sock: &std::net::SocketAddr) -> Result<(), std::io::ErrorKi
         // 兼容冷 ARP / 办公 Wi-Fi 首次建连延迟；配合多网卡并行 channel 首通即返回，正常局域网 1-5ms 即返回
         std::time::Duration::from_millis(1200)
     };
+    // 测试用 10.255.255.0/24 表示“无人应答”。本机 VPN 会代答任意外网地址，因此测试里直接等满超时，不走真实网络。
+    #[cfg(test)]
+    if matches!(sock.ip(), std::net::IpAddr::V4(v4) if v4.octets()[..3] == [10, 255, 255]) {
+        std::thread::sleep(timeout);
+        return Err(std::io::ErrorKind::TimedOut);
+    }
     match std::net::TcpStream::connect_timeout(sock, timeout) {
         Ok(_) => Ok(()),
         Err(e) => {

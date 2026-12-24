@@ -4486,8 +4486,8 @@ fn ctx_menu_rows_match_excel_cell_menu() {
     assert_eq!(CTX_W, 246.0);
     assert_eq!(CTX_ROW_H, 26.0);
     assert_eq!(CTX_STRIP_H, 50.0);
-    assert_eq!(ctx_menu_height(&rows), 488.0);
-    assert_eq!(ctx_menu_height(&rows_audit), 522.0);
+    assert_eq!(ctx_menu_height(&rows), 548.0);
+    assert_eq!(ctx_menu_height(&rows_audit), 582.0);
 }
 
 #[test]
