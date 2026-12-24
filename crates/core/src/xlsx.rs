@@ -2886,6 +2886,12 @@ impl SaveReceipt {
         self.source_encryption = settings;
     }
 
+    pub(crate) fn clear_biff8_source(&mut self) {
+        self.biff8_source = None;
+        self.biff8_source_file_sharing = None;
+        self.biff8_unmodeled_objects.clear();
+    }
+
     pub(crate) fn set_document_signature_source(&mut self, digest: [u8;32]) {
         self.package_revision = None;
         self.document_signature_source = Some(digest);
@@ -8333,8 +8339,41 @@ pub fn can_save_to(path: &Path) -> bool {
 fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     anyhow::ensure!(wb.document_signature_source.is_none(),
         "此工作簿带有整簿签名。请使用「保存并重新签名」选择本人的证书");
-    if target.is_file() && crate::document_sign::is_signed(target)? {
-        anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+    if target.is_file() {
+        match crate::document_sign::signature_status(target)? {
+            crate::document_sign::SignatureStatus::Signed => {
+                anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+            }
+            crate::document_sign::SignatureStatus::EncryptedUninspectable => {
+                let same_opened_encrypted = wb
+                    .path
+                    .as_deref()
+                    .is_some_and(|source| same_file(source, target))
+                    && wb.source_encryption.is_some();
+                if same_opened_encrypted {
+                    let has_verified_base = wb
+                        .package_revision
+                        .snapshot(Some(target))
+                        .and_then(|s| s.expected_digest())
+                        .is_some();
+                    if !has_verified_base {
+                        let pw = &wb.source_encryption.as_ref().unwrap().password;
+                        match crate::document_sign::is_signed_with_password(target, pw) {
+                            Ok(true) => {
+                                anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                anyhow::bail!("目标文件已加密，无法核验是否带有整簿签名；请先打开目标文件或另选其他文件名");
+                            }
+                        }
+                    }
+                } else {
+                    anyhow::bail!("目标文件已加密，无法核验是否带有整簿签名；请先打开目标文件或另选其他文件名");
+                }
+            }
+            crate::document_sign::SignatureStatus::Unsigned => {}
+        }
     }
     if wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
         && wb.path.as_deref().is_some_and(|source| same_file(source,target)) {

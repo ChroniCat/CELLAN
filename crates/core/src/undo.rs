@@ -264,6 +264,16 @@ impl MergeEdit {
         (!sheets.is_empty()).then_some(Self { sheets })
     }
 
+    /// Iterate all added and removed merge rectangles with their sheet indices.
+    pub fn iter_rects(&self) -> impl Iterator<Item = (usize, MergeRect)> + '_ {
+        self.sheets.iter().flat_map(|s| {
+            s.added
+                .iter()
+                .chain(s.removed.iter())
+                .map(move |&r| (s.sheet, r))
+        })
+    }
+
     fn apply_to_owned_cells(
         &self,
         sheets: &mut [Sheet],

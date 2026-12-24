@@ -3925,10 +3925,20 @@ impl SheetApp {
                                 }
                             } else {
                                 self.tasks.manual_save_queued |= self.wb.dirty;
+                                if !self.tasks.pending_save_requesters.contains(&site) {
+                                    self.tasks.pending_save_requesters.push(site);
+                                }
                             }
                         } else if self.wb.dirty {
                             if self.wb.document_signature_source.is_some() {
                                 if self.workspace.polling_parked_collab {
+                                    if let Some(net) = self.net.as_ref() {
+                                        net.reject_save_request(
+                                            site,
+                                            "该已签名工作簿位于主持人的后台标签页，已提醒主持人切换标签页并选择证书签署保存。"
+                                                .into(),
+                                        );
+                                    }
                                     self.set_notice(NoticeBanner {
                                         level: NoticeLevel::Warn,
                                         title: "协作成员请求保存已签名工作簿".into(),
@@ -3939,7 +3949,7 @@ impl SheetApp {
                                     });
                                 } else {
                                     self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
-                                    self.open_resign_dialog();
+                                    self.open_resign_dialog_for_guest(site);
                                 }
                                 continue;
                             }
@@ -3951,6 +3961,7 @@ impl SheetApp {
                                 }
                                 continue;
                             }
+                            self.audit_sync_undo_steps();
                             Self::prepare_audit_save_ctx_for(
                                 &self.wb,
                                 &self.doc.audit.audit_state,
@@ -3973,6 +3984,9 @@ impl SheetApp {
                                 Ok(_) => {
                                     if let Some(pending) = &mut self.tasks.saving {
                                         pending.quiet = true;
+                                    }
+                                    if !self.tasks.pending_save_requesters.contains(&site) {
+                                        self.tasks.pending_save_requesters.push(site);
                                     }
                                 }
                                 Err(msg) => {

@@ -1807,9 +1807,6 @@ impl SheetApp {
                         None,
                     );
                     self.recalc_filter_hidden_on(pending.sheet);
-                    if total > 0 {
-                        self.record_revision_sample(operation.label(), &sample, total);
-                    }
                     if let Some(batch) = batch {
                         self.undo.push_prepared_cow_batch(batch);
                         if let Some(order_perm) = order_perm {
@@ -1817,6 +1814,15 @@ impl SheetApp {
                         } else if matches!(operation.as_ref(), Operation::Dedup { .. }) {
                             self.undo.tag_recalc_filter_on_undo();
                         }
+                    }
+                    if total > 0 {
+                        self.record_cow_batch_revision_and_audit(
+                            operation.label(),
+                            pending.sheet,
+                            &source,
+                            &sample,
+                            total,
+                        );
                     }
                     if source.hidden_rows_user != self.wb.sheet(pending.sheet).hidden_rows_user {
                         let hidden_diff = diff_hidden_rows_user_in_range(

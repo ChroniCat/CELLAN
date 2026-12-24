@@ -1839,6 +1839,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::audit_on_redo(self, redone_id);
     }
 
+    fn audit_note_undo_applied(&mut self, applied: &sheetcore::undo::Applied) {
+        SheetApp::audit_note_undo_applied(self, applied);
+    }
+
     fn audit_note_structural(
         &mut self,
         site: Option<u32>,
@@ -2206,6 +2210,17 @@ impl fill_ops::FillOpHost for SheetApp {
         total: usize,
     ) {
         SheetApp::record_revision_sample(self, label, deltas, total);
+    }
+
+    fn record_cow_batch_revision_and_audit(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        SheetApp::record_cow_batch_revision_and_audit(self, label, sheet_idx, before, sample, total);
     }
 
     fn commit_fill_move_references_tx(
@@ -5951,6 +5966,32 @@ impl SheetApp {
     fn record_revision_sample(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta], total: usize) {
         self.audit_sync_undo_steps();
         self.audit_note_local_deltas(label, deltas);
+        self.record_revision_sample_only(label, deltas, total);
+    }
+
+    /// CoW 大批量编辑（可能超过 200 格采样上限）提交撤销栈之后调用：
+    /// 同步撤销步骤、按 CoW 整表差异全量归属审计作者，并写入 200 格 UI 修订采样。
+    pub(crate) fn record_cow_batch_revision_and_audit(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        self.audit_sync_undo_steps();
+        self.audit_note_local_cow_sheet_diff(label, sheet_idx, before, sample, total);
+        if !sample.is_empty() {
+            self.record_revision_sample_only(label, sample, total);
+        }
+    }
+
+    pub(crate) fn record_revision_sample_only(
+        &mut self,
+        label: &str,
+        deltas: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
         let Some(path) = self.wb.path.clone() else {
             return; // 没保存过的新文件还不知道日志放哪
         };
@@ -21049,6 +21090,15 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> {
         SheetApp::ensure_audit_keypair(self)
+    }
+    fn sync_audit_undo_steps(
+        wb: &Workbook,
+        undo: &sheetcore::undo::UndoStack,
+        audit_state: &mut audit_ui::DocAuditState,
+        my_name: &str,
+        keypair_cache: Option<&sheetcore::audit::AuditKeyPair>,
+    ) {
+        SheetApp::audit_sync_undo_steps_for(wb, undo, audit_state, my_name, keypair_cache);
     }
     fn prepare_audit_save_ctx(
         wb: &Workbook,

@@ -17,6 +17,7 @@ pub(super) struct ResignDialog {
     selected: Option<usize>,
     use_wps_results: bool,
     error: Option<String>,
+    pending_save_requesters: Vec<u32>,
 }
 
 impl ResignDialog {
@@ -57,15 +58,46 @@ impl ResignDialog {
 
 impl SheetApp {
     pub(super) fn open_resign_dialog(&mut self) {
-        let (Some(path), Some(digest)) = (&self.wb.path, self.wb.document_signature_source) else {
+        self.open_resign_dialog_with_requester(None);
+    }
+
+    pub(crate) fn open_resign_dialog_for_guest(&mut self, site: u32) {
+        self.open_resign_dialog_with_requester(Some(site));
+    }
+
+    fn open_resign_dialog_with_requester(&mut self, requester: Option<u32>) {
+        let (Some(path), Some(digest)) = (self.wb.path.clone(), self.wb.document_signature_source) else {
             return;
         };
-        if self.dialogs.security.resign_dialog.as_ref().is_some_and(|s| s.matches(self)) {
+        if self
+            .dialogs
+            .security
+            .resign_dialog
+            .as_ref()
+            .is_some_and(|s| s.matches(self))
+        {
+            if let Some(site) = requester
+                && let Some(existing) = self.dialogs.security.resign_dialog.as_mut()
+                && !existing.pending_save_requesters.contains(&site)
+            {
+                existing.pending_save_requesters.push(site);
+            }
             return;
+        }
+        if let Some(stale) = self.dialogs.security.resign_dialog.take() {
+            self.reject_resign_save_requesters(
+                stale.uid,
+                stale.pending_save_requesters,
+                "主持人已取消本次签名保存。",
+            );
+        }
+        let mut pending_save_requesters = Vec::new();
+        if let Some(site) = requester {
+            pending_save_requesters.push(site);
         }
         let dialog = ResignDialog {
             uid: self.doc_uid,
-            path: path.clone(),
+            path,
             digest,
             loading: None,
             started: false,
@@ -73,6 +105,7 @@ impl SheetApp {
             selected: None,
             use_wps_results: false,
             error: None,
+            pending_save_requesters,
         };
         self.dialogs.security.resign_dialog = Some(dialog);
     }
@@ -82,7 +115,7 @@ impl SheetApp {
             return;
         };
         if !dialog.matches(self) {
-            self.cancel_resign(dialog.uid);
+            self.cancel_resign_with_requesters(dialog.uid, dialog.pending_save_requesters);
             return;
         }
         if !dialog.started {
@@ -348,9 +381,10 @@ impl SheetApp {
             }
         });
         if cancel || !open {
-            self.cancel_resign(dialog.uid);
+            self.cancel_resign_with_requesters(dialog.uid, dialog.pending_save_requesters);
         } else if confirm {
             if let Some(cert) = dialog.selected.and_then(|i| dialog.certificates.get(i)) {
+                let requesters = std::mem::take(&mut dialog.pending_save_requesters);
                 self.save_with_certificate(
                     false,
                     Some(SignatureChoice {
@@ -358,13 +392,55 @@ impl SheetApp {
                         use_wps_results: dialog.use_wps_results,
                     }),
                 );
-                if self.tasks.saving.is_none() && self.workspace.close_confirmed_uids.contains(&dialog.uid) {
-                    self.pause_close(dialog.uid, Some(self.status.clone()));
+                if self.tasks.saving.is_some() {
+                    for site in requesters {
+                        if !self.tasks.pending_save_requesters.contains(&site) {
+                            self.tasks.pending_save_requesters.push(site);
+                        }
+                    }
+                } else {
+                    if !requesters.is_empty() {
+                        let reason = if self.status.trim().is_empty() {
+                            "主持人暂时未能启动签名保存，请稍后重试。".to_string()
+                        } else {
+                            format!("主持人未完成签名保存：{}", self.status)
+                        };
+                        self.reject_resign_save_requesters(dialog.uid, requesters, &reason);
+                    }
+                    if self.workspace.close_confirmed_uids.contains(&dialog.uid) {
+                        self.pause_close(dialog.uid, Some(self.status.clone()));
+                    }
                 }
             }
         } else {
             self.dialogs.security.resign_dialog = Some(dialog);
         }
+    }
+
+    fn reject_resign_save_requesters(&mut self, uid: u64, requesters: Vec<u32>, reason: &str) {
+        if requesters.is_empty() {
+            return;
+        }
+        let net = if self.doc_uid == uid {
+            self.net.as_ref().filter(|n| n.hosting)
+        } else {
+            self.workspace.tabs.iter().find_map(|tab| match tab {
+                crate::TabSlot::Parked(doc) if doc.core.doc_uid == uid => {
+                    doc.core.net.as_ref().filter(|n| n.hosting)
+                }
+                _ => None,
+            })
+        };
+        if let Some(net) = net {
+            for site in requesters {
+                net.reject_save_request(site, reason.to_string());
+            }
+        }
+    }
+
+    fn cancel_resign_with_requesters(&mut self, uid: u64, requesters: Vec<u32>) {
+        self.reject_resign_save_requesters(uid, requesters, "主持人已取消签名保存。");
+        self.cancel_resign(uid);
     }
 
     fn cancel_resign(&mut self, uid: u64) {
@@ -471,5 +547,212 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 4), value("签署期间的新编辑").value);
         app.save(false);
         assert!(app.dialogs.security.resign_dialog.is_some() && app.tasks.saving.is_none());
+    }
+
+    #[test]
+    fn m5_signed_resign_respects_watermark_cursor_and_rejects_guest_save_on_cancel_or_parked() {
+        use std::time::{Duration, Instant};
+
+        let env = TestEnv::new("m5-signed-collab-save");
+        let path = env.path("signed_collab.xlsx");
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        patch::append_entry(&path, "_xmlsignatures/origin.sigs", b"").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.wb = xlsx::load(&path).unwrap();
+        assert!(host.wb.document_signature_source.is_some());
+        host.app.my_name = "Host".into();
+        host.start_host();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.net.is_none() && Instant::now() < deadline {
+            host.poll_pending_host_start(None);
+            host.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.poll_net();
+        let (addr, secret) = host.active_share_addr_and_secret();
+        let invite = crate::session_lock::format_share_invite_message(
+            "signed_collab.xlsx",
+            &addr.expect("host addr"),
+            &secret,
+        );
+
+        let mut guest = SheetApp::new_with_context(&ctx, None);
+        guest.workspace.show_start = true;
+        guest.workspace.has_open_workbook = false;
+        guest.app.my_name = "Guest".into();
+        guest.dialogs.collab_chart_app.join_addr = invite;
+        guest.join_shared();
+        let join_deadline = Instant::now() + Duration::from_secs(10);
+        while !guest.doc.collab.joined_doc && Instant::now() < join_deadline {
+            host.poll_net();
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guest.doc.collab.joined_doc, "guest must join signed host room");
+
+        // 1. Active signed host receives guest SaveRequested -> opens ResignDialog tracking guest site;
+        //    cancelling the dialog MUST send SaveRejected so guest is never stuck waiting!
+        host.wb.dirty = true;
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        guest.net.as_ref().unwrap().request_save();
+        let dlg_deadline = Instant::now() + Duration::from_secs(5);
+        while host.dialogs.security.resign_dialog.is_none() && Instant::now() < dlg_deadline {
+            host.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dialog = host
+            .dialogs
+            .security
+            .resign_dialog
+            .take()
+            .expect("host must open ResignDialog on guest SaveRequested");
+        assert!(
+            !dialog.pending_save_requesters.is_empty(),
+            "ResignDialog must track requesting guest site"
+        );
+        host.cancel_resign_with_requesters(dialog.uid, dialog.pending_save_requesters);
+
+        let rej_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some() && Instant::now() < rej_deadline {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "cancelling ResignDialog must reject guest save request so guest does not hang"
+        );
+
+        // 2. Parked signed host tab receiving SaveRequested MUST reject immediately + set notice.
+        host.workspace.polling_parked_collab = true;
+        host.doc.load.notice = None;
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        guest.net.as_ref().unwrap().request_save();
+        let park_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some() && Instant::now() < park_deadline {
+            host.poll_net();
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.workspace.polling_parked_collab = false;
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "parked signed host tab must reject guest SaveRequested immediately"
+        );
+        assert_eq!(
+            host.doc.load.notice.as_ref().and_then(|n| n.tag),
+            Some("collab_save_resign")
+        );
+
+        // 3. `save_committed` with `certificate.is_some()` MUST NOT bypass `cursor.is_none()`.
+        let _pending_write = host
+            .net
+            .as_ref()
+            .unwrap()
+            .hold_pending_host_write_for_test()
+            .expect("hosting net must have pending_host_writes");
+        host.save_with_certificate(
+            false,
+            Some(SignatureChoice {
+                thumbprint: "0123456789abcdef0123456789abcdef01234567".into(),
+                use_wps_results: false,
+            }),
+        );
+        assert!(
+            host.tasks.saving.is_none(),
+            "signed save with certificate must NOT start while host watermark cursor is None"
+        );
+        assert!(
+            !host.tasks.manual_save_queued,
+            "signed save must NOT set manual_save_queued"
+        );
+        drop(_pending_write);
+
+        // 4. Async resign/host save failure (active tab) MUST reject pending save requesters
+        //    so waiting guests clear `delegated_save_pending` instead of hanging forever.
+        let guest_site = guest.net.as_ref().expect("guest net").site;
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        let (tx_active, rx_active) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: path.clone(),
+            rx: rx_active,
+            quiet: false,
+            used_dirty_graph: false,
+            host: host.save_host(),
+            original: Some(path.clone()),
+        });
+        host.tasks.pending_save_requesters.push(guest_site);
+        tx_active.send(Err("模拟签名证书取消".into())).unwrap();
+        host.poll_save();
+        assert!(host.tasks.pending_save_requesters.is_empty());
+        let active_err_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some()
+            && Instant::now() < active_err_deadline
+        {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "async active host save failure must send SaveRejected to waiting guests"
+        );
+
+        // 5. Async resign/host save failure on a PARKED host tab MUST ALSO reject pending save requesters.
+        let host_uid = host.doc_uid;
+        host.open_new_tab_right_of(host_uid);
+        assert!(host.workspace.tabs.len() >= 2);
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        let (tx_parked, rx_parked) = std::sync::mpsc::channel();
+        {
+            let parked_doc = host
+                .workspace
+                .tabs
+                .iter_mut()
+                .find_map(|slot| match slot {
+                    crate::TabSlot::Parked(doc) => Some(doc),
+                    crate::TabSlot::Active => None,
+                })
+                .expect("original signed host tab must be parked");
+            parked_doc.core.tasks.saving = Some(crate::document_tasks::PendingSave {
+                target: path.clone(),
+                rx: rx_parked,
+                quiet: false,
+                used_dirty_graph: false,
+                host: None,
+                original: Some(path.clone()),
+            });
+            parked_doc.core.tasks.pending_save_requesters.push(guest_site);
+        }
+        tx_parked.send(Err("模拟后台签名保存失败".into())).unwrap();
+        host.poll_save();
+        let parked_err_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some()
+            && Instant::now() < parked_err_deadline
+        {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "async parked host save failure must send SaveRejected to waiting guests"
+        );
+
+        if let Some(n) = guest.net.take() {
+            n.shutdown();
+        }
+        for slot in &mut host.workspace.tabs {
+            if let crate::TabSlot::Parked(doc) = slot
+                && let Some(n) = doc.core.net.take()
+            {
+                n.shutdown();
+            }
+        }
+        if let Some(n) = host.net.take() {
+            n.shutdown();
+        }
+        drop(env);
     }
 }

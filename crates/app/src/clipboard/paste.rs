@@ -1620,9 +1620,6 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
-            if !sample.is_empty() {
-                self.record_revision_sample(label, &sample, changed);
-            }
             let committed = self.commit_cow_batch_tx(
                 label,
                 si,
@@ -1631,6 +1628,9 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 false,
             );
+            if committed.is_some() || !sample.is_empty() {
+                self.record_cow_batch_revision_and_audit(label, si, &before_sheet, &sample, changed);
+            }
             if committed.is_some() && h > 0 && w > 0 {
                 let r2 = r.saturating_add(h.saturating_sub(1) as u32);
                 let c2 = c.saturating_add(w.saturating_sub(1) as u32);

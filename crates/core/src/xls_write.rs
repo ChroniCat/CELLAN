@@ -2757,7 +2757,15 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
         return crate::xlsx::save_atomic(path, wb);
     }
     let target = crate::xlsx::SaveTarget::for_workbook(wb, path)?;
-    anyhow::ensure!(!path.is_file() || !crate::document_sign::is_signed(path)?, "目标文件带有整簿签名");
+    if path.is_file() {
+        match crate::document_sign::signature_status(path)? {
+            crate::document_sign::SignatureStatus::Signed => bail!("目标文件带有整簿签名"),
+            crate::document_sign::SignatureStatus::EncryptedUninspectable => {
+                bail!("目标文件已加密，无法核验是否带有整簿签名")
+            }
+            crate::document_sign::SignatureStatus::Unsigned => {}
+        }
+    }
     target.write_export(|staged| write_atomic_payload(staged, wb))
 }
 

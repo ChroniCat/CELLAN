@@ -6485,10 +6485,29 @@ impl Workbook {
     pub fn accept_shared_ooxml_revision(&mut self, revision: crate::sync::OoxmlSaveRevision) -> bool {
         if self.path.is_none()
             || self.biff8_source.is_some()
-            || self.document_signature_source.is_some()
             || self.decrypted.is_some()
         {
             return false;
+        }
+        if let Some(current) = self.document_signature_source {
+            if current != revision.previous {
+                return false;
+            }
+            self.document_signature_source = Some(revision.saved);
+            if let Some(office) = self.office_source.as_mut()
+                && office.original_digest == current
+            {
+                let src = std::sync::Arc::make_mut(office);
+                src.original_digest = revision.saved;
+                if src.has_normalized {
+                    src.delegated_full_rewrite = true;
+                }
+            }
+            if self.xlsb_source == Some(current) {
+                self.xlsb_source = Some(revision.saved);
+                self.xlsb_baseline = None;
+            }
+            return true;
         }
         if let Some(current) = self.xlsb_source {
             if current != revision.previous {
@@ -6572,10 +6591,34 @@ impl Workbook {
     ) -> bool {
         if self.path.is_none()
             || self.biff8_source.is_some()
-            || self.document_signature_source.is_some()
             || self.decrypted.is_some()
         {
             return false;
+        }
+        if let Some(current) = self.document_signature_source {
+            if current == digest {
+                return false;
+            }
+            if let Some(prev) = expected_previous
+                && current != prev
+            {
+                return false;
+            }
+            self.document_signature_source = Some(digest);
+            if let Some(office) = self.office_source.as_mut()
+                && office.original_digest == current
+            {
+                let src = std::sync::Arc::make_mut(office);
+                src.original_digest = digest;
+                if src.has_normalized {
+                    src.delegated_full_rewrite = true;
+                }
+            }
+            if self.xlsb_source == Some(current) {
+                self.xlsb_source = Some(digest);
+                self.xlsb_baseline = None;
+            }
+            return true;
         }
         if let Some(current) = self.xlsb_source {
             if current == digest {

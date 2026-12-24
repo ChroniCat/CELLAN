@@ -271,6 +271,14 @@ pub(crate) fn is_offline_binary_xlinks(wb: &sheetcore::Workbook) -> bool {
     wb.biff8_source.is_some() || wb.xlsb_source.is_some()
 }
 
+/// Signed workbooks must never silently mutate cached external links on open or idle
+/// polling (which would dirty the document without user intent or undo). Explicit
+/// user-triggered refresh (`request_refresh`) remains available for signed OOXML.
+#[inline]
+pub(crate) fn is_auto_xlinks_suppressed(wb: &sheetcore::Workbook) -> bool {
+    is_offline_binary_xlinks(wb) || wb.document_signature_source.is_some()
+}
+
 fn has_any_open_tab_source(host: &impl DocIoHost) -> bool {
     let (c, a) = host.io_ref();
     !c.wb.links.is_empty()
@@ -1541,10 +1549,10 @@ pub(crate) fn request_refresh(
 }
 
 pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
-    // 若活动工作簿已无外部链接或处于离线二进制原包模式，立刻关闭常驻后台监测线程（M9），零克隆、零重绘。
+    // 若活动工作簿已无外部链接、处于离线二进制原包模式或带有整簿签名，立刻关闭常驻后台监测线程（M9/H14），零克隆、零重绘。
     {
         let (c, a) = host.io_mut();
-        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
+        if c.wb.links.is_empty() || is_auto_xlinks_suppressed(c.wb) {
             if a.xlink_bg_rx.as_ref().is_some_and(|w| !w.is_manual()) {
                 *a.xlink_bg_rx = None;
             }
@@ -1659,6 +1667,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                 let (c, _) = host.io_mut();
                 res.doc_uid == *c.doc_uid
                     && !is_offline_binary_xlinks(c.wb)
+                    && (watch.manual.is_some() || c.wb.document_signature_source.is_none())
                     && watch.path == c.wb.path
                     && watch.manual.as_ref().is_none_or(|m| m.generation == *c.doc_gen)
                     && watch.targets.iter().all(|(pos, idx, target, abs)| {
@@ -1781,7 +1790,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     if manual_finished {
         // 手动刷新刚结束：先留空 `xlink_bg_rx` 供调用方感知完成，并在 1.5s 后恢复一次常驻监测启动。
         let wb = host.io_ref().0.wb;
-        if !wb.links.is_empty() && !is_offline_binary_xlinks(wb) {
+        if !wb.links.is_empty() && !is_auto_xlinks_suppressed(wb) {
             ctx.request_repaint_after(XLINK_POLL_INTERVAL);
         }
         return;
@@ -1792,7 +1801,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     {
         let (c, a) = host.io_mut();
         if c.wb.links.is_empty()
-            || is_offline_binary_xlinks(c.wb)
+            || is_auto_xlinks_suppressed(c.wb)
             || a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual)
         {
             return;

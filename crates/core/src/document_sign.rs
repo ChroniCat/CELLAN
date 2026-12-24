@@ -71,15 +71,78 @@ pub(crate) fn signed_opc<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result
     Ok(false)
 }
 
-pub fn is_signed(path: &Path) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Unsigned,
+    Signed,
+    /// Password-encrypted OOXML or RMS container whose inner package cannot be
+    /// inspected for digital signatures without the target file's open password.
+    EncryptedUninspectable,
+}
+
+pub fn signature_status(path: &Path) -> Result<SignatureStatus> {
     if crate::crypto::has_magic(path, b"PK\x03\x04") {
-        return signed_opc(&mut zip::ZipArchive::new(File::open(path)?)?);
+        return Ok(
+            if signed_opc(&mut zip::ZipArchive::new(File::open(path)?)?)? {
+                SignatureStatus::Signed
+            } else {
+                SignatureStatus::Unsigned
+            },
+        );
     }
     if crate::crypto::has_magic(path, &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
         let file = cfb::open(path)?;
-        return Ok(file.exists("/_signatures") || file.exists("/_xmlsignatures"));
+        if file.exists("/_signatures") || file.exists("/_xmlsignatures") {
+            return Ok(SignatureStatus::Signed);
+        }
+        let has_enc_pkg = file.is_stream("EncryptedPackage");
+        let has_enc_info = file.is_stream("EncryptionInfo");
+        let is_drm = file.is_stream("\u{9}DRMContent");
+        drop(file);
+        if is_drm || (has_enc_pkg && !has_enc_info) {
+            return Ok(SignatureStatus::EncryptedUninspectable);
+        }
+        if has_enc_pkg && has_enc_info {
+            return match crate::crypto::default_password_for(path) {
+                Ok(Some(default_pw)) => {
+                    let plain = crate::crypto::decrypt(path, default_pw)?;
+                    if plain.starts_with(b"PK\x03\x04") {
+                        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(plain))?;
+                        Ok(if signed_opc(&mut zip)? {
+                            SignatureStatus::Signed
+                        } else {
+                            SignatureStatus::Unsigned
+                        })
+                    } else {
+                        Ok(SignatureStatus::Unsigned)
+                    }
+                }
+                Ok(None) | Err(_) => Ok(SignatureStatus::EncryptedUninspectable),
+            };
+        }
+        return Ok(SignatureStatus::Unsigned);
     }
-    Ok(false)
+    Ok(SignatureStatus::Unsigned)
+}
+
+pub fn is_signed(path: &Path) -> Result<bool> {
+    Ok(matches!(signature_status(path)?, SignatureStatus::Signed))
+}
+
+pub fn is_signed_with_password(path: &Path, password: &str) -> Result<bool> {
+    match signature_status(path)? {
+        SignatureStatus::Signed => Ok(true),
+        SignatureStatus::Unsigned => Ok(false),
+        SignatureStatus::EncryptedUninspectable => {
+            let plain = crate::crypto::decrypt(path, password)?;
+            if plain.starts_with(b"PK\x03\x04") {
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(plain))?;
+                signed_opc(&mut zip)
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 fn digest_reader(reader: &mut impl Read) -> Result<[u8; 32]> {
@@ -755,7 +818,7 @@ fn action(dir: &Path, path: &Path, thumb: &str, sign: bool) -> Result<()> {
 fn private_edit<T>(
     wb: &crate::Workbook,
     verify: bool,
-    f: impl FnOnce(crate::Workbook, &Path, &Path) -> Result<T>,
+    f: impl FnOnce(crate::Workbook, &Path, &Path, Option<Vec<u8>>) -> Result<T>,
 ) -> Result<T> {
     let source = wb.path.as_deref().context("请先打开已签署的工作簿")?;
     let digest0 = wb
@@ -771,6 +834,11 @@ fn private_edit<T>(
     let encrypted_biff = password_protected && cfb::open(&original)?.is_stream("/Workbook");
     let original_cipher = if encrypted_biff {
         crate::crypto::biff::password_mode(&original)?
+    } else {
+        None
+    };
+    let original_filepass = if encrypted_biff {
+        crate::crypto::biff::filepass_bytes(&original)
     } else {
         None
     };
@@ -834,14 +902,14 @@ fn private_edit<T>(
         edited.xlsb_source = base.xlsb_source;
         edited.load_incomplete = base.load_incomplete;
     }
-    f(edited, temp.path(), &clean)
+    f(edited, temp.path(), &clean, original_filepass)
 }
 
 pub(crate) fn with_unsigned_snapshot<T>(
     wb: &crate::Workbook,
     f: impl FnOnce(crate::Workbook) -> Result<T>,
 ) -> Result<T> {
-    private_edit(wb, false, |edited, _, _| f(edited))
+    private_edit(wb, false, |edited, _, _, _| f(edited))
 }
 
 /// Locate the fixed-size recalculation engine ID within BIFF8 Workbook Globals.
@@ -992,18 +1060,24 @@ pub fn resign_snapshot_with_wps_mode(
     ensure!(!source.metadata()?.permissions().readonly(), "原文件为只读");
     let expected = wb.document_signature_source.context("缺少原签名摘要")?;
     let ext = source.extension().context("缺少扩展名")?;
-    let (receipt, mut edited) = private_edit(&wb, true, |mut edited, dir, clean| {
+    let (receipt, mut edited) = private_edit(&wb, true, |mut edited, dir, clean, original_filepass| {
         let binary = crate::crypto::has_magic(clean, &[0xd0, 0xcf, 0x11, 0xe0]);
-        if !binary {
+        let biff8_reencrypt = binary && edited.biff8_source.is_some() && wb.encryption.is_some();
+        if !binary || biff8_reencrypt {
             edited.encryption = None;
         }
         let (mut receipt, mut result) = crate::xlsx::save_snapshot_with_receipt(clean, edited)?;
+        if biff8_reencrypt && let Some(key) = &wb.encryption {
+            crate::crypto::biff::encrypt_container_file(clean, key, original_filepass.as_deref())?;
+        }
         if binary && let Some(key) = &wb.encryption {
             ensure!(
                 crate::crypto::is_encrypted(clean),
                 "BIFF8 原件的打开密码未保留"
             );
             crate::crypto::verify_password(clean, &key.password)?;
+            // Restore encryption metadata before WPS recalculation checks `result.encryption`.
+            result.encryption.clone_from(&wb.encryption);
         }
         let use_cached_wps =
             use_wps_results && matches!(crate::office_compat::format(clean), Some(65521 | 65522));
@@ -1037,6 +1111,11 @@ pub fn resign_snapshot_with_wps_mode(
         let output_digest = digest(&pending)?;
         ensure!(output_digest == digest(&path)?, "签名输出暂存校验失败");
         replace_verified(source, &pending, expected, output_digest)?;
+        if binary && wb.encryption.is_some() {
+            receipt.clear_biff8_source();
+            result.biff8_source = None;
+            result.biff8_source_file_sharing = None;
+        }
         receipt.set_document_signature_source(output_digest);
         receipt.set_source_encryption(wb.encryption.clone());
         result.document_signature_source = Some(output_digest);
@@ -1333,5 +1412,240 @@ mod replacement_tests {
         .unwrap_err();
         assert_eq!(err32.raw_os_error(), Some(32));
         assert_eq!(sharing_flags, vec![0]);
+    }
+
+    #[test]
+    fn h4_signed_encrypted_biff8_private_edit_patches_and_reencrypts_cleanly() {
+        use crate::{Cell, Value, Workbook, crypto::EncryptionSettings};
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build an encrypted BIFF8 `.xls` containing an unmodeled stream (`/_VBA_PROJECT_CUR`
+        // or extra storage) so loading its unsigned plain copy attaches `biff8_source`.
+        let make_encrypted_signed_xls = |name: &str, pw: &str| {
+            let path = dir.path().join(name);
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Text("原值".into()), formula: None });
+            wb.sheets[0].set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            wb.encryption = Some(EncryptionSettings::new(pw));
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            {
+                let mut cf = cfb::open_rw(&path).unwrap();
+                // Add a real VBA macro storage + signature storage so `load` attaches
+                // `biff8_source` on the unsigned plain copy and `biff8::stage` relocates
+                // and preserves the VBA storage verbatim.
+                cf.create_storage("/_VBA_PROJECT_CUR").unwrap();
+                cf.create_stream("/_VBA_PROJECT_CUR/PROJECT")
+                    .unwrap()
+                    .write_all(b"Name=\"VBAProject\"\r\n")
+                    .unwrap();
+                cf.create_storage("/_xmlsignatures").unwrap();
+                cf.create_stream("/_xmlsignatures/1")
+                    .unwrap()
+                    .write_all(b"<Signature/>")
+                    .unwrap();
+                cf.flush().unwrap();
+            }
+            path
+        };
+
+        // Case 1: Same password (same-length FILEPASS replacing 0x003C placeholder, delta == 0).
+        {
+            let path = make_encrypted_signed_xls("signed_enc_same.xls", "secret-123");
+            assert!(is_signed(&path).unwrap());
+            let (mut wb, _) = crate::xlsx::load_with_password_diag(&path, "secret-123").unwrap();
+            assert!(wb.document_signature_source.is_some());
+            assert!(wb.biff8_source.is_none());
+            wb.sheets[0].set(0, 0, Cell { value: Value::Text("已编辑".into()), formula: None });
+            wb.sheets[0].set(1, 0, Cell { value: Value::Number(99.5), formula: None });
+
+            let output = dir.path().join("resigned_same.xls");
+            private_edit(&wb, false, |mut edited, _dir, clean, orig_fp| {
+                let binary = crate::crypto::has_magic(clean, &[0xd0, 0xcf, 0x11, 0xe0]);
+                assert!(binary);
+                assert!(
+                    edited.biff8_source.is_some(),
+                    "unsigned plain BIFF8 copy with opaque stream must trigger biff8_source"
+                );
+                // Replicate the exact H4 fix in `resign_snapshot_with_wps_mode`:
+                let biff8_reencrypt =
+                    binary && edited.biff8_source.is_some() && wb.encryption.is_some();
+                if biff8_reencrypt {
+                    edited.encryption = None;
+                }
+                let (_receipt, _result) = crate::xlsx::save_snapshot_with_receipt(clean, edited)?;
+                let key = wb.encryption.as_ref().unwrap();
+                crate::crypto::biff::encrypt_container_file(clean, key, orig_fp.as_deref())?;
+                assert!(crate::crypto::is_encrypted(clean));
+                crate::crypto::verify_password(clean, &key.password)?;
+                std::fs::copy(clean, &output)?;
+                Ok(())
+            })
+            .expect("H4: BIFF8 patch + re-encrypt must not fail with 受限写回不能更改加密设置");
+
+            assert!(crate::crypto::verify_password(&output, "secret-123").is_ok());
+            assert!(crate::crypto::verify_password(&output, "wrong-pw").is_err());
+            let (reopened, _) = crate::xlsx::load_with_password_diag(&output, "secret-123").unwrap();
+            assert_eq!(reopened.sheets[0].value(0, 0), Value::Text("已编辑".into()));
+            assert_eq!(reopened.sheets[0].value(1, 0), Value::Number(99.5));
+            let cf = cfb::open(&output).unwrap();
+            assert!(
+                cf.is_storage("/_VBA_PROJECT_CUR"),
+                "VBA storage must survive BIFF8 patch + re-encrypt"
+            );
+        }
+
+        // Case 2: Length-changing FILEPASS insertion (no 0x003C placeholder -> relocates BOUNDSHEET/EXTSST/INDEX).
+        {
+            let plain_path = dir.path().join("plain_biff.xls");
+            let mut wb = Workbook::new_blank();
+            for r in 0..40u32 {
+                wb.sheets[0].set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("row-{r}").into()),
+                        formula: None,
+                    },
+                );
+                wb.sheets[0].set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number(r as f64 * 1.5),
+                        formula: None,
+                    },
+                );
+            }
+            crate::xlsx::save_atomic(&plain_path, &wb).unwrap();
+            assert!(!crate::crypto::is_encrypted(&plain_path));
+            let key = EncryptionSettings::new("新的超长中文打开密码-2026!");
+            crate::crypto::biff::encrypt_container_file(&plain_path, &key, None)
+                .expect("length-changing FILEPASS insertion must relocate offsets cleanly");
+            assert!(crate::crypto::is_encrypted(&plain_path));
+            crate::crypto::verify_password(&plain_path, &key.password).unwrap();
+            let (reopened, _) = crate::xlsx::load_with_password_diag(&plain_path, &key.password).unwrap();
+            assert_eq!(reopened.sheets[0].value(0, 0), Value::Text("row-0".into()));
+            assert_eq!(reopened.sheets[0].value(39, 0), Value::Text("row-39".into()));
+            assert_eq!(reopened.sheets[0].value(39, 1), Value::Number(39.0 * 1.5));
+        }
+    }
+
+    #[test]
+    fn h13_encrypted_signed_ooxml_status_and_overwrite_protection() {
+        use crate::{Workbook, crypto::EncryptionSettings, patch, xlsx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain_signed = dir.path().join("plain_signed.xlsx");
+        let plain_unsigned = dir.path().join("plain_unsigned.xlsx");
+        xlsx::save_atomic(&plain_signed, &Workbook::new_blank()).unwrap();
+        patch::append_entry(&plain_signed, "_xmlsignatures/origin.sigs", b"").unwrap();
+        xlsx::save_atomic(&plain_unsigned, &Workbook::new_blank()).unwrap();
+
+        let signed_bytes = std::fs::read(&plain_signed).unwrap();
+        let unsigned_bytes = std::fs::read(&plain_unsigned).unwrap();
+
+        // 1. Default-password ("VelvetSweatshop") encrypted signed OOXML -> is_signed == Ok(true)!
+        let velvet_signed = dir.path().join("velvet_signed.xlsx");
+        let velvet_unsigned = dir.path().join("velvet_unsigned.xlsx");
+        crate::crypto::encrypt(
+            &velvet_signed,
+            &signed_bytes,
+            &EncryptionSettings::new(crate::crypto::biff::DEFAULT_PASSWORD),
+        )
+        .unwrap();
+        crate::crypto::encrypt(
+            &velvet_unsigned,
+            &unsigned_bytes,
+            &EncryptionSettings::new(crate::crypto::biff::DEFAULT_PASSWORD),
+        )
+        .unwrap();
+
+        assert_eq!(signature_status(&velvet_signed).unwrap(), SignatureStatus::Signed);
+        assert!(is_signed(&velvet_signed).unwrap());
+        assert_eq!(signature_status(&velvet_unsigned).unwrap(), SignatureStatus::Unsigned);
+        assert!(!is_signed(&velvet_unsigned).unwrap());
+
+        let other_wb = Workbook::new_blank();
+        let velvet_orig = std::fs::read(&velvet_signed).unwrap();
+        assert!(xlsx::save_atomic(&velvet_signed, &other_wb).is_err());
+        assert!(crate::audit::save_clean_copy(&velvet_signed, &other_wb).is_err());
+        assert_eq!(std::fs::read(&velvet_signed).unwrap(), velvet_orig);
+
+        // 2. User-password encrypted signed OOXML -> EncryptedUninspectable, blind overwrite refused!
+        let user_signed = dir.path().join("user_signed.xlsx");
+        crate::crypto::encrypt(
+            &user_signed,
+            &signed_bytes,
+            &EncryptionSettings::new("user-secret-pw"),
+        )
+        .unwrap();
+        assert_eq!(
+            signature_status(&user_signed).unwrap(),
+            SignatureStatus::EncryptedUninspectable
+        );
+        assert!(is_signed_with_password(&user_signed, "user-secret-pw").unwrap());
+        let user_orig = std::fs::read(&user_signed).unwrap();
+        assert!(xlsx::save_atomic(&user_signed, &other_wb).is_err());
+        assert!(crate::audit::save_clean_copy(&user_signed, &other_wb).is_err());
+        assert_eq!(std::fs::read(&user_signed).unwrap(), user_orig);
+
+        // 3. Opened unsigned user-password encrypted OOXML can still save back in-place cleanly.
+        let user_unsigned = dir.path().join("user_unsigned.xlsx");
+        crate::crypto::encrypt(
+            &user_unsigned,
+            &unsigned_bytes,
+            &EncryptionSettings::new("user-secret-pw"),
+        )
+        .unwrap();
+        assert!(!is_signed_with_password(&user_unsigned, "user-secret-pw").unwrap());
+        let (mut opened_unsigned, _) =
+            xlsx::load_with_password_diag(&user_unsigned, "user-secret-pw").unwrap();
+        opened_unsigned.sheets[0].set(
+            0,
+            0,
+            crate::Cell {
+                value: crate::Value::Number(42.0),
+                formula: None,
+            },
+        );
+        xlsx::save_atomic(&user_unsigned, &opened_unsigned)
+            .expect("in-place save of opened unsigned encrypted OOXML must succeed");
+        let (reopened, _) = xlsx::load_with_password_diag(&user_unsigned, "user-secret-pw").unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 0), crate::Value::Number(42.0));
+    }
+
+    #[test]
+    fn m5_signed_workbook_advances_signature_source_on_shared_revision_and_failover() {
+        use crate::{Workbook, sync::OoxmlSaveRevision};
+
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(std::path::PathBuf::from("shared_signed.xlsx"));
+        let d0 = [0x10; 32];
+        let d1 = [0x21; 32];
+        let d2 = [0x32; 32];
+        wb.document_signature_source = Some(d0);
+
+        // Wrong previous digest must be rejected.
+        assert!(!wb.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: [0x99; 32],
+            saved: d1,
+        }));
+        assert_eq!(wb.document_signature_source, Some(d0));
+
+        // Matching authenticated Host save receipt advances `document_signature_source`.
+        assert!(wb.accept_shared_ooxml_revision(OoxmlSaveRevision {
+            previous: d0,
+            saved: d1,
+        }));
+        assert_eq!(wb.document_signature_source, Some(d1));
+
+        // Failover rebase requires contiguous previous digest and advances cleanly.
+        assert!(!wb.rebase_shared_ooxml_disk_base(d2, Some(d0)));
+        assert!(wb.rebase_shared_ooxml_disk_base(d2, Some(d1)));
+        assert_eq!(wb.document_signature_source, Some(d2));
+        // Duplicate digest returns false (no-op).
+        assert!(!wb.rebase_shared_ooxml_disk_base(d2, Some(d2)));
     }
 }

@@ -3294,23 +3294,31 @@ impl SheetApp {
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
             if changed > 0 || style_changed || dv_changed {
-                if !sample.is_empty() {
-                    self.record_revision_sample("向上填充", &sample, changed.max(1));
-                }
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "向上填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    dv_changed || style_changed,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "向上填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        dv_changed || style_changed,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "向上填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        changed.max(1),
+                    );
+                }
             }
             self.set_repeat_action(crate::RepeatAction::FillUp);
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -3540,23 +3548,31 @@ impl SheetApp {
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
             if changed > 0 || style_changed || dv_changed {
-                if !sample.is_empty() {
-                    self.record_revision_sample("向左填充", &sample, changed.max(1));
-                }
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "向左填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    dv_changed || style_changed,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "向左填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        dv_changed || style_changed,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "向左填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        changed.max(1),
+                    );
+                }
             }
             self.set_repeat_action(crate::RepeatAction::FillLeft);
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -4107,21 +4123,31 @@ impl SheetApp {
             }
             self.wb.styles = styles;
             if written > 0 {
-                self.record_revision_sample("序列填充", &sample, written);
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "序列填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    false,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "序列填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "序列填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        written,
+                    );
+                }
             } else {
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
