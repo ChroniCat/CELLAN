@@ -368,15 +368,16 @@ impl SheetApp {
         let sl_title = sl.title.clone();
         let mut candidates = Vec::new();
         for p in &self.wb.pivots {
-            if p.id != host_pid && !host.can_share_slicer_cache(p, &self.wb) {
-                continue;
-            }
             let connected = p.id == host_pid
                 || (!cache.is_empty()
                     && p.options
                         .slicers
                         .iter()
                         .any(|s| s.cache_name == cache));
+            // An existing connection is always listed: confirming the dialog must not drop it unseen.
+            if !connected && !host.can_share_slicer_cache(p, &self.wb) {
+                continue;
+            }
             let sh_name = self
                 .wb
                 .sheets
@@ -452,14 +453,16 @@ impl SheetApp {
             if p.id == host_pid {
                 continue;
             }
-            let want = connected_pids.contains(&p.id) && compatible_pids.contains(&p.id);
             let existing = p
                 .options
                 .slicers
                 .iter()
                 .position(|s| s.cache_name == shared_cache_name);
-            if want {
-                p.imported_cache = Some(shared_cache_key.clone());
+            let compatible = compatible_pids.contains(&p.id);
+            if connected_pids.contains(&p.id) && (compatible || existing.is_some()) {
+                if compatible {
+                    p.imported_cache = Some(shared_cache_key.clone());
+                }
                 if existing.is_none() {
                     let mut linked = host_sl.clone();
                     linked.id = next_pivot_id();
@@ -2741,35 +2744,46 @@ mod tests {
         let compat = make(&app.wb, "Compat", (0, 4));
         let compat_id = compat.id;
 
-        let mut incompat_group = make(&app.wb, "IncompatGroup", (0, 8));
-        incompat_group.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
-        incompat_group.ensure_ext_synced();
-        let incompat_group_id = incompat_group.id;
+        let mut grouped = make(&app.wb, "Grouped", (0, 8));
+        grouped.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
+        grouped.ensure_ext_synced();
+        let grouped_id = grouped.id;
 
         let mut incompat_calc = make(&app.wb, "IncompatCalc", (0, 12));
         incompat_calc.options.calc_fields.push(("Bonus".into(), "=Sales*0.2".into()));
         let incompat_calc_id = incompat_calc.id;
 
-        app.wb.pivots = vec![host, compat, incompat_group, incompat_calc];
+        app.wb.pivots = vec![host, compat, grouped, incompat_calc];
 
         app.open_pivot_report_connections_dialog(host_id, slicer_id);
         let dlg = app.pivot_ui.report_connections_dialog.as_ref().expect("dialog should open");
         let cand_ids: Vec<u64> = dlg.candidates.iter().map(|c| c.0).collect();
         assert!(cand_ids.contains(&host_id));
         assert!(cand_ids.contains(&compat_id));
-        assert!(!cand_ids.contains(&incompat_group_id), "grouped pivot with distinct cache key must be excluded");
+        assert!(cand_ids.contains(&grouped_id), "a pivot which groups dates can use the same cache");
         assert!(!cand_ids.contains(&incompat_calc_id), "conflicting calc_field pivot must be excluded");
 
         // Attempt to force-connect all pivots (including incompatible ones)
         app.apply_pivot_report_connections(
             host_id,
             slicer_id,
-            &[host_id, compat_id, incompat_group_id, incompat_calc_id],
+            &[host_id, compat_id, grouped_id, incompat_calc_id],
         );
         let by_id = |pid: u64| app.wb.pivots.iter().find(|p| p.id == pid).unwrap();
         assert_eq!(by_id(compat_id).options.slicers.len(), 1, "compatible peer must be linked");
-        assert!(by_id(incompat_group_id).options.slicers.is_empty(), "incompatible grouped peer must NOT be linked");
+        assert_eq!(by_id(grouped_id).options.slicers.len(), 1, "grouped peer must be linked");
         assert!(by_id(incompat_calc_id).options.slicers.is_empty(), "incompatible calc peer must NOT be linked");
+
+        // A linked pivot which became incompatible stays listed, and OK keeps its slicer.
+        let pos = app.wb.pivots.iter().position(|p| p.id == compat_id).unwrap();
+        app.wb.pivots[pos].options.calc_fields.push(("Bonus".into(), "=Sales*0.3".into()));
+        app.open_pivot_report_connections_dialog(host_id, slicer_id);
+        let dlg = app.pivot_ui.report_connections_dialog.as_ref().unwrap();
+        let shown: Vec<u64> = dlg.candidates.iter().filter(|c| c.3).map(|c| c.0).collect();
+        assert!(shown.contains(&compat_id), "{shown:?}");
+        app.apply_pivot_report_connections(host_id, slicer_id, &shown);
+        let kept = app.wb.pivots.iter().find(|p| p.id == compat_id).unwrap();
+        assert_eq!(kept.options.slicers.len(), 1, "confirming the dialog must not drop a connection");
     }
 
     #[test]

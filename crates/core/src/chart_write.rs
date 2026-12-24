@@ -1794,7 +1794,9 @@ pub(crate) fn patch_existing_chart_in_place(
             changed = true;
         }
     }
+    // A chart type without a model has no pivot source to compare with.
     if sync_pivot_source
+        && chart.kind != crate::charts::ChartKind::Unknown
         && let Some(next) = sync_pivot_source_xml(&cur, &chart.pivot_source)?
     {
         cur = next;
@@ -1988,12 +1990,19 @@ fn live_str_cache_points(
     wb: &crate::model::Workbook,
     own_sheet: &str,
     formula: &str,
+    visible_only: bool,
 ) -> Option<(usize, Vec<(usize, String)>)> {
     let (sheet, (r1, c1, r2, c2)) = resolve_live_sheet_and_rect(wb, own_sheet, formula)?;
     let mut pts = Vec::new();
     let mut total = 0usize;
     for r in r1..=r2 {
+        if visible_only && crate::charts::row_is_hidden(sheet, r) {
+            continue;
+        }
         for c in c1..=c2 {
+            if visible_only && sheet.hidden_cols.contains(&c) {
+                continue;
+            }
             let s = crate::style::format_cell_display(sheet, &wb.styles, wb.date_system, r, c);
             if !s.is_empty() {
                 pts.push((total, s));
@@ -2008,12 +2017,19 @@ fn live_num_cache_points(
     wb: &crate::model::Workbook,
     own_sheet: &str,
     formula: &str,
+    visible_only: bool,
 ) -> Option<(usize, Vec<(usize, f64)>)> {
     let (sheet, (r1, c1, r2, c2)) = resolve_live_sheet_and_rect(wb, own_sheet, formula)?;
     let mut pts = Vec::new();
     let mut total = 0usize;
     for r in r1..=r2 {
+        if visible_only && crate::charts::row_is_hidden(sheet, r) {
+            continue;
+        }
         for c in c1..=c2 {
+            if visible_only && sheet.hidden_cols.contains(&c) {
+                continue;
+            }
             if let Some(cell) = sheet.get_view(r, c) {
                 let val = cell.value();
                 let n = match val.as_ref() {
@@ -2198,6 +2214,14 @@ fn series_refs_xml_inner<'a>(
     let tag = |n: roxmltree::Node, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
     };
+    // Hidden rows and columns are not plotted unless the chart says so, and Excel leaves them
+    // out of the cache as well. A missing element means "visible only" (schema default).
+    let visible_only = root
+        .children()
+        .find(|n| tag(*n, "chart"))
+        .and_then(|n| n.children().find(|n| tag(*n, "plotVisOnly")))
+        .and_then(|n| n.attribute("val"))
+        .is_none_or(|v| !matches!(v, "0" | "false"));
     let mut edits = Vec::new();
 
     let mut patch_classic_ref = |index: usize,
@@ -2239,7 +2263,7 @@ fn series_refs_xml_inner<'a>(
         };
         match (ref_kind, live_wb) {
             ("strRef", Some((wb, own))) => {
-                if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula) {
+                if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only) {
                     if !existing_str_cache_matches(cache, ns, total, &pts) {
                         edits.push((cache.range(), build_str_cache_xml(pfx, total, &pts)));
                     }
@@ -2248,7 +2272,7 @@ fn series_refs_xml_inner<'a>(
                 }
             }
             ("numRef", Some((wb, own))) => {
-                if let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula) {
+                if let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula, visible_only) {
                     if !existing_num_cache_matches(cache, ns, total, &pts) {
                         let fmt_code = cache
                             .children()
@@ -2284,12 +2308,11 @@ fn series_refs_xml_inner<'a>(
     let ser_nodes: Vec<roxmltree::Node> = doc
         .descendants()
         .filter(|n| {
-            tag(*n, "ser")
-                && n.parent_element().is_some_and(|p| {
-                    p.tag_name().namespace() == ns
-                        && p.tag_name().name().ends_with("Chart")
-                        && p.ancestors().any(|a| tag(a, "plotArea"))
-                })
+            // Series hidden by the chart filter are `c15:ser` in an extension. The reader counts
+            // them, so they must keep their place here too.
+            n.is_element()
+                && n.tag_name().name() == "ser"
+                && n.ancestors().any(|a| tag(a, "plotArea"))
         })
         .collect();
     let mut order_pairs: Vec<(usize, usize)> = ser_nodes
@@ -2298,7 +2321,7 @@ fn series_refs_xml_inner<'a>(
         .map(|(doc_idx, &ser)| {
             let ord = ser
                 .children()
-                .find(|c| tag(*c, "order"))
+                .find(|c| c.is_element() && c.tag_name().name() == "order")
                 .and_then(|c| c.attribute("val"))
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(doc_idx);
@@ -2422,7 +2445,7 @@ fn series_refs_xml_inner<'a>(
                 let lvls: Vec<_> = parent_node.children().filter(|n| tag(*n, "lvl")).collect();
                 if lvls.len() == 1 {
                     if let Some((wb, own)) = live_wb
-                        && let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula)
+                        && let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only)
                     {
                         let rebuilt = build_cx_lvl_str_xml(pfx, total, &pts);
                         if xml[lvls[0].range()] != rebuilt {
@@ -2441,7 +2464,7 @@ fn series_refs_xml_inner<'a>(
                 let lvls: Vec<_> = parent_node.children().filter(|n| tag(*n, "lvl")).collect();
                 if lvls.len() == 1 {
                     if let Some((wb, own)) = live_wb
-                        && let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula)
+                        && let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula, visible_only)
                     {
                         let rebuilt = build_cx_lvl_num_xml(pfx, total, &pts);
                         if xml[lvls[0].range()] != rebuilt {
@@ -2459,7 +2482,7 @@ fn series_refs_xml_inner<'a>(
             "txData" => {
                 if let Some(v_node) = parent_node.children().find(|n| tag(*n, "v")) {
                     if let Some((wb, own)) = live_wb
-                        && let Some((_, pts)) = live_str_cache_points(wb, own, effective_formula)
+                        && let Some((_, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only)
                         && let Some((_, first)) = pts.first()
                     {
                         let rebuilt = format!("<{pfx}v>{}</{pfx}v>", esc(first));
@@ -3432,6 +3455,49 @@ mod series_reference_tests {
             out.contains(r#"<c:order val="0"/><c:val><c:numRef><c:f>Data!$B$3:$B$6</c:f>"#),
             "order=0 node must receive logical series[0]: {out}"
         );
+    }
+
+    #[test]
+    fn h4_series_hidden_by_the_chart_filter_keep_their_place() {
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c:chart><c:plotArea><c:barChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>D!$A$1</c:f></c:numRef></c:val></c:ser><c:ser><c:idx val="2"/><c:order val="2"/><c:val><c:numRef><c:f>D!$C$1</c:f></c:numRef></c:val></c:ser><c:extLst><c:ext uri="{02D57815-91ED-43cb-92C2-25804820EDAC}"><c15:filteredBarSeries><c15:ser><c:idx val="1"/><c:order val="1"/><c:val><c:numRef><c:f>D!$B$1</c:f></c:numRef></c:val></c15:ser></c15:filteredBarSeries></c:ext></c:extLst></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let refs = ["D!$A$9", "D!$B$9", "D!$C$9"];
+        let out = series_refs_xml_inner(xml, |i, _, _| refs.get(i).copied(), None, true, false, &[], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out, xml.replace("$1<", "$9<"));
+    }
+
+    #[test]
+    fn m6_cache_leaves_out_hidden_rows_unless_the_chart_plots_them() {
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "D".into();
+        for r in 0..3 {
+            wb.sheets[0].set(r, 0, crate::model::Cell { value: crate::model::Value::Number(f64::from(r + 1)), formula: None });
+        }
+        wb.sheets[0].hidden_rows.insert(1);
+        for (flag, want) in [("1", "<c:ptCount val=\"2\"/>"), ("0", "<c:ptCount val=\"3\"/>")] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef><c:f>D!$A$1:$A$3</c:f><c:numCache><c:ptCount val="1"/></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea><c:plotVisOnly val="{flag}"/></c:chart></c:chartSpace>"#);
+            let out = series_refs_xml_inner(&xml, |_, _, _| None, Some((&wb, "D")), false, true, &["D"], false)
+                .unwrap()
+                .unwrap();
+            assert!(out.contains(want), "{flag}: {out}");
+        }
+    }
+
+    #[test]
+    fn m6_typed_title_replaces_the_linked_one() {
+        let mut ch = Chart { title: "Old".into(), title_ref: "D!$A$1".into(), ..Default::default() };
+        ch.x_axis.title_ref = "D!$B$1".into();
+        let before = ch.titles();
+        ch.title = "Typed".into();
+        ch.unlink_edited_titles(&before);
+        assert_eq!((ch.title_ref.as_str(), ch.x_axis.title_ref.as_str()), ("", "D!$B$1"));
+        assert!(title_xml(&ch.title, &ch.title_ref).contains("<a:t>Typed</a:t>"));
+        // Removing a title also removes the link that would bring it back.
+        let before = ch.titles();
+        ch.title.clear();
+        ch.unlink_edited_titles(&before);
+        assert!(title_xml(&ch.title, &ch.title_ref).is_empty());
     }
 
     #[test]

@@ -1771,6 +1771,26 @@ impl Chart {
     }
 
     /// 同步简化兼容字段与 `x_axis`/`y_axis`
+    /// The chart and axis titles, to pass to [`Self::unlink_edited_titles`] after an edit.
+    pub fn titles(&self) -> [String; 4] {
+        [&self.title, &self.x_axis.title, &self.y_axis.title, &self.y2_axis.title].map(String::clone)
+    }
+
+    /// A title typed or removed by the user no longer follows the cell it was linked to.
+    pub fn unlink_edited_titles(&mut self, before: &[String; 4]) {
+        let [title, x, y, y2] = before;
+        for (now, old, link) in [
+            (&self.title, title, &mut self.title_ref),
+            (&self.x_axis.title, x, &mut self.x_axis.title_ref),
+            (&self.y_axis.title, y, &mut self.y_axis.title_ref),
+            (&self.y2_axis.title, y2, &mut self.y2_axis.title_ref),
+        ] {
+            if now != old {
+                link.clear();
+            }
+        }
+    }
+
     pub fn sync_axis_compat(&mut self) {
         self.axis_x = self.x_axis.title.clone();
         self.axis_y = self.y_axis.title.clone();
@@ -5449,7 +5469,7 @@ fn ref_bounds(r: &str) -> Option<(u32, u32, u32, u32, usize)> {
 }
 
 #[inline]
-fn row_is_hidden(sheet: &Sheet, rr: u32) -> bool {
+pub(crate) fn row_is_hidden(sheet: &Sheet, rr: u32) -> bool {
     sheet.hidden_rows.contains(&rr) || sheet.hidden_rows_user.contains(&rr)
 }
 

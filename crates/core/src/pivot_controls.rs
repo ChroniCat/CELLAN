@@ -428,6 +428,42 @@ fn control_names(s: &PivotSlicerSpec) -> (String, String) {
     };
     (name, cache)
 }
+/// Slicer and cache names as written to the file.
+///
+/// Pivots which can no longer use one PivotCache cannot keep a common slicer cache either. The
+/// first of them keeps the names, the others get their own, derived from their stable id so that
+/// every later save finds the same parts again.
+fn saved_control_names(
+    wb: &Workbook,
+    model: &PivotTableModel,
+    s: &PivotSlicerSpec,
+) -> (String, String) {
+    let (name, cache) = control_names(s);
+    let mut groups: Vec<Vec<&PivotTableModel>> = Vec::new();
+    for p in &wb.pivots {
+        if !p.options.slicers.iter().any(|o| control_names(o).1 == cache) {
+            continue;
+        }
+        match groups.iter_mut().find(|g| {
+            g.iter().all(|o| o.shares_cache(p) && o.can_share_slicer_cache(p, wb))
+        }) {
+            Some(group) => group.push(p),
+            None => groups.push(vec![p]),
+        }
+    }
+    let own = groups.iter().position(|g| g.iter().any(|p| p.id == model.id)).unwrap_or(0);
+    if own == 0 {
+        return (name, cache);
+    }
+    let id = groups[own][0].id;
+    let name_taken = groups[..own].iter().flatten().any(|p| {
+        p.options.slicers.iter().any(|o| control_names(o) == (name.clone(), cache.clone()))
+    });
+    (
+        if name_taken { format!("{name}_p{id}") } else { name },
+        format!("{cache}_p{id}"),
+    )
+}
 fn style_preset_from_name(name: Option<&str>) -> u8 {
     let Some(s) = name else { return 0 };
     let low = s.to_ascii_lowercase();
@@ -661,7 +697,6 @@ pub(crate) fn save(
     let extended_id = 1_000_000_000u32
         .checked_add(cache_id)
         .context("缓存编号溢出")?;
-    let extended_id_str = extended_id.to_string();
     let source = wb
         .sheets
         .iter()
@@ -681,7 +716,7 @@ pub(crate) fn save(
             .and_then(|i| wb.sheets.iter().find(|sh| sh.identity == i))
             .unwrap_or_else(|| wb.sheet(model.target_sheet));
         let sheet = targets.get(&host.name).context("切片器工作表不存在")?;
-        let (raw_name, mut cache) = control_names(s);
+        let (raw_name, cache) = saved_control_names(wb, model, s);
         // Blank and repeated headers have a generated cache field name.
         let field = s
             .col
@@ -874,49 +909,16 @@ pub(crate) fn save(
                 ),
             )
         };
-        // Avoid clobbering an incompatible pivot's slicer/timeline cache if two formerly
-        // linked pivots split into separate PivotCaches with the same legacy cache_name.
-        let existing_cache = pkg
+        let cache_path = pkg
             .rels(WB)
             .into_iter()
             .filter(|(_, k, _)| k == &format!("{prefix}{ckind}"))
             .find_map(|(_, _, p)| {
                 let x = pkg.read(&p)?;
                 let d = roxmltree::Document::parse(&x).ok()?;
-                if attr(d.root_element(), "name") != cache {
-                    return None;
-                }
-                let other_cache_id = d
-                    .descendants()
-                    .find_map(|n| n.attribute("pivotCacheId"))
-                    .is_some_and(|cid| cid != extended_id_str);
-                let lists_model = d.descendants().any(|n| {
-                    n.has_tag_name("pivotTable")
-                        && crate::xlsx::decode_xstring(attr(n, "name"))
-                            .eq_ignore_ascii_case(&model.name)
-                });
-                let owned_by_incompatible_live_peer = other_cache_id
-                    && !lists_model
-                    && d.descendants()
-                        .filter(|n| n.has_tag_name("pivotTable"))
-                        .any(|n| {
-                            let pname = crate::xlsx::decode_xstring(attr(n, "name"));
-                            wb.pivots.iter().any(|other| {
-                                other.id != model.id
-                                    && other.name.eq_ignore_ascii_case(&pname)
-                                    && !model.can_share_slicer_cache(other, wb)
-                            })
-                        });
-                Some((p, owned_by_incompatible_live_peer))
-            });
-        let cache_path = match existing_cache {
-            Some((_, true)) => {
-                cache = format!("{cache}_c{cache_id}");
-                pkg.fresh(&format!("{ckind}s"), &ckind)
-            }
-            Some((p, false)) => p,
-            None => pkg.fresh(&format!("{ckind}s"), &ckind),
-        };
+                (attr(d.root_element(), "name") == cache).then_some(p)
+            })
+            .unwrap_or_else(|| pkg.fresh(&format!("{ckind}s"), &ckind));
         if !wrote_any_control {
             ensure_pivot_cache_ext(&mut cache_def, extended_id)?;
             wrote_any_control = true;
@@ -979,12 +981,7 @@ pub(crate) fn save(
         let mut peers = Vec::new();
         for p in &wb.pivots {
             if p.id != model.id
-                && !(model.shares_cache(p)
-                    && model.can_share_slicer_cache(p, wb)
-                    && p.options
-                        .slicers
-                        .iter()
-                        .any(|o| control_names(o).1 == cache))
+                && !p.options.slicers.iter().any(|o| saved_control_names(wb, p, o).1 == cache)
             {
                 continue;
             }
@@ -1336,30 +1333,31 @@ pub(crate) fn prune(
     if changed.is_empty() && !has_removed_parts {
         return Ok(());
     }
-    let live_pivots: HashSet<String> = wb
-        .pivots
-        .iter()
-        .map(|p| p.name.to_ascii_lowercase())
-        .chain(
-            wb.external_pivots
-                .iter()
-                .map(|p| p.name.to_ascii_lowercase()),
-        )
-        .collect();
     let changed_lower: HashSet<String> = changed.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let mut pkg = Parts {
         zip: &mut zip,
         writes: BTreeMap::new(),
     };
+    // Pivot names are only unique within a sheet, so a listing is matched by sheet as well.
+    let tabs: HashMap<String, String> = {
+        let x = pkg.read(WB).context("缺少工作簿")?;
+        let d = roxmltree::Document::parse(&x)?;
+        d.descendants()
+            .filter(|n| n.has_tag_name("sheet"))
+            .map(|n| (attr(n, "sheetId").to_owned(), attr(n, "name").to_owned()))
+            .collect()
+    };
     let mut removed = HashSet::new();
     let mut affected = HashSet::new();
     let mut gone_caches = HashSet::new();
     let mut modified_caches = false;
+    // Controls of unchanged pivots are still listed in the file under the names they had.
     let kept: HashSet<_> = wb
         .pivots
         .iter()
-        .flat_map(|p| p.options.slicers.iter().map(control_names))
+        .filter(|p| p.needs_rebuild(wb))
+        .flat_map(|p| p.options.slicers.iter().map(move |s| saved_control_names(wb, p, s)))
         .collect();
     let mut owners = vec![];
     for (id, kind, cache) in pkg.rels(WB) {
@@ -1368,36 +1366,43 @@ pub(crate) fn prune(
         }
         let Some(x) = pkg.read(&cache) else { continue };
         let d = roxmltree::Document::parse(&x)?;
-        let names: Vec<String> = d
+        let listed = |n: roxmltree::Node| {
+            (
+                attr(n, "tabId").to_owned(),
+                crate::xlsx::decode_xstring(attr(n, "name")).to_ascii_lowercase(),
+            )
+        };
+        let names: Vec<(String, String)> = d
             .descendants()
             .filter(|n| n.has_tag_name("pivotTable"))
-            .map(|n| crate::xlsx::decode_xstring(attr(n, "name")).into_owned())
+            .map(listed)
             .collect();
         if names.is_empty() {
             continue;
         }
         let cache_name = attr(d.root_element(), "name").to_owned();
-        let kept_by_pivot = |pivot_name: &str| -> bool {
-            if let Some(p) = wb
-                .pivots
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(pivot_name))
-            {
-                !p.modified
+        let kept_by_pivot = |(tab, pivot): &(String, String)| -> bool {
+            let Some(sheet) = tabs.get(tab) else {
+                return false;
+            };
+            if let Some(p) = wb.pivots.iter().find(|p| {
+                p.name.eq_ignore_ascii_case(pivot) && wb.sheet(p.target_sheet).name == *sheet
+            }) {
+                !p.needs_rebuild(wb)
                     || p.options
                         .slicers
                         .iter()
-                        .any(|s| control_names(s).1 == cache_name)
+                        .any(|s| saved_control_names(wb, p, s).1 == cache_name)
             } else {
-                live_pivots.contains(&pivot_name.to_ascii_lowercase())
+                wb.external_pivots.iter().any(|p| {
+                    p.name.eq_ignore_ascii_case(pivot)
+                        && wb.sheets.iter().any(|s| s.identity == p.sheet_id && s.name == *sheet)
+                })
             }
         };
-        let dead_names: HashSet<String> = names
-            .iter()
-            .filter(|n| !kept_by_pivot(n))
-            .map(|n| n.to_ascii_lowercase())
-            .collect();
-        let surviving = names.len().saturating_sub(dead_names.len());
+        let dead_names: HashSet<(String, String)> =
+            names.iter().filter(|n| !kept_by_pivot(n)).cloned().collect();
+        let surviving = names.iter().filter(|n| !dead_names.contains(*n)).count();
         if surviving == 0 {
             affected.insert(cache_name.clone());
             if !kept.iter().any(|(_, c)| *c == cache_name) {
@@ -1407,9 +1412,7 @@ pub(crate) fn prune(
             }
         } else if !dead_names.is_empty() {
             let cleaned = omit(&x, |n| {
-                n.has_tag_name("pivotTable")
-                    && dead_names
-                        .contains(&crate::xlsx::decode_xstring(attr(n, "name")).to_ascii_lowercase())
+                n.has_tag_name("pivotTable") && dead_names.contains(&listed(n))
             })?;
             if cleaned != x {
                 pkg.put(&cache, cleaned);
@@ -1417,7 +1420,7 @@ pub(crate) fn prune(
             }
         } else if names
             .iter()
-            .all(|s| changed_lower.contains(&s.to_ascii_lowercase()))
+            .all(|(_, pivot)| changed_lower.contains(pivot))
         {
             affected.insert(cache_name.clone());
             if !kept.iter().any(|(_, c)| *c == cache_name) {
@@ -1892,9 +1895,9 @@ mod rt_controls_tests {
         let mut wb = make_base_wb();
         let mut p1 = make_pivot(&wb, "PivotA", (0, 0));
         let mut p2 = make_pivot(&wb, "PivotB", (0, 5));
-        // Force conflicting cache_share_key (PivotB has date grouping on col 1) while sharing legacy imported_cache & slicer cache_name.
-        p2.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
-        p2.ensure_ext_synced();
+        // One calculated field with two meanings needs two PivotCaches.
+        p1.options.calc_fields.push(("Bonus".into(), "=Sales*0.1".into()));
+        p2.options.calc_fields.push(("Bonus".into(), "=Sales*0.2".into()));
         p1.imported_cache = Some("legacy_shared".into());
         p2.imported_cache = Some("legacy_shared".into());
         assert!(!p1.can_share_slicer_cache(&p2, &wb));
@@ -1958,6 +1961,140 @@ mod rt_controls_tests {
                 );
             }
         }
+        drop(zip);
+
+        // Neither slicer may disappear, also not on a later save of the same or reopened workbook.
+        let slicers = |wb: &Workbook| -> Vec<usize> {
+            wb.pivots.iter().map(|p| p.options.slicers.len()).collect()
+        };
+        let mut reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(slicers(&reopened), [1, 1]);
+        for round in 0..2 {
+            for p in &mut reopened.pivots {
+                p.modified = true;
+            }
+            let next = dir.path().join(format!("h23_again{round}.xlsx"));
+            crate::xlsx::save(&next, &reopened).unwrap();
+            reopened = crate::xlsx::load(&next).unwrap();
+            assert_eq!(slicers(&reopened), [1, 1], "round {round}");
+        }
+    }
+
+    fn zip_parts(path: &Path, prefix: &str) -> Vec<String> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().filter(|n| n.starts_with(prefix) && n.ends_with(".xml")).map(str::to_owned).collect();
+        names.iter().map(|n| String::from_utf8(read_zip_part(&mut zip, n).unwrap()).unwrap()).collect()
+    }
+
+    fn shared_slicer(name: &str) -> PivotSlicerSpec {
+        PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: name.into(),
+            cache_name: "Slicer_Region".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A normal dashboard: one slicer drives a plain report and one with dates by year and month.
+    #[test]
+    fn h23_one_slicer_keeps_driving_pivots_which_group_dates_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotA", (0, 0));
+        let mut p2 = make_pivot(&wb, "PivotB", (0, 5));
+        p2.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
+        p2.ensure_ext_synced();
+        for p in [&mut p1, &mut p2] {
+            p.imported_cache = Some("shared".into());
+            p.options.slicers.push(shared_slicer("Region"));
+        }
+        wb.pivots = vec![p1, p2];
+        for round in 0..3 {
+            let path = dir.path().join(format!("dashboard{round}.xlsx"));
+            for p in &mut wb.pivots {
+                p.modified = true;
+            }
+            crate::xlsx::save(&path, &wb).unwrap();
+            let caches = zip_parts(&path, "xl/slicerCaches/");
+            assert_eq!(caches.len(), 1, "round {round}: {caches:?}");
+            assert_eq!(caches[0].matches("<pivotTable ").count(), 2, "round {round}: {caches:?}");
+            assert_eq!(zip_parts(&path, "xl/pivotCache/pivotCacheDefinition").len(), 1, "round {round}");
+            wb = crate::xlsx::load(&path).unwrap();
+            assert_eq!(wb.pivots.iter().filter(|p| p.options.slicers.len() == 1).count(), 2, "round {round}");
+            assert!(wb.pivots.iter().any(|p| p.spec.rows.iter().any(|f| f.group == GroupBy::Year)), "round {round}");
+        }
+    }
+
+    /// The same slicer object on two pivots which stop being compatible, and become so again.
+    #[test]
+    fn h23_split_slicer_keeps_its_names_and_joins_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotA", (0, 0));
+        let mut p2 = make_pivot(&wb, "PivotB", (0, 5));
+        for p in [&mut p1, &mut p2] {
+            p.imported_cache = Some("shared".into());
+            p.options.slicers.push(shared_slicer("Region"));
+        }
+        wb.pivots = vec![p1, p2];
+        let save = |wb: &mut Workbook, name: &str| {
+            let path = dir.path().join(name);
+            for p in &mut wb.pivots {
+                p.modified = true;
+            }
+            crate::xlsx::save_atomic_with_receipt(&path, wb).unwrap().apply_to(wb);
+            wb.path = Some(path.clone());
+            (zip_parts(&path, "xl/slicerCaches/"), zip_parts(&path, "xl/slicers/").concat())
+        };
+        let (caches, objects) = save(&mut wb, "1.xlsx");
+        assert_eq!((caches.len(), objects.matches("<slicer ").count()), (1, 1), "{objects}");
+
+        wb.pivots[0].options.calc_fields.push(("Bonus".into(), "=Sales*0.1".into()));
+        wb.pivots[1].options.calc_fields.push(("Bonus".into(), "=Sales*0.2".into()));
+        for name in ["2.xlsx", "3.xlsx"] {
+            let (caches, objects) = save(&mut wb, name);
+            assert_eq!((caches.len(), objects.matches("<slicer ").count()), (2, 2), "{name}: {objects}");
+            assert!(caches.iter().all(|c| c.matches("<pivotTable ").count() == 1), "{name}: {caches:?}");
+        }
+
+        wb.pivots[1].options.calc_fields.clear();
+        wb.pivots[0].options.calc_fields.clear();
+        // Connecting them again in the dialog puts both on one cache.
+        let cache = wb.pivots[0].imported_cache.clone();
+        wb.pivots[1].imported_cache = cache;
+        let (caches, objects) = save(&mut wb, "4.xlsx");
+        assert_eq!((caches.len(), objects.matches("<slicer ").count()), (1, 1), "{objects}");
+        assert_eq!(caches[0].matches("<pivotTable ").count(), 2, "{caches:?}");
+    }
+
+    /// Two sheets may hold pivots of the same name. Only the deleted one leaves the slicer.
+    #[test]
+    fn h22_same_pivot_name_on_two_sheets_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same_name.xlsx");
+        let mut wb = make_base_wb();
+        wb.sheets.push(Sheet::new("Second"));
+        let mut p1 = make_pivot(&wb, "Pivot", (0, 0));
+        let mut p2 = make_pivot(&wb, "Pivot", (0, 0));
+        p2.target_sheet = 2;
+        for p in [&mut p1, &mut p2] {
+            p.imported_cache = Some("shared".into());
+            p.options.slicers.push(shared_slicer("Region"));
+        }
+        wb.pivots = vec![p1, p2];
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        assert_eq!(wb.pivots.len(), 2);
+        let gone = wb.pivots.iter().position(|p| p.target_sheet == 2).unwrap();
+        let removed = wb.pivots.remove(gone);
+        wb.pivots_removed_parts.extend(removed.imported_part.clone());
+        let out = dir.path().join("one_left.xlsx");
+        crate::xlsx::save(&out, &wb).unwrap();
+        let caches = zip_parts(&out, "xl/slicerCaches/");
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        assert_eq!(caches[0].matches("<pivotTable ").count(), 1, "the deleted pivot must be unlisted: {caches:?}");
     }
 
     #[test]

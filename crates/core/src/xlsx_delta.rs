@@ -3535,7 +3535,6 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || !sheet.spill_shapes.is_empty()
         || !sheet.spilled.is_empty()
         || !sheet.rich.is_empty()
-        || super::fresh::has_dynamic(sheet)
     {
         return Ok(None);
     }
@@ -3545,7 +3544,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     } else {
         can_parallel_rewrite_sparse_clean_sheet(zip, part, raw_uncomp, sheet, sst_exists)?
     };
-    if !dense && !sparse_clean {
+    if !dense && !sparse_clean || super::fresh::has_dynamic(sheet) {
         return Ok(None);
     }
     if sheet.has_formulas()

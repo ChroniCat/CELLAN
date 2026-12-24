@@ -74,7 +74,8 @@ fn follow_columns(sheet: &Sheet, model: &mut PivotTableModel) -> bool {
         if old >= known.len() { return Some(col) }
         target(old).map(|new| first + new as u32)
     };
-    model.remap_source_columns(&map);
+    let source = model.spec.source;
+    model.remap_source_columns_between(source, source, &map);
     true
 }
 
@@ -813,7 +814,7 @@ impl PivotTableModel {
     pub fn can_share_slicer_cache(&self, other: &Self, wb: &crate::model::Workbook) -> bool {
         crate::pivot_parts2::cache_share_key(self, wb)
             == crate::pivot_parts2::cache_share_key(other, wb)
-            && crate::pivot_parts2::can_share_cache(self, other, wb)
+            && crate::pivot_parts2::could_share_cache(self, other, wb)
     }
 
     /// Moves every reference to a source column. Fields whose column is gone (`None`) are

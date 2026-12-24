@@ -2381,9 +2381,11 @@ impl WorkbookLayout {
                 for body in &globals_append.new_xfexts {
                     append_record(&mut buf, XFEXT, body)?;
                 }
+                // Excel writes these records directly after the last XF.
+                let pos = self.last_xf_end.unwrap_or(self.globals_eof_pos);
                 splices.push(GlobalsSplice {
-                    old_range: self.globals_eof_pos..self.globals_eof_pos,
-                    priority: 80,
+                    old_range: pos..pos,
+                    priority: if self.last_xf_end.is_some() { 35 } else { 80 },
                     kind: SpliceKind::SynthXfcrcAndXfexts(buf),
                 });
             }
@@ -3582,6 +3584,8 @@ impl StyleAppender {
             | (bc << 7)
             | (u32::from(diag_icv) << 14)
             | (u32::from(diag_kind) << 21)
+            // fHasXFExt: Excel ignores the exact colours of a cell XF without it.
+            | (u32::from(emit_xfext) << 25)
             | (u32::from(biff_fls & 0x3F) << 26);
         b[10..14].copy_from_slice(&edges.to_le_bytes());
         b[14..18].copy_from_slice(&border_fill.to_le_bytes());
@@ -5176,6 +5180,9 @@ mod tests {
 
         let layout1 = WorkbookLayout::parse(&reloc.bytes).unwrap();
         let xfcrc_pos = layout1.xfcrc_pos.expect("relocate must synthesize XFCRC for new XFExt");
+        // Excel reads the extension only when the XF announces it, and expects it after the XFs.
+        assert_ne!(ga.new_xfs.last().unwrap()[17] & 0x02, 0, "fHasXFExt");
+        assert_eq!(Some(xfcrc_pos), layout1.last_xf_end);
         let stored_cxfs = word(&reloc.bytes, xfcrc_pos + 4 + 14).unwrap();
         let stored_crc = dword(&reloc.bytes, xfcrc_pos + 4 + 16).unwrap();
         let (calc_cxfs, calc_crc) = compute_globals_xfcrc(&reloc.bytes).unwrap();

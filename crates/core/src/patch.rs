@@ -8114,4 +8114,42 @@ mod scmh2_tests {
         assert_eq!(reopened.sheets[0].dv[0].ranges, vec![(3, 1, 6, 1)]);
         assert_eq!(reopened.sheets[0].dv[0].f1, "'Ref Lists'!$A$2:$A$3");
     }
+
+    /// Rules without a model are moved once, no matter how often the open workbook is saved.
+    #[test]
+    fn h6_repeated_saves_move_x14_rules_only_once_and_undo_moves_them_back() {
+        use crate::structural::{apply_structural_wb, Structural};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x14_repeated.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Number(1.0), formula: None });
+        crate::xlsx::save(&path, &wb).unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let read = || String::from_utf8(crate::fixups::read_part(&path, part).unwrap()).unwrap();
+        let rule = r#"<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="1"><xm:f>$C$2&gt;0</xm:f></x14:cfRule><xm:sqref>C2:C5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>"#;
+        append_entry(&path, part, upsert_root_ext(&read(), is_x14_cf_ext, Some(rule)).as_bytes()).unwrap();
+
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        let save = |wb: &mut crate::model::Workbook| {
+            wb.dirty = true;
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, wb).unwrap();
+            receipt.apply_to(wb);
+        };
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 0, n: 2 });
+        for round in 0..3 {
+            wb.sheets[0].set(20 + round, 0, crate::model::Cell { value: crate::model::Value::Number(2.0), formula: None });
+            save(&mut wb);
+            let xml = read();
+            assert!(xml.contains("<xm:sqref>C4:C7</xm:sqref>"), "save {round}: {xml}");
+            assert!(xml.contains("<xm:f>$C$4&gt;0</xm:f>"), "save {round}: {xml}");
+        }
+        // A further move starts from what is in the file.
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 0, n: 1 });
+        save(&mut wb);
+        assert!(read().contains("<xm:sqref>C5:C8</xm:sqref>"), "{}", read());
+        apply_structural_wb(&mut wb, 0, &Structural::DeleteRows { at: 0, n: 3 });
+        save(&mut wb);
+        save(&mut wb);
+        assert!(read().contains("<xm:sqref>C2:C5</xm:sqref>"), "{}", read());
+    }
 }

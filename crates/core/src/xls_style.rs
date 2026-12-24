@@ -597,8 +597,11 @@ pub struct XlsStyles {
     pub sheets: Vec<SheetStyles>,
 }
 
-fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>)>, usize, Vec<Option<CellStyle>>) {
-    let mut bounds: Vec<(u32, Option<usize>)> = Vec::new();
+/// Each bound holds the substream offset, the worksheet index (`None` for charts and macros)
+/// and the tab index over all sheet kinds.
+#[allow(clippy::type_complexity)]
+fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>, usize)>, usize, Vec<Option<CellStyle>>) {
+    let mut bounds: Vec<(u32, Option<usize>, usize)> = Vec::new();
     let mut ws_count = 0usize;
     let mut builder = BiffStyleBuilder::new();
     let mut min_bound = usize::MAX;
@@ -621,7 +624,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>)>, usize, V
             } else {
                 None
             };
-            bounds.push((off, logical_ws));
+            bounds.push((off, logical_ws, bounds.len()));
             if (off as usize) > i {
                 min_bound = min_bound.min(off as usize);
             }
@@ -655,7 +658,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>)>, usize, V
         }
         i = next;
     }
-    bounds.sort_unstable_by_key(|&(off, _)| off);
+    bounds.sort_unstable_by_key(|&(off, ..)| off);
     let (xf_styles, _) = builder.finish();
     (bounds, ws_count, xf_styles)
 }
@@ -940,13 +943,16 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
         .collect();
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
 
+    // The general reader keeps chart and macro tabs as sheets, the native one drops them.
+    let keeps_all_tabs = wb.sheets.len() == bounds.len();
     let mut cur: Option<usize> = None;
     let mut next_bound = 0usize;
     let mut stream_depth = 0u32;
     let mut i = (bounds[0].0 as usize).min(stream.len());
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
-            cur = bounds[next_bound].1;
+            let (_, worksheet, tab) = bounds[next_bound];
+            cur = worksheet.map(|index| if keeps_all_tabs { tab } else { index });
             stream_depth = 0;
             next_bound += 1;
         }
@@ -1381,6 +1387,16 @@ mod tests {
         assert_eq!(wb.styles.get(wb.sheets[1].style_of(0, 0)).color, [0, 0, 255]);
         assert_eq!(wb.sheets[0].style_of(1, 1), 0, "chart substream records must not bleed into Tab0");
         assert_eq!(wb.sheets[1].style_of(1, 1), 0, "chart substream records must not bleed into Tab1");
+
+        // The general reader keeps the chart tab, so Tab1 is its third sheet.
+        let mut all = crate::model::Workbook::new_blank();
+        all.sheets[0].name = "Tab0".into();
+        all.sheets.push(crate::model::Sheet::new("Chart1"));
+        all.sheets.push(crate::model::Sheet::new("Tab1"));
+        apply_stream_to_workbook(&s, &mut all);
+        assert_eq!(all.styles.get(all.sheets[0].style_of(0, 0)).color, [255, 0, 0]);
+        assert_eq!(all.sheets[1].style_of(0, 0), 0, "a chart tab has no cell styles");
+        assert_eq!(all.styles.get(all.sheets[2].style_of(0, 0)).color, [0, 0, 255]);
     }
 
     #[test]

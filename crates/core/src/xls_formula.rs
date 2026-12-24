@@ -1983,11 +1983,9 @@ impl DecodeContext {
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
                 }
-                let f = xti.first_sheet as usize;
-                let l = xti.last_sheet as usize;
-                if f > l {
-                    bail!("BIFF8 EXTERNSHEET 三维工作表范围起止倒置 ({f} > {l})");
-                }
+                // Earlier versions wrote reversed spans after reordering tabs. A span has no direction.
+                let (first, last) = (xti.first_sheet as usize, xti.last_sheet as usize);
+                let (f, l) = (first.min(last), first.max(last));
                 let Some(s1) = self.sheets.get(f) else {
                     return Ok(false);
                 };
@@ -2023,11 +2021,8 @@ impl DecodeContext {
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
                 }
-                let f = xti.first_sheet as usize;
-                let l = xti.last_sheet as usize;
-                if f > l {
-                    bail!("BIFF8 外部 EXTERNSHEET 三维工作表范围起止倒置 ({f} > {l})");
-                }
+                let (first, last) = (xti.first_sheet as usize, xti.last_sheet as usize);
+                let (f, l) = (first.min(last), first.max(last));
                 let Some(s1) = sheets.get(f) else {
                     return Ok(false);
                 };
@@ -3653,7 +3648,7 @@ mod tests {
     }
 
     #[test]
-    fn h19_decode_rejects_inverted_externsheet_3d_span() {
+    fn h19_decode_reads_reversed_externsheet_3d_span_in_tab_order() {
         let ctx = DecodeContext {
             sheets: vec!["S1".into(), "S2".into(), "S3".into()],
             supbooks: vec![
@@ -3672,16 +3667,12 @@ mod tests {
         let mut scratch = DecodeScratch::new();
         // PtgRef3d(ixti=0, A1)
         let rgce_self = [0x3Au8, 0, 0, 0, 0, 0, 0];
-        let err_self = ctx
-            .decode_rgce(&rgce_self, &[], (0, 0), None, &mut scratch)
-            .expect_err("inverted self-book 3-D Xti must be rejected");
-        assert!(format!("{err_self:#}").contains("起止倒置"));
+        let own = ctx.decode_rgce(&rgce_self, &[], (0, 0), None, &mut scratch).unwrap();
+        assert!(format!("{own:?}").contains("'S1:S3'!"), "{own:?}");
 
         // PtgRef3d(ixti=1, A1)
         let rgce_ext = [0x3Au8, 1, 0, 0, 0, 0, 0];
-        let err_ext = ctx
-            .decode_rgce(&rgce_ext, &[], (0, 0), None, &mut scratch)
-            .expect_err("inverted external 3-D Xti must be rejected");
-        assert!(format!("{err_ext:#}").contains("起止倒置"));
+        let linked = ctx.decode_rgce(&rgce_ext, &[], (0, 0), None, &mut scratch).unwrap();
+        assert!(format!("{linked:?}").contains("E1:E3"), "{linked:?}");
     }
 }

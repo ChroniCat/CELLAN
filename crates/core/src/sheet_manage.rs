@@ -1320,6 +1320,10 @@ pub fn build_standalone_workbook(
                 cloned.source_sheet_id = Some(sh.identity);
                 cloned.imported_part = None;
                 cloned.imported_cache = None;
+                // These refer to style records which the new file does not have.
+                cloned.preserved_formats_xml = None;
+                cloned.preserved_cf_xml = None;
+                cloned.preserved_chart_formats_xml = None;
                 cloned.modified = true;
                 for slicer in &mut cloned.options.slicers {
                     slicer.native_name.clear();

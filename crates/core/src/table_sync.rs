@@ -441,6 +441,9 @@ pub struct TablePivotSourceChange {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Source range before and after, when the table had grown past the last refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<[(u32, u32, u32, u32); 2]>,
 }
 
 /// Portable, wire-valid, CAS-checked collaborative transaction patch covering all
@@ -1174,6 +1177,8 @@ impl TablePatch {
                     pivot_name: old.name.clone(),
                     before: old.source_name.clone(),
                     after: new.source_name.clone(),
+                    ranges: (old.spec.source != new.spec.source)
+                        .then_some([old.spec.source, new.spec.source]),
                 });
             }
         }
@@ -1668,6 +1673,10 @@ impl TablePatch {
                 wb.pivots
                     .get(p.index)
                     .is_some_and(|pv| pv.name == p.pivot_name)
+                    && p.ranges.iter().flatten().all(|r| {
+                        r.0 <= r.2 && r.1 <= r.3
+                            && r.2 < crate::sync::MAX_ROWS && r.3 < crate::sync::MAX_COLS
+                    })
             })
     }
 
@@ -2241,6 +2250,13 @@ impl TablePatch {
                 let target = if forward { &p.after } else { &p.before };
                 if pv.source_name != *target {
                     pv.source_name.clone_from(target);
+                    if let Some([before, after]) = p.ranges {
+                        let (from, to) = if forward { (before, after) } else { (after, before) };
+                        // A refresh in between has already moved the range on.
+                        if pv.spec.source == from {
+                            pv.spec.source = to;
+                        }
+                    }
                     pv.modified = true;
                 }
             }
@@ -2816,6 +2832,8 @@ mod tests {
         );
         pv.source_name = Some("Table1".into());
         pv.modified = false;
+        // The table grew by a row since the pivot was refreshed.
+        pv.spec.source = (0, 0, 1, 2);
         host.pivots.push(pv);
 
         let mut peer = host.clone();
@@ -2843,6 +2861,8 @@ mod tests {
         assert!(decoded.apply(&mut peer, true));
         assert_eq!(peer.pivots[0].source_name, None);
         assert!(peer.pivots[0].modified);
+        assert_eq!(host.pivots[0].spec.source, (0, 0, 2, 2), "the new rows stay in the pivot");
+        assert_eq!(peer.pivots[0].spec.source, (0, 0, 2, 2));
 
         // CAS rejects if live pivot source_name diverged.
         let mut drifted = peer.clone();
@@ -2852,6 +2872,7 @@ mod tests {
         // Undo restores pivot source_name and marks modified; redo clears it again.
         host.pivots[0].modified = false;
         assert!(undo.undo_workbook(&mut host, |_, _, _, _| true).is_some());
+        assert_eq!(host.pivots[0].spec.source, (0, 0, 1, 2));
         assert_eq!(host.pivots[0].source_name.as_deref(), Some("Table1"));
         assert!(host.pivots[0].modified);
 

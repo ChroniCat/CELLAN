@@ -1870,6 +1870,7 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
         wb.sheets[sidx].charts[ci] = next_ch;
         wb.sheets[sidx].charts_dirty = true;
     }
+    let table_source = crate::pivot_parse::named_pivot_source(wb, Some(si), &table_name);
     let sh = &mut wb.sheets[si];
     let before = sh.tables.len();
     let removed_range = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&table_name))
@@ -1893,6 +1894,12 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                 || (!table_display.is_empty() && sn.eq_ignore_ascii_case(&table_display))
         }) {
             p.source_name = None;
+            // The table can have grown since the last refresh.
+            if let Some((_, rect)) = table_source.filter(|(_, rect)| {
+                rect.2 > rect.0 && (rect.1, rect.3) == (p.spec.source.1, p.spec.source.3)
+            }) {
+                p.spec.source = rect;
+            }
             p.modified = true;
         }
     }

@@ -79,7 +79,7 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         }
         sheet.page = sz.page.clone();
         for (address,link) in &sz.links {sheet.hyperlinks.insert(*address, link.clone());}
-        sheet.protection = sz.protection.clone().filter(|p|p.sheet || p.objects || p.scenarios);
+        sheet.protection = sz.protection.clone();
         if !sz.protected_ranges.is_empty() {
             sheet.protected_ranges = sz.protected_ranges.clone();
         }
@@ -1424,6 +1424,7 @@ fn load_rust_inner_opts<'a>(
         },
         names_dirty: false,
         pivot_shifts: Vec::new(),
+        committed_shifts: Default::default(),
         pivot_cache_base: Default::default(),
         pivot_session: Default::default(),
         has_vba: zip_has_vba || biff_vba,
@@ -2784,6 +2785,7 @@ pub struct SaveReceipt {
     biff8_source_file_sharing: Option<crate::file_sharing::FileSharing>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    ooxml_committed_shifts: crate::model::CommittedShifts,
     biff8_committed_pivots: Vec<crate::pivot_sync::PortablePivotModel>,
     biff8_committed_names: Option<(
         Vec<(String, Option<usize>, String)>,
@@ -2919,6 +2921,7 @@ impl SaveReceipt {
     ) {
         wb.source_encryption.clone_from(&self.source_encryption);
         let (package_template, package_current) = wb.package_revision.replace(self.package_revision.clone());
+        wb.committed_shifts.clone_from(&self.ooxml_committed_shifts);
         wb.xlsb_source = self.xlsb_source;
         let displaced_xlsb_baseline =
             std::mem::replace(&mut wb.xlsb_baseline, self.xlsb_baseline.clone());
@@ -4048,6 +4051,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         biff8_source_file_sharing: None,
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
+        ooxml_committed_shifts: crate::model::CommittedShifts::capture(wb),
         biff8_committed_pivots: Vec::new(),
         biff8_committed_names: None,
         biff8_committed_sheet_dirty: Vec::new(),
@@ -7053,6 +7057,7 @@ fn try_save_encrypted_delta_in_memory(
         || !wb.pivots_removed_parts.is_empty()
         || !wb.pivot_calc_fields.is_empty()
         || !wb.pivot_shifts.is_empty()
+        || !wb.unsaved_shifts().is_empty()
         || wb.names_dirty
         || wb.protection_dirty
         || wb.active_sheet_dirty
@@ -7584,6 +7589,7 @@ fn try_load_ooxml_from_memory(
         links_removed: false,
         names_dirty: false,
         pivot_shifts: Vec::new(),
+        committed_shifts: Default::default(),
         pivot_cache_base: Default::default(),
         pivot_session: Default::default(),
         has_vba: zip_has_vba,
@@ -8364,11 +8370,12 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
         && wb.path.as_ref().is_some_and(|p| same_file(p, target))
     {
-        let warnings = if biff8::objects::has_reports(wb) {
+        let mut warnings = if biff8::objects::has_reports(wb) {
             crate::xls_write::unsupported_grid_features(wb)
         } else {
             crate::xls_write::lossy_features(wb)
         };
+        warnings.retain(|w| w != crate::xls_write::PALETTE_WARNING);
         if !warnings.is_empty() {
             anyhow::bail!("原文件无法无损写回 .xls，请另存为 .xlsx：{}", warnings.join("；"));
         }
@@ -8848,6 +8855,7 @@ fn save_plain_at(
     };
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
     let mut prepared_base = structure::prepare_base(&original_base, path, wb)?;
+    let axis_shifts = wb.unsaved_shifts();
     let sheet_renames: Vec<(String, Option<String>)> =
         if prepared_base.path != original_base && original_base.exists() {
             crate::patch::sheet_targets(&original_base)
@@ -9082,10 +9090,10 @@ fn save_plain_at(
             || s.source_part.is_none()
             || s.charts.iter().any(|c| c.part.is_empty())
     }) || wb.links_removed
+        || !axis_shifts.is_empty()
         || wb.links.iter().any(|l| l.part.is_empty())
         || wb.pivots.iter().any(|p| p.needs_rebuild(wb))
         || !prepared_base.removed_pivot_parts.is_empty()
-        || !wb.pivot_shifts.is_empty()
         || !wb.external_pivots.is_empty();
     let external_rels = if fresh_base || (can_bypass && !fail_step_active && !any_rels_dirty) {
         Vec::new()
@@ -9123,7 +9131,7 @@ fn save_plain_at(
             .iter()
             .any(|p| p.imported_part.is_some() && !p.needs_rebuild(wb))
         && wb.external_pivots.is_empty()
-        && wb.pivot_shifts.is_empty()
+        && axis_shifts.is_empty()
         && !wb.names_dirty
         && wb.save_compaction.is_empty()
         && !wb.cell_images_dirty
@@ -9348,12 +9356,12 @@ fn save_plain_at(
         if !wb.external_pivots.is_empty() {
             must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
         }
-        if !wb.pivot_shifts.is_empty() {
+        if !axis_shifts.is_empty() {
             must_save!(
                 "pivot-shifts",
                 crate::patch::shift_pivot_caches_skip_session(
                     path,
-                    &wb.pivot_shifts,
+                    &axis_shifts,
                     wb.pivot_session.token(),
                 )
             );
@@ -9718,14 +9726,14 @@ fn save_plain_at(
     must_save!("tab-colors", crate::patch::apply_tab_colors(path, wb));
     must_save!("protection", crate::patch::apply_protection(path, wb));
     must_save!("sparkline", crate::sparkline::apply(path, wb));
-    if !fresh_base && (!wb.pivot_shifts.is_empty() || !sheet_renames.is_empty()) {
+    if !fresh_base && (!axis_shifts.is_empty() || !sheet_renames.is_empty()) {
         must_save!(
             "x14-ext",
             crate::patch::sync_worksheet_x14_extensions(
                 path,
                 wb,
                 &sheet_renames,
-                &wb.pivot_shifts,
+                &axis_shifts,
             )
         );
     }

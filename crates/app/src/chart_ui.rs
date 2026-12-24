@@ -1691,9 +1691,11 @@ impl SheetApp {
         let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
         if self.net.is_some() && !self.doc.collab.room_lost {
             let mut after = charts_before.to_vec();
+            let titles = after[idx].titles();
             if !f(&mut after[idx]) {
                 return false;
             }
+            after[idx].unlink_edited_titles(&titles);
             after[idx].content_dirty = true;
             after[idx].sync_axis_compat();
             return match self.submit_charts_patch_in_room(sh_idx, label, after, deleted_before) {
@@ -1710,7 +1712,9 @@ impl SheetApp {
         let changed = {
             let sh = self.wb.sheet_mut(sh_idx);
             let ch = &mut sh.charts[idx];
+            let titles = ch.titles();
             if f(ch) {
+                ch.unlink_edited_titles(&titles);
                 ch.content_dirty = true;
                 ch.sync_axis_compat();
                 sh.charts_dirty = true;
@@ -4423,7 +4427,9 @@ impl SheetApp {
         if self.net.is_some() && !self.doc.collab.room_lost {
             let mut next = self.wb.sheets[self.sheet_idx].charts.to_vec();
             if let Some(ch) = next.get_mut(ci) {
+                let titles = ch.titles();
                 f(ch);
+                ch.unlink_edited_titles(&titles);
                 ch.content_dirty = true;
                 ch.sync_axis_compat();
                 crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());
@@ -4434,7 +4440,9 @@ impl SheetApp {
         }
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {
+            let titles = ch.titles();
             f(ch);
+            ch.unlink_edited_titles(&titles);
             ch.content_dirty = true;
             ch.sync_axis_compat();
             crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());

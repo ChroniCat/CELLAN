@@ -869,6 +869,22 @@ mod tests {
         assert!(scenarios_only.perms.edit_objects);
         assert!(!scenarios_only.perms.edit_scenarios);
 
+        // Protecting only the objects leaves the cells free to edit in the opened workbook.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects_only.xlsx");
+        crate::xlsx::save(&path, &crate::model::Workbook::new_blank()).unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = String::from_utf8(crate::fixups::read_part(&path, part).unwrap()).unwrap();
+        for (tag, locked) in [
+            (r#"<sheetProtection objects="1"/>"#, false),
+            (r#"<sheetProtection sheet="1" objects="1"/>"#, true),
+        ] {
+            let end = if xml.contains("<sheetData/>") { "<sheetData/>" } else { "</sheetData>" };
+            crate::patch::append_entry(&path, part, xml.replacen(end, &format!("{end}{tag}"), 1).as_bytes()).unwrap();
+            let wb = crate::xlsx::load(&path).unwrap();
+            assert_eq!(wb.sheets[0].protection.is_some(), locked, "{tag}");
+        }
+
         assert!(parse_tag(r#"<sheetProtection/>"#).is_none());
         assert!(parse_tag(r#"<sheetProtection sheet="0"/>"#).is_none());
         assert!(parse_tag(r#"<sheetProtection sheet="0" objects="0" scenarios="0"/>"#).is_none());

@@ -153,7 +153,6 @@ pub(crate) struct CacheShareKey {
     save_data: bool,
     refresh_on_load: bool,
     missing_items_limit: Option<u32>,
-    grouping_sig: Vec<u8>,
 }
 
 pub(crate) fn cache_share_key(
@@ -165,6 +164,19 @@ pub(crate) fn cache_share_key(
         .and_then(|sid| wb.sheets.iter().find(|s| s.identity == sid))
         .map(|s| s.name.as_str())
         .unwrap_or(&model.source_sheet);
+    CacheShareKey {
+        source_sheet_lower: source_sheet_name.to_ascii_lowercase(),
+        source: model.spec.source,
+        source_name: model.source_name.clone(),
+        whole_columns: model.options.source_whole_columns,
+        save_data: model.options.save_data,
+        refresh_on_load: model.options.refresh_on_load,
+        missing_items_limit: model.options.missing_items_limit,
+    }
+}
+
+/// Grouped fields as `(column, grouping, months are split by year)`.
+fn groupings(model: &crate::pivot_engine::PivotTableModel) -> Vec<(u32, &crate::pivot::GroupBy, bool)> {
     let mut groupings: Vec<(u32, &crate::pivot::GroupBy, bool)> = Vec::new();
     for (axis, extras) in [
         (&model.spec.rows, &model.options.row_ext),
@@ -183,26 +195,42 @@ pub(crate) fn cache_share_key(
         }
     }
     groupings.sort_by(|(a, x, _), (b, y, _)| a.cmp(b).then_with(|| x.label().cmp(&y.label())));
-    let grouping_sig = serde_json::to_vec(&groupings).unwrap_or_default();
-    CacheShareKey {
-        source_sheet_lower: source_sheet_name.to_ascii_lowercase(),
-        source: model.spec.source,
-        source_name: model.source_name.clone(),
-        whole_columns: model.options.source_whole_columns,
-        save_data: model.options.save_data,
-        refresh_on_load: model.options.refresh_on_load,
-        missing_items_limit: model.options.missing_items_limit,
-        grouping_sig,
-    }
+    groupings
+}
+
+/// One cache can hold several groupings of a column, but not two meanings of the same one.
+fn groupings_can_coexist(
+    a: &crate::pivot_engine::PivotTableModel,
+    b: &crate::pivot_engine::PivotTableModel,
+) -> bool {
+    let theirs = groupings(b);
+    groupings(a).iter().all(|(col, mode, by_year)| {
+        theirs.iter().all(|(c, m, y)| c != col || m != mode || y == by_year)
+    })
 }
 
 /// Calculated fields and items live in the cache, so every table on it sees them. Tables may
 /// share one unless a name means two things or a table would gain an item it does not have.
+///
+/// Tables which already belong to one cache may group its fields differently. Unrelated tables
+/// are only put together when their groupings are the same.
 pub(crate) fn can_share_cache(
     a: &crate::pivot_engine::PivotTableModel,
     b: &crate::pivot_engine::PivotTableModel,
     wb: &Workbook,
 ) -> bool {
+    (a.shares_cache(b) || groupings(a) == groupings(b)) && could_share_cache(a, b, wb)
+}
+
+/// Whether one cache can serve both tables once they are connected to each other.
+pub(crate) fn could_share_cache(
+    a: &crate::pivot_engine::PivotTableModel,
+    b: &crate::pivot_engine::PivotTableModel,
+    wb: &Workbook,
+) -> bool {
+    if !groupings_can_coexist(a, b) {
+        return false;
+    }
     let conflict = a.options.calc_fields.iter().any(|(name, formula)| {
         b.options.calc_fields.iter().any(|(n, f)| n.eq_ignore_ascii_case(name) && f != formula)
     });

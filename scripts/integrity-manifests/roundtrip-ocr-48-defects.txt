@@ -30,7 +30,7 @@ core-lib xlsx::biff8_reloc::tests::h16_style_appender_emits_xfext_and_synthesize
 core-lib xlsx::biff8_reloc::tests::h17_style_appender_loads_custom_biff_theme_palette
 core-lib biff8_structural::columns::h18_tests::h18_column_shift_splits_continued_condfmt_and_condfmt12_on_ref8u_boundaries
 core-lib xls_cf::tests::h18_decode_sheet_cf_reassembles_continued_condfmt
-core-lib xls_formula::tests::h19_decode_rejects_inverted_externsheet_3d_span
+core-lib xls_formula::tests::h19_decode_reads_reversed_externsheet_3d_span_in_tab_order
 core-lib xlsx::biff8::sheet_order::tests::h19_remap_normalizes_inverted_3d_xti_to_valid_min_max_and_roundtrips
 core-lib xls_write::tests::h20_enforces_xf_4050_limit_and_reports_in_lossy_features
 core-lib xls_write::tests::h20_push_formula_rec_splits_large_rgcb_into_continue_and_rejects_oversized_rgce
@@ -80,3 +80,11 @@ core-lib structural::wave5_structural_tests::m7_delete_row_intervals_preserves_f
 core-lib cf::wave5_cf_incremental_tests::m9_time_period_supports_date1904_including_serial_zero_and_week_month_boundaries
 core-lib chart_write::series_reference_tests::m10_date1904_chart_xml_emits_date1904_and_formats_categories
 core-lib print::wave5_print_tests::m10_print_draw_chart_uses_date1904_for_axis_ticks_and_data_labels
+# Found while re-reviewing the fixes
+core-lib patch::scmh2_tests::h6_repeated_saves_move_x14_rules_only_once_and_undo_moves_them_back
+core-lib pivot_parse::controls::rt_controls_tests::h22_same_pivot_name_on_two_sheets_is_told_apart
+core-lib pivot_parse::controls::rt_controls_tests::h23_one_slicer_keeps_driving_pivots_which_group_dates_differently
+core-lib pivot_parse::controls::rt_controls_tests::h23_split_slicer_keeps_its_names_and_joins_again
+core-lib chart_write::series_reference_tests::h4_series_hidden_by_the_chart_filter_keep_their_place
+core-lib chart_write::series_reference_tests::m6_cache_leaves_out_hidden_rows_unless_the_chart_plots_them
+core-lib chart_write::series_reference_tests::m6_typed_title_replaces_the_linked_one

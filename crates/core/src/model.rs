@@ -2417,7 +2417,7 @@ impl Sheet {
                     if k.col == col
                         && (first..=end).contains(&k.row)
                         && k.row != skip_row
-                        && !drop_dyn.contains(&k)
+                        && !self.declared_dynamic_formulas.contains(&k)
                     {
                         drop_dyn.push(k);
                     }
@@ -2510,6 +2510,9 @@ impl Sheet {
 
     fn forget_dynamic_declaration(&mut self, key: CellRef) {
         self.declared_dynamic_formulas.remove_if_present(&key);
+        if !self.spill_shapes.contains_key(&key) {
+            return;
+        }
         if self.arrays.iter().any(|&(a, _)| a == key) {
             return;
         }
@@ -2537,7 +2540,7 @@ impl Sheet {
         for &k in self.spill_shapes.keys() {
             if (r1..=r2).contains(&k.row)
                 && (c1..=c2).contains(&k.col)
-                && !removed.contains(&k)
+                && !self.declared_dynamic_formulas.contains(&k)
             {
                 removed.push(k);
             }
@@ -6068,6 +6071,45 @@ pub fn rebase_pivot_shifts(
     }
 }
 
+/// Row and column moves which the save template already contains, with the sheet names
+/// they were recorded under.
+///
+/// `Workbook::pivot_shifts` keeps the whole session because rooms compare it between
+/// peers. Parts without a live model must only receive the moves made since the template
+/// was written, or every later save moves them again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommittedShifts {
+    journal: Vec<(String, u8, u32, u32, bool)>,
+    tabs: Vec<(u64, String)>,
+}
+
+impl CommittedShifts {
+    pub(crate) fn capture(wb: &Workbook) -> Self {
+        Self::new(wb, wb.pivot_shifts.clone())
+    }
+
+    pub(crate) fn new(wb: &Workbook, journal: Vec<(String, u8, u32, u32, bool)>) -> Self {
+        let tabs = if journal.is_empty() {
+            Vec::new()
+        } else {
+            wb.sheets.iter().map(|sh| (sh.identity, sh.name.clone())).collect()
+        };
+        Self { journal, tabs }
+    }
+
+    /// The committed moves under the current sheet names, without deleted sheets.
+    pub(crate) fn under_live_names(&self, wb: &Workbook) -> Vec<(String, u8, u32, u32, bool)> {
+        self.journal
+            .iter()
+            .filter_map(|(name, axis, at, n, delete)| {
+                let id = self.tabs.iter().find(|(_, saved)| saved == name)?.0;
+                let live = wb.sheets.iter().find(|sh| sh.identity == id)?;
+                Some((live.name.clone(), *axis, *at, *n, *delete))
+            })
+            .collect()
+    }
+}
+
 /// CoW baseline snapshot of an imported `.xlsb` workbook, keyed by `digest` (matching
 /// `Workbook::xlsb_source`). Uses `Sheet`'s CoW `Arc` cell and style pages so unmodified
 /// cells share storage with the live `Workbook`, avoiding a full `load_xlsb(source)` reload
@@ -6142,6 +6184,8 @@ pub struct Workbook {
     /// 结构改动记录：保存时用来搬透视表缓存里的源区域
     /// (表名, 0=行 1=列, at, n, 是否删除)
     pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    /// The part of `pivot_shifts` which the save template already contains.
+    pub committed_shifts: CommittedShifts,
     pub pivot_cache_base: std::sync::Arc<PivotCacheBase>,
     pub pivot_session: PivotSession,
     /// C12.4 计算字段：(工作表, 名称, 公式)，保存时写进透视缓存
@@ -6325,6 +6369,36 @@ impl Workbook {
         } else {
             None
         }
+    }
+
+    /// Moves to replay over the save template. An undone move which the template already
+    /// contains comes back as its inverse. Moves on different sheets are independent.
+    pub(crate) fn unsaved_shifts(&self) -> Vec<(String, u8, u32, u32, bool)> {
+        let committed = self.committed_shifts.under_live_names(self);
+        if committed.is_empty() {
+            return self.pivot_shifts.clone();
+        }
+        if self.pivot_shifts == committed {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for sheet in &self.sheets {
+            let own = |journal: &[(String, u8, u32, u32, bool)]| -> Vec<_> {
+                journal.iter().filter(|s| s.0 == sheet.name).cloned().collect()
+            };
+            let mut live = own(&self.pivot_shifts);
+            rebase_pivot_shifts(&mut live, &own(&committed));
+            out.append(&mut live);
+        }
+        out
+    }
+
+    /// True when the save template holds exactly the file version `digest`.
+    pub(crate) fn template_is(&self, digest: [u8; 32]) -> bool {
+        self.package_revision
+            .template(self.path.as_deref())
+            .and_then(PackageSource::try_digest)
+            == Some(digest)
     }
 
     /// Non-blocking expected digest for the current path (safe on the UI thread).
@@ -6607,6 +6681,7 @@ impl Workbook {
             links: Vec::new(),
             links_removed: false,
             pivot_shifts: Vec::new(),
+            committed_shifts: Default::default(),
             pivot_cache_base: Default::default(),
             pivot_session: Default::default(),
             names_dirty: false,

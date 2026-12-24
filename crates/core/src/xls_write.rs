@@ -2538,6 +2538,10 @@ pub(crate) fn unsupported_grid_features(wb: &Workbook) -> Vec<String> {
     compatibility_issues(wb, false)
 }
 
+/// Colours are approximated on save. This is worth a warning but must not block Ctrl+S.
+pub(crate) const PALETTE_WARNING: &str =
+    "自定义颜色数量超出旧版 .xls 调色板上限（56 色），部分颜色会近似映射，如需精确保留请另存为 .xlsx";
+
 fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     let mut warns = Vec::new();
     let mut has_sparks = false;
@@ -2685,9 +2689,7 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
         ));
     }
     if over_palette {
-        warns.push(
-            "自定义颜色数量超出旧版 .xls 调色板上限（56 色），部分颜色会近似映射，如需精确保留请另存为 .xlsx".into(),
-        );
+        warns.push(PALETTE_WARNING.into());
     }
     warns
 }
@@ -4774,5 +4776,12 @@ mod tests {
             compat.iter().any(|w| w.contains("调色板")),
             "compatibility_warnings must surface palette overflow warning: {compat:?}"
         );
+
+        // Saving in place still works: the colours are approximated, nothing else is lost.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-colours.xls");
+        crate::xlsx::save(&path, &ok_wb).unwrap();
+        over_wb.path = Some(path.clone());
+        crate::xlsx::save(&path, &over_wb).expect("many colours must not block Ctrl+S");
     }
 }
