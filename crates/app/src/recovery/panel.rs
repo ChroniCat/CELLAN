@@ -898,10 +898,7 @@ impl SheetApp {
                 self.app.recovery_orphans.retain(|o| o.token != entry.token);
                 recovery::remove_entry(&entry);
                 self.app.recovery_pw = None;
-                self.on_workbook_recovered_audit(
-                    entry.original_path.as_deref(),
-                    crate::audit_ui::RECOVERY_GAP_NOTE,
-                );
+                self.on_workbook_recovered_audit(entry.original_path.as_deref());
                 self.recalc_all_and_deps_adaptive();
                 self.set_notice(NoticeBanner {
                     level: NoticeLevel::Info,

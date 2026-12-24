@@ -2041,7 +2041,7 @@ pub(crate) fn sync_audit_notice_for(
     }
 }
 
-pub(crate) const RECOVERY_GAP_NOTE: &str = "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口";
+const RECOVERY_GAP_NOTE: &str = "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口";
 const TAKEOVER_GAP_NOTE: &str = "接管共享工作簿：原主持人最后一次保存之后的改动无法取得签名基线逐格回溯，已永久标记状态缺口";
 
 /// 软件内改名后让本机水印跟着文件走。核验异常的文件只移动旧记录，不登记新的见证。
@@ -2109,11 +2109,12 @@ impl SheetApp {
     /// - 若原磁盘文件可读且状态根与草稿所携审计链头一致，直接以其作为精确基线，另存时完整记录逐格净变更；
     /// - 否则（原文件不可得或已偏离）以当前草稿为后续基线，并显式标记「恢复缺口」与 `pending_external_gap`，
     ///   杜绝另存后签出“0 格修改 / 核验通过”的失真提交。
-    pub(crate) fn on_workbook_recovered_audit(
-        &mut self,
-        original_path: Option<&str>,
-        gap_note: &'static str,
-    ) {
+    pub(crate) fn on_workbook_recovered_audit(&mut self, original_path: Option<&str>) {
+        let gap_note = if self.doc.audit.audit_state.unmatched_sync_seq.is_some() {
+            TAKEOVER_GAP_NOTE
+        } else {
+            RECOVERY_GAP_NOTE
+        };
         self.doc.audit.audit_state = DocAuditState::default();
         self.dialogs.review.audit_archive_msg = None;
 
@@ -2232,10 +2233,11 @@ impl SheetApp {
     /// 访客接管共享工作簿：如果主持人最后一次保存时本机正好有别的改动，签名链已前进而基线还是旧的。
     /// 直接沿用会把已保存的改动再记一遍，插删行列还会错位，因此先对齐到最后一次保存的版本。
     pub(crate) fn realign_audit_after_takeover(&mut self) {
-        let Some(synced_seq) = self.doc.audit.audit_state.unmatched_sync_seq.take() else {
+        let Some(synced_seq) = self.doc.audit.audit_state.unmatched_sync_seq else {
             return;
         };
-        let old = std::mem::take(&mut self.doc.audit.audit_state);
+        let pending = DocAuditState { unmatched_sync_seq: Some(synced_seq), ..Default::default() };
+        let old = std::mem::replace(&mut self.doc.audit.audit_state, pending);
         // 磁盘版本之后又插删过行列时，无法判断哪些已包含在内，只能如实登记缺口。
         let path = self
             .wb
@@ -2243,7 +2245,7 @@ impl SheetApp {
             .as_ref()
             .filter(|_| old.pending_structural_ops.is_empty())
             .map(|p| p.display().to_string());
-        self.on_workbook_recovered_audit(path.as_deref(), TAKEOVER_GAP_NOTE);
+        self.on_workbook_recovered_audit(path.as_deref());
         let state = &mut self.doc.audit.audit_state;
         state.peer_identities = old.peer_identities;
         state.rev_dropped = old.rev_dropped;
@@ -7863,10 +7865,7 @@ mod tests {
         let mut app_a = SheetApp::new_with_context(&egui::Context::default(), None);
         app_a.app.my_name = "财务甲".into();
         app_a.wb = draft_wb.clone();
-        app_a.on_workbook_recovered_audit(
-            Some(missing_path.to_string_lossy().as_ref()),
-            RECOVERY_GAP_NOTE,
-        );
+        app_a.on_workbook_recovered_audit(Some(missing_path.to_string_lossy().as_ref()));
         assert!(app_a.doc.audit.audit_state.pending_external_gap.is_some());
         app_a.wb.path = Some(save_a.clone());
         app_a.save(false);
@@ -7888,10 +7887,7 @@ mod tests {
         let mut app_b = SheetApp::new_with_context(&egui::Context::default(), None);
         app_b.app.my_name = "财务甲".into();
         app_b.wb = draft_wb;
-        app_b.on_workbook_recovered_audit(
-            Some(orig_path.to_string_lossy().as_ref()),
-            RECOVERY_GAP_NOTE,
-        );
+        app_b.on_workbook_recovered_audit(Some(orig_path.to_string_lossy().as_ref()));
         assert!(app_b.doc.audit.audit_state.pending_external_gap.is_none());
         app_b.wb.path = Some(save_b.clone());
         app_b.save(false);
