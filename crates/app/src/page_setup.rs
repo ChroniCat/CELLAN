@@ -137,27 +137,7 @@ fn parse_col_letters(s: &str) -> Option<u32> {
 }
 
 fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {
-    let mut split = 0usize;
-    for (i, ch) in s.char_indices() {
-        if ch.is_ascii_alphabetic() {
-            split = i + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if split == 0 || split >= s.len() {
-        return None;
-    }
-    let col = parse_col_letters(&s[..split])?;
-    let row_str = &s[split..];
-    if !row_str.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let row: u32 = row_str.parse().ok()?;
-    if row == 0 || row > MAX_ROW_1BASED {
-        return None;
-    }
-    Some((row - 1, col))
+    sheetcore::a1::parse_cell(s)
 }
 
 pub(crate) fn parse_print_area_input(

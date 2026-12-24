@@ -1041,8 +1041,27 @@ fn persist_noclobber(src: &Path, dst: &Path) -> std::io::Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        // The raw call has no long-path support of its own, unlike `std::fs`.
+        let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+            let full = std::path::absolute(path)?;
+            let text: Vec<u16> = full.as_os_str().encode_wide().collect();
+            let sep = u16::from(b'\\');
+            let mut out: Vec<u16> = Vec::with_capacity(text.len() + 9);
+            if text.starts_with(&[sep, sep, u16::from(b'?'), sep])
+                || text.starts_with(&[sep, sep, u16::from(b'.'), sep])
+            {
+                out.extend_from_slice(&text);
+            } else if text.starts_with(&[sep, sep]) {
+                out.extend(r"\\?\UNC".encode_utf16());
+                out.extend_from_slice(&text[1..]);
+            } else {
+                out.extend(r"\\?\".encode_utf16());
+                out.extend_from_slice(&text);
+            }
+            out.push(0);
+            Ok(out)
+        };
+        let (src_w, dst_w) = (wide(src)?, wide(dst)?);
         let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) != 0 };
         if ok {
             Ok(())
@@ -1070,7 +1089,7 @@ fn suffixed_export_path(dir: &Path, file_name: &str, idx: u32) -> PathBuf {
     }
 }
 
-fn atomic_write_bytes(
+pub(super) fn atomic_write_bytes(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],

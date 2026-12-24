@@ -74,3 +74,20 @@ app-bin tx_exec::tests::h11_sheet_tab_patch_local_clears_selected_sheets_and_fla
 app-bin tx_exec::tests::m9_diagonal_header_apply_undo_checks_lock_on_moved_sheet_index
 app-bin doc_io::xls_bounds_guard::tests::h11_check_tx_intent_bounds_enforces_xls_limits_on_sheet_tab_add_insert_replace
 app-bin doc_io::xls_bounds_guard::tests::h11_biff8_unsupported_structural_reason_catches_vba_sheet_tab_patch_local
+# --- Slice 6: Re-review of the 43 fixes: regressions introduced by them and paths they missed ---
+core-lib xlsx::fresh::tests::style_compaction_keeps_prefixed_and_extension_namespaces_well_formed
+core-lib workbook_slim::tests::slim_keeps_signature_block_when_distant_borders_run_away
+core-lib workbook_slim::tests::slim_keeps_names_reached_by_hyperlink_formulas
+core-lib xlsx::binary::native::tests::cancelled_file_sharing_change_does_not_block_native_xlsb_save
+core-lib pdf_import::tests::damaged_form_is_skipped_and_page_text_survives
+core-lib pdf_import::tests::hostile_layout_and_font_maps_stay_bounded
+core-lib tx::tests::h8_replaced_sheet_survives_native_xls_and_xlsx_saves
+core-lib batch_convert::tests::rollback_reports_files_that_stay_locked
+core-lib sheet_manage::tests::standalone_workbook_keeps_open_password_policy
+app-bin cascade_dv_tests::dropdown_choices_are_stored_as_typed_except_for_cascade_parents
+app-bin ai_agent::sheet_results::tests::protected_hidden_formulas_never_reach_the_model
+app-bin doc_io::xls_bounds_guard::tests::room_sheet_patches_respect_xls_limits
+app-bin cell_images::batch_tests::convert_plan_follows_pictures_moved_by_someone_else
+app-bin cell_images::batch_tests::image_export_writes_beyond_the_classic_path_limit
+app-bin wps_data_tools::manage_tests::manage_export_by_guest_needs_plaintext_confirmation
+app-bin wps_data_tools::payslip_tests::payslip_files_state_their_password_and_can_be_left_open

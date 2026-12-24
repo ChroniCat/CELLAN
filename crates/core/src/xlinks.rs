@@ -287,39 +287,6 @@ fn read_zip_part<R: std::io::Read + std::io::Seek>(
     crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))
 }
 
-fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    let mut col: u32 = 0;
-    let mut saw_col = false;
-    while i < b.len() {
-        let ch = b[i];
-        if ch.is_ascii_alphabetic() {
-            saw_col = true;
-            col = col.checked_mul(26)?.checked_add((ch.to_ascii_uppercase() - b'A') as u32 + 1)?;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if !saw_col || i >= b.len() {
-        return None;
-    }
-    let mut row: u32 = 0;
-    while i < b.len() {
-        let ch = b[i];
-        if !ch.is_ascii_digit() {
-            return None;
-        }
-        row = row.checked_mul(10)?.checked_add((ch - b'0') as u32)?;
-        i += 1;
-    }
-    if row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
-}
-
 fn with_attr_raw<T>(
     e: &quick_xml::events::BytesStart<'_>,
     key: &str,
@@ -526,7 +493,7 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                             .unwrap_or(0);
                     }
                     "cell" => {
-                        cur = with_attr_raw(&e, "r", parse_a1_cell).flatten();
+                        cur = with_attr_raw(&e, "r", crate::a1::parse_cell).flatten();
                         cur_t = with_attr_raw(&e, "t", |t| match t {
                             "str" => ExtCellType::Str,
                             "b" => ExtCellType::Bool,

@@ -3038,6 +3038,48 @@ pub(crate) fn clear_all(host: &mut impl FillOpHost) {
     clear_rects(host, ClearPart::All);
 }
 
+/// 清空 `ranges` 后失效、且允许写入的联动下级。
+fn stale_cascade_children(
+    host: &mut impl FillOpHost,
+    si: usize,
+    ranges: &[(u32, u32, u32, u32)],
+) -> Vec<(u32, u32)> {
+    const MAX_PARENTS: usize = 4_096;
+    let (stale, status) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        if !sh
+            .dv
+            .iter()
+            .any(|d| d.cascade_clear && d.kind == sheetcore::dv::DvKind::List)
+        {
+            return Vec::new();
+        }
+        let proposed: Vec<(u32, u32, sheetcore::model::Value)> = ranges
+            .iter()
+            .flat_map(|&rect| sh.iter_rect_views(rect))
+            .take(MAX_PARENTS)
+            .map(|(pos, _)| (pos.row, pos.col, sheetcore::model::Value::Empty))
+            .collect();
+        let stale = sheetcore::cascade_dv::find_stale_cascade_children(ctx.wb, si, &proposed);
+        (stale, ctx.status.clone())
+    };
+    let allowed = stale
+        .into_iter()
+        .filter(|&(r, c)| {
+            !ranges
+                .iter()
+                .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c))
+        })
+        .filter(|&(r, c)| {
+            let req = AccessRequirements::for_sheet(si).with_content_rect((r, c, r, c));
+            host.preflight_access(&req, "清除内容")
+        })
+        .collect();
+    *host.ctx_mut().status = status;
+    allowed
+}
+
 /// 统一的 ClearContents/ClearFormats/ClearAll 命令：整列/整行/全表走 O(sparse) 路径避免爆内存。
 pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     let policy = CellTransferPolicy::for_op(match part {
@@ -3141,6 +3183,27 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             "不能直接清除数据透视表的局部内容（请全选透视表按 Delete 或右键「删除透视表」）".into();
         return;
     }
+
+    // 清空联动上级后，各表失效的下级在同一步撤销里一并清空。
+    let mut cascade_children = false;
+    if matches!(part, ClearPart::Contents) {
+        for (si, ranges) in &mut targets {
+            let stale = stale_cascade_children(host, *si, ranges);
+            cascade_children |= !stale.is_empty();
+            ranges.extend(stale.into_iter().map(|(r, c)| (r, c, r, c)));
+        }
+    }
+    let (rects, cur_rect_idx) = if cascade_children {
+        let rects = targets
+            .iter()
+            .find(|(si, _)| *si == si_cur)
+            .map(|(_, ranges)| ranges.clone())
+            .unwrap_or_default();
+        let index = ClearRectIndex::new(&rects);
+        (rects, index)
+    } else {
+        (rects, cur_rect_idx)
+    };
 
     let total_area: u64 = rects
         .iter()

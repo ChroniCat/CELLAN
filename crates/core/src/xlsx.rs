@@ -20,6 +20,7 @@ mod biff_office_xml;
 mod biff_office_strings;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 pub(crate) use biff8::check_source as check_detached_biff_source;
+pub(crate) use biff8::same_biff8_unchanged_metadata;
 #[path = "xlsx_office.rs"]
 mod office;
 use anyhow::{Context, Result};
@@ -5429,7 +5430,8 @@ fn sync_save_file(file: &std::fs::File) -> Result<()> {
     save_step("sync-all", || file.sync_all().context("保存临时文件刷盘失败"))
 }
 
-fn rewrite_shared_sheet(sheet: &mut crate::Sheet) {
+/// Forget which sections still match the source package, so the next save writes all of them.
+pub(crate) fn rewrite_shared_sheet(sheet: &mut crate::Sheet) {
     sheet.mark_all_dirty();
     sheet.edited = true;
     sheet.pictures_dirty = true;
@@ -8621,31 +8623,7 @@ fn restore_sheet_flags(book: &mut Workbook, flags: &mut Vec<OriginalSheetFlags>)
 }
 
 fn parse_pivot_a1_cell(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let col_start = i;
-    let mut col = 0u32;
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        col = col
-            .checked_mul(26)?
-            .checked_add((bytes[i].to_ascii_uppercase() - b'A') as u32 + 1)?;
-        i += 1;
-    }
-    if i == col_start {
-        return None;
-    }
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let row: u32 = s[i..].parse().ok()?;
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_anchored(s.trim())
 }
 
 fn parse_pivot_a1_range(s: &str) -> Option<(u32, u32, u32, u32)> {

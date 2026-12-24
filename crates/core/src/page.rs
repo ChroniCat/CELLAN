@@ -1005,6 +1005,9 @@ fn parse_ref_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
     if a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()) {
         let r1: u32 = a.parse().ok()?;
         let r2: u32 = b.parse().ok()?;
+        if r1.max(r2) > crate::sync::MAX_ROWS {
+            return None;
+        }
         return Some((
             r1.min(r2).saturating_sub(1),
             0,
@@ -1013,38 +1016,18 @@ fn parse_ref_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
         ));
     }
     if a.chars().all(|c| c.is_ascii_alphabetic()) && b.chars().all(|c| c.is_ascii_alphabetic()) {
-        let c1 = parse_a1(&format!("{a}1"))?.1;
-        let c2 = parse_a1(&format!("{b}1"))?.1;
+        let c1 = crate::a1::parse_cell(&format!("{a}1"))?.1;
+        let c2 = crate::a1::parse_cell(&format!("{b}1"))?.1;
         return Some((0, c1.min(c2), 1_048_575, c1.max(c2)));
     }
-    let pa = parse_a1(a)?;
-    let pb = parse_a1(b)?;
+    let pa = crate::a1::parse_cell(a)?;
+    let pb = crate::a1::parse_cell(b)?;
     Some((
         pa.0.min(pb.0),
         pa.1.min(pb.1),
         pa.0.max(pb.0),
         pa.1.max(pb.1),
     ))
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut digits = false;
-    for ch in s.trim().chars() {
-        if ch.is_ascii_alphabetic() && !digits {
-            col = col * 26 + (ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
-        } else if ch.is_ascii_digit() {
-            digits = true;
-            row = row * 10 + (ch as u32 - '0' as u32);
-        } else {
-            return None;
-        }
-    }
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
 }
 
 #[cfg(test)]

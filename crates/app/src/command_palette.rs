@@ -94,7 +94,7 @@ pub(crate) fn show_with_usage(
         .fixed_pos(egui::pos2(px, py + (1.0 - pal_enter) * 3.0))
         .default_size(Vec2::new(pw, pal_default_h))
         .show(ctx, |ui| {
-            egui::Frame::NONE
+            let card = egui::Frame::NONE
                 .fill(pal.dialog_bg)
                 .stroke(Stroke::new(1.0_f32, pal.card_border))
                 .corner_radius(crate::tokens::surface::DIALOG_R)
@@ -383,6 +383,13 @@ pub(crate) fn show_with_usage(
                         }
                     }
                 });
+            ui_kit::paint_dark_top_specular(
+                ui.painter(),
+                card.response.rect,
+                f32::from(crate::tokens::surface::DIALOG_R),
+                pal,
+                pal_enter,
+            );
         });
     if dismiss || run.is_some() {
         *state.open = false;

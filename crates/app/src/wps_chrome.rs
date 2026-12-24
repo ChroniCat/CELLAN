@@ -4346,9 +4346,25 @@ impl SheetApp {
     pub(crate) fn draw_wps_title_bar(&mut self, ctx: &egui::Context) {
         let pal = crate::theme::palette();
         let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+        let win_focused = crate::win_chrome::is_window_focused();
+        let dim_inactive = !win_focused && !is_hc;
         let mica_active = is_title_bar_mica_active(ctx) && !is_hc;
         let bg = title_bar_bg_for_mica(pal, mica_active);
-        let fg = pal.text;
+        let fg = if dim_inactive {
+            ui_kit::lerp_color(pal.text, pal.text_weak, 0.58)
+        } else {
+            pal.text
+        };
+        let weak_fg = if dim_inactive {
+            ui_kit::lerp_color(pal.text_weak, pal.text_muted, 0.45)
+        } else {
+            pal.text_weak
+        };
+        let active_tab_bar_col = if dim_inactive {
+            pal.card_border
+        } else {
+            pal.accent
+        };
         let hover = title_bar_hover_for_mica(pal, mica_active);
         let tab_hover_fill = if is_hc {
             pal.hover_on_page
@@ -4486,11 +4502,11 @@ impl SheetApp {
                     let home_hov = ui_kit::anim_hover(ctx, hresp.id.with("hov"), !home_active && hresp.hovered());
                     if home_active {
                         ui_kit::paint_chrome_tab_lifted(&painter, hb, 8.0, 8.0, 0.0, pal.page_bg, chrome_tab_stroke);
-                        // 与文档激活标签统一顶部 2px 强调色激活指示线
+                        // 与文档激活标签统一顶部 2px 强调色激活指示线（窗口失焦时退让为柔和边线）
                         painter.hline(
                             (hb.left() + 10.0)..=(hb.right() - 10.0),
                             hb.top() + 1.0,
-                            Stroke::new(2.0_f32, pal.accent),
+                            Stroke::new(2.0_f32, active_tab_bar_col),
                         );
                     } else {
                         let hbg = if hresp.is_pointer_button_down_on() {
@@ -4505,7 +4521,7 @@ impl SheetApp {
                     let hic = if home_active {
                         fg
                     } else {
-                        ui_kit::lerp_color(pal.text_weak, fg, home_hov)
+                        ui_kit::lerp_color(weak_fg, fg, home_hov)
                     };
                     let hcy = if home_active { hb.center().y + 0.5 } else { hb.center().y };
                     ui_icons::draw_mono(
@@ -4862,7 +4878,8 @@ impl SheetApp {
                             ui_kit::paint_chrome_tab_lifted(&painter, tab, 8.0, 8.0, lift_t, pal.page_bg, chrome_tab_stroke);
                             painter.hline(
                                 (tab.left() + 10.0)..=(tab.right() - 10.0),
-                                tab.top() + 1.0, Stroke::new(2.0_f32, pal.accent),
+                                tab.top() + 1.0,
+                                Stroke::new(2.0_f32, active_tab_bar_col),
                             );
                         } else {
                             if lift_t > 0.01 {
@@ -4890,9 +4907,9 @@ impl SheetApp {
                             }
                         }
                         let text_col = if item.active {
-                            pal.text
+                            fg
                         } else {
-                            ui_kit::lerp_color(pal.text_weak, pal.text, lift_t * 0.85)
+                            ui_kit::lerp_color(weak_fg, fg, lift_t * 0.85)
                         };
                         let mut text_left = tab.left() + 12.0;
                         if item.pinned {
@@ -5303,12 +5320,26 @@ impl SheetApp {
                             &painter,
                             Rect::from_center_size(egui::pos2(sr.left() + 15.0, sr.center().y), Vec2::splat(13.0)),
                             Icon::Find,
-                            pal.text_weak,
+                            weak_fg,
                         );
-                        painter.text(sr.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER,
-                            crate::i18n::pick("搜索命令", "Search commands"), FontId::proportional(ui_kit::T_BODY), fg);
-                        painter.text(sr.right_center() - Vec2::new(9.0, 0.0), Align2::RIGHT_CENTER,
-                            "Ctrl+Q", FontId::proportional(ui_kit::T_SMALL), pal.text_weak);
+                        painter.text(
+                            sr.left_center() + Vec2::new(28.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            crate::i18n::pick("搜索命令", "Search commands"),
+                            FontId::proportional(ui_kit::T_BODY),
+                            ui_kit::lerp_color(weak_fg, fg, search_hov * 0.65),
+                        );
+                        let cap_w = (painter
+                            .layout_no_wrap("Ctrl+Q".to_owned(), FontId::monospace(11.0), Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                            + 10.0)
+                            .clamp(42.0, 62.0);
+                        let cap_r = Rect::from_center_size(
+                            egui::pos2(sr.right() - 5.0 - cap_w * 0.5, sr.center().y),
+                            Vec2::new(cap_w, 18.0),
+                        );
+                        ui_kit::paint_keycap(&painter, cap_r, "Ctrl+Q", pal, false);
                     } else {
                         if fill != Color32::TRANSPARENT {
                             painter.rect_filled(sr, 6.0, fill);
@@ -5317,7 +5348,7 @@ impl SheetApp {
                             &painter,
                             Rect::from_center_size(sr.center(), Vec2::splat(14.0)),
                             Icon::Find,
-                            ui_kit::lerp_color(pal.text_weak, fg, search_hov),
+                            ui_kit::lerp_color(weak_fg, fg, search_hov),
                         );
                     }
                     ui_kit::a11y_name(&search, crate::i18n::pick("搜索命令", "Search commands"), true, None);
@@ -5345,14 +5376,29 @@ impl SheetApp {
                     painter.rect_filled(acc, 4.0, acc_bg);
                 }
                 let ac = egui::pos2(acc.left() + 13.0, acc.center().y);
-                painter.circle_filled(ac, 9.5, pal.info_bg);
-                painter.circle_stroke(ac, 9.5, Stroke::new(1.0_f32, pal.info_fg));
+                let avatar_bg = if dim_inactive {
+                    ui_kit::lerp_color(pal.accent_tint, pal.surface_subtle(), 0.55)
+                } else {
+                    pal.accent_tint
+                };
+                let avatar_bd = if dim_inactive {
+                    pal.card_border
+                } else {
+                    pal.accent_border()
+                };
+                let avatar_fg = if dim_inactive {
+                    weak_fg
+                } else {
+                    pal.brand_ink()
+                };
+                painter.circle_filled(ac, 9.5, avatar_bg);
+                painter.circle_stroke(ac, 9.5, Stroke::new(1.0_f32, avatar_bd));
                 painter.text(
                     ac,
                     Align2::CENTER_CENTER,
                     user.chars().next().unwrap_or('U').to_uppercase().to_string(),
                     ui_kit::ui_bold_in(ctx, ui_kit::T_SMALL),
-                    pal.info_fg,
+                    avatar_fg,
                 );
                 painter.galley(
                     egui::pos2(ac.x + 14.0, acc.center().y - name_galley.size().y / 2.0),

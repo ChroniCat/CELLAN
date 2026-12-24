@@ -86,17 +86,83 @@ pub fn image_value_sheet<'a>(
     si: usize,
     assets: &mut crate::cell_images::Assets,
 ) -> std::borrow::Cow<'a, Sheet> {
+    image_sheet(book, si, assets, None)
+}
+
+/// Like [`image_value_sheet`], for a sheet whose formulas stay live: a formula such as
+/// `IF(A2>0,DISPIMG("id",1),"")` that `keep` accepts is left alone and every photo it can show is
+/// added to `assets`. It is still frozen when a photo cannot travel under its own ID.
+pub(crate) fn image_live_sheet<'a>(
+    book: &'a crate::Workbook,
+    si: usize,
+    assets: &mut crate::cell_images::Assets,
+    keep: &dyn Fn(&str) -> bool,
+) -> std::borrow::Cow<'a, Sheet> {
+    image_sheet(book, si, assets, Some(keep))
+}
+
+/// Whether `id` in `assets` is another photo. Independent workbooks can reuse an ID.
+fn photo_id_taken(
+    assets: &crate::cell_images::Assets,
+    id: &str,
+    photo: &crate::cell_images::CellImage,
+) -> bool {
+    assets.get(id).is_some_and(|a| !std::sync::Arc::ptr_eq(&a.data, &photo.data) && a != photo)
+}
+
+/// Add the photos behind the literal IDs in `formula`, all or none.
+fn carry_photos(
+    book: &crate::Workbook,
+    formula: &str,
+    at: crate::CellRef,
+    assets: &mut crate::cell_images::Assets,
+) -> bool {
+    let mut ids = HashSet::new();
+    if !crate::cell_images::referenced_ids(formula, at.row, at.col, &mut ids) {
+        return false;
+    }
+    let photos: Vec<_> = ids.iter().filter_map(|id| book.cell_images.get_key_value(id)).collect();
+    if photos.iter().any(|(id, photo)| photo_id_taken(assets, id, photo)) {
+        return false;
+    }
+    assets.extend(photos.into_iter().map(|(id, photo)| (id.clone(), photo.clone())));
+    true
+}
+
+fn image_sheet<'a>(
+    book: &'a crate::Workbook,
+    si: usize,
+    assets: &mut crate::cell_images::Assets,
+    keep: Option<&dyn Fn(&str) -> bool>,
+) -> std::borrow::Cow<'a, Sheet> {
     let sheet = &book.sheets[si];
     let mut frozen = std::borrow::Cow::Borrowed(sheet);
+    let mut images = crate::cell_images::ImageResolver::new(book);
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     for (loc, cell) in sheet.formula_cells() {
         let Some(fr) = cell.formula_ref() else {
             continue;
         };
         let f_cow = fr.as_cow();
-        let Some(image) = crate::cell_images::resolve(book, si, loc.row, loc.col, f_cow.as_ref()) else {
+        let own_image = crate::cell_images::calls_image_function(&f_cow);
+        let live = keep.is_some_and(|keep| {
+            own_image && !crate::cell_images::is_direct_image_formula(&f_cow) && keep(&f_cow)
+        });
+        if live && carry_photos(book, &f_cow, loc, assets) {
+            continue;
+        }
+        let Some(image) = images.resolve(si, loc.row, loc.col, f_cow.as_ref()) else {
+            if live {
+                // It shows no photo now, and later it would look up an ID that means another photo here.
+                let value = cell.value().into_owned();
+                frozen.to_mut().set(loc.row, loc.col, Cell { value, formula: None });
+            }
             continue;
         };
+        // `=B1` keeps showing the picture that B1 takes along.
+        if !own_image && keep.is_some_and(|keep| keep(&f_cow)) {
+            continue;
+        }
         let expr = if image.remote {
             let height = image.height.map(|n| n.to_string()).unwrap_or_default();
             let width = image.width.map(|n| n.to_string()).unwrap_or_default();
@@ -111,12 +177,8 @@ pub fn image_value_sheet<'a>(
                 continue;
             };
             let mut id = image.source.clone();
-            // Independent workbooks can contain the same ID for unrelated photos.
             let mut suffix = 1;
-            while assets
-                .get(&id)
-                .is_some_and(|a| !std::sync::Arc::ptr_eq(&a.data, &asset.data) && a != asset)
-            {
+            while photo_id_taken(assets, &id, asset) {
                 id = format!("{}_{suffix}", image.source);
                 suffix += 1;
             }
@@ -165,7 +227,7 @@ fn snapshot_cell(
             Cell {
                 value,
                 formula: cell.formula.clone().filter(|f| {
-                    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
+                    crate::cell_images::is_frozen_image_formula(f)
                 }),
             },
         );

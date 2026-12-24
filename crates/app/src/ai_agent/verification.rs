@@ -165,6 +165,7 @@ pub(super) fn compute(
     let mut amount_units = 0_i128;
     let mut amount_cells = 0_u32;
     let mut image_bytes = 0;
+    let mut images = sheetcore::cell_images::ImageResolver::with_gallery(wb, &live.cell_images);
     let mut image_calc = None;
     let in_image_col = |c| image_col.is_none_or(|col| col == c);
     for (key, cell) in sheet.iter_rect_views((first, c1, r2, c2)) {
@@ -211,6 +212,26 @@ pub(super) fn compute(
                 invalid_images.record(r);
             }
             continue;
+        }
+        // A picture that IF, a lookup or a plain reference returns is drawn too. Any other result
+        // of such a formula is ordinary data.
+        if in_image_col(c)
+            && matches!(value.as_ref(), Value::Text(t) if !t.trim().is_empty())
+            && let Some(src) = formula
+        {
+            if sheetcore::cell_images::calls_image_function(src) {
+                image_bytes += src.len();
+                if image_bytes > MAX_IMAGE_FORMULA_BYTES {
+                    return Err("图片公式总长度超过 8 MiB，请拆分区域".into());
+                }
+            }
+            if images.resolve(si, r, c, src).is_some_and(|spec| {
+                !spec.remote
+                    && live.cell_images.get(&spec.source).is_some_and(|a| !a.data.is_empty())
+            }) {
+                row.embedded = true;
+                continue;
+            }
         }
         match value.as_ref() {
             Value::Empty | Value::Error(_) => continue,
@@ -422,6 +443,30 @@ mod tests {
         assert_eq!(actual["linked_floating_images"], 1);
         assert!(live.calc_pending);
         assert_eq!(live.sheet(0).pictures.len(), 4);
+    }
+
+    /// 画面上能看到的嵌套图片也算有图；同样写法但结果是文字的单元格仍是普通数据。
+    #[test]
+    fn verification_counts_pictures_selected_by_nested_formulas() {
+        let _env = TestEnv::new("ai-verify-nested-image");
+        let mut wb = Workbook::new_blank();
+        wb.cell_images.insert(
+            "id1".into(),
+            CellImage { data: vec![1].into(), ext: "png".into(), alt: "photo".into(), width: 1, height: 1 },
+        );
+        for (r, flag, shown) in [(0, 1.0, "photo"), (1, 0.0, "none")] {
+            put(&mut wb, r, 0, Value::Number(flag), None);
+            let formula = format!(r#"=IF(A{}=1,DISPIMG("id1",1),"none")"#, r + 1);
+            put(&mut wb, r, 1, Value::text(shown), Some(&formula));
+        }
+        put(&mut wb, 2, 1, Value::text("photo"), Some("=B1"));
+        put(&mut wb, 3, 1, Value::text("photo"), Some("=VLOOKUP(1,A1:B2,2,FALSE)"));
+        put(&mut wb, 4, 1, Value::text("none"), Some("=B2"));
+        let mut calculated = sheetcore::sync::calc_snapshot_workbook(&wb);
+        calculated.cell_images.clear();
+        let result = compute(&calculated, &wb, 0, &json!({"range":"A1:B5", "image_col":"B"})).unwrap();
+        assert_eq!(result["actual"]["embedded_rows"], 3, "{result}");
+        assert_eq!(result["actual"]["data_rows"], 3, "{result}");
     }
 
     #[test]

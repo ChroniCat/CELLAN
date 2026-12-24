@@ -17,37 +17,9 @@ use crate::model::{Cell, Value};
 /// 声明区域超过这个格数就走稀疏通道
 pub const DENSE_LIMIT: u64 = 2_000_000;
 
-const MAX_EXCEL_ROW: u32 = 1_048_576;
-const MAX_EXCEL_COL: u32 = 16_383;
-
-fn col_of(letters: &str) -> Option<u32> {
-    if letters.is_empty() || letters.len() > 3 {
-        return None;
-    }
-    let mut n: u32 = 0;
-    for ch in letters.chars() {
-        let d = ch.to_ascii_uppercase();
-        if !d.is_ascii_uppercase() {
-            return None;
-        }
-        n = n.checked_mul(26)?.checked_add(d as u32 - 'A' as u32 + 1)?;
-    }
-    let col = n.checked_sub(1)?;
-    (col <= MAX_EXCEL_COL).then_some(col)
-}
-
 /// "B12" → (11, 1)
 pub fn parse_ref(s: &str) -> Option<(u32, u32)> {
-    let i = s.bytes().take_while(u8::is_ascii_alphabetic).count();
-    let (letters, digits) = s.split_at(i);
-    if letters.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let row: u32 = digits.parse().ok()?;
-    if row == 0 || row > MAX_EXCEL_ROW {
-        return None;
-    }
-    Some((row - 1, col_of(letters)?))
+    crate::a1::parse_cell(s)
 }
 
 /// 直接从 zip 里读某个部件的声明区域（只读开头一小段）

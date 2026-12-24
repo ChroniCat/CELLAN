@@ -217,10 +217,12 @@ fn row_is_hidden(sheet: &Sheet, r: u32) -> bool {
     sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r)
 }
 
-/// 当工作表启用自动筛选或存在筛选隐藏行时，默认仅处理可见行。
+/// 当工作表启用自动筛选，或存在筛选隐藏、手动隐藏、分组折叠的行时，默认仅处理可见行。
 #[inline]
 pub fn default_visible_only(sheet: &Sheet) -> bool {
-    sheet.filter.is_some() || !sheet.hidden_rows.is_empty()
+    sheet.filter.is_some()
+        || !sheet.hidden_rows.is_empty()
+        || !sheet.hidden_rows_user.is_empty()
 }
 
 fn short_text(s: &str) -> String {
@@ -1894,6 +1896,11 @@ mod tests {
 
     #[test]
     fn h10_visible_only_skips_hidden_rows_in_delete_invert_insert_and_scope() {
+        let mut manual = Sheet::new("手动隐藏");
+        assert!(!default_visible_only(&manual));
+        manual.hidden_rows_user.insert(3);
+        assert!(default_visible_only(&manual), "手动隐藏或折叠的行默认也不能被删");
+
         let mut wb = Workbook::new_blank();
         {
             let sh = &mut wb.sheets[0];

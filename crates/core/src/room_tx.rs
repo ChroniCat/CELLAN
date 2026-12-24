@@ -539,7 +539,14 @@ impl PortableNewSheet {
 
     /// 从内存 `Sheet` 与当前 `Workbook` 样式表/图片池捕获便携快照（仅采纳真实作者输入 `authored_input`，不泄露派生溢出缓存）。
     pub fn capture(wb: &Workbook, sh: &Sheet) -> Self {
-        Self::capture_with_assets(&wb.styles, &wb.cell_images, sh)
+        // 编号由其他单元格算出的图片（如 `DISPIMG(A2,1)`）要在所属工作簿里求值才知道是哪一张。
+        let image_ids = wb
+            .sheets
+            .iter()
+            .position(|s| s.identity == sh.identity)
+            .map(|si| crate::cell_images::sheet_image_ids(wb, si).into_iter().collect())
+            .unwrap_or_default();
+        Self::capture_with_images(&wb.styles, &wb.cell_images, sh, image_ids)
     }
 
     /// Alias for [`Self::capture`] for transferring an existing sheet between workbooks.
@@ -551,6 +558,15 @@ impl PortableNewSheet {
         styles: &crate::style::StyleTable,
         cell_images_pool: &crate::cell_images::Assets,
         sh: &Sheet,
+    ) -> Self {
+        Self::capture_with_images(styles, cell_images_pool, sh, HashSet::new())
+    }
+
+    fn capture_with_images(
+        styles: &crate::style::StyleTable,
+        cell_images_pool: &crate::cell_images::Assets,
+        sh: &Sheet,
+        mut image_ids: HashSet<String>,
     ) -> Self {
         let mut coords: BTreeSet<(u32, u32)> = BTreeSet::new();
         for (k, _) in sh.iter() {
@@ -577,7 +593,6 @@ impl PortableNewSheet {
         let mut palette: Vec<(CellStyle, bool)> = Vec::new();
         let mut style_map: HashMap<u16, u16> = HashMap::new();
         let mut cells: Vec<PortableSheetCell> = Vec::new();
-        let mut image_ids: BTreeSet<String> = BTreeSet::new();
 
         for (r, c) in coords {
             let st_state = sh.input_state(r, c);
@@ -589,9 +604,7 @@ impl PortableNewSheet {
             let (value, formula) = match authored {
                 Some(cell) => {
                     if let Some(f) = cell.formula.as_deref() {
-                        if let Some(id) = extract_dispimg_id(f) {
-                            image_ids.insert(id.to_owned());
-                        }
+                        crate::cell_images::referenced_ids(f, r, c, &mut image_ids);
                         (ValueWire::Empty, Some(f.to_owned()))
                     } else {
                         (ValueWire::from(&cell.value), None)
@@ -666,6 +679,8 @@ impl PortableNewSheet {
         let merges: Vec<_> = sh.merges.iter().copied().collect();
         let filter = sh.filter.as_ref().map(OverlayFilter::capture);
         let cell_images: Vec<_> = image_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(|id| cell_images_pool.get(&id).cloned().map(|img| (id, img)))
             .collect();
@@ -982,17 +997,6 @@ impl PortableNewSheet {
     }
 }
 
-fn extract_dispimg_id(formula: &str) -> Option<&str> {
-    let upper = formula.to_ascii_uppercase();
-    let pos = upper.find("DISPIMG(")?;
-    let rest = &formula[pos + "DISPIMG(".len()..];
-    let q1 = rest.find('"')?;
-    let after = &rest[q1 + 1..];
-    let q2 = after.find('"')?;
-    let id = &after[..q2];
-    (!id.is_empty()).then_some(id)
-}
-
 /// 将整行/整列继承样式拍平到有内容的单元格上，并清空 `row_styles` / `col_styles`。
 /// 协作房间新建表与原位替换路径均以单元格显式样式为真源，不单独传输行列级样式。
 pub fn flatten_sheet_axis_styles(sh: &mut Sheet) {
@@ -1046,9 +1050,8 @@ pub fn prepare_sheets_for_room(mut sheets: Vec<Sheet>) -> anyhow::Result<Vec<She
             }
             if let Some(cell) = st_state.input
                 && let Some(f) = cell.formula.as_deref()
-                && let Some(id) = extract_dispimg_id(f)
             {
-                image_ids.insert(id.to_owned());
+                crate::cell_images::referenced_ids(f, k.row, k.col, &mut image_ids);
             }
         }
         anyhow::ensure!(
@@ -2465,9 +2468,17 @@ impl RoomTxPatch {
     }
 
     /// True for pastes that replace array formulas and for broken external links, which clients
-    /// below `PROTOCOL_GEN_PASTE_ARRAYS_LINKS` would apply only in part.
+    /// below `PROTOCOL_GEN_PASTE_ARRAYS_LINKS` would apply only in part. The same holds for new
+    /// sheets with print settings: those clients drop the page breaks and orientation.
     pub fn needs_arrays_links_gen13(&self) -> bool {
-        matches!(self, Self::ConditionalPaste(p) if p.needs_arrays_links_gen13())
+        match self {
+            Self::ConditionalPaste(p) => p.needs_arrays_links_gen13(),
+            Self::SheetTab(p) => p
+                .ops
+                .iter()
+                .any(|op| matches!(op, SheetTabOp::Insert { sheet, .. } if sheet.page.is_some())),
+            _ => false,
+        }
     }
 
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
@@ -3372,6 +3383,19 @@ mod sheet_tab_tests {
         let portable = PortableNewSheet::capture(&src_wb, &src_wb.sheets[0]);
         assert!(portable.wire_valid());
         assert_eq!(portable.page.as_ref().map(|p| &p.row_breaks), Some(&vec![6, 12]));
+
+        // Clients before Gen 13 drop `page`, so such an insert needs every member upgraded.
+        let insert = |sheet: PortableNewSheet| {
+            RoomTxPatch::SheetTab(
+                SheetTabPatch::prepare_ops(
+                    &Workbook::new_blank(),
+                    vec![SheetTabOp::Insert { index: 1, sheet: Box::new(sheet) }],
+                )
+                .unwrap(),
+            )
+        };
+        assert!(insert(portable.clone()).needs_arrays_links_gen13());
+        assert!(!insert(PortableNewSheet::blank("空表")).needs_arrays_links_gen13());
 
         // JSON wire roundtrip preserves PageSetup, and legacy JSON without `page` deserializes cleanly.
         let json = serde_json::to_string(&portable).unwrap();

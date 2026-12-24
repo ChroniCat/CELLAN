@@ -3366,6 +3366,31 @@ fn extract_top_level_style_section<'a>(xml: &'a str, tag_name: &str) -> Option<&
     None
 }
 
+/// Namespace declarations and `mc:Ignorable` of the original `<styleSheet>` root. Sections copied
+/// verbatim (`dxfs`, `tableStyles`, `colors`, `extLst`) may use prefixes such as `x:` or `xr9:`
+/// that only the root declares; without them the rebuilt part is not well-formed.
+fn style_root_namespace_attrs(xml: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key.starts_with("xmlns:") || key.ends_with(":Ignorable") {
+                        let value = attr.value.replace('"', "&quot;");
+                        let _ = write!(out, " {key}=\"{value}\"");
+                    }
+                }
+                return out;
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return out,
+            _ => {}
+        }
+    }
+}
+
 fn extract_dxfs_slice(xml: &str) -> Option<&str> {
     extract_top_level_style_section(xml, "dxfs")
 }
@@ -3850,7 +3875,12 @@ fn collect_preserved_num_fmt_ids(
         };
         let name = raw.name();
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".xml") && !lower.contains("/_rels/") && lower.contains("pivot") {
+        // Cache records hold only data, can be very large and never carry a `numFmtId`.
+        if lower.ends_with(".xml")
+            && !lower.contains("/_rels/")
+            && lower.contains("pivot")
+            && !lower.contains("pivotcacherecords")
+        {
             candidate_parts.insert(name.to_owned());
         }
     }
@@ -4108,7 +4138,11 @@ impl FreshStyles {
             + cell_xfs_xml.len()
             + dxfs_xml.len();
         let mut xml = String::with_capacity(est);
-        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"");
+        if let Some(original) = existing_styles.as_deref() {
+            xml.push_str(&style_root_namespace_attrs(original));
+        }
+        xml.push('>');
         if num_fmt_count > 0 {
             let _ = write!(xml, "<numFmts count=\"{num_fmt_count}\">");
             xml.push_str(&num_fmts_xml);
@@ -4133,6 +4167,10 @@ impl FreshStyles {
         xml.push_str(colors_xml);
         xml.push_str(ext_lst_xml);
         xml.push_str("</styleSheet>");
+        if existing_styles.is_some() {
+            // Copied sections come from the source file. Never publish a part Excel cannot parse.
+            roxmltree::Document::parse(&xml).context("重建样式表失败，原文件的样式扩展无法保留")?;
+        }
 
         let bytes = xml.into_bytes();
         let mut crc = flate2::Crc::new();
@@ -11043,6 +11081,58 @@ mod tests {
             reloaded.styles.get(reloaded.sheets[1].style_of(1, 2)).format,
             "#,##0.0"
         );
+    }
+
+    #[test]
+    fn style_compaction_keeps_prefixed_and_extension_namespaces_well_formed() {
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const XR9: &str = "http://schemas.microsoft.com/office/spreadsheetml/2016/revision9";
+        let dir = tempfile::tempdir().unwrap();
+        for prefixed in [false, true] {
+            let path = dir.path().join(format!("ns_{prefixed}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            // Same content as Excel (default namespace + `xr9:`) and as .NET tools (`x:` everywhere).
+            let body = r#"<fonts count="1"><font><sz val="11"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs><dxfs count="1"><dxf><font><b/></font></dxf></dxfs><tableStyles count="1"><tableStyle name="T1" pivot="0" count="0" xr9:uid="{00000000-0011-0000-FFFF-FFFF00000000}"/></tableStyles>"#;
+            let decl = format!(r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="xr9" xmlns:xr9="{XR9}""#);
+            let styles = if prefixed {
+                let body = body.replace("</", "\u{1}").replace('<', "<x:").replace('\u{1}', "</x:");
+                format!(r#"<x:styleSheet xmlns:x="{MAIN}" {decl}>{body}</x:styleSheet>"#)
+            } else {
+                format!(r#"<styleSheet xmlns="{MAIN}" {decl}>{body}</styleSheet>"#)
+            };
+            roxmltree::Document::parse(&styles).unwrap();
+            let mut src = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let patched = dir.path().join(format!("ns_{prefixed}_src.xlsx"));
+            let mut out = ZipWriter::new(File::create(&patched).unwrap());
+            for i in 0..src.len() {
+                let mut part = src.by_index(i).unwrap();
+                let name = part.name().to_string();
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut part, &mut data).unwrap();
+                if name == STYLES_PART {
+                    data = styles.clone().into_bytes();
+                }
+                out.start_file(name, SimpleFileOptions::default()).unwrap();
+                out.write_all(&data).unwrap();
+            }
+            out.finish().unwrap();
+
+            let mut wb = crate::xlsx::load(&patched).unwrap();
+            wb.save_compaction.styles = true;
+            wb.dirty = true;
+            wb.sheets[0].set(1, 0, crate::Cell { value: Value::Number(2.0), formula: None });
+            crate::xlsx::save_atomic(&patched, &wb).unwrap();
+            let saved =
+                String::from_utf8(crate::xlsx::read_part(&patched, STYLES_PART).unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&saved)
+                .unwrap_or_else(|e| panic!("prefixed={prefixed}: {e}\n{saved}"));
+            let find = |name: &str| doc.descendants().find(|n| n.has_tag_name((MAIN, name)));
+            assert!(find("dxf").is_some(), "{saved}");
+            assert!(find("tableStyle").unwrap().attribute((XR9, "uid")).is_some(), "{saved}");
+            assert_eq!(crate::xlsx::load(&patched).unwrap().sheets[0].value(1, 0), Value::Number(2.0));
+        }
     }
 
     #[test]

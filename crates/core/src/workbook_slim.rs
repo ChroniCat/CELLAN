@@ -1370,11 +1370,16 @@ fn compute_template_protected_bounds(
             }
         }
     }
+    // 失控的那一段不保护，但它前面隔着空行、紧邻正文的小块模板仍要保留。
+    let mut rows_before_last_gap: u32 = 0;
     let mut last_visible_row_offset: Option<u32> = None;
     let mut blank_row_run: u32 = 0;
     let mut row_runaway = false;
     for (idx, &v) in row_has_visible.iter().enumerate() {
         if v {
+            if blank_row_run > 0 {
+                rows_before_last_gap = last_visible_row_offset.unwrap_or(0);
+            }
             blank_row_run = 0;
             if idx as u32 >= TEMPLATE_ROW_GRACE {
                 row_runaway = true;
@@ -1390,7 +1395,7 @@ fn compute_template_protected_bounds(
     }
     // 超过 TEMPLATE_ROW_GRACE 的可见边框行视为失控整列刷格式（不保护）
     let mut kept_template_rows = if row_runaway {
-        0
+        rows_before_last_gap
     } else {
         last_visible_row_offset.unwrap_or(0)
     };
@@ -1464,11 +1469,15 @@ fn compute_template_protected_bounds(
             }
         }
     }
+    let mut cols_before_last_gap: u32 = 0;
     let mut last_visible_col_offset: Option<u32> = None;
     let mut blank_col_run: u32 = 0;
     let mut col_runaway = false;
     for (idx, &v) in col_has_visible.iter().enumerate() {
         if v {
+            if blank_col_run > 0 {
+                cols_before_last_gap = last_visible_col_offset.unwrap_or(0);
+            }
             blank_col_run = 0;
             if idx as u32 >= TEMPLATE_COL_GRACE {
                 col_runaway = true;
@@ -1483,7 +1492,7 @@ fn compute_template_protected_bounds(
         }
     }
     let mut kept_template_cols = if col_runaway {
-        0
+        cols_before_last_gap
     } else {
         last_visible_col_offset.unwrap_or(0)
     };
@@ -1959,6 +1968,14 @@ impl<'a> NameRefCollector<'a> {
                     );
                     bound_locals.truncate(base);
                     return;
+                }
+                // HYPERLINK("#名称", …) 跳转到工作簿内的名称，删掉名称链接就失效。
+                if short.eq_ignore_ascii_case("HYPERLINK")
+                    && let Some(Node::Text(lit)) = args.first()
+                    && let Some(target) = lit.trim().strip_prefix('#')
+                    && !target.is_empty()
+                {
+                    self.mark_name_hit(from_name_idx, target, sheet_ctx, false);
                 }
                 if short.eq_ignore_ascii_case("INDIRECT") {
                     self.has_indirect = true;
@@ -3889,6 +3906,44 @@ mod tests {
         assert_eq!(crate::formula::eval_cell(&wb, 0, 1, 0), crate::formula::FValue::number(6.0));
         assert_eq!(crate::formula::eval_cell(&wb, 0, 2, 0), crate::formula::FValue::number(42.0));
         assert_eq!(crate::formula::eval_cell(&wb, 0, 3, 0), crate::formula::FValue::number(7.0));
+    }
+
+    #[test]
+    fn slim_keeps_signature_block_when_distant_borders_run_away() {
+        let mut wb = Workbook::new_blank();
+        let bordered = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([200, 220, 240]),
+            ..Default::default()
+        });
+        let sh = &mut wb.sheets[0];
+        for r in 0..10 {
+            sh.set(r, 0, Cell { value: Value::Number(1.0), formula: None });
+        }
+        // A blank row, a small form, another gap, then thousands of filled rows.
+        sh.set_style_rect(11, 0, 14, 0, bordered);
+        sh.set_style_rect(17, 0, 9_000, 0, bordered);
+        let report = &analyze_workbook(&wb, None).sheet_reports[0];
+        let (row, _) = report.protected_bounds.unwrap();
+        assert!((14..17).contains(&row), "{:?}", report.protected_bounds);
+        assert!(report.ghost_style_cells > 0);
+    }
+
+    #[test]
+    fn slim_keeps_names_reached_by_hyperlink_formulas() {
+        let mut wb = Workbook::new_blank();
+        wb.names.push(("GoHere".into(), None, "=Sheet1!$C$3".into()));
+        wb.names.push(("Unused".into(), None, "=Sheet1!$C$4".into()));
+        wb.sheets[0].name = "Sheet1".into();
+        wb.sheets[0].set(0, 0, Cell {
+            value: Value::text("跳转"),
+            formula: Some("=HYPERLINK(\"#GoHere\",\"跳转\")".into()),
+        });
+        let names: Vec<_> = analyze_workbook(&wb, None)
+            .unreferenced_names
+            .iter()
+            .map(|n| n.name.clone())
+            .collect();
+        assert_eq!(names, ["Unused"]);
     }
 
     #[test]

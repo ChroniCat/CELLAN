@@ -325,13 +325,14 @@ fn home_settings_end_to_end_accent_language_paper_density_and_compact_ribbon() {
         full_grid_top - compact_grid_top
     );
 
-    // 7f. Tabular monospace zoom readout in status bar.
+    // 7f. Tabular numeral zoom readout in status bar (`cell-tabular` when installed, Monospace fallback).
     let wb_texts = collect_all_texts(&out_wb);
+    let tabular_fam = crate::system_fonts::tabular_family();
     assert!(
-        wb_texts
-            .iter()
-            .any(|(s, fam, _)| s == "100%" && *fam == egui::FontFamily::Monospace),
-        "status bar zoom percentage must render with tabular Monospace font"
+        wb_texts.iter().any(|(s, fam, _)| {
+            s == "100%" && (*fam == tabular_fam || *fam == egui::FontFamily::Monospace)
+        }),
+        "status bar zoom percentage must render with tabular numeral font"
     );
 
     // Restore global defaults cleanly.
@@ -1674,11 +1675,12 @@ fn status_bar_zoom_popover_presets_custom_input_fit_selection_and_guards_e2e() {
     let _ = step(&mut app, Vec::new());
     let out_base = step(&mut app, Vec::new());
     assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+    let tabular_fam = crate::system_fonts::tabular_family();
     assert!(
-        collect_all_texts(&out_base)
-            .iter()
-            .any(|(s, fam, _)| s == "100%" && *fam == egui::FontFamily::Monospace),
-        "status bar zoom percentage must remain tabular Monospace"
+        collect_all_texts(&out_base).iter().any(|(s, fam, _)| {
+            s == "100%" && (*fam == tabular_fam || *fam == egui::FontFamily::Monospace)
+        }),
+        "status bar zoom percentage must remain tabular numeral font"
     );
     let zoom_trigger = find_a11y_btn_center(&out_base, "缩放比例");
     let _ = step(&mut app, click_events(zoom_trigger));
@@ -1703,10 +1705,10 @@ fn status_bar_zoom_popover_presets_custom_input_fit_selection_and_guards_e2e() {
     assert!(!ctx.memory(|m| m.has_focus(frame_pipeline::zoom_popover_input_id())));
     assert_eq!(app.sel, (0, 0));
     assert!(
-        collect_all_texts(&out_after_150)
-            .iter()
-            .any(|(s, fam, _)| s == "150%" && *fam == egui::FontFamily::Monospace),
-        "status bar zoom readout must update to 150% in tabular Monospace"
+        collect_all_texts(&out_after_150).iter().any(|(s, fam, _)| {
+            s == "150%" && (*fam == tabular_fam || *fam == egui::FontFamily::Monospace)
+        }),
+        "status bar zoom readout must update to 150% in tabular numeral font"
     );
 
     // 3. Re-open popover -> immediately type "135" + Enter (select-all replaces "150", no Enter leak to grid).
@@ -1915,4 +1917,331 @@ fn status_bar_zoom_popover_presets_custom_input_fit_selection_and_guards_e2e() {
     let reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
     assert_eq!(reloaded.sheet(0).zoom_scale, 135);
     assert_eq!(reloaded.sheet(1).zoom_scale, 200);
+}
+
+struct WindowFocusGuard;
+impl Drop for WindowFocusGuard {
+    fn drop(&mut self) {
+        crate::win_chrome::set_test_window_focused(None);
+    }
+}
+
+fn has_mesh_rect_color(out: &egui::FullOutput, target: Color32) -> bool {
+    fn walk(shape: &egui::epaint::Shape, target: Color32) -> bool {
+        match shape {
+            egui::epaint::Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == target),
+            egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, target)),
+            _ => false,
+        }
+    }
+    out.shapes.iter().any(|cs| walk(&cs.shape, target))
+}
+
+fn has_line_segment_color(out: &egui::FullOutput, target: Color32) -> bool {
+    fn walk(shape: &egui::epaint::Shape, target: Color32) -> bool {
+        match shape {
+            egui::epaint::Shape::LineSegment { stroke, .. } => stroke.color == target,
+            egui::epaint::Shape::Path(p) => {
+                p.stroke.color == egui::epaint::ColorMode::Solid(target)
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, target)),
+            _ => false,
+        }
+    }
+    out.shapes.iter().any(|cs| walk(&cs.shape, target))
+}
+
+#[test]
+fn ui_craft_headers_accent_edges_hover_select_all_and_resize_guide() {
+    let _env = test_env::TestEnv::new("ui-craft-headers-resize");
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    ui_kit::apply_theme(&ctx);
+    theme::apply_app_theme_and_accent(&ctx, theme::AppTheme::Light, theme::AppAccent::Cobalt);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.sel = (1, 1);
+    app.sel_end = (2, 2);
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 760.0));
+    let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let preview = frame_pipeline::update_phase3_top_chrome_and_formula_bar(app, ctx);
+                frame_pipeline::update_phase4_status_bar_and_sidebars(app, ctx);
+                let _ = frame_pipeline::update_phase5_central_grid_and_chrome_sync(app, ctx, preview);
+            },
+        )
+    };
+
+    let pal = theme::palette();
+    let out1 = run(&mut app, Vec::new());
+    // Selected headers emit batched 2px accent indicator rectangles inside the header accent mesh.
+    assert!(
+        has_mesh_rect_color(&out1, pal.accent),
+        "selected row/column headers must emit batched 2px accent indicator bars"
+    );
+
+    // Selected column B ("B") uses Medium weight family while unselected column D ("D") uses regular latin.
+    let pane = app.interaction.last_pane;
+    let header_band = Rect::from_min_size(pane, Vec2::new(1280.0, HEAD_H));
+    let find_header_fam = |out: &egui::FullOutput, label: &str| -> Option<egui::FontFamily> {
+        fn walk(
+            shape: &egui::epaint::Shape,
+            label: &str,
+            band: Rect,
+            found: &mut Option<egui::FontFamily>,
+        ) {
+            if found.is_some() {
+                return;
+            }
+            match shape {
+                egui::epaint::Shape::Text(t)
+                    if t.galley.text() == label && band.contains(t.pos) =>
+                {
+                    *found = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.font_id.family.clone());
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, label, band, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for cs in &out.shapes {
+            walk(&cs.shape, label, header_band, &mut found);
+        }
+        found
+    };
+    assert_eq!(find_header_fam(&out1, "B"), Some(ui_kit::medium_in(&ctx, 12.0).family));
+    assert_eq!(find_header_fam(&out1, "D"), Some(egui::FontFamily::Name("latin".into())));
+
+    // Hovering an unselected column header highlights it with `hover_on_page`.
+    let col_d_pos = egui::pos2(pane.x + HEAD_W + 72.0 * 3.5, pane.y + HEAD_H * 0.5);
+    let out_hov = run(&mut app, vec![egui::Event::PointerMoved(col_d_pos)]);
+    assert!(
+        has_filled_rect_covering(&out_hov, pal.hover_on_page, col_d_pos),
+        "hovering an unselected column header must paint hover_on_page highlight"
+    );
+
+    // Selecting the entire sheet highlights the top-left Select-All corner with `header_sel`.
+    app.sel = (0, 0);
+    app.sel_end = (1_048_575, 16_383);
+    let corner_pt = egui::pos2(pane.x + HEAD_W * 0.5, pane.y + HEAD_H * 0.5);
+    let out_all = run(&mut app, Vec::new());
+    assert!(
+        has_filled_rect_covering(&out_all, pal.header_sel, corner_pt),
+        "Select-All state must highlight top-left corner with header_sel"
+    );
+
+    // Active column resize drag paints a dashed vertical accent guide line across the grid.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let col0_edge = pane.x + HEAD_W + 72.0;
+    app.interaction.col_drag = Some(AxisDrag {
+        anchor: 0,
+        targets: std::sync::Arc::from([(0u32, 72.0f32)]),
+        preview: None,
+        start_pos: col0_edge,
+        start_size: 72.0,
+        unhiding: false,
+    });
+    let drag_pos = egui::pos2(col0_edge + 24.0, pane.y + HEAD_H * 0.5);
+    let out_drag = run(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(drag_pos),
+            egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        has_line_segment_color(&out_drag, pal.accent),
+        "active column resize drag must paint a dashed accent guide line"
+    );
+    app.interaction.col_drag = None;
+}
+
+#[test]
+fn ui_craft_inactive_window_titlebar_dimming_and_hc_exemption() {
+    let _env = test_env::TestEnv::new("ui-craft-titlebar-focus");
+    let _guard = WindowFocusGuard;
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    ui_kit::apply_theme(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 760.0));
+    let draw_title = |app: &mut SheetApp| -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                app.draw_title_bar_with_mica(ctx, false);
+            },
+        )
+    };
+
+    // Light theme: focused titlebar paints active tab accent bar; unfocused dims it to card_border.
+    theme::apply_app_theme_and_accent(&ctx, theme::AppTheme::Light, theme::AppAccent::Cobalt);
+    let pal = theme::palette();
+    crate::win_chrome::set_test_window_focused(Some(true));
+    let out_focused = draw_title(&mut app);
+    assert!(
+        has_line_segment_color(&out_focused, pal.accent),
+        "focused titlebar must paint active tab accent indicator"
+    );
+
+    crate::win_chrome::set_test_window_focused(Some(false));
+    let out_unfocused = draw_title(&mut app);
+    assert!(
+        !has_line_segment_color(&out_unfocused, pal.accent),
+        "unfocused titlebar must dim active tab accent indicator away from full accent"
+    );
+    assert!(
+        has_line_segment_color(&out_unfocused, pal.card_border),
+        "unfocused titlebar active tab bar must fall back to muted card_border"
+    );
+
+    // HighContrast must NEVER dim titlebar accent/text even when unfocused.
+    theme::apply_app_theme_and_accent(&ctx, theme::AppTheme::HighContrast, theme::AppAccent::Cobalt);
+    let hc_pal = theme::palette();
+    crate::win_chrome::set_test_window_focused(Some(false));
+    let out_hc = draw_title(&mut app);
+    assert!(
+        has_line_segment_color(&out_hc, hc_pal.accent),
+        "HighContrast titlebar must keep full accent indicator even when unfocused"
+    );
+
+    theme::apply_app_theme_and_accent(&ctx, theme::AppTheme::Light, theme::AppAccent::Cobalt);
+}
+
+#[test]
+fn ui_craft_dark_specular_ribbon_toggles_scroll_tooltips_and_status_tabular() {
+    let _env = test_env::TestEnv::new("ui-craft-dark-toggles-tooltips");
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    ui_kit::apply_theme(&ctx);
+
+    // 1. Unified scrollbar & tooltip rhythm defaults.
+    let style = ctx.style();
+    assert_eq!(style.spacing.scroll.bar_width, 6.0);
+    assert!(!style.spacing.scroll.floating);
+    assert!(style.interaction.show_tooltips_only_when_still);
+    assert!((style.interaction.tooltip_delay - 0.42).abs() < 1e-4);
+    assert!((style.interaction.tooltip_grace_time - 0.25).abs() < 1e-4);
+
+    // 2. Shortcut extraction splits real shortcuts cleanly and ignores normal parenthetical notes.
+    assert_eq!(ui_kit::split_tip_shortcut("保存 (Ctrl+S)"), ("保存", Some("Ctrl+S"), None));
+    assert_eq!(
+        ui_kit::split_tip_shortcut("格式刷（Ctrl+Shift+C）\n复制选区格式"),
+        ("格式刷", Some("Ctrl+Shift+C"), Some("复制选区格式"))
+    );
+    assert_eq!(ui_kit::split_tip_shortcut("货币 (人民币)"), ("货币 (人民币)", None, None));
+
+    // 3. Dark top specular hairline emits ONLY in Dark theme (never Light / EyeCare / HighContrast).
+    let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), Vec2::new(240.0, 120.0));
+    for theme in theme::AppTheme::ALL {
+        theme::apply_app_theme_and_accent(&ctx, theme, theme::AppAccent::Cobalt);
+        let pal = theme::palette();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui_kit::paint_dark_top_specular(ui.painter(), rect, 8.0, pal, 1.0);
+            });
+        });
+        let has_spec = has_line_segment_color(&out, Color32::from_white_alpha(20));
+        assert_eq!(
+            has_spec,
+            theme == theme::AppTheme::Dark,
+            "top specular hairline must appear exclusively in Dark theme (theme={theme:?})"
+        );
+    }
+
+    // 4. Ribbon toggle button ON state paints accent_tint + accent_border instead of flat neutral pressed gray.
+    theme::apply_app_theme_and_accent(&ctx, theme::AppTheme::Light, theme::AppAccent::Cobalt);
+    let pal = theme::palette();
+    let out_toggle = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = ui_kit::text_toggle(ui, "B", true, "加粗 (Ctrl+B)", true, false, false);
+        });
+    });
+    assert!(
+        has_filled_rect_color(&out_toggle, pal.accent_tint, 100.0),
+        "active ribbon toggle button must fill with accent_tint"
+    );
+
+    // 5. Status bar stats render numeric values with tabular numeral font while labels stay proportional.
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.sheet_mut(0).set(
+        0,
+        0,
+        sheetcore::model::Cell {
+            value: sheetcore::model::Value::Number(125.0),
+            formula: None,
+        },
+    );
+    app.wb.sheet_mut(0).set(
+        1,
+        0,
+        sheetcore::model::Cell {
+            value: sheetcore::model::Value::Number(275.0),
+            formula: None,
+        },
+    );
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 760.0));
+    let out_stats = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            frame_pipeline::update_phase4_status_bar_and_sidebars(&mut *app, ctx);
+        },
+    );
+    let tabular_fam = crate::system_fonts::tabular_family();
+    let stat_has_tabular = out_stats.shapes.iter().any(|cs| {
+        fn has_tab(s: &egui::epaint::Shape, tab: &egui::FontFamily) -> bool {
+            match s {
+                egui::epaint::Shape::Text(t) => {
+                    t.galley.text().contains("400")
+                        && t.galley.job.sections.iter().any(|sec| {
+                            sec.format.font_id.family == *tab
+                                || sec.format.font_id.family == egui::FontFamily::Monospace
+                        })
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|x| has_tab(x, tab)),
+                _ => false,
+            }
+        }
+        has_tab(&cs.shape, &tabular_fam)
+    });
+    assert!(
+        stat_has_tabular,
+        "status bar selection stats must render numeric values with tabular numeral font"
+    );
 }

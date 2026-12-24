@@ -184,6 +184,50 @@ pub(super) struct SplitPanel {
     work: (usize, usize),
 }
 
+/// 协作副本没有主持人的打开密码，直接导出的文件只能是明文。
+pub(super) fn host_password_unavailable(book: &Workbook) -> bool {
+    book.host_has_open_password && !book.has_open_password()
+}
+
+/// 直接导出多个文件前说明是否加密；只能导出明文时要求勾选确认。
+pub(super) fn export_password_notice(ui: &mut egui::Ui, book: &Workbook, confirmed: &mut bool) {
+    if book.has_open_password() {
+        ui_kit::state_banner(
+            ui,
+            ui_kit::StateKind::Info,
+            pick(
+                "导出文件将沿用当前打开密码加密",
+                "Exported files will keep the open password",
+            ),
+            pick(
+                "每个导出的 .xlsx 文件都会自动使用当前工作簿的打开密码加密保存。",
+                "Each exported .xlsx file will be encrypted with this workbook's open password.",
+            ),
+        );
+    } else if host_password_unavailable(book) {
+        ui_kit::state_banner(
+            ui,
+            ui_kit::StateKind::Warn,
+            pick(
+                "直接导出文件将以明文保存（不含打开密码）",
+                "Exported files will be saved without an open password",
+            ),
+            pick(
+                "主持人的原工作簿设有打开密码，但协作副本不含该密码，导出的独立文件无法加密。",
+                "The host workbook has an open password that guest copies do not hold, so exported files will be unencrypted.",
+            ),
+        );
+        ui_kit::checkbox(
+            ui,
+            confirmed,
+            pick(
+                "我已知晓导出的独立文件不含打开密码，仍要继续导出",
+                "I understand exported files will be unencrypted and want to continue",
+            ),
+        );
+    }
+}
+
 impl SplitPanel {
     pub(super) fn new(source: u64, active: (u32, u32), folder: Option<PathBuf>) -> Self {
         Self {
@@ -325,15 +369,16 @@ impl SplitPanel {
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
-        let Some((_, sh)) = view.sheet(self.source) else { return };
-        let (sheet, styles, sys) = (sh.clone(), view.book.styles.clone(), view.book.date_system);
+        let Some((index, _)) = view.sheet(self.source) else { return };
+        let (book, recalc) = (view.book.clone(), view.recalc);
         let request = key.request.clone();
         #[cfg(test)]
         {
             self.work.1 += 1;
         }
         let job = SplitJob::spawn(move |ctl| {
-            sheet_split::plan_split(&sheet, &styles, sys, &request, ctl)
+            let (book, sheet) = sheet_split::prepare_source(book, index, recalc);
+            sheet_split::plan_split(&sheet, &book.styles, book.date_system, &request, ctl)
         });
         self.planning = Some((key, job));
     }
@@ -384,9 +429,7 @@ impl SplitPanel {
     }
 
     fn needs_plaintext_export_confirm(&self, view: &SplitView<'_>) -> bool {
-        self.target == SplitTarget::Files
-            && view.book.host_has_open_password
-            && !view.book.has_open_password()
+        self.target == SplitTarget::Files && host_password_unavailable(view.book)
     }
 
     /// 选中的组数，以及为什么现在不能执行。
@@ -871,41 +914,7 @@ impl SplitPanel {
                     ui.label(crate::small_dialogs::elide_middle(&path, 48)).on_hover_text(&path);
                 }
             });
-            if view.book.has_open_password() {
-                ui_kit::state_banner(
-                    ui,
-                    ui_kit::StateKind::Info,
-                    pick(
-                        "导出文件将沿用当前打开密码加密",
-                        "Exported files will keep the open password",
-                    ),
-                    pick(
-                        "每组导出的 .xlsx 文件都会自动使用当前工作簿的打开密码加密保存。",
-                        "Each exported .xlsx file will be encrypted with this workbook's open password.",
-                    ),
-                );
-            } else if self.needs_plaintext_export_confirm(view) {
-                ui_kit::state_banner(
-                    ui,
-                    ui_kit::StateKind::Warn,
-                    pick(
-                        "直接导出文件将以明文保存（不含打开密码）",
-                        "Exported files will be saved without an open password",
-                    ),
-                    pick(
-                        "主持人的原工作簿设有打开密码，但协作副本不含该密码，直接导出独立文件无法加密。如需保护，请改为输出到「新工作簿」后再加密保存。",
-                        "The host workbook has an open password that guest copies do not hold, so exported files will be unencrypted. Output to New Workbook if you want to set a password before saving.",
-                    ),
-                );
-                ui_kit::checkbox(
-                    ui,
-                    &mut self.confirm_plaintext_export,
-                    pick(
-                        "我已知晓导出的独立文件不含打开密码，仍要继续导出",
-                        "I understand exported files will be unencrypted and want to continue",
-                    ),
-                );
-            }
+            export_password_notice(ui, view.book, &mut self.confirm_plaintext_export);
         } else if self.target == SplitTarget::Workbook
             && view.book.host_has_open_password
             && !view.book.has_open_password()

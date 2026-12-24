@@ -51,7 +51,17 @@ fn anchor_of(sheet: &Sheet, pos: (u32, u32)) -> (u32, u32) {
 }
 
 fn is_formula_hidden(wb: &Workbook, sheet: &Sheet, r: u32, c: u32) -> bool {
-    sheet.protection.is_some() && wb.styles.get(sheet.style_of(r, c)).hidden
+    formula_hidden(&wb.styles, sheet, r, c)
+}
+
+/// 受保护工作表上勾选了「隐藏公式」的单元格：只能给出结果，公式不得发给 AI。
+pub(crate) fn formula_hidden(
+    styles: &sheetcore::style::StyleTable,
+    sheet: &Sheet,
+    r: u32,
+    c: u32,
+) -> bool {
+    sheet.protection.is_some() && styles.get(sheet.style_of(r, c)).hidden
 }
 
 fn is_unsafe_control_char(ch: char) -> bool {

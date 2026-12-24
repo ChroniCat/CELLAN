@@ -12,6 +12,7 @@
 //!    文本拼接（可选分隔符与去重）、取第一条），可选行/列合计（可加聚合写实时 `=SUM(...)` 公式，
 //!    非可加聚合写整体汇总结果）、空值填 0、列顺序控制与列爆炸保护。
 
+use crate::cell_images::{is_frozen_image_formula as is_image_formula, view_is_blank};
 use crate::display::excel_autofit_chars_styled;
 use crate::formula::Node;
 use crate::layout::col_width_to_px;
@@ -1702,18 +1703,17 @@ pub struct BuiltReshape {
 
 /// 在后台线程快照上规划预览（需要时先重算待处理公式）。
 pub fn plan_on_snapshot(
-    mut book: Workbook,
+    book: Workbook,
     sheet_index: usize,
     recalc: bool,
     req: &ReshapeRequest,
     ctl: &SplitControl,
 ) -> Result<ReshapePreview> {
     ensure!(sheet_index < book.sheets.len(), "所选工作表已被删除");
-    if recalc {
-        crate::formula::recalc_all(&mut book);
-    }
+    // 与生成结果时用同一份冻结过图片的源表，预览的行数才会和结果一致。
+    let (book, source) = prepare_source(book, sheet_index, recalc);
     check_cancelled(ctl)?;
-    let sh = &book.sheets[sheet_index];
+    let sh = &source;
     match req {
         ReshapeRequest::Unpivot(r) => {
             plan_unpivot(sh, &book.styles, book.date_system, r, ctl).map(ReshapePreview::Unpivot)
@@ -1827,20 +1827,6 @@ fn sanitize_sheet_name(raw: &str, fallback: &str) -> String {
     } else {
         cleaned.to_owned()
     }
-}
-
-fn view_is_blank(view: &CellView<'_>) -> bool {
-    if view.formula_cow().is_some_and(|f| is_image_formula(&f)) {
-        return false;
-    }
-    match view.as_str() {
-        Some(s) => s.trim().is_empty(),
-        None => view.value_is_empty(),
-    }
-}
-
-fn is_image_formula(f: &str) -> bool {
-    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
 }
 
 fn read_snapshot_cell(sh: &Sheet, row: u32, col: u32) -> Cell {

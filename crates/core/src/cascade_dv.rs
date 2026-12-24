@@ -216,43 +216,7 @@ pub struct CascadeValidationDelta {
 
 /// Parse a single A1 cell address (ignoring `$` and surrounding whitespace) into 0-based `(row, col)`.
 pub fn parse_a1_cell(text: &str) -> Option<(u32, u32)> {
-    let s = text.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut saw_col = false;
-    let mut saw_row = false;
-    for b in s.bytes() {
-        if b == b'$' {
-            continue;
-        }
-        if b.is_ascii_alphabetic() {
-            if saw_row {
-                return None;
-            }
-            saw_col = true;
-            col = col
-                .checked_mul(26)?
-                .checked_add((b.to_ascii_uppercase() - b'A' + 1) as u32)?;
-            if col > MAX_COLS {
-                return None;
-            }
-        } else if b.is_ascii_digit() {
-            saw_row = true;
-            row = row.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-            if row > MAX_ROWS {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    if !saw_col || !saw_row || col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_ignoring_dollar(text.trim())
 }
 
 /// Parse an A1 range such as `A1:C50`, `$E$2:$E$100`, or single cell `B2` into normalized 0-based `(r1, c1, r2, c2)`.
@@ -1856,7 +1820,14 @@ impl CascadeValidationDelta {
                 .position(|s| s.identity == self.target_sheet_id)
                 .unwrap_or(0)
                 .min(wb.sheets.len().saturating_sub(1));
-            Some((live_target, 0, 0))
+            // 停在规则所在位置，不要跳到 A1。
+            let (row, col) = self
+                .dv_after
+                .iter()
+                .find(|d| !self.dv_before.contains(d))
+                .and_then(|d| d.ranges.first())
+                .map_or((0, 0), |&(r1, c1, _, _)| (r1, c1));
+            Some((live_target, row, col))
         } else {
             None
         };
@@ -1978,7 +1949,8 @@ pub fn is_cascade_parent_cell(wb: &Workbook, si: usize, pr: u32, pc: u32) -> boo
         let expr = dv.f1.trim().trim_start_matches('=').trim();
         if expr.is_empty()
             || crate::dv::inline_list_literal(&dv.f1).is_some()
-            || (!dv.cascade_clear && !expr.contains('('))
+            // 向导生成的来源公式都引用 `_LD<n>_` 名称；用户自己写的 INDIRECT 规则不改变录入方式。
+            || (!dv.cascade_clear && !expr.contains("_LD"))
         {
             continue;
         }
@@ -2843,14 +2815,14 @@ mod tests {
             "H18: direct CascadeValidationDelta::replay must enforce workbook lock_structure"
         );
 
-        // Unlock workbook structure -> Undo succeeds and returns M9 `fx.new_focus` = (1, 0, 0)!
+        // Unlock workbook structure -> Undo succeeds and returns M9 `fx.new_focus` = (1, 1, 4)!
         wb.protection = None;
         let undone = undo
             .undo_workbook(&mut wb, |_, _, _, _| true)
             .expect("undo must succeed once unlocked");
         assert_eq!(
             undone.focus,
-            (1, 0, 0),
+            (1, 1, 4),
             "M9: TxDelta::CascadeValidation undo must forward fx.new_focus for live target sheet"
         );
         assert_eq!(wb.sheets.len(), 2);

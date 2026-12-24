@@ -6422,8 +6422,20 @@ impl WorkbookTx {
                 }
                 // 原位保留工作表身份、BIFF8 原槽位与精确名称，防止破坏跨表公式/透视表源引用/切片器/视图与 .xls 原包保存。
                 sheet.identity = target_id;
-                sheet.biff8_origin = wb.sheets[index].biff8_origin;
                 sheet.name = wb.sheets[index].name.clone();
+                let old = &wb.sheets[index];
+                if old.biff8_origin.is_some() {
+                    // .xls 原位保存不能改默认行高列宽，沿用原表的值。
+                    sheet.rows.set_default(old.rows.default_size());
+                    sheet.cols.set_default(old.cols.default_size());
+                    // 其余元数据也相同才能继续占用原槽位，否则按删旧建新保存。
+                    sheet.biff8_origin = old
+                        .biff8_origin
+                        .filter(|_| crate::xlsx::same_biff8_unchanged_metadata(old, &sheet));
+                } else {
+                    // 新表的“未改动”标记与原文件部件无关，保存时必须整表重写。
+                    crate::xlsx::rewrite_shared_sheet(&mut sheet);
+                }
                 let old_sheet = std::mem::replace(&mut wb.sheets[index], *sheet);
                 wb.calc_pending_sheets.remove(&index);
                 wb.dirty = true;
@@ -10112,6 +10124,8 @@ mod tests {
         wb.sheets[0].name = "工作表目录".into();
         wb.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
         wb.sheets[0].biff8_origin = Some(([9u8; 32], 0));
+        // .xls sheets have their own default row height, which an in-place save cannot change.
+        wb.sheets[0].rows.set_default(19.0);
         let orig_id = wb.sheets[0].identity;
         wb.sheets.push(Sheet::new("明细"));
 
@@ -10158,6 +10172,7 @@ mod tests {
 
         assert_eq!(wb.sheets[0].identity, orig_id);
         assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].rows.default_size(), 19.0);
         assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
 
         // Protecting the replaced sheet afterwards MUST block Undo so Ctrl+Z cannot unprotect/overwrite it!
@@ -10187,6 +10202,82 @@ mod tests {
         assert_eq!(wb.sheets[0].identity, orig_id);
         assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
         assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+    }
+
+    /// The replacement is a new sheet: neither format may write it as if it still matched the
+    /// original part. Covers replace, save, undo and saving again.
+    #[test]
+    fn h8_replaced_sheet_survives_native_xls_and_xlsx_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let xls = dir.path().join("book.xls");
+        std::fs::copy(fixtures.join("xls-m0/wps_invoice_ledger.xls"), &xls).unwrap();
+        let xlsx = dir.path().join("book.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        seed.sheets[0].rows.set(3, 55.0);
+        seed.sheets[0].merges.merge_range(4, 0, 5, 1);
+        seed.sheets[0].merges_dirty = true;
+        crate::xlsx::save_atomic(&xlsx, &seed).unwrap();
+
+        // The real case: a sheet directory that was added earlier and is now rebuilt.
+        let mut ledger = crate::xlsx::load(&xls).unwrap();
+        let mut directory = Sheet::new("目录");
+        directory.set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        directory.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+        ledger.sheets.push(directory);
+        crate::xlsx::save_atomic(&xls, &ledger).unwrap();
+
+        for path in [xls, xlsx] {
+            let mut wb = crate::xlsx::load(&path).unwrap();
+            let native = wb.biff8_source.is_some();
+            let at = wb.sheets.len() - 1;
+            assert_eq!(wb.sheets[at].biff8_origin.is_some(), native);
+            let original = wb.sheets[at].value(0, 0);
+            let mut repl = Sheet::new(&wb.sheets[at].name);
+            repl.set(0, 0, Cell { value: Value::text("新"), formula: None });
+            repl.rows.set(2, 40.0);
+            let mut undo = crate::undo::UndoStack::new();
+            undo.push_tx(
+                WorkbookTx::execute(
+                    &mut wb,
+                    TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                        index: at,
+                        sheet: Box::new(repl),
+                    }),
+                    (0, 0, 0),
+                )
+                .unwrap(),
+            );
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            receipt.adopt_document(&mut wb, &path, true);
+            let saved = crate::xlsx::load(&path).unwrap();
+            assert_eq!(saved.biff8_source.is_some(), native, "{}", path.display());
+            assert_eq!(saved.sheets[at].value(0, 0), Value::text("新"));
+            assert_eq!(saved.sheets[at].iter().count(), 1, "old cells must be gone");
+            assert!(saved.sheets[at].merges.is_empty());
+            assert_eq!(saved.sheets[at].rows.custom_size_at(3), None);
+
+            assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+                .unwrap_or_else(|e| panic!("undo {}: {e:#}", path.display()));
+            receipt.adopt_document(&mut wb, &path, true);
+            let restored = crate::xlsx::load(&path).unwrap();
+            assert_eq!(restored.sheets[at].value(0, 0), original, "{}", path.display());
+            if !native {
+                assert_eq!(restored.sheets[at].merges.iter().count(), 1);
+                assert_eq!(restored.sheets[at].rows.custom_size_at(3), Some(55.0));
+            }
+
+            // The other direction: undo was saved, now redo.
+            assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+            crate::xlsx::save_atomic(&path, &wb)
+                .unwrap_or_else(|e| panic!("redo {}: {e:#}", path.display()));
+            let redone = crate::xlsx::load(&path).unwrap();
+            assert_eq!(redone.sheets[at].value(0, 0), Value::text("新"));
+            assert_eq!(redone.sheets[at].iter().count(), 1);
+        }
     }
 
     #[test]

@@ -1017,7 +1017,7 @@ pub(super) fn only_drops_rich_text(before: &RichText, after: &RichText) -> bool 
 
 type RichText = crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>;
 
-fn same_biff8_unchanged_metadata(
+pub(crate) fn same_biff8_unchanged_metadata(
     before: &Sheet,
     after: &Sheet,
 ) -> bool {

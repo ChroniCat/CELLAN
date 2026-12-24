@@ -553,6 +553,11 @@ pub fn workbook_fingerprint(wb: &crate::model::Workbook) -> u64 {
     mix(&mut h, u64::from(wb.dirty));
     mix(&mut h, u64::from(wb.names_dirty));
     mix(&mut h, u64::from(wb.protection_dirty));
+    mix(&mut h, u64::from(wb.file_sharing_dirty));
+    if let Some(policy) = &wb.file_sharing {
+        // 连续改两次策略时脏标记不变，内容也要计入，否则定时备份会漏掉第二次。
+        mix_bytes(&mut h, format!("{policy:?}").as_bytes());
+    }
     mix(&mut h, u64::from(wb.calc_manual));
     mix(&mut h, u64::from(wb.calc_pending));
     mix(&mut h, u64::from(wb.encryption.is_some()));
@@ -4566,12 +4571,17 @@ fn preview_ooxml_zip<R: Read + Seek>(
                                 cell_c = cur_col;
                                 cell_xf = None;
                                 cell_ty = 0;
+                                // 坐标无效或越界的格子不预览，避免内容落到推算出的位置上。
+                                let mut valid_ref = true;
                                 for a in e.attributes().flatten() {
                                     match a.key.as_ref() {
                                         "r" => {
-                                            if let Some((rr, cc)) = parse_preview_a1(a.value.as_ref()) {
-                                                cell_r = rr;
-                                                cell_c = cc;
+                                            match crate::a1::parse_cell(a.value.as_ref()) {
+                                                Some((rr, cc)) => {
+                                                    cell_r = rr;
+                                                    cell_c = cc;
+                                                }
+                                                None => valid_ref = false,
                                             }
                                         }
                                         "s" => {
@@ -4590,8 +4600,10 @@ fn preview_ooxml_zip<R: Read + Seek>(
                                         _ => {}
                                     }
                                 }
-                                cur_col = cell_c.saturating_add(1);
-                                in_cell = true;
+                                if valid_ref {
+                                    cur_col = cell_c.saturating_add(1);
+                                }
+                                in_cell = valid_ref;
                                 text_buf.clear();
                             }
                             "v" if in_cell => {
@@ -4849,26 +4861,6 @@ fn parse_preview_err_kind(s: &str) -> crate::formula::ErrKind {
         "#FIELD!" => ErrKind::Field,
         _ => ErrKind::Value,
     }
-}
-
-fn parse_preview_a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut i = 0usize;
-    let b = s.as_bytes();
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        col = col
-            .checked_mul(26)?
-            .checked_add((b[i].to_ascii_uppercase() - b'A' + 1) as u32)?;
-        i += 1;
-    }
-    if i == 0 || i == b.len() {
-        return None;
-    }
-    let row: u32 = s[i..].parse().ok()?;
-    if row == 0 || col == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
 }
 
 fn parse_preview_xf_formats(styles_xml: &str) -> Vec<String> {
@@ -5597,6 +5589,32 @@ mod perf_w3_tests {
         assert_eq!(fast[0].rows[1][2], "凭证-1");
         assert_eq!(fast[1].name, "汇总");
         assert_eq!(fast[1].rows[0], vec!["TRUE", "#DIV/0!"]);
+    }
+
+    #[test]
+    fn preview_ooxml_file_skips_cells_with_out_of_range_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bad_ref.xlsx");
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="XFE1"><v>99</v></c><c r="A4294967297"><v>98</v></c><c><v>2</v></c></row></sheetData></worksheet>"#;
+        let source = tmp.path().join("ok.xlsx");
+        crate::xlsx::save(&source, &Workbook::new_blank()).unwrap();
+        let mut zin = zip::ZipArchive::new(std::fs::File::open(&source).unwrap()).unwrap();
+        let mut zout = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for i in 0..zin.len() {
+            let mut entry = zin.by_index(i).unwrap();
+            let name = entry.name().to_owned();
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            if name.starts_with("xl/worksheets/sheet") {
+                body = sheet.as_bytes().to_vec();
+            }
+            zout.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zout.write_all(&body).unwrap();
+        }
+        zout.finish().unwrap();
+
+        let preview = preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+        assert_eq!(preview[0].rows[0], vec!["1", "2"]);
     }
 
     #[test]

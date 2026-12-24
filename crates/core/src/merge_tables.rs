@@ -8,7 +8,7 @@
 //! 3. [`MergeMode::AggregateByKey`]：按表头合并并汇总（1..=3 列分组键 + 数值列 求和/计数/平均值/最大值/最小值，键匹配规则与 `lookup_fill` 一致，可选末尾总计行）；
 //! 4. [`MergeMode::CombineAsSheets`]：多工作簿合为多工作表（完整保留结构、样式、合并、列宽、行高、图片，可选 `{文件名}-{表名}` 前缀与 31 字符安全去重）。
 
-use crate::cell_images::Assets;
+use crate::cell_images::{Assets, is_frozen_image_formula as is_image_formula, view_is_blank};
 use crate::formula::{Node, RefExpr, date_to_serial_in, serial_to_date_in};
 use crate::lookup_fill::{anchor, is_blank, title_key};
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook, col_label};
@@ -20,7 +20,7 @@ use crate::sheet_split::{
 use crate::sort_filter::FxHashMap;
 use crate::store::CellView;
 use crate::style::{CellStyle, StyleTable, format_cell_display, is_calendar_format};
-use crate::wps_data::{image_value_sheet, remap_sheet_styles_into, text_cell, unique_sheet_name};
+use crate::wps_data::{image_live_sheet, image_value_sheet, remap_sheet_styles_into, text_cell, unique_sheet_name};
 use anyhow::{Result, bail, ensure};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -574,17 +574,6 @@ fn collect_snapshot_sources<'a>(
 // ---------------------------------------------------------------------------
 // 单元格、表头、合计行与键归一化辅助
 // ---------------------------------------------------------------------------
-
-fn view_is_blank(view: &CellView<'_>) -> bool {
-    match view.as_str() {
-        Some(s) => s.trim().is_empty(),
-        None => view.value_is_empty(),
-    }
-}
-
-fn is_image_formula(f: &str) -> bool {
-    f.starts_with("_xlfn.DISPIMG(\"") || f.starts_with("_xlfn.IMAGE(\"")
-}
 
 /// 合计、小计、总计、汇总标签（口径与 `sheet_split` 一致）。
 fn is_total_label(text: &str) -> bool {
@@ -1199,11 +1188,12 @@ fn preview_by_position(
     }
 
     let mut seen_hashes: HashSet<[u64; 2]> = HashSet::new();
-    let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+    let mut photos = Assets::new();
     let mut non_empty_cells = 0usize;
     for (src, layout) in layouts {
-        let sh = &src.book.sheets[src.sheet_index];
-        let scanned = scan_data_rows(sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
+        let sh = image_value_sheet(src.book, src.sheet_index, &mut photos);
+        let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+        let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         preview.skipped_totals += scanned.skipped_totals;
         preview.skipped_hidden += scanned.skipped_hidden;
         if scanned.rows.is_empty() {
@@ -1219,7 +1209,7 @@ fn preview_by_position(
             if opts.deduplicate_rows {
                 row_buf.clear();
                 for col in min_c1..=max_c2 {
-                    let (ar, ac) = vertical_merge_anchor(sh, row, col, first_data);
+                    let (ar, ac) = vertical_merge_anchor(&sh, row, col, first_data);
                     let sid = sh.style_of(ar, ac);
                     let val = normalize_date_value(
                         sh.value(ar, ac),
@@ -1228,8 +1218,9 @@ fn preview_by_position(
                         src.book.date_system,
                         dest_epoch,
                     );
-                    if !matches!(val, Value::Empty) {
-                        row_buf.push((col - min_c1, val, None));
+                    let img = sh.formula_of(ar, ac).filter(|f| is_image_formula(f));
+                    if !matches!(val, Value::Empty) || img.is_some() {
+                        row_buf.push((col - min_c1, val, img));
                     }
                 }
                 if !seen_hashes.insert(row_fingerprint_128(&row_buf)) {
@@ -1268,7 +1259,7 @@ fn preview_by_header(
     let mut preview = MergePreview::default();
     let mut col_map: HashMap<String, usize> = HashMap::new();
     let mut seen_hashes: HashSet<[u64; 2]> = HashSet::new();
-    let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+    let mut photos = Assets::new();
 
     for src in sources {
         ensure!(!ctl.is_cancelled(), "已取消合并");
@@ -1282,7 +1273,9 @@ fn preview_by_header(
             preview.skipped_empty_sheets += 1;
             continue;
         }
-        let scanned = scan_data_rows(sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
+        let sh = image_value_sheet(src.book, src.sheet_index, &mut photos);
+        let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+        let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         preview.skipped_totals += scanned.skipped_totals;
         preview.skipped_hidden += scanned.skipped_hidden;
         if scanned.rows.is_empty() {
@@ -1319,7 +1312,7 @@ fn preview_by_header(
             if opts.deduplicate_rows {
                 row_buf.clear();
                 for &(sc, dc) in &projected {
-                    let (ar, ac) = vertical_merge_anchor(sh, row, sc, first_data);
+                    let (ar, ac) = vertical_merge_anchor(&sh, row, sc, first_data);
                     let sid = sh.style_of(ar, ac);
                     let val = normalize_date_value(
                         sh.value(ar, ac),
@@ -1328,8 +1321,9 @@ fn preview_by_header(
                         src.book.date_system,
                         dest_epoch,
                     );
-                    if !matches!(val, Value::Empty) {
-                        row_buf.push((dc, val, None));
+                    let img = sh.formula_of(ar, ac).filter(|f| is_image_formula(f));
+                    if !matches!(val, Value::Empty) || img.is_some() {
+                        row_buf.push((dc, val, img));
                     }
                 }
                 row_buf.sort_unstable_by_key(|(c, _, _)| *c);
@@ -1823,7 +1817,9 @@ fn execute_by_header(
             continue;
         };
         let cols = extract_named_columns(raw_sh, &src.book.styles, src.book.date_system, &layout);
-        let scanned = scan_data_rows(raw_sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
+        // 先冻结图片再筛行：只有图片、缓存文字为空的行也算数据。
+        let sh = image_value_sheet(src.book, src.sheet_index, dest_assets);
+        let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         skipped_totals += scanned.skipped_totals;
         skipped_hidden += scanned.skipped_hidden;
         if cols.is_empty() || scanned.rows.is_empty() {
@@ -1833,7 +1829,6 @@ fn execute_by_header(
             continue;
         }
 
-        let sh = image_value_sheet(src.book, src.sheet_index, dest_assets);
         let mut style_cache: HashMap<u16, u16> = HashMap::new();
         let mut projected: Vec<(u32, u32)> = Vec::with_capacity(cols.len());
 
@@ -2092,8 +2087,8 @@ fn execute_by_position(
 
     for (src, layout) in layouts {
         ensure!(!ctl.is_cancelled(), "已取消合并");
-        let raw_sh = &src.book.sheets[src.sheet_index];
-        let scanned = scan_data_rows(raw_sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
+        let sh = image_value_sheet(src.book, src.sheet_index, dest_assets);
+        let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         skipped_totals += scanned.skipped_totals;
         skipped_hidden += scanned.skipped_hidden;
         if scanned.rows.is_empty() {
@@ -2102,7 +2097,6 @@ fn execute_by_position(
             }
             continue;
         }
-        let sh = image_value_sheet(src.book, src.sheet_index, dest_assets);
         let mut style_cache = HashMap::new();
         for abs_c in layout.cols.0..=layout.cols.1 {
             let dc = (abs_c - min_c1) + src_offset;
@@ -2676,7 +2670,9 @@ fn execute_combine_as_sheets(
         ensure!(!ctl.is_cancelled(), "已取消合并");
         let orig_name = src.book.sheets[src.sheet_index].name.clone();
         // 冻结单元格图片公式，并在跨工作簿合并时对冲突的图片资产 ID 去重
-        let mut sheet = image_value_sheet(src.book, src.sheet_index, dest_assets).into_owned();
+        // 图片套在 IF 等函数里且只引用本表的公式继续保留，它用到的图片一起带走。
+        let keep = |f: &str| !has_foreign_formula_ref(f, &orig_name);
+        let mut sheet = image_live_sheet(src.book, src.sheet_index, dest_assets, &keep).into_owned();
         // 显式清空全部原包/旧工作簿溯源字段，确保合入已保存 .xlsx 后增量保存绝不引用外来 ZIP 部件
         sheet.renew_identity();
         sheet.source_part = None;

@@ -1942,6 +1942,7 @@ impl WorkbookBridge {
                     if include_formulas
                         && let Some(f) = cell.formula.as_deref()
                         && !f.is_empty()
+                        && !crate::ai_quick_actions::formula_hidden(&self.working_wb.styles, sh, r, c)
                     {
                         sparse_formulas.push((
                             r_off,

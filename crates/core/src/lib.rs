@@ -1,3 +1,4 @@
+pub mod a1;
 pub(crate) mod biff_text;
 mod cell_text;
 pub mod font_subset;

@@ -2415,7 +2415,7 @@ fn attach_lazy_tip(resp: egui::Response, st_tip: Option<&str>, c: &Ctl) -> egui:
             .map(crate::i18n::tr_dynamic_label)
             .unwrap_or_else(|| tip_of(c));
         if !tip.is_empty() {
-            return resp.on_hover_text(tip);
+            return ui_kit::on_hover_command_tip(resp, &tip);
         }
     }
     resp

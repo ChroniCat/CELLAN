@@ -618,17 +618,18 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
 
     // Picking "2026-01-01", "001", "2026", "80%" via dv_apply_choice must preserve text semantics
     // so downstream INDIRECT/MATCH resolves every child list accurately!
-    for (choice, expected_l2) in [
-        ("2026-01-01", vec!["元旦批次", "跨年结算"]),
-        ("001", vec!["一部门"]),
-        ("2026", vec!["年度汇总"]),
-        ("80%", vec!["八折档"]),
+    for (choice, stored, expected_l2) in [
+        ("2026-01-01", Value::Text("2026-01-01".into()), vec!["元旦批次", "跨年结算"]),
+        ("001", Value::Text("001".into()), vec!["一部门"]),
+        // Reads the same as a number, so it stays usable in calculations.
+        ("2026", Value::Number(2026.0), vec!["年度汇总"]),
+        ("80%", Value::Text("80%".into()), vec!["八折档"]),
     ] {
         assert!(app.dv_apply_choice(1, 3, choice, false), "pick {choice} failed");
         assert_eq!(
             app.wb.sheet(0).value(1, 3),
-            Value::Text(choice.into()),
-            "cascade dv_apply_choice must keep exact text for {choice}"
+            stored,
+            "cascade parent {choice} must keep what its children look up"
         );
         assert_eq!(
             app.dv_items(1, 4),
@@ -676,7 +677,11 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
     app.wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
     assert!(app.dv_apply_choice(1, 3, "001", false));
     assert!(app.dv_apply_choice(1, 4, "一部门", false));
-    put_text(&mut app, 2, 1, 3, "组内表2内容");
+    let rules = app.wb.sheets[0].dv.clone();
+    app.wb.sheets[2].dv = rules;
+    put_text(&mut app, 2, 1, 3, "001");
+    put_text(&mut app, 2, 1, 4, "一部门");
+    let undo_before = app.undo.depth().0;
     app.sheet_idx = 0;
     app.interaction.selected_sheets.clear();
     app.interaction.selected_sheets.insert(0);
@@ -690,4 +695,68 @@ fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
         "",
         "H14: grouped sheet D2 must NOT be skipped by single-sheet cascade shortcut"
     );
+    for si in [0, 2] {
+        assert_eq!(app.wb.display_cell(si, 1, 4), "", "stale child on sheet {si} must be cleared");
+    }
+    assert_eq!(app.undo.depth().0, undo_before + 1);
+    assert!(app.apply_undo(false), "{}", app.status);
+    for si in [0, 2] {
+        assert_eq!(app.wb.display_cell(si, 1, 3), "001");
+        assert_eq!(app.wb.display_cell(si, 1, 4), "一部门");
+    }
+}
+
+#[test]
+fn dropdown_choices_are_stored_as_typed_except_for_cascade_parents() {
+    let _env = crate::test_env::TestEnv::new("dropdown-typed-values");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+        kind: sheetcore::dv::DvKind::List,
+        f1: "\"13%,2026-01-01,500\"".into(),
+        ranges: vec![(0, 0, 2, 0)],
+        ..Default::default()
+    });
+    let choices = [("13%", 0.13), ("2026-01-01", 46023.0), ("500", 500.0)];
+    for (row, (choice, expected)) in (0u32..).zip(choices) {
+        assert!(app.dv_apply_choice(row, 0, choice, false), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(row, 0), Value::Number(expected), "{choice}");
+        assert_eq!(app.wb.display_cell(0, row, 0), choice);
+    }
+
+    // The last level of a cascade has no children, so amounts stay numbers there too.
+    for (r, (a, b)) in [("等级", "金额"), ("甲", "500"), ("甲", "80%")].iter().enumerate() {
+        put_text(&mut app, 0, r as u32, 6, a);
+        put_text(&mut app, 0, r as u32, 7, b);
+    }
+    let tree = build_tree_from_detail(
+        &app.wb,
+        &DetailSourceSpec {
+            sheet: 0,
+            rect: (0, 6, 2, 7),
+            has_header: true,
+            col_l1: 6,
+            col_l2: 7,
+            col_l3: None,
+        },
+    )
+    .unwrap();
+    let opts = CascadeApplyOptions {
+        target_sheet: 0,
+        range_l1: (5, 0, 9, 0),
+        range_l2: (5, 1, 9, 1),
+        range_l3: None,
+        helper: CascadeHelperPlacement::NewHiddenSheet { name: "金额联动".into() },
+        cascade_clear: true,
+        pill_style: false,
+        allow_blank: true,
+        show_dropdown: true,
+    };
+    let (intent, _) = plan_cascade_validation(&app.wb, &tree, &opts).unwrap();
+    app.execute_cascade_validation_tx(intent).unwrap();
+    assert!(app.dv_apply_choice(5, 0, "甲", false), "{}", app.status);
+    for (choice, expected) in [("500", 500.0), ("80%", 0.8)] {
+        assert!(app.dv_apply_choice(5, 1, choice, false), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(expected), "{choice}");
+    }
 }

@@ -1918,7 +1918,8 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &cell.value,
                             &st.format,
                         );
-                        let desc = match &cell.formula {
+                        let hidden = active_sh.protection.is_some() && st.hidden;
+                        let desc = match cell.formula.as_ref().filter(|_| !hidden) {
                             Some(f) => format!("{}=[={f} -> {disp}]", cell_name(rr, cc)),
                             None => format!("{}={disp}", cell_name(rr, cc)),
                         };
@@ -1959,7 +1960,8 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &cell.value,
                             &st.format,
                         );
-                        cols.push(match &cell.formula {
+                        let hidden = active_sh.protection.is_some() && st.hidden;
+                        cols.push(match cell.formula.as_ref().filter(|_| !hidden) {
                             Some(f) => format!("{}:{} [={f}]", cell_name(rr, cc), disp),
                             None => format!("{}:{}", cell_name(rr, cc), disp),
                         });

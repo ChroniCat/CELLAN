@@ -91,11 +91,34 @@ struct MatchPreviewKey {
     opts: MatchInsertOptions,
 }
 
+/// Cheap enough for every frame: image bytes are identified by address, not content.
+fn picture_placement_hash(pics: &[sheetcore::pic::Picture]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pics.len().hash(&mut h);
+    for p in pics {
+        p.rect.hash(&mut h);
+        p.off.hash(&mut h);
+        p.part.hash(&mut h);
+        p.name.hash(&mut h);
+        p.rot_deg.to_bits().hash(&mut h);
+        p.crop.map(f32::to_bits).hash(&mut h);
+        p.data
+            .as_ref()
+            .map(|bytes| (bytes.as_ptr() as usize, bytes.len()))
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ConvertCacheKey {
     sheet_id: u64,
     cell_rev: u64,
-    pic_count: usize,
+    /// 行列位置、合并和隐藏状态决定图片落在哪个单元格。
+    layout_revs: [u64; 6],
+    /// 每张图片的位置和身份。协作成员移动图片后，旧计划必须作废。
+    pics: u64,
     sel_rects: Vec<(u32, u32, u32, u32)>,
     selected_pics: Vec<usize>,
     opts: ConvertOptions,
@@ -397,6 +420,12 @@ impl BatchImageToolsDialog {
         self.match_preview_job = Some((key, job));
     }
 
+    #[cfg(test)]
+    pub(crate) fn convert_plan_signature(&mut self, view: &BatchImageView<'_>) -> u64 {
+        self.refresh_convert_plan(view);
+        self.convert_cache.as_ref().map_or(0, |(key, _)| key.pics)
+    }
+
     fn refresh_convert_plan(&mut self, view: &BatchImageView<'_>) {
         let Some(sh) = view.book.sheets.get(view.sheet) else {
             self.convert_cache = None;
@@ -405,7 +434,15 @@ impl BatchImageToolsDialog {
         let key = ConvertCacheKey {
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
-            pic_count: sh.pictures.len(),
+            layout_revs: [
+                sh.coordinate_revision(),
+                sh.merges_revision(),
+                sh.rows.revision(),
+                sh.cols.revision(),
+                sh.hidden_rows.revision(),
+                sh.hidden_rows_user.revision(),
+            ],
+            pics: picture_placement_hash(&sh.pictures),
             sel_rects: view.sel_rects.to_vec(),
             selected_pics: view.selected_pics.to_vec(),
             opts: self.convert_opts.clone(),

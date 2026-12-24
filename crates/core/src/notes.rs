@@ -311,7 +311,7 @@ pub fn parse_threaded_comments_structured(
                             _ => {}
                         }
                     }
-                    if let Some((row, col)) = parse_a1(&coord) {
+                    if let Some((row, col)) = crate::a1::parse_cell_ignoring_dollar(&coord) {
                         let author = persons.get(&pid).cloned().unwrap_or_default();
                         cur = Some((row, col, id, author, dt, done, has_parent, String::new()));
                     }
@@ -888,7 +888,7 @@ pub fn parse_comments(xml: &str) -> Vec<Note> {
                             aid = v.parse().unwrap_or(0);
                         }
                     }
-                    if let Some((row, col)) = parse_a1(&coord) {
+                    if let Some((row, col)) = crate::a1::parse_cell_ignoring_dollar(&coord) {
                         author_id = aid;
                         cur = Some(Note {
                             r: row,
@@ -1017,7 +1017,7 @@ pub fn parse_threaded_comments(xml: &str, persons: &HashMap<String, String>) -> 
                             pid = v;
                         }
                     }
-                    if let Some((row, col)) = parse_a1(&coord) {
+                    if let Some((row, col)) = crate::a1::parse_cell_ignoring_dollar(&coord) {
                         let author = persons.get(&pid).cloned().unwrap_or_default();
                         cur = Some((row, col, author, String::new()));
                     }
@@ -1357,28 +1357,6 @@ fn load_xls_notes(path: &Path) -> HashMap<String, Vec<Note>> {
         return HashMap::new();
     };
     parse_xls_notes_stream(&stream)
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut digits = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphabetic() && !digits {
-            col = col * 26 + (ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
-        } else if ch.is_ascii_digit() {
-            digits = true;
-            row = row * 10 + (ch as u32 - '0' as u32);
-        } else if ch == '$' {
-            continue;
-        } else {
-            return None;
-        }
-    }
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
 }
 
 #[cfg(test)]

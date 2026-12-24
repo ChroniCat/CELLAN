@@ -472,6 +472,32 @@ fn manage_workbook_structure_protection_rejects_all_mutations_without_side_effec
 }
 
 #[test]
+fn manage_export_by_guest_needs_plaintext_confirmation() {
+    let env = TestEnv::new("manage-export-password");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    seed_sheets(&mut app.wb, &["华东"]);
+    app.wb.sheets[0].set(0, 0, wps_data::text_cell("明细"));
+    app.wb.host_has_open_password = true;
+    app.ribbon_action("ManageWorksheets", &ctx);
+    let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+    let panel = d.manage.as_mut().unwrap();
+    panel.tab = ManageTab::ExportFiles;
+    panel.folder = Some(env.root().to_path_buf());
+    assert!(app.start_manage_export(panel).unwrap_err().contains("明文"));
+    panel.confirm_plaintext_export = true;
+    app.start_manage_export(panel).unwrap();
+    panel.export_job.take().unwrap().wait().unwrap();
+
+    // With its own password the files stay encrypted and nothing has to be confirmed.
+    app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("manage-enc"));
+    panel.confirm_plaintext_export = false;
+    app.start_manage_export(panel).unwrap();
+    let (_, dir) = panel.export_job.take().unwrap().wait().unwrap();
+    assert!(sheetcore::crypto::needs_password(&dir.join("华东.xlsx")));
+}
+
+#[test]
 fn manage_export_files_and_directory_end_to_end() {
     let env = TestEnv::new("manage-export-directory");
     let ctx = egui::Context::default();

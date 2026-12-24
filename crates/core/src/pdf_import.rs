@@ -51,6 +51,17 @@ const MAX_BF_RANGE_SPAN: u32 = 65_536;
 const MAX_FONT_MAP_ENTRIES: usize = 65_536;
 const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 4_096;
 const MAX_OPERATORS_PER_PAGE: usize = 2_000_000;
+/// Operands and operators together; bounds the lexing work of repeated forms.
+const MAX_TOKENS_PER_PAGE: usize = 24_000_000;
+/// No operator takes more than a few dozen operands. Anything longer is garbage data.
+const MAX_PENDING_OPERANDS: usize = 1_024;
+/// A single character code maps to a ligature or short word at most.
+const MAX_CMAP_TARGET_BYTES: usize = 512;
+const MAX_CMAP_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Text layout falls back to one column above this many cells.
+const MAX_LAYOUT_CELLS: usize = 1_000_000;
+/// Work limit for comparing horizontal with vertical ruling lines.
+const MAX_LINE_COMPARISONS: usize = 100_000_000;
 
 /// 后台解析/导入进度计数器。
 #[derive(Debug, Default)]
@@ -1671,9 +1682,11 @@ impl<'a> PdfDoc<'a> {
                     }
                     let explicit_len = match dict.get("Length").cloned() {
                         Some(PdfObj::Int(n)) if n >= 0 => Some(n as usize),
+                        // A damaged or cyclic length is recoverable: look for `endstream` below.
                         Some(PdfObj::Ref(ln, lg)) => self
-                            .get_object_inner(ln, lg, depth + 1)?
-                            .as_int()
+                            .get_object_inner(ln, lg, depth + 1)
+                            .ok()
+                            .and_then(|o| o.as_int())
                             .filter(|&n| n >= 0)
                             .map(|n| n as usize),
                         _ => None,
@@ -2088,6 +2101,15 @@ fn merge_resource_dicts(
 // 6. 字体与 CMap 解码器（/ToUnicode、TrueType cmap、Standard/WinAnsi/MacRoman/GBK）
 // ============================================================================
 
+/// Decode a CMap target, or `None` when it is implausibly long or the font's text budget is spent.
+fn cmap_target(bytes: &[u8], used: &mut usize) -> Option<String> {
+    if bytes.len() > MAX_CMAP_TARGET_BYTES || used.saturating_add(bytes.len()) > MAX_CMAP_TEXT_BYTES {
+        return None;
+    }
+    *used += bytes.len();
+    Some(decode_utf16be_bytes(bytes))
+}
+
 #[derive(Clone, Debug)]
 struct ToUnicodeCMap {
     /// Codespace ranges: (byte_len, lo_code, hi_code)
@@ -2155,6 +2177,7 @@ impl ToUnicodeCMap {
 
         let mut i = 0usize;
         let mut processed_entries = 0usize;
+        let mut text_bytes = 0usize;
         while i < tokens.len() && processed_entries < MAX_FONT_MAP_ENTRIES {
             if let CMapTok::Kw(kw) = &tokens[i] {
                 match kw.as_str() {
@@ -2196,8 +2219,9 @@ impl ToUnicodeCMap {
                                 && src.len() <= 4
                             {
                                 let code = read_be_uint(src) as u32;
-                                let text = decode_utf16be_bytes(dst);
-                                map.insert((src.len(), code), text);
+                                if let Some(text) = cmap_target(dst, &mut text_bytes) {
+                                    map.insert((src.len(), code), text);
+                                }
                                 processed_entries += 1;
                                 i += 2;
                             } else {
@@ -2237,7 +2261,10 @@ impl ToUnicodeCMap {
                                             let Some(code) = lo.checked_add(step as u32) else {
                                                 break;
                                             };
-                                            let text = decode_utf16be_bytes(&dst_buf);
+                                            let Some(text) = cmap_target(&dst_buf, &mut text_bytes)
+                                            else {
+                                                break;
+                                            };
                                             map.insert((len, code), text);
                                             processed_entries += 1;
                                             increment_be_bytes(&mut dst_buf);
@@ -2254,8 +2281,9 @@ impl ToUnicodeCMap {
                                             let Some(code) = lo.checked_add(step as u32) else {
                                                 break;
                                             };
-                                            let text = decode_utf16be_bytes(dst_bytes);
-                                            map.insert((len, code), text);
+                                            if let Some(text) = cmap_target(dst_bytes, &mut text_bytes) {
+                                                map.insert((len, code), text);
+                                            }
                                             processed_entries += 1;
                                         }
                                         i += 3;
@@ -3356,6 +3384,7 @@ struct PageExtractor {
     images: Vec<ImagePlacement>,
     form_invocations: usize,
     total_ops: usize,
+    total_tokens: usize,
 }
 
 impl PageExtractor {
@@ -3401,6 +3430,7 @@ impl PageExtractor {
             images: Vec::new(),
             form_invocations: 0,
             total_ops: 0,
+            total_tokens: 0,
         }
     }
 
@@ -3548,14 +3578,17 @@ impl PageExtractor {
         let mut lex = PdfLexer::new(stream_bytes, 0);
 
         while let Some(b) = lex.peek() {
-            self.total_ops = self.total_ops.saturating_add(1);
-            if self.total_ops > MAX_OPERATORS_PER_PAGE {
+            self.total_tokens = self.total_tokens.saturating_add(1);
+            if self.total_tokens > MAX_TOKENS_PER_PAGE {
                 return Err(PdfImportError::CorruptStructure(
-                    "PDF 页面内容流算子数量超过安全上限".into(),
+                    "PDF 页面内容流数据量超过安全上限".into(),
                 ));
             }
-            if self.total_ops.is_multiple_of(4096) && ctl.is_cancelled() {
+            if self.total_tokens.is_multiple_of(4096) && ctl.is_cancelled() {
                 return Err(PdfImportError::Cancelled);
+            }
+            if operands.len() >= MAX_PENDING_OPERANDS {
+                operands.clear();
             }
             if matches!(b, b'/' | b'(' | b'<' | b'[') {
                 if let Some(obj) = lex.parse_obj(0) {
@@ -3615,6 +3648,12 @@ impl PageExtractor {
             }
 
             // Execute PDF graphics/text/path operator
+            self.total_ops = self.total_ops.saturating_add(1);
+            if self.total_ops > MAX_OPERATORS_PER_PAGE {
+                return Err(PdfImportError::CorruptStructure(
+                    "PDF 页面内容流算子数量超过安全上限".into(),
+                ));
+            }
             match kw.as_str() {
                 "q" => {
                     if gs_stack.len() < 128 {
@@ -3866,6 +3905,11 @@ impl PageExtractor {
                             data: xdata,
                         }) = doc.resolve(&xobj_ref, 0)
                         {
+                            // Resolving copies the raw stream, so large objects cost more.
+                            self.total_tokens = self.total_tokens.saturating_add(xdata.len() / 256);
+                            if ctl.is_cancelled() {
+                                return Err(PdfImportError::Cancelled);
+                            }
                             let subtype =
                                 xdict.get("Subtype").and_then(PdfObj::as_name).unwrap_or("");
                             if subtype == "Form" {
@@ -3906,7 +3950,21 @@ impl PageExtractor {
                                         .and_then(|r| r.as_dict().cloned())
                                         .map(|child| merge_resource_dicts(resources, &child))
                                         .unwrap_or_else(|| resources.clone());
-                                    let decoded = doc.decode_stream_bytes(&xdict, &xdata, 0)?;
+                                    let decoded = match doc.decode_stream_bytes(&xdict, &xdata, 0) {
+                                        Ok(decoded) => decoded,
+                                        Err(e) => {
+                                            if let Some(n) = obj_num {
+                                                visited_forms.remove(&n);
+                                            }
+                                            // A damaged stamp or logo must not cost the whole document.
+                                            // The document-wide size limit still applies.
+                                            if doc.total_decompressed > MAX_TOTAL_DECOMPRESSED_BYTES {
+                                                return Err(e);
+                                            }
+                                            operands.clear();
+                                            continue;
+                                        }
+                                    };
                                     let mut sub_fonts = HashMap::new();
                                     let sub_res = self.interpret_stream(
                                         doc,
@@ -4368,7 +4426,10 @@ fn reconstruct_grid_lines(
 ) -> Option<GridTableResult> {
     let h_lines = snap_merge_h_lines(raw_h, 2.2);
     let v_lines = snap_merge_v_lines(raw_v, 2.2);
-    if h_lines.len() < 3 || v_lines.len() < 3 {
+    if h_lines.len() < 3
+        || v_lines.len() < 3
+        || h_lines.len().saturating_mul(v_lines.len()) > MAX_LINE_COMPARISONS
+    {
         return None;
     }
 
@@ -4420,7 +4481,13 @@ fn reconstruct_grid_lines(
 
     let n_rows = ys.len() - 1;
     let n_cols = xs.len() - 1;
-    if n_rows < 2 || n_cols < 2 || n_rows.saturating_mul(n_cols) > 250_000 {
+    let n_cells = n_rows.saturating_mul(n_cols);
+    // Finding merged cells scans the ruling lines once per cell edge.
+    if n_rows < 2
+        || n_cols < 2
+        || n_cells > 250_000
+        || n_cells.saturating_mul(grid_h.len() + grid_v.len()) > MAX_LINE_COMPARISONS * 20
+    {
         return None;
     }
 
@@ -4618,13 +4685,16 @@ struct RowToken {
     font_size: f64,
 }
 
-fn reconstruct_text_layout(spans: &[TextSpan]) -> Vec<Vec<String>> {
+fn reconstruct_text_layout(
+    spans: &[TextSpan],
+    ctl: &SplitControl,
+) -> std::result::Result<Vec<Vec<String>>, PdfImportError> {
     let mut active: Vec<&TextSpan> = spans.iter().filter(|s| !s.rotated).collect();
     if active.is_empty() {
         active = spans.iter().collect();
     }
     if active.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // 1. Cluster text spans into visual rows by baseline Y
@@ -4634,22 +4704,24 @@ fn reconstruct_text_layout(spans: &[TextSpan]) -> Vec<Vec<String>> {
             .then(a.x0.total_cmp(&b.x0))
     });
     let mut visual_rows: Vec<Vec<&TextSpan>> = Vec::new();
-    for sp in active {
+    // Running baseline sum and largest font of the last row.
+    let (mut sum_y, mut max_sz) = (0.0f64, 0.0f64);
+    for (i, sp) in active.into_iter().enumerate() {
+        if i.is_multiple_of(4096) && ctl.is_cancelled() {
+            return Err(PdfImportError::Cancelled);
+        }
         if let Some(last) = visual_rows.last_mut() {
-            let avg_y: f64 =
-                last.iter().map(|s| s.baseline_y).sum::<f64>() / (last.len() as f64);
-            let ref_sz = last
-                .iter()
-                .map(|s| s.font_size)
-                .fold(0.0f64, f64::max)
-                .max(sp.font_size);
-            let tol = (ref_sz * 0.45).max(2.5);
+            let avg_y = sum_y / (last.len() as f64);
+            let tol = (max_sz.max(sp.font_size) * 0.45).max(2.5);
             if (sp.baseline_y - avg_y).abs() <= tol {
                 last.push(sp);
+                sum_y += sp.baseline_y;
+                max_sz = max_sz.max(sp.font_size);
                 continue;
             }
         }
         visual_rows.push(vec![sp]);
+        (sum_y, max_sz) = (sp.baseline_y, sp.font_size.max(0.0));
     }
 
     // 2. Within each row, merge closely-spaced spans into intra-column tokens
@@ -4703,7 +4775,7 @@ fn reconstruct_text_layout(spans: &[TextSpan]) -> Vec<Vec<String>> {
         }
     }
     if token_rows.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // 3. Discover global column bands using multi-token rows (excludes single-span banner titles!)
@@ -4714,8 +4786,15 @@ fn reconstruct_text_layout(spans: &[TextSpan]) -> Vec<Vec<String>> {
         token_rows.iter().collect()
     };
 
-    let col_bands = discover_column_bands(&sample_rows);
+    let mut col_bands = discover_column_bands(&sample_rows);
+    if token_rows.len().saturating_mul(col_bands.len()) > MAX_LAYOUT_CELLS {
+        // Not a table. Keep the text, one line per row, instead of allocating a huge empty grid.
+        col_bands.truncate(1);
+    }
     let n_cols = col_bands.len().max(1);
+    if ctl.is_cancelled() {
+        return Err(PdfImportError::Cancelled);
+    }
 
     // 4. Assign every row's tokens to column bands
     let mut out_rows: Vec<Vec<String>> = Vec::with_capacity(token_rows.len());
@@ -4749,7 +4828,7 @@ fn reconstruct_text_layout(spans: &[TextSpan]) -> Vec<Vec<String>> {
     }
 
     let (trimmed, _) = trim_empty_table(out_rows, Vec::new());
-    trimmed
+    Ok(trimmed)
 }
 
 fn discover_column_bands(rows: &[&Vec<RowToken>]) -> Vec<(f64, f64)> {
@@ -5561,7 +5640,7 @@ fn parse_selected_pages(
                 }
             }
             PdfTableMode::TextLayout => (
-                reconstruct_text_layout(&extractor.spans),
+                reconstruct_text_layout(&extractor.spans, ctl)?,
                 Vec::new(),
                 PdfTableMode::TextLayout,
             ),
@@ -5575,7 +5654,7 @@ fn parse_selected_pages(
                     (grid.rows, grid.merges, PdfTableMode::GridLines)
                 } else {
                     (
-                        reconstruct_text_layout(&extractor.spans),
+                        reconstruct_text_layout(&extractor.spans, ctl)?,
                         Vec::new(),
                         PdfTableMode::TextLayout,
                     )
@@ -6766,11 +6845,8 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
 5 0 obj\n<< /Length 6 0 R >>\nstream\nBT ET\nendstream\nendobj\n\
 6 0 obj\n<< /Length 5 0 R >>\nstream\nBT ET\nendstream\nendobj\n\
 trailer\n<< /Root 1 0 R >>\n%%EOF\n";
-        let err_mutual = inspect_pdf(mutual_pdf, &PdfImportOptions::default(), &ctl).unwrap_err();
-        assert!(
-            matches!(err_mutual, PdfImportError::CorruptStructure(_)),
-            "expected CorruptStructure for mutual cyclic /Length, got {err_mutual:?}"
-        );
+        // The cycle is cut and the stream is recovered from `endstream`, as for any damaged length.
+        inspect_pdf(mutual_pdf, &PdfImportOptions::default(), &ctl).expect("cyclic /Length recovers");
 
         // 3) ObjStm 5 whose /Filter references compressed obj 6 stored inside ObjStm 5 itself!
         let mut out = Vec::new();
@@ -6902,6 +6978,57 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
         let ctl = SplitControl::default();
         let preview = inspect_pdf(&pdf, &PdfImportOptions::default(), &ctl).unwrap();
         assert_eq!(preview.total_pages, 1);
+    }
+
+    #[test]
+    fn damaged_form_is_skipped_and_page_text_survives() {
+        let bad = b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode /Length 4 >>\nstream\n\x07\x07\x07\x07\nendstream".to_vec();
+        let page = "/Im0 Do\nBT /F1 10 Tf 1 0 0 1 50 750 Tm (Kept) Tj ET\n".to_owned();
+        let pdf = build_synthetic_pdf(&[page], &[(10, bad)]);
+        let mut doc = PdfDoc::open(&pdf, None).unwrap();
+        let form = doc.get_object_inner(10, 0, 0).unwrap();
+        let PdfObj::Stream { dict, data } = form else { panic!("form stream") };
+        assert!(doc.decode_stream_bytes(&dict, &data, 0).is_err(), "the form must really be damaged");
+        let (_, _, pages) =
+            parse_selected_pages(&pdf, &PdfImportOptions::default(), &SplitControl::default(), None)
+                .unwrap();
+        assert!(pages[0].rows.iter().flatten().any(|t| t.contains("Kept")), "{:?}", pages[0].rows);
+    }
+
+    #[test]
+    fn hostile_layout_and_font_maps_stay_bounded() {
+        let ctl = SplitControl::default();
+        // Every row starts at its own x position: rows x columns would need 36 million cells.
+        let spans: Vec<TextSpan> = (0..6_000)
+            .map(|i| {
+                let (x, y) = (f64::from(i) * 60.0, f64::from(i) * 20.0);
+                TextSpan {
+                    text: "a".into(),
+                    x0: x,
+                    x1: x + 5.0,
+                    y_top: y,
+                    y_bottom: y + 10.0,
+                    baseline_y: y + 8.0,
+                    font_size: 10.0,
+                    rotated: false,
+                }
+            })
+            .collect();
+        let rows = reconstruct_text_layout(&spans, &ctl).unwrap();
+        assert!(rows.len() * rows.first().map_or(0, Vec::len) <= MAX_LAYOUT_CELLS);
+        assert_eq!(rows.iter().flatten().map(|t| t.matches('a').count()).sum::<usize>(), 6_000);
+        let cancelled = SplitControl::default();
+        cancelled.cancel();
+        assert_eq!(
+            reconstruct_text_layout(&spans, &cancelled).unwrap_err(),
+            PdfImportError::Cancelled
+        );
+
+        // One long target repeated for 65,536 codes would expand to gigabytes.
+        let target = "0041".repeat(20_000);
+        let cmap = format!("begincmap\n1 beginbfrange\n<0000> <FFFF> <{target}>\nendbfrange\nendcmap\n");
+        let map = ToUnicodeCMap::parse(cmap.as_bytes(), &ctl).unwrap().map;
+        assert!(map.values().map(String::len).sum::<usize>() <= MAX_CMAP_TEXT_BYTES);
     }
 
     #[test]

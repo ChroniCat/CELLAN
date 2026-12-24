@@ -3,7 +3,9 @@
 //! 本模块只读工作簿快照，不引用 `SheetApp`；扫描、建表、按每人导出均在后台线程完成，
 //! 写入当前工作簿或打开新工作簿由宿主通过统一事务提交。
 
-use super::split::{POLL, SplitJob, SplitView};
+use super::split::{
+    POLL, SplitJob, SplitView, export_password_notice, host_password_unavailable,
+};
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 use eframe::egui;
@@ -175,6 +177,8 @@ pub(super) struct PayslipPanel {
     pub folder: Option<PathBuf>,
     pub name_col: Option<u32>,
     pub file_template: String,
+    /// 每人一个文件时不加密：本工作簿有打开密码则去掉，协作副本则表示已知晓。
+    pub plaintext_files: bool,
     preview: Option<Preview>,
     planning: Option<(PlanKey, PayslipJob<PayslipPlan>)>,
     pub job: Option<PayslipJob<PayslipOutput>>,
@@ -209,6 +213,7 @@ impl PayslipPanel {
             folder,
             name_col: None,
             file_template: payslip::DEFAULT_FILE_TEMPLATE.into(),
+            plaintext_files: false,
             preview: None,
             planning: None,
             job: None,
@@ -387,9 +392,9 @@ impl PayslipPanel {
             self.work.1 += 1;
         }
         let job = PayslipJob::spawn(move |ctl| {
-            let book = sheetcore::other_book::from_open(book, recalc);
+            let (book, source) = sheet_split::prepare_source(book, index, recalc);
             payslip::plan_payslip(
-                &book.sheets[index],
+                &source,
                 &book.styles,
                 book.date_system,
                 &request,
@@ -459,6 +464,13 @@ impl PayslipPanel {
                 }
                 if self.folder.is_none() {
                     return Err(pick("请选择输出文件夹", "Choose an output folder").into());
+                }
+                if host_password_unavailable(view.book) && !self.plaintext_files {
+                    return Err(pick(
+                        "请先勾选确认明文导出，或改为输出到「新工作簿」后再加密保存",
+                        "Confirm unencrypted export first, or switch to New Workbook to encrypt on save",
+                    )
+                    .into());
                 }
             }
             PayslipTarget::ThisWorkbook | PayslipTarget::NewWorkbook => {
@@ -546,8 +558,12 @@ impl PayslipPanel {
                 trimmed.to_owned()
             }
         };
+        let mut book = view.book.clone();
+        if self.target == PayslipTarget::PerPersonFiles && self.plaintext_files {
+            book.encryption = None;
+        }
         let work = PayslipWork {
-            book: view.book.clone(),
+            book,
             index,
             recalc: view.recalc,
             room: view.room,
@@ -635,7 +651,7 @@ impl PayslipPanel {
                     }
                     self.layout_section(ui);
                     self.columns_section(ui);
-                    if self.output_section(ui) {
+                    if self.output_section(ui, view.book) {
                         event = PayslipEvent::PickFolder;
                     }
                     self.preview_section(ui);
@@ -966,7 +982,7 @@ impl PayslipPanel {
     }
 
     /// 返回是否点击了「选择文件夹」。
-    fn output_section(&mut self, ui: &mut egui::Ui) -> bool {
+    fn output_section(&mut self, ui: &mut egui::Ui, book: &Workbook) -> bool {
         let mut pick_folder = false;
         ui_kit::field(ui, pick("输出到", "Output"), |ui| {
             if let Some(t) = ui_kit::dialog_segmented_pills(
@@ -982,6 +998,7 @@ impl PayslipPanel {
                 ],
             ) {
                 self.target = t;
+                self.plaintext_files = false;
                 self.finished = None;
                 self.error.clear();
             }
@@ -1060,6 +1077,32 @@ impl PayslipPanel {
                         }
                     }
                 });
+                if book.has_open_password() {
+                    if !self.plaintext_files {
+                        ui_kit::state_banner(
+                            ui,
+                            ui_kit::StateKind::Warn,
+                            pick(
+                                "每份工资条都会用本工作簿的打开密码加密",
+                                "Payslips will be encrypted with this workbook's open password",
+                            ),
+                            pick(
+                                "收件人要知道这个密码才能打开，而知道密码的人也能打开本工作簿。",
+                                "Recipients need that password, and anyone who has it can also open this workbook.",
+                            ),
+                        );
+                    }
+                    ui_kit::checkbox(
+                        ui,
+                        &mut self.plaintext_files,
+                        pick(
+                            "不加密，收件人可直接打开",
+                            "Do not encrypt; recipients can open the files directly",
+                        ),
+                    );
+                } else {
+                    export_password_notice(ui, book, &mut self.plaintext_files);
+                }
             }
         }
         pick_folder

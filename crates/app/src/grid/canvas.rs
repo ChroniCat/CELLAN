@@ -302,21 +302,6 @@ fn hit_test_picture_drag(
     None
 }
 
-/// Zero-allocation ASCII-insensitive check mirroring `sheetcore::cell_images::resolve`
-/// so visible-grid scans never allocate a `String` per formula cell on normal spreadsheets.
-#[inline]
-pub(crate) fn formula_might_be_cell_image(raw: &str) -> bool {
-    let s = raw
-        .trim_start()
-        .trim_start_matches('=')
-        .trim_start_matches('@');
-    let Some((first, _)) = s.split_once('(') else {
-        return false;
-    };
-    let name = first.trim().rsplit('.').next().unwrap_or("");
-    name.eq_ignore_ascii_case("DISPIMG") || name.eq_ignore_ascii_case("IMAGE")
-}
-
 fn paint_arrow_head(pt: &egui::Painter, tip: egui::Pos2, from: egui::Pos2, color: Color32, width: f32) {
     crate::shape_geometry::paint_arrow_end(
         pt,
@@ -648,7 +633,6 @@ impl SheetApp {
                     for &c in frozen_cols.iter().chain(body_cols.iter()) {
                         let sh = self.wb.sheet(self.sheet_idx);
                         let Some(source) = sh.formula_of(r, c) else { continue };
-                        if !formula_might_be_cell_image(source) { continue; }
                         let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
                         let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
                         if (r1, c1) != (r, c) { continue; }
@@ -675,10 +659,10 @@ impl SheetApp {
                     }
                     let mut found = Vec::with_capacity(candidates.len());
                     let sh = self.wb.sheet(self.sheet_idx);
+                    let mut images = sheetcore::cell_images::ImageResolver::new(&self.wb);
                     for &(r, c) in &candidates {
                         let Some(source) = sh.formula_of(r, c) else { continue };
-                        if !formula_might_be_cell_image(source) { continue; }
-                        let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
+                        let Some(spec) = images.resolve(self.sheet_idx, r, c, source) else { continue };
                         let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
                         if (r1, c1) != (r, c) { continue; }
                         let cell = Rect::from_min_max(
@@ -687,6 +671,7 @@ impl SheetApp {
                         let bg_rgb = self.wb.styles.get(sh.style_of(r, c)).fill;
                         found.push((spec, cell, bg_rgb));
                     }
+                    drop(images);
                     self.caches.cf_inputs.grid.viewport.cell_images = found;
                 }
             }
@@ -2696,15 +2681,16 @@ mod tests {
 
     #[test]
     fn cell_image_formula_zero_alloc_filter_matches_only_image_and_dispimg() {
-        assert!(formula_might_be_cell_image("=IMAGE(\"https://example.com/a.png\")"));
-        assert!(formula_might_be_cell_image("=_xlfn.DISPIMG(\"ID_123\",1)"));
-        assert!(formula_might_be_cell_image("=@_xlfn._xlws.image(B1)"));
-        assert!(formula_might_be_cell_image("=dispimg(\"id_1\", 1)"));
-        assert!(!formula_might_be_cell_image("=IF(A1>0, image(B1), \"\")"));
-        assert!(!formula_might_be_cell_image("=SUM(A1:A1000)"));
-        assert!(!formula_might_be_cell_image("=VLOOKUP(A1,Sheet2!A:D,3,FALSE)"));
-        assert!(!formula_might_be_cell_image("=A1+B1"));
-        assert!(!formula_might_be_cell_image(""));
+        use sheetcore::cell_images::calls_image_function;
+        assert!(calls_image_function("=IMAGE(\"https://example.com/a.png\")"));
+        assert!(calls_image_function("=_xlfn.DISPIMG(\"ID_123\",1)"));
+        assert!(calls_image_function("=@_xlfn._xlws.image(B1)"));
+        assert!(calls_image_function("=dispimg(\"id_1\", 1)"));
+        assert!(calls_image_function("=IF(A1>0, image(B1), \"\")"));
+        assert!(!calls_image_function("=SUM(A1:A1000)"));
+        assert!(!calls_image_function("=VLOOKUP(A1,Sheet2!A:D,3,FALSE)"));
+        assert!(!calls_image_function("=A1+B1"));
+        assert!(!calls_image_function(""));
     }
 
     #[test]

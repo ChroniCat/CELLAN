@@ -4945,6 +4945,15 @@ impl TxAction {
                         if live.identity != expected_id {
                             return None;
                         }
+                        if let (Some(part), Some(_)) = (&live.source_part, &other.source_part) {
+                            // Saved since the swap: that part now holds the other version, so
+                            // the incoming sheet must not be written as a difference to it.
+                            other.source_part = Some(part.clone());
+                            other.source_needs_dom_repair = false;
+                            other.saved_cells = None;
+                            other.source_cells = None;
+                            crate::xlsx::rewrite_shared_sheet(other);
+                        }
                         std::mem::swap(live, other.as_mut());
                         wb.calc_pending_sheets.remove(index);
                         wb.bump_coord_epoch();

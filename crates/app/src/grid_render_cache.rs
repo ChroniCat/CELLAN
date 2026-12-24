@@ -1044,7 +1044,7 @@ pub(crate) struct RetainedViewport {
     /// Cached visible in-cell `IMAGE`/`DISPIMG` resolutions for the current viewport so
     /// Tier-2 `viewport_hit` frames do zero grid scans and zero `cell_images::resolve` calls.
     pub cell_images: Vec<(sheetcore::cell_images::ImageSpec, Rect, Option<[u8; 3]>)>,
-    /// Coordinates of visible anchor cells whose formula passed `formula_might_be_cell_image`,
+    /// Coordinates of visible anchor cells whose formula passed `may_show_image`,
     /// collected during `record_quadrant_cell` so `canvas.rs` never scans 800 cells per scroll frame.
     pub cell_image_candidates: Vec<(u32, u32)>,
 }
@@ -2643,10 +2643,10 @@ pub(super) struct Rules {
     /// Per-context split row/column header text galley caches (2-generation eviction so
     /// vertical row scrolling never evicts column headers `A..Z` or causes whole-cache cliffs).
     header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
-    col_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
-    col_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
-    row_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
-    row_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
+    col_header_galleys: HashMap<(u32, u32, bool), Arc<egui::Galley>>,
+    col_header_galleys_prev: HashMap<(u32, u32, bool), Arc<egui::Galley>>,
+    row_header_galleys: HashMap<(u32, u32, bool), Arc<egui::Galley>>,
+    row_header_galleys_prev: HashMap<(u32, u32, bool), Arc<egui::Galley>>,
     /// Per-atlas single-line cell text galley deduplication cache (2-generation eviction).
     cell_galley_epoch: Option<(u32, u64, FontAtlasId)>,
     cell_galleys: HashMap<u64, CellGalleyEntry>,
@@ -3173,6 +3173,26 @@ impl Rules {
         idx: u32,
         color: Color32,
     ) -> Arc<egui::Galley> {
+        self.header_galley_emphasized_with_atlas(
+            painter, font, fonts_gen, font_atlas, is_col, idx, color, false,
+        )
+    }
+
+    /// Cached header label galley keyed by `(idx, color_bits, emphasized)` so selected
+    /// Medium/Semibold headers and idle Regular headers coexist cleanly without per-frame reshaping.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn header_galley_emphasized_with_atlas(
+        &mut self,
+        painter: &egui::Painter,
+        font: &egui::FontId,
+        fonts_gen: u64,
+        font_atlas: &FontAtlasId,
+        is_col: bool,
+        idx: u32,
+        color: Color32,
+        emphasized: bool,
+    ) -> Arc<egui::Galley> {
         let ppp_bits = painter.pixels_per_point().to_bits();
         let epoch_ok = self.header_galley_epoch.as_ref().is_some_and(|e| {
             e.0 == ppp_bits && e.1 == fonts_gen && e.2 == *font_atlas
@@ -3185,7 +3205,7 @@ impl Rules {
             self.header_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         let color_bits = u32::from_le_bytes(color.to_array());
-        let key = (idx, color_bits);
+        let key = (idx, color_bits, emphasized);
         let (cur, prev, gen_cap) = if is_col {
             (&mut self.col_header_galleys, &mut self.col_header_galleys_prev, 256usize)
         } else {

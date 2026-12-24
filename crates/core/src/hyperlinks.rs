@@ -410,7 +410,10 @@ pub fn parse_sheet(xml: &str) -> Vec<RawLink> {
             match name {
                 "ref" => {
                     let (first, last) = value.split_once(':').unwrap_or((&value, &value));
-                    if let (Some((r, c)), Some((r2, c2))) = (parse_a1(first), parse_a1(last)) {
+                    if let (Some((r, c)), Some((r2, c2))) = (
+                        crate::a1::parse_cell_anchored(first),
+                        crate::a1::parse_cell_anchored(last),
+                    ) {
                         if r2 >= r && c2 >= c {
                             anchor = Some((r, c));
                             link.span = (r2 - r, c2 - c);
@@ -464,26 +467,6 @@ pub(crate) fn remove_range_links(xml: &mut String) -> bool {
     out.push_str(&xml[pos..]);
     *xml = out;
     true
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut c = 0u32;
-    let mut i = 0usize;
-    let s = s.strip_prefix('$').unwrap_or(s);
-    let b = s.as_bytes();
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        c = c.checked_mul(26)?.checked_add((b[i].to_ascii_uppercase() - b'A' + 1) as u32)?;
-        i += 1;
-    }
-    if i == 0 || i == b.len() {
-        return None;
-    }
-    let digits = s[i..].strip_prefix('$').unwrap_or(&s[i..]);
-    let r = digits.parse::<u32>().ok()?;
-    if r == 0 {
-        return None;
-    }
-    Some((r - 1, c - 1))
 }
 
 fn parse_rels_xml(xml: &str) -> HashMap<String, (String, bool)> {

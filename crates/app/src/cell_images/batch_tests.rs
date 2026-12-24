@@ -18,7 +18,7 @@ use sheetcore::protection::SheetProtection;
 
 use super::batch_ui::{BatchImageTab, BatchImageToolsDialog, BatchImageView};
 use super::worker::{
-    SheetCommitStamp, spawn_convert_prepare_job, spawn_export_run_job, spawn_match_decode_job,
+    SheetCommitStamp, WorkerControl, atomic_write_bytes, spawn_convert_prepare_job, spawn_export_run_job, spawn_match_decode_job,
     spawn_match_preview_job,
 };
 use crate::SheetApp;
@@ -648,6 +648,56 @@ fn batch_image_dialog_headless_ui_smoke_and_doc_switch_closes_cleanly() {
     assert_eq!(dlg.doc_uid, app.doc_uid);
     app.dialogs.close_doc_bound_on_switch(false);
     assert!(app.dialogs.data.batch_image_tools.is_none());
+}
+
+#[test]
+fn convert_plan_follows_pictures_moved_by_someone_else() {
+    let _env = TestEnv::new("img-convert-moved");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let png = make_png(10, 10, [200, 40, 40, 255]);
+    app.wb.sheet_mut(0).pictures.push(Picture {
+        rect: (0, 0, 1, 1),
+        part: sheetcore::pic_write::memory_part(&png, "png"),
+        data: Some(Arc::new(png)),
+        ext: "png".into(),
+        ..Default::default()
+    });
+    fn view(book: &sheetcore::model::Workbook) -> BatchImageView<'_> {
+        BatchImageView {
+            doc_uid: 1,
+            wb_epoch: 1,
+            book,
+            sheet: 0,
+            active: (0, 0),
+            sel_rects: &[],
+            selected_pics: &[],
+            finish_pending_calc: false,
+            in_collab: false,
+            room_lost: false,
+        }
+    }
+    let mut dlg = BatchImageToolsDialog::new(BatchImageTab::Convert, &view(&app.wb));
+    let first = dlg.convert_plan_signature(&view(&app.wb));
+    assert_eq!(dlg.convert_plan_signature(&view(&app.wb)), first);
+    app.wb.sheet_mut(0).pictures[0].rect = (6, 3, 7, 4);
+    assert_ne!(dlg.convert_plan_signature(&view(&app.wb)), first, "the plan must be rebuilt");
+}
+
+#[cfg(windows)]
+#[test]
+fn image_export_writes_beyond_the_classic_path_limit() {
+    let env = TestEnv::new("img-export-long-path");
+    let mut dir = env.path("long");
+    while dir.as_os_str().len() < 300 {
+        dir = dir.join("0123456789012345678901234567890123456789");
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    for expected in ["a.png", "a_1.png"] {
+        let path = atomic_write_bytes(&dir, "a.png", b"x", true, &WorkerControl::default()).unwrap();
+        assert_eq!(path.file_name().unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
 }
 
 #[test]

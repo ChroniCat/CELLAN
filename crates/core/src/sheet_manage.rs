@@ -14,7 +14,7 @@ use crate::room_tx::{MAX_SHEET_TAB_OPS, SheetTabOp};
 use crate::sheet_split::{MAX_FILES, unique_file_stem};
 use crate::sort_filter::{FxHashMap, data_pool};
 use crate::style::{Border, CellStyle, StyleTable, format_cell_display};
-use crate::wps_data::{image_value_sheet, text_cell, unique_sheet_name};
+use crate::wps_data::{image_live_sheet, text_cell, unique_sheet_name};
 use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -150,49 +150,7 @@ pub fn inspect_workbook(wb: &Workbook) -> Vec<SheetSummary> {
 
 /// 解析 A1 风格的单元格地址（如 `"A1"`, `"$B$2"`, `"aa10"`）为 0-based `(row, col)`。
 pub fn parse_cell_ref(raw: &str) -> Option<(u32, u32)> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let col_start = i;
-    let mut col: u32 = 0;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_alphabetic() {
-            let d = (b.to_ascii_uppercase() - b'A') as u32 + 1;
-            col = col.checked_mul(26)?.checked_add(d)?;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let col_len = i - col_start;
-    if col_len == 0 || col_len > 3 || col == 0 || col > crate::sync::MAX_COLS {
-        return None;
-    }
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let row_start = i;
-    let mut row: u32 = 0;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_digit() {
-            let d = (b - b'0') as u32;
-            row = row.checked_mul(10)?.checked_add(d)?;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let row_len = i - row_start;
-    if row_len == 0 || i != bytes.len() || row == 0 || row > crate::sync::MAX_ROWS {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_anchored(raw.trim())
 }
 
 /// 清洗为合法 Excel 工作表名称（去除首尾空白与撇号、将 `[]:*?/\\` 及控制字符替换为 `_`、截断至 31 字符）。
@@ -1236,7 +1194,10 @@ pub fn build_standalone_workbook(
 
     // 1. 先固化动态内嵌图片公式（如 DISPIMG(A2, 1) -> _xlfn.DISPIMG("id", 1)）
     let mut assets = book.cell_images.clone();
-    let mut sh = image_value_sheet(book, sheet_idx, &mut assets).into_owned();
+    let keep = |f: &str| {
+        mode == ExportContentMode::PreserveFormulas && formula_is_self_contained(f, &orig_name)
+    };
+    let mut sh = image_live_sheet(book, sheet_idx, &mut assets, &keep).into_owned();
     sh.renew_identity();
     sh.source_part = None;
     sh.source_cells = None;
@@ -1427,6 +1388,9 @@ pub fn build_standalone_workbook(
     // 8. 构造独立工作簿，剥离主题色依赖并仅保留本表用到的样式与内嵌图片
     let mut out = Workbook::new_blank();
     out.date_system = book.date_system;
+    // 与按列拆分一致：原工作簿设了打开密码，拆出的文件不能变成明文。
+    out.encryption = book.encryption.clone().filter(|e| !e.is_default());
+    out.host_has_open_password = book.host_has_open_password && !out.has_open_password();
     out.styles = detach_sheet_styles(&mut sh, &book.styles);
     out.sheets = vec![sh];
     out.pivots = kept_pivots;
@@ -2447,6 +2411,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback_dir.file_name().unwrap().to_string_lossy(), "拆分工作簿结果");
+    }
+
+    #[test]
+    fn standalone_workbook_keeps_open_password_policy() {
+        let mut wb = Workbook::new_blank();
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new("one-file"));
+        let out = build_standalone_workbook(&wb, 0, ExportContentMode::ValuesOnly).unwrap();
+        assert!(out.has_open_password());
+        wb.encryption = None;
+        wb.host_has_open_password = true;
+        let out = build_standalone_workbook(&wb, 0, ExportContentMode::PreserveFormulas).unwrap();
+        assert!(out.host_has_open_password && !out.has_open_password());
     }
 
     #[test]

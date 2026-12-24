@@ -1047,24 +1047,31 @@ fn is_windows_transient_lock(err: &std::io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-fn remove_file_with_retry(path: &Path) {
+/// 返回文件是否已不存在。
+fn remove_file_with_retry(path: &Path) -> bool {
     let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
     loop {
         match std::fs::remove_file(path) {
-            Ok(()) => return,
-            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Ok(()) => return true,
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
             Err(e) => match waits.next().filter(|_| is_windows_transient_lock(&e)) {
                 Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
-                None => return,
+                None => return false,
             },
         }
     }
 }
 
-fn rollback_published_files(published: &[PathBuf]) {
-    for path in published {
-        remove_file_with_retry(path);
-    }
+/// 撤回已写入目标目录的文件。有文件被占用而删不掉时返回提示，由调用方告诉用户。
+fn rollback_published_files(published: &[PathBuf]) -> Option<String> {
+    let left: Vec<String> = published
+        .iter()
+        .filter(|path| !remove_file_with_retry(path))
+        .map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned())
+        .collect();
+    (!left.is_empty()).then(|| {
+        format!("以下已导出的文件被占用，未能撤回，请手动删除：{}", left.join("、"))
+    })
 }
 
 fn publish_staged_file(
@@ -1267,8 +1274,10 @@ fn export_single_csv(
     let mut published = Vec::with_capacity(staged_items.len());
     for (staged_path, stem) in staged_items {
         if ctl.is_cancelled() {
-            rollback_published_files(&published);
-            return Ok(ExportOutcome::Cancelled);
+            return Ok(match rollback_published_files(&published) {
+                Some(left) => ExportOutcome::Skipped(format!("已停止。{left}")),
+                None => ExportOutcome::Cancelled,
+            });
         }
         match publish_staged_file(&staged_path, target_dir, &stem, ext, options.collision) {
             Ok(PublishOutcome::Written(dest)) => {
@@ -1282,8 +1291,10 @@ fn export_single_csv(
             }
             Ok(PublishOutcome::Skipped(_)) => skipped_existing += 1,
             Err(e) => {
-                rollback_published_files(&published);
-                return Err(e);
+                return Err(match rollback_published_files(&published) {
+                    Some(left) => e.context(left),
+                    None => e,
+                });
             }
         }
     }
@@ -2252,6 +2263,22 @@ mod tests {
             remaining_err.is_empty(),
             "中途发布失败必须回滚本工作簿已发布的分表，残留：{remaining_err:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_reports_files_that_stay_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (free, locked) = (dir.path().join("a.csv"), dir.path().join("b.csv"));
+        std::fs::write(&free, "1").unwrap();
+        std::fs::write(&locked, "2").unwrap();
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&locked).unwrap();
+        let note = rollback_published_files(&[free.clone(), locked.clone()]).unwrap();
+        assert!(note.contains("b.csv") && !note.contains("a.csv"), "{note}");
+        assert!(!free.exists());
+        drop(hold);
+        assert_eq!(rollback_published_files(&[locked]), None);
     }
 
     #[test]

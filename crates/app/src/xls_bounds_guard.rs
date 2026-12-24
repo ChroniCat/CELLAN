@@ -593,6 +593,24 @@ fn check_portable_sheet_xls_bounds(
     Ok(())
 }
 
+/// Rejects new sheets that a `.xls` workbook cannot store. Used for room submissions as well,
+/// which reach the host as a patch and never pass [`check_tx_intent_bounds`] on the way.
+pub(crate) fn check_sheet_tab_patch_bounds(
+    wb: &Workbook,
+    patch: &sheetcore::room_tx::SheetTabPatch,
+    label: &str,
+) -> Result<(), String> {
+    if !enforces_xls_grid_bounds(wb) {
+        return Ok(());
+    }
+    for op in &patch.ops {
+        if let SheetTabOp::Insert { sheet, .. } = op {
+            check_portable_sheet_xls_bounds(sheet, label)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_tx_intent_bounds(
     wb: &Workbook,
     intent: &TxIntent,
@@ -627,14 +645,7 @@ pub(crate) fn check_tx_intent_bounds(
             }
             _ => Ok(()),
         },
-        TxIntent::SheetTabPatchLocal(patch) => {
-            for op in &patch.ops {
-                if let SheetTabOp::Insert { sheet, .. } = op {
-                    check_portable_sheet_xls_bounds(sheet, label)?;
-                }
-            }
-            Ok(())
-        }
+        TxIntent::SheetTabPatchLocal(patch) => check_sheet_tab_patch_bounds(wb, patch, label),
         _ => Ok(()),
     }
 }
@@ -761,6 +772,22 @@ mod tests {
         wb.has_vba = has_vba;
         wb.sheets.push(Sheet::new("Sheet2"));
         wb
+    }
+
+    #[test]
+    fn room_sheet_patches_respect_xls_limits() {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "过高".into();
+        src.sheets[0].set(XLS_MAX_ROWS, 0, Cell { value: Value::Number(1.0), formula: None });
+        let sheet = sheetcore::room_tx::PortableNewSheet::capture(&src, &src.sheets[0]);
+        let wb = biff8_wb(false);
+        let patch = sheetcore::room_tx::SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Insert { index: 1, sheet: Box::new(sheet) }],
+        )
+        .unwrap();
+        assert!(check_sheet_tab_patch_bounds(&wb, &patch, "新增表").is_err());
+        assert!(check_sheet_tab_patch_bounds(&Workbook::new_blank(), &patch, "新增表").is_ok());
     }
 
     #[test]
