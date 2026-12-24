@@ -1838,7 +1838,7 @@ impl DiagonalHeaderUndoDelta {
         bytes
     }
 
-    pub fn replay(&self, wb: &mut Workbook, redo: bool) -> Result<bool, TxError> {
+    pub fn replay(&self, wb: &mut Workbook, redo: bool) -> Result<(usize, bool), TxError> {
         let si = wb
             .sheets
             .iter()
@@ -1901,7 +1901,7 @@ impl DiagonalHeaderUndoDelta {
         }
         sh.bump_display_style_revision();
         wb.dirty = true;
-        Ok(cell_changed)
+        Ok((si, cell_changed))
     }
 }
 
@@ -3415,10 +3415,19 @@ impl WorkbookTx {
                     if *index >= wb.sheets.len() {
                         return Err(TxError::InvalidSheet);
                     }
-                    if !crate::sheet_ops::valid_name(wb, Some(*index), &sheet.name) {
+                    if !crate::sheet_ops::valid_name(wb, Some(*index), &sheet.name)
+                        || !wb.sheets[*index].name.eq_ignore_ascii_case(&sheet.name)
+                    {
                         return Err(TxError::InvalidSheetName);
                     }
                     let target_id = wb.sheets[*index].identity;
+                    if wb.sheets[*index]
+                        .protection
+                        .as_ref()
+                        .is_some_and(|p| p.sheet)
+                    {
+                        return Err(TxError::WriteBlocked);
+                    }
                     if wb.pivots.iter().any(|p| p.target_sheet == *index)
                         || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                     {
@@ -4552,7 +4561,14 @@ impl WorkbookTx {
             if !prot.perms.format_cells {
                 return Err(TxError::WriteBlocked);
             }
-            if plan.cell_text.is_some() && wb.styles.get(sh.style_of(r, c)).locked {
+            let in_allow_edit_range = sh
+                .protected_ranges
+                .iter()
+                .any(|pr| !pr.has_password() && pr.contains(r, c));
+            if plan.cell_text.is_some()
+                && wb.styles.get(sh.style_of(r, c)).locked
+                && !in_allow_edit_range
+            {
                 return Err(TxError::WriteBlocked);
             }
             if plan.col_width.is_some() && !prot.perms.format_columns {
@@ -4641,7 +4657,7 @@ impl WorkbookTx {
         if delta.is_empty() {
             return Err(TxError::NoOp);
         }
-        let cell_changed = delta.replay(wb, true)?;
+        let (_, cell_changed) = delta.replay(wb, true)?;
         let recalc = if cell_changed {
             RecalcScope::Full
         } else {
@@ -6283,14 +6299,23 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
-            SheetTabIntent::Replace { index, sheet } => {
+            SheetTabIntent::Replace { index, mut sheet } => {
                 if index >= wb.sheets.len() {
                     return Err(TxError::InvalidSheet);
                 }
-                if !crate::sheet_ops::valid_name(wb, Some(index), &sheet.name) {
+                if !crate::sheet_ops::valid_name(wb, Some(index), &sheet.name)
+                    || !wb.sheets[index].name.eq_ignore_ascii_case(&sheet.name)
+                {
                     return Err(TxError::InvalidSheetName);
                 }
                 let target_id = wb.sheets[index].identity;
+                if wb.sheets[index]
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                {
+                    return Err(TxError::WriteBlocked);
+                }
                 if wb.pivots.iter().any(|p| p.target_sheet == index)
                     || wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                 {
@@ -6305,9 +6330,11 @@ impl WorkbookTx {
                 {
                     return Err(TxError::CannotDeleteLastSheet);
                 }
-                let new_identity = sheet.identity;
+                // 原位保留工作表身份、BIFF8 原槽位与精确名称，防止破坏跨表公式/透视表源引用/切片器/视图与 .xls 原包保存。
+                sheet.identity = target_id;
+                sheet.biff8_origin = wb.sheets[index].biff8_origin;
+                sheet.name = wb.sheets[index].name.clone();
                 let old_sheet = std::mem::replace(&mut wb.sheets[index], *sheet);
-                let old_identity = old_sheet.identity;
                 wb.calc_pending_sheets.remove(&index);
                 wb.dirty = true;
                 wb.bump_coord_epoch();
@@ -6316,11 +6343,11 @@ impl WorkbookTx {
                     focus,
                     delta: TxDelta::SheetTab {
                         index,
-                        identity: new_identity,
+                        identity: target_id,
                         previous_focus: focus,
                         change: SheetTabChange::Replace {
                             other: Box::new(old_sheet),
-                            other_identity: old_identity,
+                            other_identity: target_id,
                         },
                     },
                     changes: TxChangeSet::default(),
@@ -9987,5 +10014,130 @@ mod tests {
         assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert!(!wb.sheets[0].is_declared_dynamic_formula(1, 0));
         assert!(wb.sheets[0].is_declared_dynamic_formula(2, 0));
+    }
+
+    #[test]
+    fn h8_offline_sheet_tab_replace_preserves_identity_and_biff8_origin_and_guards_protection() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "工作表目录".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        wb.sheets[0].biff8_origin = Some(([9u8; 32], 0));
+        let orig_id = wb.sheets[0].identity;
+        wb.sheets.push(Sheet::new("明细"));
+
+        // Protected sheet cannot be replaced.
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert_eq!(
+            WorkbookTx::preflight(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("工作表目录")),
+                }),
+            ),
+            Err(TxError::WriteBlocked)
+        );
+        wb.sheets[0].protection = None;
+
+        // Different sheet name is rejected so cross-sheet formulas are never orphaned.
+        assert_eq!(
+            WorkbookTx::preflight(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 0,
+                    sheet: Box::new(Sheet::new("改名目录")),
+                }),
+            ),
+            Err(TxError::InvalidSheetName)
+        );
+
+        // Replacing preserves identity and biff8_origin across execute, undo, and redo!
+        let mut repl = Sheet::new("工作表目录");
+        repl.set(0, 0, Cell { value: Value::text("新"), formula: None });
+        let mut undo = crate::undo::UndoStack::new();
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                index: 0,
+                sheet: Box::new(repl),
+            }),
+            (0, 0, 0),
+        )
+        .expect("replace succeeds");
+        undo.push_tx(commit);
+
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+
+        // Protecting the replaced sheet afterwards MUST block Undo so Ctrl+Z cannot unprotect/overwrite it!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "undo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+        wb.sheets[0].protection = None;
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+
+        // Protecting the restored sheet afterwards MUST likewise block Redo!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "redo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+        wb.sheets[0].protection = None;
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].identity, orig_id);
+        assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+    }
+
+    #[test]
+    fn m9_diagonal_header_preflight_honors_protected_ranges() {
+        let mut wb = Workbook::new_blank();
+        let mut prot = crate::protection::SheetProtection::default();
+        prot.perms.format_cells = true;
+        wb.sheets[0].protection = Some(prot);
+        let plan = crate::diagonal_header::DiagonalHeaderPlan {
+            anchor: (0, 0),
+            rect: (0, 0, 0, 0),
+            anchor_style: crate::style::CellStyle::default(),
+            cell_text: Some("A\nB".into()),
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (80.0, 40.0),
+            is_clear: false,
+        };
+        let intent = TxIntent::DiagonalHeader {
+            sheet: 0,
+            plan: Box::new(plan.clone()),
+        };
+
+        // Without protected_ranges, locked cell (0,0) is rejected.
+        assert_eq!(WorkbookTx::preflight(&wb, &intent), Err(TxError::WriteBlocked));
+
+        // Passwordless ProtectedRange covering (0,0) allows DiagonalHeader commit.
+        wb.sheets[0]
+            .protected_ranges
+            .push(crate::protection::ProtectedRange::new(
+                "AllowA1",
+                vec![(0, 0, 0, 0)],
+                "",
+            ));
+        assert!(WorkbookTx::preflight(&wb, &intent).is_ok());
+        let commit = WorkbookTx::execute(&mut wb, intent, (0, 0, 0)).expect("allow-edit succeeds");
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("A\nB"));
+        let TxDelta::DiagonalHeader(delta) = commit.delta else {
+            panic!("expected DiagonalHeader delta");
+        };
+        assert_eq!(delta.replay(&mut wb, false).unwrap(), (0, true));
     }
 }

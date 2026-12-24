@@ -53,14 +53,27 @@ pub struct RowScope {
 ///
 /// - 若用户仅选中单格或单行，自动识别当前数据表（`detect_layout` / `used_bounds`）；
 /// - 若用户选中多行，则使用选区覆盖的行跨度；包含整列时自动裁剪至已用数据区；
-/// - 表头仅在识别结果落入当前作用范围且不晚于倒数第二行时标记为有效，防止跳过纯数据选区的首行。
+/// - 表头仅在识别结果落入当前作用范围且不晚于倒数第二行时标记为有效，防止跳过纯数据选区的首行；
+/// - 默认不将末尾筛选隐藏行强行纳入范围，仅在「按筛选隐藏行删除」时通过
+///   [`resolve_row_scope_ex`] 扩展至末尾隐藏行。
 pub fn resolve_row_scope(
     sheet: &Sheet,
     active: (u32, u32),
     rects: &[(u32, u32, u32, u32)],
 ) -> Option<RowScope> {
+    resolve_row_scope_ex(sheet, active, rects, false)
+}
+
+/// 同 [`resolve_row_scope`]；当 `include_trailing_hidden` 为 `true`（仅用于
+/// [`DeleteCondition::HiddenByFilter`]）时，将作用行尾扩展至末尾筛选隐藏行。
+pub fn resolve_row_scope_ex(
+    sheet: &Sheet,
+    active: (u32, u32),
+    rects: &[(u32, u32, u32, u32)],
+    include_trailing_hidden: bool,
+) -> Option<RowScope> {
     let layout = detect_layout(sheet, active);
-    let used = effective_used_bounds(sheet);
+    let used = effective_used_bounds_ex(sheet, include_trailing_hidden);
     let mut sel_bounds: Option<(u32, u32, u32, u32)> = None;
     for &(r1, c1, r2, c2) in rects {
         let (nr1, nr2) = (r1.min(r2), r1.max(r2));
@@ -122,7 +135,9 @@ pub fn resolve_row_scope(
 
     if let Some(l) = layout {
         let mut r2 = l.rows.1;
-        if let Some(&(_, last_hidden)) = sheet.hidden_rows.intervals().last() {
+        if include_trailing_hidden
+            && let Some(&(_, last_hidden)) = sheet.hidden_rows.intervals().last()
+        {
             r2 = r2.max(last_hidden);
         }
         return Some(RowScope {
@@ -174,6 +189,13 @@ pub fn scope_columns(
 }
 
 fn effective_used_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)> {
+    effective_used_bounds_ex(sheet, false)
+}
+
+fn effective_used_bounds_ex(
+    sheet: &Sheet,
+    include_trailing_hidden: bool,
+) -> Option<(u32, u32, u32, u32)> {
     let mut bounds = sheet.used_bounds();
     if let (Some(mr), Some(mc)) = (sheet.merges.max_row(), sheet.merges.max_col()) {
         bounds = Some(match bounds {
@@ -181,12 +203,24 @@ fn effective_used_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)> {
             None => (0, 0, mr, mc),
         });
     }
-    if let Some(&(_, last_hidden)) = sheet.hidden_rows.intervals().last()
+    if include_trailing_hidden
+        && let Some(&(_, last_hidden)) = sheet.hidden_rows.intervals().last()
         && let Some((r1, c1, r2, c2)) = bounds
     {
         bounds = Some((r1, c1, r2.max(last_hidden), c2));
     }
     bounds
+}
+
+#[inline]
+fn row_is_hidden(sheet: &Sheet, r: u32) -> bool {
+    sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r)
+}
+
+/// 当工作表启用自动筛选或存在筛选隐藏行时，默认仅处理可见行。
+#[inline]
+pub fn default_visible_only(sheet: &Sheet) -> bool {
+    sheet.filter.is_some() || !sheet.hidden_rows.is_empty()
 }
 
 fn short_text(s: &str) -> String {
@@ -455,6 +489,7 @@ pub fn plan_fill_blanks(
     let used = effective_used_bounds(sheet);
     let multi = rects.len() > 1;
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut no_source_cells: HashSet<(u32, u32)> = HashSet::new();
     let mut filled_map: std::collections::HashMap<(u32, u32), (Value, u16)> =
         std::collections::HashMap::new();
     let mut scanned = 0usize;
@@ -501,8 +536,9 @@ pub fn plan_fill_blanks(
             return Ok(());
         }
 
-        // 4. 多选区重叠去重：若该格已在前面矩形计划写入，则沿用其新值作为传播来源，避免重复写入。
-        if multi && !seen.insert((r, c)) {
+        // 4. 多选区重叠去重：仅对已确定写入或明确锁定/隐藏跳过的格永久去重；
+        //    前一个矩形中因缺少来源而未填充的空格不放入 `seen`，允许后续覆盖它的矩形补填。
+        if multi && seen.contains(&(r, c)) {
             if let Some(prev) = filled_map.get(&(r, c)) {
                 *last = Some(prev.clone());
             }
@@ -511,6 +547,9 @@ pub fn plan_fill_blanks(
 
         // 5. 工作表保护下的锁定格跳过并计数。
         if is_definitely_locked(sheet, styles, r, c) {
+            if multi {
+                seen.insert((r, c));
+            }
             plan.skipped_locked += 1;
             return Ok(());
         }
@@ -520,7 +559,11 @@ pub fn plan_fill_blanks(
             FillStrategy::Fixed => (fixed_val.clone().unwrap(), None),
             FillStrategy::Down | FillStrategy::Up | FillStrategy::Right | FillStrategy::Left => {
                 let Some((v, sid)) = last.as_ref() else {
-                    plan.skipped_no_source += 1;
+                    if multi {
+                        no_source_cells.insert((r, c));
+                    } else {
+                        plan.skipped_no_source += 1;
+                    }
                     return Ok(());
                 };
                 (v.clone(), Some(*sid))
@@ -544,6 +587,8 @@ pub fn plan_fill_blanks(
             plan.has_style_writes = true;
         }
         if multi {
+            seen.insert((r, c));
+            no_source_cells.remove(&(r, c));
             let eff_sid = style_pair.map_or_else(|| sheet.style_of(r, c), |(_, s)| s);
             filled_map.insert((r, c), (value.clone(), eff_sid));
         }
@@ -605,6 +650,9 @@ pub fn plan_fill_blanks(
         }
     }
 
+    if multi {
+        plan.skipped_no_source = no_source_cells.len();
+    }
     // 统一按行列升序排列，便于页局部性写入和清晰预览。
     plan.writes.sort_unstable_by_key(|w| (w.row, w.col));
     for w in plan.writes.iter().take(SAMPLES) {
@@ -644,6 +692,8 @@ pub struct InsertRequest {
     pub header_row: Option<u32>,
     pub skip_header: bool,
     pub kind: InsertKind,
+    /// 仅统计并在可见行之间插行（跳过筛选隐藏与手动隐藏行；存在自动筛选或筛选隐藏行时默认开启）。
+    pub visible_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -663,6 +713,8 @@ pub struct InsertPlan {
     pub spot_count: usize,
     /// 总插入行数（等于 `positions.len()`）。
     pub total_rows: usize,
+    /// 跳过：筛选隐藏或手动隐藏的行数。
+    pub skipped_hidden: usize,
     pub samples: Vec<InsertSample>,
 }
 
@@ -747,25 +799,48 @@ pub fn plan_insert_rows(
     }
 
     let mut spots: Vec<(u32, u32, String)> = Vec::new();
+    let mut skipped_hidden = 0usize;
     let mut scanned = 0usize;
 
     match req.kind {
         InsertKind::EveryNRows { every, count } => {
             ensure!((1..=100).contains(&every), "间隔行数须在 1 到 100 之间");
             ensure!((1..=20).contains(&count), "每次插入行数须在 1 到 20 之间");
-            let mut r = data_start.saturating_add(every);
-            while r <= data_end {
-                check_cancelled(&mut scanned, cancelled)?;
-                spots.push((r, count, String::new()));
-                let total_so_far = spots.len().saturating_mul(count as usize);
-                ensure!(
-                    total_so_far <= MAX_INSERT_ROWS,
-                    "单次批量插入行数超过上限（最多 {MAX_INSERT_ROWS} 行），请增大间隔或缩小范围"
-                );
-                r = match r.checked_add(every) {
-                    Some(next) => next,
-                    None => break,
-                };
+            if req.visible_only {
+                let mut seen_visible = 0u32;
+                for r in data_start..=data_end {
+                    check_cancelled(&mut scanned, cancelled)?;
+                    if row_is_hidden(sheet, r) {
+                        skipped_hidden += 1;
+                        continue;
+                    }
+                    if seen_visible == every {
+                        spots.push((r, count, String::new()));
+                        let total_so_far = spots.len().saturating_mul(count as usize);
+                        ensure!(
+                            total_so_far <= MAX_INSERT_ROWS,
+                            "单次批量插入行数超过上限（最多 {MAX_INSERT_ROWS} 行），请增大间隔或缩小范围"
+                        );
+                        seen_visible = 1;
+                    } else {
+                        seen_visible += 1;
+                    }
+                }
+            } else {
+                let mut r = data_start.saturating_add(every);
+                while r <= data_end {
+                    check_cancelled(&mut scanned, cancelled)?;
+                    spots.push((r, count, String::new()));
+                    let total_so_far = spots.len().saturating_mul(count as usize);
+                    ensure!(
+                        total_so_far <= MAX_INSERT_ROWS,
+                        "单次批量插入行数超过上限（最多 {MAX_INSERT_ROWS} 行），请增大间隔或缩小范围"
+                    );
+                    r = match r.checked_add(every) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                }
             }
         }
         InsertKind::OnKeyChange { col, count } => {
@@ -778,6 +853,10 @@ pub fn plan_insert_rows(
             let mut prev_key: Option<String> = None;
             for r in data_start..=data_end {
                 check_cancelled(&mut scanned, cancelled)?;
+                if req.visible_only && row_is_hidden(sheet, r) {
+                    skipped_hidden += 1;
+                    continue;
+                }
                 if !occupied[(r - data_start) as usize] {
                     // 已有空白分隔行，不重复再插空行。
                     prev_key = None;
@@ -811,7 +890,10 @@ pub fn plan_insert_rows(
     }
 
     if spots.is_empty() {
-        return Ok(InsertPlan::default());
+        return Ok(InsertPlan {
+            skipped_hidden,
+            ..InsertPlan::default()
+        });
     }
 
     // 校验 1：绝不切开纵向合并单元格。
@@ -907,6 +989,7 @@ pub fn plan_insert_rows(
         total_rows: positions.len(),
         spot_count: spots.len(),
         positions,
+        skipped_hidden,
         samples,
     })
 }
@@ -971,6 +1054,9 @@ pub struct DeleteRequest {
     pub condition: DeleteCondition,
     /// 反向删除：保留符合条件的行，删除作用范围内的其余行。
     pub invert: bool,
+    /// 仅作用于可见行（对非 `HiddenByFilter` 条件跳过筛选隐藏与手动隐藏行；
+    /// 避免在自动筛选下误删或反向删除时销毁隐藏数据）。
+    pub visible_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -984,6 +1070,8 @@ pub struct DeletePlan {
     /// 严格递增、互不重叠、已合并相邻区间的闭区间行号列表。
     pub intervals: Vec<(u32, u32)>,
     pub matched_rows: usize,
+    /// 跳过：因开启「仅处理可见行」而未参与判断与删除的隐藏行数。
+    pub skipped_hidden: usize,
     pub samples: Vec<DeleteSample>,
     /// 涉及纵向合并单元格被部分切到的数量（整行删除后会自动收缩）。
     pub partial_merges: usize,
@@ -1098,11 +1186,17 @@ pub fn plan_delete_rows(
         _ => None,
     };
 
+    let skip_hidden =
+        req.visible_only && !matches!(req.condition, DeleteCondition::HiddenByFilter);
     let mut plan = DeletePlan::default();
     let mut scanned = 0usize;
 
     for r in scan_start..=scan_end {
         check_cancelled(&mut scanned, cancelled)?;
+        if skip_hidden && row_is_hidden(sheet, r) {
+            plan.skipped_hidden += 1;
+            continue;
+        }
         let raw_match = match &req.condition {
             DeleteCondition::AllBlank => !occupied.as_ref().unwrap()[(r - scan_start) as usize],
             DeleteCondition::ColBlank { col } => {
@@ -1474,6 +1568,7 @@ mod tests {
             header_row: Some(0),
             skip_header: true,
             kind: InsertKind::EveryNRows { every: 2, count: 2 },
+            visible_only: false,
         };
         let p = plan_insert_rows(&wb, 0, &req_n, &|| false).unwrap();
         assert_eq!(p.spot_count, 2);
@@ -1488,6 +1583,7 @@ mod tests {
             header_row: Some(0),
             skip_header: true,
             kind: InsertKind::OnKeyChange { col: 0, count: 1 },
+            visible_only: false,
         };
         let p = plan_insert_rows(&wb, 0, &req_key, &|| false).unwrap();
         assert_eq!(p.spot_count, 2);
@@ -1536,6 +1632,7 @@ mod tests {
                 skip_header: true,
                 condition: cond,
                 invert,
+                visible_only: false,
             };
             plan_delete_rows(&wb, 0, &req, &|| false).unwrap()
         };
@@ -1614,6 +1711,7 @@ mod tests {
                 skip_header: true,
                 condition: cond,
                 invert: false,
+                visible_only: false,
             };
             plan_delete_rows(wb, 0, &req, &|| false)
         };
@@ -1749,5 +1847,132 @@ mod tests {
                 (4, Value::text("总部")),
             ]
         );
+    }
+
+    #[test]
+    fn m15_fill_blanks_overlapping_multi_rects_do_not_blacklist_no_source_cells() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, text("研发部"));
+        let req = FillRequest {
+            strategy: FillStrategy::Down,
+            ..Default::default()
+        };
+        // First rect A3:A4 has no source above it; second rect A1:A5 has A1="研发部".
+        let p = plan_fill_blanks(
+            &wb.sheets[0],
+            &wb.styles,
+            wb.date_system,
+            &[(2, 0, 3, 0), (0, 0, 4, 0)],
+            &req,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            p.writes.iter().map(|w| (w.row, w.value.clone())).collect::<Vec<_>>(),
+            vec![
+                (1, Value::text("研发部")),
+                (2, Value::text("研发部")),
+                (3, Value::text("研发部")),
+                (4, Value::text("研发部")),
+            ]
+        );
+        assert_eq!(p.skipped_no_source, 0);
+
+        // If BOTH rects lack a source, A3:A4 are deduplicated in skipped_no_source.
+        let p2 = plan_fill_blanks(
+            &wb.sheets[0],
+            &wb.styles,
+            wb.date_system,
+            &[(2, 0, 3, 0), (2, 0, 4, 0)],
+            &req,
+            &|| false,
+        )
+        .unwrap();
+        assert!(p2.writes.is_empty());
+        assert_eq!(p2.skipped_no_source, 3);
+    }
+
+    #[test]
+    fn h10_visible_only_skips_hidden_rows_in_delete_invert_insert_and_scope() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, text("部门"));
+            sh.set(0, 1, text("金额"));
+            sh.set(1, 0, text("研发"));
+            sh.set(1, 1, num(100.0));
+            sh.set(2, 0, text("研发"));
+            sh.set(2, 1, num(0.0));
+            sh.set(3, 0, text("市场")); // filter hidden
+            sh.set(3, 1, num(0.0));
+            sh.set(4, 0, text("财务")); // user hidden
+            sh.set(4, 1, num(500.0));
+            sh.set(5, 0, text("研发"));
+            sh.set(5, 1, num(200.0));
+            sh.hidden_rows.insert(3);
+            sh.hidden_rows.insert(10); // trailing hidden row beyond data
+            sh.hidden_rows_user.insert(4);
+        }
+
+        // 1) resolve_row_scope only extends to trailing last_hidden when include_trailing_hidden=true.
+        let scope_normal = resolve_row_scope(&wb.sheets[0], (1, 0), &[(1, 0, 1, 0)]).unwrap();
+        assert_eq!(scope_normal.row_range, (0, 5));
+        let scope_filter =
+            resolve_row_scope_ex(&wb.sheets[0], (1, 0), &[(1, 0, 1, 0)], true).unwrap();
+        assert_eq!(scope_filter.row_range, (0, 10));
+        assert!(default_visible_only(&wb.sheets[0]));
+
+        // 2) DeleteRows visible_only=true + invert=true preserves BOTH filter-hidden and user-hidden rows!
+        let del_req = DeleteRequest {
+            row_range: (0, 5),
+            col_range: (0, 1),
+            header_row: Some(0),
+            skip_header: true,
+            condition: DeleteCondition::ColZero { col: 1 },
+            invert: true,
+            visible_only: true,
+        };
+        let dp = plan_delete_rows(&wb, 0, &del_req, &|| false).unwrap();
+        assert_eq!(dp.intervals, vec![(1, 1), (5, 5)]);
+        assert_eq!(dp.skipped_hidden, 2);
+
+        // 3) HiddenByFilter still targets filter-hidden rows even if visible_only=true.
+        let hid_req = DeleteRequest {
+            row_range: (0, 10),
+            col_range: (0, 1),
+            header_row: Some(0),
+            skip_header: true,
+            condition: DeleteCondition::HiddenByFilter,
+            invert: false,
+            visible_only: true,
+        };
+        let hp = plan_delete_rows(&wb, 0, &hid_req, &|| false).unwrap();
+        assert_eq!(hp.intervals, vec![(3, 3), (10, 10)]);
+
+        // 4) InsertRows visible_only=true counts only visible rows [1, 2, 5] and never inserts inside hidden block!
+        let ins_every = InsertRequest {
+            row_range: (0, 5),
+            col_range: (0, 1),
+            header_row: Some(0),
+            skip_header: true,
+            kind: InsertKind::EveryNRows { every: 2, count: 1 },
+            visible_only: true,
+        };
+        let ip = plan_insert_rows(&wb, 0, &ins_every, &|| false).unwrap();
+        assert_eq!(ip.positions, vec![5]);
+        assert_eq!(ip.skipped_hidden, 2);
+
+        // OnKeyChange with visible_only=true: visible rows 1, 2, 5 are all "研发" -> NO split despite hidden "市场"/"财务"!
+        let ins_key = InsertRequest {
+            row_range: (0, 5),
+            col_range: (0, 1),
+            header_row: Some(0),
+            skip_header: true,
+            kind: InsertKind::OnKeyChange { col: 0, count: 1 },
+            visible_only: true,
+        };
+        let ik = plan_insert_rows(&wb, 0, &ins_key, &|| false).unwrap();
+        assert!(ik.positions.is_empty());
+        assert_eq!(ik.skipped_hidden, 2);
     }
 }

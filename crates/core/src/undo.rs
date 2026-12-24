@@ -5318,14 +5318,15 @@ impl TxAction {
                 ))
             }
             TxDelta::DiagonalHeader(edit) => {
-                let cell_changed = edit.replay(wb, redo).ok()?;
-                let touched = vec![(edit.sheet, edit.anchor.0, edit.anchor.1)];
+                let (si, cell_changed) = edit.replay(wb, redo).ok()?;
+                edit.sheet = si;
+                let touched = vec![(si, edit.anchor.0, edit.anchor.1)];
                 Some((
                     Applied {
                         touched: touched.clone(),
                         style_changes: touched,
                         label: self.label.clone(),
-                        focus: self.focus,
+                        focus: (si, edit.anchor.0, edit.anchor.1),
                         skipped: 0,
                         structural: false,
                         coord_changed: false,
@@ -13236,6 +13237,7 @@ impl UndoStack {
                 crate::tx::TxDelta::BreakLink(_) => true,
                 crate::tx::TxDelta::Meta(edit) => {
                     !edit.kinds.is_empty()
+                        || !edit.batch_tab_colors.is_empty()
                         || edit.page_breaks.is_some()
                         || !edit.ignored_errors.is_empty()
                         || edit.outline.is_some()
@@ -13921,8 +13923,26 @@ impl UndoStack {
                         // `foreign`, `names` and `pivots` hold references that follow the edit.
                     }
                 }
-                TxDelta::SheetTab { .. } => {
+                TxDelta::SheetTab {
+                    index,
+                    identity,
+                    change,
+                    ..
+                } => {
                     check_wb_structure_unlocked(wb, "修改工作表结构")?;
+                    if let crate::tx::SheetTabChange::Replace { other_identity, .. } = change {
+                        let expected_id = if redo { *other_identity } else { *identity };
+                        let target = wb
+                            .sheets
+                            .iter()
+                            .find(|s| s.identity == expected_id)
+                            .or_else(|| wb.sheets.get(*index));
+                        if let Some(sh) = target
+                            && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                        {
+                            return Err(format!("工作表「{}」受保护，不能替换内容", sh.name));
+                        }
+                    }
                 }
                 TxDelta::Chart(edit) => {
                     check_sheet_op(wb, edit.sheet, ProtOp::EditObjects, "编辑图表")?;
@@ -14121,6 +14141,29 @@ impl UndoStack {
     /// releases its lock.
     pub fn next_transient_lock_conflict(
         &self,
+        redo: bool,
+        cell_locked: impl FnMut(usize, u32, u32) -> bool,
+        rect_locked: impl FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>,
+    ) -> Option<(usize, u32, u32)> {
+        self.next_transient_lock_conflict_inner(None, redo, cell_locked, rect_locked)
+    }
+
+    /// Workbook-aware variant of [`Self::next_transient_lock_conflict`] that resolves
+    /// identity-addressed deltas (such as [`TxDelta::DiagonalHeader`]) against current
+    /// sheet positions after sheet insertions/reordering.
+    pub fn next_transient_lock_conflict_in(
+        &self,
+        wb: &Workbook,
+        redo: bool,
+        cell_locked: impl FnMut(usize, u32, u32) -> bool,
+        rect_locked: impl FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>,
+    ) -> Option<(usize, u32, u32)> {
+        self.next_transient_lock_conflict_inner(Some(wb), redo, cell_locked, rect_locked)
+    }
+
+    fn next_transient_lock_conflict_inner(
+        &self,
+        wb: Option<&Workbook>,
         redo: bool,
         mut cell_locked: impl FnMut(usize, u32, u32) -> bool,
         mut rect_locked: impl FnMut(usize, (u32, u32, u32, u32)) -> Option<(u32, u32)>,
@@ -14428,8 +14471,11 @@ impl UndoStack {
                     .find(|d| cell_locked(d.sheet, d.row, d.col))
                     .map(|d| (d.sheet, d.row, d.col)),
                 TxDelta::DiagonalHeader(edit) => {
+                    let si = wb
+                        .and_then(|book| book.sheets.iter().position(|s| s.identity == edit.sheet_id))
+                        .unwrap_or(edit.sheet);
                     let (r, c) = edit.anchor;
-                    cell_locked(edit.sheet, r, c).then_some((edit.sheet, r, c))
+                    cell_locked(si, r, c).then_some((si, r, c))
                 }
                 TxDelta::CascadeValidation(edit) => match &edit.helper {
                     crate::cascade_dv::CascadeHelperUndo::AreaCells { deltas, .. } => deltas
@@ -14662,6 +14708,16 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::Tx(_, action)) = self.done.last_mut() {
+            if let crate::tx::TxDelta::DiagonalHeader(edit) = &action.delta {
+                let si = wb.sheets.iter().position(|s| s.identity == edit.sheet_id)?;
+                let (r, c) = edit.anchor;
+                let blank = Cell::default();
+                let live = wb.sheets[si].authored_input(r, c);
+                let cur = live.as_deref().unwrap_or(&blank);
+                if !guard(si, r, c, cur) {
+                    return None;
+                }
+            }
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_done()?;
@@ -14846,6 +14902,16 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::Tx(_, action)) = self.undone.last_mut() {
+            if let crate::tx::TxDelta::DiagonalHeader(edit) = &action.delta {
+                let si = wb.sheets.iter().position(|s| s.identity == edit.sheet_id)?;
+                let (r, c) = edit.anchor;
+                let blank = Cell::default();
+                let live = wb.sheets[si].authored_input(r, c);
+                let cur = live.as_deref().unwrap_or(&blank);
+                if !guard(si, r, c, cur) {
+                    return None;
+                }
+            }
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_undone()?;
@@ -21407,5 +21473,109 @@ mod array_edit_tests {
         assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert_eq!(wb.links.len(), 1);
         assert_eq!(wb.sheet(0).formula_of(2, 1), Some("=[1]Sheet1!A1"));
+    }
+
+    #[test]
+    fn h9_next_changes_peer_eq_meta_detects_batch_tab_colors() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        let id0 = wb.sheets[0].identity;
+        let id1 = wb.sheets[1].identity;
+        wb.sheets[0].tab_color = Some([10, 20, 30]);
+        wb.sheets[1].tab_color = Some([40, 50, 60]);
+
+        let mut undo = UndoStack::new();
+        undo.push_tx(crate::tx::TxCommit {
+            label: "批量标签色".into(),
+            focus: (0, 0, 0),
+            delta: crate::tx::TxDelta::Meta(Box::new(MetaEdit {
+                sheet: 0,
+                batch_tab_colors: vec![
+                    (0, id0, None, Some([10, 20, 30])),
+                    (1, id1, None, Some([40, 50, 60])),
+                ],
+                ..MetaEdit::default()
+            })),
+            changes: Default::default(),
+            collab_sync: Default::default(),
+            effects: Default::default(),
+            delivery: crate::tx::TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        });
+
+        assert!(undo.next_changes_peer_eq_meta(false));
+        assert!(undo.next_changes_gen6_meta(false));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].tab_color, None);
+        assert_eq!(wb.sheets[1].tab_color, None);
+        assert!(undo.next_changes_peer_eq_meta(true));
+        assert!(undo.next_changes_gen6_meta(true));
+    }
+
+    #[test]
+    fn m9_diagonal_header_undo_uses_resolved_sheet_index_after_sheet_move() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("旧"), formula: None });
+        let plan = crate::diagonal_header::DiagonalHeaderPlan {
+            anchor: (0, 0),
+            rect: (0, 0, 0, 0),
+            anchor_style: crate::style::CellStyle::default(),
+            cell_text: Some("新斜线".into()),
+            col_width: None,
+            row_height: None,
+            next_textboxes: None,
+            effective_size_px: (80.0, 40.0),
+            is_clear: false,
+        };
+        let commit = crate::tx::WorkbookTx::execute(
+            &mut wb,
+            crate::tx::TxIntent::DiagonalHeader {
+                sheet: 0,
+                plan: Box::new(plan),
+            },
+            (0, 0, 0),
+        )
+        .unwrap();
+        let mut history = UndoStack::new();
+        history.push_tx(commit);
+
+        // Insert a new sheet at index 0 so the original target sheet shifts from index 0 to index 1!
+        wb.sheets.insert(0, Sheet::new("InsertedFront"));
+
+        // `next_transient_lock_conflict_in` resolves sheet index 1 (NOT stale 0).
+        assert_eq!(
+            history.next_transient_lock_conflict_in(
+                &wb,
+                false,
+                |si, r, c| (si, r, c) == (1, 0, 0),
+                |_, _| None
+            ),
+            Some((1, 0, 0))
+        );
+        assert_eq!(
+            history.next_transient_lock_conflict_in(
+                &wb,
+                false,
+                |si, r, c| (si, r, c) == (0, 0, 0),
+                |_, _| None
+            ),
+            None
+        );
+
+        // Guard blocking `(1, 0, 0)` refuses undo cleanly.
+        assert!(
+            history
+                .undo_workbook(&mut wb, |si, r, c, _| (si, r, c) != (1, 0, 0))
+                .is_none()
+        );
+
+        // Successful undo reports resolved sheet index 1 for touched, style_changes, and focus!
+        let applied = history
+            .undo_workbook(&mut wb, |_, _, _, _| true)
+            .expect("undo succeeds on moved sheet");
+        assert_eq!(applied.touched, vec![(1, 0, 0)]);
+        assert_eq!(applied.style_changes, vec![(1, 0, 0)]);
+        assert_eq!(applied.focus, (1, 0, 0));
+        assert_eq!(wb.sheets[1].value(0, 0), Value::text("旧"));
     }
 }
