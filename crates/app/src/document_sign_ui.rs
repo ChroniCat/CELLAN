@@ -683,6 +683,7 @@ mod tests {
             used_dirty_graph: false,
             host: host.save_host(),
             original: Some(path.clone()),
+            adopted_encryption: None,
         });
         host.tasks.pending_save_requesters.push(guest_site);
         tx_active.send(Err("模拟签名证书取消".into())).unwrap();
@@ -723,6 +724,7 @@ mod tests {
                 used_dirty_graph: false,
                 host: None,
                 original: Some(path.clone()),
+                adopted_encryption: None,
             });
             parked_doc.core.tasks.pending_save_requesters.push(guest_site);
         }

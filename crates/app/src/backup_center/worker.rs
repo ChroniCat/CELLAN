@@ -1044,13 +1044,58 @@ fn handle_cmd(
 
                 if will_overwrite_disk {
                     if let Some(dest) = current_path.as_deref() {
-                        match sheetcore::document_sign::is_signed(dest) {
-                            Ok(true) => {
+                        match sheetcore::document_sign::signature_status(dest) {
+                            Ok(sheetcore::document_sign::SignatureStatus::Signed) => {
                                 return Err(LoadSnapError::Other(
                                     "磁盘原文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
                                 ));
                             }
-                            Ok(false) => {}
+                            Ok(
+                                sheetcore::document_sign::SignatureStatus::EncryptedUninspectable,
+                            ) => {
+                                let mut candidates: Vec<&str> = Vec::new();
+                                for pw in [
+                                    current_book
+                                        .source_encryption
+                                        .as_ref()
+                                        .map(|e| e.password.as_str()),
+                                    current_book
+                                        .encryption
+                                        .as_ref()
+                                        .map(|e| e.password.as_str()),
+                                    verified_pw.as_deref(),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                {
+                                    if !pw.is_empty() && !candidates.contains(&pw) {
+                                        candidates.push(pw);
+                                    }
+                                }
+                                let mut inspected_unsigned = false;
+                                for pw in candidates {
+                                    match sheetcore::document_sign::is_signed_with_password(
+                                        dest, pw,
+                                    ) {
+                                        Ok(true) => {
+                                            return Err(LoadSnapError::Other(
+                                                "磁盘原文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                                            ));
+                                        }
+                                        Ok(false) => {
+                                            inspected_unsigned = true;
+                                            break;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                if !inspected_unsigned {
+                                    return Err(LoadSnapError::Other(
+                                        "磁盘原文件已加密，无法核验是否包含数字签名，已阻止恢复覆盖原文件；请改用「在新标签打开」".into(),
+                                    ));
+                                }
+                            }
+                            Ok(sheetcore::document_sign::SignatureStatus::Unsigned) => {}
                             Err(err)
                                 if err.chain().any(|c| {
                                     c.downcast_ref::<io::Error>()
