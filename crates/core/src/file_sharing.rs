@@ -311,5 +311,62 @@ mod tests {
             xwb.protection_dirty,
             "重做 FileSharing 不得覆盖无关的 wb.protection_dirty"
         );
+
+        // 6. fresh_base 非直写路径（含超链接）：已有 wb.protection（protection_dirty = false）
+        //    叠加 TxIntent::FileSharing（file_sharing_dirty = true）保存到全新路径时，
+        //    必须同时写出 <workbookProtection> 和 <fileSharing>，不可静默丢失工作簿保护。
+        let fresh_path = dir.path().join("fresh_prot_plus_sharing.xlsx");
+        let mut fwb = Workbook::new_blank();
+        fwb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Text("link".into()),
+                formula: None,
+            },
+        );
+        fwb.sheets[0].hyperlinks.insert(
+            (0, 0),
+            crate::hyperlinks::Hyperlink {
+                target: "https://example.com".into(),
+                location: String::new(),
+                tooltip: String::new(),
+                external: true,
+                span: (0, 0),
+                attributes: Vec::new(),
+            },
+        );
+        fwb.sheets[0].hyperlinks_dirty = true;
+        fwb.protection = Some(crate::protection::WorkbookProtection::new_with_password(
+            "wbprot", true, false,
+        ));
+        fwb.protection_dirty = false;
+        let fresh_sharing = FileSharing::with_sha512_password(true, "审计".into(), "freshpw");
+        let _commit_fresh = WorkbookTx::execute(
+            &mut fwb,
+            TxIntent::FileSharing {
+                after: Some(fresh_sharing.clone()),
+            },
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(fwb.file_sharing_dirty);
+        assert!(!fwb.protection_dirty);
+        crate::xlsx::save_atomic(&fresh_path, &fwb).unwrap();
+        let reloaded_fresh = crate::xlsx::load(&fresh_path).unwrap();
+        assert!(
+            reloaded_fresh
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.lock_structure && p.verify("wbprot")),
+            "fresh_base 保存时既有 <workbookProtection> 不得因 protection_dirty == false 而被跳过"
+        );
+        assert!(
+            reloaded_fresh
+                .file_sharing
+                .as_ref()
+                .is_some_and(|f| f.verify_password("freshpw") && f.read_only_recommended),
+            "fresh_base 保存时 <fileSharing> 必须同时落盘"
+        );
     }
 }

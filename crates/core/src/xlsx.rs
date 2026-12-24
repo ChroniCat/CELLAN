@@ -9769,17 +9769,18 @@ fn save_plain_at(
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
     must_save!("active-tab", crate::patch::apply_workbook_active_tab(path, wb));
-    if wb.protection_dirty
-        || wb.file_sharing_dirty
-        || (fresh_base && (wb.protection.is_some() || wb.file_sharing.is_some()))
-    {
+    let need_write_prot = wb.protection_dirty || (fresh_base && wb.protection.is_some());
+    let need_write_sharing = wb.file_sharing_dirty || (fresh_base && wb.file_sharing.is_some());
+    if need_write_prot || need_write_sharing {
         let mut wb_prot_tmp;
-        let wb_ref = if wb.protection_dirty || wb.file_sharing_dirty {
+        let wb_ref = if need_write_prot == wb.protection_dirty
+            && need_write_sharing == wb.file_sharing_dirty
+        {
             wb
         } else {
             wb_prot_tmp = wb.clone();
-            wb_prot_tmp.protection_dirty = wb.protection.is_some();
-            wb_prot_tmp.file_sharing_dirty = wb.file_sharing.is_some();
+            wb_prot_tmp.protection_dirty = need_write_prot;
+            wb_prot_tmp.file_sharing_dirty = need_write_sharing;
             &wb_prot_tmp
         };
         must_save!(
