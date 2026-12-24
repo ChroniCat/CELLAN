@@ -5363,6 +5363,7 @@ fn write_band_rows_streaming(
     formula_names: &crate::FormulaNames,
     prefix: &str,
     cm_index: Option<u32>,
+    omitted: &std::collections::HashSet<CellRef>,
 ) -> Result<()> {
     let lookup_xf = |id: u16| -> Result<u16> {
         direct_xf
@@ -5457,7 +5458,7 @@ fn write_band_rows_streaming(
     if plain_grid {
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((r1, 0, r2, u32::MAX)) {
-            if should_omit_spilled_cell(sheet, arrays, cm_index, key) {
+            if omitted.contains(&key) {
                 continue;
             }
             if open_row != Some(key.row) {
@@ -5545,7 +5546,7 @@ fn write_band_rows_streaming(
                 let key = CellRef::new(r, col);
                 let cell_opt = if c_col == col {
                     let v = cell_it.next().unwrap().1;
-                    (!should_omit_spilled_cell(sheet, arrays, cm_index, key)).then_some(v)
+                    (!omitted.contains(&key)).then_some(v)
                 } else {
                     None
                 };
@@ -5673,6 +5674,7 @@ fn write_sheet(
         .context("新建工作表缺少 sheetData")?;
     let mut bounds = sheet.used_bounds();
     let arrays = valid_arrays_map(sheet);
+    let omitted = omitted_spills(sheet, &arrays, Some(1));
 
     let mut formats = std::collections::HashMap::new();
     if direct_xf.is_none() {
@@ -5816,6 +5818,7 @@ fn write_sheet(
                 formula_names,
                 "",
                 Some(1),
+                &omitted,
             )?;
         }
         buf.extend_from_slice(b"</sheetData>");
@@ -5949,7 +5952,7 @@ fn write_sheet(
                           explicit: Option<u16>,
                           override_xf: Option<u16>|
          -> Result<()> {
-            let cell = cell.filter(|_| !should_omit_spilled_cell(sheet, &arrays, Some(1), key));
+            let cell = cell.filter(|_| !omitted.contains(&key));
             if let Some(cell) = cell {
                 let xf = match override_xf {
                     Some(xf) => Some(xf),
@@ -6018,7 +6021,7 @@ fn write_sheet(
             }
         } else if let Some(it) = &mut plain_iter {
             while let Some((key, cell, explicit)) = it.next_if(|(k, _, _)| k.row == r) {
-                if should_omit_spilled_cell(sheet, &arrays, Some(1), key) {
+                if omitted.contains(&key) {
                     continue;
                 }
                 write_value_buf(
@@ -6194,6 +6197,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         return Ok(None);
     };
     let arrays = valid_arrays_map(sheet);
+    let omitted = omitted_spills(sheet, &arrays, cm_index);
 
     let lookup_xf = |id: u16| -> Result<u16> {
         direct_xf
@@ -6274,6 +6278,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
             formula_names,
             prefix,
             cm_index,
+            &omitted,
         )?;
         band.write_all(&buf)?;
         band.append(sd_close_ref)?;
@@ -6325,6 +6330,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
             formula_names,
             prefix,
             cm_index,
+            &omitted,
         )?;
         band.write_all(&buf)?;
         band.append(sd_close_ref)?;
@@ -6362,7 +6368,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
             write_band_rows_streaming(
                 &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf, orig_xf,
                 row_xfs_ref, row_levels_ref, r1, r2, shared_ref, formula_names,
-                prefix, cm_index,
+                prefix, cm_index, &omitted,
             )?;
             band.write_all(&buf)?;
             if is_last {
@@ -6412,6 +6418,7 @@ pub(super) fn write_plain_new_sheet(
 ) -> Result<Option<(u32, u64)>> {
     let mut vw = VerifiedXmlWriter::new(out);
     let arrays = HashMap::new();
+    let omitted = omitted_spills(sheet, &arrays, None);
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(
         b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
@@ -6429,7 +6436,7 @@ pub(super) fn write_plain_new_sheet(
         buf.extend_from_slice(b"\"/><sheetData>");
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((top, 0, bottom, u32::MAX)) {
-            if should_omit_spilled_cell(sheet, &arrays, None, key) {
+            if omitted.contains(&key) {
                 continue;
             }
             if open_row != Some(key.row) {
@@ -6485,42 +6492,56 @@ fn formula_ref_needs_dynamic_meta(fr: crate::store::FormulaRef<'_>) -> bool {
     }
 }
 
-/// True when `key` is a generated spilled tail covered by a live non-zero `spill_shapes`
-/// footprint or a legacy CSE `arrays` rectangle (i.e. NOT an orphan spilled cell).
-pub(super) fn is_spilled_covered(sheet: &Sheet, key: CellRef) -> bool {
-    sheet.spill_shapes.iter().any(|(&anchor, &(h, w))| {
-        h > 0
-            && w > 0
-            && key != anchor
-            && key.row >= anchor.row
-            && key.col >= anchor.col
-            && key.row <= anchor.row.saturating_add(h - 1)
-            && key.col <= anchor.col.saturating_add(w - 1)
-    }) || sheet.arrays.iter().any(|&(anchor, (r1, c1, r2, c2))| {
-        key != anchor
-            && key.row >= r1
-            && key.row <= r2
-            && key.col >= c1
-            && key.col <= c2
-    })
+/// Spilled cells outside every rectangle of `covers` (anchors do not cover themselves).
+fn spills_outside(
+    sheet: &Sheet,
+    covers: impl Iterator<Item = (CellRef, (u32, u32, u32, u32))>,
+) -> std::collections::HashSet<CellRef> {
+    let mut left: std::collections::HashSet<CellRef> = sheet.spilled.iter().copied().collect();
+    for (anchor, (r1, c1, r2, c2)) in covers {
+        if left.is_empty() {
+            break;
+        }
+        // Walk whichever is smaller, so many small arrays do not each rescan every spilled cell.
+        let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
+        if area <= left.len() as u64 {
+            for row in r1..=r2 {
+                for col in c1..=c2 {
+                    let key = CellRef::new(row, col);
+                    if key != anchor {
+                        left.remove(&key);
+                    }
+                }
+            }
+        } else {
+            left.retain(|k| {
+                *k == anchor || k.row < r1 || k.row > r2 || k.col < c1 || k.col > c2
+            });
+        }
+    }
+    left
 }
 
-#[inline]
-fn should_omit_spilled_cell(
+/// Generated cells that no live spill or CSE array accounts for. Saving them would turn
+/// them into user input that blocks the array for good.
+pub(super) fn orphan_spills(sheet: &Sheet) -> std::collections::HashSet<CellRef> {
+    let spills = sheet.spill_shapes.iter().filter(|(_, (h, w))| *h > 0 && *w > 0).map(
+        |(&a, &(h, w))| (a, (a.row, a.col, a.row.saturating_add(h - 1), a.col.saturating_add(w - 1))),
+    );
+    spills_outside(sheet, spills.chain(sheet.arrays.iter().copied()))
+}
+
+/// Spilled cells to leave out of the sheet XML. Without dynamic-array metadata only cells
+/// of the fixed `arrays` can be written back.
+fn omitted_spills(
     sheet: &Sheet,
     arrays: &HashMap<CellRef, (u32, u32, u32, u32)>,
     cm_index: Option<u32>,
-    key: CellRef,
-) -> bool {
-    if sheet.spilled.is_empty() || !sheet.spilled.contains(&key) {
-        return false;
-    }
-    if cm_index.is_none() {
-        !arrays.values().any(|&(r1, c1, r2, c2)| {
-            key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2
-        })
+) -> std::collections::HashSet<CellRef> {
+    if cm_index.is_some() {
+        orphan_spills(sheet)
     } else {
-        !is_spilled_covered(sheet, key)
+        spills_outside(sheet, arrays.iter().map(|(&anchor, &rect)| (anchor, rect)))
     }
 }
 
@@ -8015,6 +8036,7 @@ fn write_rebuilt_sheet(
     }
 
     let arrays = valid_arrays_map(sheet);
+    let omitted = omitted_spills(sheet, &arrays, cm_index);
     let shared_plan = SharedFormulaPlan::build(sheet, &arrays);
 
     const FLUSH_AT: usize = 128 * 1024;
@@ -8160,7 +8182,7 @@ fn write_rebuilt_sheet(
                 }
             };
 
-            let cell = cell.filter(|_| !should_omit_spilled_cell(sheet, &arrays, cm_index, key));
+            let cell = cell.filter(|_| !omitted.contains(&key));
             if let Some(cell) = cell {
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
                 if let Some(sid) = explicit
@@ -10080,6 +10102,25 @@ mod tests {
     }
 
     #[test]
+    fn orphan_spills_scale_with_spilled_cells_not_arrays_times_cells() {
+        let mut sheet = Sheet::new("Sheet1");
+        const ARRAYS: u32 = 40_000;
+        for r in 0..ARRAYS {
+            sheet.spill_shapes.insert(CellRef::new(r, 0), (1, 4));
+            for c in 1..4 {
+                sheet.spilled.insert(CellRef::new(r, c));
+            }
+        }
+        sheet.spilled.insert(CellRef::new(3, 9));
+        sheet.spill_shapes.insert(CellRef::new(5, 8), (0, 0));
+        let start = std::time::Instant::now();
+        let orphans = orphan_spills(&sheet);
+        // The pairwise scan needs billions of comparisons here.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(orphans, std::collections::HashSet::from([CellRef::new(3, 9)]));
+    }
+
+    #[test]
     fn h18_add_dynamic_array_to_xlrichvalue_only_workbook_small_and_large_sheets() {
         for (tag, filler_rows, force_rebuild) in [
             ("small_delta", 0u32, false),
@@ -10209,6 +10250,7 @@ mod tests {
             &fnames,
             "",
             None,
+            &omitted_spills(sheet, &arrays, None),
         )
         .unwrap();
         let xml = String::from_utf8(buf).unwrap();

@@ -1,0 +1,13 @@
+# v2.16 review: rules under partial cell moves, link breaking, external caches and spill saving.
+core-lib band_rules::tests::band_moves_keep_every_cell_reading_the_same_cells
+core-lib band_rules::tests::row_highlight_survives_cells_inserted_above_its_first_column
+core-lib band_rules::tests::whole_column_and_row_rules_never_become_ref_errors
+core-lib band_rules::tests::statistical_rules_stay_in_one_block_and_rule_order_is_kept
+core-lib band_rules::tests::split_rules_replay_and_undo_through_the_shared_patch
+core-lib band_rules::tests::deleting_table_rows_keeps_a_wider_highlight_aligned
+core-lib refs::cell_shift_tests::range_ending_on_a_named_sheet_moves_both_ends
+core-lib undo::array_edit_tests::break_link_undo_survives_refreshed_and_added_links
+core-lib xls_write::tests::same_named_external_books_do_not_lend_each_other_cached_values
+core-lib xlinks::tests::placeholder_link_parts_are_schema_valid
+core-lib xlsx::fresh::tests::orphan_spills_scale_with_spilled_cells_not_arrays_times_cells
+app-bin collaboration::peer_equality_b3_tests::room_break_link_refuses_names_and_rules_and_syncs_plain_formulas

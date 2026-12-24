@@ -2476,6 +2476,12 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
         .iter()
         .map(|s| format!("<sheetName val=\"{}\"/>", xml_escape(s)))
         .collect();
+    // `sheetNames` needs at least one child. A placeholder for a missing part has none.
+    let sheet_names = if names.is_empty() {
+        String::new()
+    } else {
+        format!("<sheetNames>{names}</sheetNames>")
+    };
     let dnames = defined_names_xml(link);
     let has_abs = link.abs.as_deref().is_some_and(|a| !a.trim().is_empty());
     let (ns_extra, alt_urls) = if has_abs {
@@ -2487,13 +2493,18 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
         ("", "")
     };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{ns_extra}><externalBook r:id=\"rId1\">{alt_urls}<sheetNames>{names}</sheetNames>{dnames}{}</externalBook></externalLink>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{ns_extra}><externalBook r:id=\"rId1\">{alt_urls}{sheet_names}{dnames}{}</externalBook></externalLink>",
         sheet_data_xml_filtered(link, filter)
     )
 }
 
 fn link_rels_xml(link: &ExternalBook) -> String {
-    let target = sanitize_new_ooxml_file_target(&link.target);
+    // The original path of a missing link part is unknown, but an empty target is invalid.
+    let target = if link.target.trim().is_empty() {
+        format!("missing-link-{}.xlsx", link.index).into()
+    } else {
+        sanitize_new_ooxml_file_target(&link.target)
+    };
     let abs_rel = if let Some(abs) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let abs_target = sanitize_new_ooxml_file_target(abs);
         format!(
@@ -4143,6 +4154,8 @@ pub struct BreakLinkSheetDelta {
 #[derive(Clone, Debug)]
 pub struct BreakLinkUndoDelta {
     pub converted: usize,
+    /// 0-based position of the broken link in `links_before`.
+    pub link_idx: usize,
     pub links_before: Vec<ExternalBook>,
     pub links_after: Vec<ExternalBook>,
     pub links_removed_before: bool,
@@ -4204,6 +4217,45 @@ impl BreakLinkUndoDelta {
         bytes
     }
 
+    /// Whether the edit also rewrote formulas that rooms do not exchange with cell edits.
+    pub fn changes_names_or_rules(&self) -> bool {
+        self.names_before != self.names_after
+            || self.sheets.iter().any(|sh| sh.cf.is_some() || sh.dv.is_some())
+    }
+
+    /// The link list after replaying this edit on `live`, or `None` when `live` no longer
+    /// lists the same workbooks. Links may have been refreshed since, so only their order
+    /// and identity have to agree, and their current contents are kept.
+    fn replayed_links(&self, wb: &Workbook, redo: bool) -> Option<Vec<ExternalBook>> {
+        let expected = if redo { &self.links_before } else { &self.links_after };
+        let live = &wb.links;
+        let same_book = |a: &ExternalBook, b: &ExternalBook| {
+            (!a.part.is_empty() && a.part == b.part)
+                || a.target.eq_ignore_ascii_case(&b.target)
+                || a.target.is_empty()
+                || b.target.is_empty()
+        };
+        if live.len() < expected.len() || !live.iter().zip(expected).all(|(a, b)| same_book(a, b)) {
+            return None;
+        }
+        // A link added later can only be renumbered while nothing refers to it by number.
+        if live.len() > expected.len()
+            && build_book_filters(wb)[expected.len()..].iter().any(|bf| bf.any_ref)
+        {
+            return None;
+        }
+        let mut next = live.clone();
+        if redo {
+            next.remove(self.link_idx);
+        } else {
+            next.insert(self.link_idx, self.links_before.get(self.link_idx)?.clone());
+        }
+        for (k, link) in next.iter_mut().enumerate() {
+            link.index = k + 1;
+        }
+        Some(next)
+    }
+
     /// Verify CAS preconditions and per-cell collaboration guards before mutating `wb`.
     pub fn matches_and_guards(
         &self,
@@ -4211,12 +4263,8 @@ impl BreakLinkUndoDelta {
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &crate::Cell) -> bool,
     ) -> bool {
-        let (exp_links, exp_removed, exp_names) = if redo {
-            (&self.links_before, self.links_removed_before, &self.names_before)
-        } else {
-            (&self.links_after, self.links_removed_after, &self.names_after)
-        };
-        if wb.links != *exp_links || wb.links_removed != exp_removed || wb.names != *exp_names {
+        let exp_names = if redo { &self.names_before } else { &self.names_after };
+        if wb.names != *exp_names || self.replayed_links(wb, redo).is_none() {
             return false;
         }
         let blank = crate::Cell::default();
@@ -4276,13 +4324,11 @@ impl BreakLinkUndoDelta {
     /// Apply this break-link delta in `redo` (forward) or Undo (`!redo`) direction.
     /// Caller must have verified [`Self::matches_and_guards`] first.
     pub fn apply(&self, wb: &mut Workbook, redo: bool) -> Vec<(usize, u32, u32)> {
-        if redo {
-            wb.links = self.links_after.clone();
-            wb.links_removed = self.links_removed_after;
-        } else {
-            wb.links = self.links_before.clone();
-            wb.links_removed = self.links_removed_before;
-        }
+        let Some(links) = self.replayed_links(wb, redo) else {
+            return Vec::new();
+        };
+        wb.links = links;
+        wb.links_removed = if redo { self.links_removed_after } else { self.links_removed_before };
         if self.names_before != self.names_after {
             wb.names = if redo {
                 self.names_after.clone()
@@ -4399,26 +4445,16 @@ pub fn break_link_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, 
                 {
                     let r2 = pos.row.saturating_add(rows - 1);
                     let c2 = pos.col.saturating_add(cols - 1);
-                    for &tail in &sheet.spilled {
-                        if tail != pos
-                            && tail.row >= pos.row
-                            && tail.row <= r2
-                            && tail.col >= pos.col
-                            && tail.col <= c2
-                        {
+                    for tail in spilled_inside(sheet, (pos.row, pos.col, r2, c2)) {
+                        if tail != pos {
                             coords.insert((tail.row, tail.col));
                         }
                     }
                 }
                 for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
                     if anchor == pos {
-                        for &tail in &sheet.spilled {
-                            if tail != pos
-                                && tail.row >= r1
-                                && tail.row <= r2
-                                && tail.col >= c1
-                                && tail.col <= c2
-                            {
+                        for tail in spilled_inside(sheet, (r1, c1, r2, c2)) {
+                            if tail != pos {
                                 coords.insert((tail.row, tail.col));
                             }
                         }
@@ -4430,6 +4466,53 @@ pub fn break_link_affected_cells(wb: &Workbook, link_idx: usize) -> Vec<(usize, 
             out.push((si, coords.into_iter().collect()));
         }
     }
+    out
+}
+
+/// True when breaking `link_idx` rewrites a defined name, conditional format, data validation or
+/// table column formula: one that reads the link itself, or a later link that is renumbered.
+pub fn break_link_changes_names_or_rules(wb: &Workbook, link_idx: usize) -> bool {
+    let affected = |f: &str| {
+        f.contains('!')
+            && book_tokens(f).iter().any(|tok| {
+                let book = tok.decoded(f);
+                (tok.bracketed || !wb_has_sheet(wb, &book))
+                    && resolve_book(wb, &book).is_some_and(|i| {
+                        i == link_idx || (i > link_idx && book.parse::<usize>().is_ok())
+                    })
+            })
+    };
+    wb.names.iter().any(|(_, _, f)| affected(f))
+        || wb.sheets.iter().any(|sheet| {
+            let mut hit = false;
+            for rule in sheet.cf.blocks.iter().flat_map(|b| &b.rules) {
+                rule.kind.visit_formulas(|_, f| hit |= affected(f));
+            }
+            hit || sheet.dv.iter().any(|dv| affected(&dv.f1) || affected(&dv.f2))
+                || sheet.tables.iter().flat_map(|t| t.calculated_columns.values()).any(|f| affected(f))
+        })
+}
+
+/// Generated spill cells of `sheet` inside `rect`, sorted.
+fn spilled_inside(
+    sheet: &crate::model::Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+) -> Vec<crate::model::CellRef> {
+    let area = (u64::from(r2.saturating_sub(r1)) + 1) * (u64::from(c2.saturating_sub(c1)) + 1);
+    let mut out: Vec<_> = if area <= sheet.spilled.len() as u64 {
+        (r1..=r2)
+            .flat_map(|r| (c1..=c2).map(move |c| crate::model::CellRef::new(r, c)))
+            .filter(|k| sheet.spilled.contains(k))
+            .collect()
+    } else {
+        sheet
+            .spilled
+            .iter()
+            .copied()
+            .filter(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+            .collect()
+    };
+    out.sort_unstable();
     out
 }
 
@@ -4563,19 +4646,10 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
                     // Convert spilled tail cells of the frozen dynamic/CSE array into ordinary
                     // static non-spilled values so subsequent recalculation never wipes them.
                     if !anchor_rects.is_empty() && !sheet.spilled.is_empty() {
-                        let mut tails: Vec<crate::model::CellRef> = sheet
-                            .spilled
+                        let mut tails: Vec<crate::model::CellRef> = anchor_rects
                             .iter()
-                            .copied()
-                            .filter(|&tail| {
-                                tail != pos
-                                    && anchor_rects.iter().any(|&(r1, c1, r2, c2)| {
-                                        tail.row >= r1
-                                            && tail.row <= r2
-                                            && tail.col >= c1
-                                            && tail.col <= c2
-                                    })
-                            })
+                            .flat_map(|&rect| spilled_inside(sheet, rect))
+                            .filter(|&tail| tail != pos)
                             .collect();
                         tails.sort_unstable();
                         tails.dedup();
@@ -4710,6 +4784,7 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
     let names_after = wb.names.clone();
     Some(BreakLinkUndoDelta {
         converted,
+        link_idx,
         links_before,
         links_after,
         links_removed_before,
@@ -8150,6 +8225,14 @@ mod tests {
             );
             assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(777.0));
         }
+    }
+
+    #[test]
+    fn placeholder_link_parts_are_schema_valid() {
+        let xml = link_xml(&ExternalBook { index: 1, ..Default::default() }, None);
+        assert!(!xml.contains("sheetNames"), "{xml}");
+        let rels = link_rels_xml(&ExternalBook { index: 1, ..Default::default() });
+        assert!(rels.contains("Target=\"missing-link-1.xlsx\""), "{rels}");
     }
 
     #[test]

@@ -111,8 +111,12 @@ impl BandMap {
         self.cols
     }
 
-    pub(crate) fn is_restore(&self) -> bool {
-        matches!(self.rows, RowRuns::Restore(_))
+    /// Sorted old rows where the row mapping changes.
+    fn cuts(&self) -> Vec<u32> {
+        match &self.rows {
+            RowRuns::Delete(del) => del.intervals.iter().flat_map(|&(lo, hi)| [lo, hi + 1]).collect(),
+            RowRuns::Restore(ins) => ins.cuts(),
+        }
     }
 
     pub(crate) fn min_row(&self) -> u32 {
@@ -517,65 +521,27 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
                 }
             }
         }
-        let on_target = si == sheet_idx;
-        let post_delta_for = |ranges: &[(u32, u32, u32, u32)]| -> (i64, i64) {
-            if !on_target {
-                return (0, 0);
+        if si == sheet_idx {
+            crate::band_rules::BandMove {
+                axis: Axis::Row,
+                band: map.cols,
+                cuts: map.cuts(),
+                map: &|row| map.map_row(row),
+                rewrite: &rewrite,
             }
-            let Some((ar, ac)) = crate::transform::ranges_anchor(ranges) else {
-                return (0, 0);
-            };
-            if map.inv_coord(ar, ac).is_some() {
-                return (0, 0);
+            .apply(sheet);
+        } else {
+            for rule in sheet.cf.blocks.iter_mut().flat_map(|b| b.rules.iter_mut()) {
+                sheet.cf_dirty |= rule.kind.rewrite_formulas(&rewrite);
             }
-            let Some((mr, mc)) = map.map_coord(ar, ac) else {
-                return (0, 0);
-            };
-            (i64::from(ar) - i64::from(mr), i64::from(ac) - i64::from(mc))
-        };
-        for blk in sheet.cf.blocks.iter_mut() {
-            let (pdr, pdc) = post_delta_for(&blk.ranges);
-            for rule in blk.rules.iter_mut() {
-                sheet.cf_dirty |= rule.kind.rewrite_formulas(|f| {
-                    let mut next = rewrite(f);
-                    if pdr != 0 || pdc != 0 {
-                        next = crate::refs::translate_for_target_sheet(
-                            &next,
-                            pdr,
-                            pdc,
-                            &target,
-                            &own,
-                        );
-                    }
-                    next
-                });
+            for dv in sheet.dv.iter_mut() {
+                let inline_list = dv.kind == crate::dv::DvKind::List
+                    && crate::dv::inline_list_literal(&dv.f1).is_some();
+                let f1 = if inline_list { dv.f1.clone() } else { rewrite(&dv.f1) };
+                let f2 = rewrite(&dv.f2);
+                sheet.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
+                (dv.f1, dv.f2) = (f1, f2);
             }
-        }
-        for dv in sheet.dv.iter_mut() {
-            let (pdr, pdc) = post_delta_for(&dv.ranges);
-            let inline_list = dv.kind == crate::dv::DvKind::List
-                && crate::dv::inline_list_literal(&dv.f1).is_some();
-            let f1 = if inline_list {
-                dv.f1.clone()
-            } else {
-                let mut next = rewrite(&dv.f1);
-                if pdr != 0 || pdc != 0 {
-                    next = crate::refs::translate_for_target_sheet(
-                        &next,
-                        pdr,
-                        pdc,
-                        &target,
-                        &own,
-                    );
-                }
-                next
-            };
-            let mut f2 = rewrite(&dv.f2);
-            if pdr != 0 || pdc != 0 {
-                f2 = crate::refs::translate_for_target_sheet(&f2, pdr, pdc, &target, &own);
-            }
-            sheet.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
-            (dv.f1, dv.f2) = (f1, f2);
         }
         for chart in sheet.charts.iter_mut() {
             let old_cat = (!chart.hidden_categories.is_empty())

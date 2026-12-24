@@ -3241,11 +3241,11 @@ impl CellShift {
         let sheet = &mut wb.sheets[sheet_idx];
         let n = self.count();
         if self.insert {
-            if !crate::cells::try_insert_with_rebase(sheet, self.rect, self.direction, n, true) {
+            if !crate::cells::try_insert(sheet, self.rect, self.direction, n) {
                 return false;
             }
         } else {
-            crate::cells::delete_with_rebase(sheet, self.rect, self.direction, n, true);
+            crate::cells::delete(sheet, self.rect, self.direction, n);
         }
         self.update_references(wb, sheet_idx);
         true

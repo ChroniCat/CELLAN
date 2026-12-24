@@ -1806,6 +1806,10 @@ impl SheetApp {
         let link_idx = self.wb.links[i].index;
         let name = sheetcore::xlinks::label(&self.wb.links[i]);
         let before_links = self.wb.capture_external_links();
+        if let Some(reason) = self.break_link_room_conflict(i, &before_links) {
+            self.status = reason;
+            return None;
+        }
         let was_shared = self.only_shared_cell_edits();
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         let Ok((_entry_id, _effects)) = self.execute_local_tx(
@@ -1845,6 +1849,43 @@ impl SheetApp {
             format!("已断开 {name}，并将 {converted} 处公式转为当前数值")
         };
         Some((name, converted))
+    }
+
+    /// Members receive the changed cells and the new link list, nothing else. Refuse a break
+    /// that would leave them with names or rules numbered for the old list.
+    fn break_link_room_conflict(
+        &self,
+        i: usize,
+        before: &(Vec<sheetcore::xlinks::ExternalBook>, bool),
+    ) -> Option<String> {
+        if self.net.is_none() && !self.doc.collab.room_lost {
+            return None;
+        }
+        if sheetcore::xlinks::break_link_changes_names_or_rules(&self.wb, i) {
+            return Some(crate::i18n::pick(
+                "定义名称、条件格式、数据验证或表格计算列引用了外部链接，协作期间无法同步断开，请退出共享后再操作",
+                "Names, conditional formats, validations or table columns use external links. Leave the shared session to break this link",
+            ).into());
+        }
+        let mut after = before.0.clone();
+        after.remove(i);
+        for (k, link) in after.iter_mut().enumerate() {
+            link.index = k + 1;
+        }
+        let kind = SheetMetaKind::ExternalLinks {
+            before: before.0.clone(),
+            after,
+            removed_before: before.1,
+            removed_after: true,
+        };
+        let sendable = !self.doc.collab.room_lost
+            && self.net.as_ref().is_some_and(|n| n.can_send_peer_eq_meta(0, &kind));
+        (!sendable).then(|| {
+            crate::i18n::pick(
+                "当前协作房间无法同步外部链接变更，请退出共享后再断开链接",
+                "This shared session cannot sync external links. Leave it to break this link",
+            ).into()
+        })
     }
 
     pub(crate) fn sync_external_links_meta(

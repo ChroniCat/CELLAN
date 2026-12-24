@@ -13121,6 +13121,16 @@ impl UndoStack {
         }
     }
 
+    /// Replaying the next entry rewrites names or rules that rooms do not receive with a link edit.
+    pub fn next_break_link_changes_rules(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        matches!(
+            next,
+            Some(Entry::Tx(_, tx))
+                if matches!(&tx.delta, crate::tx::TxDelta::BreakLink(edit) if edit.changes_names_or_rules())
+        )
+    }
+
     pub fn next_changes_gen6_meta(&self, redo: bool) -> bool {
         self.next_changes_sheet_filter(redo) || self.next_changes_peer_eq_meta(redo)
     }
@@ -21034,6 +21044,69 @@ mod array_edit_tests {
         assert!(!undo2.next_needs_filter_recalc(false));
         undo2.tag_recalc_filter_on_undo();
         assert!(undo2.next_needs_filter_recalc(false));
+    }
+
+    #[test]
+    fn break_link_undo_survives_refreshed_and_added_links() {
+        let link = |index: usize, target: &str, value: f64| {
+            let mut link = crate::xlinks::ExternalBook {
+                index,
+                target: target.into(),
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            };
+            link.cache.insert((0, 0, 0), Value::Number(value));
+            link
+        };
+        let mut wb = Workbook::new_blank();
+        wb.links = vec![link(1, "A.xlsx", 100.0), link(2, "B.xlsx", 200.0)];
+        for (col, f) in ["=[1]Sheet1!A1", "=[2]Sheet1!A1"].into_iter().enumerate() {
+            wb.sheet_mut(0).set(0, col as u32, Cell { value: Value::Empty, formula: Some(f.into()) });
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        let mut history = UndoStack::new();
+        history.push_tx(
+            crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::BreakLink { link_idx: 0 },
+                (0, 0, 0),
+            )
+            .expect("break link"),
+        );
+
+        // B.xlsx is refreshed in the background and an unused link is added.
+        wb.links[0].cache.insert((0, 0, 0), Value::Number(250.0));
+        wb.links[0].refreshed = true;
+        wb.links.push(link(2, "C.xlsx", 1.0));
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        let targets = |wb: &Workbook| {
+            wb.links.iter().map(|l| (l.index, l.target.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(&wb),
+            [(1, "A.xlsx".into()), (2, "B.xlsx".into()), (3, "C.xlsx".into())]
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(250.0));
+
+        wb.links[1].cache.insert((0, 0, 0), Value::Number(300.0));
+        assert!(history.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(targets(&wb), [(1, "B.xlsx".into()), (2, "C.xlsx".into())]);
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(300.0));
+
+        // Another workbook in that position, or an added link in use, still blocks the replay.
+        let mut replaced = wb.clone();
+        replaced.links[0].target = "D.xlsx".into();
+        assert!(history.undo_workbook(&mut replaced, |_, _, _, _| true).is_none());
+        wb.sheet_mut(0).set(
+            5,
+            0,
+            Cell { value: Value::Empty, formula: Some("=[2]Sheet1!A1".into()) },
+        );
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
     }
 
     #[test]
