@@ -651,7 +651,8 @@ impl SheetApp {
                         &cuts,
                         policy.writes_cells(),
                         || {
-                            if all_blank {
+                            // A single copied cell is cleared from the covered cells below.
+                            if all_blank || (clip_base_h, clip_base_w) == (1, 1) {
                                 return false;
                             }
                             let overlaps = sh.merges.overlapping_rect(sel_r1, sel_c1, sel_r2, sel_c2);
@@ -1079,6 +1080,32 @@ impl SheetApp {
                         }
                     }
                 }
+                if (clip_base_h, clip_base_w) == (1, 1)
+                    && policy.writes_cells()
+                    && !policy.writes_merges()
+                {
+                    for (mr1, mc1, mr2, mc2) in
+                        sh.merges.overlapping_rect(sel_r1, sel_c1, sel_r2, sel_c2)
+                    {
+                        for &(vr1, vr2) in &vis_intervals {
+                            let (top, bottom) = (mr1.max(vr1), mr2.min(vr2));
+                            let (left, right) = (mc1.max(sel_c1), mc2.min(sel_c2));
+                            if top > bottom {
+                                continue;
+                            }
+                            if top == mr1 && left == mc1 {
+                                if left < right {
+                                    sh.clear_cells_rect(top, left + 1, top, right);
+                                }
+                                if top < bottom {
+                                    sh.clear_cells_rect(top + 1, left, bottom, right);
+                                }
+                            } else {
+                                sh.clear_cells_rect(top, left, bottom, right);
+                            }
+                        }
+                    }
+                }
                 if carry_cf {
                     self.clipboard.clip_cf.paste_plan(sh, &oversized_plan);
                 }
@@ -1274,6 +1301,16 @@ impl SheetApp {
                     }
                 }
             }
+        }
+
+        let scalar = (clip_base_h, clip_base_w) == (1, 1);
+        if scalar && policy.writes_cells() && !policy.writes_merges() {
+            super::blank_merge_slaves(
+                self.wb.sheet(si),
+                &mut rows,
+                |i| dst_rows.as_ref().map_or(r + i as u32, |v| v[i]),
+                c,
+            );
         }
 
         // One transaction covers both sides of a cut, including overlapping cells.
@@ -2227,6 +2264,7 @@ impl SheetApp {
         };
 
         let target_phys_rects = target.physical_rects();
+        let scalar = (base_h, base_w) == (1, 1);
         if target_phys_rects
             .iter()
             .any(|&rect| self.rect_overlaps_any_pivot(si, rect))
@@ -2240,7 +2278,7 @@ impl SheetApp {
                 sh,
                 &target_phys_rects,
                 true,
-                || match &target {
+                || !scalar && match &target {
                     VisiblePasteTarget::Grid { rows, cols, .. } => {
                         for r_run in rows.runs() {
                             for rr in r_run.phys_start..=r_run.phys_end {
@@ -2304,8 +2342,11 @@ impl SheetApp {
                         for c_run in cols.runs() {
                             for cc in c_run.phys_start..=c_run.phys_end {
                                 let lj = c_run.logical_start + (cc - c_run.phys_start);
+                                let slave =
+                                    scalar && super::is_merge_slave(self.wb.sheet(si), rr, cc);
                                 let val = src_row
                                     .get((lj % base_w) as usize)
+                                    .filter(|_| !slave)
                                     .cloned()
                                     .unwrap_or(sheetcore::Value::Empty);
                                 writes.push(sheetcore::tx::CellWrite::cell(
@@ -2337,11 +2378,12 @@ impl SheetApp {
                 coords.sort_unstable();
                 coords.dedup();
                 for (rr, cc) in coords {
+                    let slave = super::is_merge_slave(self.wb.sheet(si), rr, cc);
                     writes.push(sheetcore::tx::CellWrite::cell(
                         rr,
                         cc,
                         Cell {
-                            value: val.clone(),
+                            value: if slave { sheetcore::Value::Empty } else { val.clone() },
                             formula: None,
                         },
                     ));

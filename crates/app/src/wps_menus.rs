@@ -2495,6 +2495,27 @@ impl SheetApp {
         {
             return;
         }
+        {
+            let sh = self.wb.sheet(si);
+            let writes_cells = mode != PasteMode::Formats;
+            let scalar = (base_rows, base_cols) == (1, 1);
+            if scalar && writes_cells {
+                crate::clipboard::blank_merge_slaves(sh, &mut matrix, |i| dst_rows.at(i as u32), c0);
+            }
+            let cuts: Vec<_> = dst_rows.as_mapped().rects(c0, c0 + cols - 1).collect();
+            let writes_slave = || matrix.iter().enumerate().any(|(i, row)| {
+                row.iter().enumerate().any(|(j, (cell, _))| {
+                    !cell.is_blank()
+                        && crate::clipboard::is_merge_slave(sh, dst_rows.at(i as u32), c0 + j as u32)
+                })
+            });
+            if let Err(msg) = crate::clipboard::validate_intact_destination_merges(
+                sh, &cuts, writes_cells, writes_slave,
+            ) {
+                self.status = msg.into();
+                return;
+            }
+        }
         let mut width_deltas = Vec::new();
         if mode == PasteMode::ColWidths {
             let sh = self.wb.sheet(si);

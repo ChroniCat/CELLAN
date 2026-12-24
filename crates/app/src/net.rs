@@ -10475,6 +10475,10 @@ impl Net {
     pub(crate) fn supports_conditional_paste(&self) -> bool {
         self.conditional_paste_cap.load(Ordering::Acquire)
     }
+    #[cfg(test)]
+    pub(crate) fn set_conditional_paste_for_test(&self, on: bool) {
+        self.conditional_paste_cap.store(on, Ordering::Release);
+    }
     pub(crate) fn supports_full_tx_overlay(&self) -> bool {
         self.full_tx_overlay_cap.load(Ordering::Acquire)
     }

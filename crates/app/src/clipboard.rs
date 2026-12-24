@@ -328,13 +328,39 @@ impl LastPasteState {
     }
 }
 
+pub(crate) fn is_merge_slave(sh: &Sheet, r: u32, c: u32) -> bool {
+    sh.merge_at(r, c).is_some_and(|(mr1, mc1, _, _)| (r, c) != (mr1, mc1))
+}
+
+/// One copied cell tiled over a merge belongs to its anchor. Empty the content bound for the
+/// covered cells and keep their style.
+pub(crate) fn blank_merge_slaves(
+    sh: &Sheet,
+    rows: &mut [Vec<(sheetcore::model::Cell, u16)>],
+    row_at: impl Fn(usize) -> u32,
+    col: u32,
+) {
+    if sh.merges.is_empty() {
+        return;
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        let r = row_at(i);
+        for (j, (cell, _)) in row.iter_mut().enumerate() {
+            if is_merge_slave(sh, r, col + j as u32) {
+                *cell = Default::default();
+            }
+        }
+    }
+}
+
 /// Validate destination merge integrity for pastes that preserve existing merges
 /// (`!policy.writes_merges()` or `!handle_merges`):
-/// 1. Reject partial overlap with any existing destination merge (`cuts` must cover either
-///    zero cells or every cell of each overlapping merge).
+/// 1. Reject partial overlap with any existing destination merge (`cuts` must cover zero cells,
+///    only the anchor, or every cell of each overlapping merge). Clicking a merged cell selects
+///    just its anchor, which is also where the content of the merge lives.
 /// 2. When `writes_cells` is true, reject writing any non-blank value/formula/operation into
 ///    a non-anchor slave cell of an intact destination merge.
-pub(super) fn validate_intact_destination_merges<F>(
+pub(crate) fn validate_intact_destination_merges<F>(
     sh: &Sheet,
     cuts: &[(u32, u32, u32, u32)],
     writes_cells: bool,
@@ -363,6 +389,14 @@ where
     let mut any_touched = false;
     for m in overlapping {
         if !sheetcore::transfer::touches_cuts(m, cuts) {
+            continue;
+        }
+        let anchor_only = cuts.iter().all(|&cut| {
+            !sheetcore::transfer::touches_cuts(m, &[cut])
+                || (cut.0.max(m.0), cut.1.max(m.1), cut.2.min(m.2), cut.3.min(m.3))
+                    == (m.0, m.1, m.0, m.1)
+        });
+        if anchor_only {
             continue;
         }
         any_touched = true;

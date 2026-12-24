@@ -54,8 +54,20 @@ pub(super) struct PasteReferences {
     table_calc_cols: Vec<TableCalcColChange>,
 }
 
+/// A cut rewrites references inside calculated column definitions and nothing else, so any
+/// number of tables on a sheet may change without a structural table edit.
+pub(super) fn only_calculated_text_differs(a: &crate::table::Table, b: &crate::table::Table) -> bool {
+    a.calculated_columns != b.calculated_columns
+        && a.calculated_columns.keys().eq(b.calculated_columns.keys())
+        && {
+            let mut probe = a.clone();
+            probe.calculated_columns.clone_from(&b.calculated_columns);
+            probe == *b
+        }
+}
+
 impl PasteReferences {
-    pub(super) fn between(before: &Workbook, after: &Workbook) -> Self {
+    pub(super) fn between(before: &Workbook, after: &Workbook, cut: bool) -> Self {
         let mut out = Self::default();
         let names: HashMap<_, _> = after
             .names
@@ -93,7 +105,8 @@ impl PasteReferences {
                 }
             }
             for (ta, tb) in a.tables.iter().zip(&b.tables) {
-                if ta.calculated_columns == tb.calculated_columns {
+                // Any other table change already travels as a whole `TableEdit`.
+                if !(cut && only_calculated_text_differs(ta, tb)) {
                     continue;
                 }
                 for col in &ta.columns {
@@ -296,7 +309,7 @@ fn reference_cas_checks_changed_fields_and_preserves_independent_edits() {
     let mut after = original.clone();
     after.names[0].2 = "Sheet1!$B$1".into();
     after.sheet_mut(0).charts[0].series[0].val_ref = "Sheet1!$B$1".into();
-    let patch = PasteReferences::between(&original, &after);
+    let patch = PasteReferences::between(&original, &after, true);
     assert!(patch.valid());
     let mut peer = original.clone();
     peer.sheet_mut(0).charts[0].series[0].cat_ref = "Sheet1!$C$4".into();
@@ -335,7 +348,7 @@ fn ocr_m4_paste_references_tracks_table_calc_cols_with_legacy_serde_compat() {
         .calculated_columns
         .insert("Sum".into(), "Sheet1!$D$1*2".into());
 
-    let refs = PasteReferences::between(&before, &after);
+    let refs = PasteReferences::between(&before, &after, true);
     assert!(!refs.is_empty());
     assert!(refs.valid());
     let json = serde_json::to_string(&refs).unwrap();
@@ -353,4 +366,41 @@ fn ocr_m4_paste_references_tracks_table_calc_cols_with_legacy_serde_compat() {
     // Legacy JSON without `table_calc_cols` deserializes cleanly.
     let legacy: PasteReferences = serde_json::from_str(r#"{"names":[],"charts":[]}"#).unwrap();
     assert!(legacy.is_empty());
+}
+
+#[test]
+fn v216_cut_carries_calculated_text_of_several_tables_without_table_edits() {
+    use super::ConditionalPastePatch;
+    use crate::table::Table;
+
+    let table = |name: &str, col: u32| Table {
+        name: name.into(),
+        display: name.into(),
+        range: (5, col, 7, col),
+        columns: vec!["Sum".into()],
+        column_ids: vec![1],
+        header_row: true,
+        calculated_columns: [("Sum".to_string(), "$A$1*2".to_string())].into(),
+        ..Default::default()
+    };
+    let mut before = Workbook::new_blank();
+    before.sheet_mut(0).tables = vec![table("T1", 2), table("T2", 4)];
+    let mut after = before.clone();
+    for t in &mut after.sheet_mut(0).tables {
+        t.calculated_columns.insert("Sum".into(), "$K$1*2".into());
+    }
+    let patch = ConditionalPastePatch::between(&before, &after, 0, true, false)
+        .expect("two tables may follow one cut");
+    assert!(patch.sheets.iter().all(|s| s.table_edit.is_none()));
+    let mut peer = before.clone();
+    assert!(patch.apply(&mut peer, true));
+    assert_eq!(peer.sheet(0).tables, after.sheet(0).tables);
+    assert!(patch.apply(&mut peer, false));
+    assert_eq!(peer.sheet(0).tables, before.sheet(0).tables);
+
+    // A single definition edited in place still travels as one table edit, not twice.
+    let mut one = before.clone();
+    one.sheet_mut(0).tables[0].calculated_columns.insert("Sum".into(), "$B$1".into());
+    let patch = ConditionalPastePatch::between(&before, &one, 0, false, false).unwrap();
+    assert!(patch.sheets[0].table_edit.is_some() && patch.references.is_empty());
 }

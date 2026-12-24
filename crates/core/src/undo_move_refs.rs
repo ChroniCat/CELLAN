@@ -58,6 +58,118 @@ impl PastedValidation {
     }
 }
 
+type Area = (u32, u32, u32, u32);
+
+/// Whether a filtered row list leaves gaps, so a rectangle no longer moves as one block.
+pub fn has_row_gaps(rows: Option<&[u32]>) -> bool {
+    rows.is_some_and(|rows| rows.windows(2).any(|w| w[1] != w[0] + 1))
+}
+
+/// Move the references of one formula text shared by every cell of `areas` (each paired with
+/// the cell the text is written for). The text is only replaced when it still means the moved
+/// target for all of those cells. A relative reference that leaves the moved block for some of
+/// them has no single correct text, so `None` keeps the original.
+///
+/// The cells whose reference falls inside the moved block form a rectangle, so agreement at the
+/// four corners of an area covers its interior. Row gaps break that, hence `split_rows`.
+fn relocate_shared_formula(
+    text: &str,
+    areas: &[((u32, u32), Area)],
+    split_rows: bool,
+    rewrite: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let moved = rewrite(text);
+    if moved == text {
+        return None;
+    }
+    let shift = |f: &str, dr: i64, dc: i64| crate::refs::translate(f, dr, dc, "");
+    let mut offsets = std::collections::BTreeSet::new();
+    for &((ar, ac), (r1, c1, r2, c2)) in areas {
+        for r in [r1, r2] {
+            for c in [c1, c2] {
+                offsets.insert((i64::from(r) - i64::from(ar), i64::from(c) - i64::from(ac)));
+            }
+        }
+    }
+    offsets.remove(&(0, 0));
+    if split_rows && offsets.iter().any(|&(dr, _)| dr != 0) && shift(text, 1, 0) != text {
+        return None;
+    }
+    offsets
+        .iter()
+        .all(|&(dr, dc)| shift(&moved, dr, dc) == rewrite(&shift(text, dr, dc)))
+        .then_some(moved)
+}
+
+fn relocate_cf_rules(
+    cf: &mut crate::cf::CfSheet,
+    split_rows: bool,
+    rewrite: &dyn Fn(&str) -> String,
+) -> bool {
+    let mut changed = false;
+    for block in &mut cf.blocks {
+        // Evaluation anchors every range of a block at the first one.
+        let Some(&(ar, ac, _, _)) = block.ranges.first() else { continue };
+        let areas: Vec<_> = block.ranges.iter().map(|&range| ((ar, ac), range)).collect();
+        for rule in &mut block.rules {
+            changed |= rule.kind.rewrite_formulas(|f| {
+                relocate_shared_formula(f, &areas, split_rows, rewrite)
+                    .unwrap_or_else(|| f.to_string())
+            });
+        }
+    }
+    changed
+}
+
+fn relocate_dv_rules(
+    rules: &mut [DataValidation],
+    split_rows: bool,
+    rewrite: &dyn Fn(&str) -> String,
+) -> bool {
+    let mut changed = false;
+    for dv in rules {
+        // Unlike conditional formats, each validation range is its own anchor.
+        let areas: Vec<_> = dv.ranges.iter().map(|&range| ((range.0, range.1), range)).collect();
+        let inline_list = dv.kind == crate::dv::DvKind::List
+            && crate::dv::inline_list_literal(&dv.f1).is_some();
+        for (text, literal) in [(&mut dv.f1, inline_list), (&mut dv.f2, false)] {
+            if !literal
+                && !text.is_empty()
+                && let Some(next) = relocate_shared_formula(text, &areas, split_rows, rewrite)
+            {
+                *text = next;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn move_rewriter<'a>(
+    own_sheet: &'a str,
+    change: &'a crate::xlinks::ExternalRefChange,
+) -> Option<(bool, impl Fn(&str) -> String + 'a)> {
+    let crate::xlinks::ExternalRefChange::MoveRange {
+        src_sheet,
+        src_rect,
+        dst_sheet,
+        dr,
+        dc,
+        rows,
+        dest_rows,
+    } = change
+    else {
+        return None;
+    };
+    let (rows, dest_rows) = (rows.as_deref(), dest_rows.as_deref());
+    let split_rows = has_row_gaps(rows) || has_row_gaps(dest_rows);
+    Some((split_rows, move |f: &str| {
+        crate::refs::relocate_mapped_rows(
+            f, own_sheet, src_sheet, *src_rect, dst_sheet, *dr, *dc, rows, dest_rows, false, true,
+        )
+    }))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
@@ -70,7 +182,12 @@ pub struct MoveReferences {
 }
 
 impl MoveReferences {
-    pub fn plan(wb: &Workbook, rewrite: impl Fn(&str, &str) -> String) -> Self {
+    /// `split_rows` says that the moved rows do not map as one block (a filtered cut).
+    pub fn plan(
+        wb: &Workbook,
+        split_rows: bool,
+        rewrite: impl Fn(&str, &str) -> String,
+    ) -> Self {
         let mut edits = Self::default();
         for (name, scope, text) in &wb.names {
             let own = scope
@@ -99,40 +216,20 @@ impl MoveReferences {
                     }
                 }
             }
+            // A room refuses these edits on a protected sheet, so keep offline moves consistent.
+            if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                continue;
+            }
+            let rewrite_own = |f: &str| rewrite(f, &sh.name);
             if !sh.cf.blocks.is_empty() {
                 let mut next_cf = sh.cf.clone();
-                let mut changed = false;
-                for blk in &mut next_cf.blocks {
-                    for rule in &mut blk.rules {
-                        changed |= rule.kind.rewrite_formulas(|f| rewrite(f, &sh.name));
-                    }
-                }
-                if changed {
+                if relocate_cf_rules(&mut next_cf, split_rows, &rewrite_own) {
                     edits.pasted_cf.push((sh.identity, sh.cf.clone(), next_cf));
                 }
             }
-            if !sh.dv.is_empty() && sh.protection.as_ref().is_none_or(|p| !p.sheet) {
+            if !sh.dv.is_empty() {
                 let mut next_dv = sh.dv.clone();
-                let mut changed = false;
-                for dv in &mut next_dv {
-                    let inline_list = dv.kind == crate::dv::DvKind::List
-                        && crate::dv::inline_list_literal(&dv.f1).is_some();
-                    if !inline_list && !dv.f1.is_empty() {
-                        let f1 = rewrite(&dv.f1, &sh.name);
-                        if dv.f1 != f1 {
-                            dv.f1 = f1;
-                            changed = true;
-                        }
-                    }
-                    if !dv.f2.is_empty() {
-                        let f2 = rewrite(&dv.f2, &sh.name);
-                        if dv.f2 != f2 {
-                            dv.f2 = f2;
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
+                if relocate_dv_rules(&mut next_dv, split_rows, &rewrite_own) {
                     edits.pasted_dv.push(PastedValidation {
                         sheet_id: sh.identity,
                         before: sh.dv.clone(),
@@ -144,12 +241,18 @@ impl MoveReferences {
                 if table.calculated_columns.is_empty() {
                     continue;
                 }
-                for col in &table.columns {
+                let (top, left, bottom, _) = table.range;
+                let first = top + u32::from(table.header_row);
+                let last = bottom.saturating_sub(u32::from(table.totals_row)).max(first);
+                for (offset, col) in table.columns.iter().enumerate() {
                     let Some(formula) = table.calculated_columns.get(col) else {
                         continue;
                     };
-                    let new = rewrite(formula, &sh.name);
-                    if new != *formula {
+                    let c = left + offset as u32;
+                    let areas = [((first, c), (first, c, last, c))];
+                    if let Some(new) =
+                        relocate_shared_formula(formula, &areas, split_rows, &rewrite_own)
+                    {
                         edits.table_calc_cols.push((
                             sh.identity,
                             table.name.clone(),
@@ -193,43 +296,17 @@ impl MoveReferences {
         own_sheet: &str,
         change: &crate::xlinks::ExternalRefChange,
     ) -> bool {
-        let crate::xlinks::ExternalRefChange::MoveRange {
-            src_sheet,
-            src_rect,
-            dst_sheet,
-            dr,
-            dc,
-            rows,
-            dest_rows,
-        } = change
-        else {
+        let Some((split_rows, rewrite)) = move_rewriter(own_sheet, change) else {
             return false;
         };
-        let mut changed = false;
-        for blk in &mut cf.blocks {
-            for rule in &mut blk.rules {
-                changed |= rule.kind.rewrite_formulas(|f| {
-                    crate::refs::relocate_mapped_rows(
-                        f,
-                        own_sheet,
-                        src_sheet,
-                        *src_rect,
-                        dst_sheet,
-                        *dr,
-                        *dc,
-                        rows.as_deref(),
-                        dest_rows.as_deref(),
-                        false,
-                        true,
-                    )
-                });
-            }
-        }
-        changed
+        relocate_cf_rules(cf, split_rows, &rewrite)
     }
 
     /// Rewrite surviving conditional-formatting formulas on `sheet` for a range move.
     pub fn rewrite_sheet_cf(sheet: &mut Sheet, change: &crate::xlinks::ExternalRefChange) -> bool {
+        if sheet.protection.as_ref().is_some_and(|p| p.sheet) {
+            return false;
+        }
         let own = sheet.name.clone();
         let changed = Self::rewrite_cf_sheet(&mut sheet.cf, &own, change);
         if changed {
@@ -242,62 +319,11 @@ impl MoveReferences {
     /// Rewrite surviving data-validation formulas on `sheet` for a range move
     /// (skipping inline `DvKind::List` literals).
     pub fn rewrite_sheet_dv(sheet: &mut Sheet, change: &crate::xlinks::ExternalRefChange) -> bool {
-        let crate::xlinks::ExternalRefChange::MoveRange {
-            src_sheet,
-            src_rect,
-            dst_sheet,
-            dr,
-            dc,
-            rows,
-            dest_rows,
-        } = change
-        else {
+        let own = sheet.name.clone();
+        let Some((split_rows, rewrite)) = move_rewriter(&own, change) else {
             return false;
         };
-        let own = sheet.name.clone();
-        let mut changed = false;
-        for dv in &mut sheet.dv {
-            let inline_list = dv.kind == crate::dv::DvKind::List
-                && crate::dv::inline_list_literal(&dv.f1).is_some();
-            if !inline_list && !dv.f1.is_empty() {
-                let f1 = crate::refs::relocate_mapped_rows(
-                    &dv.f1,
-                    &own,
-                    src_sheet,
-                    *src_rect,
-                    dst_sheet,
-                    *dr,
-                    *dc,
-                    rows.as_deref(),
-                    dest_rows.as_deref(),
-                    false,
-                    true,
-                );
-                if dv.f1 != f1 {
-                    dv.f1 = f1;
-                    changed = true;
-                }
-            }
-            if !dv.f2.is_empty() {
-                let f2 = crate::refs::relocate_mapped_rows(
-                    &dv.f2,
-                    &own,
-                    src_sheet,
-                    *src_rect,
-                    dst_sheet,
-                    *dr,
-                    *dc,
-                    rows.as_deref(),
-                    dest_rows.as_deref(),
-                    false,
-                    true,
-                );
-                if dv.f2 != f2 {
-                    dv.f2 = f2;
-                    changed = true;
-                }
-            }
-        }
+        let changed = relocate_dv_rules(&mut sheet.dv, split_rows, &rewrite);
         if changed {
             sheet.dv_dirty = true;
         }
@@ -677,7 +703,7 @@ mod tests {
         });
         wb.sheets.push(ext);
 
-        let mut refs = MoveReferences::plan(&wb, |f, own| {
+        let mut refs = MoveReferences::plan(&wb, false, |f, own| {
             crate::refs::relocate_moved_rect(f, own, "Src", (0, 0, 2, 0), "Src", 0, 3)
         });
         assert!(!refs.is_empty());
@@ -705,5 +731,100 @@ mod tests {
         );
         assert_eq!(wb.sheets[1].dv[0].f1, "=Src!$A$1>0");
         assert_eq!(wb.sheets[1].tables[0].calculated_columns["Total"], "SUM(Src!$A$1:$A$3)");
+    }
+
+    fn shared_rules_book() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Src".into();
+        let sh = wb.sheet_mut(0);
+        let expr = |formula: &str| CfRule {
+            kind: CfKind::Expr { formula: formula.into(), dxf: 0 },
+            stop: false,
+            priority: 1,
+        };
+        // B1:B3 and C1:C3 share one text that is anchored at B1.
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 1, 2, 1), (0, 2, 2, 2)],
+            rules: vec![expr("=$A1>10"), expr("=$A$1>10")],
+            pivot: false,
+        });
+        // The text restarts at the corner of each range, so both ranges read A1:A3.
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 1, 2, 1), (0, 4, 2, 4)],
+            kind: DvKind::Custom,
+            f1: "=A1>0".into(),
+            f2: "=$A$1".into(),
+            ..Default::default()
+        });
+        sh.tables.push(Table {
+            name: "T".into(),
+            display: "T".into(),
+            range: (9, 5, 12, 5),
+            columns: vec!["Calc".into()],
+            column_ids: vec![1],
+            header_row: true,
+            calculated_columns: [("Calc".to_string(), "A11*2".to_string())].into(),
+            ..Default::default()
+        });
+        wb
+    }
+
+    fn move_cells(wb: &mut Workbook, src: (u32, u32, u32, u32), rows: Option<Vec<u32>>) -> MoveReferences {
+        let mut refs = MoveReferences::plan(wb, has_row_gaps(rows.as_deref()), |f, own| {
+            crate::refs::relocate_mapped_rows(
+                f, own, "Src", src, "Src", 0, 10, rows.as_deref(), None, false, false,
+            )
+        });
+        refs.replay(wb, true);
+        refs
+    }
+
+    fn cf_text(wb: &Workbook, rule: usize) -> &str {
+        match &wb.sheet(0).cf.blocks[0].rules[rule].kind {
+            CfKind::Expr { formula, .. } => formula,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn v216_shared_relative_rules_move_only_with_their_whole_reference_area() {
+        // One cell leaves the area that the shared texts read: relative texts stay.
+        let mut wb = shared_rules_book();
+        let mut refs = move_cells(&mut wb, (0, 0, 0, 0), None);
+        assert_eq!(cf_text(&wb, 0), "=$A1>10");
+        assert_eq!(cf_text(&wb, 1), "=$K$1>10");
+        assert_eq!((wb.sheet(0).dv[0].f1.as_str(), wb.sheet(0).dv[0].f2.as_str()), ("=A1>0", "=$K$1"));
+        assert!(refs.matches(&wb, false));
+        refs.replay(&mut wb, false);
+        assert_eq!(cf_text(&wb, 1), "=$A$1>10");
+        move_cells(&mut wb, (10, 0, 10, 0), None);
+        assert_eq!(wb.sheet(0).tables[0].calculated_columns["Calc"], "A11*2");
+
+        // The whole area moves: every cell of a rule agrees on the new text.
+        let mut wb = shared_rules_book();
+        move_cells(&mut wb, (0, 0, 12, 0), None);
+        assert_eq!(cf_text(&wb, 0), "=$K1>10");
+        assert_eq!(wb.sheet(0).tables[0].calculated_columns["Calc"], "K11*2");
+        assert_eq!(wb.sheet(0).dv[0].f1, "=K1>0");
+    }
+
+    #[test]
+    fn v216_shared_relative_rules_stay_when_a_filtered_cut_splits_rows() {
+        let mut wb = shared_rules_book();
+        // Rows 1 and 3 move, hidden row 2 stays behind.
+        move_cells(&mut wb, (0, 0, 2, 0), Some(vec![0, 2]));
+        assert_eq!(cf_text(&wb, 0), "=$A1>10");
+        assert_eq!(cf_text(&wb, 1), "=$K$1>10");
+        assert!(!has_row_gaps(Some(&[4, 5, 6])));
+    }
+
+    #[test]
+    fn v216_move_leaves_rules_and_calculated_columns_of_protected_sheets() {
+        let mut wb = shared_rules_book();
+        wb.sheet_mut(0).protection =
+            Some(crate::protection::SheetProtection::new_with_password("pw"));
+        assert!(move_cells(&mut wb, (0, 0, 12, 0), None).is_empty());
+        assert_eq!(cf_text(&wb, 1), "=$A$1>10");
+        assert_eq!(wb.sheet(0).tables[0].calculated_columns["Calc"], "A11*2");
     }
 }

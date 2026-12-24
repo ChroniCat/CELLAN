@@ -196,6 +196,10 @@ impl CutRange {
     }
 
     pub(crate) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {
-        sheetcore::undo::MoveReferences::plan(wb, |f, own| self.rewrite(f, own, false, true))
+        let split_rows = sheetcore::undo::has_row_gaps(self.rows.as_deref())
+            || sheetcore::undo::has_row_gaps(self.dest_rows.as_deref());
+        sheetcore::undo::MoveReferences::plan(wb, split_rows, |f, own| {
+            self.rewrite(f, own, false, true)
+        })
     }
 }

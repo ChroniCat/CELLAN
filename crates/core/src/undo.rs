@@ -10,7 +10,7 @@
 mod structural_cells;
 #[path = "undo_move_refs.rs"]
 mod move_refs;
-pub use move_refs::MoveReferences;
+pub use move_refs::{MoveReferences, has_row_gaps};
 #[path = "undo_structural_history.rs"]
 pub(crate) mod structural_history;
 use crate::model::{Cell, CellRef, Sheet, Workbook};
