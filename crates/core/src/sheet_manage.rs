@@ -150,49 +150,7 @@ pub fn inspect_workbook(wb: &Workbook) -> Vec<SheetSummary> {
 
 /// 解析 A1 风格的单元格地址（如 `"A1"`, `"$B$2"`, `"aa10"`）为 0-based `(row, col)`。
 pub fn parse_cell_ref(raw: &str) -> Option<(u32, u32)> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let col_start = i;
-    let mut col: u32 = 0;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_alphabetic() {
-            let d = (b.to_ascii_uppercase() - b'A') as u32 + 1;
-            col = col.checked_mul(26)?.checked_add(d)?;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let col_len = i - col_start;
-    if col_len == 0 || col_len > 3 || col == 0 || col > crate::sync::MAX_COLS {
-        return None;
-    }
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let row_start = i;
-    let mut row: u32 = 0;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_digit() {
-            let d = (b - b'0') as u32;
-            row = row.checked_mul(10)?.checked_add(d)?;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let row_len = i - row_start;
-    if row_len == 0 || i != bytes.len() || row == 0 || row > crate::sync::MAX_ROWS {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_anchored(raw.trim())
 }
 
 /// 清洗为合法 Excel 工作表名称（去除首尾空白与撇号、将 `[]:*?/\\` 及控制字符替换为 `_`、截断至 31 字符）。

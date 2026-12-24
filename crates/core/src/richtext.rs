@@ -725,24 +725,6 @@ mod tests {
     }
 }
 
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut c = 0u32;
-    let mut i = 0usize;
-    let bytes = s.as_bytes();
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        c = c * 26 + (bytes[i].to_ascii_uppercase() - b'A' + 1) as u32;
-        i += 1;
-    }
-    if i == 0 || i == bytes.len() {
-        return None;
-    }
-    let r = s[i..].parse::<u32>().ok()?;
-    if r == 0 {
-        return None;
-    }
-    Some((r - 1, c - 1))
-}
-
 /// 从工作表 XML 里取出所有 inlineStr 富文本单元格
 pub fn inline_cells(xml: &str) -> std::collections::HashMap<(u32, u32), Vec<RichRun>> {
     let mut out = std::collections::HashMap::new();
@@ -752,7 +734,7 @@ pub fn inline_cells(xml: &str) -> std::collections::HashMap<(u32, u32), Vec<Rich
         let rest = &xml[i + 6..];
         let Some(q) = rest.find('"') else { break };
         let name = &rest[..q];
-        let Some((r, c)) = parse_a1(name) else {
+        let Some((r, c)) = crate::a1::parse_cell(name) else {
             from = i + 6;
             continue;
         };

@@ -999,33 +999,7 @@ pub(crate) fn parse_range(s: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 pub(crate) fn parse_cell(s: &str) -> Option<(u32, u32)> {
-    let cleaned: String = s.trim().chars().filter(|c| *c != '$').collect();
-    let s = cleaned.as_str();
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut letter_count = 0usize;
-    let mut seen_digit = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphabetic() && !seen_digit {
-            letter_count += 1;
-            if letter_count > 3 {
-                return None;
-            }
-            col = col.checked_mul(26)?.checked_add(ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
-        } else if ch.is_ascii_digit() {
-            seen_digit = true;
-            row = row.checked_mul(10)?.checked_add(ch as u32 - '0' as u32)?;
-            if row > 1_048_576 {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    if col == 0 || col > 16_384 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_ignoring_dollar(s.trim())
 }
 
 #[cfg(test)]

@@ -512,23 +512,7 @@ pub fn capture(
 
 /// "B3" / "$B$3" → (2, 1)
 fn parse_cell(s: &str) -> Option<(u32, u32)> {
-    let t = s.trim().replace('$', "");
-    let letters: String = t.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits: String = t.chars().skip(letters.len()).collect();
-    if letters.is_empty() || digits.is_empty() {
-        return None;
-    }
-    let row = digits.parse::<u32>().ok()?.checked_sub(1)?;
-    let mut col = 0u32;
-    for ch in letters.to_uppercase().chars() {
-        col = col
-            .checked_mul(26)?
-            .checked_add(ch as u32 - 'A' as u32 + 1)?;
-    }
-    if col == 0 || col > crate::sync::MAX_COLS || row >= crate::sync::MAX_ROWS {
-        return None;
-    }
-    Some((row, col - 1))
+    crate::a1::parse_cell_ignoring_dollar(s.trim())
 }
 
 /// Parse the worksheet child only. Vendor extensions can contain similarly named elements.

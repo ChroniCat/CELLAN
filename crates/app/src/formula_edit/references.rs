@@ -1856,6 +1856,17 @@ fn whole_row_and_column_frames_keep_axis_and_omit_foreign_workbooks() {
 }
 
 #[test]
+fn local_ref_tokens_reject_coordinates_that_used_to_wrap_into_the_sheet() {
+    for bad in ["MWLQKWW1", "A4294967297", "XFE1", "A1048577", "A0", "A+5"] {
+        assert_eq!(parse_a1_ref(bad), None, "{bad}");
+        assert_eq!(parse_local_ref_token(bad, "Sheet1"), None, "{bad}");
+        assert_eq!(parse_local_ref_token(&format!("A1:{bad}"), "Sheet1"), None, "{bad}");
+    }
+    assert_eq!(parse_a1_ref("$B$2"), Some((1, 1)));
+    assert_eq!(parse_local_ref_token("$XFD$1048576", "Sheet1"), Some((1_048_575, 16_383, 1_048_575, 16_383)));
+}
+
+#[test]
 fn insert_reference_replaces_whole_axis_and_quoted_sheet_refs_cleanly() {
     // 整列/整行连续点选应整段替换，不能拼成 A:AB:B
     assert_eq!(insert_reference("=XLOOKUP(E2,A:A", 15, "B:B"), ("=XLOOKUP(E2,B:B".into(), 15));

@@ -1,0 +1,11 @@
+# Domain data-integrity manifest: a1-refs.txt (required regressions)
+core-lib a1::tests::a1_parsers_accept_sheet_corners_and_mixed_case
+core-lib a1::tests::a1_parsers_reject_out_of_range_overflow_and_malformed_text
+core-lib a1::tests::a1_dollar_tolerance_differs_by_entry
+core-lib a1::tests::notes_and_threaded_comments_drop_out_of_range_refs
+core-lib a1::tests::hyperlinks_and_inline_rich_text_drop_out_of_range_refs
+core-lib a1::tests::range_refs_reject_out_of_range_corners_and_keep_tolerance
+core-lib a1::tests::print_names_ignore_out_of_range_refs
+core-lib a1::tests::cell_styles_skip_bad_refs_instead_of_shifting_them_onto_other_cells
+core-lib backup::vault::perf_w3_tests::preview_ooxml_file_skips_cells_with_out_of_range_refs
+app-bin formula_edit::references::local_ref_tokens_reject_coordinates_that_used_to_wrap_into_the_sheet

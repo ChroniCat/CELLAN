@@ -1459,33 +1459,6 @@ pub fn migrate_sheet_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
     Ok(log)
 }
 
-fn parse_a1_coord(s: &str) -> Option<(u32, u32)> {
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    let mut col = 0u32;
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        col = col
-            .checked_mul(26)?
-            .checked_add((b[i].to_ascii_uppercase() - b'A' + 1) as u32)?;
-        i += 1;
-    }
-    if i == 0 || i == b.len() {
-        return None;
-    }
-    let mut row = 0u32;
-    while i < b.len() {
-        if !b[i].is_ascii_digit() {
-            return None;
-        }
-        row = row.checked_mul(10)?.checked_add((b[i] - b'0') as u32)?;
-        i += 1;
-    }
-    if row == 0 || col == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
-}
-
 /// quotePrefix 是 xf 上的未建模属性，umya 不认它：一旦保存时重建样式表就会丢。
 /// 保存后按「哪些格需要它」补一条带 quotePrefix="1" 的 xf，并把格的 s= 指过去。
 /// 采用单遍 O(XML_LEN) 线性扫描与一次性批量回写，彻底消除万格表的二次方查找与 memmove。
@@ -1556,7 +1529,7 @@ pub fn ensure_quote_prefix(path: &Path, sheets: &[(String, Vec<(u32, u32)>)]) ->
             };
             let tag_end = coord_end + gt_rel;
             let coord_str = &sheet[coord_start..coord_end];
-            if let Some(rc) = parse_a1_coord(coord_str) {
+            if let Some(rc) = crate::a1::parse_cell(coord_str) {
                 if want.contains(&rc) {
                     let tag = &sheet[pos..=tag_end];
                     let had_s = tag.contains(" s=\"");
@@ -1725,7 +1698,7 @@ pub fn ensure_shrink_to_fit(
                     break;
                 };
                 let tag_end = coord_end + gt_rel;
-                if let Some(rc) = parse_a1_coord(&sheet[coord_start..coord_end]) {
+                if let Some(rc) = crate::a1::parse_cell(&sheet[coord_start..coord_end]) {
                     if want_cells.contains(&rc) {
                         let orig_tag = &sheet[pos..=tag_end];
                         let old_opt = sp_attr_num(orig_tag, "s");

@@ -702,11 +702,13 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
                     implicit_coordinates |= !explicit;
                 } else if in_data && lname == "c" {
                     let mut coord: Option<(u32, u32)> = None;
+                    let mut has_ref = false;
                     let mut s_idx: Option<u16> = None;
                     for a in e.attributes().flatten() {
                         let k = local_name(a.key.as_ref());
                         if k == "r" {
-                            coord = a1(&a.value);
+                            has_ref = true;
+                            coord = crate::a1::parse_cell_anchored(&a.value);
                         } else if k == "s" {
                             if let Ok(v) = a.value.trim().parse::<u32>() {
                                 s_idx = Some(v.min(u16::MAX as u32) as u16);
@@ -714,11 +716,15 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
                         }
                     }
                     implicit_coordinates |= coord.is_none();
-                    let (row, col) = coord.unwrap_or((cur_row, next_col));
-                    cur_row = row;
-                    next_col = col + 1;
-                    if let Some(s) = s_idx {
-                        cell(row, col, s);
+                    // 坐标无效或越界的格子直接跳过，只有省略 `r` 时才按顺序推算位置，
+                    // 否则它的样式会落到别的格子上。
+                    if coord.is_some() || !has_ref {
+                        let (row, col) = coord.unwrap_or((cur_row, next_col));
+                        cur_row = row;
+                        next_col = col + 1;
+                        if let Some(s) = s_idx {
+                            cell(row, col, s);
+                        }
                     }
                     shell.push_str(&xml[copied..start]);
                     if matches!(&ev, Ok(Event::Start(_))) { r.read_to_end(e.name())?; }
@@ -743,27 +749,6 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
     anyhow::ensure!(closed, "工作表 XML 未正常结束");
     shell.push_str(&xml[copied..]);
     Ok((shell, implicit_coordinates))
-}
-
-fn a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut i = 0;
-    for b in s.bytes() {
-        if b.is_ascii_alphabetic() {
-            col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32;
-            i += 1;
-        } else if b == b'$' && i == 0 {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if col == 0 {
-        return None;
-    }
-    let rest = s[i..].trim_start_matches('$');
-    let row: u32 = rest.parse().ok()?;
-    Some((row.saturating_sub(1), col - 1))
 }
 
 /// Excel 的 tint：在 HSL 亮度上按比例加白/加黑

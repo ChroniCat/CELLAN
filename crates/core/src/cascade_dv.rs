@@ -216,43 +216,7 @@ pub struct CascadeValidationDelta {
 
 /// Parse a single A1 cell address (ignoring `$` and surrounding whitespace) into 0-based `(row, col)`.
 pub fn parse_a1_cell(text: &str) -> Option<(u32, u32)> {
-    let s = text.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut saw_col = false;
-    let mut saw_row = false;
-    for b in s.bytes() {
-        if b == b'$' {
-            continue;
-        }
-        if b.is_ascii_alphabetic() {
-            if saw_row {
-                return None;
-            }
-            saw_col = true;
-            col = col
-                .checked_mul(26)?
-                .checked_add((b.to_ascii_uppercase() - b'A' + 1) as u32)?;
-            if col > MAX_COLS {
-                return None;
-            }
-        } else if b.is_ascii_digit() {
-            saw_row = true;
-            row = row.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-            if row > MAX_ROWS {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    if !saw_col || !saw_row || col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_ignoring_dollar(text.trim())
 }
 
 /// Parse an A1 range such as `A1:C50`, `$E$2:$E$100`, or single cell `B2` into normalized 0-based `(r1, c1, r2, c2)`.

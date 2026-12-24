@@ -98,23 +98,7 @@ fn parse_rels(xml: &[u8], owner: &str) -> Vec<(String, String, String)> {
 }
 
 fn parse_cell_a1(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut col: u32 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        let v = (bytes[i].to_ascii_uppercase() - b'A') as u32 + 1;
-        col = col.checked_mul(26)?.checked_add(v)?;
-        i += 1;
-    }
-    if col == 0 || i >= bytes.len() {
-        return None;
-    }
-    let row: u32 = s[i..].parse().ok()?;
-    if row == 0 || row > crate::sync::MAX_ROWS || col > crate::sync::MAX_COLS {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell(s.trim())
 }
 
 pub fn parse_a1_range(raw: &str) -> Option<(u32, u32, u32, u32)> {

@@ -8496,31 +8496,7 @@ fn restore_sheet_flags(book: &mut Workbook, flags: &mut Vec<OriginalSheetFlags>)
 }
 
 fn parse_pivot_a1_cell(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let col_start = i;
-    let mut col = 0u32;
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        col = col
-            .checked_mul(26)?
-            .checked_add((bytes[i].to_ascii_uppercase() - b'A') as u32 + 1)?;
-        i += 1;
-    }
-    if i == col_start {
-        return None;
-    }
-    if bytes.get(i) == Some(&b'$') {
-        i += 1;
-    }
-    let row: u32 = s[i..].parse().ok()?;
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    crate::a1::parse_cell_anchored(s.trim())
 }
 
 fn parse_pivot_a1_range(s: &str) -> Option<(u32, u32, u32, u32)> {

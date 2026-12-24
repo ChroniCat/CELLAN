@@ -15,25 +15,6 @@ pub struct ArrayFml {
     pub anchor: (u32, u32),
 }
 
-const MAX_EXCEL_ROW: u32 = 1_048_576;
-const MAX_EXCEL_COL: u32 = 16_383;
-
-fn col_num(s: &str) -> Option<u32> {
-    if s.is_empty() || s.len() > 3 {
-        return None;
-    }
-    let mut n: u32 = 0;
-    for ch in s.chars() {
-        let d = ch.to_ascii_uppercase();
-        if !d.is_ascii_uppercase() {
-            return None;
-        }
-        n = n.checked_mul(26)?.checked_add(d as u32 - 'A' as u32 + 1)?;
-    }
-    let col = n.checked_sub(1)?;
-    (col <= MAX_EXCEL_COL).then_some(col)
-}
-
 /// "B2:D5" → (1,1,4,3)
 pub fn parse_a1_range(s: &str) -> Option<(u32, u32, u32, u32)> {
     let s = s.trim();
@@ -41,22 +22,8 @@ pub fn parse_a1_range(s: &str) -> Option<(u32, u32, u32, u32)> {
         Some((a, b)) => (a, b),
         None => (s, s),
     };
-    let parse = |t: &str| -> Option<(u32, u32)> {
-        let t: String = t.trim().chars().filter(|c| *c != '$').collect();
-        let split = t.bytes().take_while(u8::is_ascii_alphabetic).count();
-        let (letters, digits) = t.split_at(split);
-        if letters.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let col = col_num(letters)?;
-        let row: u32 = digits.parse().ok()?;
-        if row == 0 || row > MAX_EXCEL_ROW {
-            return None;
-        }
-        Some((row - 1, col))
-    };
-    let (r1, c1) = parse(a)?;
-    let (r2, c2) = parse(b)?;
+    let (r1, c1) = crate::a1::parse_cell_ignoring_dollar(a.trim())?;
+    let (r2, c2) = crate::a1::parse_cell_ignoring_dollar(b.trim())?;
     Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 

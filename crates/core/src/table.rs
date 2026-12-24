@@ -138,20 +138,6 @@ fn col_label(mut c: u32) -> String {
     s
 }
 
-fn col_num(s: &str) -> Option<u32> {
-    let mut n: u32 = 0;
-    let mut any = false;
-    for ch in s.chars() {
-        let d = ch.to_ascii_uppercase();
-        if !d.is_ascii_uppercase() {
-            break;
-        }
-        n = n * 26 + (d as u32 - 'A' as u32 + 1);
-        any = true;
-    }
-    if any { Some(n - 1) } else { None }
-}
-
 /// 表格 displayName 不能是单元格引用（A1 或 R1C1 形式）。
 fn looks_like_cell_ref(s: &str) -> bool {
     let b = s.as_bytes();
@@ -185,14 +171,8 @@ pub fn a1(r: (u32, u32, u32, u32)) -> String {
 
 pub fn parse_a1(s: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = s.trim().split_once(':')?;
-    let one = |t: &str| -> Option<(u32, u32)> {
-        let t = t.replace('$', "");
-        let letters: String = t.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        let digits: String = t.chars().skip(letters.len()).collect();
-        Some((digits.parse::<u32>().ok()?.checked_sub(1)?, col_num(&letters)?))
-    };
-    let (r1, c1) = one(a)?;
-    let (r2, c2) = one(b)?;
+    let (r1, c1) = crate::a1::parse_cell_ignoring_dollar(a)?;
+    let (r2, c2) = crate::a1::parse_cell_ignoring_dollar(b)?;
     Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 

@@ -5129,13 +5129,13 @@ pub fn parse_ref_rect(r: &str) -> Option<(Option<String>, (u32, u32, u32, u32))>
         }
         None => (None, r),
     };
-    let t = tail.replace('$', "").replace('\'', "");
+    let t = tail.replace(['$', '\'', ' '], "");
     let (a, b) = match t.split_once(':') {
         Some((x, y)) => (x.trim(), y.trim()),
         None => (t.trim(), t.trim()),
     };
-    let (r1, c1) = parse_a1(a)?;
-    let (r2, c2) = parse_a1(b)?;
+    let (r1, c1) = crate::a1::parse_cell(a)?;
+    let (r2, c2) = crate::a1::parse_cell(b)?;
     Some((sheet, (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))))
 }
 
@@ -5254,28 +5254,6 @@ fn read_ref_in_vis(
         }
     }
     Some(out)
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut digits = false;
-    for ch in s.trim().chars() {
-        if ch.is_ascii_alphabetic() && !digits {
-            col = col * 26 + (ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
-        } else if ch.is_ascii_digit() {
-            digits = true;
-            row = row * 10 + (ch as u32 - '0' as u32);
-        } else if ch == ' ' {
-            continue;
-        } else {
-            return None;
-        }
-    }
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
 }
 
 /// chartex（Excel 2016+ 高级图表）里取标题文本

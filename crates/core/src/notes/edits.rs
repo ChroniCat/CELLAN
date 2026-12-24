@@ -1,5 +1,5 @@
 //! Update the contents of existing legacy notes without touching their VML shapes.
-use super::{Note, find_comment_targets, parse_a1, parse_comments, resolve_comment_part};
+use super::{Note, find_comment_targets, parse_comments, resolve_comment_part};
 use crate::{CellRef, Sheet};
 use anyhow::Result;
 use roxmltree::{Document, Node};
@@ -144,7 +144,7 @@ fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
         if !comment.has_tag_name((ns, "comment")) {
             return None;
         }
-        let (r, c) = parse_a1(comment.attribute("ref")?)?;
+        let (r, c) = crate::a1::parse_cell_ignoring_dollar(comment.attribute("ref")?)?;
         let key = CellRef::new(r, c);
         if !seen.insert(key) {
             return None;

@@ -517,7 +517,7 @@ pub fn list_items(dv: &DataValidation, sheet: &Sheet) -> Vec<String> {
     // 区域引用（用稀疏 `iter_rect_views` 避免整列 104 万行空扫）
     let clean: String = src.chars().filter(|c| *c != '$' && *c != '=').collect();
     if let Some((a, b)) = clean.split_once(':') {
-        if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
+        if let (Some((r1, c1)), Some((r2, c2))) = (crate::a1::parse_cell(a), crate::a1::parse_cell(b)) {
             let rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
             return collect_rect(sheet, rect);
         }
@@ -1678,36 +1678,6 @@ fn unquote_sheet_name(s: &str) -> String {
     } else {
         s.to_string()
     }
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut col = 0u32;
-    let mut row = 0u32;
-    let mut digits = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphabetic() && !digits {
-            col = col
-                .checked_mul(26)?
-                .checked_add(ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
-            if col > 16_384 {
-                return None;
-            }
-        } else if ch.is_ascii_digit() {
-            digits = true;
-            row = row
-                .checked_mul(10)?
-                .checked_add(ch as u32 - '0' as u32)?;
-            if row > 1_048_576 {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    if col == 0 || row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
 }
 
 fn num_of(v: &Value) -> Option<f64> {

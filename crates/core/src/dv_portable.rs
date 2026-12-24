@@ -38,7 +38,7 @@ fn qualified_range(wb: &Workbook, si: usize, src: &str) -> Option<String> {
         None => &wb.sheets[si].name,
     };
     // A bare word such as Cities is a name, not a full-column reference.
-    if !address.contains(':') && super::parse_a1(&address.replace('$', "")).is_none() {
+    if !address.contains(':') && crate::a1::parse_cell_ignoring_dollar(&address).is_none() {
         return None;
     }
     let (r, c, rr, cc) = parse_rect(&address)?;

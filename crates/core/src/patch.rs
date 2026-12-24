@@ -4358,21 +4358,9 @@ pub fn shift_pivot_caches_skip_session(
                     continue;
                 };
                 if let Some((a, b)) = rtext.split_once(':') {
-                    let parse = |s: &str| -> Option<(u32, u32)> {
-                        let mut col = 0u32;
-                        let mut i = 0usize;
-                        let bs = s.as_bytes();
-                        while i < bs.len() && bs[i].is_ascii_alphabetic() {
-                            col = col * 26 + (bs[i].to_ascii_uppercase() - b'A') as u32 + 1;
-                            i += 1;
-                        }
-                        let row: u32 = s[i..].parse().ok()?;
-                        if col == 0 || row == 0 {
-                            return None;
-                        }
-                        Some((row - 1, col - 1))
-                    };
-                    let (Some((r1, c1)), Some((r2, c2))) = (parse(a), parse(b)) else {
+                    let (Some((r1, c1)), Some((r2, c2))) =
+                        (crate::a1::parse_cell(a), crate::a1::parse_cell(b))
+                    else {
                         continue;
                     };
                     let sh = crate::refs::Shift {

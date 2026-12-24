@@ -925,22 +925,7 @@ fn edge_point(x0: f32, y0: f32, x1: f32, y1: f32, tx: f32, ty: f32) -> (f32, f32
 
 /// 把 "A1"/"$B$2" 解析成 0 基 (行, 列)
 fn parse_a1_ref(s: &str) -> Option<(u32, u32)> {
-    let t: String = s.chars().filter(|c| *c != '$').collect();
-    let mut col = 0u32;
-    let mut i = 0usize;
-    let bytes = t.as_bytes();
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        col = col * 26 + (bytes[i].to_ascii_uppercase() - b'A' + 1) as u32;
-        i += 1;
-    }
-    if i == 0 || i == bytes.len() {
-        return None;
-    }
-    let row = t[i..].parse::<u32>().ok()?;
-    if row == 0 || col == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    sheetcore::a1::parse_cell_ignoring_dollar(s)
 }
 
 fn chart_handle_at(r: egui::Rect, p: egui::Pos2) -> Option<u8> {
