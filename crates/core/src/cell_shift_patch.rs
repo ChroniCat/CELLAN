@@ -994,6 +994,16 @@ impl ChartSeriesRefs {
 pub struct ChartRefsSnapshot {
     pub part: String,
     pub source_range: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub x_axis_title_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub y_axis_title_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub y2_axis_title_ref: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_refs: Vec<String>,
     pub series: Vec<ChartSeriesRefs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_categories: Vec<usize>,
@@ -1007,6 +1017,11 @@ impl ChartRefsSnapshot {
         Self {
             part: ch.part.clone(),
             source_range: ch.source_range.clone(),
+            title_ref: ch.title_ref.clone(),
+            x_axis_title_ref: ch.x_axis.title_ref.clone(),
+            y_axis_title_ref: ch.y_axis.title_ref.clone(),
+            y2_axis_title_ref: ch.y2_axis.title_ref.clone(),
+            extra_refs: ch.extra_refs.clone(),
             series: ch
                 .series
                 .iter()
@@ -1026,8 +1041,15 @@ impl ChartRefsSnapshot {
     }
 
     pub(crate) fn valid(&self) -> bool {
+        let max = crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES;
         self.part.len() <= crate::sync::MAX_SHORT_TEXT
-            && self.source_range.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.source_range.len() <= max
+            && self.title_ref.len() <= max
+            && self.x_axis_title_ref.len() <= max
+            && self.y_axis_title_ref.len() <= max
+            && self.y2_axis_title_ref.len() <= max
+            && self.extra_refs.len() <= 4_096
+            && self.extra_refs.iter().all(|r| r.len() <= max)
             && self.series.len() <= 4_096
             && self.series.iter().all(ChartSeriesRefs::valid)
             && self.hidden_categories.len() <= crate::canvas_sync::MAX_CHART_POINTS_PER_SERIES
@@ -1041,6 +1063,11 @@ impl ChartRefsSnapshot {
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
         self.part == ch.part
             && self.source_range == ch.source_range
+            && self.title_ref == ch.title_ref
+            && self.x_axis_title_ref == ch.x_axis.title_ref
+            && self.y_axis_title_ref == ch.y_axis.title_ref
+            && self.y2_axis_title_ref == ch.y2_axis.title_ref
+            && self.extra_refs == ch.extra_refs
             && self.hidden_categories == ch.hidden_categories
             && self.series.len() == ch.series.len()
             && self.series.iter().zip(&ch.series).all(|(a, b)| {
@@ -1052,13 +1079,35 @@ impl ChartRefsSnapshot {
     }
 
     pub(crate) fn apply_to_chart(&self, ch: &mut crate::charts::Chart) -> bool {
-        if self.part != ch.part || self.series.len() != ch.series.len() {
+        if self.part != ch.part
+            || self.series.len() != ch.series.len()
+            || self.extra_refs.len() != ch.extra_refs.len()
+        {
             return false;
         }
         let mut changed = false;
         if ch.source_range != self.source_range {
             ch.source_range.clone_from(&self.source_range);
             changed = true;
+        }
+        for (from, to) in [
+            (&mut ch.title_ref, &self.title_ref),
+            (&mut ch.x_axis.title_ref, &self.x_axis_title_ref),
+            (&mut ch.y_axis.title_ref, &self.y_axis_title_ref),
+            (&mut ch.y2_axis.title_ref, &self.y2_axis_title_ref),
+        ] {
+            if from != to {
+                ch.ref_fixes.push((from.clone(), to.clone()));
+                from.clone_from(to);
+                changed = true;
+            }
+        }
+        for (from, to) in ch.extra_refs.iter_mut().zip(&self.extra_refs) {
+            if from != to {
+                ch.ref_fixes.push((from.clone(), to.clone()));
+                from.clone_from(to);
+                changed = true;
+            }
         }
         if ch.hidden_categories != self.hidden_categories {
             ch.hidden_categories.clone_from(&self.hidden_categories);
@@ -1086,6 +1135,11 @@ impl ChartRefsSnapshot {
         std::mem::size_of::<Self>()
             + self.part.len()
             + self.source_range.len()
+            + self.title_ref.len()
+            + self.x_axis_title_ref.len()
+            + self.y_axis_title_ref.len()
+            + self.y2_axis_title_ref.len()
+            + self.extra_refs.iter().map(String::len).sum::<usize>()
             + self.hidden_categories.capacity() * std::mem::size_of::<usize>()
             + self.series.capacity() * std::mem::size_of::<ChartSeriesRefs>()
             + self
@@ -1124,6 +1178,15 @@ fn sparkline_map(sheet: &Sheet) -> Option<HashMap<(u32, u32), crate::sparkline::
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignLinkChange {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub before: Option<Hyperlink>,
+    pub after: Option<Hyperlink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "CellShiftPatchWire")]
 pub struct CellShiftPatch {
     sheet: usize,
@@ -1141,6 +1204,8 @@ pub struct CellShiftPatch {
     merge_history: MergeHistory,
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    foreign_links: Vec<ForeignLinkChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ignored_errors: Vec<ShiftPoint<bool>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1178,6 +1243,8 @@ struct CellShiftPatchWire {
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
     #[serde(default)]
+    foreign_links: Vec<ForeignLinkChange>,
+    #[serde(default)]
     ignored_errors: Vec<ShiftPoint<bool>>,
     #[serde(default)]
     declared_dynamic: Vec<ShiftPoint<bool>>,
@@ -1214,6 +1281,7 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             merge_history: w.merge_history,
             rich: w.rich,
             links: w.links,
+            foreign_links: w.foreign_links,
             ignored_errors: w.ignored_errors,
             declared_dynamic: w.declared_dynamic,
             cf: w.cf,
@@ -1259,6 +1327,7 @@ impl CellShiftPatch {
         sheets.extend(self.table_calc_cols.iter().map(|t| t.sheet));
         sheets.extend(self.charts.iter().map(|c| c.sheet));
         sheets.extend(self.sparklines.iter().map(|s| s.sheet));
+        sheets.extend(self.foreign_links.iter().map(|l| l.sheet));
         sheets.extend(self.names.iter().filter_map(|n| n.scope));
         sheets.into_iter().collect()
     }
@@ -1315,6 +1384,19 @@ impl CellShiftPatch {
             + self.links.capacity() * size_of::<ShiftPoint<Option<Hyperlink>>>()
             + self
                 .links
+                .iter()
+                .map(|p| {
+                    p.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                        + p.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                })
+                .sum::<usize>()
+            + self.foreign_links.capacity() * size_of::<ForeignLinkChange>()
+            + self
+                .foreign_links
                 .iter()
                 .map(|p| {
                     p.before
@@ -1402,6 +1484,7 @@ impl CellShiftPatch {
             + self.merge_history.extra_entries()
             + self.rich.len()
             + self.links.len()
+            + self.foreign_links.len()
             + self.ignored_errors.len()
             + self.declared_dynamic.len()
             + self.cf.len()
@@ -1439,6 +1522,17 @@ impl CellShiftPatch {
             })
             && self.merge_history.valid(self.merges.len())
             && valid_changes(&self.links, valid_link)
+            && {
+                let mut seen = std::collections::HashSet::with_capacity(self.foreign_links.len());
+                self.foreign_links.iter().all(|p| {
+                    p.sheet < max_sheet
+                        && p.sheet != self.sheet
+                        && valid_point(p.row, p.col)
+                        && p.before != p.after
+                        && p.before.iter().chain(&p.after).all(|v| valid_link(p.row, p.col, v))
+                        && seen.insert((p.sheet, p.row, p.col))
+                })
+            }
             && valid_changes(&self.rich, |_, _, _| true)
             && self
                 .ignored_errors
@@ -1591,6 +1685,7 @@ impl CellShiftPatch {
             threads: Vec::new(),
             rich,
             links: Vec::new(),
+            foreign_links: Vec::new(),
             ignored_errors: Vec::new(),
             declared_dynamic,
             merges: Vec::new(),
@@ -1724,6 +1819,20 @@ impl CellShiftPatch {
             P::RichAndHyperlinks => {
                 // `self.rich` was pre-diffed so `CellsAndStyles` can carry cell clocks for rich-only diffs.
                 self.links = changes(&a_target.hyperlinks, &b_target.hyperlinks);
+                for (idx, (a, b)) in wb.sheets.iter().zip(&result.sheets).enumerate() {
+                    if idx == sheet || a.hyperlinks == b.hyperlinks {
+                        continue;
+                    }
+                    for pt in changes(&a.hyperlinks, &b.hyperlinks) {
+                        self.foreign_links.push(ForeignLinkChange {
+                            sheet: idx,
+                            row: pt.row,
+                            col: pt.col,
+                            before: pt.before,
+                            after: pt.after,
+                        });
+                    }
+                }
             }
             P::Merges => {
                 if a_target.merges != b_target.merges {
@@ -1989,6 +2098,10 @@ impl CellShiftPatch {
                 .sparklines
                 .iter()
                 .all(|p| wb.sheets.get(p.sheet).is_some())
+            && self
+                .foreign_links
+                .iter()
+                .all(|p| wb.sheets.get(p.sheet).is_some())
             && self.table_calc_cols.iter().all(|t| {
                 wb.sheets
                     .get(t.sheet)
@@ -2174,7 +2287,7 @@ impl CellShiftPatch {
                 // band-crossing) by this shift.
                 let listed_links: BTreeMap<_, _> =
                     self.links.iter().map(|p| ((p.row, p.col), p)).collect();
-                !sheet.hyperlinks.iter().any(|(&(r, c), link)| {
+                if sheet.hyperlinks.iter().any(|(&(r, c), link)| {
                     if listed_links.contains_key(&(r, c)) {
                         return false;
                     }
@@ -2202,7 +2315,41 @@ impl CellShiftPatch {
                             |p| sheet.hyperlinks.get(&p).cloned(),
                             |p| replayed_value(&listed_links, &sheet.hyperlinks, p, forward),
                         )
-                })
+                }) {
+                    return false;
+                }
+                if !self.foreign_links.iter().all(|p| {
+                    wb.sheets[p.sheet].hyperlinks.get(&(p.row, p.col))
+                        == pick(&p.before, &p.after, !forward).as_ref()
+                }) {
+                    return false;
+                }
+                let listed_foreign_links: BTreeSet<_> = self
+                    .foreign_links
+                    .iter()
+                    .map(|p| (p.sheet, p.row, p.col))
+                    .collect();
+                let target_name = sheet.name.as_str();
+                for (si, sh) in wb.sheets.iter().enumerate() {
+                    if si == self.sheet {
+                        continue;
+                    }
+                    if sh.hyperlinks.iter().any(|(&(r, c), link)| {
+                        !listed_foreign_links.contains(&(si, r, c))
+                            && !link.external
+                            && link.target.is_empty()
+                            && !link.location.is_empty()
+                            && crate::transform::internal_link_location_affected_for_target(
+                                &link.location,
+                                target_name,
+                                false,
+                                eff_transform,
+                            )
+                    }) {
+                        return false;
+                    }
+                }
+                true
             }
             P::Merges => {
                 self.merge_history.matches(sheet, &self.merges, forward)
@@ -2402,6 +2549,11 @@ impl CellShiftPatch {
                         && eff_transform.rewrite_formula(r, target_name, own_name) != r
                 };
                 if ref_changes(&ch.source_range)
+                    || ref_changes(&ch.title_ref)
+                    || ref_changes(&ch.x_axis.title_ref)
+                    || ref_changes(&ch.y_axis.title_ref)
+                    || ref_changes(&ch.y2_axis.title_ref)
+                    || ch.extra_refs.iter().any(|r| ref_changes(r))
                     || ch.series.iter().any(|s| {
                         [&s.name_ref, &s.cat_ref, &s.val_ref, &s.size_ref]
                             .into_iter()
@@ -2623,6 +2775,18 @@ impl CellShiftPatch {
                 if !self.links.is_empty() {
                     apply_map(&mut sh.hyperlinks, &self.links, forward);
                     sh.hyperlinks_dirty = true;
+                }
+                for p in &self.foreign_links {
+                    let foreign = &mut wb.sheets[p.sheet];
+                    match pick(&p.before, &p.after, forward) {
+                        Some(link) => {
+                            foreign.hyperlinks.insert((p.row, p.col), link.clone());
+                        }
+                        None => {
+                            foreign.hyperlinks.remove_if_present(&(p.row, p.col));
+                        }
+                    }
+                    foreign.hyperlinks_dirty = true;
                 }
             }
             P::Merges => {
@@ -3258,5 +3422,59 @@ mod palette_perf_tests {
                 assert!(patch.matches(&unrelated, false), "{rect:?}");
             }
         }
+    }
+
+    #[test]
+    fn m5_partial_cell_shift_rewrites_foreign_sheet_hyperlinks_with_patch_cas_and_undo() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Index"));
+        wb.sheets[1].hyperlinks.insert(
+            (0, 0),
+            crate::hyperlinks::Hyperlink {
+                location: "#Data!B3:B5".into(),
+                ..Default::default()
+            },
+        );
+        wb.sheets[1].hyperlinks.insert(
+            (1, 0),
+            crate::hyperlinks::Hyperlink {
+                location: "#Data!D3".into(),
+                ..Default::default()
+            },
+        );
+
+        let op = CellShift::new((1, 1, 2, 1), crate::cells::Shift::Vertical, true);
+        let patch = CellShiftPatch::prepare(&wb, 0, op).unwrap();
+        assert_eq!(patch.foreign_links.len(), 1);
+        let wire = serde_json::to_string(&patch).unwrap();
+        let decoded: CellShiftPatch = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+
+        let mut direct = wb.clone();
+        assert!(op.apply(&mut direct, 0));
+        assert_eq!(direct.sheets[1].hyperlinks[&(0, 0)].location, "#Data!B5:B7");
+        assert_eq!(direct.sheets[1].hyperlinks[&(1, 0)].location, "#Data!D3");
+        assert!(direct.sheets[1].hyperlinks_dirty);
+
+        let mut via_patch = wb.clone();
+        assert!(decoded.apply(&mut via_patch, true));
+        assert_eq!(via_patch.sheets[1].hyperlinks, direct.sheets[1].hyperlinks);
+
+        // Concurrent edit to the foreign hyperlink must reject undo CAS.
+        let mut conflicted = via_patch.clone();
+        conflicted.sheets[1].hyperlinks.insert(
+            (0, 0),
+            crate::hyperlinks::Hyperlink {
+                location: "#Data!B99".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!decoded.matches(&conflicted, false));
+
+        // Clean undo restores original foreign hyperlink.
+        assert!(decoded.apply(&mut via_patch, false));
+        assert_eq!(via_patch.sheets[1].hyperlinks[&(0, 0)].location, "#Data!B3:B5");
+        assert_eq!(via_patch.sheets[1].hyperlinks[&(1, 0)].location, "#Data!D3");
     }
 }

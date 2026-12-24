@@ -568,7 +568,12 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
             }
         }
     }
-    rewrite_link_locations(&mut wb.sheets[sheet_idx], map);
+    rewrite_link_locations(&mut wb.sheets[sheet_idx], &target, true, map);
+    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+        if si != sheet_idx {
+            rewrite_link_locations(sheet, &target, false, map);
+        }
+    }
     crate::external::remap_sources(wb, sheet_idx, Axis::Row, Some(map.cols), |lo, hi| {
         map.map_rows(lo, hi)
     });
@@ -581,9 +586,13 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
     }
 }
 
-/// 同表内部超链接的跳转位置。与单次位移一致，只改写本表链接。
-fn rewrite_link_locations(sheet: &mut Sheet, map: &BandMap) {
-    let own = sheet.name.clone();
+/// 内部超链接的跳转位置：本表改写含无限定引用，跨表仅改写指向 `target_sheet` 的限定引用。
+fn rewrite_link_locations(
+    sheet: &mut Sheet,
+    target_sheet: &str,
+    allow_unqualified: bool,
+    map: &BandMap,
+) {
     let updates: Vec<((u32, u32), String)> = sheet
         .hyperlinks
         .iter()
@@ -592,9 +601,12 @@ fn rewrite_link_locations(sheet: &mut Sheet, map: &BandMap) {
             let mut next = link.location.clone();
             for step in map.link_steps(&link.location) {
                 let step = CoordTransform::from_cell_shift(0, &step);
-                if let Some(moved) =
-                    crate::transform::rewrite_internal_link_location(&next, &own, &step)
-                {
+                if let Some(moved) = crate::transform::rewrite_internal_link_location_for_target(
+                    &next,
+                    target_sheet,
+                    allow_unqualified,
+                    &step,
+                ) {
                     next = moved;
                 }
             }
@@ -775,5 +787,38 @@ mod tests {
             }],
         );
         assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1]);
+    }
+
+    #[test]
+    fn m5_band_delete_rewrites_foreign_sheet_internal_hyperlinks() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(crate::model::Sheet::new("Index"));
+        wb.sheets[1].hyperlinks.insert(
+            (0, 0),
+            crate::hyperlinks::Hyperlink {
+                location: "#Data!A4:A6".into(),
+                ..Default::default()
+            },
+        );
+        wb.sheets[1].hyperlinks.insert(
+            (1, 0),
+            crate::hyperlinks::Hyperlink {
+                location: "#Data!B4".into(),
+                ..Default::default()
+            },
+        );
+
+        apply(
+            &mut wb,
+            0,
+            &[BandRowIntervals {
+                cols: (0, 0),
+                rows: vec![(0, 1)],
+            }],
+        );
+        assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "#Data!A2:A4");
+        assert_eq!(wb.sheets[1].hyperlinks[&(1, 0)].location, "#Data!B4");
+        assert!(wb.sheets[1].hyperlinks_dirty);
     }
 }
