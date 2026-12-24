@@ -480,19 +480,43 @@ fn sanitize_rel_dir(rel: &Path) -> PathBuf {
     clean
 }
 
-/// 生成用于去重的文件路径键（优先规范路径、NFC 归一化，Windows 下忽略大小写与斜杠差异）。
-pub fn path_dedup_key(path: &Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = normalize_nfc_owned(&canonical.to_string_lossy());
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+/// 归一化路径字符串为去重键（正确处理 Windows `\\?\UNC\server\share` -> `\\server\share` 与 `\\?\` 前缀）。
+pub(crate) fn normalize_dedup_key_str(raw: &str) -> String {
+    let nfc = normalize_nfc_owned(raw);
     #[cfg(windows)]
     {
-        stripped.replace('/', "\\").to_lowercase()
+        let normalized_sep = nfc.replace('/', "\\");
+        let stripped = if normalized_sep
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            format!(r"\\{}", &normalized_sep[8..])
+        } else if let Some(rest) = normalized_sep.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            normalized_sep
+        };
+        stripped.to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        stripped.to_owned()
+        if nfc
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            format!(r"\\{}", &nfc[8..])
+        } else if let Some(rest) = nfc.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            nfc
+        }
     }
+}
+
+/// 生成用于去重的文件路径键（优先规范路径、NFC 归一化，Windows 下忽略大小写与斜杠差异）。
+pub fn path_dedup_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_dedup_key_str(&canonical.to_string_lossy())
 }
 
 /// 将新加入的输入文件与已有队列去重合并，返回本次实际新增的条目（严格受 [`MAX_BATCH_FILES`] 约束）。
@@ -974,9 +998,11 @@ enum PublishOutcome {
     Skipped(PathBuf),
 }
 
-/// 在目标目录创建同卷私有暂存目录，先完整写入临时文件并检查取消信号，
+/// 在目标目录同级创建点前缀临时文件，先完整写入临时文件并检查取消信号，
 /// 确认未取消后再以非覆盖原子移动（`persist_noclobber`）发布到最终目标路径。
-/// 失败或取消时 `TempDir` 自动回收，绝不在输出目录残留半成品文件。
+///
+/// 同级暂存确保 `.xlsx` 保存时的相对外部链接重基以 `target_dir` 为基准（避免嵌套子目录多拼一层 `../`）；
+/// 失败或取消时 `TempPath` 自动回收，绝不在输出目录残留半成品文件。
 fn write_and_publish_atomic(
     target_dir: &Path,
     stem: &str,
@@ -988,21 +1014,25 @@ fn write_and_publish_atomic(
     if ctl.is_cancelled() {
         return Ok(ExportOutcome::Cancelled);
     }
-    let stage_dir = tempfile::Builder::new()
-        .prefix(".cellan-convert-")
-        .tempdir_in(target_dir)
-        .with_context(|| format!("无法在 {} 创建临时暂存目录", target_dir.display()))?;
-    let staged_path = stage_dir.path().join(format!("{stem}.{ext}"));
+    let mut staged_temp = tempfile::Builder::new()
+        .prefix(".~cellan-convert-")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(target_dir)
+        .with_context(|| format!("无法在 {} 创建临时暂存文件", target_dir.display()))?
+        .into_temp_path();
 
-    write_staged(&staged_path)?;
+    write_staged(&staged_temp)?;
 
     if ctl.is_cancelled() {
-        // `stage_dir` 随作用域自动删除，绝不留下未完成产物。
+        // `staged_temp` 随作用域自动删除，绝不留下未完成产物。
         return Ok(ExportOutcome::Cancelled);
     }
 
-    match publish_staged_file(&staged_path, target_dir, stem, ext, collision)? {
-        PublishOutcome::Written(dest) => Ok(ExportOutcome::Written(vec![dest])),
+    match publish_staged_file(&staged_temp, target_dir, stem, ext, collision)? {
+        PublishOutcome::Written(dest) => {
+            staged_temp.disable_cleanup(true);
+            Ok(ExportOutcome::Written(vec![dest]))
+        }
         PublishOutcome::Skipped(existing) => Ok(ExportOutcome::Skipped(format!(
             "目标文件已存在：{}",
             existing
@@ -1010,6 +1040,30 @@ fn write_and_publish_atomic(
                 .unwrap_or_default()
                 .to_string_lossy()
         ))),
+    }
+}
+
+fn is_windows_transient_lock(err: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn remove_file_with_retry(path: &Path) {
+    let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => match waits.next().filter(|_| is_windows_transient_lock(&e)) {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return,
+            },
+        }
+    }
+}
+
+fn rollback_published_files(published: &[PathBuf]) {
+    for path in published {
+        remove_file_with_retry(path);
     }
 }
 
@@ -1035,20 +1089,38 @@ fn publish_staged_file(
         }
         let mut temp = tempfile::TempPath::try_from_path(staged_path.to_path_buf())
             .with_context(|| format!("准备提交暂存文件失败：{}", staged_path.display()))?;
-        // 失败时保留 staged_path，供下一轮编号重试或由外层 `TempDir` 统一清理。
+        // 失败时保留 staged_path，供下一轮编号重试或由外层 `TempPath`/`TempDir` 统一清理。
         temp.disable_cleanup(true);
-        match temp.persist_noclobber(&dest) {
-            Ok(()) => return Ok(PublishOutcome::Written(dest)),
-            Err(fail) if fail.error.kind() == ErrorKind::AlreadyExists => match collision {
-                CollisionPolicy::SkipExisting => return Ok(PublishOutcome::Skipped(dest)),
-                CollisionPolicy::AutoRename => continue,
-            },
-            Err(fail) => {
-                return Err(anyhow!(
-                    "提交输出文件 {} 失败：{}",
-                    dest.display(),
-                    fail.error
-                ));
+        let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+        loop {
+            match temp.persist_noclobber(&dest) {
+                Ok(()) => return Ok(PublishOutcome::Written(dest)),
+                Err(fail)
+                    if fail.error.kind() == ErrorKind::AlreadyExists
+                        || dest.try_exists().unwrap_or(false) =>
+                {
+                    match collision {
+                        CollisionPolicy::SkipExisting => return Ok(PublishOutcome::Skipped(dest)),
+                        CollisionPolicy::AutoRename => break,
+                    }
+                }
+                Err(fail) => {
+                    let busy = is_windows_transient_lock(&fail.error);
+                    match waits.next().filter(|_| busy) {
+                        Some(ms) => {
+                            temp = fail.path;
+                            temp.disable_cleanup(true);
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        None => {
+                            return Err(anyhow!(
+                                "提交输出文件 {} 失败：{}",
+                                dest.display(),
+                                fail.error
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1104,6 +1176,12 @@ fn export_single_pdf(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_AFTER_CSV_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut(usize, &Path, &Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn export_single_csv(
@@ -1189,15 +1267,24 @@ fn export_single_csv(
     let mut published = Vec::with_capacity(staged_items.len());
     for (staged_path, stem) in staged_items {
         if ctl.is_cancelled() {
-            return Ok(if published.is_empty() {
-                ExportOutcome::Cancelled
-            } else {
-                ExportOutcome::Written(published)
-            });
+            rollback_published_files(&published);
+            return Ok(ExportOutcome::Cancelled);
         }
-        match publish_staged_file(&staged_path, target_dir, &stem, ext, options.collision)? {
-            PublishOutcome::Written(dest) => published.push(dest),
-            PublishOutcome::Skipped(_) => skipped_existing += 1,
+        match publish_staged_file(&staged_path, target_dir, &stem, ext, options.collision) {
+            Ok(PublishOutcome::Written(dest)) => {
+                #[cfg(test)]
+                TEST_AFTER_CSV_PUBLISH.with(|hook| {
+                    if let Some(cb) = hook.borrow_mut().as_mut() {
+                        cb(published.len() + 1, &dest, stage_dir.path());
+                    }
+                });
+                published.push(dest);
+            }
+            Ok(PublishOutcome::Skipped(_)) => skipped_existing += 1,
+            Err(e) => {
+                rollback_published_files(&published);
+                return Err(e);
+            }
         }
     }
 
@@ -1958,5 +2045,341 @@ mod tests {
             reopened.sheets[0].value(3, 6),
             Value::text("文件已加密，需要打开密码")
         );
+    }
+
+    #[test]
+    fn batch_convert_xlsx_preserves_relative_external_links_at_same_and_different_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("reports");
+        let sub_out = src_dir.join("out");
+        let sibling_out = dir.path().join("archive");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let prices_path = src_dir.join("prices.xlsx");
+        let prices_wb = make_sample_workbook("单价表", 88.0);
+        crate::xlsx::save_atomic(&prices_path, &prices_wb).unwrap();
+
+        let mut q1_wb = make_sample_workbook("季度汇总", 100.0);
+        q1_wb.sheets[0].set(
+            2,
+            1,
+            Cell {
+                value: Value::Number(88.0),
+                formula: Some("='[1]销售'!B2".into()),
+            },
+        );
+        q1_wb.links.push(crate::xlinks::ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "prices.xlsx".into(),
+            abs: None,
+            sheets: vec!["销售".into()],
+            defined_names: Vec::new(),
+            cache: Default::default(),
+            refreshed: false,
+        });
+        let q1_path = src_dir.join("q1.xlsx");
+        crate::xlsx::save_atomic(&q1_path, &q1_wb).unwrap();
+
+        let input = ConvertInput::from_path(q1_path.clone(), PathBuf::new());
+
+        // 1. 输出到源目录同级（AutoRename 生成 q1 (2).xlsx）：相对链接必须保持 prices.xlsx，不得变成 ../prices.xlsx
+        let opts_same = ConvertOptions {
+            format: ConvertFormat::Xlsx,
+            output_dir: src_dir.clone(),
+            collision: CollisionPolicy::AutoRename,
+            recalc_formulas: false,
+            ..Default::default()
+        };
+        let res_same = run_batch(
+            std::slice::from_ref(&input),
+            &opts_same,
+            &ConvertControl::default(),
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_same.summary.succeeded, 1);
+        let same_out = src_dir.join("q1 (2).xlsx");
+        let loaded_same = crate::xlsx::load(&same_out).unwrap();
+        assert_eq!(loaded_same.links.len(), 1);
+        assert_eq!(
+            loaded_same.links[0].target, "prices.xlsx",
+            "同目录批量转 .xlsx 不得因临时子目录多拼一层 ../"
+        );
+
+        // 2. 输出到下级子目录 reports/out/q1.xlsx：应恰好重基为 ../prices.xlsx（而非 ../../prices.xlsx）
+        let opts_sub = ConvertOptions {
+            format: ConvertFormat::Xlsx,
+            output_dir: sub_out.clone(),
+            recalc_formulas: false,
+            ..Default::default()
+        };
+        let res_sub = run_batch(
+            std::slice::from_ref(&input),
+            &opts_sub,
+            &ConvertControl::default(),
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_sub.summary.succeeded, 1);
+        let loaded_sub = crate::xlsx::load(&sub_out.join("q1.xlsx")).unwrap();
+        assert_eq!(loaded_sub.links.len(), 1);
+        assert_eq!(loaded_sub.links[0].target, "../prices.xlsx");
+
+        // 3. 输出到兄弟目录 archive/q1.xlsx：应恰好重基为 ../reports/prices.xlsx
+        let opts_sib = ConvertOptions {
+            format: ConvertFormat::Xlsx,
+            output_dir: sibling_out.clone(),
+            recalc_formulas: false,
+            ..Default::default()
+        };
+        let res_sib = run_batch(
+            std::slice::from_ref(&input),
+            &opts_sib,
+            &ConvertControl::default(),
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_sib.summary.succeeded, 1);
+        let loaded_sib = crate::xlsx::load(&sibling_out.join("q1.xlsx")).unwrap();
+        assert_eq!(loaded_sib.links.len(), 1);
+        assert_eq!(loaded_sib.links[0].target, "../reports/prices.xlsx");
+
+        // 4. 任一目录均不得残留 .~cellan-convert-* 临时文件
+        for d in [&src_dir, &sub_out, &sibling_out] {
+            for entry in std::fs::read_dir(d).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains("cellan-convert"), "残留临时文件：{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_convert_csv_mid_publish_cancel_and_error_roll_back_all_published_sheets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("multi.xlsx");
+        let mut wb = make_sample_workbook("表一数据", 10.0);
+        let mut s2 = Sheet::new("表二");
+        s2.set(0, 0, text_cell("列2"));
+        let mut s3 = Sheet::new("表三");
+        s3.set(0, 0, text_cell("列3"));
+        wb.sheets.push(s2);
+        wb.sheets.push(s3);
+        crate::xlsx::save_atomic(&src_path, &wb).unwrap();
+
+        let input = ConvertInput::from_path(src_path, PathBuf::new());
+
+        // Case A: 发布第 1 张分表后触发取消 -> 必须回滚已发布的第 1 张，不计入 succeeded
+        let out_cancel = dir.path().join("out_cancel");
+        let opts_cancel = ConvertOptions {
+            format: ConvertFormat::Csv,
+            output_dir: out_cancel.clone(),
+            csv_scope: CsvSheetScope::AllVisibleSheets,
+            ..Default::default()
+        };
+        let ctl = std::sync::Arc::new(ConvertControl::new(1));
+        let ctl_hook = std::sync::Arc::clone(&ctl);
+        TEST_AFTER_CSV_PUBLISH.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |count, _dest, _stage_dir| {
+                if count == 1 {
+                    ctl_hook.cancel();
+                }
+            }));
+        });
+        let res_cancel = run_batch(
+            std::slice::from_ref(&input),
+            &opts_cancel,
+            &ctl,
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        TEST_AFTER_CSV_PUBLISH.with(|h| *h.borrow_mut() = None);
+
+        assert!(res_cancel.summary.cancelled);
+        assert_eq!(
+            res_cancel.summary.succeeded, 0,
+            "中途取消不得将半成品误报为成功"
+        );
+        assert!(matches!(res_cancel.records[0].status, FileStatus::Skipped(_)));
+        let remaining_cancel: Vec<_> = std::fs::read_dir(&out_cancel)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining_cancel.is_empty(),
+            "中途取消必须回滚本工作簿已发布的分表，残留：{remaining_cancel:?}"
+        );
+
+        // Case B: 发布第 1 张后第 2 张暂存文件缺失触发发布失败 -> 必须回滚第 1 张并返回 Failed
+        let out_err = dir.path().join("out_err");
+        let opts_err = ConvertOptions {
+            format: ConvertFormat::Csv,
+            output_dir: out_err.clone(),
+            csv_scope: CsvSheetScope::AllVisibleSheets,
+            ..Default::default()
+        };
+        TEST_AFTER_CSV_PUBLISH.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |count, _dest, stage_dir| {
+                if count == 1 {
+                    for e in std::fs::read_dir(stage_dir).unwrap().flatten() {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }));
+        });
+        let res_err = run_batch(
+            std::slice::from_ref(&input),
+            &opts_err,
+            &ConvertControl::new(1),
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        TEST_AFTER_CSV_PUBLISH.with(|h| *h.borrow_mut() = None);
+
+        assert_eq!(res_err.summary.succeeded, 0);
+        assert_eq!(res_err.summary.failed, 1);
+        assert!(matches!(res_err.records[0].status, FileStatus::Failed(_)));
+        let remaining_err: Vec<_> = std::fs::read_dir(&out_err)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining_err.is_empty(),
+            "中途发布失败必须回滚本工作簿已发布的分表，残留：{remaining_err:?}"
+        );
+    }
+
+    #[test]
+    fn batch_convert_encrypted_xlsx_to_pdf_preserves_lazy_floating_pictures() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let enc_path = dir.path().join("sealed_with_pic.xlsx");
+        let out_dir = dir.path().join("pdf_out");
+
+        let mut wb = make_sample_workbook("盖章单据", 500.0);
+        wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (1, 2, 4, 4),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "Seal".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        wb.sheets[0].pictures_dirty = true;
+        wb.encryption = Some(EncryptionSettings::new("pdfpass"));
+        crate::xlsx::save_atomic(&enc_path, &wb).unwrap();
+        assert!(crate::crypto::needs_password(&enc_path));
+
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+        let regular_font = crate::pdf::Font::load(&font_path).unwrap();
+        let renderer = |book: &Workbook, source: Option<&Path>, scope: PdfScope, dest: &Path| {
+            let pack = PdfFontPack {
+                regular: regular_font.clone(),
+                bold: None,
+                fallback: None,
+                fallback_bold: None,
+            };
+            render_workbook_pdf_with_pack(book, source, scope, dest, pack)
+        };
+
+        let inputs = vec![ConvertInput::from_path(enc_path, PathBuf::new())];
+        let opts = ConvertOptions {
+            format: ConvertFormat::Pdf,
+            output_dir: out_dir.clone(),
+            pdf_scope: PdfScope::WholeWorkbook,
+            ..Default::default()
+        };
+        let res = run_batch(
+            &inputs,
+            &opts,
+            &ConvertControl::new(1),
+            &|_, _| Some("pdfpass".into()),
+            Some(&renderer),
+        )
+        .unwrap();
+        assert_eq!(res.summary.succeeded, 1);
+        let pdf_bytes = std::fs::read(out_dir.join("sealed_with_pic.pdf")).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(
+            pdf_text.contains("/Subtype /Image"),
+            "加密 .xlsx 延迟浮动图片必须渲染进转换出的 PDF"
+        );
+    }
+
+    #[test]
+    fn path_dedup_key_normalizes_windows_unc_verbatim_and_non_ascii_safely() {
+        let verbatim_unc = normalize_dedup_key_str(r"\\?\UNC\FileServer\Finance\2026\Q1.xlsx");
+        let verbatim_unc_lower =
+            normalize_dedup_key_str(r"\\?\unc\fileserver\finance\2026\q1.xlsx");
+        let plain_unc = normalize_dedup_key_str(r"\\FileServer\Finance\2026\Q1.xlsx");
+        let slash_unc = normalize_dedup_key_str("//fileserver/finance/2026/q1.xlsx");
+        assert_eq!(verbatim_unc, plain_unc);
+        #[cfg(windows)]
+        {
+            assert_eq!(verbatim_unc, verbatim_unc_lower);
+            assert_eq!(verbatim_unc, slash_unc);
+            assert!(
+                verbatim_unc.starts_with(r"\\fileserver\"),
+                "UNC 前缀必须还原为 \\\\server\\share：{verbatim_unc}"
+            );
+            assert_eq!(
+                normalize_dedup_key_str(r"\\?\D:\财务\月报.xlsx"),
+                normalize_dedup_key_str(r"d:/财务/月报.xlsx")
+            );
+        }
+        // 含多字节中文字符的路径切片不得 panic
+        let zh = normalize_dedup_key_str("中文目录/季度报表.xlsx");
+        assert!(zh.contains("季度报表.xlsx"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_staged_file_retries_transient_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join(".~cellan-convert-locktest.xlsx");
+        std::fs::write(&staged, b"payload-ok").unwrap();
+
+        // 模拟杀毒软件/搜索索引器短暂共享读锁住暂存文件（阻止移动），60ms 后释放
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&staged)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        let outcome =
+            publish_staged_file(&staged, dir.path(), "report", "xlsx", CollisionPolicy::AutoRename)
+                .unwrap();
+        releaser.join().unwrap();
+        match outcome {
+            PublishOutcome::Written(dest) => {
+                assert_eq!(dest, dir.path().join("report.xlsx"));
+                assert_eq!(std::fs::read(&dest).unwrap(), b"payload-ok");
+                assert!(!staged.exists());
+            }
+            PublishOutcome::Skipped(p) => panic!("unexpected skip: {}", p.display()),
+        }
     }
 }

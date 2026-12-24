@@ -459,3 +459,120 @@ fn merge_in_collab_room_blocks_exceeding_sheet_limit_before_sending() {
     p.start(&room_view, "当前").unwrap();
     assert!(p.wait_exec().is_ok());
 }
+
+#[test]
+fn merge_new_workbook_preserves_host_has_open_password_and_encryption() {
+    let _env = TestEnv::new("merge-m3-password-propagation");
+    let ctx = egui::Context::default();
+
+    // 1. 协作受邀者（host_has_open_password == true）合并到新建工作簿 -> 新标签保留 host_has_open_password
+    let mut app = new_app(&ctx);
+    fill(&mut app.wb.sheets[0], 0, &[&["列A", "列B"], &["甲", "10"]]);
+    app.wb.host_has_open_password = true;
+    run_merge(&mut app, &ctx, |p, _| {
+        p.options.target = MergeTarget::NewWorkbook;
+    })
+    .unwrap();
+    assert!(
+        app.wb.host_has_open_password,
+        "合并到新建工作簿必须保留 host_has_open_password，避免保存时绕过设密提醒"
+    );
+    assert!(!app.wb.has_open_password());
+
+    // 2. 本地加密工作簿合并到新建工作簿 -> 新标签继承打开密码
+    let mut enc_app = new_app(&ctx);
+    fill(&mut enc_app.wb.sheets[0], 0, &[&["列A", "列B"], &["乙", "20"]]);
+    enc_app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("merge-secret"));
+    run_merge(&mut enc_app, &ctx, |p, _| {
+        p.options.target = MergeTarget::NewWorkbook;
+    })
+    .unwrap();
+    assert_eq!(
+        enc_app.wb.encryption.as_ref().map(|e| e.password.as_str()),
+        Some("merge-secret")
+    );
+}
+
+#[test]
+fn merge_stop_while_waiting_for_file_password_unblocks_immediately() {
+    let env = TestEnv::new("merge-m7-stop-password");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+
+    let enc_path = env.path("locked_merge.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, wps_data::text_cell("机密"));
+    wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("mergepw"));
+    sheetcore::xlsx::save_atomic(&enc_path, &wb).unwrap();
+
+    app.ribbon_action("MergeTables", &ctx);
+    let asker = app.data_tool_asker();
+    let src = app.other_source(enc_path);
+    app.dialogs
+        .data
+        .wps_data_dialog
+        .as_mut()
+        .unwrap()
+        .merge
+        .as_mut()
+        .unwrap()
+        .add_sources(vec![src], asker);
+
+    // 等待后台读取线程弹出密码询问
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.dialogs.security.file_passwords.asking(app.doc_uid) {
+        assert!(std::time::Instant::now() < deadline, "后台读取应当请求打开密码");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        app.dialogs
+            .data
+            .wps_data_dialog
+            .as_ref()
+            .unwrap()
+            .has_uncancelled_external_reader()
+    );
+
+    // 点击停止读取：has_uncancelled_external_reader 立即转 false，file_password_ui 裁剪待答请求，后台线程立刻退出
+    app.dialogs
+        .data
+        .wps_data_dialog
+        .as_ref()
+        .unwrap()
+        .merge
+        .as_ref()
+        .unwrap()
+        .cancel_loading_for_test();
+    assert!(
+        !app.dialogs
+            .data
+            .wps_data_dialog
+            .as_ref()
+            .unwrap()
+            .has_uncancelled_external_reader()
+    );
+
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app
+        .dialogs
+        .data
+        .wps_data_dialog
+        .as_ref()
+        .unwrap()
+        .merge
+        .as_ref()
+        .unwrap()
+        .is_loading_for_test()
+    {
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "等待密码期间点击停止读取发生死挂"
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.file_password_ui(ctx);
+            app.show_wps_data_tools(ctx);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.dialogs.security.file_passwords.asking(app.doc_uid));
+}

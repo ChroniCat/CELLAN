@@ -45,11 +45,7 @@ pub(super) fn same_biff8_file_sharing(
     a: &Option<FileSharing>,
     b: &Option<FileSharing>,
 ) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(fa), Some(fb)) => fa.same_policy(fb),
-        _ => false,
-    }
+    FileSharing::same_option_policy(a, b)
 }
 
 /// Itemized workbook-level invariant check for `biff8_native` (`check_original` and

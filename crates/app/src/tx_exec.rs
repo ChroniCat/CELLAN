@@ -3886,7 +3886,9 @@ impl SheetApp {
         }
     }
 
-    /// Update workbook `fileSharing` policy (modify password / read-only recommended) cleanly.
+    /// Update workbook `fileSharing` policy (modify password / read-only recommended) atomically
+    /// through `WorkbookTx` / `UndoStack` (single-step Undo/Redo, BIFF8 baseline safety, and
+    /// stale `"file_sharing"` notice cleanup).
     pub(crate) fn apply_workbook_file_sharing(
         &mut self,
         sharing: Option<sheetcore::file_sharing::FileSharing>,
@@ -3900,10 +3902,40 @@ impl SheetApp {
             .into();
             return;
         }
-        self.wb.file_sharing = sharing;
-        self.wb.protection_dirty = true;
-        self.finish_post_mutation_effects(&RecalcScope::None, false, false, false, None);
-        self.status = status;
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        match self.execute_local_tx(
+            TxIntent::FileSharing { after: sharing },
+            Some("修改文件共享权限".into()),
+            focus,
+        ) {
+            Ok(_) => {
+                let requires_pw = self
+                    .wb
+                    .file_sharing
+                    .as_ref()
+                    .is_some_and(sheetcore::file_sharing::FileSharing::requires_password);
+                let warns_or_blocks = requires_pw
+                    || self
+                        .wb
+                        .file_sharing
+                        .as_ref()
+                        .is_some_and(|s| s.read_only_recommended);
+                if !warns_or_blocks
+                    || (!requires_pw
+                        && self.doc.load.notice.as_ref().is_some_and(|n| {
+                            n.tag == Some("file_sharing") && n.title.contains("修改密码")
+                        }))
+                {
+                    self.clear_notice_tag("file_sharing");
+                }
+                self.status = status;
+            }
+            Err(TxError::NoOp) => {}
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
+            Err(err) => {
+                self.status = err.message().into();
+            }
+        }
     }
 
     /// Shared images travel in the existing conditional paste protocol. Never publish

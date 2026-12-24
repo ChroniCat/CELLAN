@@ -5485,6 +5485,9 @@ impl SheetApp {
         let Some(mut dlg) = self.dialogs.security.file_sharing_dlg.take() else {
             return;
         };
+        if dlg.doc_uid != self.doc_uid {
+            return;
+        }
         match dlg.show(ctx) {
             file_sharing_ui::FileSharingEvent::None => {
                 self.dialogs.security.file_sharing_dlg = Some(dlg);
@@ -14936,7 +14939,12 @@ impl SheetApp {
                     self.doc.calc.bg_consolidate_rx.is_some()
                         || self.dialogs.data.cs_dlg.as_ref().is_some_and(|d| d.ext_load.is_some())
                 }
-                Reader::DataTool => self.dialogs.data.wps_data_dialog.is_some(),
+                Reader::DataTool => self
+                    .dialogs
+                    .data
+                    .wps_data_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.has_uncancelled_external_reader()),
             },
             |uid| doc_io::tabs::find_tab_by_uid(self, uid).is_some(),
         );

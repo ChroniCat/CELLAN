@@ -83,6 +83,15 @@ impl FileSharing {
             && self.verifier == other.verifier
     }
 
+    /// Compare two optional `FileSharing` policies (ignoring local per-session `authorized`).
+    pub fn same_option_policy(a: &Option<Self>, b: &Option<Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(fa), Some(fb)) => fa.same_policy(fb),
+            _ => false,
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         let max_short = crate::sync::MAX_SHORT_TEXT;
         self.user_name.len() <= max_short
@@ -140,5 +149,118 @@ impl FileSharing {
         }
         s.push_str("/>");
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Workbook;
+    use crate::tx::{TxError, TxIntent, WorkbookTx};
+    use crate::undo::UndoStack;
+
+    #[test]
+    fn file_sharing_tx_undo_redo_and_biff8_revert_restores_in_place_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let xls_path = dir.path().join("native.xls");
+        std::fs::copy(&fixture, &xls_path).unwrap();
+
+        let mut wb = crate::xlsx::load(&xls_path).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert!(wb.biff8_source_file_sharing.is_none());
+        assert!(!wb.protection_dirty);
+
+        let mut undo = UndoStack::new();
+        let ro = FileSharing::new(true, "审计".into(), None);
+
+        // 1. 设置建议只读 -> 走统一事务，标记 protection_dirty，阻止 .xls 原地保存
+        let commit1 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::FileSharing {
+                after: Some(ro.clone()),
+            },
+            (0, 0, 0),
+        )
+        .unwrap();
+        undo.push_tx(commit1);
+        assert!(wb.file_sharing.as_ref().is_some_and(|f| f.read_only_recommended));
+        assert!(wb.protection_dirty);
+        assert!(
+            crate::xlsx::save_atomic(&xls_path, &wb).is_err(),
+            "修改 file_sharing 后 .xls 原地保存应被拒绝"
+        );
+
+        // 同策略重复提交返回 NoOp
+        assert_eq!(
+            WorkbookTx::preflight(
+                &wb,
+                &TxIntent::FileSharing {
+                    after: Some(ro.clone())
+                }
+            ),
+            Err(TxError::NoOp)
+        );
+
+        // 2. 通过弹窗主动撤销回 None（与 biff8_source_file_sharing 一致）-> 解毒 protection_dirty，原地 .xls 保存恢复成功
+        let commit2 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::FileSharing { after: None },
+            (0, 0, 0),
+        )
+        .unwrap();
+        undo.push_tx(commit2);
+        assert!(wb.file_sharing.is_none());
+        assert!(
+            !wb.protection_dirty,
+            "恢复到 BIFF8 基线策略后不得残留 protection_dirty 永久阻断保存"
+        );
+        assert!(crate::xlsx::will_preserve_biff8_container(&wb, &xls_path));
+        crate::xlsx::save_atomic(&xls_path, &wb).unwrap();
+
+        // 3. 单步 Undo/Redo 精确还原 file_sharing 与 protection_dirty
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+        assert!(wb.protection_dirty);
+        assert!(crate::xlsx::save_atomic(&xls_path, &wb).is_err());
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.file_sharing.is_none());
+        assert!(!wb.protection_dirty);
+        crate::xlsx::save_atomic(&xls_path, &wb).unwrap();
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+        assert!(wb.protection_dirty);
+
+        // 4. 在 .xlsx 上通过 TxIntent::FileSharing 设置与清除可完整往返保存
+        let xlsx_path = dir.path().join("policy.xlsx");
+        let mut xwb = Workbook::new_blank();
+        crate::xlsx::save_atomic(&xlsx_path, &xwb).unwrap();
+        xwb = crate::xlsx::load(&xlsx_path).unwrap();
+        let mut xundo = UndoStack::new();
+        let with_pw = FileSharing::with_sha512_password(true, "财务".into(), "mod123");
+        let c1 = WorkbookTx::execute(
+            &mut xwb,
+            TxIntent::FileSharing {
+                after: Some(with_pw.clone()),
+            },
+            (0, 0, 0),
+        )
+        .unwrap();
+        xundo.push_tx(c1);
+        assert!(xwb.protection_dirty);
+        crate::xlsx::save_atomic(&xlsx_path, &xwb).unwrap();
+        let loaded = crate::xlsx::load(&xlsx_path).unwrap();
+        assert!(loaded.file_sharing.as_ref().is_some_and(|f| f.verify_password("mod123")));
+
+        // 撤销恢复为无保护，重做恢复为带密码保护
+        assert!(xundo.undo_workbook(&mut xwb, |_, _, _, _| true).is_some());
+        assert!(xwb.file_sharing.is_none());
+        assert!(!xwb.protection_dirty);
+        assert!(xundo.redo_workbook(&mut xwb, |_, _, _, _| true).is_some());
+        assert!(xwb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&with_pw)));
+        assert!(xwb.protection_dirty);
     }
 }

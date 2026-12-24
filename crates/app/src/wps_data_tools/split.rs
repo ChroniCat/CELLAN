@@ -170,6 +170,7 @@ pub(super) struct SplitPanel {
     pub keep_footer: bool,
     pub target: SplitTarget,
     pub folder: Option<PathBuf>,
+    pub confirm_plaintext_export: bool,
     pub template: String,
     search: String,
     pub selected: HashSet<String>,
@@ -201,6 +202,7 @@ impl SplitPanel {
             keep_footer: true,
             target: SplitTarget::Sheets,
             folder,
+            confirm_plaintext_export: false,
             template: "{组名}".into(),
             search: String::new(),
             selected: HashSet::new(),
@@ -381,6 +383,12 @@ impl SplitPanel {
         self.source_info().map(|s| s.columns.iter().map(column_caption).collect()).unwrap_or_default()
     }
 
+    fn needs_plaintext_export_confirm(&self, view: &SplitView<'_>) -> bool {
+        self.target == SplitTarget::Files
+            && view.book.host_has_open_password
+            && !view.book.has_open_password()
+    }
+
     /// 选中的组数，以及为什么现在不能执行。
     fn blocker(&self, view: &SplitView<'_>) -> Result<usize, String> {
         let waiting = || pick("正在统计分组…", "Counting groups…").to_owned();
@@ -416,6 +424,13 @@ impl SplitPanel {
         }
         if self.target == SplitTarget::Files && self.folder.is_none() {
             return Err(pick("请选择输出文件夹", "Choose an output folder").into());
+        }
+        if self.needs_plaintext_export_confirm(view) && !self.confirm_plaintext_export {
+            return Err(pick(
+                "请先勾选确认明文导出，或改为输出到「新工作簿」后再加密保存",
+                "Confirm unencrypted export first, or switch to New Workbook to encrypt on save",
+            )
+            .into());
         }
         Ok(count)
     }
@@ -841,6 +856,7 @@ impl SplitPanel {
                 ],
             ) {
                 self.target = t;
+                self.confirm_plaintext_export = false;
                 self.finished = None;
                 self.error.clear();
             }
@@ -855,6 +871,57 @@ impl SplitPanel {
                     ui.label(crate::small_dialogs::elide_middle(&path, 48)).on_hover_text(&path);
                 }
             });
+            if view.book.has_open_password() {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Info,
+                    pick(
+                        "导出文件将沿用当前打开密码加密",
+                        "Exported files will keep the open password",
+                    ),
+                    pick(
+                        "每组导出的 .xlsx 文件都会自动使用当前工作簿的打开密码加密保存。",
+                        "Each exported .xlsx file will be encrypted with this workbook's open password.",
+                    ),
+                );
+            } else if self.needs_plaintext_export_confirm(view) {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick(
+                        "直接导出文件将以明文保存（不含打开密码）",
+                        "Exported files will be saved without an open password",
+                    ),
+                    pick(
+                        "主持人的原工作簿设有打开密码，但协作副本不含该密码，直接导出独立文件无法加密。如需保护，请改为输出到「新工作簿」后再加密保存。",
+                        "The host workbook has an open password that guest copies do not hold, so exported files will be unencrypted. Output to New Workbook if you want to set a password before saving.",
+                    ),
+                );
+                ui_kit::checkbox(
+                    ui,
+                    &mut self.confirm_plaintext_export,
+                    pick(
+                        "我已知晓导出的独立文件不含打开密码，仍要继续导出",
+                        "I understand exported files will be unencrypted and want to continue",
+                    ),
+                );
+            }
+        } else if self.target == SplitTarget::Workbook
+            && view.book.host_has_open_password
+            && !view.book.has_open_password()
+        {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                pick(
+                    "新工作簿保存前将提示设置打开密码",
+                    "You will be prompted to encrypt when saving",
+                ),
+                pick(
+                    "主持人原工作簿设有打开密码，保存拆分出的新工作簿时会提醒您选择是否加密。",
+                    "Because the host workbook has an open password, saving the new workbook will ask whether to encrypt it.",
+                ),
+            );
         }
         ui_kit::field(ui, pick("命名", "Name"), |ui| {
             let _ = ui_kit::text_input_sized(
