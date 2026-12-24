@@ -931,6 +931,9 @@ impl ColSegTree {
     }
 }
 
+/// Most formulas the static cycle scan examines, counting every sheet it follows.
+pub const MAX_CYCLE_SCAN_FORMULAS: usize = 20_000;
+
 /// A cancelled automatic scan discards all partial results.
 pub fn find_cycles_cancellable(
     wb: &crate::Workbook,
@@ -946,7 +949,7 @@ pub fn find_cycles_cancellable(
         return Vec::new();
     }
 
-    const MAX_FORMULAS: usize = 20_000;
+    const MAX_FORMULAS: usize = MAX_CYCLE_SCAN_FORMULAS;
     let collect_sheet_formulas = |f_si: usize,
                                   sh: &Sheet,
                                   out: &mut Vec<(usize, u32, u32, std::sync::Arc<str>)>|

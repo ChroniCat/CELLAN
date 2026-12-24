@@ -923,6 +923,7 @@ impl CalculatedSnapshot {
         }
         live.calc_pending = calc.calc_pending;
         live.calc_pending_sheets = std::mem::take(&mut calc.calc_pending_sheets);
+        live.adopt_runtime_cycles(calc);
         live.mark_recalc_synced();
         true
     }
@@ -3883,6 +3884,23 @@ mod partial_calc_tests {
         assert!(!snap5.apply_all(&mut live5));
         let c5_after = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
         assert!(c5_after > c5_before, "apply_all(false) must offload snapshot");
+    }
+
+    #[test]
+    fn save_receipt_brings_back_the_cycles_found_while_saving() {
+        let mut live = Workbook::new_blank();
+        sheetcore::formula::recalc_all(&mut live);
+        assert!(live.runtime_cycle_cells_valid && live.runtime_cycle_cells.is_empty());
+        let formula = |text: &str| Cell { value: Value::Empty, formula: Some(text.into()) };
+        live.sheets[0].set(0, 0, formula("=B1"));
+        live.sheets[0].set(0, 1, formula("=A1"));
+        let revisions = live.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut calculated = live.clone();
+        sheetcore::formula::recalc_all(&mut calculated);
+        let snapshot = CalculatedSnapshot { revisions, workbook: Box::new(calculated) };
+        assert!(snapshot.apply_all(&mut live));
+        assert!(live.runtime_cycle_cells_valid);
+        assert_eq!(live.runtime_cycles_on_sheet(0), vec![(0, 0), (0, 1)]);
     }
 
     #[test]

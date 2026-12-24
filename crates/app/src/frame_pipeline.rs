@@ -5652,6 +5652,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 rd.doc.calc.manual_calc
                     || crate::diagnostic_cache::status_bar_cycle_target(
                         rd.doc_uid,
+                        (rd.doc_gen, rd.workspace.wb_epoch),
                         rd.wb,
                         rd.sheet_idx,
                         &rd.caches.cycles,
@@ -6475,6 +6476,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             let rd = host.ctx();
                             crate::diagnostic_cache::status_bar_cycle_target(
                                 rd.doc_uid,
+                                (rd.doc_gen, rd.workspace.wb_epoch),
                                 rd.wb,
                                 rd.sheet_idx,
                                 &rd.caches.cycles,
