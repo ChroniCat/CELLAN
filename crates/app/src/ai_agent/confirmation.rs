@@ -79,6 +79,14 @@ fn raw_cell(cell: &Cell) -> String {
         .unwrap_or_else(|| raw_value(&cell.value))
 }
 
+fn raw_cell_visible(cell: &Cell, formula_hidden: bool) -> String {
+    if formula_hidden {
+        raw_value(&cell.value)
+    } else {
+        raw_cell(cell)
+    }
+}
+
 fn describe_style_change(
     initial: &sheetcore::style::CellStyle,
     changed: &sheetcore::style::CellStyle,
@@ -148,19 +156,23 @@ fn describe_style_change(
 
 fn reorder_preview(
     sheet: &sheetcore::model::Sheet,
+    styles: &sheetcore::style::StyleTable,
     idx: usize,
     rect: CellRect,
     op: &str,
     key: u32,
 ) -> Result<AiPendingPreview, String> {
     use sheetcore::{data_tools, sort_filter};
+    let sheet_protected = sheet.protection.as_ref().is_some_and(|p| p.sheet);
     let (r1, c1, r2, c2) = rect;
     sort_filter::validate_sort_region(sheet, rect)?;
     let header = sort_filter::has_header(sheet, r1, c1, r2, c2);
     let mut cells = Vec::new();
     let mut append = |delta: &sheetcore::undo::CellDelta| {
-        let mut old = raw_cell(&delta.before);
-        let mut new = raw_cell(&delta.after);
+        let old_hidden = sheet_protected && styles.get(delta.before_style).hidden;
+        let new_hidden = sheet_protected && styles.get(delta.after_style).hidden;
+        let mut old = raw_cell_visible(&delta.before, old_hidden);
+        let mut new = raw_cell_visible(&delta.after, new_hidden);
         if delta.before_style != delta.after_style {
             old.push_str(" [样式变化]");
             new.push_str(" [样式变化]");
@@ -408,6 +420,7 @@ impl SheetApp {
         }
         let key = ai_sort_key(args, rect.1, rect.3).ok()?;
         let snapshot = sheet.reorder_snapshot();
+        let styles = self.wb.styles.clone();
         let op = op.to_owned();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -415,7 +428,7 @@ impl SheetApp {
         if let Err(error) = std::thread::Builder::new()
             .name("ai-reorder-preview".into())
             .spawn(move || {
-                let _ = tx.send(reorder_preview(&snapshot, idx, rect, &op, key));
+                let _ = tx.send(reorder_preview(&snapshot, &styles, idx, rect, &op, key));
                 wake.request_repaint();
             })
         {
@@ -692,7 +705,7 @@ impl SheetApp {
         let before = |r, c| {
             sheet
                 .get(r, c)
-                .map(|cell| raw_cell(&cell))
+                .map(|cell| raw_cell_visible(&cell, self.wb.is_formula_hidden(idx, r, c)))
                 .unwrap_or_default()
         };
         match call.name.as_str() {
@@ -826,6 +839,7 @@ impl SheetApp {
                     "sort_asc" | "sort_desc" | "deduplicate" => {
                         return reorder_preview(
                             sheet,
+                            &self.wb.styles,
                             idx,
                             rect,
                             op,
@@ -854,7 +868,15 @@ impl SheetApp {
                                 .filter(|(_, c)| !c.is_blank())
                                 .take(DIFF_SAMPLE - cells.len())
                             {
-                                cells.push((k.row, k.col, raw_cell(&cell), String::new()));
+                                cells.push((
+                                    k.row,
+                                    k.col,
+                                    raw_cell_visible(
+                                        &cell,
+                                        self.wb.is_formula_hidden(idx, k.row, k.col),
+                                    ),
+                                    String::new(),
+                                ));
                             }
                         }
                         if rects_overflow {
@@ -958,5 +980,68 @@ mod perf_tests {
             MAX_PREVIEW_RECTS
         );
         assert_eq!(capped.last().copied().unwrap().2, 1198);
+    }
+
+    #[test]
+    fn h9_ai_confirmation_preview_redacts_hidden_formulas() {
+        let _env = crate::test_env::TestEnv::new("h9-ai-confirm-preview");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let hidden_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(20.0), formula: Some("=SECRET_ROW1*2".into()) });
+            sh.set_style(0, 0, hidden_sid);
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: Some("=VISIBLE_ROW2+1".into()) });
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+
+        let assert_no_secret = |label: &str, preview: AiPendingPreview| {
+            let dump = format!("{:?}", preview.cells);
+            assert!(
+                !dump.contains("SECRET_ROW1"),
+                "{label} leaked hidden formula: {dump}"
+            );
+        };
+
+        // 1) set_cells preview
+        let p_set = app
+            .build_ai_pending_preview(&ToolCallSpec {
+                name: "set_cells".into(),
+                arguments: json!({"edits": [{"cell": "A1", "value": "99"}]}),
+            })
+            .expect("set_cells preview");
+        assert_no_secret("set_cells", p_set);
+
+        // 2) fill_formula_range preview
+        let p_fill = app
+            .build_ai_pending_preview(&ToolCallSpec {
+                name: "fill_formula_range".into(),
+                arguments: json!({"range": "A1:A2", "top_left_formula": "=1+1"}),
+            })
+            .expect("fill_formula_range preview");
+        assert_no_secret("fill_formula_range", p_fill);
+
+        // 3) clear_contents preview
+        let p_clear = app
+            .build_ai_pending_preview(&ToolCallSpec {
+                name: "data_operation".into(),
+                arguments: json!({"op": "clear_contents", "range": "A1:A2"}),
+            })
+            .expect("clear_contents preview");
+        assert_no_secret("clear_contents", p_clear);
+
+        // 4) sort_asc (reorder_preview) redacts both old and moved hidden formulas
+        let p_sort = app
+            .build_ai_pending_preview(&ToolCallSpec {
+                name: "data_operation".into(),
+                arguments: json!({"op": "sort_asc", "range": "A1:A2", "sort_col": "A"}),
+            })
+            .expect("sort_asc preview");
+        assert_no_secret("sort_asc", p_sort);
     }
 }

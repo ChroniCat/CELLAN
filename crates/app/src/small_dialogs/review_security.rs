@@ -3633,11 +3633,35 @@ mod tests {
             locked: false,
             ..Default::default()
         });
+
+        // 0) Unprotected sheet with default-styled (style.locked == true) cells:
+        //    whole-sheet proof_apply_fix must fix ALL cells cleanly!
         {
             let sh = app.wb.sheet_mut(0);
-            sh.set(0, 0, Cell { value: Value::Text("  locked  ".into()), formula: None }); // A1 locked
-            sh.set(1, 0, Cell { value: Value::Text("  unlocked  ".into()), formula: None }); // A2 unlocked
+            sh.set(0, 0, Cell { value: Value::Text("  normal  ".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("  second  ".into()), formula: None });
+        }
+        open_proof(&mut *app);
+        assert_eq!(app.dialogs.review.proof_list.len(), 2);
+        proof_apply_fix(&mut *app, false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("normal".into()));
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("second".into()));
+
+        // Now set up a protected sheet with:
+        // - A1: locked (default style)
+        // - A2: unlocked via cell style (`locked: false`)
+        // - A3: default-styled (`locked: true`), unlocked via passwordless `ProtectedRange`
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("  locked  ".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("  unlocked  ".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("  range_ok  ".into()), formula: None });
             sh.set_style(1, 0, unlocked_sid);
+            sh.protected_ranges.push(sheetcore::protection::ProtectedRange::new(
+                "EditableA3",
+                vec![(2, 0, 2, 0)],
+                "",
+            ));
             let mut prot = sheetcore::protection::SheetProtection::default();
             prot.perms.select_locked = false;
             sh.protection = Some(prot);
@@ -3651,12 +3675,13 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("  locked  ".into()));
         assert!(!app.wb.dirty);
 
-        // 2) Whole-sheet proof_apply_fix skips locked A1 and fixes unlocked A2 with status note.
+        // 2) Whole-sheet proof_apply_fix skips locked A1 and fixes BOTH unlocked A2 and ProtectedRange A3!
         open_proof(&mut *app);
-        assert_eq!(app.dialogs.review.proof_list.len(), 2);
+        assert_eq!(app.dialogs.review.proof_list.len(), 3);
         proof_apply_fix(&mut *app, false);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("  locked  ".into()));
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("unlocked".into()));
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("range_ok".into()));
         assert!(
             app.status.contains("锁定") || app.status.contains("locked"),
             "status should note skipped locked cell: {}",

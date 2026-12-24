@@ -3749,6 +3749,7 @@ impl Sheet {
         snapshot.very_hidden = self.very_hidden;
         snapshot.tables = self.tables.clone();
         snapshot.arrays = self.arrays.clone();
+        snapshot.protection = self.protection.clone();
         snapshot.removed_spill_requires_recalc = self.removed_spill_requires_recalc;
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         if include_dv {

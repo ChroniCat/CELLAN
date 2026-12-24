@@ -31450,6 +31450,12 @@ mod calc_sheet_tests {
         assert_eq!(wb.sheet(0).value(0, 4), Value::Bool(true));
         assert_eq!(wb.sheet(0).value(1, 4), Value::Bool(true));
 
+        // Background-recalc snapshot (`validation_snapshot`) must preserve protection too.
+        let mut bg = wb.clone_for_bg_recalc();
+        recalc_all_force(&mut bg);
+        assert_eq!(bg.sheet(0).value(0, 2), Value::Error(ErrKind::Na));
+        assert_eq!(bg.sheet(0).value(0, 3), Value::Error(ErrKind::Na));
+
         // When sheet protection is inactive (`sheet: false` or `None`), FORMULATEXT works again.
         wb.sheets[0].protection.as_mut().unwrap().sheet = false;
         recalc_all_force(&mut wb);

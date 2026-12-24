@@ -19095,7 +19095,12 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
         SheetApp::write_preflight_on_op(self, sheet, keys, label, Some(op))
     }
     fn is_cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
-        SheetApp::cell_locked_on(self, sheet, r, c)
+        self.wb
+            .sheets
+            .get(sheet)
+            .and_then(|s| s.protection.as_ref())
+            .is_some_and(|p| p.sheet)
+            && SheetApp::cell_locked_on(self, sheet, r, c)
     }
     fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
         SheetApp::sel_blocked_at_on(self, sheet, r, c)
