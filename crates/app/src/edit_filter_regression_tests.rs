@@ -1108,10 +1108,12 @@ fn style_filter_locked_check_visible_outer_borders_and_grouped_sheet_filter_isol
         // Row 1 stays locked (default style 0) and is hidden by filter!
         sh.hidden_rows.insert(1);
         sh.set_style(2, 0, unlocked_sid);
-        sh.protection = Some(SheetProtection {
+        let mut prot = SheetProtection {
             sheet: true,
             ..Default::default()
-        });
+        };
+        prot.perms.format_cells = true;
+        sh.protection = Some(prot);
     }
     app.sel = (0, 0);
     app.sel_end = (2, 0);

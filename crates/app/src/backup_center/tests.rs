@@ -706,10 +706,24 @@ fn backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip() {
     assert!(state.cached_password_for(&doc_id, &snap_id).is_none());
 
     // 4. RestoreToCurrentDoc with verified password carries password in RestoreReloadOnDisk.
-    let mut v2 = make_sample_book(999.0, "加密改动");
-    v2.encryption = v1.encryption.clone();
+    let (mut v2, _) = sheetcore::xlsx::load_with_password_diag(&path, "vault-pass-2026").unwrap();
+    v2.sheets[0].set(
+        0,
+        1,
+        Cell {
+            value: Value::Number(999.0),
+            formula: None,
+        },
+    );
+    v2.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("加密改动".into()),
+            formula: None,
+        },
+    );
     sheetcore::xlsx::save(&path, &v2).unwrap();
-    v2.path = Some(path.clone());
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
         51,

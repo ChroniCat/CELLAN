@@ -462,7 +462,7 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     }
     let write_for = |e: &RecoveryEntry, book: &Workbook| -> anyhow::Result<()> {
         let snap = e.snapshot_path();
-        if book.document_signature_source.is_some() {
+        if book.document_signature_source.is_some() || snap.is_file() {
             let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
             let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
             sheetcore::xlsx::save_internal_snapshot(&draft, book)?;
@@ -596,7 +596,7 @@ fn write_recovery_checkpoint_owned(
                                   book: Workbook|
      -> std::result::Result<Workbook, (anyhow::Error, Workbook)> {
         let target_snap = e.snapshot_path();
-        if book.document_signature_source.is_some() {
+        if book.document_signature_source.is_some() || target_snap.is_file() {
             let nonce = match getrandom::u64() {
                 Ok(n) => n,
                 Err(err) => return Err((anyhow::anyhow!("{err}"), book)),
