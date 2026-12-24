@@ -469,6 +469,7 @@ fn p0_fixes_preserve_biff8_with_relative_links_and_block_lossy_drawing_vault_dow
         hash: "abc".into(),
         salt: "def".into(),
         spin: 100_000,
+        ..Default::default()
     });
     assert!(sheetcore::xls_write::has_modern_protection_for_xls(&modern_wb));
 

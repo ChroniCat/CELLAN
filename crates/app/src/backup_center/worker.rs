@@ -981,6 +981,41 @@ fn handle_cmd(
                     None
                 };
 
+                let same_ext_overwrite = current_path.as_ref().is_some_and(|dest| {
+                    let dest_ext = dest
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let snap_ext = mat.meta().ext.to_ascii_lowercase();
+                    !dest_ext.is_empty() && dest_ext == snap_ext
+                });
+                if same_ext_overwrite {
+                    if current_book.document_signature_source.is_some() {
+                        return Err(LoadSnapError::Other(
+                            "当前文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                        ));
+                    }
+                    if current_book
+                        .file_sharing
+                        .as_ref()
+                        .is_some_and(|f| f.requires_password())
+                    {
+                        return Err(LoadSnapError::Other(
+                            "当前文件受修改密码保护且尚未通过修改密码验证，已阻止恢复覆盖原文件；请先验证修改密码，或改用「在新标签打开」".into(),
+                        ));
+                    }
+                    if (current_book.encryption.is_some()
+                        || current_book.source_encryption.is_some())
+                        && loaded.encryption.is_none()
+                        && loaded.source_encryption.is_none()
+                    {
+                        return Err(LoadSnapError::Other(
+                            "当前文件已加密，而所选历史快照为未加密明文，已阻止恢复覆盖原文件（防止静默降级加密保护）；请改用「在新标签打开」，或重新设置打开密码后另存".into(),
+                        ));
+                    }
+                }
+
                 // 强制先为当前文档落盘一份恢复前保护快照，失败则立即中止恢复！
                 let cur_ext = current_path
                     .as_ref()
@@ -1015,7 +1050,6 @@ fn handle_cmd(
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     let snap_ext = mat.meta().ext.to_ascii_lowercase();
-                    let same_ext_overwrite = !dest_ext.is_empty() && dest_ext == snap_ext;
                     let can_losslessly_convert_to_xls = !same_ext_overwrite
                         && dest_ext == "xls"
                         && !current_book.has_vba

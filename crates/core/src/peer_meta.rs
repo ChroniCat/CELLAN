@@ -581,7 +581,7 @@ impl Workbook {
                 }
                 if after
                     .as_deref()
-                    .is_some_and(|p| !p.lock_structure && !p.lock_windows)
+                    .is_some_and(|p| !p.lock_structure && !p.lock_windows && !p.has_revision_protection())
                 {
                     return Err("无效的工作簿保护配置");
                 }
@@ -1053,7 +1053,7 @@ impl Workbook {
                 }
                 if after
                     .as_deref()
-                    .is_some_and(|p| !p.lock_structure && !p.lock_windows)
+                    .is_some_and(|p| !p.lock_structure && !p.lock_windows && !p.has_revision_protection())
                 {
                     return None;
                 }
@@ -1354,7 +1354,7 @@ impl Workbook {
                 if sheet != 0
                     || after
                         .as_deref()
-                        .is_some_and(|p| !p.lock_structure && !p.lock_windows)
+                        .is_some_and(|p| !p.lock_structure && !p.lock_windows && !p.has_revision_protection())
                 {
                     return (false, false);
                 }

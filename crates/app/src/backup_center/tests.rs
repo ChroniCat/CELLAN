@@ -1015,3 +1015,255 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
     let reloaded_plain = sheetcore::xlsx::load(&plain_xls).unwrap();
     assert_eq!(reloaded_plain.sheets[0].value(0, 1), Value::Number(321.0));
 }
+
+#[test]
+fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() {
+    let env = TestEnv::new("bc-h10-restore-guards");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let mut state = BackupCenterState::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+
+    let status_msgs = |effects: &[BackupHostEffect]| -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                BackupHostEffect::StatusMessage(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Case (a): Digitally signed workbook must NEVER be overwritten via same_ext_overwrite.
+    let signed_path = env.path("signed.xlsx");
+    let v1_plain = make_sample_book(100.0, "历史明文");
+    sheetcore::xlsx::save_atomic(&signed_path, &v1_plain).unwrap();
+    let signed_doc_id = doc_id_for_path(&signed_path);
+    let signed_v1_snap = vault
+        .capture_workbook(
+            &v1_plain,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&signed_path),
+                ),
+                title: "signed.xlsx".into(),
+                original_path: Some(signed_path.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "签名前历史快照".into(),
+            },
+        )
+        .unwrap();
+    let v2_signed_disk = make_sample_book(200.0, "已签名版本");
+    sheetcore::xlsx::save_atomic(&signed_path, &v2_signed_disk).unwrap();
+    let mut current_signed = sheetcore::xlsx::load(&signed_path).unwrap();
+    current_signed.document_signature_source = Some([0x5A; 32]);
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        401,
+        "signed.xlsx".into(),
+        &current_signed,
+        signed_doc_id.clone(),
+        signed_v1_snap.meta().snap_id.clone(),
+        None,
+    ));
+    let effects_a = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(signed_doc_id),
+        Some(signed_path.clone()),
+        &prefs,
+    );
+    let msgs_a = status_msgs(&effects_a);
+    assert!(
+        !effects_a
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "signed workbook must refuse same_ext_overwrite: {msgs_a:?}"
+    );
+    assert!(
+        msgs_a
+            .iter()
+            .any(|msg| msg.contains("数字签名") && msg.contains("在新标签打开")),
+        "expected Chinese digital-signature refusal guidance, got {msgs_a:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&signed_path).unwrap().sheets[0].value(0, 1),
+        Value::Number(200.0),
+        "signed file on disk must remain untouched"
+    );
+
+    // Case (b): Write-reserved (`file_sharing.requires_password()`) workbook refuses overwrite
+    //           until authorized, and succeeds after authorization.
+    let sharing_path = env.path("sharing.xlsx");
+    let sharing_v1 = make_sample_book(111.0, "旧版");
+    sheetcore::xlsx::save_atomic(&sharing_path, &sharing_v1).unwrap();
+    let sharing_doc_id = doc_id_for_path(&sharing_path);
+    let sharing_v1_snap = vault
+        .capture_workbook(
+            &sharing_v1,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&sharing_path),
+                ),
+                title: "sharing.xlsx".into(),
+                original_path: Some(sharing_path.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "修改密码前快照".into(),
+            },
+        )
+        .unwrap();
+    let mut sharing_v2 = make_sample_book(222.0, "受修改密码保护");
+    sharing_v2.file_sharing = Some(sheetcore::file_sharing::FileSharing::with_sha512_password(
+        false,
+        "Owner".into(),
+        "mod-secret",
+    ));
+    sharing_v2.protection_dirty = true;
+    sheetcore::xlsx::save_atomic(&sharing_path, &sharing_v2).unwrap();
+    // Fresh load has `authorized == false` -> `requires_password() == true`.
+    let mut current_sharing = sheetcore::xlsx::load(&sharing_path).unwrap();
+    assert!(current_sharing
+        .file_sharing
+        .as_ref()
+        .is_some_and(|f| f.requires_password()));
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        402,
+        "sharing.xlsx".into(),
+        &current_sharing,
+        sharing_doc_id.clone(),
+        sharing_v1_snap.meta().snap_id.clone(),
+        None,
+    ));
+    let effects_b_blocked = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(sharing_doc_id.clone()),
+        Some(sharing_path.clone()),
+        &prefs,
+    );
+    let msgs_b = status_msgs(&effects_b_blocked);
+    assert!(
+        !effects_b_blocked
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "unauthorized file_sharing workbook must refuse overwrite: {msgs_b:?}"
+    );
+    assert!(
+        msgs_b
+            .iter()
+            .any(|msg| msg.contains("修改密码") && msg.contains("在新标签打开")),
+        "expected Chinese fileSharing refusal guidance, got {msgs_b:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&sharing_path).unwrap().sheets[0].value(0, 1),
+        Value::Number(222.0),
+        "write-reserved file on disk must remain untouched before authorization"
+    );
+
+    // Once authorized with the modify password, restore is permitted.
+    assert!(current_sharing
+        .file_sharing
+        .as_mut()
+        .unwrap()
+        .authorize("mod-secret"));
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        402,
+        "sharing.xlsx".into(),
+        &current_sharing,
+        sharing_doc_id.clone(),
+        sharing_v1_snap.meta().snap_id.clone(),
+        None,
+    ));
+    let effects_b_ok = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(sharing_doc_id),
+        Some(sharing_path.clone()),
+        &prefs,
+    );
+    let msgs_b_ok = status_msgs(&effects_b_ok);
+    assert!(
+        effects_b_ok
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { doc_uid: 402, .. })),
+        "authorized file_sharing workbook should allow restore: {msgs_b_ok:?}"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&sharing_path).unwrap().sheets[0].value(0, 1),
+        Value::Number(111.0)
+    );
+
+    // Case (c): Encrypted current workbook must NEVER be silently replaced with a plaintext snapshot.
+    let enc_path = env.path("secret_downgrade.xlsx");
+    let plain_old = make_sample_book(333.0, "加密前明文");
+    sheetcore::xlsx::save_atomic(&enc_path, &plain_old).unwrap();
+    let enc_doc_id = doc_id_for_path(&enc_path);
+    let plain_snap = vault
+        .capture_workbook(
+            &plain_old,
+            sheetcore::backup::vault::CaptureWorkbookRequest {
+                doc_key: sheetcore::backup::vault::DocKey::Path(
+                    sheetcore::backup::vault::normalize_doc_path(&enc_path),
+                ),
+                title: "secret_downgrade.xlsx".into(),
+                original_path: Some(enc_path.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: "加密前明文快照".into(),
+            },
+        )
+        .unwrap();
+    let mut enc_cur = make_sample_book(444.0, "已加密版本");
+    enc_cur.encryption = Some(sheetcore::crypto::EncryptionSettings {
+        password: "strong-password".into(),
+        spin: 1000,
+    });
+    sheetcore::xlsx::save_atomic(&enc_path, &enc_cur).unwrap();
+    let loaded_enc_cur =
+        sheetcore::xlsx::load_with_password(&enc_path, "strong-password").unwrap();
+    assert!(loaded_enc_cur.encryption.is_some() && loaded_enc_cur.source_encryption.is_some());
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx),
+        403,
+        "secret_downgrade.xlsx".into(),
+        &loaded_enc_cur,
+        enc_doc_id.clone(),
+        plain_snap.meta().snap_id.clone(),
+        Some("strong-password".into()),
+    ));
+    let effects_c = poll_until_idle(
+        &mut state,
+        &ctx,
+        Some(enc_doc_id),
+        Some(enc_path.clone()),
+        &prefs,
+    );
+    let msgs_c = status_msgs(&effects_c);
+    assert!(
+        !effects_c
+            .iter()
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })),
+        "encrypted workbook must refuse overwrite with plaintext snapshot: {msgs_c:?}"
+    );
+    assert!(
+        msgs_c
+            .iter()
+            .any(|msg| msg.contains("明文") && msg.contains("在新标签打开")),
+        "expected Chinese encryption-downgrade refusal guidance, got {msgs_c:?}"
+    );
+    assert!(
+        sheetcore::crypto::needs_password(&enc_path),
+        "encrypted file on disk must remain encrypted and untouched"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load_with_password(&enc_path, "strong-password")
+            .unwrap()
+            .sheets[0]
+            .value(0, 1),
+        Value::Number(444.0)
+    );
+}
