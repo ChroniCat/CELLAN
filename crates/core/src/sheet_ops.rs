@@ -176,7 +176,7 @@ fn rename_impl(wb: &mut Workbook, idx: usize, name: &str, journal: Option<&mut R
             }
         }
     }
-    rewrite_qualifiers(wb, &old, Some(name), None, journal);
+    rewrite_qualifiers(wb, &old, Some(name), None, &[], journal);
     wb.bump_coord_epoch();
     wb.dirty = true;
     true
@@ -222,7 +222,45 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
     // 删除前保留完整标签顺序：三维区间的邻居必须按原区间求，
     // 不能用全局 prev/next（反向区间/唯一成员会取错）。
     let order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let removed_sheet = wb.sheets.remove(idx);
+    let mut removed_sheet = wb.sheets.remove(idx);
+    let removed_sid = removed_sheet.identity;
+    // H-16: hydrate disk-backed lazy pictures before moving `removed_sheet` into undo history
+    // so `delete_sheet -> slim & save -> undo -> save` never loses pictures.
+    if removed_sheet
+        .pictures
+        .iter()
+        .any(|p| p.data.is_none() && !p.part.is_empty())
+    {
+        let mut zip_src = wb.open_media_zip_source();
+        const HYDRATE_CAP: usize = crate::sync::MAX_MEDIA_ASSET_BYTES as usize;
+        for pic in &mut removed_sheet.pictures {
+            if pic.data.is_none() && !pic.part.is_empty() {
+                if let Some(data) = wb
+                    .sheets
+                    .iter()
+                    .flat_map(|s| s.pictures.iter())
+                    .find(|other| other.part == pic.part && other.data.is_some())
+                    .and_then(|other| other.data.clone())
+                {
+                    pic.data = Some(data);
+                } else if let Some(src) = zip_src.as_mut()
+                    && let Some(bytes) = src.read_part(&pic.part, HYDRATE_CAP)
+                {
+                    pic.data = Some(std::sync::Arc::new(bytes));
+                }
+            }
+        }
+    }
+    if !wb.calc_pending_sheets.is_empty() {
+        let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
+        for s in old_pending {
+            if s < idx {
+                wb.calc_pending_sheets.insert(s);
+            } else if s > idx {
+                wb.calc_pending_sheets.insert(s - 1);
+            }
+        }
+    }
     let mut row_ops = Vec::new();
     for (pos,mut op) in std::mem::take(&mut wb.biff8_row_ops).into_iter().enumerate() {
         let i = op.sheet_index_mut();
@@ -266,8 +304,40 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             })
             .collect();
     }
+    let surviving_pivot_names: std::collections::HashSet<String> = wb
+        .pivots
+        .iter()
+        .filter(|p| p.target_sheet != idx)
+        .map(|p| p.name.to_ascii_lowercase())
+        .chain(
+            wb.external_pivots
+                .iter()
+                .filter(|p| p.sheet_id != removed_sid)
+                .map(|p| p.name.to_ascii_lowercase()),
+        )
+        .collect();
+    let deleted_pivot_names: Vec<String> = wb
+        .pivots
+        .iter()
+        .filter(|p| p.target_sheet == idx)
+        .map(|p| p.name.clone())
+        .chain(
+            wb.external_pivots
+                .iter()
+                .filter(|p| p.sheet_id == removed_sid)
+                .map(|p| p.name.clone()),
+        )
+        .filter(|name| !surviving_pivot_names.contains(&name.to_ascii_lowercase()))
+        .collect();
     let mut references = RenameReferences::default();
-    rewrite_qualifiers(wb, &old, None, Some(&order), Some(&mut references));
+    rewrite_qualifiers(
+        wb,
+        &old,
+        None,
+        Some(&order),
+        &deleted_pivot_names,
+        Some(&mut references),
+    );
 
     let mut deleted_shifts = Vec::new();
     let mut kept_shifts = Vec::with_capacity(wb.pivot_shifts.len());
@@ -309,7 +379,6 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         }
     }
     wb.pivots = kept_pivots;
-    let removed_sid = removed_sheet.identity;
     for p in &mut wb.pivots {
         for s in &mut p.options.slicers {
             if s.display_sheet == Some(removed_sid) {
@@ -386,13 +455,16 @@ pub(crate) fn restore_sheet_pivots(wb: &mut Workbook, idx: usize, deleted: &Dele
 pub(crate) fn restore_deleted_sheet(
     wb: &mut Workbook,
     idx: usize,
-    sheet: Sheet,
+    mut sheet: Sheet,
     local_names: &[(String, Option<usize>, String)],
     references: &RenameReferences,
     deleted_pivots: &DeletedSheetPivots,
 ) -> bool {
     if idx > wb.sheets.len() || !valid_name(wb, None, &sheet.name) {
         return false;
+    }
+    if !sheet.pictures.is_empty() {
+        sheet.pictures_dirty = true;
     }
     // First shift names/pivots back up and re-insert sheet
     if !insert_sheet(wb, idx, sheet) {
@@ -512,6 +584,12 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
     }
     for p in &mut wb.pivots { p.target_sheet = remap(p.target_sheet); }
     for (si, ..) in &mut wb.pivot_calc_fields { *si = remap(*si); }
+    if !wb.calc_pending_sheets.is_empty() {
+        wb.calc_pending_sheets = std::mem::take(&mut wb.calc_pending_sheets)
+            .into_iter()
+            .map(remap)
+            .collect();
+    }
     wb.bump_coord_epoch();
     wb.dirty = true;
     true
@@ -574,7 +652,7 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
             .any(|p| p.data.is_none() && !p.part.is_empty())
             && let Some(mut zip_src) = wb.open_media_zip_source()
         {
-            const HYDRATE_CAP: usize = 64 * 1024 * 1024;
+            const HYDRATE_CAP: usize = crate::sync::MAX_MEDIA_ASSET_BYTES as usize;
             for pic in &mut sheet.pictures {
                 if pic.data.is_none()
                     && !pic.part.is_empty()
@@ -665,13 +743,21 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
         // A cloned table with no filter was explicitly closed in its source.
         sheet.filter_dirty = true;
     }
-    // 图表对象：清空源部件路径，保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
+    sheet.deleted_charts.clear();
+    // 图表对象：过滤掉无法重建模型的 Unknown 图表，其余清空源部件路径与 is_chartex，
+    // 保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
+    if !sheet.charts.is_empty() {
+        sheet
+            .charts
+            .retain(|ch| !matches!(ch.kind, crate::charts::ChartKind::Unknown));
+    }
     if !sheet.charts.is_empty() {
         let new_name = sheet.name.clone();
         for ch in sheet.charts.iter_mut() {
             ch.uid = crate::charts::ChartUid::next();
             ch.part.clear();
             ch.drawing.clear();
+            ch.is_chartex = false;
             if !orig_name.eq_ignore_ascii_case(&new_name) {
                 ch.rewrite_refs_with(|r| {
                     crate::refs::rewrite_sheet(r, orig_name, Some(&new_name))
@@ -755,18 +841,15 @@ fn cloned_reports(wb: &Workbook, from: usize, copy: &mut Sheet) -> Vec<crate::pi
                 slicer.cache_name = cache.clone();
             }
         }
+        let orig_name = wb.sheets[from].name.as_str();
         for chart in &mut copy.charts {
-            let linked = match chart.pivot_source.rsplit_once('!') {
-                Some((_, name)) => name.eq_ignore_ascii_case(&original.name),
-                None => !chart.pivot_source.is_empty() && chart.pivot_source.eq_ignore_ascii_case(&original.name),
-            };
+            let linked = parse_pivot_source(&chart.pivot_source).is_some_and(|parsed| {
+                parsed.is_local_book()
+                    && parsed.pivot_name.eq_ignore_ascii_case(&original.name)
+                    && (parsed.sheet.is_empty() || parsed.sheet.eq_ignore_ascii_case(orig_name))
+            });
             if linked {
-                let needs_quote = copy.name.contains([' ', '\'', '!', '[', ']']);
-                let sheet_ref = if needs_quote {
-                    format!("'{}'", copy.name.replace('\'', "''"))
-                } else {
-                    copy.name.clone()
-                };
+                let sheet_ref = quote_pivot_source_sheet(&copy.name);
                 chart.pivot_source = format!("{sheet_ref}!{}", report.name);
             }
         }
@@ -1136,11 +1219,67 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
     }
 }
 
+struct ParsedPivotSource<'a> {
+    book: String,
+    sheet: String,
+    pivot_name: &'a str,
+    quoted: bool,
+}
+
+impl ParsedPivotSource<'_> {
+    fn is_local_book(&self) -> bool {
+        self.book.is_empty() || self.book == "[]" || self.book == "[0]"
+    }
+}
+
+fn parse_pivot_source(text: &str) -> Option<ParsedPivotSource<'_>> {
+    if text.is_empty() {
+        return None;
+    }
+    let Some((prefix, pivot_name)) = text.rsplit_once('!') else {
+        return Some(ParsedPivotSource {
+            book: String::new(),
+            sheet: String::new(),
+            pivot_name: text,
+            quoted: false,
+        });
+    };
+    let (book, sheet, quoted) = if let Some(inner) =
+        prefix.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+    {
+        let unesc = inner.replace("''", "'");
+        match unesc.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), true),
+            None => (String::new(), unesc, true),
+        }
+    } else {
+        match prefix.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), false),
+            None => (String::new(), prefix.to_owned(), false),
+        }
+    };
+    Some(ParsedPivotSource {
+        book,
+        sheet,
+        pivot_name,
+        quoted,
+    })
+}
+
+fn quote_pivot_source_sheet(name: &str) -> String {
+    if crate::refs::is_unquoted_local_sheet(name) {
+        name.to_owned()
+    } else {
+        format!("'{}'", name.replace('\'', "''"))
+    }
+}
+
 fn rewrite_qualifiers(
     wb: &mut Workbook,
     old: &str,
     new: Option<&str>,
     three_d_order: Option<&[String]>,
+    deleted_pivot_names: &[String],
     mut journal: Option<&mut RenameReferences>,
 ) {
     // Route cell-formula rewrites through template-level parallel sheet rewrite so sheets/pages
@@ -1167,35 +1306,35 @@ fn rewrite_qualifiers(
                 new.unwrap_or("#REF!").to_owned(),
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::SparkSource(..) | ReferenceField::Pivot(_) => return None,
             ReferenceField::Chart(_, _, usize::MAX, 1) => {
-                let (prefix, pivot_name) = text.rsplit_once('!')?;
-                let (book, raw_sheet, quoted) = if let Some(inner) =
-                    prefix.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-                {
-                    let unesc = inner.replace("''", "'");
-                    match unesc.strip_prefix('[').and_then(|s| s.split_once(']')) {
-                        Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), true),
-                        None => (String::new(), unesc, true),
-                    }
-                } else {
-                    match prefix.strip_prefix('[').and_then(|s| s.split_once(']')) {
-                        Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), false),
-                        None => (String::new(), prefix.to_owned(), false),
-                    }
-                };
-                if !raw_sheet.eq_ignore_ascii_case(old) {
+                let parsed = parse_pivot_source(text)?;
+                if !parsed.is_local_book() {
                     return None;
                 }
                 match new {
-                    None => String::new(),
+                    None => {
+                        let matches_sheet = !parsed.sheet.is_empty()
+                            && parsed.sheet.eq_ignore_ascii_case(old);
+                        let matches_sheetless = parsed.sheet.is_empty()
+                            && deleted_pivot_names
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(parsed.pivot_name));
+                        if !matches_sheet && !matches_sheetless {
+                            return None;
+                        }
+                        String::new()
+                    }
                     Some(new_name) => {
-                        let needs_quote = quoted
-                            || new_name.contains([' ', '\'', '!', '[', ']'])
-                            || book.contains([' ', '\'']);
+                        if parsed.sheet.is_empty() || !parsed.sheet.eq_ignore_ascii_case(old) {
+                            return None;
+                        }
+                        let needs_quote = parsed.quoted
+                            || !crate::refs::is_unquoted_local_sheet(new_name)
+                            || parsed.book.contains([' ', '\'']);
                         if needs_quote {
-                            let body = format!("{book}{new_name}").replace('\'', "''");
-                            format!("'{body}'!{pivot_name}")
+                            let body = format!("{}{new_name}", parsed.book).replace('\'', "''");
+                            format!("'{body}'!{}", parsed.pivot_name)
                         } else {
-                            format!("{book}{new_name}!{pivot_name}")
+                            format!("{}{new_name}!{}", parsed.book, parsed.pivot_name)
                         }
                     }
                 }

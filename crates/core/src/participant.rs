@@ -89,7 +89,7 @@ pub(crate) fn point_in_rect((r, c): (u32, u32), rect: (u32, u32, u32, u32)) -> b
 
 /// Compare two chart slices purely by identity/reference geometry (`part`,
 /// optional `anchor`, `source_range`, and series refs), ignoring presentation
-/// and cached render values.
+/// and cached render values. Tolerates empty-vs-assigned `part` across saves.
 pub(crate) fn chart_refs_match(
     current: &[crate::charts::Chart],
     expected: &[crate::charts::Chart],
@@ -97,7 +97,7 @@ pub(crate) fn chart_refs_match(
 ) -> bool {
     current.len() == expected.len()
         && current.iter().zip(expected).all(|(a, b)| {
-            a.part == b.part
+            (a.part.is_empty() || b.part.is_empty() || a.part == b.part)
                 && (!check_anchor || a.anchor == b.anchor)
                 && a.source_range == b.source_range
                 && a.title_ref == b.title_ref

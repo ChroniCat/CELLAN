@@ -677,6 +677,12 @@ pub struct PostOpMetaDigests {
     pub threads: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperlinks: Vec<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textboxes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<u64>,
 }
 
 struct MetaDigestWriter(u64);
@@ -741,7 +747,89 @@ fn digest_sheet_hyperlinks(sh: &Sheet) -> u64 {
     digest_json(&items)
 }
 
+fn digest_sheet_charts(sh: &Sheet) -> u64 {
+    let charts: Vec<crate::canvas_sync::PortableChart> = sh
+        .charts
+        .iter()
+        .map(|ch| {
+            let mut p = crate::canvas_sync::PortableChart::from_chart(ch);
+            // Strip save-assigned package paths and ref-backed cached display values so
+            // delegated saves or recalculations do not block structural undo.
+            p.part.clear();
+            p.drawing.clear();
+            if !p.title_ref.is_empty() {
+                p.title.clear();
+            }
+            if !p.x_axis.title_ref.is_empty() {
+                p.x_axis.title.clear();
+            }
+            if !p.y_axis.title_ref.is_empty() {
+                p.y_axis.title.clear();
+            }
+            if !p.y2_axis.title_ref.is_empty() {
+                p.y2_axis.title.clear();
+            }
+            for s in &mut p.series {
+                if !s.name_ref.is_empty() {
+                    s.name.clear();
+                }
+                if !s.cat_ref.is_empty() {
+                    s.cats.clear();
+                    s.xv.clear();
+                }
+                if !s.val_ref.is_empty() {
+                    s.vals.clear();
+                }
+                if !s.size_ref.is_empty() {
+                    s.sizes.clear();
+                }
+            }
+            p
+        })
+        .collect();
+    digest_json(&charts)
+}
+
+fn digest_sheet_textboxes(sh: &Sheet) -> u64 {
+    let tbs: Vec<crate::canvas_sync::PortableTextBox> = sh
+        .textboxes
+        .iter()
+        .map(crate::canvas_sync::PortableTextBox::from_textbox)
+        .collect();
+    digest_json(&tbs)
+}
+
+fn digest_sheet_pictures(sh: &Sheet) -> u64 {
+    let pics: Vec<crate::canvas_sync::PortablePictureMeta> = sh
+        .pictures
+        .iter()
+        .map(|pic| {
+            let mut meta = crate::canvas_sync::PortablePictureMeta::from_picture(pic);
+            // Strip save-assigned package part so saving does not block structural undo.
+            meta.part.clear();
+            meta
+        })
+        .collect();
+    digest_json(&pics)
+}
+
 impl PostOpMetaDigests {
+    fn is_empty(&self) -> bool {
+        self.merges.is_none()
+            && self.filter.is_none()
+            && self.hidden_rows.is_none()
+            && self.pivots.is_none()
+            && self.cf.is_empty()
+            && self.dv.is_empty()
+            && self.sparklines.is_empty()
+            && self.notes.is_none()
+            && self.threads.is_none()
+            && self.hyperlinks.is_empty()
+            && self.charts.is_empty()
+            && self.textboxes.is_none()
+            && self.pictures.is_none()
+    }
+
     pub(crate) fn capture(
         wb: &Workbook,
         sheet: usize,
@@ -788,6 +876,12 @@ impl PostOpMetaDigests {
                 undo.hyperlinks.iter().map(|h| h.0).collect(),
                 &digest_sheet_hyperlinks,
             )?,
+            charts: per_sheet(
+                undo.charts.iter().map(|c| c.0).collect(),
+                &digest_sheet_charts,
+            )?,
+            textboxes: (!undo.textboxes.is_empty()).then(|| digest_sheet_textboxes(sh)),
+            pictures: (!undo.pictures.is_empty()).then(|| digest_sheet_pictures(sh)),
         })
     }
 
@@ -797,7 +891,11 @@ impl PostOpMetaDigests {
                 && v.iter().all(|&(si, _)| si < sheet_count)
                 && v.windows(2).all(|w| w[0].0 < w[1].0)
         };
-        ok(&self.cf) && ok(&self.dv) && ok(&self.sparklines) && ok(&self.hyperlinks)
+        ok(&self.cf)
+            && ok(&self.dv)
+            && ok(&self.sparklines)
+            && ok(&self.hyperlinks)
+            && ok(&self.charts)
     }
 
     pub(crate) fn matches(
@@ -1550,7 +1648,9 @@ impl PortableStructuralUndoDelta {
     }
 
     pub(crate) fn capture_post_op_meta_digests(&mut self, sheet: usize, after: &Workbook) {
-        self.post_op_meta_digests = PostOpMetaDigests::capture(after, sheet, self).map(Box::new);
+        self.post_op_meta_digests = PostOpMetaDigests::capture(after, sheet, self)
+            .filter(|d| !d.is_empty())
+            .map(Box::new);
         if let Some(pivots) = &mut self.pivots {
             pivots.removed_after = Some(after.pivots_removed_parts.clone());
         }
@@ -1983,7 +2083,7 @@ impl PortableStructuralUndoDelta {
         for (si, ci, snap, anchor) in &self.charts {
             if let Some(sh) = wb.sheets.get_mut(*si)
                 && let Some(ch) = sh.charts.get_mut(*ci)
-                && ch.part == snap.part
+                && (ch.part.is_empty() || snap.part.is_empty() || ch.part == snap.part)
             {
                 let mut changed = snap.apply_to_chart(ch);
                 if ch.anchor != *anchor {
@@ -3565,6 +3665,7 @@ impl AxisStructuralPatch {
             AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR,
             &mut undo,
         )?;
+        undo.capture_post_op_meta_digests(sheet, &shell_after);
 
         let sheet_names = wb
             .sheets
@@ -3655,7 +3756,7 @@ impl AxisStructuralPatch {
             }
         }
 
-        let undo = PortableStructuralUndoDelta::capture(
+        let mut undo = PortableStructuralUndoDelta::capture(
             sheet,
             wb,
             &after,
@@ -3671,6 +3772,7 @@ impl AxisStructuralPatch {
             },
             AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR,
         )?;
+        undo.capture_post_op_meta_digests(sheet, &after);
 
         let sheet_names = wb
             .sheets
@@ -3882,6 +3984,9 @@ impl AxisStructuralPatch {
             .iter()
             .all(|g| g.matches(wb, forward))
         {
+            return false;
+        }
+        if !forward && !self.undo.post_op_meta_matches(wb, self.sheet) {
             return false;
         }
         let sh = &wb.sheets[self.sheet];
@@ -4573,7 +4678,7 @@ impl SubtotalPatch {
         let del_map = (!delete_intervals.is_empty())
             .then(|| RowDeleteMap::from_intervals(&delete_intervals))
             .flatten();
-        let undo = PortableStructuralUndoDelta::capture(
+        let mut undo = PortableStructuralUndoDelta::capture(
             sheet,
             wb,
             &after,
@@ -4597,6 +4702,7 @@ impl SubtotalPatch {
             },
             SUBTOTAL_PAYLOAD_TOO_LARGE_ERR,
         )?;
+        undo.capture_post_op_meta_digests(sheet, &after);
 
         let sheet_names = wb
             .sheets
@@ -5006,6 +5112,9 @@ impl SubtotalPatch {
             .iter()
             .all(|g| g.matches(wb, forward))
         {
+            return false;
+        }
+        if !forward && !self.undo.post_op_meta_matches(wb, self.sheet) {
             return false;
         }
         let sh = &wb.sheets[self.sheet];

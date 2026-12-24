@@ -18,6 +18,8 @@ enum Location {
     TableCalcCol(u64, usize, String),
     Chart(u64, usize, usize, usize),
     ChartSource(u64, usize),
+    ChartTitle(u64, usize, u8),
+    ChartExtraRef(u64, usize, usize),
     Hyperlink(u64, u32, u32),
     Spark(u64, u32, u32, (u32, u32, u32, u32)),
     Source((u32, u32, u32, u32)),
@@ -719,6 +721,27 @@ fn visit_foreign_sheet_metadata(
                 return None;
             }
             charts_changed = true;
+        }
+        for (slot, text) in [
+            (0u8, &chart.title_ref),
+            (1u8, &chart.x_axis.title_ref),
+            (2u8, &chart.y_axis.title_ref),
+            (3u8, &chart.y2_axis.title_ref),
+        ] {
+            if !text.is_empty() && changes(text) {
+                if !emit(Location::ChartTitle(id, i, slot), RefText::Str(text)) {
+                    return None;
+                }
+                charts_changed = true;
+            }
+        }
+        for (ei, text) in chart.extra_refs.iter().enumerate() {
+            if !text.is_empty() && changes(text) {
+                if !emit(Location::ChartExtraRef(id, i, ei), RefText::Str(text)) {
+                    return None;
+                }
+                charts_changed = true;
+            }
         }
     }
     let mut hyperlinks_changed = false;

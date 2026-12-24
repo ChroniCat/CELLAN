@@ -1061,7 +1061,7 @@ impl ChartRefsSnapshot {
     }
 
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
-        self.part == ch.part
+        (self.part.is_empty() || ch.part.is_empty() || self.part == ch.part)
             && self.source_range == ch.source_range
             && self.title_ref == ch.title_ref
             && self.x_axis_title_ref == ch.x_axis.title_ref
@@ -1079,7 +1079,7 @@ impl ChartRefsSnapshot {
     }
 
     pub(crate) fn apply_to_chart(&self, ch: &mut crate::charts::Chart) -> bool {
-        if self.part != ch.part
+        if (!self.part.is_empty() && !ch.part.is_empty() && self.part != ch.part)
             || self.series.len() != ch.series.len()
             || self.extra_refs.len() != ch.extra_refs.len()
         {
@@ -2090,7 +2090,8 @@ impl CellShiftPatch {
             && self.charts.iter().all(|c| {
                 wb.sheets.get(c.sheet).is_some_and(|s| {
                     s.charts.get(c.index).is_none_or(|ch| {
-                        ch.part == c.before.part && ch.series.len() == c.before.series.len()
+                        (ch.part.is_empty() || c.before.part.is_empty() || ch.part == c.before.part)
+                            && ch.series.len() == c.before.series.len()
                     })
                 })
             })

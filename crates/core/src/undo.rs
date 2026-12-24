@@ -10328,9 +10328,10 @@ fn chart_refs_match(
     crate::participant::chart_refs_match(current, expected, check_anchor)
 }
 
-/// A row/column operation only changes series references, `source_range`, and
-/// (on the target sheet) the chart anchor. Retain the live chart's presentation,
-/// cached values and save journal when changing them back.
+/// A row/column operation only changes series references, `source_range`,
+/// title/axis/extra references, and (on the target sheet) the chart anchor.
+/// Retain the live chart's presentation, cached values and save journal when
+/// changing them back.
 fn restored_charts(
     current: &crate::model::SharedList<crate::charts::Chart>,
     desired: &crate::model::SharedList<crate::charts::Chart>,
@@ -10350,6 +10351,28 @@ fn restored_charts(
         if chart.hidden_categories != desired.hidden_categories {
             chart.hidden_categories.clone_from(&desired.hidden_categories);
             chart.content_dirty = true;
+        }
+        for (from, to) in [
+            (&mut chart.title_ref, &desired.title_ref),
+            (&mut chart.x_axis.title_ref, &desired.x_axis.title_ref),
+            (&mut chart.y_axis.title_ref, &desired.y_axis.title_ref),
+            (&mut chart.y2_axis.title_ref, &desired.y2_axis.title_ref),
+        ] {
+            if from != to {
+                chart.ref_fixes.push((from.clone(), to.clone()));
+                from.clone_from(to);
+            }
+        }
+        if chart.extra_refs != desired.extra_refs {
+            for (from, to) in chart.extra_refs.iter_mut().zip(&desired.extra_refs) {
+                if from != to {
+                    chart.ref_fixes.push((from.clone(), to.clone()));
+                    from.clone_from(to);
+                }
+            }
+            if chart.extra_refs.len() != desired.extra_refs.len() {
+                chart.extra_refs.clone_from(&desired.extra_refs);
+            }
         }
         for (series, dest) in chart.series.iter_mut().zip(&desired.series) {
             for (from, to) in [
@@ -10899,6 +10922,7 @@ fn restore_structure(
         restored.saved_cells.clone_from(&live_extra.saved_cells);
         restored.source_cells.clone_from(&live_extra.source_cells);
         restored.deleted_charts.clone_from(&live_extra.deleted_charts);
+        restored.charts = restored_charts(&live_extra.charts, &restored.charts, true);
         restored.zoom_scale = live_extra.zoom_scale;
         restored.show_gridlines = live_extra.show_gridlines;
         restored.show_headings = live_extra.show_headings;

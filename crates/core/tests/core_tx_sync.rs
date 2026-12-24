@@ -40,6 +40,8 @@ mod m41_integrity;
 mod m5_input_semantics;
 #[path = "move_blocks.rs"]
 mod move_blocks;
+#[path = "ocr_canvas_refs_fixes.rs"]
+mod ocr_canvas_refs_fixes;
 #[path = "peer_delivery_state_machine.rs"]
 mod peer_delivery_state_machine;
 #[path = "phase5_core.rs"]
