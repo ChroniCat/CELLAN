@@ -1,0 +1,15 @@
+# Formula review follow-up (N1-N7: spill chain budget, cycle tracking, cycle-safe indexes, cycle diagnostics; 14 required regressions).
+core-lib formula::calc_sheet_tests::long_acyclic_spill_chain_matches_between_full_and_incremental_recalc
+core-lib formula::calc_sheet_tests::spill_cycles_stay_bounded_without_marking_a_long_chain_beside_them
+core-lib formula::calc_sheet_tests::earlier_spill_owner_keeps_a_lasting_conflict_incremental
+core-lib formula::calc_sheet_tests::long_cycle_records_each_member_a_constant_number_of_times
+core-lib formula::calc_sheet_tests::iterative_cycle_converges_to_the_established_values
+core-lib formula::calc_sheet_tests::cycle_values_do_not_poison_approximate_match_positions
+core-lib formula::calc_sheet_tests::cycle_values_do_not_poison_xlookup_sorted_index
+core-lib formula::calc_sheet_tests::cycle_values_do_not_poison_criteria_column_index
+core-lib formula::calc_sheet_tests::cycle_values_do_not_poison_wildcard_hits
+core-lib formula::calc_sheet_tests::cycle_values_do_not_poison_running_totals
+app-bin diagnostic_cache::tests::cross_sheet_cycle_entered_after_a_cached_open_reaches_the_status_bar
+app-bin diagnostic_cache::tests::background_scan_follows_cycles_through_other_sheets
+app-bin diagnostic_cache::tests::idle_frames_reuse_the_runtime_cycle_answer
+app-bin document_tasks::partial_calc_tests::save_receipt_brings_back_the_cycles_found_while_saving
